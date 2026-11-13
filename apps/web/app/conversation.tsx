@@ -670,7 +670,10 @@ function CopyButton({ text }: { text: string }) {
   );
 }
 
-/** Lines drawn in the text colour, 16px: two squares, a pen, a circling arrow, a check, a chevron. */
+/**
+ * Lines drawn in the text colour, 16px: two squares, a pen, a circling arrow, a check, a chevron,
+ * a wrench (a tool call) and an arrow turning right (its result).
+ */
 const ICON_PATHS = {
   copy: (
     <>
@@ -692,6 +695,15 @@ const ICON_PATHS = {
   ),
   check: <path d="M20 6 9 17l-5-5" />,
   chevron: <path d="m6 9 6 6 6-6" />,
+  tool: (
+    <path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z" />
+  ),
+  result: (
+    <>
+      <path d="m15 10 5 5-5 5" />
+      <path d="M4 4v7a4 4 0 0 0 4 4h12" />
+    </>
+  ),
 } as const;
 
 function Icon({ name }: { name: keyof typeof ICON_PATHS }) {
@@ -894,9 +906,12 @@ function ToolRow({
   else if (approval !== null) status = "waiting";
   else status = running ? "running…" : "no result";
   const tone = result === null ? "" : result.is_error ? " error" : " ok";
+  // Finished calls are green or red, as a block or a border (the toolStyle preference).
+  const outcome = result === null ? (asking ? " asking" : "") : result.is_error ? " failed" : " ok";
   return (
-    <div className={`call${result?.is_error ? " failed" : asking ? " asking" : ""}${whole ? " whole" : ""}`}>
+    <div className={`call${outcome}${whole ? " whole" : ""}`}>
       <div className="call-line">
+        <Icon name="tool" />
         <code className="call-name">{name}</code>
         <span ref={argsLine} className="call-args">
           {pairs === null
@@ -923,8 +938,11 @@ function ToolRow({
         )}
       </div>
       {output !== null && (
-        <div ref={resultLine} className="call-result">
-          {whole ? prettyJson(output) : output}
+        <div className="call-line call-reply">
+          <Icon name="result" />
+          <div ref={resultLine} className="call-result">
+            {whole ? prettyJson(output) : output}
+          </div>
         </div>
       )}
       {asking && (

@@ -10,7 +10,7 @@ import type { UpdateProfile } from "./bindings/UpdateProfile";
 import type { User } from "./bindings/User";
 import { errorText } from "./load";
 import { ModelSettings } from "./model-settings";
-import { CHAT_WIDTH, setPrefs, shownMode, usePrefs, type Theme } from "./prefs";
+import { CHAT_WIDTH, setPrefs, shownMode, usePrefs, type Theme, type ToolStyle } from "./prefs";
 import { ACCENTS, PALETTES, type Palette, type ThemeMode } from "./themes";
 import { formatDateTime } from "./usage";
 import { useLoad, useWorkspace } from "./workspace";
@@ -427,6 +427,11 @@ const MODES: { id: Theme; label: string }[] = [
   { id: "dark", label: "Dark" },
 ];
 
+const TOOL_STYLE_OPTIONS: { id: ToolStyle; label: string }[] = [
+  { id: "fill", label: "Whole block" },
+  { id: "outline", label: "Outline only" },
+];
+
 /** Settings of this device, not of the account: they live in the browser and apply at once. */
 function AppearanceSettings() {
   const prefs = usePrefs();
@@ -461,6 +466,13 @@ function AppearanceSettings() {
           ))}
         </div>
       </fieldset>
+      <Segmented
+        legend="Tool calls: green or red"
+        name="tool-style"
+        options={TOOL_STYLE_OPTIONS}
+        value={prefs.toolStyle}
+        onChange={(toolStyle) => setPrefs({ toolStyle })}
+      />
       <div className="setting">
         <label htmlFor="chat-width">Chat width</label>
         <div className="range-row">

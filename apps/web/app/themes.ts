@@ -18,6 +18,9 @@ export type TokenName =
   | "fg-muted"
   | "danger"
   | "success"
+  | "success-tint"
+  | "danger-tint"
+  | "tool"
   | "line"
   | "line-strong"
   | "accent"
@@ -29,11 +32,14 @@ export type TokenName =
   | "shadow"
   | "backdrop";
 
+/** Tokens computed from the palette and accent rather than listed in them. */
+type Derived = "accent" | "on-accent" | "success-tint" | "danger-tint";
+
 export interface Palette {
   id: string;
   label: string;
   mode: ThemeMode;
-  colors: Record<Exclude<TokenName, "accent" | "on-accent">, string>;
+  colors: Record<Exclude<TokenName, Derived>, string>;
 }
 
 /** The accent fill on light palettes and on dark palettes. */
@@ -63,6 +69,7 @@ export const PALETTES: readonly Palette[] = [
       "fg-muted": "#52525b",
       danger: "#b91c1c",
       success: "#166534",
+      tool: "#6d28d9",
       line: "#d4d4d8",
       "line-strong": "#85858f",
       "seg-system": "#3b6fb6",
@@ -87,6 +94,7 @@ export const PALETTES: readonly Palette[] = [
       "fg-muted": "#57534e",
       danger: "#b91c1c",
       success: "#166534",
+      tool: "#6d28d9",
       line: "#d6d3d1",
       "line-strong": "#87827d",
       "seg-system": "#3b6fb6",
@@ -111,6 +119,7 @@ export const PALETTES: readonly Palette[] = [
       "fg-muted": "#a1a1aa",
       danger: "#f87171",
       success: "#4ade80",
+      tool: "#c4b5fd",
       line: "#34343a",
       "line-strong": "#75757e",
       "seg-system": "#6fa8e0",
@@ -135,6 +144,7 @@ export const PALETTES: readonly Palette[] = [
       "fg-muted": "#9a9aa3",
       danger: "#ff7a7a",
       success: "#4ade80",
+      tool: "#c4b5fd",
       line: "#28282b",
       "line-strong": "#6a6a72",
       "seg-system": "#6fa8e0",
@@ -159,6 +169,7 @@ export const PALETTES: readonly Palette[] = [
       "fg-muted": "#9aa4b2",
       danger: "#ff8a80",
       success: "#4ade80",
+      tool: "#c4b5fd",
       line: "#2a3442",
       "line-strong": "#6b7b92",
       "seg-system": "#6fa8e0",
@@ -199,7 +210,27 @@ function onAccent(accent: string): string {
   return ink >= paper ? INK : PAPER;
 }
 
+/** How much of a status colour tints a finished tool call's block. */
+const TINT = 0.14;
+
+/** `top` laid over `base` at `alpha`, as #rrggbb, so the contrast check can test the result. */
+function mix(top: string, base: string, alpha: number): string {
+  let out = "#";
+  for (const at of [1, 3, 5]) {
+    const value = alpha * parseInt(top.slice(at, at + 2), 16) + (1 - alpha) * parseInt(base.slice(at, at + 2), 16);
+    out += Math.round(value).toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
 export function themeTokens(palette: Palette, accent: Accent): Record<TokenName, string> {
   const fill = palette.mode === "light" ? accent.light : accent.dark;
-  return { ...palette.colors, accent: fill, "on-accent": onAccent(fill) };
+  const { surface, success, danger } = palette.colors;
+  return {
+    ...palette.colors,
+    accent: fill,
+    "on-accent": onAccent(fill),
+    "success-tint": mix(success, surface, TINT),
+    "danger-tint": mix(danger, surface, TINT),
+  };
 }

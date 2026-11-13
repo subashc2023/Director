@@ -1566,8 +1566,10 @@ tbody th {
 }
 
 /*
- * A tool call: its name, arguments and status on one line, its result on the next. Each line is
- * cut to fit; `whole` (opened, or waiting for approval) wraps both in full, one argument a line.
+ * A tool call: a wrench, its name, arguments and status on one line; an arrow and its result on
+ * the next. Each line is cut to fit; `whole` (opened, or waiting for approval) wraps both in full,
+ * one argument a line. A finished call is green (ok) or red (failed): a tinted block and border,
+ * or, with data-tool-style="outline" on <html>, the border only.
  */
 .call {
   margin-top: 8px;
@@ -1578,8 +1580,18 @@ tbody th {
   white-space: normal;
 }
 
+.call.ok {
+  border-color: var(--success);
+  background: var(--success-tint);
+}
+
 .call.failed {
   border-color: var(--danger);
+  background: var(--danger-tint);
+}
+
+:root[data-tool-style="outline"] .call:is(.ok, .failed) {
+  background: var(--surface-2);
 }
 
 .call.asking {
@@ -1592,23 +1604,41 @@ tbody th {
   gap: 8px;
 }
 
+/* Level with the line's first row of text, which `whole` may wrap into several. */
+.call-line > .icon {
+  align-self: flex-start;
+  margin-top: 3px;
+  color: var(--tool);
+}
+
+.call-reply > .icon {
+  margin-top: 2px;
+  color: var(--fg-muted);
+}
+
+.call.ok .call-reply > .icon {
+  color: var(--success);
+}
+
+.call.failed .call-reply > .icon {
+  color: var(--danger);
+}
+
 /* A name the model made up can be long: it wraps rather than push the status out. */
 .call-name {
   min-width: 0;
   overflow-wrap: anywhere;
+  color: var(--tool);
   font-weight: 600;
 }
 
 .call-args,
 .call-result {
+  flex: 1;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.call-args {
-  flex: 1;
 }
 
 .call-result {

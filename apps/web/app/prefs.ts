@@ -10,15 +10,18 @@ import {
 } from "./themes";
 
 /**
- * Per-device preferences, kept in localStorage: the theme, the chat width, which sidebars are
- * open and which right-hand tab is showing. Storage can be blocked or hold junk, so every read
- * and write is guarded and falls back to the defaults.
+ * Per-device preferences, kept in localStorage: the theme, how tool calls show, the chat width,
+ * which sidebars are open and which right-hand tab is showing. Storage can be blocked or hold
+ * junk, so every read and write is guarded and falls back to the defaults.
  */
 
 /** Light, dark, or whichever the device prefers. */
 export type Theme = "system" | ThemeMode;
 export const RIGHT_TABS = ["config", "context", "tools"] as const;
 export type RightTab = (typeof RIGHT_TABS)[number];
+/** How a finished tool call shows whether it worked: a green or red block, or only its border. */
+export const TOOL_STYLES = ["fill", "outline"] as const;
+export type ToolStyle = (typeof TOOL_STYLES)[number];
 
 export interface Prefs {
   theme: Theme;
@@ -26,6 +29,7 @@ export interface Prefs {
   lightPalette: string;
   darkPalette: string;
   accent: string;
+  toolStyle: ToolStyle;
   /** In rem. */
   chatWidth: number;
   leftOpen: boolean;
@@ -40,6 +44,7 @@ const DEFAULTS: Prefs = {
   lightPalette: DEFAULT_LIGHT,
   darkPalette: DEFAULT_DARK,
   accent: DEFAULT_ACCENT,
+  toolStyle: "fill",
   chatWidth: 48,
   leftOpen: true,
   rightOpen: false,
@@ -63,6 +68,10 @@ function isRightTab(value: unknown): value is RightTab {
   return RIGHT_TABS.some((tab) => tab === value);
 }
 
+function isToolStyle(value: unknown): value is ToolStyle {
+  return TOOL_STYLES.some((style) => style === value);
+}
+
 function isPalette(mode: ThemeMode, value: unknown): value is string {
   return PALETTES.some((palette) => palette.mode === mode && palette.id === value);
 }
@@ -80,12 +89,13 @@ function parse(text: string | null): Prefs {
     // Corrupt JSON: use the defaults.
   }
   const stored: Record<string, unknown> = typeof raw === "object" && raw !== null ? { ...raw } : {};
-  const { theme, lightPalette, darkPalette, accent, chatWidth, leftOpen, rightOpen, rightTab } = stored;
+  const { theme, lightPalette, darkPalette, accent, toolStyle, chatWidth, leftOpen, rightOpen, rightTab } = stored;
   return {
     theme: isTheme(theme) ? theme : DEFAULTS.theme,
     lightPalette: isPalette("light", lightPalette) ? lightPalette : DEFAULTS.lightPalette,
     darkPalette: isPalette("dark", darkPalette) ? darkPalette : DEFAULTS.darkPalette,
     accent: isAccent(accent) ? accent : DEFAULTS.accent,
+    toolStyle: isToolStyle(toolStyle) ? toolStyle : DEFAULTS.toolStyle,
     chatWidth:
       typeof chatWidth === "number" && chatWidth >= CHAT_WIDTH.min && chatWidth <= CHAT_WIDTH.max
         ? chatWidth
@@ -128,9 +138,10 @@ export function shownMode(theme: Theme): ThemeMode {
 }
 
 /**
- * Puts the theme's colour tokens and the chat width on <html>, where app.css reads them. (Set
- * through the CSSOM, which the Content-Security-Policy allows, unlike a style attribute.) Until
- * this runs, app.css falls back to the browser's own Canvas colours.
+ * Puts the theme's colour tokens, the style choices and the chat width on <html>, where app.css
+ * reads them. (Set through the CSSOM, which the Content-Security-Policy allows, unlike a style
+ * attribute.) Until this runs, app.css falls back to the browser's own Canvas colours, and its
+ * defaults stand in for the style choices.
  */
 function apply(prefs: Prefs) {
   const mode = shownMode(prefs.theme);
@@ -144,6 +155,7 @@ function apply(prefs: Prefs) {
   for (const [name, value] of Object.entries(themeTokens(palette, accent))) {
     root.style.setProperty(`--${name}`, value);
   }
+  root.dataset.toolStyle = prefs.toolStyle;
   root.style.setProperty("--chat-width", `${prefs.chatWidth}rem`);
 }
 

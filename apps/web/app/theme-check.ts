@@ -8,6 +8,8 @@ type Tokens = Record<TokenName, string>;
 
 const SURFACES: readonly TokenName[] = ["bg", "surface", "surface-2", "raised", "control"];
 const SEGMENTS: readonly TokenName[] = ["seg-system", "seg-tools", "seg-messages", "seg-reserve"];
+/** A finished tool call's background when it is filled; its text and controls sit on it. */
+const TINTS: readonly TokenName[] = ["success-tint", "danger-tint"];
 
 interface ContrastRule {
   fg: TokenName;
@@ -22,7 +24,12 @@ const CONTRAST_RULES: readonly ContrastRule[] = [
   { fg: "fg-muted", on: SURFACES, min: 4.5 },
   { fg: "danger", on: SURFACES, min: 4.5 },
   { fg: "success", on: SURFACES, min: 4.5 },
-  { fg: "accent", on: SURFACES, min: 3 },
+  { fg: "fg", on: TINTS, min: 7 },
+  { fg: "fg-muted", on: TINTS, min: 4.5 },
+  { fg: "success", on: ["success-tint"], min: 4.5 },
+  { fg: "danger", on: ["danger-tint"], min: 4.5 },
+  { fg: "tool", on: [...SURFACES, ...TINTS], min: 4.5 },
+  { fg: "accent", on: [...SURFACES, ...TINTS], min: 3 },
   { fg: "on-accent", on: ["accent"], min: 4.5 },
   { fg: "line-strong", on: ["bg", "surface", "raised"], min: 3 },
   ...SEGMENTS.map((fg): ContrastRule => ({ fg, on: ["surface", "surface-2"], min: 3 })),
@@ -39,8 +46,8 @@ const MIN_ACCENT_DANGER_DISTANCE = 0.12;
 
 const HEX = /^#[0-9a-f]{6}$/i;
 const HEX_TOKENS: readonly TokenName[] = [
-  "bg", "surface", "surface-2", "raised", "control", "fg", "fg-muted", "danger", "success", "line",
-  "line-strong", "accent", "on-accent", ...SEGMENTS,
+  "bg", "surface", "surface-2", "raised", "control", "fg", "fg-muted", "danger", "success", "tool",
+  "line", "line-strong", "accent", "on-accent", ...SEGMENTS, ...TINTS,
 ];
 
 function linear(hex: string, at: number): number {
