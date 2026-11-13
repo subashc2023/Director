@@ -240,6 +240,7 @@ mod tests {
     fn call(prompt: u32, cached: Option<u32>, written: Option<u32>, output: u32) -> Completion {
         Completion {
             text: None,
+            thinking: None,
             tool_calls: vec![],
             native: None,
             model: "m".into(),

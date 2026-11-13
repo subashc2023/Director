@@ -4,4 +4,10 @@ export type NewChatMessage = {
 /**
  * 1 to 20,000 characters, not blank. Stored as written.
  */
-text: string, };
+text: string, 
+/**
+ * Store it as a new version of this user message (an edit, or a retry with the same text)
+ * instead of after the last entry: the conversation continues from it on a new branch, and
+ * the message's other versions keep theirs.
+ */
+version_of: number | null, };

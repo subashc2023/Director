@@ -322,7 +322,12 @@ enum WireBlock {
         name: String,
         input: Value,
     },
-    /// Thinking, and any block type added later: kept in `native`, not read.
+    /// Empty when the model's thinking display is omitted (Claude 5.5's default).
+    Thinking {
+        #[serde(default)]
+        thinking: String,
+    },
+    /// Redacted thinking, and any block type added later: kept in `native`, not read.
     #[serde(other)]
     Other,
 }
@@ -332,10 +337,14 @@ fn parse_message(body: &[u8], requested_model: &str) -> Result<Completion, ChatE
     let message: WireMessage =
         serde_json::from_slice(body).map_err(|err| bad(format!("not a message: {err}")))?;
     let mut text = String::new();
+    let mut thoughts: Vec<String> = Vec::new();
     let mut tool_calls: Vec<ToolCall> = Vec::new();
     for block in &message.content {
         match WireBlock::deserialize(block).map_err(|err| bad(format!("a content block: {err}")))? {
             WireBlock::Text { text: part } => text.push_str(&part),
+            WireBlock::Thinking { thinking } if !thinking.trim().is_empty() => {
+                thoughts.push(thinking);
+            }
             WireBlock::ToolUse { id, name, input } => {
                 if id.is_empty() || name.is_empty() {
                     return Err(bad("a tool call has no id or no name".to_owned()));
@@ -349,7 +358,7 @@ fn parse_message(body: &[u8], requested_model: &str) -> Result<Completion, ChatE
                     arguments: input.to_string(),
                 });
             }
-            WireBlock::Other => {}
+            WireBlock::Thinking { .. } | WireBlock::Other => {}
         }
     }
     let finish_reason = match message.stop_reason.as_deref() {
@@ -372,6 +381,7 @@ fn parse_message(body: &[u8], requested_model: &str) -> Result<Completion, ChatE
     });
     Ok(Completion {
         text: Some(text).filter(|text| !text.trim().is_empty()),
+        thinking: Some(thoughts.join("\n\n")).filter(|thinking| !thinking.is_empty()),
         tool_calls,
         native: Some(Native::Anthropic(message.content)),
         model: message.model.unwrap_or_else(|| requested_model.to_owned()),
@@ -639,6 +649,7 @@ mod tests {
         let fake = FakeEndpoint::start(vec![reply(content.clone(), "tool_use")]).await;
         let got = call(&fake, &[Message::User("hi".into())]).await.unwrap();
         assert_eq!(got.text.as_deref(), Some("Checking now."));
+        assert_eq!(got.thinking.as_deref(), Some("let me look"));
         assert_eq!(
             got.tool_calls,
             [ToolCall {
@@ -663,6 +674,18 @@ mod tests {
                 got.cache_write_tokens
             ),
             (Some(7), Some(3_000), Some(200))
+        );
+    }
+
+    #[tokio::test]
+    async fn omitted_thinking_is_no_thinking_but_its_block_is_kept() {
+        let content = json!([thinking(""), { "type": "text", "text": "hi" }]);
+        let fake = FakeEndpoint::start(vec![reply(content.clone(), "end_turn")]).await;
+        let got = call(&fake, &[Message::User("hi".into())]).await.unwrap();
+        assert_eq!(got.thinking, None);
+        assert_eq!(
+            got.native,
+            Some(Native::Anthropic(content.as_array().unwrap().clone()))
         );
     }
 

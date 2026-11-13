@@ -199,7 +199,7 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
         void navigate(`/chat/${reply.session.id}`);
         return;
       }
-      const input: NewChatMessage = { text };
+      const input: NewChatMessage = { text, version_of: null };
       const entry = await api<ChatEntry>(`/sessions/${session.id}/messages`, json("POST", input));
       setEntries((current) => append(current, [entry]));
       setText("");

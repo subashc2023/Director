@@ -139,6 +139,10 @@ pub enum FinishReason {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Completion {
     pub text: Option<String>,
+    /// The reasoning text the reply came with, when the provider returned any: OpenRouter's and
+    /// Ollama's `reasoning`, Claude's thinking blocks. Shown and copied, never sent back (the
+    /// provider's own form of it is in `native`).
+    pub thinking: Option<String>,
     /// Ids are non-empty and unique within the reply.
     pub tool_calls: Vec<ToolCall>,
     pub native: Option<Native>,
@@ -466,6 +470,8 @@ struct WireChoice {
 #[derive(Deserialize)]
 struct WireMessage {
     content: Option<String>,
+    /// Plain-text reasoning (OpenRouter, Ollama).
+    reasoning: Option<String>,
     tool_calls: Option<Vec<WireToolCall>>,
     reasoning_details: Option<Vec<Value>>,
 }
@@ -580,6 +586,7 @@ fn parse_completion(
         .and_then(|u| u.prompt_tokens_details.as_ref());
     Ok(Completion {
         text: message.content.filter(|text| !text.trim().is_empty()),
+        thinking: message.reasoning.filter(|text| !text.trim().is_empty()),
         tool_calls,
         // Only OpenRouter's are read back (see `Message::to_json`).
         native: match dialect {
@@ -1010,8 +1017,49 @@ mod tests {
             (Some(12), Some(3))
         );
         assert_eq!(got.finish_reason, FinishReason::Stop);
+        assert_eq!(got.thinking, None);
         // No tools: the request carries no `tools` key at all.
         assert!(fake.seen()[0].body.get("tools").is_none());
+    }
+
+    #[tokio::test]
+    async fn reasoning_text_is_the_thinking_in_every_dialect() {
+        let reply = |reasoning: Value| {
+            answer(json!({ "role": "assistant", "content": "ok", "reasoning": reasoning }))
+        };
+        let fake = FakeEndpoint::start(vec![
+            reply(json!("Let me count.")),
+            reply(json!("  \n")),
+            reply(Value::Null),
+            reply(json!("Ollama thinks too.")),
+        ])
+        .await;
+        let mut client = TestClient::new(&fake);
+        let mut thoughts = Vec::new();
+        for dialect in [
+            Dialect::OpenRouter,
+            Dialect::OpenRouter,
+            Dialect::OpenRouter,
+            Dialect::Ollama,
+        ] {
+            client.dialect = dialect;
+            thoughts.push(
+                client
+                    .complete("m", &user("x"), &[])
+                    .await
+                    .unwrap()
+                    .thinking,
+            );
+        }
+        assert_eq!(
+            thoughts,
+            [
+                Some("Let me count.".to_owned()),
+                None,
+                None,
+                Some("Ollama thinks too.".to_owned())
+            ]
+        );
     }
 
     #[tokio::test]

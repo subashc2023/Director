@@ -60,6 +60,14 @@ features:
       that call. Deny answers it and ends the turn. A new message instead answers it "not run".
   - **Turns.** A turn runs as a background task that appends every step to `chat_entries` as it
     happens, and the UI polls for new entries. One turn runs per session, at most four at once.
+  - **Versions and branches.** A session's entries form a tree (`parent_id`). Editing or retrying
+    a user message stores a new version of it (`version_of`), which follows the same entry, and
+    the turn continues from there. The session's `head_id` is the newest entry of the branch on
+    screen, and everything that reads "the transcript" (the page, the model's history window,
+    repairs, the context) reads the path from the head back. `POST /api/sessions/:id/branch`
+    moves the head to another version's newest entry. Spend counts every branch.
+  - **Thinking.** A reply's reasoning text, when the provider returns one, is stored and shown
+    with it; it is never sent back as text (the provider's own form is, see above).
   - **Context.** `GET /api/sessions/:id/context` returns three things:
     - the session's spend;
     - the context window, split into system prompt, tool definitions and messages. The total is

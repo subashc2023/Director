@@ -210,6 +210,43 @@ const MIGRATIONS: &[&str] = &[
     // array. Every earlier assistant entry came from OpenRouter.
     "ALTER TABLE chat_entries ADD COLUMN provider TEXT;
     UPDATE chat_entries SET provider = 'openrouter' WHERE kind = 'assistant';",
+    // 10: a session's transcript is a tree, so a user message can have versions (edits and
+    // retries), each with its own branch. `parent_id` is the entry before this one in its
+    // branch (NULL for a first message); `head_id` is the newest entry of the branch on screen,
+    // and the transcript is the path from it back to the root. The trigger makes every new entry
+    // the head. Every earlier session is one branch.
+    // `thinking`: the reasoning text a reply came with, when the provider returned any. Earlier
+    // replies get theirs from their stored native content.
+    "ALTER TABLE chat_entries ADD COLUMN parent_id INTEGER REFERENCES chat_entries(id);
+    ALTER TABLE chat_entries ADD COLUMN thinking TEXT;
+    ALTER TABLE chat_sessions ADD COLUMN head_id INTEGER REFERENCES chat_entries(id);
+    UPDATE chat_entries SET parent_id = (
+        SELECT MAX(p.id) FROM chat_entries p
+        WHERE p.session_id = chat_entries.session_id AND p.id < chat_entries.id
+    );
+    UPDATE chat_sessions SET head_id = (
+        SELECT MAX(id) FROM chat_entries WHERE session_id = chat_sessions.id
+    );
+    UPDATE chat_entries SET thinking = (
+        SELECT NULLIF(group_concat(CASE
+                WHEN chat_entries.provider = 'openrouter'
+                     AND json_extract(d.value, '$.type') = 'reasoning.text'
+                    THEN NULLIF(json_extract(d.value, '$.text'), '')
+                WHEN chat_entries.provider = 'openrouter'
+                     AND json_extract(d.value, '$.type') = 'reasoning.summary'
+                    THEN NULLIF(json_extract(d.value, '$.summary'), '')
+                WHEN chat_entries.provider = 'anthropic'
+                     AND json_extract(d.value, '$.type') = 'thinking'
+                    THEN NULLIF(json_extract(d.value, '$.thinking'), '')
+            END, char(10) || char(10)), '')
+        FROM json_each(chat_entries.reasoning_details) AS d
+    )
+    WHERE kind = 'assistant' AND reasoning_details IS NOT NULL;
+    CREATE INDEX chat_entries_by_parent ON chat_entries(session_id, parent_id);
+    CREATE TRIGGER chat_entries_become_head AFTER INSERT ON chat_entries
+    BEGIN
+        UPDATE chat_sessions SET head_id = NEW.id WHERE id = NEW.session_id;
+    END;",
 ];
 
 /// The schema version this build writes: the number of migrations.
@@ -641,6 +678,75 @@ mod tests {
         assert_eq!(
             query::<i64>(&db, "SELECT user_version FROM pragma_user_version"),
             [SCHEMA_VERSION]
+        );
+    }
+
+    #[test]
+    fn migration_10_makes_each_session_one_branch_and_keeps_its_thinking() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("director.db");
+        let conn = Connection::open(&path).unwrap();
+        for sql in &MIGRATIONS[..9] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 9).unwrap();
+        conn.execute_batch(
+            r#"INSERT INTO chat_sessions (title, model) VALUES ('a', 'x/y'), ('b', 'x/y'),
+                                                               ('empty', 'x/y');
+             INSERT INTO chat_entries (session_id, kind, text) VALUES (1, 'user', 'a1');
+             INSERT INTO chat_entries (session_id, kind, text) VALUES (2, 'user', 'b1');
+             INSERT INTO chat_entries (session_id, kind, model, tool_calls, reasoning_details,
+                                       provider)
+                 VALUES (1, 'assistant', 'x/y', '[]',
+                         '[{"type":"reasoning.text","text":"first"},
+                           {"type":"reasoning.encrypted","data":"secret"},
+                           {"type":"reasoning.summary","summary":"second"}]', 'openrouter');
+             INSERT INTO chat_entries (session_id, kind, model, tool_calls, reasoning_details,
+                                       provider)
+                 VALUES (2, 'assistant', 'x/y', '[]',
+                         '[{"type":"reasoning.encrypted","data":"only"}]', 'openrouter');
+             INSERT INTO chat_entries (session_id, kind, text) VALUES (1, 'notice', 'n');"#,
+        )
+        .unwrap();
+        drop(conn);
+
+        let db = Db::open(&path).unwrap();
+
+        // Entries 1, 3, 5 are session a's; 2 and 4 are b's.
+        assert_eq!(
+            query::<String>(
+                &db,
+                "SELECT id || '<' || COALESCE(parent_id, '-') FROM chat_entries ORDER BY id"
+            ),
+            ["1<-", "2<-", "3<1", "4<2", "5<3"]
+        );
+        assert_eq!(
+            query::<String>(
+                &db,
+                "SELECT title || ':' || COALESCE(head_id, '-') FROM chat_sessions ORDER BY id"
+            ),
+            ["a:5", "b:4", "empty:-"]
+        );
+        assert_eq!(
+            query::<String>(
+                &db,
+                "SELECT COALESCE(thinking, 'null') FROM chat_entries WHERE kind = 'assistant'
+                 ORDER BY id"
+            ),
+            ["first\n\nsecond", "null"]
+        );
+        // A new entry becomes its session's head.
+        db.0.lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO chat_entries (session_id, kind, text, parent_id)
+                 VALUES (2, 'user', 'b2', 4)",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            query::<i64>(&db, "SELECT head_id FROM chat_sessions WHERE id = 2"),
+            [6]
         );
     }
 

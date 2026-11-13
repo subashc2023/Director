@@ -9,7 +9,17 @@ export type ChatEntry = { "kind": "user", id: number, text: string,
 /**
  * UTC, RFC 3339 with milliseconds, like every timestamp in the API.
  */
-created_at: string, } | { "kind": "assistant", id: number, text: string | null, tool_calls: Array<ToolCall>, 
+created_at: string, 
+/**
+ * The ids of this message's versions (it, its edits and its retries: the user entries
+ * that follow the same entry), oldest first. More than one: `POST
+ * /api/sessions/:id/branch` switches between them.
+ */
+versions: Array<number>, } | { "kind": "assistant", id: number, text: string | null, 
+/**
+ * The reasoning the reply came with, when the provider returned any (many don't).
+ */
+thinking: string | null, tool_calls: Array<ToolCall>, 
 /**
  * The model that answered, as the endpoint reported it.
  */

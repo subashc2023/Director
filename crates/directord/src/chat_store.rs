@@ -1,6 +1,12 @@
 //! The Director's persisted transcript: one SQLite table, `chat_entries`, one row per entry.
-//! This module owns the schema's meaning (see migration 2 in `db.rs`), what the model is shown
-//! of it, and how an interrupted turn is repaired.
+//! This module owns the schema's meaning (see migrations 2 and 10 in `db.rs`), what the model is
+//! shown of it, and how an interrupted turn is repaired.
+//!
+//! A session's entries form a tree: a user message can have versions (edits and retries), each
+//! the start of its own branch. The session's `head_id` is the newest entry of the branch on
+//! screen, and "the transcript" everywhere below is the path from the head back to the first
+//! message (`PATH`). Every new entry continues the head, or, for a new version, forks at the
+//! versioned message's parent; a trigger makes it the new head.
 
 use std::error::Error;
 
@@ -29,12 +35,18 @@ pub enum ChatEntry {
         text: String,
         /// UTC, RFC 3339 with milliseconds, like every timestamp in the API.
         created_at: String,
+        /// The ids of this message's versions (it, its edits and its retries: the user entries
+        /// that follow the same entry), oldest first. More than one: `POST
+        /// /api/sessions/:id/branch` switches between them.
+        versions: Vec<i64>,
     },
     /// One model reply: text, tool calls, or both. Both empty when the model said nothing; the
     /// entry then exists only to record what the call cost.
     Assistant {
         id: i64,
         text: Option<String>,
+        /// The reasoning the reply came with, when the provider returned any (many don't).
+        thinking: Option<String>,
         tool_calls: Vec<ToolCall>,
         /// The model that answered, as the endpoint reported it.
         model: String,
@@ -62,10 +74,26 @@ pub enum ChatEntry {
     },
 }
 
-/// The columns `entry_from_row` reads. `reasoning_details` is deliberately absent: the UI
-/// doesn't need it.
-const ENTRY_COLUMNS: &str = "id, kind, text, tool_calls, tool_call_id, tool_name, is_error, \
-                             model, cost_nanos, prompt_tokens, completion_tokens, created_at";
+/// The columns `entry_from_row` reads, from `chat_entries` unaliased. `reasoning_details` is
+/// deliberately absent: the UI doesn't need it. `versions` is a user entry's siblings of its kind,
+/// as a JSON array.
+const ENTRY_COLUMNS: &str = "id, kind, text, thinking, tool_calls, tool_call_id, tool_name, \
+    is_error, model, cost_nanos, prompt_tokens, completion_tokens, created_at, \
+    CASE WHEN kind = 'user' THEN (
+        SELECT json_group_array(v.id ORDER BY v.id) FROM chat_entries v
+        WHERE v.session_id = chat_entries.session_id AND v.kind = 'user'
+          AND v.parent_id IS chat_entries.parent_id
+    ) END AS versions";
+
+/// The session's transcript, as a CTE named `path` over `?1` (the session id): the ids from its
+/// head back to its first entry. An entry's id is always above its parent's, so ordering by id
+/// orders the path.
+pub(crate) const PATH: &str = "WITH RECURSIVE path(id) AS (
+        SELECT head_id FROM chat_sessions WHERE id = ?1 AND head_id IS NOT NULL
+        UNION ALL
+        SELECT e.parent_id FROM chat_entries e JOIN path ON e.id = path.id
+        WHERE e.parent_id IS NOT NULL
+    )";
 
 fn entry_from_row(row: &Row) -> rusqlite::Result<ChatEntry> {
     let id: i64 = row.get("id")?;
@@ -73,17 +101,23 @@ fn entry_from_row(row: &Row) -> rusqlite::Result<ChatEntry> {
     let kind: String = row.get("kind")?;
     // The table's CHECK constraints guarantee the columns each kind needs are not NULL.
     match kind.as_str() {
-        "user" => Ok(ChatEntry::User {
-            id,
-            text: row.get("text")?,
-            created_at,
-        }),
+        "user" => {
+            let versions: String = row.get("versions")?;
+            Ok(ChatEntry::User {
+                id,
+                text: row.get("text")?,
+                created_at,
+                versions: serde_json::from_str(&versions)
+                    .map_err(|err| corrupt("versions", err))?,
+            })
+        }
         "assistant" => {
             let tool_calls: String = row.get("tool_calls")?;
             let cost: Option<i64> = row.get("cost_nanos")?;
             Ok(ChatEntry::Assistant {
                 id,
                 text: row.get("text")?,
+                thinking: row.get("thinking")?,
                 tool_calls: parse_tool_calls(&tool_calls)?,
                 model: row.get("model")?,
                 cost: cost
@@ -127,22 +161,70 @@ fn parse_tool_calls(json: &str) -> rusqlite::Result<Vec<ToolCall>> {
 }
 
 // Every function below works on one session's entries: `session` is a `chat_sessions.id` that
-// the caller has already checked belongs to the signed-in user.
+// the caller has already checked belongs to the signed-in user. Each insert's parent is the
+// session's head (`HEAD`), except a new version's.
 
-pub fn insert_user(conn: &Connection, session: i64, text: &str) -> rusqlite::Result<ChatEntry> {
-    conn.query_row(
+/// The session's head, as SQL over `?1` (the session id): the parent of an entry that continues
+/// the transcript.
+const HEAD: &str = "(SELECT head_id FROM chat_sessions WHERE id = ?1)";
+
+/// Stores a user message at the end of the transcript, or, with `version_of` (a user entry of
+/// the session: check it with `is_user_entry`), as a new version of that message: it follows the
+/// same entry, so the transcript continues from it on a branch of its own.
+pub fn insert_user(
+    conn: &Connection,
+    session: i64,
+    text: &str,
+    version_of: Option<i64>,
+) -> rusqlite::Result<ChatEntry> {
+    conn.execute(
         &format!(
-            "INSERT INTO chat_entries (session_id, kind, text) VALUES (?1, 'user', ?2)
-             RETURNING {ENTRY_COLUMNS}"
+            "INSERT INTO chat_entries (session_id, kind, text, parent_id)
+             VALUES (?1, 'user', ?2, CASE WHEN ?3 IS NULL THEN {HEAD}
+                                          ELSE (SELECT parent_id FROM chat_entries WHERE id = ?3)
+                                     END)"
         ),
-        params![session, text],
+        params![session, text, version_of],
+    )?;
+    conn.query_row(
+        &format!("SELECT {ENTRY_COLUMNS} FROM chat_entries WHERE id = ?1"),
+        [conn.last_insert_rowid()],
         entry_from_row,
     )
 }
 
+/// Whether `id` is a user message of the session, on any branch.
+pub fn is_user_entry(conn: &Connection, session: i64, id: i64) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM chat_entries
+                        WHERE id = ?2 AND session_id = ?1 AND kind = 'user')",
+        params![session, id],
+        |row| row.get(0),
+    )
+}
+
+/// Puts the branch through `entry` (an entry of the session) on screen: the head moves to the
+/// newest entry at or below it, the last one written on that branch.
+pub fn show_branch(conn: &Connection, session: i64, entry: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        "WITH RECURSIVE below(id) AS (
+             SELECT ?2
+             UNION ALL
+             SELECT e.id FROM chat_entries e JOIN below ON e.parent_id = below.id
+             WHERE e.session_id = ?1
+         )
+         UPDATE chat_sessions SET head_id = (SELECT MAX(id) FROM below) WHERE id = ?1",
+        params![session, entry],
+    )?;
+    Ok(())
+}
+
 pub fn insert_notice(conn: &Connection, session: i64, text: &str) -> rusqlite::Result<()> {
     conn.execute(
-        "INSERT INTO chat_entries (session_id, kind, text) VALUES (?1, 'notice', ?2)",
+        &format!(
+            "INSERT INTO chat_entries (session_id, kind, text, parent_id)
+             VALUES (?1, 'notice', ?2, {HEAD})"
+        ),
         params![session, text],
     )?;
     Ok(())
@@ -164,10 +246,13 @@ pub fn insert_assistant(
         serde_json::to_string(values).expect("JSON values always serialize")
     });
     conn.execute(
-        "INSERT INTO chat_entries
-             (session_id, kind, text, tool_calls, reasoning_details, model, cost_nanos,
-              prompt_tokens, completion_tokens, cached_tokens, cache_write_tokens, provider)
-         VALUES (?1, 'assistant', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        &format!(
+            "INSERT INTO chat_entries
+                 (session_id, kind, text, tool_calls, reasoning_details, model, cost_nanos,
+                  prompt_tokens, completion_tokens, cached_tokens, cache_write_tokens, provider,
+                  thinking, parent_id)
+             VALUES (?1, 'assistant', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, {HEAD})"
+        ),
         params![
             session,
             completion.text,
@@ -180,6 +265,7 @@ pub fn insert_assistant(
             completion.cached_tokens,
             completion.cache_write_tokens,
             provider,
+            completion.thinking,
         ],
     )?;
     Ok(())
@@ -200,8 +286,11 @@ pub fn insert_tool_result(
     outcome: &Outcome,
 ) -> rusqlite::Result<()> {
     conn.execute(
-        "INSERT INTO chat_entries (session_id, kind, text, tool_call_id, tool_name, is_error)
-         VALUES (?1, 'tool_result', ?2, ?3, ?4, ?5)",
+        &format!(
+            "INSERT INTO chat_entries
+                 (session_id, kind, text, tool_call_id, tool_name, is_error, parent_id)
+             VALUES (?1, 'tool_result', ?2, ?3, ?4, ?5, {HEAD})"
+        ),
         params![
             session,
             outcome.output,
@@ -213,8 +302,8 @@ pub fn insert_tool_result(
     Ok(())
 }
 
-/// Entries with `id > after`, oldest first, at most `PAGE_LIMIT`. Without `after`, the newest
-/// `PAGE_LIMIT`, still oldest first.
+/// The transcript's entries with `id > after`, oldest first, at most `PAGE_LIMIT`. Without
+/// `after`, the newest `PAGE_LIMIT`, still oldest first.
 pub fn entries(
     conn: &Connection,
     session: i64,
@@ -224,15 +313,15 @@ pub fn entries(
     match after {
         Some(after) => conn
             .prepare_cached(&format!(
-                "SELECT {ENTRY_COLUMNS} FROM chat_entries
-                 WHERE session_id = ?1 AND id > ?2 ORDER BY id LIMIT ?3"
+                "{PATH} SELECT {ENTRY_COLUMNS} FROM chat_entries
+                 WHERE id IN path AND id > ?2 ORDER BY id LIMIT ?3"
             ))?
             .query_map(params![session, after, limit], entry_from_row)?
             .collect(),
         None => conn
             .prepare_cached(&format!(
-                "SELECT * FROM (SELECT {ENTRY_COLUMNS} FROM chat_entries
-                                WHERE session_id = ?1 ORDER BY id DESC LIMIT ?2)
+                "{PATH} SELECT * FROM (SELECT {ENTRY_COLUMNS} FROM chat_entries
+                                       WHERE id IN path ORDER BY id DESC LIMIT ?2)
                  ORDER BY id"
             ))?
             .query_map(params![session, limit], entry_from_row)?
@@ -240,18 +329,21 @@ pub fn entries(
     }
 }
 
-/// The tool calls of the session's newest assistant entry that has any, and that have no result
-/// yet, oldest first, each with its position in that reply. Each turn answers its calls before
-/// the next starts, so no older entry can be missing results.
+/// The tool calls of the transcript's newest assistant entry that has any, and that have no
+/// result yet, oldest first, each with its position in that reply. Each turn answers its calls
+/// before the next starts, so no older entry can be missing results. (Another branch can end in
+/// unanswered calls; they are repaired if that branch is continued.)
 pub fn unanswered_calls(
     conn: &Connection,
     session: i64,
 ) -> rusqlite::Result<Vec<(usize, ToolCall)>> {
     let newest_with_calls: Option<(i64, String)> = conn
         .query_row(
-            "SELECT id, tool_calls FROM chat_entries
-             WHERE session_id = ?1 AND kind = 'assistant' AND tool_calls <> '[]'
-             ORDER BY id DESC LIMIT 1",
+            &format!(
+                "{PATH} SELECT id, tool_calls FROM chat_entries
+                 WHERE id IN path AND kind = 'assistant' AND tool_calls <> '[]'
+                 ORDER BY id DESC LIMIT 1"
+            ),
             [session],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -260,10 +352,10 @@ pub fn unanswered_calls(
         return Ok(Vec::new());
     };
     let answered: Vec<String> = conn
-        .prepare_cached(
-            "SELECT tool_call_id FROM chat_entries
-             WHERE session_id = ?1 AND kind = 'tool_result' AND id > ?2",
-        )?
+        .prepare_cached(&format!(
+            "{PATH} SELECT tool_call_id FROM chat_entries
+             WHERE id IN path AND kind = 'tool_result' AND id > ?2"
+        ))?
         .query_map(params![session, assistant_id], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     Ok(parse_tool_calls(&calls_json)?
@@ -302,7 +394,7 @@ pub fn repair(conn: &Connection, session: i64) -> rusqlite::Result<()> {
 
     let newest_kind: Option<String> = conn
         .query_row(
-            "SELECT kind FROM chat_entries WHERE session_id = ?1 ORDER BY id DESC LIMIT 1",
+            &format!("SELECT kind FROM chat_entries WHERE id = {HEAD}"),
             [session],
             |row| row.get(0),
         )
@@ -372,8 +464,8 @@ fn window_start_id(
     budget: usize,
 ) -> rusqlite::Result<Option<i64>> {
     let mut sizes = conn.prepare_cached(&format!(
-        "SELECT id, kind = 'user', {ENTRY_CHARS}
-         FROM chat_entries WHERE session_id = ?1 AND kind <> 'notice' ORDER BY id DESC"
+        "{PATH} SELECT id, kind = 'user', {ENTRY_CHARS}
+         FROM chat_entries WHERE id IN path AND kind <> 'notice' ORDER BY id DESC"
     ))?;
     let items = sizes.query_map([session], |row| {
         Ok(WindowItem {
@@ -393,8 +485,8 @@ pub fn window_chars(conn: &Connection, session: i64, budget: usize) -> rusqlite:
     };
     let chars: i64 = conn.query_row(
         &format!(
-            "SELECT COALESCE(SUM({ENTRY_CHARS}), 0) FROM chat_entries
-             WHERE session_id = ?1 AND id >= ?2 AND kind <> 'notice'"
+            "{PATH} SELECT COALESCE(SUM({ENTRY_CHARS}), 0) FROM chat_entries
+             WHERE id IN path AND id >= ?2 AND kind <> 'notice'"
         ),
         params![session, start],
         |row| row.get(0),
@@ -414,10 +506,10 @@ pub fn history(
         return Ok((date, Vec::new()));
     };
 
-    let mut rows = conn.prepare_cached(
-        "SELECT kind, text, tool_calls, reasoning_details, tool_call_id, provider
-         FROM chat_entries WHERE session_id = ?1 AND id >= ?2 AND kind <> 'notice' ORDER BY id",
-    )?;
+    let mut rows = conn.prepare_cached(&format!(
+        "{PATH} SELECT kind, text, tool_calls, reasoning_details, tool_call_id, provider
+         FROM chat_entries WHERE id IN path AND id >= ?2 AND kind <> 'notice' ORDER BY id"
+    ))?;
     let mut messages = Vec::new();
     for message in rows.query_map(params![session, start], message_from_row)? {
         messages.extend(message?);
@@ -573,6 +665,7 @@ mod tests {
     fn reply(text: Option<&str>, calls: Vec<ToolCall>) -> Completion {
         Completion {
             text: text.map(Into::into),
+            thinking: None,
             tool_calls: calls,
             native: Some(Native::OpenRouter(vec![
                 json!({ "type": "reasoning.text", "text": "t" }),
@@ -603,7 +696,7 @@ mod tests {
     async fn assistant_cost_and_tokens_round_trip_as_nanodollars() {
         let db = open().await;
         db.call(|conn| {
-            insert_user(conn, S, "hi")?;
+            insert_user(conn, S, "hi", None)?;
             insert_assistant(conn, S, "openrouter", &reply(Some("hello"), vec![]))
         })
         .await
@@ -666,7 +759,7 @@ mod tests {
     async fn history_skips_notices_and_empty_replies_and_keeps_reasoning() {
         let db = open().await;
         db.call(|conn| {
-            insert_user(conn, S, "hi")?;
+            insert_user(conn, S, "hi", None)?;
             insert_notice(conn, S, "boo")?;
             insert_assistant(conn, S, "openrouter", &reply(None, vec![]))?; // said nothing, called nothing
             insert_assistant(conn, S, "openrouter", &reply(None, vec![call("c1")]))?;
@@ -701,6 +794,154 @@ mod tests {
         );
     }
 
+    /// The ids of the transcript on screen, and each user entry's id and versions.
+    type Shown = (Vec<i64>, Vec<(i64, Vec<i64>)>);
+
+    fn shown(conn: &Connection) -> rusqlite::Result<Shown> {
+        let entries = entries(conn, S, None)?;
+        let ids = entries.iter().map(entry_id).collect();
+        let versions = entries
+            .into_iter()
+            .filter_map(|entry| match entry {
+                ChatEntry::User { id, versions, .. } => Some((id, versions)),
+                _ => None,
+            })
+            .collect();
+        Ok((ids, versions))
+    }
+
+    fn entry_id(entry: &ChatEntry) -> i64 {
+        match entry {
+            ChatEntry::User { id, .. }
+            | ChatEntry::Assistant { id, .. }
+            | ChatEntry::ToolResult { id, .. }
+            | ChatEntry::Notice { id, .. } => *id,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_version_forks_where_its_message_did_and_the_transcript_follows_the_head() {
+        let db = open().await;
+        db.call(|conn| {
+            insert_user(conn, S, "q1", None)?; // 1
+            insert_assistant(conn, S, "openrouter", &reply(Some("a1"), vec![]))?; // 2
+            insert_user(conn, S, "q2", None)?; // 3
+            insert_assistant(conn, S, "openrouter", &reply(Some("a2"), vec![]))?; // 4
+            assert_eq!(
+                shown(conn)?,
+                (vec![1, 2, 3, 4], vec![(1, vec![1]), (3, vec![3])])
+            );
+
+            // An edit of q2 follows a1, as q2 did, and the transcript continues from it.
+            let ChatEntry::User { id, versions, .. } = insert_user(conn, S, "q2, edited", Some(3))?
+            else {
+                panic!("expected a user entry");
+            };
+            assert_eq!((id, versions), (5, vec![3, 5]));
+            insert_assistant(conn, S, "openrouter", &reply(Some("a2'"), vec![]))?; // 6
+            assert_eq!(
+                shown(conn)?,
+                (vec![1, 2, 5, 6], vec![(1, vec![1]), (5, vec![3, 5])])
+            );
+            let (_, messages) = history(conn, S, 1_000_000)?;
+            assert_eq!(messages[2], Message::User("q2, edited".into()));
+            assert_eq!(messages.len(), 4);
+
+            // Showing the first version brings back its branch, to its newest entry.
+            show_branch(conn, S, 3)?;
+            assert_eq!(shown(conn)?.0, [1, 2, 3, 4]);
+            show_branch(conn, S, 5)?;
+            assert_eq!(shown(conn)?.0, [1, 2, 5, 6]);
+
+            // A version of the first message starts a transcript of its own.
+            insert_user(conn, S, "q1, again", Some(1))?; // 7
+            assert_eq!(shown(conn)?, (vec![7], vec![(7, vec![1, 7])]));
+            // From the first message, the newest entry below it is a2'.
+            show_branch(conn, S, 1)?;
+            assert_eq!(shown(conn)?.0, [1, 2, 5, 6]);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_a_user_message_of_the_session_can_be_versioned() {
+        let db = open().await;
+        db.call(|conn| {
+            conn.execute(
+                "INSERT INTO chat_sessions (title, model) VALUES ('other', 'm')",
+                [],
+            )?;
+            insert_user(conn, S, "mine", None)?; // 1
+            insert_assistant(conn, S, "openrouter", &reply(Some("a"), vec![]))?; // 2
+            insert_user(conn, 2, "theirs", None)?; // 3
+            assert!(is_user_entry(conn, S, 1)?);
+            assert!(!is_user_entry(conn, S, 2)?, "a reply");
+            assert!(!is_user_entry(conn, S, 3)?, "another session's");
+            assert!(!is_user_entry(conn, S, 99)?);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn repair_and_unanswered_calls_see_only_the_branch_on_screen() {
+        let db = open().await;
+        db.call(|conn| {
+            insert_user(conn, S, "go", None)?; // 1
+            insert_assistant(conn, S, "openrouter", &reply(None, vec![call("c")]))?; // 2, dangling
+            insert_user(conn, S, "go, but differently", Some(1))?; // 3
+            insert_assistant(conn, S, "openrouter", &reply(Some("done"), vec![]))?; // 4
+            assert!(unanswered_calls(conn, S)?.is_empty());
+            repair(conn, S)?;
+            assert_eq!(shown(conn)?.0, [3, 4], "nothing to repair here");
+
+            show_branch(conn, S, 1)?;
+            let pending: Vec<String> = unanswered_calls(conn, S)?
+                .into_iter()
+                .map(|(_, call)| call.id)
+                .collect();
+            assert_eq!(pending, ["c"]);
+            repair(conn, S)?;
+            assert_eq!(
+                kinds(&entries(conn, S, None)?),
+                ["user", "assistant", "tool_result", "notice"]
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn thinking_is_stored_with_the_reply() {
+        let db = open().await;
+        let thought = Completion {
+            thinking: Some("Let me count.".into()),
+            ..reply(Some("three"), vec![])
+        };
+        db.call(move |conn| {
+            insert_user(conn, S, "how many?", None)?;
+            insert_assistant(conn, S, "ollama", &thought)?;
+            insert_assistant(conn, S, "ollama", &reply(Some("no thoughts"), vec![]))
+        })
+        .await
+        .unwrap();
+        let thinking: Vec<Option<String>> = db
+            .call(|conn| entries(conn, S, None))
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|entry| match entry {
+                ChatEntry::Assistant { thinking, .. } => Some(thinking),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(thinking, [Some("Let me count.".to_owned()), None]);
+    }
+
     #[tokio::test]
     async fn native_content_comes_back_as_its_providers_kind() {
         let db = open().await;
@@ -714,7 +955,7 @@ mod tests {
             with(Native::OpenRouter(content.clone())),
         );
         db.call(move |conn| {
-            insert_user(conn, S, "hi")?;
+            insert_user(conn, S, "hi", None)?;
             insert_assistant(conn, S, "anthropic", &claude)?;
             // OpenAI's API returns no native content; anything stored is never sent back.
             insert_assistant(conn, S, "openai", &openai)?;
@@ -748,7 +989,12 @@ mod tests {
         let db = open().await;
         db.call(|conn| {
             for turn in 0..3 {
-                insert_user(conn, S, &format!("question {turn} {}", "x".repeat(50)))?;
+                insert_user(
+                    conn,
+                    S,
+                    &format!("question {turn} {}", "x".repeat(50)),
+                    None,
+                )?;
                 let answer = "y".repeat(50);
                 insert_assistant(conn, S, "openrouter", &reply(Some(&answer), vec![]))?;
             }
@@ -767,7 +1013,7 @@ mod tests {
     async fn repair_answers_dangling_tool_calls_and_says_so() {
         let db = open().await;
         db.call(|conn| {
-            insert_user(conn, S, "go")?;
+            insert_user(conn, S, "go", None)?;
             insert_assistant(
                 conn,
                 S,
@@ -821,7 +1067,7 @@ mod tests {
         let db = open().await;
         db.call(|conn| {
             assert!(unanswered_calls(conn, S)?.is_empty());
-            insert_user(conn, S, "go")?;
+            insert_user(conn, S, "go", None)?;
             insert_assistant(conn, S, "openrouter", &reply(None, vec![call("old")]))?;
             insert_tool_result(conn, S, &call("old"), &Outcome::ok("ok".into()))?;
             insert_assistant(
@@ -851,7 +1097,7 @@ mod tests {
     async fn repair_of_a_waiting_session_says_the_user_didnt_approve_and_ends_the_wait() {
         let db = open().await;
         db.call(|conn| {
-            insert_user(conn, S, "go")?;
+            insert_user(conn, S, "go", None)?;
             insert_assistant(
                 conn,
                 S,
@@ -897,10 +1143,10 @@ mod tests {
         let db = open().await;
         // A finished turn, ending in a notice or an answer: nothing to repair.
         db.call(|conn| {
-            insert_user(conn, S, "q")?;
+            insert_user(conn, S, "q", None)?;
             insert_assistant(conn, S, "openrouter", &reply(Some("a"), vec![]))?;
             repair(conn, S)?;
-            insert_user(conn, S, "q2")?;
+            insert_user(conn, S, "q2", None)?;
             insert_notice(conn, S, "stopped")?;
             repair(conn, S)
         })
@@ -912,7 +1158,7 @@ mod tests {
         );
         // A user message nobody answered.
         db.call(|conn| {
-            insert_user(conn, S, "q3")?;
+            insert_user(conn, S, "q3", None)?;
             repair(conn, S)
         })
         .await
@@ -929,9 +1175,9 @@ mod tests {
                 "INSERT INTO chat_sessions (title, model) VALUES ('other', 'm')",
                 [],
             )?;
-            insert_user(conn, S, "mine")?;
+            insert_user(conn, S, "mine", None)?;
             insert_assistant(conn, S, "openrouter", &reply(None, vec![call("dangling")]))?;
-            insert_user(conn, 2, "theirs")?;
+            insert_user(conn, 2, "theirs", None)?;
             insert_assistant(conn, 2, "openrouter", &reply(Some("their answer"), vec![]))
         })
         .await
@@ -979,9 +1225,9 @@ mod tests {
                 "INSERT INTO chat_sessions (title, model) VALUES ('interrupted', 'm')",
                 [],
             )?;
-            insert_user(conn, 3, "q")?;
+            insert_user(conn, 3, "q", None)?;
             insert_assistant(conn, 3, "openrouter", &reply(Some("a"), vec![]))?;
-            insert_user(conn, 4, "unanswered")?;
+            insert_user(conn, 4, "unanswered", None)?;
             repair(conn, 3)?;
             assert_eq!(kinds(&entries(conn, 3, None)?), ["user", "assistant"]);
             repair(conn, 4)?;

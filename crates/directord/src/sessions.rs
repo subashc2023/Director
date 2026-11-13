@@ -479,13 +479,17 @@ fn calls(conn: &Connection, id: i64) -> rusqlite::Result<Vec<ModelCall>> {
     .collect()
 }
 
-/// The newest assistant entry that reported both token counts.
+/// The transcript's newest assistant entry that reported both token counts (on the branch on
+/// screen: the next call continues that one).
 fn last_call(conn: &Connection, id: i64) -> rusqlite::Result<Option<CallTokens>> {
     conn.query_row(
-        "SELECT prompt_tokens, completion_tokens FROM chat_entries
-         WHERE session_id = ?1 AND kind = 'assistant'
-           AND prompt_tokens IS NOT NULL AND completion_tokens IS NOT NULL
-         ORDER BY id DESC LIMIT 1",
+        &format!(
+            "{} SELECT prompt_tokens, completion_tokens FROM chat_entries
+             WHERE id IN path AND kind = 'assistant'
+               AND prompt_tokens IS NOT NULL AND completion_tokens IS NOT NULL
+             ORDER BY id DESC LIMIT 1",
+            chat_store::PATH
+        ),
         [id],
         |row| {
             Ok(CallTokens {
@@ -815,8 +819,9 @@ pub mod tests {
         conn.execute(
             "INSERT INTO chat_entries
                  (session_id, kind, model, tool_calls, cost_nanos, prompt_tokens, completion_tokens,
-                  provider)
-             VALUES (?1, 'assistant', 'm', '[]', ?2, ?3, ?4, 'openrouter')",
+                  provider, parent_id)
+             VALUES (?1, 'assistant', 'm', '[]', ?2, ?3, ?4, 'openrouter',
+                     (SELECT head_id FROM chat_sessions WHERE id = ?1))",
             params![session, cost, tokens.map(|t| t.0), tokens.map(|t| t.1)],
         )?;
         Ok(())
@@ -833,7 +838,7 @@ pub mod tests {
             insert_call(conn, a, Some(250), Some((200, 20)))?;
             insert_call(conn, a, None, None)?; // no cost, no tokens reported
             insert_call(conn, b, Some(9_999), Some((5, 5)))?;
-            chat_store::insert_user(conn, a, "a user entry is not a call")?;
+            chat_store::insert_user(conn, a, "a user entry is not a call", None)?;
 
             assert_eq!(
                 spend(conn, a)?,
@@ -896,7 +901,7 @@ pub mod tests {
                 insert_call(conn, a, Some(1), Some((1, 1)))?;
             }
             insert_call(conn, b, Some(1), Some((1, 1)))?;
-            chat_store::insert_user(conn, a, "not a call")?;
+            chat_store::insert_user(conn, a, "not a call", None)?;
             conn.execute(
                 "UPDATE chat_entries SET provider = 'anthropic' WHERE id = ?1",
                 [i64::from(total)],
@@ -928,7 +933,7 @@ pub mod tests {
             let ann = insert_user(conn, "ann@example.com");
             let id = create(conn, ann, "t", "x/y", &Default::default(), "openrouter")?.id;
             // 12 characters of user text and a 6-character notice that is never sent.
-            chat_store::insert_user(conn, id, "twelve chars")?;
+            chat_store::insert_user(conn, id, "twelve chars", None)?;
             chat_store::insert_notice(conn, id, "ignore")?;
 
             // 41 characters of system prompt is 11 tokens; 8 of tools is 2.
