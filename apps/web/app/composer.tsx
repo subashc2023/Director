@@ -109,13 +109,17 @@ function ConfigLine({
       </button>
       <button type="button" className="chip" onClick={() => openRight("tools")} title="Tools">
         <Wrench size={14} aria-hidden="true" />
-        {enabled === null ? "Tools" : `${enabled} ${enabled === 1 ? "tool" : "tools"}`}
+        <span className="chip-text">
+          {enabled === null ? "Tools" : `${enabled} ${enabled === 1 ? "tool" : "tools"}`}
+        </span>
       </button>
       <button type="button" className="chip" onClick={() => openRight("context")} title="Context and spend">
         <Gauge size={14} aria-hidden="true" />
-        {context.status === "ready" && usage !== null
-          ? `${usageLabel(usage)} · ${formatUsd(context.data.spend.total)}`
-          : "Context"}
+        <span className="chip-text">
+          {context.status === "ready" && usage !== null
+            ? `${usageLabel(usage)} · ${formatUsd(context.data.spend.total)}`
+            : "Context"}
+        </span>
       </button>
       {view.running && <span className="muted working">The Director is working…</span>}
       {view.running ? (

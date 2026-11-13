@@ -1027,8 +1027,6 @@ tbody th {
   align-items: center;
   gap: 8px;
   min-width: 0;
-  /* On a phone the chips and Send may not all fit: scroll the line rather than overlap them. */
-  overflow-x: auto;
 }
 
 .chip {
@@ -1046,8 +1044,11 @@ tbody th {
   border-radius: 999px;
 }
 
-/* On a narrow bar only the model's name gives way. */
-.chip:not(:first-child),
+/* On a narrow bar the chips' text gives way, down to their icons; Send always shows. */
+.chip {
+  flex: 0 1 auto;
+}
+
 .send {
   flex: none;
 }
