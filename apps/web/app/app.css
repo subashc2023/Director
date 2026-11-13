@@ -1464,9 +1464,28 @@ tbody th {
   overflow-wrap: anywhere;
 }
 
+/*
+ * The user's message: a blue bubble, or, with data-user-style="outline" on <html>, outlined in the
+ * accent. A message being edited holds a text field, so it is always outlined.
+ */
 .msg.user {
   align-self: flex-end;
   max-width: 85%;
+  color: var(--on-bubble);
+  background: var(--bubble);
+  border-color: var(--bubble);
+}
+
+/* The browser's highlight is blue too: selected text inverts instead. */
+:root:not([data-user-style="outline"]) .msg.user:not(.editing)::selection {
+  color: var(--bubble);
+  background: var(--on-bubble);
+}
+
+:root[data-user-style="outline"] .msg.user,
+.msg.user.editing {
+  color: inherit;
+  background: var(--surface);
   border-color: var(--accent);
 }
 

@@ -10,7 +10,7 @@ import type { UpdateProfile } from "./bindings/UpdateProfile";
 import type { User } from "./bindings/User";
 import { errorText } from "./load";
 import { ModelSettings } from "./model-settings";
-import { CHAT_WIDTH, setPrefs, shownMode, usePrefs, type Theme, type ToolStyle } from "./prefs";
+import { CHAT_WIDTH, setPrefs, shownMode, usePrefs, type Theme, type ToolStyle, type UserStyle } from "./prefs";
 import { ACCENTS, PALETTES, type Palette, type ThemeMode } from "./themes";
 import { formatDateTime } from "./usage";
 import { useLoad, useWorkspace } from "./workspace";
@@ -432,6 +432,11 @@ const TOOL_STYLE_OPTIONS: { id: ToolStyle; label: string }[] = [
   { id: "outline", label: "Outline only" },
 ];
 
+const USER_STYLE_OPTIONS: { id: UserStyle; label: string }[] = [
+  { id: "bubble", label: "Blue bubble" },
+  { id: "outline", label: "Accent outline" },
+];
+
 /** Settings of this device, not of the account: they live in the browser and apply at once. */
 function AppearanceSettings() {
   const prefs = usePrefs();
@@ -472,6 +477,13 @@ function AppearanceSettings() {
         options={TOOL_STYLE_OPTIONS}
         value={prefs.toolStyle}
         onChange={(toolStyle) => setPrefs({ toolStyle })}
+      />
+      <Segmented
+        legend="Your messages"
+        name="user-style"
+        options={USER_STYLE_OPTIONS}
+        value={prefs.userStyle}
+        onChange={(userStyle) => setPrefs({ userStyle })}
       />
       <div className="setting">
         <label htmlFor="chat-width">Chat width</label>

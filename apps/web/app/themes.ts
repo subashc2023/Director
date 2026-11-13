@@ -21,6 +21,8 @@ export type TokenName =
   | "success-tint"
   | "danger-tint"
   | "tool"
+  | "bubble"
+  | "on-bubble"
   | "line"
   | "line-strong"
   | "accent"
@@ -33,7 +35,7 @@ export type TokenName =
   | "backdrop";
 
 /** Tokens computed from the palette and accent rather than listed in them. */
-type Derived = "accent" | "on-accent" | "success-tint" | "danger-tint";
+type Derived = "accent" | "on-accent" | "on-bubble" | "success-tint" | "danger-tint";
 
 export interface Palette {
   id: string;
@@ -70,6 +72,7 @@ export const PALETTES: readonly Palette[] = [
       danger: "#b91c1c",
       success: "#166534",
       tool: "#6d28d9",
+      bubble: "#2563eb",
       line: "#d4d4d8",
       "line-strong": "#85858f",
       "seg-system": "#3b6fb6",
@@ -95,6 +98,7 @@ export const PALETTES: readonly Palette[] = [
       danger: "#b91c1c",
       success: "#166534",
       tool: "#6d28d9",
+      bubble: "#2563eb",
       line: "#d6d3d1",
       "line-strong": "#87827d",
       "seg-system": "#3b6fb6",
@@ -120,6 +124,7 @@ export const PALETTES: readonly Palette[] = [
       danger: "#f87171",
       success: "#4ade80",
       tool: "#c4b5fd",
+      bubble: "#2f6fe4",
       line: "#34343a",
       "line-strong": "#75757e",
       "seg-system": "#6fa8e0",
@@ -145,6 +150,7 @@ export const PALETTES: readonly Palette[] = [
       danger: "#ff7a7a",
       success: "#4ade80",
       tool: "#c4b5fd",
+      bubble: "#2f6fe4",
       line: "#28282b",
       "line-strong": "#6a6a72",
       "seg-system": "#6fa8e0",
@@ -170,6 +176,7 @@ export const PALETTES: readonly Palette[] = [
       danger: "#ff8a80",
       success: "#4ade80",
       tool: "#c4b5fd",
+      bubble: "#2f6fe4",
       line: "#2a3442",
       "line-strong": "#6b7b92",
       "seg-system": "#6fa8e0",
@@ -230,6 +237,7 @@ export function themeTokens(palette: Palette, accent: Accent): Record<TokenName,
     ...palette.colors,
     accent: fill,
     "on-accent": onAccent(fill),
+    "on-bubble": onAccent(palette.colors.bubble),
     "success-tint": mix(success, surface, TINT),
     "danger-tint": mix(danger, surface, TINT),
   };

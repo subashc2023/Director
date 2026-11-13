@@ -10,9 +10,10 @@ import {
 } from "./themes";
 
 /**
- * Per-device preferences, kept in localStorage: the theme, how tool calls show, the chat width,
- * which sidebars are open and which right-hand tab is showing. Storage can be blocked or hold
- * junk, so every read and write is guarded and falls back to the defaults.
+ * Per-device preferences, kept in localStorage: the theme, how tool calls and the user's own
+ * messages show, the chat width, which sidebars are open and which right-hand tab is showing.
+ * Storage can be blocked or hold junk, so every read and write is guarded and falls back to the
+ * defaults.
  */
 
 /** Light, dark, or whichever the device prefers. */
@@ -22,6 +23,9 @@ export type RightTab = (typeof RIGHT_TABS)[number];
 /** How a finished tool call shows whether it worked: a green or red block, or only its border. */
 export const TOOL_STYLES = ["fill", "outline"] as const;
 export type ToolStyle = (typeof TOOL_STYLES)[number];
+/** How the user's own messages show: a blue bubble, or outlined in the accent. */
+export const USER_STYLES = ["bubble", "outline"] as const;
+export type UserStyle = (typeof USER_STYLES)[number];
 
 export interface Prefs {
   theme: Theme;
@@ -30,6 +34,7 @@ export interface Prefs {
   darkPalette: string;
   accent: string;
   toolStyle: ToolStyle;
+  userStyle: UserStyle;
   /** In rem. */
   chatWidth: number;
   leftOpen: boolean;
@@ -45,6 +50,7 @@ const DEFAULTS: Prefs = {
   darkPalette: DEFAULT_DARK,
   accent: DEFAULT_ACCENT,
   toolStyle: "fill",
+  userStyle: "bubble",
   chatWidth: 48,
   leftOpen: true,
   rightOpen: false,
@@ -72,6 +78,10 @@ function isToolStyle(value: unknown): value is ToolStyle {
   return TOOL_STYLES.some((style) => style === value);
 }
 
+function isUserStyle(value: unknown): value is UserStyle {
+  return USER_STYLES.some((style) => style === value);
+}
+
 function isPalette(mode: ThemeMode, value: unknown): value is string {
   return PALETTES.some((palette) => palette.mode === mode && palette.id === value);
 }
@@ -89,13 +99,15 @@ function parse(text: string | null): Prefs {
     // Corrupt JSON: use the defaults.
   }
   const stored: Record<string, unknown> = typeof raw === "object" && raw !== null ? { ...raw } : {};
-  const { theme, lightPalette, darkPalette, accent, toolStyle, chatWidth, leftOpen, rightOpen, rightTab } = stored;
+  const { theme, lightPalette, darkPalette, accent, toolStyle, userStyle, chatWidth, leftOpen, rightOpen, rightTab } =
+    stored;
   return {
     theme: isTheme(theme) ? theme : DEFAULTS.theme,
     lightPalette: isPalette("light", lightPalette) ? lightPalette : DEFAULTS.lightPalette,
     darkPalette: isPalette("dark", darkPalette) ? darkPalette : DEFAULTS.darkPalette,
     accent: isAccent(accent) ? accent : DEFAULTS.accent,
     toolStyle: isToolStyle(toolStyle) ? toolStyle : DEFAULTS.toolStyle,
+    userStyle: isUserStyle(userStyle) ? userStyle : DEFAULTS.userStyle,
     chatWidth:
       typeof chatWidth === "number" && chatWidth >= CHAT_WIDTH.min && chatWidth <= CHAT_WIDTH.max
         ? chatWidth
@@ -156,6 +168,7 @@ function apply(prefs: Prefs) {
     root.style.setProperty(`--${name}`, value);
   }
   root.dataset.toolStyle = prefs.toolStyle;
+  root.dataset.userStyle = prefs.userStyle;
   root.style.setProperty("--chat-width", `${prefs.chatWidth}rem`);
 }
 

@@ -31,6 +31,8 @@ const CONTRAST_RULES: readonly ContrastRule[] = [
   { fg: "tool", on: [...SURFACES, ...TINTS], min: 4.5 },
   { fg: "accent", on: [...SURFACES, ...TINTS], min: 3 },
   { fg: "on-accent", on: ["accent"], min: 4.5 },
+  { fg: "on-bubble", on: ["bubble"], min: 4.5 },
+  { fg: "bubble", on: ["bg"], min: 3 },
   { fg: "line-strong", on: ["bg", "surface", "raised"], min: 3 },
   ...SEGMENTS.map((fg): ContrastRule => ({ fg, on: ["surface", "surface-2"], min: 3 })),
   { fg: "surface-2", on: ["surface"], min: 1.15 },
@@ -47,7 +49,7 @@ const MIN_ACCENT_DANGER_DISTANCE = 0.12;
 const HEX = /^#[0-9a-f]{6}$/i;
 const HEX_TOKENS: readonly TokenName[] = [
   "bg", "surface", "surface-2", "raised", "control", "fg", "fg-muted", "danger", "success", "tool",
-  "line", "line-strong", "accent", "on-accent", ...SEGMENTS, ...TINTS,
+  "line", "line-strong", "accent", "on-accent", "bubble", "on-bubble", ...SEGMENTS, ...TINTS,
 ];
 
 function linear(hex: string, at: number): number {
