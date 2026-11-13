@@ -37,7 +37,8 @@ pub enum ChatEntry {
         tool_calls: Vec<ToolCall>,
         /// The model that answered, as the endpoint reported it.
         model: String,
-        /// `None` when the endpoint didn't report a cost.
+        /// The call's total cost, a BYOK provider's charge included. `None` when the endpoint
+        /// didn't report it.
         cost: Option<UsdNanos>,
         prompt_tokens: Option<u32>,
         completion_tokens: Option<u32>,

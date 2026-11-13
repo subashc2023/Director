@@ -1,6 +1,6 @@
 //! Client for OpenAI-compatible chat-completions endpoints, non-streaming. Its first (and so
 //! far only) endpoint is OpenRouter's; it reads OpenRouter's extras when they are present:
-//! `usage.cost` and `reasoning_details`. Everything the endpoint sends is untrusted: it is
+//! `usage.cost` (with the BYOK provider's charge) and `reasoning_details`. Everything the endpoint sends is untrusted: it is
 //! parsed into typed values here, once, and callers never see raw JSON except the opaque
 //! reasoning blocks that must be passed back unchanged.
 
@@ -128,7 +128,9 @@ pub struct Completion {
     pub reasoning_details: Option<Vec<Value>>,
     /// The model that answered, as the endpoint reports it (a router may pick another).
     pub model: String,
-    /// What the endpoint charged. `None` when it did not say (or said something unusable).
+    /// What the call cost in total: OpenRouter's charge plus, on a BYOK call, what the provider
+    /// billed the user's own key. `None` when the endpoint didn't say (or said something
+    /// unusable).
     pub cost: Option<UsdNanos>,
     pub prompt_tokens: Option<u32>,
     pub completion_tokens: Option<u32>,
@@ -385,7 +387,32 @@ struct WireFunction {
 struct WireUsage {
     prompt_tokens: Option<u64>,
     completion_tokens: Option<u64>,
+    /// What OpenRouter charged the account's credits.
     cost: Option<f64>,
+    is_byok: Option<bool>,
+    cost_details: Option<WireCostDetails>,
+}
+
+#[derive(Deserialize)]
+struct WireCostDetails {
+    /// What the provider billed: on a BYOK call, charged to the user's own provider key.
+    upstream_inference_cost: Option<f64>,
+}
+
+impl WireUsage {
+    /// What the call cost in total. On a BYOK call `cost` is only OpenRouter's fee and the
+    /// provider bills the user's own key `upstream_inference_cost` on top, so a BYOK call without
+    /// that figure is unpriced rather than understated. Negative or out-of-range figures are
+    /// unusable, so also `None`.
+    fn total_cost(&self) -> Option<UsdNanos> {
+        let usd = |value: f64| UsdNanos::from_usd(value).ok().filter(|v| v.nanos() >= 0);
+        let charged = usd(self.cost?)?;
+        if self.is_byok != Some(true) {
+            return Some(charged);
+        }
+        let upstream = usd(self.cost_details.as_ref()?.upstream_inference_cost?)?;
+        charged.checked_add(upstream)
+    }
 }
 
 fn parse_completion(body: &[u8], requested_model: &str) -> Result<Completion, ChatError> {
@@ -443,11 +470,7 @@ fn parse_completion(body: &[u8], requested_model: &str) -> Result<Completion, Ch
             .reasoning_details
             .filter(|details| !details.is_empty()),
         model: response.model.unwrap_or_else(|| requested_model.to_owned()),
-        cost: usage
-            .as_ref()
-            .and_then(|u| u.cost)
-            .filter(|cost| *cost >= 0.0)
-            .and_then(|cost| UsdNanos::from_usd(cost).ok()),
+        cost: usage.as_ref().and_then(WireUsage::total_cost),
         prompt_tokens: usage
             .as_ref()
             .and_then(|u| u.prompt_tokens)
@@ -778,6 +801,48 @@ mod tests {
         );
         let second = client(&fake).complete(&user("x"), &[]).await.unwrap();
         assert_eq!(second.cost, None);
+    }
+
+    #[tokio::test]
+    async fn a_byok_call_costs_the_openrouter_fee_plus_what_the_provider_billed() {
+        let usage = |usage: Value| {
+            Reply::json(
+                200,
+                json!({
+                    "choices": [{ "finish_reason": "stop", "message": { "role": "assistant", "content": "a" } }],
+                    "usage": usage,
+                }),
+            )
+        };
+        let fake = FakeEndpoint::start(vec![
+            usage(json!({
+                "cost": 0.000_01,
+                "is_byok": true,
+                "cost_details": { "upstream_inference_cost": 0.000_2 },
+            })),
+            // BYOK without the provider's figure: unpriced, not understated as the fee alone.
+            usage(json!({ "cost": 0.000_01, "is_byok": true, "cost_details": null })),
+            // Not BYOK: `upstream_inference_cost` is informational and already inside `cost`.
+            usage(json!({
+                "cost": 0.000_3,
+                "is_byok": false,
+                "cost_details": { "upstream_inference_cost": 0.000_3 },
+            })),
+        ])
+        .await;
+        let client = client(&fake);
+        let mut costs = Vec::new();
+        for _ in 0..3 {
+            costs.push(client.complete(&user("x"), &[]).await.unwrap().cost);
+        }
+        assert_eq!(
+            costs,
+            [
+                Some(UsdNanos::from_nanos(210_000).unwrap()),
+                None,
+                Some(UsdNanos::from_nanos(300_000).unwrap()),
+            ]
+        );
     }
 
     #[tokio::test]

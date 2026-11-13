@@ -15,6 +15,7 @@ created_at: string, } | { "kind": "assistant", id: number, text: string | null, 
  */
 model: string, 
 /**
- * `None` when the endpoint didn't report a cost.
+ * The call's total cost, a BYOK provider's charge included. `None` when the endpoint
+ * didn't report it.
  */
 cost: UsdNanos | null, prompt_tokens: number | null, completion_tokens: number | null, created_at: string, } | { "kind": "tool_result", id: number, tool_call_id: string, tool_name: string, output: string, is_error: boolean, created_at: string, } | { "kind": "notice", id: number, text: string, created_at: string, };
