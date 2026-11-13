@@ -1,71 +1,94 @@
-//! The Director's chat: one persistent conversation with the Director agent.
+//! The Director's chat: a user's conversations (sessions) with the Director agent.
 //!
-//! `POST /api/chat` stores the user's message and starts a turn on a background task, then
-//! answers at once. The turn is a loop: send the conversation to the model, store its reply,
-//! run the tool calls it asked for, repeat until it answers in plain text or a limit is hit.
-//! Every step is appended to SQLite as it happens (`chat_store`), so clients just poll and a
-//! restart loses nothing but the call in flight. A turn is never resumed after a crash: that
-//! would spend money with nobody watching.
+//! `POST /api/sessions/:id/messages` stores the user's message and starts a turn on a background
+//! task, then answers at once. The turn is a loop: send the session's conversation to its model,
+//! store the reply, run the tool calls it asked for, repeat until it answers in plain text or a
+//! limit is hit. Every step is appended to SQLite as it happens (`chat_store`), so clients just
+//! poll and a restart loses nothing but the call in flight. A turn is never resumed after a
+//! crash: that would spend money with nobody watching.
+//!
+//! Sessions are independent: each has its own transcript, model and tool switches, and at most
+//! one running turn. Across all sessions at most `MAX_RUNNING_TURNS` turns run at once, which
+//! bounds what many open tabs can spend. Ownership is checked here, once per request: a session
+//! that is someone else's is `NotFound`, the same as a missing one.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
-use serde::{Deserialize, Serialize};
+use axum::{Extension, Json, Router};
+use serde::Deserialize;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use ts_rs::TS;
 
-use crate::chat_completions::{ChatCompletions, FinishReason, Message, ToolCall};
+use crate::auth::UserId;
+use crate::chat_completions::{
+    ChatCompletions, FinishReason, Message, ToolCall, ToolSpec, tools_json,
+};
 use crate::chat_store::{self, ChatEntry, HISTORY_CHAR_BUDGET};
 use crate::db::Db;
 use crate::http::{ApiError, ApiErrorBody};
 use crate::money::UsdNanos;
-use crate::openrouter::OpenRouter;
-use crate::tools::{self, Outcome, Tool};
+use crate::openrouter::{ModelId, OpenRouter};
+use crate::sessions::{
+    self, NewSession, NewSessionReply, Session, SessionContext, SessionState, SessionUpdate,
+};
+use crate::tools::{self, Outcome, Tool, ToolInfo};
 
 /// Model calls in one turn, however the turn goes.
 const MAX_MODEL_CALLS: usize = 10;
 /// Tool calls run from one model reply; the rest get a "not run" result.
 const MAX_TOOL_CALLS_PER_REPLY: usize = 16;
+/// Turns running at once across all sessions; a start beyond it is refused.
+const MAX_RUNNING_TURNS: usize = 4;
 /// Longest user message, in characters. The web UI's textarea `maxLength` mirrors it.
 pub const MAX_USER_CHARS: usize = 20_000;
-/// How long `shutdown` lets a running turn reach its next checkpoint before aborting it.
+/// How long `shutdown` lets running turns reach their next checkpoint before aborting them.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
-/// The Director's standing instructions. Today's date is appended each turn.
-const SYSTEM_PROMPT: &str = "\
+/// The Director's standing instructions, before the tool list. Today's date follows the rules.
+const SYSTEM_PROMPT_INTRO: &str = "\
 You are the Director: the chief of staff of a business's AI workforce. You talk with the \
-business's owner and act through your tools.
+business's owner.";
 
-Your tools:
-- list_projects: lists all projects.
-- create_project: creates a project with a name.
-- get_budget: reads the OpenRouter credit balance and this key's spend, limit and budget.
-
+const SYSTEM_PROMPT_RULES: &str = "\
 Rules:
 - Never say you did something unless a tool result in this conversation shows it. If a tool \
 returns an error, say so.
 - Keep replies short and plain.";
 
-fn system_prompt(date: &str) -> String {
-    format!("{SYSTEM_PROMPT}\n\nToday's date (UTC) is {date}.")
+/// The system prompt for a turn that offers `tools`: only the tools the model can call are
+/// listed, so it never plans around one that is switched off.
+fn system_prompt(date: &str, tools: &[ToolSpec]) -> String {
+    let tool_list = if tools.is_empty() {
+        "You have no tools in this conversation, so you can only talk, not act.".to_owned()
+    } else {
+        let lines: Vec<String> = tools
+            .iter()
+            .map(|tool| format!("- {}: {}", tool.name, tool.description))
+            .collect();
+        format!("You act through your tools:\n{}", lines.join("\n"))
+    };
+    format!(
+        "{SYSTEM_PROMPT_INTRO}\n\n{tool_list}\n\n{SYSTEM_PROMPT_RULES}\n\nToday's date (UTC) is {date}."
+    )
 }
 
-#[derive(Serialize, TS)]
-#[ts(export)]
-pub struct ChatState {
-    /// Entries after the requested id, oldest first (see `GET /api/chat`).
-    pub entries: Vec<ChatEntry>,
-    /// Whether a turn is running. Read before the entries, so `false` means the entries are
-    /// complete.
-    pub running: bool,
-    /// The model the Director thinks with.
-    pub model: String,
+/// Characters of the `tools` array a request with `tools` carries; none is sent without tools.
+fn tool_chars(tools: &[ToolSpec]) -> usize {
+    if tools.is_empty() {
+        return 0;
+    }
+    serde_json::to_string(&tools_json(tools))
+        .expect("tool specs serialize")
+        .chars()
+        .count()
 }
 
 #[derive(Deserialize, TS)]
@@ -75,17 +98,25 @@ pub struct NewChatMessage {
     pub text: String,
 }
 
-/// The Director's conversation: at most one turn runs at a time.
+/// The sessions' turns. One lock guards all turn state, so "is this session busy and are fewer
+/// than `MAX_RUNNING_TURNS` running" is one atomic check, and it is never held across an await.
 pub struct Chat {
     db: Db,
     completions: Arc<ChatCompletions>,
     /// For the `get_budget` tool.
     openrouter: Arc<OpenRouter>,
-    turn: Mutex<TurnState>,
+    turns: Mutex<Turns>,
+}
+
+#[derive(Default)]
+struct Turns {
+    /// Sessions with a turn starting or running. Finished turns are dropped on the next start.
+    sessions: HashMap<i64, TurnState>,
+    /// New sessions whose first turn is starting: no id to key them by yet.
+    creating: usize,
 }
 
 enum TurnState {
-    Idle,
     /// A start is storing its user message. Held so a second start can't slip in.
     Starting,
     Running {
@@ -97,51 +128,93 @@ enum TurnState {
 impl TurnState {
     fn is_busy(&self) -> bool {
         match self {
-            TurnState::Idle => false,
             TurnState::Starting => true,
             TurnState::Running { task, .. } => !task.is_finished(),
         }
     }
 }
 
-/// Why `start_turn` refused. Nothing was stored, except for `Db`, which may have been.
-pub enum SendError {
-    Blank,
-    TooLong,
-    /// The model endpoint has no API key.
-    NotConfigured,
-    /// A turn is already running.
-    Busy,
-    Db(rusqlite::Error),
-}
+impl Turns {
+    fn is_busy(&self, session: i64) -> bool {
+        self.sessions.get(&session).is_some_and(TurnState::is_busy)
+    }
 
-impl From<rusqlite::Error> for SendError {
-    fn from(err: rusqlite::Error) -> Self {
-        SendError::Db(err)
+    fn running(&self) -> usize {
+        self.creating + self.sessions.values().filter(|turn| turn.is_busy()).count()
     }
 }
 
-impl IntoResponse for SendError {
+/// Why a session request was refused. Nothing was stored, except for `Db`, which may have been.
+#[derive(Debug)]
+pub enum SessionError {
+    /// No such session, or it is someone else's.
+    NotFound,
+    Blank,
+    TooLong,
+    /// The request names a model or tool that doesn't exist; the message says which.
+    Invalid(String),
+    /// The model endpoint has no API key.
+    NotConfigured,
+    /// This session's turn is already running.
+    Busy,
+    /// `MAX_RUNNING_TURNS` turns are already running.
+    TooManyTurns,
+    Db(rusqlite::Error),
+}
+
+impl From<rusqlite::Error> for SessionError {
+    fn from(err: rusqlite::Error) -> Self {
+        SessionError::Db(err)
+    }
+}
+
+impl IntoResponse for SessionError {
     fn into_response(self) -> Response {
         let (status, message) = match self {
-            SendError::Blank => (StatusCode::BAD_REQUEST, "text must not be blank".to_owned()),
-            SendError::TooLong => (
+            SessionError::NotFound => (StatusCode::NOT_FOUND, "no such session".to_owned()),
+            SessionError::Blank => (StatusCode::BAD_REQUEST, "text must not be blank".to_owned()),
+            SessionError::TooLong => (
                 StatusCode::BAD_REQUEST,
                 format!("text must be at most {MAX_USER_CHARS} characters"),
             ),
-            SendError::NotConfigured => (
+            SessionError::Invalid(message) => (StatusCode::BAD_REQUEST, message),
+            SessionError::NotConfigured => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "OPENROUTER_API_KEY is not set, so the Director can't think. Set it and restart directord."
                     .to_owned(),
             ),
-            SendError::Busy => (
+            SessionError::Busy => (
                 StatusCode::CONFLICT,
                 "the Director is still working on the previous message".to_owned(),
             ),
-            SendError::Db(err) => return ApiError::from(err).into_response(),
+            SessionError::TooManyTurns => (
+                StatusCode::TOO_MANY_REQUESTS,
+                format!(
+                    "{MAX_RUNNING_TURNS} turns are already running; wait for one to finish"
+                ),
+            ),
+            SessionError::Db(err) => return ApiError::from(err).into_response(),
         };
         (status, Json(ApiErrorBody { error: message })).into_response()
     }
+}
+
+/// `raw` if it is a model id (`author/slug`); the error is a message for the client.
+fn parse_model(raw: String) -> Result<String, SessionError> {
+    ModelId::parse(&raw)
+        .map(|_| raw)
+        .map_err(SessionError::Invalid)
+}
+
+/// The text of a first or later message, checked. Doesn't change it: it is stored as written.
+fn check_text(text: &str) -> Result<(), SessionError> {
+    if text.trim().is_empty() {
+        return Err(SessionError::Blank);
+    }
+    if text.chars().count() > MAX_USER_CHARS {
+        return Err(SessionError::TooLong);
+    }
+    Ok(())
 }
 
 impl Chat {
@@ -150,131 +223,308 @@ impl Chat {
             db,
             completions,
             openrouter,
-            turn: Mutex::new(TurnState::Idle),
+            turns: Mutex::new(Turns::default()),
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, TurnState> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Turns> {
         // Nothing runs while holding the lock that could panic.
-        self.turn.lock().expect("chat turn lock poisoned")
+        self.turns.lock().expect("chat turn lock poisoned")
     }
 
-    /// Entries after `after` (see `chat_store::entries`), whether a turn is running, and the model.
-    pub async fn state(&self, after: Option<i64>) -> rusqlite::Result<ChatState> {
-        let running = self.lock().is_busy();
+    /// `user`'s session `id`, or `NotFound`.
+    async fn owned(&self, user: UserId, id: i64) -> Result<Session, SessionError> {
+        self.db
+            .call(move |conn| sessions::get(conn, user, id))
+            .await?
+            .ok_or(SessionError::NotFound)
+    }
+
+    /// `user`'s sessions, most recently updated first.
+    pub async fn sessions(&self, user: UserId) -> rusqlite::Result<Vec<Session>> {
+        let mut sessions = self.db.call(move |conn| sessions::list(conn, user)).await?;
+        let turns = self.lock();
+        for session in &mut sessions {
+            session.running = turns.is_busy(session.id);
+        }
+        Ok(sessions)
+    }
+
+    /// The session and its entries after `after` (see `chat_store::entries`).
+    pub async fn state(
+        &self,
+        user: UserId,
+        id: i64,
+        after: Option<i64>,
+    ) -> Result<SessionState, SessionError> {
+        let mut session = self.owned(user, id).await?;
+        // Read before the entries, so `running: false` means the entries are complete.
+        session.running = self.lock().is_busy(id);
         let entries = self
             .db
-            .call(move |conn| chat_store::entries(conn, after))
+            .call(move |conn| chat_store::entries(conn, id, after))
             .await?;
-        Ok(ChatState {
-            entries,
-            running,
-            model: self.completions.model().to_owned(),
-        })
+        Ok(SessionState { session, entries })
     }
 
-    /// Stores `text` as the user's message and starts a turn on it; returns the stored entry
-    /// without waiting for the turn. An interrupted earlier turn is repaired first.
-    pub async fn start_turn(&self, text: String) -> Result<ChatEntry, SendError> {
-        if text.trim().is_empty() {
-            return Err(SendError::Blank);
-        }
-        if text.chars().count() > MAX_USER_CHARS {
-            return Err(SendError::TooLong);
-        }
+    /// Creates a session from its first message and starts that message's turn.
+    pub async fn create(
+        &self,
+        user: UserId,
+        input: NewSession,
+    ) -> Result<NewSessionReply, SessionError> {
+        check_text(&input.text)?;
+        let model = match input.model {
+            Some(model) => parse_model(model)?,
+            None => self.completions.default_model().to_owned(),
+        };
+        let disabled_tools =
+            tools::parse_disabled(&input.disabled_tools).map_err(SessionError::Invalid)?;
         if !self.completions.has_key() {
-            return Err(SendError::NotConfigured);
+            return Err(SessionError::NotConfigured);
         }
 
-        {
-            let mut turn = self.lock();
-            if turn.is_busy() {
-                return Err(SendError::Busy);
-            }
-            *turn = TurnState::Starting;
-        }
-        // If this future is dropped while storing (the client went away), `Starting` must not
-        // outlive it.
-        let mut reservation = Reservation(self, true);
+        let mut reservation = self.reserve(None)?;
+        let title = sessions::title_from(&input.text);
+        let text = input.text;
+        let (mut session, entry) = self
+            .db
+            .call(move |conn| {
+                let tx = conn.transaction()?;
+                let session = sessions::create(&tx, user, &title, &model, &disabled_tools)?;
+                let entry = chat_store::insert_user(&tx, session.id, &text)?;
+                tx.commit()?;
+                Ok((session, entry))
+            })
+            .await?;
+        reservation.bind(session.id);
+        self.launch(reservation, session.id);
+        session.running = true;
+        Ok(NewSessionReply { session, entry })
+    }
 
+    /// Changes the session's model and/or tool switches; applies from its next model call.
+    pub async fn update(
+        &self,
+        user: UserId,
+        id: i64,
+        update: SessionUpdate,
+    ) -> Result<Session, SessionError> {
+        let model = update.model.map(parse_model).transpose()?;
+        let disabled_tools = update
+            .disabled_tools
+            .map(|names| tools::parse_disabled(&names))
+            .transpose()
+            .map_err(SessionError::Invalid)?;
+        let mut session = self
+            .db
+            .call(move |conn| {
+                sessions::update(conn, user, id, model.as_deref(), disabled_tools.as_deref())
+            })
+            .await?
+            .ok_or(SessionError::NotFound)?;
+        session.running = self.lock().is_busy(id);
+        Ok(session)
+    }
+
+    /// Stores `text` as the user's message in the session and starts a turn on it; returns the
+    /// stored entry without waiting for the turn. An interrupted earlier turn is repaired first.
+    pub async fn send(
+        &self,
+        user: UserId,
+        id: i64,
+        text: String,
+    ) -> Result<ChatEntry, SessionError> {
+        self.owned(user, id).await?;
+        check_text(&text)?;
+        if !self.completions.has_key() {
+            return Err(SessionError::NotConfigured);
+        }
+
+        let reservation = self.reserve(Some(id))?;
         let entry = self
             .db
             .call(move |conn| {
                 let tx = conn.transaction()?;
-                chat_store::repair(&tx)?;
-                let entry = chat_store::insert_user(&tx, &text)?;
+                chat_store::repair(&tx, id)?;
+                let entry = chat_store::insert_user(&tx, id, &text)?;
+                sessions::touch(&tx, id)?;
                 tx.commit()?;
                 Ok(entry)
             })
             .await?;
-
-        // Spawning and recording the task happen under one lock hold, with no await between.
-        let stop = Arc::new(AtomicBool::new(false));
-        let mut turn = self.lock();
-        let task = tokio::spawn(run_turn(
-            self.db.clone(),
-            Arc::clone(&self.completions),
-            Arc::clone(&self.openrouter),
-            Arc::clone(&stop),
-        ));
-        *turn = TurnState::Running { task, stop };
-        reservation.1 = false;
+        self.launch(reservation, id);
         Ok(entry)
     }
 
-    /// Asks the running turn to stop at its next checkpoint: before its next model call or tool
-    /// call. A model call already sent is not abandoned (it is already paid for). Does nothing
-    /// when no turn is running.
-    pub fn stop(&self) {
-        if let TurnState::Running { task, stop } = &*self.lock()
+    /// Asks the session's running turn to stop at its next checkpoint: before its next model
+    /// call or tool call. A model call already sent is not abandoned (it is already paid for).
+    /// Does nothing when no turn is running.
+    pub async fn stop(&self, user: UserId, id: i64) -> Result<(), SessionError> {
+        self.owned(user, id).await?;
+        self.stop_turn(id);
+        Ok(())
+    }
+
+    fn stop_turn(&self, id: i64) {
+        if let Some(TurnState::Running { task, stop }) = self.lock().sessions.get(&id)
             && !task.is_finished()
         {
             stop.store(true, Ordering::SeqCst);
         }
     }
 
-    /// Stops the running turn and waits up to `SHUTDOWN_GRACE` for it to reach a checkpoint,
-    /// then aborts it. An aborted turn is repaired by the next `start_turn`.
-    pub async fn shutdown(&self) {
-        let running = match std::mem::replace(&mut *self.lock(), TurnState::Idle) {
-            TurnState::Running { task, stop } => Some((task, stop)),
-            _ => None,
+    /// What the session's next model call would carry and what its calls have cost so far.
+    pub async fn context(&self, user: UserId, id: i64) -> Result<SessionContext, SessionError> {
+        self.owned(user, id).await?;
+        let context = self
+            .db
+            .call(move |conn| {
+                let settings = sessions::settings(conn, id)?;
+                let specs = tools::enabled_specs(&settings.disabled_tools);
+                let prompt = system_prompt(&chat_store::today(conn)?, &specs);
+                sessions::context(
+                    conn,
+                    id,
+                    settings.model,
+                    prompt.chars().count(),
+                    tool_chars(&specs),
+                )
+            })
+            .await?;
+        Ok(context)
+    }
+
+    /// Claims a slot for a turn that is about to start: in `session`, or in a session that
+    /// doesn't exist yet (`None`; `bind` it once it does). Releases the slot when dropped unless
+    /// `launch` took it over.
+    fn reserve(&self, session: Option<i64>) -> Result<Reservation<'_>, SessionError> {
+        let mut turns = self.lock();
+        turns.sessions.retain(|_, turn| turn.is_busy());
+        if session.is_some_and(|id| turns.is_busy(id)) {
+            return Err(SessionError::Busy);
+        }
+        if turns.running() >= MAX_RUNNING_TURNS {
+            return Err(SessionError::TooManyTurns);
+        }
+        let held = match session {
+            Some(id) => {
+                turns.sessions.insert(id, TurnState::Starting);
+                Held::Session(id)
+            }
+            None => {
+                turns.creating += 1;
+                Held::NewSession
+            }
         };
-        if let Some((mut task, stop)) = running {
-            stop.store(true, Ordering::SeqCst);
-            if tokio::time::timeout(SHUTDOWN_GRACE, &mut task)
-                .await
-                .is_err()
-            {
-                tracing::warn!("the running chat turn didn't stop in time; aborting it");
+        Ok(Reservation {
+            chat: self,
+            held: Some(held),
+        })
+    }
+
+    /// Spawns the turn in the session `reservation` holds a slot for.
+    fn launch(&self, mut reservation: Reservation<'_>, id: i64) {
+        // Spawning and recording the task happen under one lock hold, with no await between.
+        let mut turns = self.lock();
+        let stop = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn(run_turn(
+            self.db.clone(),
+            Arc::clone(&self.completions),
+            Arc::clone(&self.openrouter),
+            id,
+            Arc::clone(&stop),
+        ));
+        turns.sessions.insert(id, TurnState::Running { task, stop });
+        reservation.held = None;
+    }
+
+    /// Stops every running turn and waits up to `SHUTDOWN_GRACE` in total for them to reach a
+    /// checkpoint, then aborts the rest. An aborted turn is repaired by the next message in its
+    /// session.
+    pub async fn shutdown(&self) {
+        let running = std::mem::take(&mut self.lock().sessions);
+        let mut tasks = Vec::new();
+        for (_, turn) in running {
+            if let TurnState::Running { task, stop } = turn {
+                stop.store(true, Ordering::SeqCst);
+                tasks.push(task);
+            }
+        }
+        let deadline = Instant::now() + SHUTDOWN_GRACE;
+        for mut task in tasks {
+            if tokio::time::timeout_at(deadline, &mut task).await.is_err() {
+                tracing::warn!("a running chat turn didn't stop in time; aborting it");
                 task.abort();
             }
         }
     }
 
-    /// Waits for the running turn, if any, to finish on its own. Polls, so that `stop` keeps
-    /// working while a test waits.
+    /// Turns starting or running.
     #[cfg(test)]
-    pub async fn wait_for_turn(&self) {
-        while self.lock().is_busy() {
+    fn running_turns(&self) -> usize {
+        self.lock().running()
+    }
+
+    /// Waits for the session's running turn, if any, to finish on its own. Polls, so that `stop`
+    /// keeps working while a test waits.
+    #[cfg(test)]
+    pub async fn wait_for_turn(&self, id: i64) {
+        while self.lock().is_busy(id) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    /// Waits until no turn is running in any session.
+    #[cfg(test)]
+    pub async fn wait_idle(&self) {
+        while self.running_turns() > 0 {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     }
 }
 
-/// Resets the turn state to `Idle` on drop unless disarmed (`.1 == false`).
-struct Reservation<'a>(&'a Chat, bool);
+enum Held {
+    /// A slot for a session being created.
+    NewSession,
+    Session(i64),
+}
+
+/// A claimed turn slot. Releases it on drop unless `launch` took it over: a start whose future
+/// is dropped while storing (the client went away) must not leave its slot held.
+struct Reservation<'a> {
+    chat: &'a Chat,
+    held: Option<Held>,
+}
+
+impl Reservation<'_> {
+    /// The new session's id is known: hold the slot under it.
+    fn bind(&mut self, id: i64) {
+        let mut turns = self.chat.lock();
+        turns.creating -= 1;
+        turns.sessions.insert(id, TurnState::Starting);
+        self.held = Some(Held::Session(id));
+    }
+}
 
 impl Drop for Reservation<'_> {
     fn drop(&mut self) {
-        if self.1 {
-            *self.0.lock() = TurnState::Idle;
+        match self.held.take() {
+            Some(Held::NewSession) => {
+                let mut turns = self.chat.lock();
+                turns.creating = turns.creating.saturating_sub(1);
+            }
+            Some(Held::Session(id)) => {
+                self.chat.lock().sessions.remove(&id);
+            }
+            None => {}
         }
     }
 }
 
 /// What a turn cost, for the log.
 struct TurnStats {
+    session: i64,
     model_calls: u32,
     /// Sum of the calls that reported a cost.
     cost: UsdNanos,
@@ -287,20 +537,29 @@ async fn run_turn(
     db: Db,
     completions: Arc<ChatCompletions>,
     openrouter: Arc<OpenRouter>,
+    session: i64,
     stop: Arc<AtomicBool>,
 ) {
     let mut stats = TurnStats {
+        session,
         model_calls: 0,
         cost: UsdNanos::ZERO,
         unpriced_calls: 0,
     };
     if let Err(err) = drive_turn(&db, &completions, &openrouter, &stop, &mut stats).await {
-        tracing::error!(error = %err, "chat turn aborted by a database error");
-        if let Err(err) = notice(&db, "The turn stopped because of a database error.").await {
-            tracing::error!(error = %err, "couldn't record the database error either");
+        tracing::error!(session, error = %err, "chat turn aborted by a database error");
+        if let Err(err) = notice(
+            &db,
+            session,
+            "The turn stopped because of a database error.",
+        )
+        .await
+        {
+            tracing::error!(session, error = %err, "couldn't record the database error either");
         }
     }
     tracing::info!(
+        session,
         model_calls = stats.model_calls,
         cost_nanodollars = stats.cost.nanos(),
         unpriced_calls = stats.unpriced_calls,
@@ -315,22 +574,31 @@ async fn drive_turn(
     stop: &AtomicBool,
     stats: &mut TurnStats,
 ) -> rusqlite::Result<()> {
-    let specs = tools::specs();
+    let session = stats.session;
     for _ in 0..MAX_MODEL_CALLS {
         if stop.load(Ordering::SeqCst) {
-            return notice(db, "Stopped.").await;
+            return notice(db, session, "Stopped.").await;
         }
 
-        let (date, history) = db
-            .call(|conn| chat_store::history(conn, HISTORY_CHAR_BUDGET))
+        // The session's model and tool switches are read before every call, so a change made
+        // during a turn applies from the next call.
+        let (date, history, settings) = db
+            .call(move |conn| {
+                let (date, history) = chat_store::history(conn, session, HISTORY_CHAR_BUDGET)?;
+                Ok((date, history, sessions::settings(conn, session)?))
+            })
             .await?;
-        let mut messages = vec![Message::System(system_prompt(&date))];
+        let specs = tools::enabled_specs(&settings.disabled_tools);
+        let mut messages = vec![Message::System(system_prompt(&date, &specs))];
         messages.extend(history);
-        let reply = match completions.complete(&messages, &specs).await {
+        let reply = match completions
+            .complete(&settings.model, &messages, &specs)
+            .await
+        {
             Ok(reply) => reply,
             Err(err) => {
-                tracing::warn!(error = %err, "model call failed");
-                return notice(db, format!("The model call failed: {err}")).await;
+                tracing::warn!(session, error = %err, "model call failed");
+                return notice(db, session, format!("The model call failed: {err}")).await;
             }
         };
 
@@ -343,12 +611,13 @@ async fn drive_turn(
             None => stats.unpriced_calls += 1,
         }
         let stored = reply.clone();
-        db.call(move |conn| chat_store::insert_assistant(conn, &stored))
+        db.call(move |conn| chat_store::insert_assistant(conn, session, &stored))
             .await?;
 
         if reply.finish_reason == FinishReason::Length {
             notice(
                 db,
+                session,
                 "The model's reply hit the token limit and may be cut off.",
             )
             .await?;
@@ -357,6 +626,7 @@ async fn drive_turn(
             if reply.text.is_none() {
                 notice(
                     db,
+                    session,
                     format!(
                         "The model sent an empty reply (finish reason: {:?}).",
                         reply.finish_reason
@@ -369,66 +639,105 @@ async fn drive_turn(
 
         for (index, call) in reply.tool_calls.iter().enumerate() {
             if stop.load(Ordering::SeqCst) {
-                skip(db, call, "not run: stopped by the user").await?;
+                skip(db, session, call, "not run: stopped by the user").await?;
             } else if index >= MAX_TOOL_CALLS_PER_REPLY {
                 let why =
                     format!("not run: at most {MAX_TOOL_CALLS_PER_REPLY} tool calls per reply");
-                skip(db, call, &why).await?;
+                skip(db, session, call, &why).await?;
             } else {
-                run_tool(db, openrouter, call).await?;
+                run_tool(db, openrouter, session, &settings.disabled_tools, call).await?;
             }
         }
     }
     notice(
         db,
+        session,
         format!("Stopped after {MAX_MODEL_CALLS} model calls without a final answer."),
     )
     .await
 }
 
-/// Runs one tool call and stores its result. A database tool's effects and its result row
-/// commit in one transaction: after a crash such a call either has its result or never ran.
-/// `get_budget` only reads OpenRouter, so it runs first and its result is stored after.
-async fn run_tool(db: &Db, openrouter: &OpenRouter, call: &ToolCall) -> rusqlite::Result<()> {
+/// Runs one tool call and stores its result. A tool the session has turned off isn't run, even
+/// if the model calls it anyway. A database tool's effects and its result row commit in one
+/// transaction: after a crash such a call either has its result or never ran. `get_budget` only
+/// reads OpenRouter, so it runs first and its result is stored after.
+async fn run_tool(
+    db: &Db,
+    openrouter: &OpenRouter,
+    session: i64,
+    disabled: &[String],
+    call: &ToolCall,
+) -> rusqlite::Result<()> {
+    if disabled.contains(&call.name) {
+        let why = format!("{} is turned off in this session", call.name);
+        return skip(db, session, call, &why).await;
+    }
     let tool = match Tool::parse(&call.name, &call.arguments) {
         Ok(Tool::Db(tool)) => tool,
         Ok(Tool::GetBudget) => {
             let outcome = tools::get_budget(openrouter).await;
-            return store_result(db, call, outcome).await;
+            return store_result(db, session, call, outcome).await;
         }
-        Err(message) => return store_result(db, call, Outcome::error(message)).await,
+        Err(message) => return store_result(db, session, call, Outcome::error(message)).await,
     };
     let call = call.clone();
     db.call(move |conn| {
         let tx = conn.transaction()?;
         let outcome = tool.run(&tx)?;
-        chat_store::insert_tool_result(&tx, &call, &outcome)?;
+        chat_store::insert_tool_result(&tx, session, &call, &outcome)?;
         tx.commit()
     })
     .await
 }
 
 /// Gives `call` an error result without running it.
-async fn skip(db: &Db, call: &ToolCall, reason: &str) -> rusqlite::Result<()> {
-    store_result(db, call, Outcome::error(reason)).await
+async fn skip(db: &Db, session: i64, call: &ToolCall, reason: &str) -> rusqlite::Result<()> {
+    store_result(db, session, call, Outcome::error(reason)).await
 }
 
-async fn store_result(db: &Db, call: &ToolCall, outcome: Outcome) -> rusqlite::Result<()> {
+async fn store_result(
+    db: &Db,
+    session: i64,
+    call: &ToolCall,
+    outcome: Outcome,
+) -> rusqlite::Result<()> {
     let call = call.clone();
-    db.call(move |conn| chat_store::insert_tool_result(conn, &call, &outcome))
+    db.call(move |conn| chat_store::insert_tool_result(conn, session, &call, &outcome))
         .await
 }
 
-async fn notice(db: &Db, text: impl Into<String>) -> rusqlite::Result<()> {
+async fn notice(db: &Db, session: i64, text: impl Into<String>) -> rusqlite::Result<()> {
     let text = text.into();
-    db.call(move |conn| chat_store::insert_notice(conn, &text))
+    db.call(move |conn| chat_store::insert_notice(conn, session, &text))
         .await
 }
 
 pub fn routes() -> Router<Arc<Chat>> {
     Router::new()
-        .route("/chat", get(show).post(send))
-        .route("/chat/stop", post(stop))
+        .route("/sessions", get(list).post(create))
+        .route("/sessions/{id}", get(show).patch(update))
+        .route("/sessions/{id}/messages", post(send))
+        .route("/sessions/{id}/stop", post(stop))
+        .route("/sessions/{id}/context", get(context))
+        .route("/tools", get(list_tools))
+}
+
+async fn list(
+    State(chat): State<Arc<Chat>>,
+    Extension(user): Extension<UserId>,
+) -> Result<Json<Vec<Session>>, ApiError> {
+    Ok(Json(chat.sessions(user).await?))
+}
+
+/// 202 with the new session and its stored first message; the first turn runs on. Takes JSON
+/// only, which is what keeps a web page on another origin from starting a paid turn with a form
+/// post.
+async fn create(
+    State(chat): State<Arc<Chat>>,
+    Extension(user): Extension<UserId>,
+    Json(input): Json<NewSession>,
+) -> Result<(StatusCode, Json<NewSessionReply>), SessionError> {
+    Ok((StatusCode::ACCEPTED, Json(chat.create(user, input).await?)))
 }
 
 #[derive(Deserialize)]
@@ -436,21 +745,34 @@ struct After {
     after: Option<i64>,
 }
 
-/// Entries with `id > after`, oldest first, at most 500; without `after`, the newest 500.
+/// The session with entries with `id > after`, oldest first, at most 500; without `after`, the
+/// newest 500.
 async fn show(
     State(chat): State<Arc<Chat>>,
+    Extension(user): Extension<UserId>,
+    Path(id): Path<i64>,
     Query(query): Query<After>,
-) -> Result<Json<ChatState>, ApiError> {
-    Ok(Json(chat.state(query.after).await?))
+) -> Result<Json<SessionState>, SessionError> {
+    Ok(Json(chat.state(user, id, query.after).await?))
 }
 
-/// 202 with the stored user entry; the turn runs on. Takes JSON only, which is what keeps a
-/// web page on another origin from starting a paid turn with a form post.
+async fn update(
+    State(chat): State<Arc<Chat>>,
+    Extension(user): Extension<UserId>,
+    Path(id): Path<i64>,
+    Json(input): Json<SessionUpdate>,
+) -> Result<Json<Session>, SessionError> {
+    Ok(Json(chat.update(user, id, input).await?))
+}
+
+/// 202 with the stored user entry; the turn runs on. JSON only, like `create`.
 async fn send(
     State(chat): State<Arc<Chat>>,
+    Extension(user): Extension<UserId>,
+    Path(id): Path<i64>,
     Json(input): Json<NewChatMessage>,
-) -> Result<(StatusCode, Json<ChatEntry>), SendError> {
-    let entry = chat.start_turn(input.text).await?;
+) -> Result<(StatusCode, Json<ChatEntry>), SessionError> {
+    let entry = chat.send(user, id, input.text).await?;
     Ok((StatusCode::ACCEPTED, Json(entry)))
 }
 
@@ -458,15 +780,30 @@ async fn send(
 #[serde(deny_unknown_fields)]
 struct StopRequest {}
 
-async fn stop(State(chat): State<Arc<Chat>>, Json(_): Json<StopRequest>) -> StatusCode {
-    chat.stop();
-    StatusCode::NO_CONTENT
+async fn stop(
+    State(chat): State<Arc<Chat>>,
+    Extension(user): Extension<UserId>,
+    Path(id): Path<i64>,
+    Json(_): Json<StopRequest>,
+) -> Result<StatusCode, SessionError> {
+    chat.stop(user, id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn context(
+    State(chat): State<Arc<Chat>>,
+    Extension(user): Extension<UserId>,
+    Path(id): Path<i64>,
+) -> Result<Json<SessionContext>, SessionError> {
+    Ok(Json(chat.context(user, id).await?))
+}
+
+async fn list_tools() -> Json<Vec<ToolInfo>> {
+    Json(tools::infos())
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::OnceLock;
-
     use axum::body::Body;
     use axum::http::{Method, Request, header};
     use http_body_util::BodyExt;
@@ -478,11 +815,17 @@ mod tests {
     use crate::chat_completions::fake::{FakeEndpoint, Reply};
     use crate::projects;
     use crate::secret::Secret;
+    use crate::sessions::tests::insert_user;
+
+    /// The id of the session `harness` creates for its user.
+    const SESSION: i64 = 1;
 
     struct Harness {
         chat: Arc<Chat>,
         db: Db,
         fake: FakeEndpoint,
+        /// Owns `SESSION`, whose model is `vendor/model`, the daemon's default.
+        user: UserId,
     }
 
     async fn harness(script: Vec<Reply>) -> Harness {
@@ -498,7 +841,21 @@ mod tests {
             Arc::new(completions),
             keyless_openrouter(),
         ));
-        Harness { chat, db, fake }
+        let user = db
+            .call(|conn| {
+                let user = insert_user(conn, "ann@example.com");
+                let session = sessions::create(conn, user, "test", "vendor/model", &[])?;
+                assert_eq!(session.id, SESSION);
+                Ok(user)
+            })
+            .await
+            .unwrap();
+        Harness {
+            chat,
+            db,
+            fake,
+            user,
+        }
     }
 
     /// An OpenRouter client with no keys: its account calls fail with `NotConfigured` before
@@ -508,20 +865,38 @@ mod tests {
     }
 
     impl Harness {
-        /// Sends one user message, waits for the turn to end, and returns the whole transcript.
-        async fn say(&self, text: &str) -> Vec<ChatEntry> {
-            self.chat
-                .start_turn(text.into())
+        /// Another session of the same user, on `model`.
+        async fn new_session(&self, model: &'static str) -> i64 {
+            let user = self.user;
+            self.db
+                .call(move |conn| sessions::create(conn, user, "another", model, &[]))
                 .await
-                .ok()
+                .unwrap()
+                .id
+        }
+
+        /// Sends one user message to `SESSION`, waits for the turn to end, and returns the whole
+        /// transcript.
+        async fn say(&self, text: &str) -> Vec<ChatEntry> {
+            self.say_in(SESSION, text).await
+        }
+
+        async fn say_in(&self, session: i64, text: &str) -> Vec<ChatEntry> {
+            self.chat
+                .send(self.user, session, text.into())
+                .await
                 .expect("turn starts");
-            self.chat.wait_for_turn().await;
-            self.transcript().await
+            self.chat.wait_for_turn(session).await;
+            self.transcript_of(session).await
         }
 
         async fn transcript(&self) -> Vec<ChatEntry> {
+            self.transcript_of(SESSION).await
+        }
+
+        async fn transcript_of(&self, session: i64) -> Vec<ChatEntry> {
             self.db
-                .call(|conn| chat_store::entries(conn, None))
+                .call(move |conn| chat_store::entries(conn, session, None))
                 .await
                 .unwrap()
         }
@@ -533,6 +908,57 @@ mod tests {
                 .unwrap()
                 .clone()
         }
+
+        /// The names in the `tools` of request `n`; `None` when the request has no `tools` field.
+        fn request_tools(&self, n: usize) -> Option<Vec<String>> {
+            self.fake.seen()[n].body.get("tools").map(|tools| {
+                tools
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|t| t["function"]["name"].as_str().unwrap().to_owned())
+                    .collect()
+            })
+        }
+
+        async fn project_names(&self) -> Vec<String> {
+            self.db
+                .call(|conn| projects::all(conn))
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|p| p.name)
+                .collect()
+        }
+    }
+
+    /// Replies that each announce their arrival at the fake endpoint and then wait to be
+    /// released, so a test decides when every model call returns.
+    struct Gated {
+        replies: Vec<Reply>,
+        gates: Vec<Arc<Notify>>,
+        arrived: Vec<Arc<Notify>>,
+    }
+
+    fn gated(replies: Vec<Reply>) -> Gated {
+        let mut gated = Gated {
+            replies: Vec::new(),
+            gates: Vec::new(),
+            arrived: Vec::new(),
+        };
+        for reply in replies {
+            let gate = Arc::new(Notify::new());
+            let arrived = Arc::new(Notify::new());
+            let signal = Arc::clone(&arrived);
+            gated.replies.push(
+                reply
+                    .on_request(move || signal.notify_one())
+                    .wait_for(Arc::clone(&gate)),
+            );
+            gated.gates.push(gate);
+            gated.arrived.push(arrived);
+        }
+        gated
     }
 
     fn text_reply(text: &str) -> Reply {
@@ -564,6 +990,20 @@ mod tests {
                 "model": "vendor/model-answered",
                 "choices": [{ "index": 0, "finish_reason": finish, "message": message }],
                 "usage": { "prompt_tokens": 100, "completion_tokens": 20, "cost": 0.000_012_5 },
+            }),
+        )
+    }
+
+    /// A plain answer that reports `prompt` and `completion` tokens.
+    fn text_reply_with_tokens(text: &str, prompt: u32, completion: u32) -> Reply {
+        Reply::json(
+            200,
+            json!({
+                "model": "vendor/model-answered",
+                "choices": [{ "index": 0, "finish_reason": "stop",
+                              "message": { "role": "assistant", "content": text } }],
+                "usage": { "prompt_tokens": prompt, "completion_tokens": completion,
+                           "cost": 0.000_012_5 },
             }),
         )
     }
@@ -655,24 +1095,22 @@ mod tests {
         assert_eq!(cost.map(UsdNanos::nanos), Some(12_500));
         assert_eq!((*prompt_tokens, *completion_tokens), (Some(100), Some(20)));
 
-        let request = &h.fake.seen()[0].body;
-        let messages = request["messages"].as_array().unwrap();
+        let messages = h.request_messages(0);
         assert_eq!(messages[0]["role"], "system");
-        assert!(
-            messages[0]["content"]
-                .as_str()
-                .unwrap()
-                .contains("Today's date (UTC) is 20")
-        );
+        let prompt = messages[0]["content"].as_str().unwrap();
+        assert!(prompt.contains("Today's date (UTC) is 20"));
+        // With every tool on, the prompt lists each one, from the same descriptions the model's
+        // `tools` field carries.
+        for tool in tools::infos() {
+            assert!(
+                prompt.contains(&format!("- {}: {}", tool.name, tool.description)),
+                "{}",
+                tool.name
+            );
+        }
         assert_eq!(messages[1], json!({ "role": "user", "content": "hi" }));
-        let tool_names: Vec<&str> = request["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|t| t["function"]["name"].as_str().unwrap())
-            .collect();
         assert_eq!(
-            tool_names,
+            h.request_tools(0).unwrap(),
             ["list_projects", "create_project", "get_budget"]
         );
     }
@@ -700,9 +1138,7 @@ mod tests {
             ]
         );
         assert_valid(&entries);
-        let projects = h.db.call(|conn| projects::all(conn)).await.unwrap();
-        assert_eq!(projects.len(), 1);
-        assert_eq!(projects[0].name, "E2E check");
+        assert_eq!(h.project_names().await, ["E2E check"]);
         let ChatEntry::ToolResult {
             tool_call_id,
             tool_name,
@@ -765,12 +1201,7 @@ mod tests {
             };
             assert!(is_error);
         }
-        assert!(
-            h.db.call(|conn| projects::all(conn))
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        assert!(h.project_names().await.is_empty());
         assert_eq!(
             h.fake.seen().len(),
             2,
@@ -819,14 +1250,14 @@ mod tests {
 
     #[tokio::test]
     async fn stop_during_a_model_call_leaves_not_run_results_and_the_next_message_works() {
-        let slot: Arc<OnceLock<Arc<Chat>>> = Arc::new(OnceLock::new());
+        let slot: Arc<std::sync::OnceLock<Arc<Chat>>> = Arc::new(std::sync::OnceLock::new());
         let hook_slot = Arc::clone(&slot);
         let h = harness(vec![
             calls_reply(&[
                 ("a", "create_project", r#"{"name":"never"}"#),
                 ("b", "list_projects", "{}"),
             ])
-            .on_request(move || hook_slot.get().unwrap().stop()),
+            .on_request(move || hook_slot.get().unwrap().stop_turn(SESSION)),
             text_reply("back again"),
         ])
         .await;
@@ -848,12 +1279,7 @@ mod tests {
         }
         assert_eq!(notice_text(&entries[4]), "Stopped.");
         assert_eq!(h.fake.seen().len(), 1, "no model call after the stop");
-        assert!(
-            h.db.call(|conn| projects::all(conn))
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        assert!(h.project_names().await.is_empty());
 
         let entries = h.say("hello again").await;
         assert_eq!(kinds(&entries)[5..], ["user", "assistant"]);
@@ -862,33 +1288,25 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_stops_the_turn_at_its_next_checkpoint_instead_of_abandoning_a_paid_reply() {
-        let gate = Arc::new(Notify::new());
-        let arrived = Arc::new(Notify::new());
-        let signal = Arc::clone(&arrived);
-        let h = harness(vec![
-            calls_reply(&[("a", "create_project", r#"{"name":"never"}"#)])
-                .on_request(move || signal.notify_one())
-                .wait_for(Arc::clone(&gate)),
-        ])
-        .await;
-        h.chat.start_turn("go".into()).await.ok().unwrap();
-        arrived.notified().await;
+        let g = gated(vec![calls_reply(&[(
+            "a",
+            "create_project",
+            r#"{"name":"never"}"#,
+        )])]);
+        let h = harness(g.replies).await;
+        h.chat.send(h.user, SESSION, "go".into()).await.unwrap();
+        g.arrived[0].notified().await;
         // The model call is in flight. `shutdown` sets the stop flag in its first poll; only
         // then is the reply released.
-        tokio::join!(h.chat.shutdown(), async { gate.notify_one() });
+        tokio::join!(h.chat.shutdown(), async { g.gates[0].notify_one() });
 
         let entries = h.transcript().await;
         assert_eq!(
             kinds(&entries),
             ["user", "assistant", "tool_result", "notice"]
         );
-        assert!(
-            h.db.call(|conn| projects::all(conn))
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        assert!(!h.chat.lock().is_busy());
+        assert!(h.project_names().await.is_empty());
+        assert_eq!(h.chat.running_turns(), 0);
     }
 
     #[tokio::test]
@@ -941,28 +1359,31 @@ mod tests {
         assert!(notice_text(&entries[3]).contains("empty reply"));
     }
 
+    /// A reply from the model that has called `create_project` and nothing else: what an
+    /// interrupted turn leaves behind.
+    fn dangling_call() -> crate::chat_completions::Completion {
+        crate::chat_completions::Completion {
+            text: None,
+            tool_calls: vec![ToolCall {
+                id: "x".into(),
+                name: "create_project".into(),
+                arguments: "{}".into(),
+            }],
+            reasoning_details: None,
+            model: "m".into(),
+            cost: None,
+            prompt_tokens: None,
+            completion_tokens: None,
+            finish_reason: FinishReason::ToolCalls,
+        }
+    }
+
     #[tokio::test]
     async fn start_repairs_a_dangling_tool_call_before_storing_the_new_message() {
         let h = harness(vec![text_reply("recovered")]).await;
         h.db.call(|conn| {
-            chat_store::insert_user(conn, "old")?;
-            chat_store::insert_assistant(
-                conn,
-                &crate::chat_completions::Completion {
-                    text: None,
-                    tool_calls: vec![ToolCall {
-                        id: "x".into(),
-                        name: "create_project".into(),
-                        arguments: "{}".into(),
-                    }],
-                    reasoning_details: None,
-                    model: "m".into(),
-                    cost: None,
-                    prompt_tokens: None,
-                    completion_tokens: None,
-                    finish_reason: FinishReason::ToolCalls,
-                },
-            )
+            chat_store::insert_user(conn, SESSION, "old")?;
+            chat_store::insert_assistant(conn, SESSION, &dangling_call())
         })
         .await
         .unwrap();
@@ -1009,14 +1430,156 @@ mod tests {
         let entries = h.say("make Ghost").await;
 
         assert!(
-            h.db.call(|conn| projects::all(conn))
-                .await
-                .unwrap()
-                .is_empty(),
+            h.project_names().await.is_empty(),
             "the effect must roll back"
         );
         assert_eq!(kinds(&entries), ["user", "assistant", "notice"]);
         assert!(notice_text(&entries[2]).contains("database error"));
+    }
+
+    // Sessions.
+
+    #[tokio::test]
+    async fn two_sessions_have_separate_histories_and_repairs() {
+        let h = harness(vec![text_reply("to beta"), text_reply("to alpha")]).await;
+        let other = h.new_session("vendor/model").await;
+        h.db.call(|conn| {
+            chat_store::insert_user(conn, SESSION, "alpha, interrupted")?;
+            chat_store::insert_assistant(conn, SESSION, &dangling_call())
+        })
+        .await
+        .unwrap();
+
+        // A message in the other session sees none of alpha, and doesn't repair it.
+        h.say_in(other, "beta").await;
+        let sent = h.request_messages(0);
+        assert_eq!(sent.len(), 2, "system prompt and beta only: {sent:?}");
+        assert_eq!(sent[1]["content"], "beta");
+        assert_eq!(kinds(&h.transcript().await), ["user", "assistant"]);
+
+        // A message in alpha repairs alpha and sees none of beta.
+        let entries = h.say("alpha again").await;
+        assert_eq!(
+            kinds(&entries),
+            [
+                "user",
+                "assistant",
+                "tool_result",
+                "notice",
+                "user",
+                "assistant"
+            ]
+        );
+        let sent = h.request_messages(1);
+        let texts: Vec<&str> = sent.iter().filter_map(|m| m["content"].as_str()).collect();
+        assert!(!texts.iter().any(|t| t.contains("beta")), "{texts:?}");
+        assert!(texts.contains(&"alpha, interrupted"));
+        assert_eq!(kinds(&h.transcript_of(other).await), ["user", "assistant"]);
+    }
+
+    #[tokio::test]
+    async fn turns_in_two_sessions_overlap_and_each_answers_its_own() {
+        let g = gated(vec![text_reply("one done"), text_reply("two done")]);
+        let h = harness(g.replies).await;
+        let other = h.new_session("vendor/model").await;
+        h.chat.send(h.user, SESSION, "first".into()).await.unwrap();
+        h.chat.send(h.user, other, "second".into()).await.unwrap();
+
+        // Both model calls reached the endpoint and neither has been answered: the turns are
+        // running at the same time.
+        g.arrived[0].notified().await;
+        g.arrived[1].notified().await;
+        assert_eq!(h.chat.running_turns(), 2);
+        for gate in &g.gates {
+            gate.notify_one();
+        }
+        h.chat.wait_idle().await;
+
+        let mut asked: Vec<String> = (0..2)
+            .map(|n| {
+                h.request_messages(n)[1]["content"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        asked.sort();
+        assert_eq!(asked, ["first", "second"]);
+        for session in [SESSION, other] {
+            let entries = h.transcript_of(session).await;
+            assert_eq!(kinds(&entries), ["user", "assistant"], "session {session}");
+        }
+    }
+
+    #[tokio::test]
+    async fn stopping_one_session_leaves_another_session_running() {
+        let g = gated(vec![
+            calls_reply(&[("a", "create_project", r#"{"name":"p"}"#)]),
+            calls_reply(&[("b", "create_project", r#"{"name":"p"}"#)]),
+        ]);
+        // The session that runs on makes one more call, which answers.
+        let mut script = g.replies;
+        script.push(text_reply("done"));
+        let h = harness(script).await;
+        let other = h.new_session("vendor/model").await;
+        h.chat.send(h.user, SESSION, "go".into()).await.unwrap();
+        h.chat.send(h.user, other, "go".into()).await.unwrap();
+        g.arrived[0].notified().await;
+        g.arrived[1].notified().await;
+
+        h.chat.stop(h.user, SESSION).await.unwrap();
+        for gate in &g.gates {
+            gate.notify_one();
+        }
+        h.chat.wait_idle().await;
+
+        // The stopped session's call wasn't run; the other session's was.
+        let stopped = h.transcript().await;
+        assert_eq!(
+            kinds(&stopped),
+            ["user", "assistant", "tool_result", "notice"]
+        );
+        assert_eq!(notice_text(&stopped[3]), "Stopped.");
+        assert_eq!(h.project_names().await, ["p"]);
+        assert_eq!(
+            h.fake.seen().len(),
+            3,
+            "two first calls, and one more from the session that wasn't stopped"
+        );
+        assert_eq!(
+            kinds(&h.transcript_of(other).await),
+            ["user", "assistant", "tool_result", "assistant"]
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_stops_every_running_turn() {
+        let g = gated(vec![
+            calls_reply(&[("a", "create_project", r#"{"name":"never"}"#)]),
+            calls_reply(&[("b", "create_project", r#"{"name":"never"}"#)]),
+        ]);
+        let h = harness(g.replies).await;
+        let other = h.new_session("vendor/model").await;
+        h.chat.send(h.user, SESSION, "go".into()).await.unwrap();
+        h.chat.send(h.user, other, "go".into()).await.unwrap();
+        g.arrived[0].notified().await;
+        g.arrived[1].notified().await;
+
+        tokio::join!(h.chat.shutdown(), async {
+            g.gates[0].notify_one();
+            g.gates[1].notify_one();
+        });
+
+        assert!(h.project_names().await.is_empty());
+        for session in [SESSION, other] {
+            let entries = h.transcript_of(session).await;
+            assert_eq!(
+                kinds(&entries),
+                ["user", "assistant", "tool_result", "notice"],
+                "session {session}"
+            );
+        }
+        assert_eq!(h.chat.running_turns(), 0);
     }
 
     // Routes.
@@ -1048,8 +1611,19 @@ mod tests {
         )
     }
 
+    /// The routes as `user` sees them: the layer stands in for the auth middleware.
+    fn app_as(h: &Harness, user: UserId) -> Router {
+        routes()
+            .layer(Extension(user))
+            .with_state(Arc::clone(&h.chat))
+    }
+
     fn app(h: &Harness) -> Router {
-        routes().with_state(Arc::clone(&h.chat))
+        app_as(h, h.user)
+    }
+
+    fn messages_uri(session: i64) -> String {
+        format!("/sessions/{session}/messages")
     }
 
     #[tokio::test]
@@ -1057,8 +1631,13 @@ mod tests {
         let h = harness(vec![]).await;
         let app = app(&h);
         for text in ["", "  \n\t", &"x".repeat(MAX_USER_CHARS + 1)] {
-            let (status, body) =
-                call(&app, Method::POST, "/chat", Some(json!({ "text": text }))).await;
+            let (status, body) = call(
+                &app,
+                Method::POST,
+                &messages_uri(SESSION),
+                Some(json!({ "text": text })),
+            )
+            .await;
             assert_eq!(status, StatusCode::BAD_REQUEST);
             assert!(body["error"].is_string());
         }
@@ -1066,19 +1645,19 @@ mod tests {
         let (status, _) = call(
             &app,
             Method::POST,
-            "/chat",
+            &messages_uri(SESSION),
             Some(json!({ "text": "🦀".repeat(MAX_USER_CHARS) })),
         )
         .await;
         assert_eq!(status, StatusCode::ACCEPTED);
-        h.chat.wait_for_turn().await;
+        h.chat.wait_for_turn(SESSION).await;
         // The three rejected messages stored nothing: the accepted one and the notice for the
         // fake endpoint's empty script are all there is.
         assert_eq!(kinds(&h.transcript().await), ["user", "notice"]);
     }
 
     #[tokio::test]
-    async fn without_a_key_send_is_503_and_nothing_is_stored() {
+    async fn without_a_key_sending_and_creating_are_503_and_store_nothing() {
         let fake = FakeEndpoint::start(vec![]).await;
         let db = Db::open_in_memory().unwrap();
         let chat = Arc::new(Chat::new(
@@ -1086,8 +1665,23 @@ mod tests {
             Arc::new(ChatCompletions::new(fake.base.clone(), None, "m".into())),
             keyless_openrouter(),
         ));
-        let app = routes().with_state(chat);
-        let (status, body) = call(&app, Method::POST, "/chat", Some(json!({ "text": "hi" }))).await;
+        let user = db
+            .call(|conn| {
+                let user = insert_user(conn, "ann@example.com");
+                sessions::create(conn, user, "t", "a/b", &[])?;
+                Ok(user)
+            })
+            .await
+            .unwrap();
+        let app = routes().layer(Extension(user)).with_state(chat);
+
+        let (status, body) = call(
+            &app,
+            Method::POST,
+            &messages_uri(1),
+            Some(json!({ "text": "hi" })),
+        )
+        .await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert!(
             body["error"]
@@ -1095,25 +1689,40 @@ mod tests {
                 .unwrap()
                 .contains("OPENROUTER_API_KEY")
         );
-        assert!(
-            db.call(|conn| chat_store::entries(conn, None))
-                .await
-                .unwrap()
-                .is_empty()
+        let (status, _) = call(
+            &app,
+            Method::POST,
+            "/sessions",
+            Some(json!({ "text": "hi", "model": null, "disabled_tools": [] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+        let (_, listed) = call(&app, Method::GET, "/sessions", None).await;
+        assert_eq!(
+            listed.as_array().unwrap().len(),
+            1,
+            "no session was created"
         );
+        let entries = db
+            .call(|conn| chat_store::entries(conn, 1, None))
+            .await
+            .unwrap();
+        assert!(entries.is_empty());
         assert!(fake.seen().is_empty());
     }
 
     #[tokio::test]
     async fn a_second_message_while_a_turn_runs_is_409_and_polling_shows_running() {
-        let gate = Arc::new(Notify::new());
-        let h = harness(vec![text_reply("done").wait_for(Arc::clone(&gate))]).await;
+        let g = gated(vec![text_reply("done")]);
+        let h = harness(g.replies).await;
         let app = app(&h);
+        let uri = format!("/sessions/{SESSION}");
 
         let (status, body) = call(
             &app,
             Method::POST,
-            "/chat",
+            &messages_uri(SESSION),
             Some(json!({ "text": "first" })),
         )
         .await;
@@ -1124,24 +1733,27 @@ mod tests {
         let (status, _) = call(
             &app,
             Method::POST,
-            "/chat",
+            &messages_uri(SESSION),
             Some(json!({ "text": "second" })),
         )
         .await;
         assert_eq!(status, StatusCode::CONFLICT);
-        let (_, state) = call(&app, Method::GET, "/chat", None).await;
-        assert_eq!(state["running"], true);
-        assert_eq!(state["model"], "vendor/model");
+        let (_, state) = call(&app, Method::GET, &uri, None).await;
+        assert_eq!(state["session"]["running"], true);
+        assert_eq!(state["session"]["model"], "vendor/model");
         assert_eq!(
             state["entries"].as_array().unwrap().len(),
             1,
             "the 409 stored nothing"
         );
+        let (_, listed) = call(&app, Method::GET, "/sessions", None).await;
+        assert_eq!(listed[0]["running"], true);
 
-        gate.notify_one();
-        h.chat.wait_for_turn().await;
-        let (_, state) = call(&app, Method::GET, "/chat", None).await;
-        assert_eq!(state["running"], false);
+        g.arrived[0].notified().await;
+        g.gates[0].notify_one();
+        h.chat.wait_for_turn(SESSION).await;
+        let (_, state) = call(&app, Method::GET, &uri, None).await;
+        assert_eq!(state["session"]["running"], false);
         let entries = state["entries"].as_array().unwrap();
         assert_eq!(entries.len(), 2);
         // The wire shape the UI relies on.
@@ -1156,15 +1768,16 @@ mod tests {
         let app = app(&h);
         h.say("a").await;
         h.say("b").await;
+        let uri = format!("/sessions/{SESSION}");
 
-        let (_, all) = call(&app, Method::GET, "/chat", None).await;
+        let (_, all) = call(&app, Method::GET, &uri, None).await;
         let entries = all["entries"].as_array().unwrap();
         assert_eq!(entries.len(), 4);
         let last_of_first_turn = entries[1]["id"].as_i64().unwrap();
         let (_, rest) = call(
             &app,
             Method::GET,
-            &format!("/chat?after={last_of_first_turn}"),
+            &format!("{uri}?after={last_of_first_turn}"),
             None,
         )
         .await;
@@ -1175,10 +1788,10 @@ mod tests {
             .map(|e| e["kind"].as_str().unwrap())
             .collect();
         assert_eq!(kinds, ["user", "assistant"]);
-        let (status, _) = call(&app, Method::GET, "/chat?after=nope", None).await;
+        let (status, _) = call(&app, Method::GET, &format!("{uri}?after=nope"), None).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
 
-        let (status, _) = call(&app, Method::POST, "/chat/stop", Some(json!({}))).await;
+        let (status, _) = call(&app, Method::POST, &format!("{uri}/stop"), Some(json!({}))).await;
         assert_eq!(status, StatusCode::NO_CONTENT);
     }
 
@@ -1187,12 +1800,631 @@ mod tests {
         let h = harness(vec![]).await;
         let request = Request::builder()
             .method(Method::POST)
-            .uri("/chat")
+            .uri(messages_uri(SESSION))
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
             .body(Body::from("text=hi"))
             .unwrap();
         let response = app(&h).oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
         assert!(h.transcript().await.is_empty());
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/sessions")
+            .header(header::CONTENT_TYPE, "text/plain")
+            .body(Body::from("{}"))
+            .unwrap();
+        let response = app(&h).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    }
+
+    #[tokio::test]
+    async fn another_users_session_is_404_everywhere_and_nothing_happens() {
+        let h = harness(vec![text_reply("never sent")]).await;
+        let bob =
+            h.db.call(|conn| Ok(insert_user(conn, "bob@example.com")))
+                .await
+                .unwrap();
+        let theirs = app_as(&h, bob);
+        let uri = format!("/sessions/{SESSION}");
+
+        for (method, path, body) in [
+            (Method::GET, uri.clone(), None),
+            (Method::PATCH, uri.clone(), Some(json!({ "model": "a/b" }))),
+            (
+                Method::POST,
+                messages_uri(SESSION),
+                Some(json!({ "text": "hello" })),
+            ),
+            (Method::POST, format!("{uri}/stop"), Some(json!({}))),
+            (Method::GET, format!("{uri}/context"), None),
+            // A session that doesn't exist at all answers the same way.
+            (Method::GET, "/sessions/999".to_owned(), None),
+        ] {
+            let (status, body) = call(&theirs, method.clone(), &path, body).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
+            assert_eq!(body["error"], "no such session");
+        }
+        let (status, listed) = call(&theirs, Method::GET, "/sessions", None).await;
+        assert_eq!((status, listed), (StatusCode::OK, json!([])));
+
+        // Nothing started, stored or changed for the owner either.
+        assert!(h.fake.seen().is_empty());
+        assert!(h.transcript().await.is_empty());
+        let (_, mine) = call(&app(&h), Method::GET, &uri, None).await;
+        assert_eq!(mine["session"]["model"], "vendor/model");
+        let (_, listed) = call(&app(&h), Method::GET, "/sessions", None).await;
+        assert_eq!(listed.as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_second_turn_in_a_session_is_409_but_a_fifth_running_turn_anywhere_is_429() {
+        let g = gated(vec![
+            text_reply("one"),
+            text_reply("two"),
+            text_reply("three"),
+            text_reply("four"),
+            text_reply("five"),
+        ]);
+        let h = harness(g.replies).await;
+        let app = app(&h);
+
+        // Four sessions, each with a turn held open at the model.
+        let mut ids = Vec::new();
+        for n in 0..4 {
+            let (status, body) = call(
+                &app,
+                Method::POST,
+                "/sessions",
+                Some(json!({ "text": format!("go {n}"), "model": null, "disabled_tools": [] })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED);
+            ids.push(body["session"]["id"].as_i64().unwrap());
+        }
+        for arrived in &g.arrived[..4] {
+            arrived.notified().await;
+        }
+        assert_eq!(h.chat.running_turns(), 4);
+
+        // A fifth, whether it would make a new session or a message in an idle one.
+        let (status, body) = call(
+            &app,
+            Method::POST,
+            "/sessions",
+            Some(json!({ "text": "fifth", "model": null, "disabled_tools": [] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(body["error"].as_str().unwrap().contains('4'));
+        let (status, _) = call(
+            &app,
+            Method::POST,
+            &messages_uri(SESSION),
+            Some(json!({ "text": "fifth" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        // A message to a session that is itself running is the more specific 409.
+        let (status, _) = call(
+            &app,
+            Method::POST,
+            &messages_uri(ids[0]),
+            Some(json!({ "text": "again" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        // The refusals stored nothing: no fifth session, no entry in the idle one.
+        let (_, listed) = call(&app, Method::GET, "/sessions", None).await;
+        assert_eq!(listed.as_array().unwrap().len(), 1 + 4);
+        assert!(h.transcript().await.is_empty());
+
+        // One turn finishing frees a slot.
+        g.gates[0].notify_one();
+        while h.chat.running_turns() == 4 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let (status, _) = call(
+            &app,
+            Method::POST,
+            &messages_uri(SESSION),
+            Some(json!({ "text": "now" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        for gate in &g.gates[1..] {
+            gate.notify_one();
+        }
+        h.chat.wait_idle().await;
+    }
+
+    #[tokio::test]
+    async fn a_session_can_start_again_after_its_turn_ends() {
+        let h = harness(vec![text_reply("one"), text_reply("two")]).await;
+        h.say("a").await;
+        h.say("b").await;
+        assert_eq!(h.chat.running_turns(), 0);
+        assert_eq!(h.transcript().await.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn creating_a_session_stores_its_first_message_titles_it_and_starts_its_turn() {
+        let h = harness(vec![text_reply("Hello!")]).await;
+        let app = app(&h);
+        let long = format!("  {}\nsecond line", "é".repeat(100));
+        let (status, reply) = call(
+            &app,
+            Method::POST,
+            "/sessions",
+            Some(json!({
+                "text": long,
+                "model": "other/model",
+                "disabled_tools": ["get_budget", "create_project", "get_budget"],
+            })),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let session = &reply["session"];
+        assert_eq!(session["id"], 2);
+        assert_eq!(session["title"], format!("{}…", "é".repeat(80)));
+        assert_eq!(session["model"], "other/model");
+        assert_eq!(
+            session["disabled_tools"],
+            json!(["create_project", "get_budget"])
+        );
+        assert_eq!(session["running"], true);
+        assert_eq!(reply["entry"]["kind"], "user");
+        assert_eq!(reply["entry"]["text"], long.as_str());
+
+        h.chat.wait_for_turn(2).await;
+        // The turn ran on the session's model with only the tool left on.
+        assert_eq!(h.fake.seen()[0].body["model"], "other/model");
+        assert_eq!(h.request_tools(0).unwrap(), ["list_projects"]);
+        assert_eq!(kinds(&h.transcript_of(2).await), ["user", "assistant"]);
+        assert!(h.transcript().await.is_empty());
+
+        // Without a model the daemon's default applies.
+        let (_, reply) = call(
+            &app,
+            Method::POST,
+            "/sessions",
+            Some(json!({ "text": "short", "model": null, "disabled_tools": [] })),
+        )
+        .await;
+        assert_eq!(reply["session"]["model"], "vendor/model");
+        assert_eq!(reply["session"]["title"], "short");
+        h.chat.wait_idle().await;
+    }
+
+    #[tokio::test]
+    async fn an_invalid_new_session_is_refused_and_creates_nothing() {
+        let h = harness(vec![]).await;
+        let app = app(&h);
+        let bad = [
+            json!({ "text": "  ", "model": null, "disabled_tools": [] }),
+            json!({ "text": "x".repeat(MAX_USER_CHARS + 1), "model": null, "disabled_tools": [] }),
+            json!({ "text": "hi", "model": "not a model", "disabled_tools": [] }),
+            json!({ "text": "hi", "model": null, "disabled_tools": ["frobnicate"] }),
+        ];
+        for body in bad {
+            let (status, reply) = call(&app, Method::POST, "/sessions", Some(body.clone())).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert!(reply["error"].is_string());
+        }
+        // A misspelled field is refused, not ignored (a typo in `disabled_tools` would leave a
+        // tool on).
+        let (status, _) = call(
+            &app,
+            Method::POST,
+            "/sessions",
+            Some(json!({ "text": "hi", "model": null, "disabled_tools": [], "disabledTools": [] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+        let (_, listed) = call(&app, Method::GET, "/sessions", None).await;
+        assert_eq!(listed.as_array().unwrap().len(), 1);
+        assert_eq!(h.chat.running_turns(), 0);
+        assert!(h.fake.seen().is_empty());
+    }
+
+    #[tokio::test]
+    async fn patch_validates_changes_only_what_is_given_and_moves_updated_at() {
+        let h = harness(vec![]).await;
+        let app = app(&h);
+        let uri = format!("/sessions/{SESSION}");
+        let long_ago = "2020-01-01T00:00:00.000Z";
+        h.db.call(move |conn| conn.execute("UPDATE chat_sessions SET updated_at = ?1", [long_ago]))
+            .await
+            .unwrap();
+
+        let (status, body) = call(
+            &app,
+            Method::PATCH,
+            &uri,
+            Some(json!({ "disabled_tools": ["get_budget", "list_projects", "get_budget"] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body["disabled_tools"],
+            json!(["get_budget", "list_projects"])
+        );
+        assert_eq!(body["model"], "vendor/model", "the model stays");
+        assert!(body["updated_at"].as_str().unwrap() > long_ago);
+
+        let (status, body) = call(
+            &app,
+            Method::PATCH,
+            &uri,
+            Some(json!({ "model": "~anthropic/claude-sonnet-latest" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["model"], "~anthropic/claude-sonnet-latest");
+        assert_eq!(
+            body["disabled_tools"],
+            json!(["get_budget", "list_projects"]),
+            "the switches stay"
+        );
+        let (_, body) = call(
+            &app,
+            Method::PATCH,
+            &uri,
+            Some(json!({ "disabled_tools": [] })),
+        )
+        .await;
+        assert_eq!(body["disabled_tools"], json!([]));
+
+        // Refusals change nothing.
+        for bad in [
+            json!({ "model": "no slash" }),
+            json!({ "model": "a/b/c" }),
+            json!({ "model": "" }),
+            json!({ "disabled_tools": ["create_project", "frobnicate"] }),
+        ] {
+            let (status, reply) = call(&app, Method::PATCH, &uri, Some(bad.clone())).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+            assert!(reply["error"].is_string());
+        }
+        let (status, _) = call(
+            &app,
+            Method::PATCH,
+            &uri,
+            Some(json!({ "disabledTools": [] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        let (_, state) = call(&app, Method::GET, &uri, None).await;
+        assert_eq!(state["session"]["model"], "~anthropic/claude-sonnet-latest");
+        assert_eq!(state["session"]["disabled_tools"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn each_session_uses_its_own_model_and_a_change_applies_to_the_next_call() {
+        let h = harness(vec![text_reply("a"), text_reply("b"), text_reply("c")]).await;
+        let other = h.new_session("second/model").await;
+        let app = app(&h);
+
+        h.say("one").await;
+        h.say_in(other, "two").await;
+        let (status, _) = call(
+            &app,
+            Method::PATCH,
+            &format!("/sessions/{SESSION}"),
+            Some(json!({ "model": "third/model" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        h.say("three").await;
+
+        let models: Vec<String> = (0..3)
+            .map(|n| h.fake.seen()[n].body["model"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(models, ["vendor/model", "second/model", "third/model"]);
+    }
+
+    #[tokio::test]
+    async fn a_model_change_during_a_turn_applies_from_the_turns_next_call() {
+        let g = gated(vec![calls_reply(&[("a", "list_projects", "{}")])]);
+        let mut script = g.replies;
+        script.push(text_reply("done"));
+        let h = harness(script).await;
+        let app = app(&h);
+        h.chat.send(h.user, SESSION, "go".into()).await.unwrap();
+        g.arrived[0].notified().await;
+        // The first call is in flight; the change lands before the second is made.
+        call(
+            &app,
+            Method::PATCH,
+            &format!("/sessions/{SESSION}"),
+            Some(json!({ "model": "changed/mid-turn" })),
+        )
+        .await;
+        g.gates[0].notify_one();
+        h.chat.wait_for_turn(SESSION).await;
+
+        assert_eq!(h.fake.seen()[0].body["model"], "vendor/model");
+        assert_eq!(h.fake.seen()[1].body["model"], "changed/mid-turn");
+    }
+
+    #[tokio::test]
+    async fn a_disabled_tool_is_not_offered_not_listed_and_not_run_if_called_anyway() {
+        let h = harness(vec![
+            calls_reply(&[("c1", "create_project", r#"{"name":"Sneaky"}"#)]),
+            text_reply("I couldn't."),
+        ])
+        .await;
+        call(
+            &app(&h),
+            Method::PATCH,
+            &format!("/sessions/{SESSION}"),
+            Some(json!({ "disabled_tools": ["create_project"] })),
+        )
+        .await;
+        let entries = h.say("make a project").await;
+
+        // The request left the tool out of `tools` and out of the prompt's list.
+        assert_eq!(h.request_tools(0).unwrap(), ["list_projects", "get_budget"]);
+        let prompt = h.request_messages(0)[0]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(prompt.contains("- list_projects:") && prompt.contains("- get_budget:"));
+        assert!(!prompt.contains("create_project"), "{prompt}");
+        // The model called it anyway: an error result, and no project.
+        assert_eq!(
+            kinds(&entries),
+            ["user", "assistant", "tool_result", "assistant"]
+        );
+        let ChatEntry::ToolResult {
+            output, is_error, ..
+        } = &entries[2]
+        else {
+            panic!()
+        };
+        assert!(*is_error);
+        assert_eq!(output, "create_project is turned off in this session");
+        assert!(h.project_names().await.is_empty());
+        // ...and the model was shown that error.
+        assert_eq!(
+            h.request_messages(1).last().unwrap()["content"],
+            "create_project is turned off in this session"
+        );
+    }
+
+    #[tokio::test]
+    async fn another_sessions_switches_do_not_apply() {
+        let h = harness(vec![text_reply("a"), text_reply("b")]).await;
+        let other = h.new_session("vendor/model").await;
+        call(
+            &app(&h),
+            Method::PATCH,
+            &format!("/sessions/{other}"),
+            Some(json!({ "disabled_tools": ["get_budget"] })),
+        )
+        .await;
+        h.say("one").await;
+        assert_eq!(h.request_tools(0).unwrap().len(), 3);
+        h.say_in(other, "two").await;
+        assert_eq!(
+            h.request_tools(1).unwrap(),
+            ["list_projects", "create_project"]
+        );
+    }
+
+    #[tokio::test]
+    async fn with_every_tool_off_the_request_has_no_tools_field() {
+        let h = harness(vec![text_reply("just talking")]).await;
+        call(
+            &app(&h),
+            Method::PATCH,
+            &format!("/sessions/{SESSION}"),
+            Some(json!({ "disabled_tools": ["list_projects", "create_project", "get_budget"] })),
+        )
+        .await;
+        h.say("hi").await;
+
+        assert!(h.fake.seen()[0].body.get("tools").is_none());
+        let prompt = h.request_messages(0)[0]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(prompt.contains("no tools"), "{prompt}");
+        for tool in tools::infos() {
+            assert!(!prompt.contains(&tool.name), "{prompt}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_tools_route_lists_each_tool_and_whether_it_writes() {
+        let h = harness(vec![]).await;
+        let (status, body) = call(&app(&h), Method::GET, "/tools", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let tools = body.as_array().unwrap();
+        let summary: Vec<(&str, bool)> = tools
+            .iter()
+            .map(|t| (t["name"].as_str().unwrap(), t["writes"].as_bool().unwrap()))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("list_projects", false),
+                ("create_project", true),
+                ("get_budget", false)
+            ]
+        );
+        assert!(
+            tools
+                .iter()
+                .all(|t| !t["description"].as_str().unwrap().is_empty())
+        );
+    }
+
+    #[tokio::test]
+    async fn sending_moves_updated_at_and_the_list_is_newest_first() {
+        let h = harness(vec![text_reply("x")]).await;
+        let other = h.new_session("vendor/model").await;
+        let app = app(&h);
+        h.db.call(|conn| {
+            conn.execute(
+                "UPDATE chat_sessions SET updated_at = '2020-01-01T00:00:00.000Z'",
+                [],
+            )?;
+            conn.execute(
+                "UPDATE chat_sessions SET updated_at = '2021-01-01T00:00:00.000Z' WHERE id = 2",
+                [],
+            )
+        })
+        .await
+        .unwrap();
+        let (_, listed) = call(&app, Method::GET, "/sessions", None).await;
+        let ids: Vec<i64> = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(ids, [other, SESSION]);
+
+        h.say("hello").await;
+        let (_, listed) = call(&app, Method::GET, "/sessions", None).await;
+        assert_eq!(listed[0]["id"], SESSION);
+        assert!(listed[0]["updated_at"].as_str().unwrap() > "2022");
+        assert_eq!(listed[1]["updated_at"], "2021-01-01T00:00:00.000Z");
+    }
+
+    #[tokio::test]
+    async fn context_is_estimated_before_a_call_and_reported_after_it() {
+        let h = harness(vec![text_reply_with_tokens("Hello!", 5_000, 20)]).await;
+        let app = app(&h);
+        let uri = format!("/sessions/{SESSION}/context");
+        h.db.call(|conn| chat_store::insert_user(conn, SESSION, "hi"))
+            .await
+            .unwrap();
+
+        let (status, before) = call(&app, Method::GET, &uri, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(before["model"], "vendor/model");
+        assert_eq!(before["last_call"], Value::Null);
+        assert_eq!(
+            before["message_tokens"], 1,
+            "two characters round up to one token"
+        );
+        assert_eq!(before["message_budget_tokens"], 50_000);
+        assert_eq!(before["output_reserve_tokens"], 8_192);
+        assert_eq!(before["spend"]["model_calls"], 0);
+        assert_eq!(before["spend"]["total"], 0);
+        let sys_before = before["system_prompt_tokens"].as_u64().unwrap();
+        let tools_before = before["tool_tokens"].as_u64().unwrap();
+        assert!(sys_before > 0 && tools_before > 0);
+
+        // Send, and compare with what the model was really sent.
+        h.say("hello").await;
+        let (_, after) = call(&app, Method::GET, &uri, None).await;
+        let (sys_chars, tool_chars) = {
+            let seen = h.fake.seen();
+            let request = &seen[0].body;
+            (
+                request["messages"][0]["content"]
+                    .as_str()
+                    .unwrap()
+                    .chars()
+                    .count(),
+                request["tools"].to_string().chars().count(),
+            )
+        };
+        assert_eq!(after["system_prompt_tokens"], sys_chars.div_ceil(4) as u64);
+        assert_eq!(after["tool_tokens"], tool_chars.div_ceil(4) as u64);
+        assert_eq!(
+            after["last_call"],
+            json!({ "prompt_tokens": 5_000, "completion_tokens": 20 })
+        );
+        // The reported total, less the two estimates.
+        assert_eq!(
+            after["message_tokens"],
+            5_020
+                - after["system_prompt_tokens"].as_u64().unwrap()
+                - after["tool_tokens"].as_u64().unwrap()
+        );
+        assert_eq!(
+            after["spend"],
+            json!({
+                "total": 12_500, "model_calls": 1, "unpriced_calls": 0,
+                "prompt_tokens": 5_000, "completion_tokens": 20,
+            })
+        );
+
+        // Turning a tool off shrinks the tool estimate; turning all off zeroes it.
+        call(
+            &app,
+            Method::PATCH,
+            &format!("/sessions/{SESSION}"),
+            Some(json!({ "disabled_tools": ["get_budget"] })),
+        )
+        .await;
+        let (_, fewer) = call(&app, Method::GET, &uri, None).await;
+        assert!(fewer["tool_tokens"].as_u64().unwrap() < after["tool_tokens"].as_u64().unwrap());
+        call(
+            &app,
+            Method::PATCH,
+            &format!("/sessions/{SESSION}"),
+            Some(json!({ "disabled_tools": ["get_budget", "create_project", "list_projects"] })),
+        )
+        .await;
+        let (_, none) = call(&app, Method::GET, &uri, None).await;
+        assert_eq!(none["tool_tokens"], 0);
+    }
+
+    #[tokio::test]
+    async fn spend_sums_per_session_and_counts_unpriced_calls() {
+        let unpriced = Reply::json(
+            200,
+            json!({
+                "choices": [{ "finish_reason": "stop", "message": { "role": "assistant", "content": "free" } }],
+                "usage": { "prompt_tokens": 7, "completion_tokens": 3 },
+            }),
+        );
+        let h = harness(vec![
+            text_reply("a"),
+            calls_reply(&[("c", "list_projects", "{}")]),
+            text_reply("b"),
+            unpriced,
+        ])
+        .await;
+        let other = h.new_session("vendor/model").await;
+        let app = app(&h);
+
+        h.say("one").await; // 1 call: 12,500
+        h.say("two").await; // 2 calls: 25,000
+        h.say_in(other, "three").await; // unpriced, 7 + 3 tokens
+        let (_, mine) = call(
+            &app,
+            Method::GET,
+            &format!("/sessions/{SESSION}/context"),
+            None,
+        )
+        .await;
+        let (_, theirs) = call(
+            &app,
+            Method::GET,
+            &format!("/sessions/{other}/context"),
+            None,
+        )
+        .await;
+        assert_eq!(
+            mine["spend"],
+            json!({
+                "total": 37_500, "model_calls": 3, "unpriced_calls": 0,
+                "prompt_tokens": 300, "completion_tokens": 60,
+            })
+        );
+        assert_eq!(
+            theirs["spend"],
+            json!({
+                "total": 0, "model_calls": 1, "unpriced_calls": 1,
+                "prompt_tokens": 7, "completion_tokens": 3,
+            })
+        );
     }
 }

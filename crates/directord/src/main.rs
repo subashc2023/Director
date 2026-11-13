@@ -1,6 +1,7 @@
 //! directord: the always-on Director daemon. It owns all state; every client (web UI, desktop
 //! app, and later the TUI and chat channels) talks to it over HTTP.
 
+mod auth;
 mod chat;
 mod chat_completions;
 mod chat_store;
@@ -10,6 +11,7 @@ mod money;
 mod openrouter;
 mod projects;
 mod secret;
+mod sessions;
 mod tools;
 
 use std::env::{self, VarError};
