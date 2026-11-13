@@ -21,7 +21,7 @@ use ts_rs::TS;
 use crate::auth::{self, Auth, Caller, UserId};
 use crate::chat::{self, Chat};
 use crate::db::Db;
-use crate::keys::Keys;
+use crate::inference::Inference;
 use crate::openrouter::{self, OpenRouter, OpenRouterError};
 use crate::projects;
 use crate::providers;
@@ -32,7 +32,7 @@ pub struct AppState {
     pub auth: Arc<Auth>,
     pub openrouter: Arc<OpenRouter>,
     pub chat: Arc<Chat>,
-    pub keys: Arc<Keys>,
+    pub inference: Arc<Inference>,
 }
 
 /// Builds the whole HTTP app. With `web_dir`, also serves that directory (a built SPA) for
@@ -52,7 +52,7 @@ pub fn router(state: AppState, web_dir: Option<&Path>) -> io::Result<Router> {
         .merge(projects::routes().with_state(state.db))
         .merge(openrouter::routes().with_state(state.openrouter))
         .merge(chat::routes().with_state(state.chat))
-        .merge(providers::routes().with_state(state.keys))
+        .merge(providers::routes().with_state(state.inference))
         // Without this, unknown /api paths would fall through to the web UI's index.html.
         .fallback(|| async { ApiError::new(StatusCode::NOT_FOUND, "no such API route") });
 
@@ -334,7 +334,8 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
-    use crate::chat_completions::ChatCompletions;
+    use crate::keys::Keys;
+    use crate::pricing::PriceBook;
 
     const HOST: &str = "127.0.0.1:7777";
 
@@ -401,11 +402,6 @@ mod tests {
         // OpenRouter. The key store shares the app's database, so saved keys persist like real
         // ones.
         let keys = Arc::new(Keys::for_test(db.clone(), environment));
-        let completions = ChatCompletions::new(
-            "http://127.0.0.1:9".parse().unwrap(),
-            Arc::clone(&keys),
-            "test/model".to_owned(),
-        );
         let openrouter = Arc::new(
             OpenRouter::new(
                 "http://127.0.0.1:9/api/v1".parse().unwrap(),
@@ -413,16 +409,22 @@ mod tests {
             )
             .unwrap(),
         );
+        let inference = Arc::new(Inference::new(
+            keys,
+            PriceBook::new(Arc::clone(&openrouter)),
+            "test/model".to_owned(),
+            |_| "http://127.0.0.1:9".parse().unwrap(),
+        ));
         AppState {
             chat: Arc::new(Chat::new(
                 db.clone(),
-                Arc::new(completions),
+                Arc::clone(&inference),
                 Arc::clone(&openrouter),
             )),
             auth: Arc::new(Auth::new(db.clone())),
             db,
             openrouter,
-            keys,
+            inference,
         }
     }
 

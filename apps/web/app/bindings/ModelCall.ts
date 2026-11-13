@@ -12,9 +12,9 @@ id: number, created_at: string,
 /**
  * The model that answered, as the endpoint reported it.
  */
-model: string,
+model: string, 
 /**
- * The provider the call went to (a providers id).
+ * The provider the call went to (a `providers` id).
  */
 provider: string, prompt_tokens: number | null, completion_tokens: number | null, 
 /**

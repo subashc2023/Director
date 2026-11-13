@@ -1,8 +1,14 @@
 # Direct providers and full model lists
 
-Status: building (2026-11-13). The user asked to "begin on the direct providers now" and asked
-why the model picker only offers two Anthropic models when any model should be usable. Their
-instruction to start overrides waiting for plan approval; this file records the decisions.
+Status: built (2026-11-13), awaiting review on branch `direct-providers`. The user asked to
+"begin on the direct providers now" and asked why the model picker only offers two Anthropic
+models when any model should be usable. Their instruction to start overrides waiting for plan
+approval; this file records the decisions.
+
+Changed while building, at the user's direction: per-session routes (OpenRouter upstream
+sorting and pinning) were removed entirely ("completely unasked for"), and the picker is two
+plain matching dropdowns (provider, model) instead of a table. Migration 8 drops the route
+column; the provider column moved to migration 9.
 
 ## Goal
 
@@ -21,7 +27,8 @@ instruction to start overrides waiting for plan approval; this file records the 
   price, cache prices and prompt-size tiers (`overrides`), so a direct call's cost can be computed
   from its token counts. Ids map mechanically: Anthropic `claude-haiku-5-5` →
   `anthropic/claude-haiku-5.5` (date suffix dropped, digit-dash-digit → dot); OpenAI `gpt-5.4-mini`
-  → `openai/gpt-5.4-mini` (exact, or the entry's `canonical_slug`).
+  → `openai/gpt-5.4-mini` (exact, else with the `-YYYY-MM-DD` suffix dropped). Matching on
+  `canonical_slug` too was dropped: in the catalog it never found an entry these two didn't.
 - **Anthropic's OpenAI-compatible endpoint is for testing, not production**, and has no prompt
   caching; the native Messages API is the supported path. Rust has no official SDK, so raw HTTP
   (`anthropic-version: 2026-10-21`).
@@ -51,11 +58,12 @@ instruction to start overrides waiting for plan approval; this file records the 
    older models reject, and a beta header. (d) **Replay the current turn's assistant messages
    verbatim (thinking included) and earlier turns without thinking blocks.** Earlier turns are then
    sent identically on every call, and dropping them is a leading run, which stays valid. A change
-   to the date or the tools *during* a turn can still fail that turn's next call once; the next
-   message recovers. Picked (d).
-4. **Picker.** A searchable, sortable table of the browsed provider's models; picking a row sets
-   provider, model and route in one PATCH. Choosing a provider alone changes nothing until a model
-   is picked, since model ids differ per provider.
+   to the date, the tools or the history window *during* a turn can still invalidate the turn's
+   blocks: Claude refuses that request with a 400 before generating anything, so it is sent once
+   more without any thinking blocks (the documented recovery; nothing is billed twice). Picked (d).
+4. **Picker.** Two plain dropdowns that look alike: provider, then every model the browsed
+   provider lists. Picking a model sends provider and model in one PATCH. Choosing a provider
+   alone changes nothing until a model is picked, since model ids differ per provider.
 5. **Base URLs.** Constants, except Ollama: `DIRECTOR_OLLAMA_URL` (default
    `http://127.0.0.1:11434/v1`). No SDK variables (see findings).
 
@@ -65,14 +73,13 @@ Rust (`providers.rs`):
 
 ```rust
 pub struct ProviderDef {
-    pub id, label, routes,             // as today
+    pub id, label,
     pub base_url: &'static str,
     pub base_url_var: Option<&'static str>,   // only Ollama: DIRECTOR_OLLAMA_URL
     pub keys: &'static [KeyDef],              // Ollama: none
     pub inference_key: Option<&'static str>,  // None: calls need no key
     pub wire: Wire,                           // ChatCompletions(Dialect) | AnthropicMessages
-    pub pricing: Pricing,                     // Reported | Catalog { author, normalize } | Free
-    pub model_hint: &'static str,
+    pub pricing: Pricing,                     // Reported | Catalog { author, slug } | Free
 }
 pub fn check_model(provider: &ProviderDef, raw: &str) -> Result<(), String>;
 ```
@@ -82,18 +89,18 @@ pub fn check_model(provider: &ProviderDef, raw: &str) -> Result<(), String>;
 is Anthropic's whole `content` array. Each wire sends only its own kind back. `ChatError::NotConfigured`
 and `Rejected` name the key slot.
 
-`inference::Inference` replaces `ChatCompletions` in `chat.rs`: `complete(provider, model, route,
+`inference::Inference` replaces `ChatCompletions` in `chat.rs`: `complete(provider, model,
 messages, tools)`, `ready(provider) -> Result<(), &'static str /* missing key */>`, `models(provider)`.
 
-Schema, migration 8: `chat_entries.provider TEXT` (assistant rows; existing ones backfilled
-`'openrouter'`). `reasoning_details` keeps holding a JSON array: OpenRouter's details, or the
-Anthropic content.
+Schema: migration 8 drops `chat_sessions.route`; migration 9 adds `chat_entries.provider TEXT`
+(assistant rows; existing ones backfilled `'openrouter'`). `reasoning_details` keeps holding a
+JSON array: OpenRouter's details, or the Anthropic content; the provider says which.
 
 HTTP API (TypeScript as ts-rs generates it):
 
 ```ts
-type ProviderInfo = { id: string; label: string; routes: boolean; base_url: string;
-  inference_key: string | null; pricing: ProviderPricing; model_hint: string; keys: KeyInfo[] };
+type ProviderInfo = { id: string; label: string; base_url: string;
+  inference_key: string | null; pricing: ProviderPricing; keys: KeyInfo[] };
 type ProviderPricing = "reported" | "estimated" | "free";
 // GET /api/providers/{id}/models — 404 unknown provider, 503 no key, 502 upstream error, 504 timeout
 type ProviderModels = { models: ProviderModel[]; prices_error: string | null };
@@ -102,7 +109,7 @@ type ProviderModel = { id: string; name: string; context_length: number | null;
 type ModelCall = { /* as today, plus */ provider: string };
 ```
 
-Session create/PATCH: the resulting provider, model and route are checked together. OpenRouter
+Session create/PATCH: the resulting provider and model are checked together. OpenRouter
 models are `author/slug`; other providers' ids are 1–200 characters of `[A-Za-z0-9._:/@+~-]`.
 A new session on a provider other than OpenRouter must name its model (`DIRECTOR_MODEL` is an
 OpenRouter id). A missing key is a 503 naming that provider's slot; Ollama needs none.
@@ -118,24 +125,38 @@ OpenRouter id). A missing key is a 503 naming that provider's slot; Ollama needs
   reasons, usage, errors, model-list pagination.
 - Pricing: tiers, cache reads/writes, unpriced cases, rounding, matching, one fetch per hour.
 - Chat: provider-aware create/PATCH validation and key checks, the provider stored per call,
-  a session switching providers mid-conversation, migration 8.
+  a session switching providers mid-conversation, migrations 8 and 9.
 - End to end, on a copy of the database: OpenRouter with a free model (regression), Ollama with a
   local model (free), the model browser for all four providers (listing is free). Paid Anthropic
   and OpenAI calls only with the user's approval.
 
 ## Steps
 
-1. Plan + migration 8 + the provider column (structural).
-2. Daemon: registry, wires, pricing, `Inference`, model-list route, chat wiring, tests.
-3. UI (parallel agent, against the types above): model browser, provider switching, Providers tab
-   for the new providers, `≈` on estimated costs.
-4. Merge, regenerate bindings, `pnpm check`, live check, docs.
+1. Plan (done, c59135a).
+2. UI (parallel agent): model dropdowns, provider switching, Providers tab for the new providers,
+   `≈` on estimated costs (done; merged in ce3a4b8 with hand-written bindings).
+3. Remove routes, migration 8 (done, 6e781a6).
+4. Daemon: registry, wires, pricing, `Inference`, model-list route, chat wiring, migration 9,
+   tests, regenerated bindings, docs (done).
+
+## What the live check found (2026-11-13, a copy of the database, port 7787)
+
+- OpenRouter: 472 models listed; a free model's turn with a tool call worked, cost $0.
+- OpenAI: 96 models listed, 50 priced from the catalog. No call made (paid; needs approval).
+- Ollama (`gpt-oss` 20B, local): 4 models listed; a turn with a tool call worked, cost $0.
+- A live session moved OpenRouter → Ollama → OpenRouter mid-conversation; each call is recorded
+  with its own provider.
+- Anthropic: the key in this environment is an all-workspaces key, and Anthropic refuses it
+  without an `anthropic-workspace-id` header. The daemon passes Anthropic's message through
+  (502, shown under the model picker). A workspace-scoped key needs nothing more; supporting
+  all-workspaces keys would mean a workspace setting. Not built: the user's call.
 
 ## Risks and rollback
 
-- Migration 8 adds a column; older builds ignore it, so rolling back the binary still reads the
-  database (unlike migrations 3–7).
+- Migrations 8 and 9 drop a column (per-session routes are lost) and add one. Older builds refuse
+  any database at a newer schema version, so a rollback needs the pre-upgrade copy of
+  `director.db` (as with migrations 3–7).
 - Estimated costs can differ from the provider's bill (long-context tiers OpenRouter doesn't
   list, batch or priority pricing). Shown as `≈`, and a missing match is unpriced, not zero.
-- A provider or tool change in the middle of a Claude turn can fail that turn's next call (see
-  decision 3).
+- A provider or tool change in the middle of a Claude turn drops that turn's thinking for the
+  rest of the turn (see decision 3).

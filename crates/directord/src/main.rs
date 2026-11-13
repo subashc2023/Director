@@ -1,21 +1,25 @@
 //! directord: the always-on Director daemon. It owns all state; every client (web UI, desktop
 //! app, and later the TUI and chat channels) talks to it over HTTP.
 
+mod anthropic;
 mod auth;
 mod chat;
 mod chat_completions;
 mod chat_store;
 mod db;
 mod http;
+mod inference;
 mod keys;
 mod money;
 mod openrouter;
+mod pricing;
 mod projects;
 mod providers;
 mod secret;
 mod sessions;
 mod tools;
 
+use std::collections::HashMap;
 use std::env::{self, VarError};
 use std::error::Error;
 use std::net::SocketAddr;
@@ -91,18 +95,25 @@ async fn run() -> Result<(), BoxError> {
         }
     }
 
-    let provider = providers::find(providers::DEFAULT_PROVIDER).expect("the default provider");
-    let base = Url::parse(provider.base_url).expect("a constant URL");
+    let mut bases = HashMap::new();
+    for provider in providers::all() {
+        bases.insert(provider.id, base_url(provider)?);
+    }
     let openrouter = Arc::new(openrouter::OpenRouter::new(
-        base.clone(),
+        bases[providers::DEFAULT_PROVIDER].clone(),
         Arc::clone(&keys),
     )?);
     let model = env_or("DIRECTOR_MODEL", DEFAULT_MODEL)?;
     tracing::info!(%model, "the Director's model");
-    let completions = chat_completions::ChatCompletions::new(base, Arc::clone(&keys), model);
+    let inference = Arc::new(inference::Inference::new(
+        keys,
+        pricing::PriceBook::new(Arc::clone(&openrouter)),
+        model,
+        |provider| bases[provider.id].clone(),
+    ));
     let chat = Arc::new(chat::Chat::new(
         db.clone(),
-        Arc::new(completions),
+        Arc::clone(&inference),
         Arc::clone(&openrouter),
     ));
 
@@ -113,7 +124,7 @@ async fn run() -> Result<(), BoxError> {
             db,
             openrouter,
             chat: Arc::clone(&chat),
-            keys,
+            inference,
         },
         web_dir.as_deref(),
     )
@@ -169,6 +180,21 @@ fn web_dir() -> Result<Option<PathBuf>, BoxError> {
     } else {
         tracing::info!("no web UI build at {DEFAULT_WEB_DIR}; serving the API only");
         Ok(None)
+    }
+}
+
+/// `provider`'s API root: its `base_url`, or what its `base_url_var` sets (local servers only;
+/// see `providers::ProviderDef`). It must be http(s).
+fn base_url(provider: &providers::ProviderDef) -> Result<Url, BoxError> {
+    let (raw, source) = match provider.base_url_var {
+        Some(var) => (env_or(var, provider.base_url)?, var),
+        None => (provider.base_url.to_owned(), provider.id),
+    };
+    // The value isn't repeated: a URL can carry credentials.
+    match Url::parse(&raw) {
+        Ok(url) if matches!(url.scheme(), "http" | "https") => Ok(url),
+        Ok(_) => Err(format!("{source} is not an http(s) URL").into()),
+        Err(err) => Err(format!("{source} is not a URL: {err}").into()),
     }
 }
 

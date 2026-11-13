@@ -9,8 +9,10 @@ This repository is the start of that: the daemon, the web UI and the desktop she
 end to end. They support four features:
 
 - **Accounts.** The first visit creates the owner account; after that you sign in.
-- **Chat with the Director:** many sessions, each with its own provider, model and route, tool
-  settings (allow, ask or deny per tool), context and spend. Each one is an agent loop with tools, a persisted transcript, and the cost of every call.
+- **Chat with the Director:** many sessions, each with its own provider (OpenRouter, Anthropic,
+  OpenAI or a local Ollama), model (any the provider lists), tool settings (allow, ask or deny per
+  tool), context and spend. Each one is an agent loop with tools, a persisted transcript, and the
+  cost of every call.
 - **Usage:** read-only OpenRouter balance, spend, usage, BYOK keys, prices and providers.
 - **Projects.**
 
@@ -71,7 +73,18 @@ Daemon settings are environment variables:
 | `RUST_LOG`                  | `info`                       | Log filter, e.g. `info,tower_http=debug` for requests.                                  |
 | `OPENROUTER_API_KEY`        | unset                        | OpenRouter inference key: model calls and the Usage page's key section. Or Settings.    |
 | `OPENROUTER_MANAGEMENT_KEY` | unset                        | OpenRouter management key, read-only: balance, 30-day activity, BYOK keys. Or Settings. |
-| `DIRECTOR_MODEL`            | `anthropic/claude-haiku-5.5` | The model new chat sessions start with. A `:free` model costs nothing.                  |
+| `ANTHROPIC_API_KEY`         | unset                        | Anthropic key for sessions on Anthropic. It must be scoped to a workspace. Or Settings. |
+| `OPENAI_API_KEY`            | unset                        | OpenAI key for sessions on OpenAI. Or Settings.                                         |
+| `DIRECTOR_OLLAMA_URL`       | `http://127.0.0.1:11434/v1`  | Ollama's OpenAI-compatible API, for sessions on Ollama. Needs no key.                   |
+| `DIRECTOR_MODEL`            | `anthropic/claude-haiku-5.5` | The model new OpenRouter sessions start with. A `:free` model costs nothing.            |
+
+Other providers' base URLs are fixed. The daemon ignores the SDKs' variables such as
+`ANTHROPIC_BASE_URL`: following one would send that provider's key wherever it points.
+
+**What a call costs.** OpenRouter reports each call's cost. Anthropic and OpenAI report only
+tokens, so the daemon estimates the cost from OpenRouter's public price list (read at most once an
+hour), including prompt-cache and long-prompt prices; the UI marks these with `≈`. A model the list
+doesn't have is unpriced, never counted as free. Ollama calls cost nothing.
 
 **Where a key comes from:**
 
@@ -81,8 +94,8 @@ Daemon settings are environment variables:
   startup. It never overrides variables that are already set, and it can also hold the other
   variables above.
 - **Errors.** A missing key makes the features that need it answer 503, naming both ways to set
-  it. A key that is set but empty, or a malformed `.env`, stops startup. The model catalog needs
-  no key.
+  it. A key that is set but empty, or a malformed `.env`, stops startup. OpenRouter's model
+  catalog needs no key; Anthropic's and OpenAI's model lists need theirs.
 
 Saved keys are encrypted (AES-256-GCM) in `director.db`, with a master key in
 `<data dir>/secret.key`, created at first start. Back the two up together. A copy of

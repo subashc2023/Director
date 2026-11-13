@@ -205,6 +205,11 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE chat_sessions DROP COLUMN disabled_tools;",
     // 8: per-session routes (which upstream OpenRouter uses) are gone; OpenRouter picks.
     "ALTER TABLE chat_sessions DROP COLUMN route;",
+    // 9: the provider an assistant entry's call went to (a `providers` id), which also says what
+    // its `reasoning_details` hold: OpenRouter's reasoning details, or Anthropic's whole content
+    // array. Every earlier assistant entry came from OpenRouter.
+    "ALTER TABLE chat_entries ADD COLUMN provider TEXT;
+    UPDATE chat_entries SET provider = 'openrouter' WHERE kind = 'assistant';",
 ];
 
 /// The schema version this build writes: the number of migrations.
@@ -602,6 +607,40 @@ mod tests {
         assert_eq!(
             query::<String>(&db, "SELECT title || '|' || provider FROM chat_sessions"),
             ["t|openrouter"]
+        );
+    }
+
+    #[test]
+    fn migration_9_records_that_every_earlier_reply_came_from_openrouter() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("director.db");
+        let conn = Connection::open(&path).unwrap();
+        for sql in &MIGRATIONS[..8] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 8).unwrap();
+        conn.execute_batch(
+            "INSERT INTO chat_sessions (title, model) VALUES ('t', 'a/b');
+             INSERT INTO chat_entries (session_id, kind, text) VALUES (1, 'user', 'hi');
+             INSERT INTO chat_entries (session_id, kind, model, tool_calls)
+                 VALUES (1, 'assistant', 'a/b', '[]');
+             INSERT INTO chat_entries (session_id, kind, text) VALUES (1, 'notice', 'n');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let db = Db::open(&path).unwrap();
+
+        assert_eq!(
+            query::<String>(
+                &db,
+                "SELECT kind || '|' || COALESCE(provider, 'null') FROM chat_entries ORDER BY id"
+            ),
+            ["user|null", "assistant|openrouter", "notice|null"]
+        );
+        assert_eq!(
+            query::<i64>(&db, "SELECT user_version FROM pragma_user_version"),
+            [SCHEMA_VERSION]
         );
     }
 

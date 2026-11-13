@@ -7,7 +7,8 @@ export type Session = { id: number,
  */
 title: string, 
 /**
- * A valid `openrouter::ModelId`. A change applies from the session's next model call.
+ * A model id of the session's provider (`providers::check_model`). A change applies from
+ * the session's next model call.
  */
 model: string, 
 /**
@@ -29,7 +30,7 @@ awaiting_approval: string | null,
  * A `providers` id: where the session's model calls go and whose key pays. A change
  * applies from the session's next model call.
  */
-provider: string,
+provider: string, 
 /**
  * Whether a turn is running in this session.
  */

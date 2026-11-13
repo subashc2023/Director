@@ -33,14 +33,13 @@ use tokio::time::Instant;
 use ts_rs::TS;
 
 use crate::auth::UserId;
-use crate::chat_completions::{
-    ChatCompletions, FinishReason, Message, ToolCall, ToolSpec, tools_json,
-};
+use crate::chat_completions::{FinishReason, Message, ToolCall, ToolSpec, tools_json};
 use crate::chat_store::{self, ChatEntry, HISTORY_CHAR_BUDGET};
 use crate::db::Db;
 use crate::http::{ApiError, ApiErrorBody};
+use crate::inference::Inference;
 use crate::money::UsdNanos;
-use crate::openrouter::{INFERENCE_KEY_VAR, ModelId, OpenRouter};
+use crate::openrouter::OpenRouter;
 use crate::providers;
 use crate::sessions::{
     self, NewSession, NewSessionReply, Session, SessionContext, SessionDefaults, SessionState,
@@ -122,7 +121,7 @@ pub struct Decision {
 /// than `MAX_RUNNING_TURNS` running" is one atomic check, and it is never held across an await.
 pub struct Chat {
     db: Db,
-    completions: Arc<ChatCompletions>,
+    inference: Arc<Inference>,
     /// For the `get_budget` tool.
     openrouter: Arc<OpenRouter>,
     turns: Mutex<Turns>,
@@ -171,10 +170,11 @@ pub enum SessionError {
     NotFound,
     Blank,
     TooLong,
-    /// The request names a model, tool or toolset that doesn't exist; the message says which.
+    /// The request names a provider, model, tool or toolset that doesn't exist; the message says
+    /// which.
     Invalid(String),
-    /// The model endpoint has no API key.
-    NotConfigured,
+    /// The session's provider needs a key it doesn't have: the empty slot.
+    NotConfigured(&'static str),
     /// This session's turn is already running.
     Busy,
     /// The session isn't waiting for a decision on that tool call.
@@ -200,9 +200,9 @@ impl IntoResponse for SessionError {
                 format!("text must be at most {MAX_USER_CHARS} characters"),
             ),
             SessionError::Invalid(message) => (StatusCode::BAD_REQUEST, message),
-            SessionError::NotConfigured => (
+            SessionError::NotConfigured(slot) => (
                 StatusCode::SERVICE_UNAVAILABLE,
-                providers::missing_key_message(INFERENCE_KEY_VAR),
+                providers::missing_key_message(slot),
             ),
             SessionError::Busy => (
                 StatusCode::CONFLICT,
@@ -222,13 +222,6 @@ impl IntoResponse for SessionError {
     }
 }
 
-/// `raw` if it is a model id (`author/slug`); the error is a message for the client.
-fn parse_model(raw: String) -> Result<String, SessionError> {
-    ModelId::parse(&raw)
-        .map(|_| raw)
-        .map_err(SessionError::Invalid)
-}
-
 /// The text of a first or later message, checked. Doesn't change it: it is stored as written.
 fn check_text(text: &str) -> Result<(), SessionError> {
     if text.trim().is_empty() {
@@ -241,12 +234,24 @@ fn check_text(text: &str) -> Result<(), SessionError> {
 }
 
 impl Chat {
-    pub fn new(db: Db, completions: Arc<ChatCompletions>, openrouter: Arc<OpenRouter>) -> Self {
+    pub fn new(db: Db, inference: Arc<Inference>, openrouter: Arc<OpenRouter>) -> Self {
         Self {
             db,
-            completions,
+            inference,
             openrouter,
             turns: Mutex::new(Turns::default()),
+        }
+    }
+
+    /// `NotConfigured` when `provider` needs a key that isn't there. A provider this build
+    /// doesn't know passes: the turn says so in the transcript.
+    fn check_ready(&self, provider: &str) -> Result<(), SessionError> {
+        match providers::find(provider) {
+            Some(provider) => self
+                .inference
+                .ready(provider)
+                .map_err(SessionError::NotConfigured),
+            None => Ok(()),
         }
     }
 
@@ -299,9 +304,28 @@ impl Chat {
         input: NewSession,
     ) -> Result<NewSessionReply, SessionError> {
         check_text(&input.text)?;
+        let provider = providers::check_provider(
+            input
+                .provider
+                .as_deref()
+                .unwrap_or(providers::DEFAULT_PROVIDER),
+        )
+        .map_err(SessionError::Invalid)?;
         let model = match input.model {
-            Some(model) => parse_model(model)?,
-            None => self.completions.default_model().to_owned(),
+            Some(model) => {
+                providers::check_model(provider, &model).map_err(SessionError::Invalid)?;
+                model
+            }
+            // `DIRECTOR_MODEL` is an OpenRouter id.
+            None if provider.id == providers::DEFAULT_PROVIDER => {
+                self.inference.default_model().to_owned()
+            }
+            None => {
+                return Err(SessionError::Invalid(format!(
+                    "a session on {} needs a model",
+                    provider.label
+                )));
+            }
         };
         let tools = ToolSettings {
             hidden_toolsets: tools::parse_hidden(&input.hidden_toolsets)
@@ -309,13 +333,9 @@ impl Chat {
             tool_policies: input.tool_policies,
         };
         tools::check_policies(&tools.tool_policies).map_err(SessionError::Invalid)?;
-        let provider = input
-            .provider
-            .unwrap_or_else(|| providers::DEFAULT_PROVIDER.to_owned());
-        providers::check_provider(&provider).map_err(SessionError::Invalid)?;
-        if !self.completions.has_key() {
-            return Err(SessionError::NotConfigured);
-        }
+        self.inference
+            .ready(provider)
+            .map_err(SessionError::NotConfigured)?;
 
         let mut reservation = self.reserve(None)?;
         let title = sessions::title_from(&input.text);
@@ -324,7 +344,7 @@ impl Chat {
             .db
             .call(move |conn| {
                 let tx = conn.transaction()?;
-                let session = sessions::create(&tx, user, &title, &model, &tools, &provider)?;
+                let session = sessions::create(&tx, user, &title, &model, &tools, provider.id)?;
                 let entry = chat_store::insert_user(&tx, session.id, &text)?;
                 tx.commit()?;
                 Ok((session, entry))
@@ -336,14 +356,17 @@ impl Chat {
         Ok(NewSessionReply { session, entry })
     }
 
-    /// Changes the session's model and/or tool settings; applies from its next model call.
+    /// Changes the session's provider, model and/or tool settings; applies from its next model
+    /// call. A new provider or model is checked against the other as they will be after the
+    /// change: an OpenRouter session can't take `claude-haiku-5-5`, nor move to OpenRouter while
+    /// it keeps that model.
     pub async fn update(
         &self,
         user: UserId,
         id: i64,
         update: SessionUpdate,
     ) -> Result<Session, SessionError> {
-        let model = update.model.map(parse_model).transpose()?;
+        let model = update.model;
         let hidden_toolsets = update
             .hidden_toolsets
             .map(|ids| tools::parse_hidden(&ids))
@@ -357,18 +380,40 @@ impl Chat {
         if let Some(provider) = &provider {
             providers::check_provider(provider).map_err(SessionError::Invalid)?;
         }
-        let mut session = self
+        let updated = self
             .db
             .call(move |conn| {
+                // One transaction, so the pair checked is the pair stored.
+                let tx = conn.transaction()?;
+                let Some(current) = sessions::get(&tx, user, id)? else {
+                    return Ok(Ok(None));
+                };
+                if model.is_some() || provider.is_some() {
+                    let pair =
+                        providers::check_provider(provider.as_deref().unwrap_or(&current.provider))
+                            .and_then(|provider| {
+                                providers::check_model(
+                                    provider,
+                                    model.as_deref().unwrap_or(&current.model),
+                                )
+                            });
+                    if let Err(why) = pair {
+                        return Ok(Err(why));
+                    }
+                }
                 let changes = sessions::Changes {
                     model: model.as_deref(),
                     hidden_toolsets: hidden_toolsets.as_deref(),
                     tool_policies: tool_policies.as_ref(),
                     provider: provider.as_deref(),
                 };
-                sessions::update(conn, user, id, &changes)
+                let session = sessions::update(&tx, user, id, &changes)?;
+                tx.commit()?;
+                Ok(Ok(session))
             })
-            .await?
+            .await?;
+        let mut session = updated
+            .map_err(SessionError::Invalid)?
             .ok_or(SessionError::NotFound)?;
         session.running = self.lock().is_busy(id);
         Ok(session)
@@ -382,11 +427,9 @@ impl Chat {
         id: i64,
         text: String,
     ) -> Result<ChatEntry, SessionError> {
-        self.owned(user, id).await?;
+        let session = self.owned(user, id).await?;
         check_text(&text)?;
-        if !self.completions.has_key() {
-            return Err(SessionError::NotConfigured);
-        }
+        self.check_ready(&session.provider)?;
 
         let reservation = self.reserve(Some(id))?;
         let entry = self
@@ -458,9 +501,7 @@ impl Chat {
             };
         }
 
-        if !self.completions.has_key() {
-            return Err(SessionError::NotConfigured);
-        }
+        self.check_ready(&session.provider)?;
         let reservation = self.reserve(Some(id))?;
         let waiting = call_id.clone();
         let cleared = self
@@ -548,7 +589,7 @@ impl Chat {
         let stop = Arc::new(AtomicBool::new(false));
         let task = tokio::spawn(run_turn(
             self.db.clone(),
-            Arc::clone(&self.completions),
+            Arc::clone(&self.inference),
             Arc::clone(&self.openrouter),
             id,
             Arc::clone(&stop),
@@ -654,7 +695,7 @@ struct TurnStats {
 /// failure is to log it.
 async fn run_turn(
     db: Db,
-    completions: Arc<ChatCompletions>,
+    inference: Arc<Inference>,
     openrouter: Arc<OpenRouter>,
     session: i64,
     stop: Arc<AtomicBool>,
@@ -668,7 +709,7 @@ async fn run_turn(
     };
     let driven = drive_turn(
         &db,
-        &completions,
+        &inference,
         &openrouter,
         &stop,
         approved.as_deref(),
@@ -701,7 +742,7 @@ async fn run_turn(
 /// only then calls the model.
 async fn drive_turn(
     db: &Db,
-    completions: &ChatCompletions,
+    inference: &Inference,
     openrouter: &OpenRouter,
     stop: &AtomicBool,
     approved: Option<&str>,
@@ -726,18 +767,18 @@ async fn drive_turn(
             .await?;
         // Only a hand-edited database, or a provider a later build dropped, gets here: the
         // API refuses providers that aren't in the registry.
-        if providers::find(&settings.provider).is_none() {
+        let Some(provider) = providers::find(&settings.provider) else {
             let why = format!(
                 "This session's provider ({}) is no longer available.",
                 settings.provider
             );
             return notice(db, session, why).await;
-        }
+        };
         let specs = tools::offered_specs(&settings.tools.hidden_toolsets);
         let mut messages = vec![Message::System(system_prompt(&date, &specs))];
         messages.extend(history);
-        let reply = match completions
-            .complete(&settings.model, &messages, &specs)
+        let reply = match inference
+            .complete(provider, &settings.model, &messages, &specs)
             .await
         {
             Ok(reply) => reply,
@@ -756,7 +797,7 @@ async fn drive_turn(
             None => stats.unpriced_calls += 1,
         }
         let stored = reply.clone();
-        db.call(move |conn| chat_store::insert_assistant(conn, session, &stored))
+        db.call(move |conn| chat_store::insert_assistant(conn, session, provider.id, &stored))
             .await?;
 
         if reply.finish_reason == FinishReason::Length {
@@ -1033,7 +1074,7 @@ async fn context(
 /// What a draft shows before its first message creates the session.
 async fn defaults(State(chat): State<Arc<Chat>>) -> Json<SessionDefaults> {
     Json(SessionDefaults {
-        model: chat.completions.default_model().to_owned(),
+        model: chat.inference.default_model().to_owned(),
         provider: providers::DEFAULT_PROVIDER.to_owned(),
     })
 }
@@ -1054,6 +1095,8 @@ mod tests {
     use super::*;
     use crate::chat_completions::fake::{FakeEndpoint, Reply};
     use crate::keys::Keys;
+    use crate::openrouter::INFERENCE_KEY_VAR;
+    use crate::pricing::PriceBook;
     use crate::projects;
     use crate::sessions::tests::insert_user;
 
@@ -1070,15 +1113,14 @@ mod tests {
 
     async fn harness(script: Vec<Reply>) -> Harness {
         let fake = FakeEndpoint::start(script).await;
-        let completions = ChatCompletions::new(
-            fake.base.clone(),
-            Keys::detached(&[(INFERENCE_KEY_VAR, "sk-test")]),
-            "vendor/model".into(),
-        );
+        let keys = Keys::detached(&[
+            (INFERENCE_KEY_VAR, "sk-test"),
+            (crate::anthropic::KEY_VAR, "sk-ant-test"),
+        ]);
         let db = Db::open_in_memory().unwrap();
         let chat = Arc::new(Chat::new(
             db.clone(),
-            Arc::new(completions),
+            inference_at(&fake, keys),
             keyless_openrouter(),
         ));
         let user = db
@@ -1106,7 +1148,7 @@ mod tests {
     }
 
     /// An OpenRouter client with no keys: its account calls fail with `NotConfigured` before
-    /// touching the network.
+    /// touching the network, and its public catalog is at an address nothing listens on.
     fn keyless_openrouter() -> Arc<OpenRouter> {
         Arc::new(
             OpenRouter::new(
@@ -1115,6 +1157,17 @@ mod tests {
             )
             .unwrap(),
         )
+    }
+
+    /// Every provider at `fake`, with `keys`. Prices can't be read (see `keyless_openrouter`),
+    /// so calls to providers that don't report costs are unpriced.
+    fn inference_at(fake: &FakeEndpoint, keys: Arc<Keys>) -> Arc<Inference> {
+        Arc::new(Inference::new(
+            keys,
+            PriceBook::new(keyless_openrouter()),
+            "vendor/model".into(),
+            |_| fake.base.clone(),
+        ))
     }
 
     impl Harness {
@@ -1631,7 +1684,7 @@ mod tests {
                 name: "create_project".into(),
                 arguments: "{}".into(),
             }],
-            reasoning_details: None,
+            native: None,
             model: "m".into(),
             cost: None,
             prompt_tokens: None,
@@ -1647,7 +1700,7 @@ mod tests {
         let h = harness(vec![text_reply("recovered")]).await;
         h.db.call(|conn| {
             chat_store::insert_user(conn, SESSION, "old")?;
-            chat_store::insert_assistant(conn, SESSION, &dangling_call())
+            chat_store::insert_assistant(conn, SESSION, "openrouter", &dangling_call())
         })
         .await
         .unwrap();
@@ -1709,7 +1762,7 @@ mod tests {
         let other = h.new_session("vendor/model").await;
         h.db.call(|conn| {
             chat_store::insert_user(conn, SESSION, "alpha, interrupted")?;
-            chat_store::insert_assistant(conn, SESSION, &dangling_call())
+            chat_store::insert_assistant(conn, SESSION, "openrouter", &dangling_call())
         })
         .await
         .unwrap();
@@ -1926,11 +1979,7 @@ mod tests {
         let db = Db::open_in_memory().unwrap();
         let chat = Arc::new(Chat::new(
             db.clone(),
-            Arc::new(ChatCompletions::new(
-                fake.base.clone(),
-                Keys::detached(&[]),
-                "m".into(),
-            )),
+            inference_at(&fake, Keys::detached(&[])),
             keyless_openrouter(),
         ));
         let user = db
@@ -2554,6 +2603,184 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn provider_and_model_are_checked_together_on_create_and_patch() {
+        let h = harness(vec![]).await;
+        let app = app(&h);
+        let create = |fields: Value| {
+            let mut body = json!({ "text": "hi", "hidden_toolsets": [], "tool_policies": {} });
+            body.as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            call(&app, Method::POST, "/sessions", Some(body))
+        };
+        // `DIRECTOR_MODEL` is an OpenRouter id, so another provider's session must name one.
+        let (status, body) = create(json!({ "provider": "anthropic" })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "a session on Anthropic needs a model");
+        let (status, _) = create(json!({ "provider": "anthropic", "model": "has space" })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = create(json!({ "model": "claude-haiku-5-5" })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "not an OpenRouter id");
+
+        let uri = format!("/sessions/{SESSION}");
+        let patch = |fields: Value| call(&app, Method::PATCH, &uri, Some(fields));
+        let (status, _) = patch(json!({ "model": "claude-haiku-5-5" })).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "checked against OpenRouter"
+        );
+        let (status, session) =
+            patch(json!({ "provider": "anthropic", "model": "claude-haiku-5-5" })).await;
+        assert_eq!(status, StatusCode::OK, "{session}");
+        // Moving back to OpenRouter while keeping an Anthropic model id is refused...
+        let (status, _) = patch(json!({ "provider": "openrouter" })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // ...and a model alone is checked against the session's provider.
+        let (status, _) = patch(json!({ "model": "claude-sonnet-5-5" })).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (_, state) = call(&app, Method::GET, &format!("/sessions/{SESSION}"), None).await;
+        assert_eq!(
+            (&state["session"]["provider"], &state["session"]["model"]),
+            (&json!("anthropic"), &json!("claude-sonnet-5-5"))
+        );
+        let (_, listed) = call(&app, Method::GET, "/sessions", None).await;
+        assert_eq!(
+            listed.as_array().unwrap().len(),
+            1,
+            "no session was created"
+        );
+        assert!(h.fake.seen().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_missing_key_is_the_sessions_providers_own() {
+        // The harness has OpenRouter's and Anthropic's keys, not OpenAI's.
+        let h = harness(vec![]).await;
+        let app = app(&h);
+        let (status, _) = call(
+            &app,
+            Method::PATCH,
+            &format!("/sessions/{SESSION}"),
+            Some(json!({ "provider": "openai", "model": "gpt-x" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, body) = call(
+            &app,
+            Method::POST,
+            &messages_uri(SESSION),
+            Some(json!({ "text": "hi" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            body["error"],
+            "No OpenAI API key: add one in Settings → Providers or set OPENAI_API_KEY"
+        );
+        let (status, _) = call(
+            &app,
+            Method::POST,
+            "/sessions",
+            Some(
+                json!({ "text": "hi", "provider": "openai", "model": "gpt-x",
+                         "hidden_toolsets": [], "tool_policies": {} }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(h.transcript().await.is_empty());
+        assert!(h.fake.seen().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_conversation_moves_between_providers_and_each_call_records_its_own() {
+        let claude = Reply::json(
+            200,
+            json!({
+                "type": "message",
+                "model": "claude-haiku-5-5-20261007",
+                "content": [
+                    { "type": "thinking", "thinking": "", "signature": "sig" },
+                    { "type": "text", "text": "two" },
+                ],
+                "stop_reason": "end_turn",
+                "usage": { "input_tokens": 30, "output_tokens": 5 },
+            }),
+        );
+        let h = harness(vec![text_reply("one"), claude, text_reply("three")]).await;
+        let app = app(&h);
+        let uri = format!("/sessions/{SESSION}");
+        let switch = |provider: &str, model: &str| {
+            let fields = json!({ "provider": provider, "model": model });
+            call(&app, Method::PATCH, &uri, Some(fields))
+        };
+
+        h.say("first").await;
+        assert_eq!(
+            switch("anthropic", "claude-haiku-5-5").await.0,
+            StatusCode::OK
+        );
+        h.say("second").await;
+        assert_eq!(switch("openrouter", "vendor/model").await.0, StatusCode::OK);
+        h.say("third").await;
+
+        {
+            let seen = h.fake.seen();
+            let paths: Vec<&str> = seen.iter().map(|seen| seen.path.as_str()).collect();
+            assert_eq!(
+                paths,
+                ["/chat/completions", "/messages", "/chat/completions"]
+            );
+            // Claude gets OpenRouter's reply as plain text, in its own format.
+            assert_eq!(
+                seen[1].body["messages"],
+                json!([
+                    { "role": "user", "content": [{ "type": "text", "text": "first" }] },
+                    { "role": "assistant", "content": [{ "type": "text", "text": "one" }] },
+                    { "role": "user", "content": [{ "type": "text", "text": "second" }] },
+                ])
+            );
+            assert!(
+                seen[1].body["system"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Director")
+            );
+            // Back on OpenRouter, Claude's reply is text again, without its thinking.
+            let messages = seen[2].body["messages"].as_array().unwrap();
+            assert_eq!(
+                messages[4],
+                json!({ "role": "assistant", "content": "two" })
+            );
+        }
+
+        let (_, context) = call(
+            &app,
+            Method::GET,
+            &format!("/sessions/{SESSION}/context"),
+            None,
+        )
+        .await;
+        let calls: Vec<(&str, &Value)> = context["calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|call| (call["provider"].as_str().unwrap(), &call["cost"]))
+            .collect();
+        // Newest first. The prices Claude's call needs couldn't be read: unpriced, not free.
+        assert_eq!(
+            calls,
+            [
+                ("openrouter", &json!(12_500)),
+                ("anthropic", &Value::Null),
+                ("openrouter", &json!(12_500)),
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn a_session_whose_provider_left_the_registry_says_so_and_sends_nothing() {
         let h = harness(vec![text_reply("never sent")]).await;
         h.db.call(|conn| conn.execute("UPDATE chat_sessions SET provider = 'gone'", []))
@@ -2886,9 +3113,9 @@ mod tests {
         assert!(listed[0]["id"].as_i64() > listed[1]["id"].as_i64());
         let expect = |cached: u32, written: Value, tools: Value| {
             json!({
-                "model": "vendor/model-answered", "prompt_tokens": 100, "completion_tokens": 20,
-                "cached_tokens": cached, "cache_write_tokens": written, "cost": 12_500,
-                "tools": tools,
+                "model": "vendor/model-answered", "provider": "openrouter", "prompt_tokens": 100,
+                "completion_tokens": 20, "cached_tokens": cached, "cache_write_tokens": written,
+                "cost": 12_500, "tools": tools,
             })
         };
         let strip = |call: &Value| {
@@ -3492,11 +3719,7 @@ mod tests {
         let db = Db::open_in_memory().unwrap();
         let chat = Arc::new(Chat::new(
             db.clone(),
-            Arc::new(ChatCompletions::new(
-                fake.base.clone(),
-                Keys::detached(&[]),
-                "m".into(),
-            )),
+            inference_at(&fake, Keys::detached(&[])),
             keyless_openrouter(),
         ));
         let user = db

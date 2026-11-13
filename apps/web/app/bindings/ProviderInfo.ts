@@ -2,16 +2,12 @@
 import type { KeyInfo } from "./KeyInfo";
 import type { ProviderPricing } from "./ProviderPricing";
 
-export type ProviderInfo = { id: string, label: string,
+export type ProviderInfo = { id: string, label: string, 
 /**
  * Where model calls go.
  */
-base_url: string,
+base_url: string, 
 /**
- * The key slot (an environment variable name, one of `keys`) that pays for model calls; null for a provider that needs no key (a local server).
+ * The slot (one of `keys`) whose key pays for model calls. `None`: calls need no key.
  */
-inference_key: string | null, pricing: ProviderPricing,
-/**
- * An example model id, for the model field's placeholder.
- */
-model_hint: string, keys: Array<KeyInfo>, };
+inference_key: string | null, pricing: ProviderPricing, keys: Array<KeyInfo>, };

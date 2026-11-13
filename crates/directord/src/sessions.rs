@@ -27,7 +27,8 @@ pub struct Session {
     pub id: i64,
     /// The first line of the first message, cut to 80 characters (then "…").
     pub title: String,
-    /// A valid `openrouter::ModelId`. A change applies from the session's next model call.
+    /// A model id of the session's provider (`providers::check_model`). A change applies from
+    /// the session's next model call.
     pub model: String,
     /// Ids of the toolsets the model isn't offered in this session. Known toolsets only, sorted,
     /// unique.
@@ -63,7 +64,7 @@ pub struct SessionState {
 pub struct NewSession {
     /// The first message: 1 to 20,000 characters, not blank.
     pub text: String,
-    /// Defaults to the daemon's `DIRECTOR_MODEL`.
+    /// Defaults to the daemon's `DIRECTOR_MODEL` on OpenRouter; required on any other provider.
     pub model: Option<String>,
     /// Toolsets to hide from the model; known ids only.
     pub hidden_toolsets: Vec<String>,
@@ -139,6 +140,8 @@ pub struct ModelCall {
     pub created_at: String,
     /// The model that answered, as the endpoint reported it.
     pub model: String,
+    /// The provider the call went to (a `providers` id).
+    pub provider: String,
     pub prompt_tokens: Option<u32>,
     pub completion_tokens: Option<u32>,
     /// Prompt tokens read from the provider's prompt cache.
@@ -442,7 +445,7 @@ pub fn context(
 /// The session's newest `MAX_LISTED_CALLS` model calls, newest first.
 fn calls(conn: &Connection, id: i64) -> rusqlite::Result<Vec<ModelCall>> {
     conn.prepare_cached(
-        "SELECT id, created_at, model, prompt_tokens, completion_tokens, cached_tokens,
+        "SELECT id, created_at, model, provider, prompt_tokens, completion_tokens, cached_tokens,
                 cache_write_tokens, cost_nanos, tool_calls
          FROM chat_entries WHERE session_id = ?1 AND kind = 'assistant'
          ORDER BY id DESC LIMIT ?2",
@@ -454,6 +457,7 @@ fn calls(conn: &Connection, id: i64) -> rusqlite::Result<Vec<ModelCall>> {
             id: row.get("id")?,
             created_at: row.get("created_at")?,
             model: row.get("model")?,
+            provider: row.get("provider")?,
             prompt_tokens: row.get("prompt_tokens")?,
             completion_tokens: row.get("completion_tokens")?,
             cached_tokens: row.get("cached_tokens")?,
@@ -810,8 +814,9 @@ pub mod tests {
     ) -> rusqlite::Result<()> {
         conn.execute(
             "INSERT INTO chat_entries
-                 (session_id, kind, model, tool_calls, cost_nanos, prompt_tokens, completion_tokens)
-             VALUES (?1, 'assistant', 'm', '[]', ?2, ?3, ?4)",
+                 (session_id, kind, model, tool_calls, cost_nanos, prompt_tokens, completion_tokens,
+                  provider)
+             VALUES (?1, 'assistant', 'm', '[]', ?2, ?3, ?4, 'openrouter')",
             params![session, cost, tokens.map(|t| t.0), tokens.map(|t| t.1)],
         )?;
         Ok(())
@@ -892,9 +897,17 @@ pub mod tests {
             }
             insert_call(conn, b, Some(1), Some((1, 1)))?;
             chat_store::insert_user(conn, a, "not a call")?;
+            conn.execute(
+                "UPDATE chat_entries SET provider = 'anthropic' WHERE id = ?1",
+                [i64::from(total)],
+            )?;
 
             let listed = calls(conn, a)?;
             assert_eq!(listed.len(), MAX_LISTED_CALLS as usize);
+            assert_eq!(
+                (listed[0].provider.as_str(), listed[1].provider.as_str()),
+                ("anthropic", "openrouter")
+            );
             assert!(listed.windows(2).all(|pair| pair[0].id > pair[1].id));
             // The five oldest calls fell off the end, and none of b's is in the list.
             assert_eq!(listed[0].id, i64::from(total));

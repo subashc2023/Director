@@ -5,7 +5,9 @@
 ```
  browser (LAN/Tailscale later) ─┐                   ┌─ SQLite (data/director.db)
  desktop app (Tauri) ───────────┼── HTTP /api ── directord ─┼─ OpenRouter: account and catalog API
- later: TUI, Discord, SMS, ... ─┘        │          └─ OpenRouter: chat completions (the Director's model)
+ later: TUI, Discord, SMS, ... ─┘        │          └─ the Director's model: OpenRouter, OpenAI or
+                                         │             Ollama (chat completions), or Anthropic
+                                         │             (Messages API)
                                          └─ serves the built web UI
 ```
 
@@ -28,15 +30,24 @@ features:
 
   Every view is read live, with nothing stored. Each is its own route, so one failure doesn't
   blank the others.
-- **The Director chat** (`chat.rs`, `sessions.rs`, `chat_store.rs`, `tools.rs`,
-  `chat_completions.rs`, `/chat`).
+- **The Director chat** (`chat.rs`, `sessions.rs`, `chat_store.rs`, `tools.rs`, `/chat`).
   - Each user has many sessions with the Director, an LLM with tools.
-  - **Provider, model and route.** Each session has its own.
-    - The provider (`providers.rs`, a static registry; today only OpenRouter) is where calls go
-      and whose key pays.
-    - The route says which upstream serves the model: OpenRouter's choice, sorted by price,
-      throughput or latency, or one endpoint pinned with no fallback. It is sent as OpenRouter's
-      `provider` object.
+  - **Provider and model.** Each session has its own, and can change both mid-conversation.
+    - The provider (`providers.rs`, a static registry) is where calls go and whose key pays:
+      OpenRouter, Anthropic, OpenAI or a local Ollama.
+    - `inference.rs` makes each call over its provider's API: `chat_completions.rs`
+      (OpenAI-compatible, in OpenRouter's, OpenAI's or Ollama's dialect) or `anthropic.rs`
+      (Messages API). Each reply's provider-specific content (OpenRouter's reasoning details,
+      Claude's whole content with its thinking) is stored with the reply and sent back only to
+      the same kind of API.
+    - `GET /api/providers/:id/models` lists every model the provider has: OpenRouter's public
+      catalog, or the provider's own list priced from that catalog.
+    - **Cost.** OpenRouter reports it. Anthropic and OpenAI calls are estimated from OpenRouter's
+      price list (`pricing.rs`, read at most hourly), cache and long-prompt prices included; a
+      model it doesn't list is unpriced. Ollama calls cost nothing.
+    - **Claude's thinking** is replayed verbatim within a turn and dropped from earlier turns,
+      which the API always accepts. If a signature still stops matching mid-turn (the history
+      window moved, a tool was switched), the call is sent once more without thinking.
   - **Tools come in toolsets:**
     - `projects`: `list_projects` and `create_project`;
     - `usage`: `get_budget`, which reads Usage.
@@ -57,13 +68,13 @@ features:
 
 **Keys** (`keys.rs`):
 
-- **Slots.** Each key is a slot named by its environment variable: `OPENROUTER_API_KEY` and
-  `OPENROUTER_MANAGEMENT_KEY`.
+- **Slots.** Each key is a slot named by its environment variable: `OPENROUTER_API_KEY`,
+  `OPENROUTER_MANAGEMENT_KEY`, `ANTHROPIC_API_KEY` and `OPENAI_API_KEY`. Ollama needs none.
 - **Values.** A key saved through `PUT /api/providers/keys/:name` wins over the environment
   (`.env` included). Saved keys are sealed with AES-256-GCM in `provider_keys`:
   - the slot name is the associated data;
   - the master key is in `<data dir>/secret.key`.
-- **Reads.** The OpenRouter clients read the store on every request.
+- **Reads.** Every client reads the store on each request, so a saved key applies at once.
 - **Clients** see only a key's source and its last four characters. In memory a key is a `Secret`,
   which never prints.
 - **Any signed-in account can manage keys** while there is only the owner. Invites will need an
@@ -187,8 +198,8 @@ it), with its tables in `db.rs` migrations and its types in `bindings/`.
 - **Runtime adapters, one module each:**
   - Claude Code over its stream-json stdio protocol.
   - Codex over `codex app-server` JSON-RPC.
-  - Plain models over OpenAI-compatible chat completions, which OpenRouter, Ollama and most
-    providers speak. This one exists as `chat_completions.rs`, pointed at OpenRouter.
+  - Plain models over OpenAI-compatible chat completions or Anthropic's Messages API. These
+    exist (`chat_completions.rs`, `anthropic.rs`, behind `inference.rs`) for the Director chat.
 - **Durable runs.** Every agent run appends its events in the same SQLite transaction as the
   state changes they cause. After a crash or reboot, the daemon resumes runs from that log
   instead of redoing paid work.

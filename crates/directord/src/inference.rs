@@ -1,0 +1,622 @@
+//! Model calls and model lists for every provider in `providers`: which API a provider speaks,
+//! which key goes with it, and what each call cost.
+
+use std::sync::Arc;
+
+use reqwest::{Client, Url};
+use serde::Serialize;
+use ts_rs::TS;
+
+use crate::anthropic;
+use crate::chat_completions::{
+    self, ApiKey, ChatError, Completion, Endpoint, LIST_TIMEOUT, Message, ToolSpec,
+};
+use crate::keys::Keys;
+use crate::money::UsdNanos;
+use crate::openrouter::{Price, PricedModel, TokenPrices};
+use crate::pricing::{self, PriceBook};
+use crate::providers::{self, Dialect, Pricing, ProviderDef, Wire};
+
+/// A model a provider offers, as the model picker shows it.
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct ProviderModel {
+    /// What a session stores as its model.
+    pub id: String,
+    pub name: String,
+    pub context_length: Option<u32>,
+    /// Per 1M tokens. `None`: no price known, so calls with it are unpriced.
+    pub prices: Option<TokenPrices>,
+    /// Whether it can be offered tools; `None` when the provider doesn't say.
+    pub supports_tools: Option<bool>,
+    /// For estimated pricing: the OpenRouter catalog entry whose prices are used.
+    pub priced_as: Option<String>,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct ProviderModels {
+    pub models: Vec<ProviderModel>,
+    /// Why prices are missing, when the price list couldn't be read (models are still listed).
+    pub prices_error: Option<String>,
+}
+
+pub struct Inference {
+    http: Client,
+    /// Read on every call, so a key saved in Settings applies at once.
+    keys: Arc<Keys>,
+    /// Each provider's API root, by provider id.
+    bases: Vec<(&'static str, Url)>,
+    prices: PriceBook,
+    default_model: String,
+}
+
+impl Inference {
+    /// `base_url` gives each provider's API root: `main` reads the provider's `base_url_var`
+    /// where it has one; tests point every provider at a fake. `default_model` is the model a new
+    /// OpenRouter session gets when it names none.
+    pub fn new(
+        keys: Arc<Keys>,
+        prices: PriceBook,
+        default_model: String,
+        base_url: impl Fn(&ProviderDef) -> Url,
+    ) -> Self {
+        Self {
+            http: chat_completions::http_client(),
+            keys,
+            bases: providers::all()
+                .iter()
+                .map(|provider| (provider.id, base_url(provider)))
+                .collect(),
+            prices,
+            default_model,
+        }
+    }
+
+    pub fn default_model(&self) -> &str {
+        &self.default_model
+    }
+
+    pub fn keys(&self) -> &Keys {
+        &self.keys
+    }
+
+    pub fn base_url(&self, provider: &ProviderDef) -> &Url {
+        self.bases
+            .iter()
+            .find(|(id, _)| *id == provider.id)
+            .map(|(_, base)| base)
+            .expect("every registered provider has a base URL")
+    }
+
+    /// Whether `provider`'s calls can be made now; `Err` names the empty key slot they need.
+    pub fn ready(&self, provider: &ProviderDef) -> Result<(), &'static str> {
+        match provider.inference_key {
+            Some(slot) if self.keys.get(slot).is_none() => Err(slot),
+            _ => Ok(()),
+        }
+    }
+
+    /// Sends `model` at `provider` the conversation (see `chat_completions::complete` and
+    /// `anthropic::complete`), and sets the reply's cost: as the provider reported it, estimated
+    /// from OpenRouter's prices, or zero for a local server. Without the provider's key it is
+    /// `NotConfigured` and nothing is sent.
+    pub async fn complete(
+        &self,
+        provider: &ProviderDef,
+        model: &str,
+        messages: &[Message],
+        tools: &[ToolSpec],
+    ) -> Result<Completion, ChatError> {
+        let endpoint = self.endpoint(provider)?;
+        let mut completion = match provider.wire {
+            Wire::ChatCompletions(dialect) => {
+                chat_completions::complete(&self.http, &endpoint, dialect, model, messages, tools)
+                    .await?
+            }
+            Wire::AnthropicMessages => {
+                anthropic::complete(&self.http, &endpoint, model, messages, tools).await?
+            }
+        };
+        completion.cost = match provider.pricing {
+            Pricing::Reported => completion.cost,
+            Pricing::Catalog { author, slug } => match self.prices.catalog().await {
+                Ok(catalog) => pricing::find(&catalog, author, slug, &completion.model)
+                    .and_then(|priced| pricing::estimate(priced, &completion)),
+                // Logged by the price book; the call still counts, unpriced.
+                Err(_) => None,
+            },
+            Pricing::Free => Some(UsdNanos::ZERO),
+        };
+        Ok(completion)
+    }
+
+    /// Every model `provider` lists, with prices where known. OpenRouter's list is its catalog;
+    /// the others list their own, priced from that catalog (`prices_error` says why not, when it
+    /// can't be read). Ids a session couldn't store are left out.
+    pub async fn models(&self, provider: &ProviderDef) -> Result<ProviderModels, ChatError> {
+        let listed: Vec<anthropic::ListedModel> = match provider.wire {
+            Wire::ChatCompletions(Dialect::OpenRouter) => {
+                let catalog = self.prices.catalog().await?;
+                return Ok(ProviderModels {
+                    models: catalog.iter().map(catalog_model).collect(),
+                    prices_error: None,
+                });
+            }
+            Wire::ChatCompletions(_) => {
+                chat_completions::list_models(&self.http, &self.endpoint(provider)?)
+                    .await?
+                    .into_iter()
+                    .map(|id| anthropic::ListedModel {
+                        id,
+                        name: None,
+                        context_length: None,
+                    })
+                    .collect()
+            }
+            Wire::AnthropicMessages => {
+                anthropic::list_models(&self.http, &self.endpoint(provider)?).await?
+            }
+        };
+        let (catalog, prices_error) = match provider.pricing {
+            Pricing::Catalog { .. } => match self.prices.catalog().await {
+                Ok(catalog) => (Some(catalog), None),
+                Err(err) => (None, Some(list_failure("OpenRouter's price list", &err))),
+            },
+            Pricing::Reported | Pricing::Free => (None, None),
+        };
+        let models = listed
+            .into_iter()
+            .filter(|model| match providers::check_model(provider, &model.id) {
+                Ok(()) => true,
+                Err(why) => {
+                    tracing::warn!(provider = provider.id, %why, "leaving out a listed model");
+                    false
+                }
+            })
+            .map(|model| {
+                let priced = match (provider.pricing, &catalog) {
+                    (Pricing::Catalog { author, slug }, Some(catalog)) => {
+                        pricing::find(catalog, author, slug, &model.id)
+                    }
+                    _ => None,
+                };
+                ProviderModel {
+                    name: model.name.unwrap_or_else(|| model.id.clone()),
+                    id: model.id,
+                    context_length: model.context_length,
+                    prices: match provider.pricing {
+                        Pricing::Free => Some(free()),
+                        _ => priced.map(|priced| priced.summary.prices.clone()),
+                    },
+                    supports_tools: priced.map(|priced| priced.summary.supports_tools),
+                    priced_as: priced.map(|priced| priced.summary.id.clone()),
+                }
+            })
+            .collect();
+        Ok(ProviderModels {
+            models,
+            prices_error,
+        })
+    }
+
+    /// Where `provider`'s requests go, with its key. `NotConfigured` when the key it needs is
+    /// missing.
+    fn endpoint(&self, provider: &ProviderDef) -> Result<Endpoint<'_>, ChatError> {
+        let key = match provider.inference_key {
+            Some(slot) => Some(ApiKey {
+                slot,
+                secret: self.keys.get(slot).ok_or(ChatError::NotConfigured(slot))?,
+            }),
+            None => None,
+        };
+        Ok(Endpoint {
+            base: self.base_url(provider),
+            key,
+        })
+    }
+}
+
+fn catalog_model(model: &PricedModel) -> ProviderModel {
+    let summary = &model.summary;
+    ProviderModel {
+        id: summary.id.clone(),
+        name: summary.name.clone(),
+        context_length: Some(summary.context_length),
+        prices: Some(summary.prices.clone()),
+        supports_tools: Some(summary.supports_tools),
+        priced_as: None,
+    }
+}
+
+/// A local server's prices.
+fn free() -> TokenPrices {
+    let zero = Price::PerMillionTokens {
+        usd_nanos: UsdNanos::ZERO,
+    };
+    TokenPrices {
+        prompt: zero,
+        completion: zero,
+        cache_read: None,
+        cache_write: None,
+        higher_above_prompt_tokens: None,
+    }
+}
+
+/// What to tell someone whose list from `source` (a provider's label, or what else was read)
+/// failed with `err`. `ChatError`'s own text is written for a failed model call.
+pub fn list_failure(source: &str, err: &ChatError) -> String {
+    match err {
+        ChatError::NotConfigured(slot) => providers::missing_key_message(slot),
+        ChatError::Rejected { .. } => err.to_string(),
+        ChatError::PaymentRequired(message) | ChatError::Unavailable(message) => {
+            format!("{source} is unavailable: {message}")
+        }
+        ChatError::Timeout => format!(
+            "{source} didn't answer within {} seconds",
+            LIST_TIMEOUT.as_secs()
+        ),
+        ChatError::Refused { status, message } => {
+            format!("{source} refused the request ({status}): {message}")
+        }
+        ChatError::BadResponse(message) => format!("unexpected answer from {source}: {message}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::chat_completions::fake::{FakeEndpoint, Reply};
+    use crate::openrouter::{INFERENCE_KEY_VAR, OpenRouter};
+
+    const OPENAI_KEY: &str = "OPENAI_API_KEY";
+
+    fn provider(id: &str) -> &'static ProviderDef {
+        providers::find(id).unwrap()
+    }
+
+    /// Every provider, and OpenRouter's catalog, at `fake`.
+    fn inference(fake: &FakeEndpoint, keys: Arc<Keys>) -> Inference {
+        let openrouter = OpenRouter::new(fake.base.clone(), Arc::clone(&keys)).unwrap();
+        Inference::new(
+            keys,
+            PriceBook::new(Arc::new(openrouter)),
+            "vendor/model".into(),
+            |_| fake.base.clone(),
+        )
+    }
+
+    fn all_keys() -> Arc<Keys> {
+        Keys::detached(&[
+            (INFERENCE_KEY_VAR, "sk-or"),
+            (anthropic::KEY_VAR, "sk-ant"),
+            (OPENAI_KEY, "sk-oai"),
+        ])
+    }
+
+    fn user() -> Vec<Message> {
+        vec![Message::User("hi".into())]
+    }
+
+    fn chat_reply(model: &str, usage: Value) -> Reply {
+        Reply::json(
+            200,
+            json!({
+                "model": model,
+                "choices": [{ "finish_reason": "stop", "message": { "role": "assistant", "content": "ok" } }],
+                "usage": usage,
+            }),
+        )
+    }
+
+    fn claude_reply() -> Reply {
+        Reply::json(
+            200,
+            json!({
+                "type": "message",
+                "model": "claude-haiku-5-5-20261007",
+                "content": [{ "type": "text", "text": "ok" }],
+                "stop_reason": "end_turn",
+                "usage": { "input_tokens": 1000, "output_tokens": 100 },
+            }),
+        )
+    }
+
+    fn catalog_reply() -> Reply {
+        let entry = |id: &str, prompt: &str, completion: &str| {
+            json!({
+                "id": id,
+                "name": id,
+                "context_length": 200000,
+                "architecture": { "input_modalities": ["text"], "output_modalities": ["text"] },
+                "pricing": { "prompt": prompt, "completion": completion },
+                "supported_parameters": ["tools"],
+            })
+        };
+        Reply::json(
+            200,
+            json!({ "data": [
+                entry("anthropic/claude-haiku-5.5", "0.000001", "0.000005"),
+                entry("openai/gpt-x", "0.000002", "0.000008"),
+            ] }),
+        )
+    }
+
+    fn down() -> Reply {
+        Reply::json(503, json!({ "error": { "message": "down" } }))
+    }
+
+    #[tokio::test]
+    async fn each_provider_gets_its_own_api_and_key() {
+        let fake = FakeEndpoint::start(vec![
+            chat_reply("vendor/model", json!({ "cost": 0.0001 })),
+            claude_reply(),
+            catalog_reply(),
+            chat_reply("gpt-x", json!({})),
+            chat_reply("llama3.2:3b", json!({})),
+        ])
+        .await;
+        let inference = inference(&fake, all_keys());
+        for (id, model) in [
+            ("openrouter", "vendor/model"),
+            ("anthropic", "claude-haiku-5-5"),
+            ("openai", "gpt-x"),
+            ("ollama", "llama3.2:3b"),
+        ] {
+            inference
+                .complete(provider(id), model, &user(), &[])
+                .await
+                .unwrap();
+        }
+
+        let seen = fake.seen();
+        let sent: Vec<(&str, Option<&str>, Option<&str>)> = seen
+            .iter()
+            .map(|seen| {
+                (
+                    seen.path.as_str(),
+                    seen.authorization.as_deref(),
+                    seen.headers.get("x-api-key").map(|v| v.to_str().unwrap()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                ("/chat/completions", Some("Bearer sk-or"), None),
+                ("/messages", None, Some("sk-ant")),
+                // Anthropic's call is priced from OpenRouter's catalog, which takes no key.
+                ("/models", None, None),
+                ("/chat/completions", Some("Bearer sk-oai"), None),
+                ("/chat/completions", None, None),
+            ]
+        );
+        assert_eq!(seen[4].body["max_tokens"], 8192);
+    }
+
+    #[tokio::test]
+    async fn costs_are_reported_estimated_or_free() {
+        let fake = FakeEndpoint::start(vec![
+            chat_reply("vendor/model", json!({ "cost": 0.0001 })),
+            claude_reply(),
+            catalog_reply(),
+            // OpenAI reports tokens only; the catalog is already read.
+            chat_reply(
+                "gpt-x-2026-01-01",
+                json!({ "prompt_tokens": 1000, "completion_tokens": 10, "cost": 9 }),
+            ),
+            chat_reply(
+                "gpt-unknown",
+                json!({ "prompt_tokens": 1, "completion_tokens": 1 }),
+            ),
+            chat_reply(
+                "llama3.2:3b",
+                json!({ "prompt_tokens": 1, "completion_tokens": 1 }),
+            ),
+        ])
+        .await;
+        let inference = inference(&fake, all_keys());
+        let mut costs = Vec::new();
+        for (id, model) in [
+            ("openrouter", "vendor/model"),
+            ("anthropic", "claude-haiku-5-5"),
+            ("openai", "gpt-x"),
+            ("openai", "gpt-unknown"),
+            ("ollama", "llama3.2:3b"),
+        ] {
+            let completion = inference
+                .complete(provider(id), model, &user(), &[])
+                .await
+                .unwrap();
+            costs.push(completion.cost.map(UsdNanos::nanos));
+        }
+        assert_eq!(
+            costs,
+            [
+                Some(100_000),
+                // 1000 prompt tokens at $1/M and 100 completion tokens at $5/M.
+                Some(1_500_000),
+                // A dated id is priced as its undated entry; a reported `cost` is ignored.
+                Some(2_080_000),
+                None,
+                Some(0),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_call_whose_prices_cant_be_read_still_succeeds_unpriced() {
+        let fake = FakeEndpoint::start(vec![claude_reply(), down()]).await;
+        let completion = inference(&fake, all_keys())
+            .complete(provider("anthropic"), "claude-haiku-5-5", &user(), &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            (completion.text.as_deref(), completion.cost),
+            (Some("ok"), None)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_provider_without_its_key_is_not_configured_and_nothing_is_sent() {
+        let fake = FakeEndpoint::start(vec![]).await;
+        let inference = inference(&fake, Keys::detached(&[]));
+        for (id, slot) in [
+            ("openrouter", INFERENCE_KEY_VAR),
+            ("anthropic", anthropic::KEY_VAR),
+            ("openai", OPENAI_KEY),
+        ] {
+            assert_eq!(inference.ready(provider(id)), Err(slot));
+            assert_eq!(
+                inference
+                    .complete(provider(id), "m", &user(), &[])
+                    .await
+                    .unwrap_err(),
+                ChatError::NotConfigured(slot)
+            );
+            // OpenRouter's list is its public catalog, which needs no key (and the fake has
+            // nothing to answer with).
+            let list_error = if id == "openrouter" {
+                ChatError::Unavailable("HTTP 500: fake endpoint: script exhausted".into())
+            } else {
+                ChatError::NotConfigured(slot)
+            };
+            assert_eq!(inference.models(provider(id)).await.err(), Some(list_error));
+        }
+        // A local server needs none.
+        assert_eq!(inference.ready(provider("ollama")), Ok(()));
+        // Only OpenRouter's catalog was asked for.
+        assert_eq!(fake.seen().len(), 1);
+        // The message names both ways to fix it.
+        let message = ChatError::NotConfigured(anthropic::KEY_VAR).to_string();
+        assert!(message.contains("Settings → Providers"), "{message}");
+        assert!(message.contains("ANTHROPIC_API_KEY"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_key_saved_after_startup_is_used_by_the_next_call() {
+        let fake = FakeEndpoint::start(vec![chat_reply("m", json!({}))]).await;
+        let keys = Keys::detached(&[]);
+        let inference = inference(&fake, Arc::clone(&keys));
+        let openai = provider("openai");
+        assert!(inference.ready(openai).is_err());
+
+        keys.save(OPENAI_KEY, "sk-saved-later").await.unwrap();
+        assert_eq!(inference.ready(openai), Ok(()));
+        inference.complete(openai, "m", &user(), &[]).await.unwrap();
+        // Removing it takes effect at once too.
+        keys.remove(OPENAI_KEY).await.unwrap();
+        assert_eq!(inference.ready(openai), Err(OPENAI_KEY));
+
+        // One model call (and the price list, read to price it).
+        let seen = fake.seen();
+        let calls: Vec<_> = seen
+            .iter()
+            .filter(|seen| seen.path == "/chat/completions")
+            .collect();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].authorization.as_deref(),
+            Some("Bearer sk-saved-later")
+        );
+    }
+
+    #[tokio::test]
+    async fn model_lists_are_priced_from_the_catalog_where_it_has_them() {
+        let fake = FakeEndpoint::start(vec![
+            Reply::json(
+                200,
+                json!({ "data": [
+                    { "id": "gpt-x-2026-01-01" },
+                    { "id": "text-embedding-9" },
+                    { "id": "has space" },
+                ] }),
+            ),
+            catalog_reply(),
+            Reply::json(200, json!({ "data": [{ "id": "llama3.2:3b" }] })),
+        ])
+        .await;
+        let inference = inference(&fake, all_keys());
+
+        let openai = inference.models(provider("openai")).await.unwrap();
+        assert_eq!(openai.prices_error, None);
+        let ids: Vec<&str> = openai.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["gpt-x-2026-01-01", "text-embedding-9"]);
+        let gpt = &openai.models[0];
+        assert_eq!(gpt.priced_as.as_deref(), Some("openai/gpt-x"));
+        assert_eq!(gpt.supports_tools, Some(true));
+        assert!(gpt.prices.is_some());
+        assert_eq!(gpt.name, "gpt-x-2026-01-01");
+        let embedding = &openai.models[1];
+        assert_eq!(
+            (
+                embedding.prices.is_none(),
+                embedding.supports_tools,
+                &embedding.priced_as
+            ),
+            (true, None, &None)
+        );
+
+        // OpenRouter's list is the catalog itself, already read.
+        let openrouter = inference.models(provider("openrouter")).await.unwrap();
+        assert_eq!(openrouter.models.len(), 2);
+        assert_eq!(openrouter.models[0].priced_as, None);
+
+        let ollama = inference.models(provider("ollama")).await.unwrap();
+        assert_eq!(ollama.models[0].id, "llama3.2:3b");
+        assert_eq!(
+            ollama.models[0].prices.as_ref().unwrap().prompt,
+            free().prompt
+        );
+        assert_eq!(fake.seen().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_model_list_without_prices_says_why() {
+        let fake = FakeEndpoint::start(vec![
+            Reply::json(
+                200,
+                json!({ "data": [{ "type": "model", "id": "claude-haiku-5-5", "display_name": "Claude Haiku 5.5" }], "has_more": false }),
+            ),
+            down(),
+        ])
+        .await;
+        let listed = inference(&fake, all_keys())
+            .models(provider("anthropic"))
+            .await
+            .unwrap();
+        assert_eq!(listed.models[0].name, "Claude Haiku 5.5");
+        assert!(listed.models[0].prices.is_none());
+        assert_eq!(
+            listed.prices_error.as_deref(),
+            Some("OpenRouter's price list is unavailable: HTTP 503: down")
+        );
+    }
+
+    #[test]
+    fn list_failures_name_their_source() {
+        assert_eq!(
+            list_failure(
+                "Ollama",
+                &ChatError::Unavailable("error sending request".into())
+            ),
+            "Ollama is unavailable: error sending request"
+        );
+        assert_eq!(
+            list_failure("OpenAI", &ChatError::Timeout),
+            "OpenAI didn't answer within 20 seconds"
+        );
+        assert_eq!(
+            list_failure(
+                "OpenAI",
+                &ChatError::Rejected {
+                    key: Some(OPENAI_KEY),
+                    message: "bad key".into()
+                }
+            ),
+            "OpenAI rejected OPENAI_API_KEY: bad key"
+        );
+    }
+}

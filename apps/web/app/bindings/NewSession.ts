@@ -7,7 +7,7 @@ export type NewSession = {
  */
 text: string, 
 /**
- * Defaults to the daemon's `DIRECTOR_MODEL`.
+ * Defaults to the daemon's `DIRECTOR_MODEL` on OpenRouter; required on any other provider.
  */
 model: string | null, 
 /**

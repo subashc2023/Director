@@ -18,7 +18,8 @@ use axum::extract::{Path, State};
 use axum::routing::get;
 use axum::{Json, Router};
 use reqwest::{Client, Url};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::de::{DeserializeOwned, IgnoredAny};
+use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::http::ApiError;
@@ -173,7 +174,7 @@ pub struct SkippedModel {
     pub reason: String,
 }
 
-#[derive(Debug, Serialize, TS)]
+#[derive(Clone, Debug, Serialize, TS)]
 #[ts(export)]
 pub struct ModelSummary {
     /// A valid `ModelId`: `author/slug`.
@@ -188,7 +189,7 @@ pub struct ModelSummary {
     pub prices: TokenPrices,
 }
 
-#[derive(Debug, Serialize, TS)]
+#[derive(Clone, Debug, Serialize, TS)]
 #[ts(export)]
 pub struct TokenPrices {
     pub prompt: Price,
@@ -200,7 +201,7 @@ pub struct TokenPrices {
     pub higher_above_prompt_tokens: Option<u32>,
 }
 
-#[derive(Debug, PartialEq, Serialize, TS)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, TS)]
 #[ts(export)]
 #[serde(tag = "kind")]
 pub enum Price {
@@ -208,6 +209,25 @@ pub enum Price {
     PerMillionTokens { usd_nanos: UsdNanos },
     /// OpenRouter reports `-1`: the price depends on the model the router picks.
     Variable,
+}
+
+/// A catalog entry with what estimating a call's cost needs (`pricing`). Not sent to clients.
+#[derive(Clone, Debug)]
+pub struct PricedModel {
+    pub summary: ModelSummary,
+    /// Prices for longer prompts, lowest threshold first.
+    pub tiers: Vec<PriceTier>,
+}
+
+/// What a call costs once its prompt has more than `above_prompt_tokens` tokens. Each price the
+/// catalog's override leaves out is the base price.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PriceTier {
+    pub above_prompt_tokens: u32,
+    pub prompt: Price,
+    pub completion: Price,
+    pub cache_read: Option<Price>,
+    pub cache_write: Option<Price>,
 }
 
 #[derive(Debug, Serialize, TS)]
@@ -423,7 +443,19 @@ impl OpenRouter {
     pub async fn models(&self) -> Result<ModelCatalog, OpenRouterError> {
         let envelope: Envelope<Vec<serde_json::Value>> =
             self.get_json(self.url(&["models"]), None).await?;
-        Ok(catalog(envelope.data))
+        let (models, skipped) = parse_catalog(envelope.data);
+        Ok(ModelCatalog {
+            models: models.into_iter().map(|model| model.summary).collect(),
+            skipped,
+        })
+    }
+
+    /// The public model catalog with each entry's prompt-size price tiers. Needs no key.
+    /// Entries that don't parse are left out (and logged).
+    pub async fn priced_models(&self) -> Result<Vec<PricedModel>, OpenRouterError> {
+        let envelope: Envelope<Vec<serde_json::Value>> =
+            self.get_json(self.url(&["models"]), None).await?;
+        Ok(parse_catalog(envelope.data).0)
     }
 
     /// Every provider serving `model`, with price, uptime and (when OpenRouter reports them)
@@ -669,11 +701,27 @@ struct RawPricing {
     overrides: Vec<RawPriceOverride>,
 }
 
-/// Either a prompt-size tier (`min_prompt_tokens`) or a time-of-day price (`utc_start` and
-/// `utc_end`, for off-peak discounts). Only the first kind is modelled.
+/// Either a prompt-size tier (`min_prompt_tokens`) or a time-of-day price (`utc_start`,
+/// `utc_end`, `utc_days`, for off-peak discounts). Only the first kind is modelled. A price it
+/// leaves out is the base price.
 #[derive(Deserialize)]
 struct RawPriceOverride {
     min_prompt_tokens: Option<u32>,
+    prompt: Option<String>,
+    completion: Option<String>,
+    input_cache_read: Option<String>,
+    input_cache_write: Option<String>,
+    utc_start: Option<IgnoredAny>,
+    utc_end: Option<IgnoredAny>,
+    utc_days: Option<IgnoredAny>,
+}
+
+impl RawPriceOverride {
+    /// The prompt size above which this override applies. `None` for a time-of-day price.
+    fn prompt_threshold(&self) -> Option<u32> {
+        let timed = self.utc_start.is_some() || self.utc_end.is_some() || self.utc_days.is_some();
+        self.min_prompt_tokens.filter(|_| !timed)
+    }
 }
 
 #[derive(Deserialize)]
@@ -869,12 +917,13 @@ fn summarize_activity(rows: Vec<ActivityRow>) -> Result<ActivitySummary, String>
     })
 }
 
-/// Parses each catalog entry on its own, so one bad entry doesn't hide the other 470.
-fn catalog(entries: Vec<serde_json::Value>) -> ModelCatalog {
+/// Parses each catalog entry on its own, so one bad entry doesn't hide the other 470: the
+/// entries that parse, and the ones that don't (each logged).
+fn parse_catalog(entries: Vec<serde_json::Value>) -> (Vec<PricedModel>, Vec<SkippedModel>) {
     let mut models = Vec::with_capacity(entries.len());
     let mut skipped = Vec::new();
     for entry in &entries {
-        match model_summary(entry) {
+        match priced_model(entry) {
             Ok(model) => models.push(model),
             Err(reason) => {
                 let id: String = entry["id"]
@@ -888,33 +937,38 @@ fn catalog(entries: Vec<serde_json::Value>) -> ModelCatalog {
             }
         }
     }
-    ModelCatalog { models, skipped }
+    (models, skipped)
 }
 
-fn model_summary(entry: &serde_json::Value) -> Result<ModelSummary, String> {
+fn priced_model(entry: &serde_json::Value) -> Result<PricedModel, String> {
     let raw = RawModel::deserialize(entry).map_err(|err| err.to_string())?;
     ModelId::parse(&raw.id)?;
-    Ok(ModelSummary {
-        prices: token_prices(raw.pricing)?,
-        id: raw.id,
-        name: raw.name,
-        context_length: raw.context_length,
-        input_modalities: raw.architecture.input_modalities,
-        output_modalities: raw.architecture.output_modalities,
-        supports_tools: raw
-            .supported_parameters
-            .is_some_and(|parameters| parameters.iter().any(|p| p == "tools")),
+    let prices = token_prices(&raw.pricing)?;
+    let tiers = price_tiers(&raw.pricing, &prices)?;
+    Ok(PricedModel {
+        summary: ModelSummary {
+            prices,
+            id: raw.id,
+            name: raw.name,
+            context_length: raw.context_length,
+            input_modalities: raw.architecture.input_modalities,
+            output_modalities: raw.architecture.output_modalities,
+            supports_tools: raw
+                .supported_parameters
+                .is_some_and(|parameters| parameters.iter().any(|p| p == "tools")),
+        },
+        tiers,
     })
 }
 
 fn model_endpoint(raw: RawEndpoint) -> Result<ModelEndpoint, String> {
     Ok(ModelEndpoint {
+        prices: token_prices(&raw.pricing)?,
         provider: raw.provider_name,
         tag: raw.tag,
         quantization: raw.quantization,
         context_length: raw.context_length,
         max_completion_tokens: raw.max_completion_tokens,
-        prices: token_prices(raw.pricing)?,
         status: raw.status,
         uptime_30m: raw.uptime_last_30m,
         uptime_1d: raw.uptime_last_1d,
@@ -923,23 +977,46 @@ fn model_endpoint(raw: RawEndpoint) -> Result<ModelEndpoint, String> {
     })
 }
 
-fn token_prices(raw: RawPricing) -> Result<TokenPrices, String> {
-    let optional = |price: Option<String>, field: &str| {
-        price
-            .map(|p| parse_price(&p).map_err(|err| format!("{field}: {err}")))
-            .transpose()
-    };
+fn token_prices(raw: &RawPricing) -> Result<TokenPrices, String> {
     Ok(TokenPrices {
         prompt: parse_price(&raw.prompt).map_err(|err| format!("prompt: {err}"))?,
         completion: parse_price(&raw.completion).map_err(|err| format!("completion: {err}"))?,
-        cache_read: optional(raw.input_cache_read, "input_cache_read")?,
-        cache_write: optional(raw.input_cache_write, "input_cache_write")?,
+        cache_read: optional_price(&raw.input_cache_read, "input_cache_read")?,
+        cache_write: optional_price(&raw.input_cache_write, "input_cache_write")?,
         higher_above_prompt_tokens: raw
             .overrides
             .iter()
-            .filter_map(|o| o.min_prompt_tokens)
+            .filter_map(RawPriceOverride::prompt_threshold)
             .min(),
     })
+}
+
+/// The prompt-size tiers of `raw`, lowest threshold first, each price defaulting to `base`'s.
+fn price_tiers(raw: &RawPricing, base: &TokenPrices) -> Result<Vec<PriceTier>, String> {
+    let mut tiers = Vec::new();
+    for tier in &raw.overrides {
+        let Some(threshold) = tier.prompt_threshold() else {
+            continue;
+        };
+        let price = |text: &Option<String>, field: &str| {
+            optional_price(text, &format!("overrides.{field}"))
+        };
+        tiers.push(PriceTier {
+            above_prompt_tokens: threshold,
+            prompt: price(&tier.prompt, "prompt")?.unwrap_or(base.prompt),
+            completion: price(&tier.completion, "completion")?.unwrap_or(base.completion),
+            cache_read: price(&tier.input_cache_read, "input_cache_read")?.or(base.cache_read),
+            cache_write: price(&tier.input_cache_write, "input_cache_write")?.or(base.cache_write),
+        });
+    }
+    tiers.sort_by_key(|tier| tier.above_prompt_tokens);
+    Ok(tiers)
+}
+
+fn optional_price(text: &Option<String>, field: &str) -> Result<Option<Price>, String> {
+    text.as_deref()
+        .map(|p| parse_price(p).map_err(|err| format!("{field}: {err}")))
+        .transpose()
 }
 
 /// A price OpenRouter sends as a decimal string in dollars per token, e.g. `"0.000003"`, as
@@ -1960,8 +2037,9 @@ mod tests {
     fn price_tiers_use_the_lowest_prompt_size_threshold_and_ignore_time_of_day() {
         let pricing = |overrides: Value| {
             token_prices(
-                serde_json::from_value(json!({"prompt": "0.000001", "completion": "0.000002",
-                                              "overrides": overrides}))
+                &serde_json::from_value::<RawPricing>(json!({"prompt": "0.000001",
+                                                             "completion": "0.000002",
+                                                             "overrides": overrides}))
                 .unwrap(),
             )
             .unwrap()
@@ -1975,6 +2053,42 @@ mod tests {
         let off_peak_only = json!([{"utc_start": 100, "utc_end": 1500, "prompt": "0.0000005"}]);
         assert_eq!(pricing(off_peak_only).higher_above_prompt_tokens, None);
         assert_eq!(pricing(json!([])).higher_above_prompt_tokens, None);
+    }
+
+    #[test]
+    fn each_prompt_size_tier_keeps_the_base_prices_it_leaves_out() {
+        let raw: RawPricing = serde_json::from_value(json!({
+            "prompt": "0.000001", "completion": "0.000002", "input_cache_read": "0.0000001",
+            "overrides": [
+                {"min_prompt_tokens": 272000, "prompt": "0.000002", "input_cache_write": "0.0000025"},
+                {"utc_days": ["saturday"], "min_prompt_tokens": 1, "prompt": "0.0000005"},
+                {"min_prompt_tokens": 128000, "completion": "0.000003"},
+            ],
+        }))
+        .unwrap();
+        let base = token_prices(&raw).unwrap();
+        let price = |text: &str| parse_price(text).unwrap();
+        assert_eq!(
+            price_tiers(&raw, &base).unwrap(),
+            [
+                PriceTier {
+                    above_prompt_tokens: 128_000,
+                    prompt: price("0.000001"),
+                    completion: price("0.000003"),
+                    cache_read: Some(price("0.0000001")),
+                    cache_write: None,
+                },
+                PriceTier {
+                    above_prompt_tokens: 272_000,
+                    prompt: price("0.000002"),
+                    completion: price("0.000002"),
+                    cache_read: Some(price("0.0000001")),
+                    cache_write: Some(price("0.0000025")),
+                },
+            ]
+        );
+        // A time-of-day override that also names a prompt size is still not a tier.
+        assert_eq!(base.higher_above_prompt_tokens, Some(128_000));
     }
 
     #[tokio::test]

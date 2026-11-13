@@ -1,0 +1,793 @@
+//! Client for Anthropic's Messages API (`POST /v1/messages`), non-streaming, over plain HTTP:
+//! Anthropic has no Rust SDK. It speaks `chat_completions`' `Message`, `Completion` and
+//! `ChatError`, so a session can move between providers in the middle of a conversation.
+//!
+//! Thinking. Claude may think before it answers, and each thinking block carries a signature
+//! bound to the conversation before it. While a turn is in progress (the replies and tool results
+//! after the last user message), Claude needs its own blocks back exactly as it sent them, so
+//! every reply's whole `content` is kept as `Native::Anthropic` and replayed verbatim within the
+//! turn. Earlier turns are sent without their thinking blocks: the API accepts a history whose
+//! leading thinking blocks are gone. Replies from other providers are rebuilt as text and
+//! `tool_use` blocks.
+//!
+//! A signature stops matching when what came before it changes mid-turn: the history window
+//! dropping an old turn, a tool switched on or off, the date in the system prompt. Claude then
+//! refuses the request with a 400 before generating anything, so it is sent once more without
+//! any thinking blocks, which the API always accepts.
+
+use reqwest::{Client, Url, header};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::chat_completions::{
+    self, ChatError, Completion, Endpoint, FinishReason, LIST_TIMEOUT, MAX_COMPLETION_TOKENS,
+    Message, Native, ToolCall, ToolSpec, arguments_object, error_for_status, error_message, tokens,
+};
+
+/// Anthropic's API root.
+pub const BASE_URL: &str = "https://api.anthropic.com/v1";
+/// The key slot (see `keys`), named by its environment variable.
+pub const KEY_VAR: &str = "ANTHROPIC_API_KEY";
+/// The API version every request names.
+const VERSION: &str = "2026-10-21";
+/// Models per page of the model list, the API's maximum.
+const MODELS_PAGE_LIMIT: u32 = 1_000;
+/// Pages of the model list read before giving up: far more models than Anthropic has.
+const MAX_MODEL_PAGES: usize = 10;
+
+/// Sends `model` the conversation and returns its reply. One attempt, plus one more without
+/// thinking blocks if Claude refused a stale signature (see the module comment); that refusal
+/// comes before any output, so nothing is billed twice. No `tools` field is sent when `tools` is
+/// empty.
+pub async fn complete(
+    http: &Client,
+    endpoint: &Endpoint<'_>,
+    model: &str,
+    messages: &[Message],
+    tools: &[ToolSpec],
+) -> Result<Completion, ChatError> {
+    let (body, sent_thinking) = request_body(model, messages, tools, true);
+    match post_message(http, endpoint, &body, model).await {
+        Err(err) if sent_thinking && is_stale_thinking(&err) => {
+            tracing::warn!(%err, "Claude refused a thinking block; sending the turn without them");
+            let (body, _) = request_body(model, messages, tools, false);
+            post_message(http, endpoint, &body, model).await
+        }
+        result => result,
+    }
+}
+
+/// A model as Anthropic lists it.
+#[derive(Debug, PartialEq)]
+pub struct ListedModel {
+    pub id: String,
+    pub name: Option<String>,
+    /// The context window in tokens.
+    pub context_length: Option<u32>,
+}
+
+/// Every model the key can use, following the list's pages.
+pub async fn list_models(
+    http: &Client,
+    endpoint: &Endpoint<'_>,
+) -> Result<Vec<ListedModel>, ChatError> {
+    #[derive(Deserialize)]
+    struct Page {
+        data: Vec<Entry>,
+        #[serde(default)]
+        has_more: bool,
+        last_id: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct Entry {
+        id: String,
+        display_name: Option<String>,
+        max_input_tokens: Option<u64>,
+    }
+    let mut models = Vec::new();
+    let mut after: Option<String> = None;
+    for _ in 0..MAX_MODEL_PAGES {
+        let mut url: Url = endpoint.base.clone();
+        url.path_segments_mut()
+            .expect("the base URL is http(s)")
+            .pop_if_empty()
+            .push("models");
+        url.query_pairs_mut()
+            .append_pair("limit", &MODELS_PAGE_LIMIT.to_string());
+        if let Some(after) = &after {
+            url.query_pairs_mut().append_pair("after_id", after);
+        }
+        let request = with_headers(http.get(url).timeout(LIST_TIMEOUT), endpoint)?;
+        let (status, bytes) = chat_completions::send(request).await?;
+        if !(200..300).contains(&status) {
+            return Err(error_for_status(
+                status,
+                error_message(&bytes),
+                endpoint.slot(),
+            ));
+        }
+        let page: Page = serde_json::from_slice(&bytes)
+            .map_err(|err| ChatError::BadResponse(format!("not a model list: {err}")))?;
+        models.extend(page.data.into_iter().map(|entry| ListedModel {
+            id: entry.id,
+            name: entry.display_name,
+            context_length: tokens(entry.max_input_tokens),
+        }));
+        if !page.has_more {
+            return Ok(models);
+        }
+        after = Some(page.last_id.ok_or_else(|| {
+            ChatError::BadResponse("a model list page has more but no last_id".into())
+        })?);
+    }
+    Err(ChatError::BadResponse(format!(
+        "the model list runs past {MAX_MODEL_PAGES} pages"
+    )))
+}
+
+/// `request` with the key and the API version.
+fn with_headers(
+    request: reqwest::RequestBuilder,
+    endpoint: &Endpoint<'_>,
+) -> Result<reqwest::RequestBuilder, ChatError> {
+    let request = request.header("anthropic-version", VERSION);
+    Ok(match &endpoint.key {
+        Some(key) => request.header("x-api-key", key.header(key.secret.expose().to_owned())?),
+        None => request,
+    })
+}
+
+async fn post_message(
+    http: &Client,
+    endpoint: &Endpoint<'_>,
+    body: &Value,
+    model: &str,
+) -> Result<Completion, ChatError> {
+    let request = http
+        .post(endpoint.url("messages"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(body.to_string());
+    let (status, bytes) = chat_completions::send(with_headers(request, endpoint)?).await?;
+    if (200..300).contains(&status) {
+        parse_message(&bytes, model)
+    } else {
+        Err(error_for_status(
+            status,
+            error_message(&bytes),
+            endpoint.slot(),
+        ))
+    }
+}
+
+/// Claude's refusal of a thinking block whose signature no longer matches the conversation:
+/// "Invalid `signature` in `thinking` block".
+fn is_stale_thinking(err: &ChatError) -> bool {
+    matches!(err, ChatError::Refused { status: 400, message }
+        if message.contains("signature") && message.contains("thinking"))
+}
+
+/// The request body, and whether it carries any thinking block. `keep_thinking` keeps the
+/// current turn's (the module comment says why); earlier turns never have any.
+fn request_body(
+    model: &str,
+    messages: &[Message],
+    tools: &[ToolSpec],
+    keep_thinking: bool,
+) -> (Value, bool) {
+    let turn_start = messages
+        .iter()
+        .rposition(|message| matches!(message, Message::User(_)))
+        .map_or(0, |i| i + 1);
+    let mut system: Vec<&str> = Vec::new();
+    // Consecutive messages of one role are merged: the API wants roles to alternate, and tool
+    // results (one `Message::Tool` each) go back together in one user message.
+    let mut turns: Vec<(&str, Vec<Value>)> = Vec::new();
+    let mut sent_thinking = false;
+    for (i, message) in messages.iter().enumerate() {
+        let (role, blocks) = match message {
+            Message::System(text) => {
+                system.push(text);
+                continue;
+            }
+            Message::User(text) => ("user", vec![json!({ "type": "text", "text": text })]),
+            Message::Assistant {
+                text,
+                tool_calls,
+                native,
+            } => {
+                let blocks = match native {
+                    Some(Native::Anthropic(content)) => content
+                        .iter()
+                        .filter(|block| (keep_thinking && i >= turn_start) || !is_thinking(block))
+                        .cloned()
+                        .collect(),
+                    _ => rebuilt(text.as_deref(), tool_calls),
+                };
+                sent_thinking |= blocks.iter().any(is_thinking);
+                ("assistant", blocks)
+            }
+            Message::Tool {
+                tool_call_id,
+                content,
+            } => (
+                "user",
+                vec![json!({
+                    "type": "tool_result",
+                    "tool_use_id": tool_use_id(tool_call_id),
+                    "content": content,
+                })],
+            ),
+        };
+        if blocks.is_empty() {
+            continue;
+        }
+        match turns.last_mut() {
+            Some((last, content)) if *last == role => content.extend(blocks),
+            _ => turns.push((role, blocks)),
+        }
+    }
+
+    let mut body = json!({
+        "model": model,
+        "max_tokens": MAX_COMPLETION_TOKENS,
+        "messages": turns
+            .into_iter()
+            .map(|(role, content)| json!({ "role": role, "content": content }))
+            .collect::<Vec<_>>(),
+        // Caches the conversation up to its last block, so the next call of a turn, and the next
+        // turn, read it back at a tenth of the price.
+        "cache_control": { "type": "ephemeral" },
+    });
+    if !system.is_empty() {
+        body["system"] = system.join("\n\n").into();
+    }
+    if !tools.is_empty() {
+        body["tools"] = tools
+            .iter()
+            .map(|tool| {
+                json!({
+                    "name": tool.name,
+                    "description": tool.description,
+                    "input_schema": tool.parameters,
+                })
+            })
+            .collect();
+    }
+    (body, sent_thinking)
+}
+
+fn is_thinking(block: &Value) -> bool {
+    matches!(
+        block["type"].as_str(),
+        Some("thinking" | "redacted_thinking")
+    )
+}
+
+/// Another provider's reply as Anthropic blocks: its text, then its tool calls.
+fn rebuilt(text: Option<&str>, tool_calls: &[ToolCall]) -> Vec<Value> {
+    let text = text
+        .filter(|text| !text.is_empty())
+        .map(|text| json!({ "type": "text", "text": text }));
+    text.into_iter()
+        .chain(tool_calls.iter().map(|call| {
+            json!({
+                "type": "tool_use",
+                "id": tool_use_id(&call.id),
+                "name": call.name,
+                // As for the other providers: arguments that aren't an object go back as `{}`.
+                "input": arguments_object(&call.arguments).map_or_else(|| json!({}), Value::Object),
+            })
+        }))
+        .collect()
+}
+
+/// A tool call id as Anthropic accepts it (`[A-Za-z0-9_-]+`). Another provider's id that isn't
+/// one becomes `id_` and its bytes in hex: the same id maps the same way in the call and in its
+/// result, and Claude's own ids pass unchanged.
+fn tool_use_id(id: &str) -> String {
+    let valid = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+    if !id.is_empty() && id.bytes().all(valid) {
+        id.to_owned()
+    } else {
+        let hex: String = id.bytes().map(|b| format!("{b:02x}")).collect();
+        format!("id_{hex}")
+    }
+}
+
+#[derive(Deserialize)]
+struct WireMessage {
+    model: Option<String>,
+    content: Vec<Value>,
+    stop_reason: Option<String>,
+    usage: Option<WireUsage>,
+}
+
+#[derive(Deserialize)]
+struct WireUsage {
+    /// Prompt tokens neither read from nor written to the cache.
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    cache_creation_input_tokens: Option<u64>,
+    cache_read_input_tokens: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum WireBlock {
+    Text {
+        text: String,
+    },
+    ToolUse {
+        id: String,
+        name: String,
+        input: Value,
+    },
+    /// Thinking, and any block type added later: kept in `native`, not read.
+    #[serde(other)]
+    Other,
+}
+
+fn parse_message(body: &[u8], requested_model: &str) -> Result<Completion, ChatError> {
+    let bad = |what: String| ChatError::BadResponse(what);
+    let message: WireMessage =
+        serde_json::from_slice(body).map_err(|err| bad(format!("not a message: {err}")))?;
+    let mut text = String::new();
+    let mut tool_calls: Vec<ToolCall> = Vec::new();
+    for block in &message.content {
+        match WireBlock::deserialize(block).map_err(|err| bad(format!("a content block: {err}")))? {
+            WireBlock::Text { text: part } => text.push_str(&part),
+            WireBlock::ToolUse { id, name, input } => {
+                if id.is_empty() || name.is_empty() {
+                    return Err(bad("a tool call has no id or no name".to_owned()));
+                }
+                if tool_calls.iter().any(|seen| seen.id == id) {
+                    return Err(bad("two tool calls share an id".to_owned()));
+                }
+                tool_calls.push(ToolCall {
+                    id,
+                    name,
+                    arguments: input.to_string(),
+                });
+            }
+            WireBlock::Other => {}
+        }
+    }
+    let finish_reason = match message.stop_reason.as_deref() {
+        Some("end_turn" | "stop_sequence") => FinishReason::Stop,
+        Some("tool_use") => FinishReason::ToolCalls,
+        Some("max_tokens" | "model_context_window_exceeded") => FinishReason::Length,
+        Some("refusal") => FinishReason::ContentFilter,
+        _ => FinishReason::Other,
+    };
+    let usage = message.usage.as_ref();
+    let field = |get: fn(&WireUsage) -> Option<u64>| usage.and_then(get);
+    let cache_read = field(|u| u.cache_read_input_tokens);
+    let cache_write = field(|u| u.cache_creation_input_tokens);
+    // Every prompt token, as `Completion` counts them: Anthropic reports the cached and
+    // cache-written ones apart from `input_tokens`.
+    let prompt = field(|u| u.input_tokens).and_then(|input| {
+        input
+            .checked_add(cache_read.unwrap_or(0))?
+            .checked_add(cache_write.unwrap_or(0))
+    });
+    Ok(Completion {
+        text: Some(text).filter(|text| !text.trim().is_empty()),
+        tool_calls,
+        native: Some(Native::Anthropic(message.content)),
+        model: message.model.unwrap_or_else(|| requested_model.to_owned()),
+        // Anthropic doesn't report a price; `inference` estimates one.
+        cost: None,
+        prompt_tokens: tokens(prompt),
+        completion_tokens: tokens(field(|u| u.output_tokens)),
+        cached_tokens: tokens(cache_read),
+        cache_write_tokens: tokens(cache_write),
+        finish_reason,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::Method;
+
+    use super::*;
+    use crate::chat_completions::fake::{FakeEndpoint, Reply};
+    use crate::chat_completions::{ApiKey, http_client};
+    use crate::secret::Secret;
+
+    fn endpoint(fake: &FakeEndpoint) -> Endpoint<'_> {
+        Endpoint {
+            base: &fake.base,
+            key: Some(ApiKey {
+                slot: KEY_VAR,
+                secret: Secret::for_test("sk-ant-test"),
+            }),
+        }
+    }
+
+    async fn call(fake: &FakeEndpoint, messages: &[Message]) -> Result<Completion, ChatError> {
+        complete(&http_client(), &endpoint(fake), "claude-x", messages, &[]).await
+    }
+
+    fn reply(content: Value, stop_reason: &str) -> Reply {
+        Reply::json(
+            200,
+            json!({
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-x-20261007",
+                "content": content,
+                "stop_reason": stop_reason,
+                "usage": {
+                    "input_tokens": 10,
+                    "cache_creation_input_tokens": 200,
+                    "cache_read_input_tokens": 3000,
+                    "output_tokens": 7,
+                },
+            }),
+        )
+    }
+
+    fn done() -> Reply {
+        reply(json!([{ "type": "text", "text": "ok" }]), "end_turn")
+    }
+
+    fn thinking(text: &str) -> Value {
+        json!({ "type": "thinking", "thinking": text, "signature": format!("sig-{text}") })
+    }
+
+    fn call_tool(id: &str) -> ToolCall {
+        ToolCall {
+            id: id.into(),
+            name: "list_projects".into(),
+            arguments: "{}".into(),
+        }
+    }
+
+    /// A Claude reply that called `id`, with the thinking before it.
+    fn claude_called(id: &str, thought: &str) -> Message {
+        Message::Assistant {
+            text: None,
+            tool_calls: vec![call_tool(id)],
+            native: Some(Native::Anthropic(vec![
+                thinking(thought),
+                json!({ "type": "tool_use", "id": id, "name": "list_projects", "input": {} }),
+            ])),
+        }
+    }
+
+    fn result(id: &str) -> Message {
+        Message::Tool {
+            tool_call_id: id.into(),
+            content: "[]".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn sends_system_tools_cache_control_and_the_key_headers() {
+        let fake = FakeEndpoint::start(vec![done()]).await;
+        let history = vec![
+            Message::System("be brief".into()),
+            Message::User("hi".into()),
+            // From another provider, with an id Anthropic wouldn't accept and arguments that
+            // aren't an object.
+            Message::Assistant {
+                text: Some("Looking.".into()),
+                tool_calls: vec![
+                    call_tool("call:1"),
+                    ToolCall {
+                        id: "call_2".into(),
+                        name: "create_project".into(),
+                        arguments: "[1]".into(),
+                    },
+                ],
+                native: Some(Native::OpenRouter(vec![
+                    json!({ "type": "reasoning.text" }),
+                ])),
+            },
+            result("call:1"),
+            result("call_2"),
+        ];
+        let tools = [ToolSpec {
+            name: "list_projects",
+            description: "Lists projects.",
+            parameters: json!({ "type": "object", "properties": {} }),
+        }];
+        complete(
+            &http_client(),
+            &endpoint(&fake),
+            "claude-x",
+            &history,
+            &tools,
+        )
+        .await
+        .unwrap();
+
+        let seen = fake.seen();
+        assert_eq!(
+            (&seen[0].method, seen[0].path.as_str()),
+            (&Method::POST, "/messages")
+        );
+        assert_eq!(seen[0].headers["x-api-key"], "sk-ant-test");
+        assert_eq!(seen[0].headers["anthropic-version"], VERSION);
+        assert_eq!(seen[0].authorization, None);
+        let id = "id_63616c6c3a31"; // "call:1" in hex
+        assert_eq!(
+            seen[0].body,
+            json!({
+                "model": "claude-x",
+                "max_tokens": 8192,
+                "system": "be brief",
+                "cache_control": { "type": "ephemeral" },
+                "messages": [
+                    { "role": "user", "content": [{ "type": "text", "text": "hi" }] },
+                    { "role": "assistant", "content": [
+                        { "type": "text", "text": "Looking." },
+                        { "type": "tool_use", "id": id, "name": "list_projects", "input": {} },
+                        { "type": "tool_use", "id": "call_2", "name": "create_project", "input": {} },
+                    ] },
+                    // Both results in one user message.
+                    { "role": "user", "content": [
+                        { "type": "tool_result", "tool_use_id": id, "content": "[]" },
+                        { "type": "tool_result", "tool_use_id": "call_2", "content": "[]" },
+                    ] },
+                ],
+                "tools": [{
+                    "name": "list_projects",
+                    "description": "Lists projects.",
+                    "input_schema": { "type": "object", "properties": {} },
+                }],
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn thinking_goes_back_verbatim_within_the_turn_and_is_dropped_before_it() {
+        let fake = FakeEndpoint::start(vec![done()]).await;
+        let history = vec![
+            Message::User("first".into()),
+            claude_called("toolu_a", "old"),
+            result("toolu_a"),
+            Message::User("second".into()),
+            claude_called("toolu_b", "new"),
+            result("toolu_b"),
+        ];
+        call(&fake, &history).await.unwrap();
+
+        let messages = &fake.seen()[0].body["messages"];
+        // The earlier turn keeps its tool call but not its thinking.
+        assert_eq!(
+            messages[1]["content"],
+            json!([{ "type": "tool_use", "id": "toolu_a", "name": "list_projects", "input": {} }])
+        );
+        // The first tool result and the next user message share one user message.
+        assert_eq!(messages[2]["content"][1]["text"], "second");
+        // The current turn's reply goes back exactly as Claude sent it.
+        assert_eq!(messages[3]["content"][0], thinking("new"));
+        assert_eq!(messages[3]["content"].as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_stale_thinking_signature_is_retried_once_without_thinking() {
+        let stale = || {
+            Reply::json(
+                400,
+                json!({ "type": "error", "error": {
+                    "type": "invalid_request_error",
+                    "message": "messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation.",
+                } }),
+            )
+        };
+        let fake = FakeEndpoint::start(vec![stale(), done(), stale(), stale()]).await;
+        let history = vec![
+            Message::User("go".into()),
+            claude_called("toolu_a", "hm"),
+            result("toolu_a"),
+        ];
+        assert_eq!(
+            call(&fake, &history).await.unwrap().text.as_deref(),
+            Some("ok")
+        );
+        // Only once: a second refusal is the call's error.
+        let err = call(&fake, &history).await.unwrap_err();
+        assert!(
+            matches!(err, ChatError::Refused { status: 400, .. }),
+            "{err:?}"
+        );
+
+        let seen = fake.seen();
+        assert_eq!(seen.len(), 4);
+        assert_eq!(seen[0].body["messages"][1]["content"][0], thinking("hm"));
+        assert_eq!(
+            seen[1].body["messages"][1]["content"],
+            json!([{ "type": "tool_use", "id": "toolu_a", "name": "list_projects", "input": {} }])
+        );
+    }
+
+    #[tokio::test]
+    async fn other_refusals_and_requests_without_thinking_are_not_retried() {
+        let refused = |message: &str| {
+            Reply::json(
+                400,
+                json!({ "error": { "type": "invalid_request_error", "message": message } }),
+            )
+        };
+        let fake = FakeEndpoint::start(vec![
+            refused("max_tokens: too large"),
+            refused("Invalid `signature` in `thinking` block"),
+        ])
+        .await;
+        let with_thinking = vec![
+            Message::User("go".into()),
+            claude_called("toolu_a", "hm"),
+            result("toolu_a"),
+        ];
+        assert!(call(&fake, &with_thinking).await.is_err());
+        // Nothing to strip: retrying would be the same request.
+        assert!(call(&fake, &[Message::User("go".into())]).await.is_err());
+        assert_eq!(fake.seen().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn parses_text_tool_calls_usage_and_keeps_the_whole_content() {
+        let content = json!([
+            thinking("let me look"),
+            { "type": "text", "text": "Checking " },
+            { "type": "text", "text": "now." },
+            { "type": "tool_use", "id": "toolu_1", "name": "create_project", "input": { "name": "X" } },
+        ]);
+        let fake = FakeEndpoint::start(vec![reply(content.clone(), "tool_use")]).await;
+        let got = call(&fake, &[Message::User("hi".into())]).await.unwrap();
+        assert_eq!(got.text.as_deref(), Some("Checking now."));
+        assert_eq!(
+            got.tool_calls,
+            [ToolCall {
+                id: "toolu_1".into(),
+                name: "create_project".into(),
+                arguments: r#"{"name":"X"}"#.into(),
+            }]
+        );
+        assert_eq!(
+            got.native,
+            Some(Native::Anthropic(content.as_array().unwrap().clone()))
+        );
+        assert_eq!(got.model, "claude-x-20261007");
+        assert_eq!(got.finish_reason, FinishReason::ToolCalls);
+        assert_eq!(got.cost, None);
+        // 10 uncached + 200 written to the cache + 3000 read from it.
+        assert_eq!(got.prompt_tokens, Some(3_210));
+        assert_eq!(
+            (
+                got.completion_tokens,
+                got.cached_tokens,
+                got.cache_write_tokens
+            ),
+            (Some(7), Some(3_000), Some(200))
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_reasons_map_to_finish_reasons() {
+        let reasons = [
+            ("end_turn", FinishReason::Stop),
+            ("stop_sequence", FinishReason::Stop),
+            ("max_tokens", FinishReason::Length),
+            ("model_context_window_exceeded", FinishReason::Length),
+            ("refusal", FinishReason::ContentFilter),
+            ("pause_turn", FinishReason::Other),
+        ];
+        let fake = FakeEndpoint::start(
+            reasons
+                .iter()
+                .map(|(reason, _)| reply(json!([{ "type": "text", "text": "x" }]), reason))
+                .collect(),
+        )
+        .await;
+        for (reason, expected) in reasons {
+            let got = call(&fake, &[Message::User("hi".into())]).await.unwrap();
+            assert_eq!(got.finish_reason, expected, "{reason}");
+        }
+    }
+
+    #[tokio::test]
+    async fn errors_map_like_any_model_call_and_name_the_key() {
+        let error = |kind: &str, message: &str| json!({ "type": "error", "error": { "type": kind, "message": message } });
+        let fake = FakeEndpoint::start(vec![
+            Reply::json(401, error("authentication_error", "invalid x-api-key")),
+            Reply::json(529, error("overloaded_error", "Overloaded")),
+            Reply::json(404, error("not_found_error", "model: claude-nope")),
+        ])
+        .await;
+        let user = [Message::User("hi".into())];
+        let rejected = call(&fake, &user).await.unwrap_err();
+        assert_eq!(
+            rejected.to_string(),
+            "Anthropic rejected ANTHROPIC_API_KEY: invalid x-api-key"
+        );
+        assert_eq!(
+            call(&fake, &user).await.unwrap_err(),
+            ChatError::Unavailable("Overloaded".into())
+        );
+        assert_eq!(
+            call(&fake, &user).await.unwrap_err(),
+            ChatError::Refused {
+                status: 404,
+                message: "model: claude-nope".into()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_replies_are_bad_responses() {
+        let tool_use = |id: &str| json!({ "type": "tool_use", "id": id, "name": "n", "input": {} });
+        let fake = FakeEndpoint::start(vec![
+            Reply::raw(200, b"not json".to_vec()),
+            Reply::json(200, json!({ "type": "message" })),
+            reply(json!([tool_use("")]), "tool_use"),
+            reply(json!([tool_use("a"), tool_use("a")]), "tool_use"),
+            reply(json!([{ "type": "text" }]), "end_turn"),
+        ])
+        .await;
+        for _ in 0..5 {
+            let err = call(&fake, &[Message::User("hi".into())])
+                .await
+                .unwrap_err();
+            assert!(matches!(err, ChatError::BadResponse(_)), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn tool_ids_anthropic_accepts_pass_and_others_map_one_to_one() {
+        assert_eq!(tool_use_id("toolu_01A-b"), "toolu_01A-b");
+        assert_eq!(tool_use_id("a:b"), "id_613a62");
+        assert_eq!(tool_use_id(""), "id_");
+        assert_ne!(tool_use_id("a:b"), tool_use_id("a.b"));
+    }
+
+    #[tokio::test]
+    async fn lists_every_page_of_models() {
+        let model = |id: &str| json!({ "type": "model", "id": id, "display_name": id.to_uppercase(), "max_input_tokens": 200_000 });
+        let fake = FakeEndpoint::start(vec![
+            Reply::json(
+                200,
+                json!({ "data": [model("claude-a")], "has_more": true, "first_id": "claude-a", "last_id": "claude-a" }),
+            ),
+            Reply::json(
+                200,
+                json!({ "data": [{ "type": "model", "id": "claude-b" }], "has_more": false, "last_id": "claude-b" }),
+            ),
+            Reply::json(401, json!({ "error": { "message": "invalid x-api-key" } })),
+        ])
+        .await;
+        let endpoint = endpoint(&fake);
+        let models = list_models(&http_client(), &endpoint).await.unwrap();
+        assert_eq!(
+            models,
+            [
+                ListedModel {
+                    id: "claude-a".into(),
+                    name: Some("CLAUDE-A".into()),
+                    context_length: Some(200_000),
+                },
+                ListedModel {
+                    id: "claude-b".into(),
+                    name: None,
+                    context_length: None,
+                },
+            ]
+        );
+        assert!(matches!(
+            list_models(&http_client(), &endpoint).await.unwrap_err(),
+            ChatError::Rejected {
+                key: Some(KEY_VAR),
+                ..
+            }
+        ));
+
+        let seen = fake.seen();
+        assert_eq!(seen[0].method, Method::GET);
+        assert_eq!(seen[0].path, "/models?limit=1000");
+        assert_eq!(seen[1].path, "/models?limit=1000&after_id=claude-a");
+        assert_eq!(seen[1].headers["x-api-key"], "sk-ant-test");
+    }
+}

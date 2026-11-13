@@ -1,7 +1,8 @@
-//! The model providers Director can call, and the API for their keys. A small static registry:
-//! a provider is where a session's model calls go and whose key pays for them.
+//! The model providers Director can call, and the API for their keys and models. A small static
+//! registry: a provider is where a session's model calls go and whose key pays for them.
 //!
-//! Keys are held by `keys::Keys`; this module only names the slots and checks what comes in.
+//! Keys are held by `keys::Keys` and calls are made by `inference::Inference`; this module names
+//! the providers and their key slots, and checks what comes in.
 
 use std::sync::Arc;
 
@@ -12,21 +13,33 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use crate::anthropic;
+use crate::chat_completions::ChatError;
 use crate::http::ApiError;
-use crate::keys::Keys;
-use crate::openrouter;
+use crate::inference::{Inference, ProviderModels, list_failure};
+use crate::openrouter::{self, ModelId};
+use crate::pricing;
 
 /// The provider a session starts on.
 pub const DEFAULT_PROVIDER: &str = "openrouter";
 /// Longest API key accepted, in characters.
 const KEY_MAX_CHARS: usize = 1_000;
+/// Longest model id accepted for a provider whose ids aren't `author/slug`, in characters.
+const MODEL_MAX_CHARS: usize = 200;
 
 pub struct ProviderDef {
     pub id: &'static str,
     pub label: &'static str,
-    /// The API root: model calls go to `{base_url}/chat/completions`.
+    /// The API root, e.g. `https://api.openai.com/v1`.
     pub base_url: &'static str,
+    /// The environment variable that replaces `base_url`, if the provider has one. Only local
+    /// servers do: a key must never follow a variable to another host (see `inference`).
+    pub base_url_var: Option<&'static str>,
     pub keys: &'static [KeyDef],
+    /// The slot whose key pays for model calls (one of `keys`). `None`: calls need no key.
+    pub inference_key: Option<&'static str>,
+    pub wire: Wire,
+    pub pricing: Pricing,
 }
 
 pub struct KeyDef {
@@ -36,23 +49,109 @@ pub struct KeyDef {
     pub used_for: &'static str,
 }
 
-const REGISTRY: &[ProviderDef] = &[ProviderDef {
-    id: DEFAULT_PROVIDER,
-    label: "OpenRouter",
-    base_url: openrouter::BASE_URL,
-    keys: &[
-        KeyDef {
-            name: openrouter::INFERENCE_KEY_VAR,
+/// The API a provider's model calls use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wire {
+    /// OpenAI-compatible chat completions (`chat_completions`), in this provider's dialect.
+    ChatCompletions(Dialect),
+    /// Anthropic's Messages API (`anthropic`).
+    AnthropicMessages,
+}
+
+/// Where OpenAI-compatible endpoints differ.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dialect {
+    /// Reports each call's cost, and wants its `reasoning_details` passed back.
+    OpenRouter,
+    OpenAi,
+    /// Ollama's compatibility layer: `max_tokens` rather than `max_completion_tokens`, and no key.
+    Ollama,
+}
+
+/// How a provider's calls get a cost.
+#[derive(Clone, Copy)]
+pub enum Pricing {
+    /// The provider reports each call's cost (OpenRouter's `usage.cost`).
+    Reported,
+    /// Estimated from OpenRouter's public price list (`pricing`): a model is priced as the
+    /// catalog entry `{author}/{slug(id)}`, or the entry whose dated id is `{author}/{id}`.
+    Catalog {
+        author: &'static str,
+        slug: fn(&str) -> String,
+    },
+    /// Calls cost nothing: a server on this machine.
+    Free,
+}
+
+const REGISTRY: &[ProviderDef] = &[
+    ProviderDef {
+        id: DEFAULT_PROVIDER,
+        label: "OpenRouter",
+        base_url: openrouter::BASE_URL,
+        base_url_var: None,
+        keys: &[
+            KeyDef {
+                name: openrouter::INFERENCE_KEY_VAR,
+                label: "API key",
+                used_for: "Model calls, and this key's own spend and limits.",
+            },
+            KeyDef {
+                name: openrouter::MANAGEMENT_KEY_VAR,
+                label: "Management key",
+                used_for: "Balance, activity and provider keys on the Usage page. Read-only.",
+            },
+        ],
+        inference_key: Some(openrouter::INFERENCE_KEY_VAR),
+        wire: Wire::ChatCompletions(Dialect::OpenRouter),
+        pricing: Pricing::Reported,
+    },
+    ProviderDef {
+        id: "anthropic",
+        label: "Anthropic",
+        base_url: anthropic::BASE_URL,
+        base_url_var: None,
+        keys: &[KeyDef {
+            name: anthropic::KEY_VAR,
             label: "API key",
-            used_for: "Model calls, and this key's own spend and limits.",
+            used_for: "Model calls to Claude.",
+        }],
+        inference_key: Some(anthropic::KEY_VAR),
+        wire: Wire::AnthropicMessages,
+        pricing: Pricing::Catalog {
+            author: "anthropic",
+            slug: pricing::anthropic_slug,
         },
-        KeyDef {
-            name: openrouter::MANAGEMENT_KEY_VAR,
-            label: "Management key",
-            used_for: "Balance, activity and provider keys on the Usage page. Read-only.",
+    },
+    ProviderDef {
+        id: "openai",
+        label: "OpenAI",
+        base_url: "https://api.openai.com/v1",
+        base_url_var: None,
+        keys: &[KeyDef {
+            name: OPENAI_KEY_VAR,
+            label: "API key",
+            used_for: "Model calls to OpenAI's models.",
+        }],
+        inference_key: Some(OPENAI_KEY_VAR),
+        wire: Wire::ChatCompletions(Dialect::OpenAi),
+        pricing: Pricing::Catalog {
+            author: "openai",
+            slug: pricing::openai_slug,
         },
-    ],
-}];
+    },
+    ProviderDef {
+        id: "ollama",
+        label: "Ollama",
+        base_url: "http://127.0.0.1:11434/v1",
+        base_url_var: Some("DIRECTOR_OLLAMA_URL"),
+        keys: &[],
+        inference_key: None,
+        wire: Wire::ChatCompletions(Dialect::Ollama),
+        pricing: Pricing::Free,
+    },
+];
+
+const OPENAI_KEY_VAR: &str = "OPENAI_API_KEY";
 
 pub fn all() -> &'static [ProviderDef] {
     REGISTRY
@@ -93,7 +192,34 @@ pub fn missing_key_message(name: &str) -> String {
 pub struct ProviderInfo {
     pub id: String,
     pub label: String,
+    /// Where model calls go.
+    pub base_url: String,
+    /// The slot (one of `keys`) whose key pays for model calls. `None`: calls need no key.
+    pub inference_key: Option<String>,
+    pub pricing: ProviderPricing,
     pub keys: Vec<KeyInfo>,
+}
+
+/// How a provider's calls get a cost: `reported` by the provider on each call (OpenRouter),
+/// `estimated` from OpenRouter's public price list (Anthropic, OpenAI), or `free` (a local
+/// server).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderPricing {
+    Reported,
+    Estimated,
+    Free,
+}
+
+impl Pricing {
+    fn kind(self) -> ProviderPricing {
+        match self {
+            Pricing::Reported => ProviderPricing::Reported,
+            Pricing::Catalog { .. } => ProviderPricing::Estimated,
+            Pricing::Free => ProviderPricing::Free,
+        }
+    }
 }
 
 /// A key slot as clients see it: where the key in use comes from and its last four characters,
@@ -142,6 +268,28 @@ pub fn check_provider(provider: &str) -> Result<&'static ProviderDef, String> {
     })
 }
 
+/// Whether `model` can be one of `provider`'s model ids; the error is a message for the client.
+/// OpenRouter's are `author/slug` (`openrouter::ModelId`). The others' are 1 to 200 characters
+/// of letters, digits and `._:/@+~-`, which covers `claude-haiku-5-5`, `gpt-5.4-nano` and
+/// Ollama's `llama3.2:3b` or `hf.co/org/model:Q4_K_M`. Whether the model exists is the
+/// provider's to say, on the first call.
+pub fn check_model(provider: &ProviderDef, model: &str) -> Result<(), String> {
+    if provider.id == DEFAULT_PROVIDER {
+        return ModelId::parse(model).map(|_| ());
+    }
+    let allowed = |b: u8| b.is_ascii_alphanumeric() || b"._:/@+~-".contains(&b);
+    if (1..=MODEL_MAX_CHARS).contains(&model.len()) && model.bytes().all(allowed) {
+        Ok(())
+    } else {
+        Err(format!(
+            "invalid {} model id {:?}: 1 to {MODEL_MAX_CHARS} characters of letters, digits and \
+             . _ : / @ + ~ -",
+            provider.label,
+            model.chars().take(60).collect::<String>()
+        ))
+    }
+}
+
 /// The key to store: `raw` without surrounding whitespace. The error never repeats the key.
 pub fn check_key(raw: &str) -> Result<&str, String> {
     let key = raw.trim();
@@ -166,13 +314,14 @@ pub fn check_key(raw: &str) -> Result<&str, String> {
 ///
 /// Any signed-in account may manage keys. Today that is only the owner, since sign-up closes after
 /// the first account; once invites exist, `save` and `remove` need an admin check.
-pub fn routes() -> Router<Arc<Keys>> {
+pub fn routes() -> Router<Arc<Inference>> {
     Router::new()
         .route("/providers", get(list))
+        .route("/providers/{id}/models", get(models))
         .route("/providers/keys/{name}", put(save).delete(remove))
 }
 
-fn key_info(def: &KeyDef, keys: &Keys) -> KeyInfo {
+fn key_info(def: &KeyDef, keys: &crate::keys::Keys) -> KeyInfo {
     let state = keys.state(def.name);
     KeyInfo {
         name: def.name.to_owned(),
@@ -188,21 +337,43 @@ fn unknown_key() -> ApiError {
     ApiError::new(StatusCode::NOT_FOUND, "no such key")
 }
 
-async fn list(State(keys): State<Arc<Keys>>) -> Json<Vec<ProviderInfo>> {
+async fn list(State(inference): State<Arc<Inference>>) -> Json<Vec<ProviderInfo>> {
     Json(
         all()
             .iter()
             .map(|provider| ProviderInfo {
                 id: provider.id.to_owned(),
                 label: provider.label.to_owned(),
+                base_url: inference.base_url(provider).to_string(),
+                inference_key: provider.inference_key.map(str::to_owned),
+                pricing: provider.pricing.kind(),
                 keys: provider
                     .keys
                     .iter()
-                    .map(|key| key_info(key, &keys))
+                    .map(|key| key_info(key, inference.keys()))
                     .collect(),
             })
             .collect(),
     )
+}
+
+/// Every model the provider lists, with prices where known. 404 for an unknown provider, 503
+/// without the key the list needs, 504 when the provider doesn't answer in time, 502 for any
+/// other failure.
+async fn models(
+    State(inference): State<Arc<Inference>>,
+    Path(id): Path<String>,
+) -> Result<Json<ProviderModels>, ApiError> {
+    let provider =
+        find(&id).ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such provider"))?;
+    Ok(Json(inference.models(provider).await.map_err(|err| {
+        let status = match err {
+            ChatError::NotConfigured(_) => StatusCode::SERVICE_UNAVAILABLE,
+            ChatError::Timeout => StatusCode::GATEWAY_TIMEOUT,
+            _ => StatusCode::BAD_GATEWAY,
+        };
+        ApiError::new(status, list_failure(provider.label, &err))
+    })?))
 }
 
 #[derive(Deserialize)]
@@ -212,23 +383,23 @@ struct SaveKey {
 }
 
 async fn save(
-    State(keys): State<Arc<Keys>>,
+    State(inference): State<Arc<Inference>>,
     Path(name): Path<String>,
     Json(input): Json<SaveKey>,
 ) -> Result<Json<KeyInfo>, ApiError> {
     let (_, def) = find_key(&name).ok_or_else(unknown_key)?;
     let key = check_key(&input.key).map_err(ApiError::bad_request)?;
-    keys.save(def.name, key).await?;
-    Ok(Json(key_info(def, &keys)))
+    inference.keys().save(def.name, key).await?;
+    Ok(Json(key_info(def, inference.keys())))
 }
 
 async fn remove(
-    State(keys): State<Arc<Keys>>,
+    State(inference): State<Arc<Inference>>,
     Path(name): Path<String>,
 ) -> Result<Json<KeyInfo>, ApiError> {
     let (_, def) = find_key(&name).ok_or_else(unknown_key)?;
-    keys.remove(def.name).await?;
-    Ok(Json(key_info(def, &keys)))
+    inference.keys().remove(def.name).await?;
+    Ok(Json(key_info(def, inference.keys())))
 }
 
 #[cfg(test)]
@@ -255,6 +426,53 @@ mod tests {
                 .unwrap_err()
                 .contains("unknown provider")
         );
+    }
+
+    #[test]
+    fn the_registry_is_consistent() {
+        for (i, provider) in all().iter().enumerate() {
+            assert!(
+                all()[..i].iter().all(|other| other.id != provider.id),
+                "{} twice",
+                provider.id
+            );
+            // The key that pays for calls is one of the provider's own slots.
+            if let Some(slot) = provider.inference_key {
+                assert!(provider.keys.iter().any(|key| key.name == slot), "{slot}");
+            }
+            // A base URL a variable can replace is only ever one that needs no key.
+            assert!(provider.base_url_var.is_none() || provider.inference_key.is_none());
+            assert!(provider.base_url.starts_with("https://") || provider.inference_key.is_none());
+        }
+        let slots: Vec<&str> = all()
+            .iter()
+            .flat_map(|provider| provider.keys.iter().map(|key| key.name))
+            .collect();
+        for (i, slot) in slots.iter().enumerate() {
+            assert!(!slots[..i].contains(slot), "{slot} twice");
+        }
+    }
+
+    #[test]
+    fn model_ids_are_checked_against_their_provider() {
+        let provider = |id| find(id).unwrap();
+        assert!(check_model(provider("openrouter"), "anthropic/claude-haiku-5.5").is_ok());
+        // OpenRouter's ids need an author; the others' don't.
+        assert!(check_model(provider("openrouter"), "claude-haiku-5-5").is_err());
+        for (id, model) in [
+            ("anthropic", "claude-haiku-5-5"),
+            ("openai", "gpt-5.4-nano-2026-03-17"),
+            ("ollama", "llama3.2:3b"),
+            ("ollama", "hf.co/org/model:Q4_K_M"),
+        ] {
+            assert!(check_model(provider(id), model).is_ok(), "{model}");
+        }
+        let too_long = "m".repeat(MODEL_MAX_CHARS + 1);
+        for bad in ["", "has space", "a\"b", "x\ny", too_long.as_str()] {
+            let err = check_model(provider("anthropic"), bad).unwrap_err();
+            assert!(err.contains("Anthropic"), "{err}");
+        }
+        assert!(check_model(provider("anthropic"), &"m".repeat(MODEL_MAX_CHARS)).is_ok());
     }
 
     #[test]

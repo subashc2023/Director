@@ -9,8 +9,9 @@ use serde::Serialize;
 use serde_json::Value;
 use ts_rs::TS;
 
-use crate::chat_completions::{Completion, Message, ToolCall};
+use crate::chat_completions::{Completion, Message, Native, ToolCall};
 use crate::money::UsdNanos;
+use crate::providers::{self, Dialect, Wire};
 use crate::tools::Outcome;
 
 /// Most entries one `GET /api/chat` returns.
@@ -147,33 +148,38 @@ pub fn insert_notice(conn: &Connection, session: i64, text: &str) -> rusqlite::R
     Ok(())
 }
 
+/// Stores a reply from `provider` (a `providers` id). Its native content goes in
+/// `reasoning_details`, a name from when OpenRouter's was the only kind; `history` reads it back
+/// as the provider's kind.
 pub fn insert_assistant(
     conn: &Connection,
     session: i64,
+    provider: &str,
     completion: &Completion,
 ) -> rusqlite::Result<()> {
     let tool_calls = serde_json::to_string(&completion.tool_calls)
         .expect("tool calls are plain strings and always serialize");
-    let reasoning = completion
-        .reasoning_details
-        .as_ref()
-        .map(|details| serde_json::to_string(details).expect("JSON values always serialize"));
+    let native = completion.native.as_ref().map(|native| {
+        let (Native::OpenRouter(values) | Native::Anthropic(values)) = native;
+        serde_json::to_string(values).expect("JSON values always serialize")
+    });
     conn.execute(
         "INSERT INTO chat_entries
              (session_id, kind, text, tool_calls, reasoning_details, model, cost_nanos,
-              prompt_tokens, completion_tokens, cached_tokens, cache_write_tokens)
-         VALUES (?1, 'assistant', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+              prompt_tokens, completion_tokens, cached_tokens, cache_write_tokens, provider)
+         VALUES (?1, 'assistant', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             session,
             completion.text,
             tool_calls,
-            reasoning,
+            native,
             completion.model,
             completion.cost.map(UsdNanos::nanos),
             completion.prompt_tokens,
             completion.completion_tokens,
             completion.cached_tokens,
             completion.cache_write_tokens,
+            provider,
         ],
     )?;
     Ok(())
@@ -348,7 +354,9 @@ pub fn window_start<E>(
     Ok(start)
 }
 
-/// Characters an entry adds to the request, as SQL. What the history window is measured in.
+/// Characters an entry adds to the request, as SQL. What the history window is measured in. A
+/// Claude reply counts its text and calls twice, since its native content repeats them: the
+/// window errs short.
 const ENTRY_CHARS: &str = "length(COALESCE(text, '')) + length(COALESCE(tool_calls, ''))
                            + length(COALESCE(reasoning_details, ''))";
 
@@ -407,7 +415,7 @@ pub fn history(
     };
 
     let mut rows = conn.prepare_cached(
-        "SELECT kind, text, tool_calls, reasoning_details, tool_call_id
+        "SELECT kind, text, tool_calls, reasoning_details, tool_call_id, provider
          FROM chat_entries WHERE session_id = ?1 AND id >= ?2 AND kind <> 'notice' ORDER BY id",
     )?;
     let mut messages = Vec::new();
@@ -426,17 +434,18 @@ fn message_from_row(row: &Row) -> rusqlite::Result<Option<Message>> {
             let calls: String = row.get("tool_calls")?;
             let tool_calls = parse_tool_calls(&calls)?;
             let details: Option<String> = row.get("reasoning_details")?;
-            let reasoning_details = details
+            let values = details
                 .map(|json| serde_json::from_str::<Vec<Value>>(&json))
                 .transpose()
                 .map_err(|err| corrupt("reasoning_details", err))?;
             if text.is_none() && tool_calls.is_empty() {
                 return Ok(None);
             }
+            let provider: Option<String> = row.get("provider")?;
             Ok(Some(Message::Assistant {
                 text,
                 tool_calls,
-                reasoning_details,
+                native: values.and_then(|values| native(provider.as_deref()?, values)),
             }))
         }
         "tool_result" => Ok(Some(Message::Tool {
@@ -444,6 +453,16 @@ fn message_from_row(row: &Row) -> rusqlite::Result<Option<Message>> {
             content: text.unwrap_or_default(),
         })),
         other => Err(corrupt("kind", format!("unexpected kind {other:?}"))),
+    }
+}
+
+/// Stored native content as the kind `provider`'s API returns. `None` for a provider whose API
+/// returns none, or one this build doesn't know.
+fn native(provider: &str, values: Vec<Value>) -> Option<Native> {
+    match providers::find(provider)?.wire {
+        Wire::ChatCompletions(Dialect::OpenRouter) => Some(Native::OpenRouter(values)),
+        Wire::AnthropicMessages => Some(Native::Anthropic(values)),
+        Wire::ChatCompletions(Dialect::OpenAi | Dialect::Ollama) => None,
     }
 }
 
@@ -555,7 +574,9 @@ mod tests {
         Completion {
             text: text.map(Into::into),
             tool_calls: calls,
-            reasoning_details: Some(vec![json!({ "type": "reasoning.text", "text": "t" })]),
+            native: Some(Native::OpenRouter(vec![
+                json!({ "type": "reasoning.text", "text": "t" }),
+            ])),
             model: "m".into(),
             cost: Some(UsdNanos::from_nanos(1_234).unwrap()),
             prompt_tokens: Some(10),
@@ -583,7 +604,7 @@ mod tests {
         let db = open().await;
         db.call(|conn| {
             insert_user(conn, S, "hi")?;
-            insert_assistant(conn, S, &reply(Some("hello"), vec![]))
+            insert_assistant(conn, S, "openrouter", &reply(Some("hello"), vec![]))
         })
         .await
         .unwrap();
@@ -647,10 +668,10 @@ mod tests {
         db.call(|conn| {
             insert_user(conn, S, "hi")?;
             insert_notice(conn, S, "boo")?;
-            insert_assistant(conn, S, &reply(None, vec![]))?; // said nothing, called nothing
-            insert_assistant(conn, S, &reply(None, vec![call("c1")]))?;
+            insert_assistant(conn, S, "openrouter", &reply(None, vec![]))?; // said nothing, called nothing
+            insert_assistant(conn, S, "openrouter", &reply(None, vec![call("c1")]))?;
             insert_tool_result(conn, S, &call("c1"), &Outcome::ok("[]".into()))?;
-            insert_assistant(conn, S, &reply(Some("done"), vec![]))
+            insert_assistant(conn, S, "openrouter", &reply(Some("done"), vec![]))
         })
         .await
         .unwrap();
@@ -659,17 +680,17 @@ mod tests {
         assert_eq!(messages.len(), 4);
         assert_eq!(messages[0], Message::User("hi".into()));
         let Message::Assistant {
-            tool_calls,
-            reasoning_details,
-            ..
+            tool_calls, native, ..
         } = &messages[1]
         else {
             panic!("expected the tool-calling reply");
         };
         assert_eq!(tool_calls, &[call("c1")]);
         assert_eq!(
-            reasoning_details.as_deref(),
-            Some(&[json!({ "type": "reasoning.text", "text": "t" })][..])
+            native,
+            &Some(Native::OpenRouter(vec![
+                json!({ "type": "reasoning.text", "text": "t" })
+            ]))
         );
         assert_eq!(
             messages[2],
@@ -681,13 +702,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn native_content_comes_back_as_its_providers_kind() {
+        let db = open().await;
+        let content = vec![json!({ "type": "thinking", "thinking": "", "signature": "s" })];
+        let with = |native: Native| Completion {
+            native: Some(native),
+            ..reply(Some("a"), vec![])
+        };
+        let (claude, openai) = (
+            with(Native::Anthropic(content.clone())),
+            with(Native::OpenRouter(content.clone())),
+        );
+        db.call(move |conn| {
+            insert_user(conn, S, "hi")?;
+            insert_assistant(conn, S, "anthropic", &claude)?;
+            // OpenAI's API returns no native content; anything stored is never sent back.
+            insert_assistant(conn, S, "openai", &openai)?;
+            // A provider a later build dropped.
+            insert_assistant(conn, S, "gone", &openai)
+        })
+        .await
+        .unwrap();
+        let (_, messages) = db.call(|conn| history(conn, S, 1_000_000)).await.unwrap();
+        let natives: Vec<Option<Native>> = messages[1..]
+            .iter()
+            .map(|message| match message {
+                Message::Assistant { native, .. } => native.clone(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(natives, [Some(Native::Anthropic(content)), None, None]);
+        let providers: Vec<String> = db
+            .call(|conn| {
+                conn.prepare("SELECT provider FROM chat_entries WHERE kind = 'assistant'")?
+                    .query_map([], |row| row.get(0))?
+                    .collect()
+            })
+            .await
+            .unwrap();
+        assert_eq!(providers, ["anthropic", "openai", "gone"]);
+    }
+
+    #[tokio::test]
     async fn history_window_drops_old_turns_but_never_the_newest() {
         let db = open().await;
         db.call(|conn| {
             for turn in 0..3 {
                 insert_user(conn, S, &format!("question {turn} {}", "x".repeat(50)))?;
                 let answer = "y".repeat(50);
-                insert_assistant(conn, S, &reply(Some(&answer), vec![]))?;
+                insert_assistant(conn, S, "openrouter", &reply(Some(&answer), vec![]))?;
             }
             Ok(())
         })
@@ -705,7 +768,12 @@ mod tests {
         let db = open().await;
         db.call(|conn| {
             insert_user(conn, S, "go")?;
-            insert_assistant(conn, S, &reply(None, vec![call("a"), call("b"), call("c")]))?;
+            insert_assistant(
+                conn,
+                S,
+                "openrouter",
+                &reply(None, vec![call("a"), call("b"), call("c")]),
+            )?;
             insert_tool_result(conn, S, &call("a"), &Outcome::ok("ok".into()))
         })
         .await
@@ -754,9 +822,14 @@ mod tests {
         db.call(|conn| {
             assert!(unanswered_calls(conn, S)?.is_empty());
             insert_user(conn, S, "go")?;
-            insert_assistant(conn, S, &reply(None, vec![call("old")]))?;
+            insert_assistant(conn, S, "openrouter", &reply(None, vec![call("old")]))?;
             insert_tool_result(conn, S, &call("old"), &Outcome::ok("ok".into()))?;
-            insert_assistant(conn, S, &reply(None, vec![call("a"), call("b"), call("c")]))?;
+            insert_assistant(
+                conn,
+                S,
+                "openrouter",
+                &reply(None, vec![call("a"), call("b"), call("c")]),
+            )?;
             insert_tool_result(conn, S, &call("a"), &Outcome::ok("ok".into()))?;
             let ids = |conn: &Connection| -> rusqlite::Result<Vec<(usize, String)>> {
                 Ok(unanswered_calls(conn, S)?
@@ -779,7 +852,12 @@ mod tests {
         let db = open().await;
         db.call(|conn| {
             insert_user(conn, S, "go")?;
-            insert_assistant(conn, S, &reply(None, vec![call("a"), call("b")]))?;
+            insert_assistant(
+                conn,
+                S,
+                "openrouter",
+                &reply(None, vec![call("a"), call("b")]),
+            )?;
             insert_tool_result(conn, S, &call("a"), &Outcome::ok("ok".into()))?;
             conn.execute("UPDATE chat_sessions SET awaiting_call_id = 'b'", [])?;
             repair(conn, S)
@@ -820,7 +898,7 @@ mod tests {
         // A finished turn, ending in a notice or an answer: nothing to repair.
         db.call(|conn| {
             insert_user(conn, S, "q")?;
-            insert_assistant(conn, S, &reply(Some("a"), vec![]))?;
+            insert_assistant(conn, S, "openrouter", &reply(Some("a"), vec![]))?;
             repair(conn, S)?;
             insert_user(conn, S, "q2")?;
             insert_notice(conn, S, "stopped")?;
@@ -852,9 +930,9 @@ mod tests {
                 [],
             )?;
             insert_user(conn, S, "mine")?;
-            insert_assistant(conn, S, &reply(None, vec![call("dangling")]))?;
+            insert_assistant(conn, S, "openrouter", &reply(None, vec![call("dangling")]))?;
             insert_user(conn, 2, "theirs")?;
-            insert_assistant(conn, 2, &reply(Some("their answer"), vec![]))
+            insert_assistant(conn, 2, "openrouter", &reply(Some("their answer"), vec![]))
         })
         .await
         .unwrap();
@@ -902,7 +980,7 @@ mod tests {
                 [],
             )?;
             insert_user(conn, 3, "q")?;
-            insert_assistant(conn, 3, &reply(Some("a"), vec![]))?;
+            insert_assistant(conn, 3, "openrouter", &reply(Some("a"), vec![]))?;
             insert_user(conn, 4, "unanswered")?;
             repair(conn, 3)?;
             assert_eq!(kinds(&entries(conn, 3, None)?), ["user", "assistant"]);

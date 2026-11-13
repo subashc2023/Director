@@ -1,0 +1,436 @@
+//! What a call cost when the provider doesn't say: Anthropic and OpenAI report tokens, not money.
+//! The estimate uses OpenRouter's public catalog, which lists those models at their providers'
+//! own prices, and is read at most once an hour.
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::chat_completions::{ChatError, Completion};
+use crate::money::UsdNanos;
+use crate::openrouter::{OpenRouter, OpenRouterError, Price, PricedModel};
+
+/// How long one read of the catalog is used.
+const FRESH_FOR: Duration = Duration::from_secs(60 * 60);
+/// How long after a failed read the next one is tried; the last good read is used meanwhile.
+const RETRY_AFTER: Duration = Duration::from_secs(60);
+
+/// An Anthropic model id as OpenRouter's slug: `claude-haiku-5-5` and
+/// `claude-haiku-5-5-20261007` are `claude-haiku-5.5`. Drops a trailing `-YYYYMMDD`, and a dash
+/// between two digits becomes a dot.
+pub fn anthropic_slug(id: &str) -> String {
+    let id = strip_suffix_shaped(id, "-dddddddd");
+    let bytes = id.as_bytes();
+    id.char_indices()
+        .map(|(i, c)| {
+            let between_digits = i > 0
+                && bytes[i - 1].is_ascii_digit()
+                && bytes.get(i + 1).is_some_and(u8::is_ascii_digit);
+            if c == '-' && between_digits { '.' } else { c }
+        })
+        .collect()
+}
+
+/// An OpenAI model id as OpenRouter's slug: `gpt-5.4-nano-2026-03-17` is `gpt-5.4-nano`. Drops a
+/// trailing `-YYYY-MM-DD`.
+pub fn openai_slug(id: &str) -> String {
+    strip_suffix_shaped(id, "-dddd-dd-dd").to_owned()
+}
+
+/// `id` without its end if that end has `shape`'s form: `d` is any ASCII digit, any other byte is
+/// itself. Unchanged if the id is no longer than the shape.
+fn strip_suffix_shaped<'a>(id: &'a str, shape: &str) -> &'a str {
+    let Some(start) = id.len().checked_sub(shape.len()).filter(|&start| start > 0) else {
+        return id;
+    };
+    let matches = id.as_bytes()[start..]
+        .iter()
+        .zip(shape.bytes())
+        .all(|(&b, s)| {
+            if s == b'd' {
+                b.is_ascii_digit()
+            } else {
+                b == s
+            }
+        });
+    if matches { &id[..start] } else { id }
+}
+
+/// The catalog entry a provider's model `id` is priced as: `{author}/{id}`, else
+/// `{author}/{slug(id)}`. Variants such as `:batch` or `:free` are never picked.
+pub fn find<'a>(
+    catalog: &'a [PricedModel],
+    author: &str,
+    slug: fn(&str) -> String,
+    id: &str,
+) -> Option<&'a PricedModel> {
+    let entry = |wanted: String| {
+        catalog
+            .iter()
+            .find(|model| model.summary.id == wanted && !model.summary.id.contains(':'))
+    };
+    entry(format!("{author}/{id}")).or_else(|| entry(format!("{author}/{}", slug(id))))
+}
+
+/// What `completion` cost at `model`'s prices, at the tier its prompt size falls in: the prompt
+/// tokens neither read from nor written to the cache at the prompt price, cache reads and cache
+/// writes at theirs (OpenRouter's cache write price is Anthropic's five-minute one, the kind
+/// `anthropic` asks for), and completion tokens at the completion price. Rounded half up to the
+/// nanodollar. `None` when the call reported no token counts, the counts don't add up, or a
+/// price it needs is missing or variable.
+pub fn estimate(model: &PricedModel, completion: &Completion) -> Option<UsdNanos> {
+    let prompt = completion.prompt_tokens?;
+    let output = completion.completion_tokens?;
+    let cached = completion.cached_tokens.unwrap_or(0);
+    let written = completion.cache_write_tokens.unwrap_or(0);
+    let uncached = prompt.checked_sub(cached)?.checked_sub(written)?;
+
+    let base = &model.summary.prices;
+    let prices = match model
+        .tiers
+        .iter()
+        .rev()
+        .find(|tier| prompt > tier.above_prompt_tokens)
+    {
+        Some(tier) => (
+            tier.prompt,
+            tier.completion,
+            tier.cache_read,
+            tier.cache_write,
+        ),
+        None => (
+            base.prompt,
+            base.completion,
+            base.cache_read,
+            base.cache_write,
+        ),
+    };
+    let (prompt_price, completion_price, read_price, write_price) = prices;
+    let mut nanos_times_million: i128 = 0;
+    for (tokens, price) in [
+        (uncached, Some(prompt_price)),
+        (cached, read_price),
+        (written, write_price),
+        (output, Some(completion_price)),
+    ] {
+        if tokens == 0 {
+            continue;
+        }
+        let Price::PerMillionTokens { usd_nanos } = price? else {
+            return None;
+        };
+        nanos_times_million += i128::from(usd_nanos.nanos()) * i128::from(tokens);
+    }
+    // Catalog prices are never negative, so this rounds half up.
+    let nanos = (nanos_times_million + 500_000) / 1_000_000;
+    UsdNanos::from_nanos(i64::try_from(nanos).ok()?).ok()
+}
+
+/// OpenRouter's catalog, read when first needed and again once it is an hour old.
+pub struct PriceBook {
+    openrouter: Arc<OpenRouter>,
+    cache: Mutex<Cache>,
+}
+
+#[derive(Default)]
+struct Cache {
+    /// The last catalog that was read.
+    catalog: Option<Arc<Vec<PricedModel>>>,
+    /// When the catalog was last read, and why it failed if it did.
+    last_read: Option<(Instant, Option<ChatError>)>,
+}
+
+impl PriceBook {
+    pub fn new(openrouter: Arc<OpenRouter>) -> Self {
+        Self {
+            openrouter,
+            cache: Mutex::new(Cache::default()),
+        }
+    }
+
+    /// The catalog: the last good read while it is fresh, or while a failed refresh waits to be
+    /// retried. The error is the latest read's, when no read has ever worked.
+    pub async fn catalog(&self) -> Result<Arc<Vec<PricedModel>>, ChatError> {
+        self.catalog_at(Instant::now()).await
+    }
+
+    async fn catalog_at(&self, now: Instant) -> Result<Arc<Vec<PricedModel>>, ChatError> {
+        let due = match &self.lock().last_read {
+            Some((at, None)) => now.duration_since(*at) >= FRESH_FOR,
+            Some((at, Some(_))) => now.duration_since(*at) >= RETRY_AFTER,
+            None => true,
+        };
+        if due {
+            // Not under the lock: the read takes up to 20 s. Calls that find the catalog due
+            // meanwhile read it too, which costs a request, not a wrong price.
+            let read = self.openrouter.priced_models().await;
+            let mut cache = self.lock();
+            match read {
+                Ok(catalog) => {
+                    cache.catalog = Some(Arc::new(catalog));
+                    cache.last_read = Some((now, None));
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "reading OpenRouter's prices failed");
+                    cache.last_read = Some((now, Some(chat_error(err))));
+                }
+            }
+        }
+        let cache = self.lock();
+        match (&cache.catalog, &cache.last_read) {
+            (Some(catalog), _) => Ok(Arc::clone(catalog)),
+            (None, Some((_, Some(err)))) => Err(err.clone()),
+            (None, _) => unreachable!("a read either stores a catalog or an error"),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Cache> {
+        self.cache
+            .lock()
+            .expect("the price cache lock is never held across a panic")
+    }
+}
+
+/// The catalog needs no key, so only these failures can happen; any other is unavailability.
+fn chat_error(err: OpenRouterError) -> ChatError {
+    match err {
+        OpenRouterError::Timeout => ChatError::Timeout,
+        OpenRouterError::Unavailable(message) => ChatError::Unavailable(message),
+        OpenRouterError::BadResponse(message) => ChatError::BadResponse(message),
+        other => ChatError::Unavailable(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::chat_completions::FinishReason;
+    use crate::chat_completions::fake::{FakeEndpoint, Reply};
+    use crate::keys::Keys;
+    use crate::openrouter::{ModelSummary, PriceTier, TokenPrices};
+
+    fn per_million(usd: f64) -> Price {
+        Price::PerMillionTokens {
+            usd_nanos: UsdNanos::from_usd(usd).unwrap(),
+        }
+    }
+
+    fn model(id: &str, tiers: Vec<PriceTier>) -> PricedModel {
+        PricedModel {
+            summary: ModelSummary {
+                id: id.into(),
+                name: id.into(),
+                context_length: 200_000,
+                input_modalities: vec![],
+                output_modalities: vec![],
+                supports_tools: true,
+                prices: TokenPrices {
+                    prompt: per_million(1.0),
+                    completion: per_million(5.0),
+                    cache_read: Some(per_million(0.1)),
+                    cache_write: Some(per_million(1.25)),
+                    higher_above_prompt_tokens: tiers.first().map(|t| t.above_prompt_tokens),
+                },
+            },
+            tiers,
+        }
+    }
+
+    fn call(prompt: u32, cached: Option<u32>, written: Option<u32>, output: u32) -> Completion {
+        Completion {
+            text: None,
+            tool_calls: vec![],
+            native: None,
+            model: "m".into(),
+            cost: None,
+            prompt_tokens: Some(prompt),
+            completion_tokens: Some(output),
+            cached_tokens: cached,
+            cache_write_tokens: written,
+            finish_reason: FinishReason::Stop,
+        }
+    }
+
+    fn usd(nanos: i64) -> Option<UsdNanos> {
+        Some(UsdNanos::from_nanos(nanos).unwrap())
+    }
+
+    #[test]
+    fn slugs_drop_dates_and_anthropic_versions_get_dots() {
+        for (id, slug) in [
+            ("claude-haiku-5-5", "claude-haiku-5.5"),
+            ("claude-haiku-5-5-20261007", "claude-haiku-5.5"),
+            ("claude-sonnet-4-20250514", "claude-sonnet-4"),
+            ("claude-3-5-sonnet-20241022", "claude-3.5-sonnet"),
+            ("claude-fable-5", "claude-fable-5"),
+        ] {
+            assert_eq!(anthropic_slug(id), slug, "{id}");
+        }
+        for (id, slug) in [
+            ("gpt-5.4-nano-2026-03-17", "gpt-5.4-nano"),
+            ("gpt-5.4-nano", "gpt-5.4-nano"),
+            ("o3-2025-04-16", "o3"),
+            // Not a date: left alone.
+            ("gpt-x-2026-3-17", "gpt-x-2026-3-17"),
+        ] {
+            assert_eq!(openai_slug(id), slug, "{id}");
+        }
+    }
+
+    #[test]
+    fn a_model_is_priced_as_its_own_entry_else_its_slug_and_never_a_variant() {
+        let catalog = [
+            model("openai/gpt-4o-2024-05-13", vec![]),
+            model("openai/gpt-4o", vec![]),
+            model("anthropic/claude-haiku-5.5:batch", vec![]),
+            model("anthropic/claude-haiku-5.5", vec![]),
+        ];
+        let found =
+            |author, slug, id| find(&catalog, author, slug, id).map(|m| m.summary.id.as_str());
+        // A dated id the catalog lists has its own price.
+        assert_eq!(
+            found("openai", openai_slug, "gpt-4o-2024-05-13"),
+            Some("openai/gpt-4o-2024-05-13")
+        );
+        assert_eq!(
+            found("openai", openai_slug, "gpt-4o-2024-11-20"),
+            Some("openai/gpt-4o")
+        );
+        assert_eq!(
+            found("anthropic", anthropic_slug, "claude-haiku-5-5-20261007"),
+            Some("anthropic/claude-haiku-5.5")
+        );
+        assert_eq!(found("openai", openai_slug, "gpt-9"), None);
+        assert_eq!(
+            found("anthropic", anthropic_slug, "claude-haiku-5.5:batch"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_call_costs_each_kind_of_token_at_its_price() {
+        let m = model("a/m", vec![]);
+        // 1000 uncached at $1/M, 3000 cache reads at $0.10/M, 200 cache writes at $1.25/M and
+        // 500 completion tokens at $5/M: 1_000_000 + 300_000 + 250_000 + 2_500_000 nanodollars.
+        assert_eq!(
+            estimate(&m, &call(4_200, Some(3_000), Some(200), 500)),
+            usd(4_050_000)
+        );
+        // Cache counts that aren't reported count as none.
+        assert_eq!(estimate(&m, &call(1_000, None, None, 0)), usd(1_000_000));
+        // One token at a prompt price of n nanodollars per million costs n / 1e6: half a
+        // nanodollar rounds up, less rounds down.
+        let one_token_at = |nanos_per_million| {
+            let mut cheap = model("a/m", vec![]);
+            cheap.summary.prices.prompt = Price::PerMillionTokens {
+                usd_nanos: UsdNanos::from_nanos(nanos_per_million).unwrap(),
+            };
+            estimate(&cheap, &call(1, None, None, 0))
+        };
+        assert_eq!(one_token_at(500_000), usd(1));
+        assert_eq!(one_token_at(499_999), usd(0));
+    }
+
+    #[test]
+    fn a_long_prompt_is_priced_at_its_tier() {
+        let tier = |above, prompt| PriceTier {
+            above_prompt_tokens: above,
+            prompt: per_million(prompt),
+            completion: per_million(10.0),
+            cache_read: None,
+            cache_write: None,
+        };
+        let m = model("a/m", vec![tier(100_000, 2.0), tier(200_000, 4.0)]);
+        assert_eq!(
+            estimate(&m, &call(100_000, None, None, 0)),
+            usd(100_000_000)
+        );
+        assert_eq!(
+            estimate(&m, &call(100_001, None, None, 0)),
+            usd(200_002_000)
+        );
+        assert_eq!(
+            estimate(&m, &call(200_001, None, None, 1)),
+            usd(800_014_000)
+        );
+        // The tier sets no cache read price, and this call read from the cache.
+        assert_eq!(estimate(&m, &call(150_000, Some(10), None, 0)), None);
+    }
+
+    #[test]
+    fn unknown_counts_missing_prices_and_impossible_counts_are_unpriced() {
+        let m = model("a/m", vec![]);
+        let mut no_counts = call(10, None, None, 1);
+        no_counts.prompt_tokens = None;
+        assert_eq!(estimate(&m, &no_counts), None);
+        // More cached tokens than prompt tokens.
+        assert_eq!(estimate(&m, &call(10, Some(11), None, 1)), None);
+        let mut variable = model("a/m", vec![]);
+        variable.summary.prices.completion = Price::Variable;
+        assert_eq!(estimate(&variable, &call(10, None, None, 1)), None);
+        // A price that isn't needed doesn't matter.
+        assert_eq!(estimate(&variable, &call(10, None, None, 0)), usd(10_000));
+        let mut no_cache_prices = model("a/m", vec![]);
+        no_cache_prices.summary.prices.cache_write = None;
+        assert_eq!(
+            estimate(&no_cache_prices, &call(10, None, Some(5), 0)),
+            None
+        );
+    }
+
+    fn catalog_reply() -> Reply {
+        let entry: Value = json!({
+            "id": "anthropic/claude-haiku-5.5",
+            "name": "Claude Haiku 5.5",
+            "context_length": 200000,
+            "architecture": { "input_modalities": ["text"], "output_modalities": ["text"] },
+            "pricing": {
+                "prompt": "0.000001", "completion": "0.000005",
+                "overrides": [{ "min_prompt_tokens": 100000, "prompt": "0.000002" }],
+            },
+            "supported_parameters": ["tools"],
+        });
+        Reply::json(200, json!({ "data": [entry] }))
+    }
+
+    async fn book(script: Vec<Reply>) -> (FakeEndpoint, PriceBook) {
+        let fake = FakeEndpoint::start(script).await;
+        let openrouter = OpenRouter::new(fake.base.clone(), Keys::detached(&[])).unwrap();
+        (fake, PriceBook::new(Arc::new(openrouter)))
+    }
+
+    #[tokio::test]
+    async fn the_catalog_is_read_once_an_hour() {
+        let (fake, book) = book(vec![catalog_reply(), catalog_reply()]).await;
+        let start = Instant::now();
+        let catalog = book.catalog_at(start).await.unwrap();
+        assert_eq!(catalog[0].summary.id, "anthropic/claude-haiku-5.5");
+        assert_eq!(catalog[0].tiers[0].above_prompt_tokens, 100_000);
+        book.catalog_at(start + FRESH_FOR - Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(fake.seen().len(), 1);
+        book.catalog_at(start + FRESH_FOR).await.unwrap();
+        assert_eq!(fake.seen().len(), 2);
+        assert_eq!(fake.seen()[0].path, "/models");
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_keeps_the_last_catalog_and_is_retried_a_minute_later() {
+        let down = || Reply::json(503, json!({ "error": { "message": "down" } }));
+        let (fake, book) = book(vec![down(), catalog_reply(), down()]).await;
+        let start = Instant::now();
+        // Nothing read yet: the failure is the answer, and it isn't retried at once.
+        let err = book.catalog_at(start).await.unwrap_err();
+        assert!(matches!(err, ChatError::Unavailable(_)), "{err:?}");
+        assert!(book.catalog_at(start + RETRY_AFTER / 2).await.is_err());
+        assert_eq!(fake.seen().len(), 1);
+
+        let later = start + RETRY_AFTER;
+        assert!(book.catalog_at(later).await.is_ok());
+        // A failed refresh an hour on still answers with the last good catalog.
+        assert!(book.catalog_at(later + FRESH_FOR).await.is_ok());
+        assert_eq!(fake.seen().len(), 3);
+    }
+}
