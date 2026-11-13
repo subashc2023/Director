@@ -178,6 +178,9 @@ pub struct ModelSummary {
     pub context_length: u32,
     pub input_modalities: Vec<String>,
     pub output_modalities: Vec<String>,
+    /// `"tools"` is in the model's `supported_parameters`: it can be offered tools. A model
+    /// whose entry lists no parameters is reported as not supporting them.
+    pub supports_tools: bool,
     pub prices: TokenPrices,
 }
 
@@ -670,6 +673,8 @@ struct RawModel {
     context_length: u32,
     architecture: RawArchitecture,
     pricing: RawPricing,
+    /// Request parameters the model accepts. Optional: not every entry has it.
+    supported_parameters: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -920,6 +925,9 @@ fn model_summary(entry: &serde_json::Value) -> Result<ModelSummary, String> {
         context_length: raw.context_length,
         input_modalities: raw.architecture.input_modalities,
         output_modalities: raw.architecture.output_modalities,
+        supports_tools: raw
+            .supported_parameters
+            .is_some_and(|parameters| parameters.iter().any(|p| p == "tools")),
     })
 }
 
@@ -1609,6 +1617,30 @@ mod tests {
             json!({"kind": "PerMillionTokens", "usd_nanos": 0})
         );
         by_id("~deepseek/deepseek-pro-latest");
+        // `supports_tools` is whether "tools" is among `supported_parameters`; an entry without
+        // the field (auto, tencent/hy3) or with it null (deepseek) is not a model with tools.
+        let supports: Vec<(String, bool)> = models
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| {
+                (
+                    m["id"].as_str().unwrap().to_owned(),
+                    m["supports_tools"].as_bool().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            supports,
+            [
+                ("openrouter/auto".to_owned(), false),
+                ("google/gemini-4-hydrogen".to_owned(), true),
+                ("openai/gpt-6.1-terra-pro".to_owned(), true),
+                ("baidu/ernie-5.5-flash-preview:free".to_owned(), false),
+                ("~deepseek/deepseek-pro-latest".to_owned(), false),
+                ("tencent/hy3".to_owned(), false),
+            ]
+        );
         // Off-peak (time-of-day) overrides aren't prompt-size tiers: the base price stands, and
         // the model must not be skipped for lacking `min_prompt_tokens`.
         let off_peak = by_id("tencent/hy3");

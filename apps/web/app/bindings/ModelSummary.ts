@@ -5,4 +5,9 @@ export type ModelSummary = {
 /**
  * A valid `ModelId`: `author/slug`.
  */
-id: string, name: string, context_length: number, input_modalities: Array<string>, output_modalities: Array<string>, prices: TokenPrices, };
+id: string, name: string, context_length: number, input_modalities: Array<string>, output_modalities: Array<string>, 
+/**
+ * `"tools"` is in the model's `supported_parameters`: it can be offered tools. A model
+ * whose entry lists no parameters is reported as not supporting them.
+ */
+supports_tools: boolean, prices: TokenPrices, };
