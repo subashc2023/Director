@@ -1,0 +1,7 @@
+/target/
+node_modules/
+# Daemon state from `pnpm daemon` (DIRECTOR_DATA_DIR defaults to ./data).
+/data/
+apps/web/build/
+apps/web/.react-router/
+apps/desktop/src-tauri/gen/

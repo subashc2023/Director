@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <!-- Source for `pnpm tauri icon app-icon.svg`: one director node above three managers. -->
+  <rect width="1024" height="1024" rx="224" fill="#17202e"/>
+  <path d="M512 330 V512 M272 512 H752 M272 512 V640 M512 512 V640 M752 512 V640"
+        stroke="#e8edf5" stroke-width="56" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+  <circle cx="512" cy="290" r="110" fill="#f5b942"/>
+  <circle cx="272" cy="720" r="84" fill="#e8edf5"/>
+  <circle cx="512" cy="720" r="84" fill="#e8edf5"/>
+  <circle cx="752" cy="720" r="84" fill="#e8edf5"/>
+</svg>

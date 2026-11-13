@@ -1,0 +1,6 @@
+# ts-rs writes the TypeScript bindings for the daemon's API types here when `cargo test` runs.
+[env]
+TS_RS_EXPORT_DIR = { value = "apps/web/app/bindings", relative = true }
+# i64/u64 become `number`, not `bigint`: JSON.parse yields numbers, and our ids and counts stay
+# far below 2^53. Never put a value that can exceed that in an API type as a JSON number.
+TS_RS_LARGE_INT = "number"

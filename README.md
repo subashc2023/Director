@@ -1,0 +1,66 @@
+# Director
+
+A self-hosted chief of staff for a business's AI workforce. One always-on daemon pools every
+token source the business has (API keys, OpenRouter, subscriptions such as Claude Code and Codex,
+local models), and a single Director agent, the only one the human talks to, starts projects,
+staffs them with manager and worker agents, and keeps spending inside budget.
+
+This repository is the skeleton: the daemon, the web UI and the desktop shell, wired together
+end to end around one feature (projects). [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) has the
+decisions behind it and where the rest of the product goes.
+
+## Layout
+
+| Path                     | What it is                                                                   |
+| ------------------------ | ---------------------------------------------------------------------------- |
+| `crates/directord`       | The daemon (Rust, axum, SQLite). Owns all state; serves the API and web UI. |
+| `apps/web`               | The UI (React Router 8 in SPA mode, React 19, TypeScript).                   |
+| `apps/web/app/bindings`  | TypeScript types generated from the daemon's Rust API types. Don't edit.     |
+| `apps/desktop/src-tauri` | The desktop app (Tauri 2): a native window around the same UI.               |
+| `docs/`                  | Architecture and decisions.                                                  |
+
+## Prerequisites
+
+Rust 1.90+, Node 22+, pnpm (version pinned in `package.json`), and the
+[Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for the desktop app.
+
+```bash
+pnpm install
+```
+
+## Run
+
+The daemon listens on `127.0.0.1:7777`. Start it first; every client talks to it.
+
+```bash
+pnpm daemon
+```
+
+Then pick a client:
+
+- **Web UI with hot reload:** `pnpm web`, then open http://localhost:7778 (Vite proxies `/api`).
+- **Web UI as deployed:** `pnpm --filter @director/web build`, restart the daemon, and open
+  http://127.0.0.1:7777. The daemon serves `apps/web/build/client` when it exists.
+- **Desktop app:** `pnpm desktop` (Tauri dev mode, hot reload).
+- **Desktop app, packaged:** `pnpm --filter @director/desktop tauri build`. Installers land in
+  `target/release/bundle/`. The packaged app calls the daemon at `http://127.0.0.1:7777`, set in
+  `apps/web/app/api.ts` and allowed by the CSP in `tauri.conf.json`.
+
+Daemon settings are environment variables:
+
+| Variable            | Default                 | Meaning                                                |
+| ------------------- | ----------------------- | ------------------------------------------------------ |
+| `DIRECTOR_ADDR`     | `127.0.0.1:7777`        | Listen address. Must be loopback until auth exists.    |
+| `DIRECTOR_DATA_DIR` | `data`                  | Directory for `director.db`.                           |
+| `DIRECTOR_WEB_DIR`  | `apps/web/build/client` | Built UI to serve; when unset and absent, API only.    |
+| `RUST_LOG`          | `info`                  | Log filter, e.g. `info,tower_http=debug` for requests. |
+
+## Check
+
+```bash
+pnpm check
+```
+
+Runs `cargo fmt --check`, `clippy -D warnings`, `cargo test` (which also regenerates
+`apps/web/app/bindings`), the TypeScript typecheck and the web build. Changing an API type in
+Rust without updating the UI fails the typecheck.
