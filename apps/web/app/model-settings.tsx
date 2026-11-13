@@ -3,6 +3,7 @@ import type { ProviderInfo } from "./bindings/ProviderInfo";
 import type { ProviderModel } from "./bindings/ProviderModel";
 import type { ProviderModels } from "./bindings/ProviderModels";
 import type { VisibilityRule } from "./bindings/VisibilityRule";
+import { EstimateInfo } from "./estimate-info";
 import { isShown, setScope, tri, type Scope, type Tri } from "./model-visibility";
 import { formatPrice } from "./usage";
 import { providerReady, useLoad, useWorkspace } from "./workspace";
@@ -158,6 +159,9 @@ function ProviderTree({
             {model.prices === null
               ? "no price"
               : `${formatPrice(model.prices.prompt)} / ${formatPrice(model.prices.completion)}`}
+            {provider.pricing === "estimated" && model.prices !== null && (
+              <EstimateInfo pricedAs={model.priced_as} />
+            )}
           </span>
         </label>
       ))}

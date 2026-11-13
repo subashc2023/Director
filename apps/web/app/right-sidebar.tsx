@@ -7,6 +7,7 @@ import type { ProviderModel } from "./bindings/ProviderModel";
 import type { ProviderModels } from "./bindings/ProviderModels";
 import type { SessionContext } from "./bindings/SessionContext";
 import { contextUsage, usageLabel } from "./context-usage";
+import { ESTIMATE_NOTE, EstimateInfo } from "./estimate-info";
 import { compactTokens } from "./format";
 import { pickable } from "./model-visibility";
 import { formatCost } from "./money";
@@ -226,11 +227,7 @@ function ConfigTab({ view }: { view: ChatView }) {
         </p>
       )}
       {listed?.prices_error != null && <p className="muted small">Prices unavailable: {listed.prices_error}</p>}
-      {current && <ModelFacts model={current} />}
-      {browsedProvider?.pricing === "estimated" && (
-        <p className="muted small">Costs are estimates from OpenRouter's prices.</p>
-      )}
-      {browsedProvider?.pricing === "free" && <p className="muted small">Local: calls cost nothing.</p>}
+      {current && <ModelFacts model={current} estimated={browsedProvider?.pricing === "estimated"} />}
       <p className="muted small">Applies from the next call.</p>
       {view.session !== null && (
         <>
@@ -405,7 +402,8 @@ function ReplyLimitSelect({
   );
 }
 
-function ModelFacts({ model }: { model: ProviderModel }) {
+/** `estimated`: the provider's prices are OpenRouter's, so the ones shown are an estimate. */
+function ModelFacts({ model, estimated }: { model: ProviderModel; estimated: boolean }) {
   return (
     <dl className="facts stacked">
       <div>
@@ -418,10 +416,11 @@ function ModelFacts({ model }: { model: ProviderModel }) {
       </div>
       <div>
         <dt>Input / output, per 1M tokens</dt>
-        <dd>
+        <dd className="estimate-row">
           {model.prices === null
             ? "unknown"
             : `${formatPrice(model.prices.prompt)} / ${formatPrice(model.prices.completion)}`}
+          {estimated && model.prices !== null && <EstimateInfo pricedAs={model.priced_as} />}
         </dd>
       </div>
       {model.priced_as !== null && (
@@ -586,8 +585,6 @@ function Calls({ context }: { context: SessionContext }) {
     </>
   );
 }
-
-const ESTIMATE_NOTE = "Estimated from OpenRouter's prices";
 
 function CallRow({ call, estimated }: { call: ModelCall; estimated: boolean }) {
   return (

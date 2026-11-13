@@ -850,8 +850,12 @@ main[data-fill] {
   border-bottom: 1px solid var(--line-strong);
 }
 
+/* Each toolset sits in its own outlined box, so where one group ends and the next begins is plain. */
 .toolset {
-  margin-top: 14px;
+  margin-top: 16px;
+  padding: 10px 12px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
 }
 
 .toolset > .tool-head {
@@ -861,6 +865,24 @@ main[data-fill] {
 .toolset .tool-list {
   padding-left: 12px;
   border-left: 1px solid var(--line);
+}
+
+.toolset .tool-list li:last-child {
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+
+/* The circled "i" beside an estimated price (estimate-info.tsx). */
+.estimate {
+  flex: none;
+  color: var(--fg-muted);
+  cursor: help;
+}
+
+.estimate-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .link {
@@ -945,9 +967,9 @@ main[data-fill] {
 /* The settings dialog */
 
 dialog.settings {
-  width: min(52rem, calc(100vw - 32px));
+  width: min(64rem, calc(100vw - 2rem));
   max-width: none;
-  height: min(42rem, calc(100dvh - 32px));
+  height: min(60rem, calc(100dvh - 4rem));
   max-height: none;
   padding: 0;
   color: var(--fg);
@@ -1063,7 +1085,10 @@ dialog.settings::backdrop {
 }
 
 .tree-count {
+  display: inline-flex;
   flex: none;
+  align-items: center;
+  gap: 6px;
   margin-left: auto;
   white-space: nowrap;
 }
@@ -1107,10 +1132,22 @@ dialog.settings::backdrop {
       "panel";
   }
 
+  /* Four tabs in a row: text only, and scrolling if a phone is still too narrow for them. */
   .settings-nav {
     flex-direction: row;
+    padding: 8px;
+    overflow-x: auto;
     border-right: 0;
     border-bottom: 1px solid var(--line);
+  }
+
+  .settings-nav button {
+    padding: 8px;
+    white-space: nowrap;
+  }
+
+  .settings-nav svg {
+    display: none;
   }
 
   .settings-panel {
