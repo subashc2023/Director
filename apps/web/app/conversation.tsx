@@ -130,6 +130,8 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
         hidden_toolsets: patch.hiddenToolsets ?? null,
         tool_policies: patch.toolPolicies ?? null,
       };
+      // Left out keeps the level; null sets the model's default.
+      if (patch.effort !== undefined) update.effort = patch.effort;
       try {
         setSession(await api<Session>(`/sessions/${sessionId}`, json("PATCH", update)));
       } catch (cause) {
@@ -143,6 +145,8 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
   const shown = defaults.status === "ready" ? defaults.data : null;
   const provider = session?.provider ?? draft.provider ?? shown?.provider ?? null;
   const model = session?.model ?? draft.model ?? shown?.model ?? null;
+  // A session's null is a choice (the model's default), not a gap to fill from the draft.
+  const effort = session !== null ? session.effort : (draft.effort ?? null);
   const hiddenToolsets = session?.hidden_toolsets ?? draft.hiddenToolsets ?? NONE;
   const toolPolicies = session?.tool_policies ?? draft.toolPolicies ?? NO_POLICIES;
   const lastEntryId = entries.at(-1)?.id ?? 0;
@@ -151,6 +155,7 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
       session,
       provider,
       model,
+      effort,
       hiddenToolsets,
       toolPolicies,
       running,
@@ -158,7 +163,18 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
       configError,
       setConfig: setConfigQuietly,
     }),
-    [session, provider, model, hiddenToolsets, toolPolicies, running, lastEntryId, configError, setConfigQuietly],
+    [
+      session,
+      provider,
+      model,
+      effort,
+      hiddenToolsets,
+      toolPolicies,
+      running,
+      lastEntryId,
+      configError,
+      setConfigQuietly,
+    ],
   );
   useEffect(() => setView(view), [view, setView]);
   useEffect(() => () => setView(null), [setView]);
@@ -198,6 +214,7 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
           text,
           provider: draft.provider ?? null,
           model: draft.model ?? null,
+          effort: draft.effort ?? null,
           hidden_toolsets: draft.hiddenToolsets ?? [],
           tool_policies: draft.toolPolicies ?? {},
         };

@@ -1,5 +1,6 @@
 import { Gauge, PanelRightClose, PanelRightOpen, SlidersHorizontal, Wrench } from "lucide-react";
 import { useState, type ReactNode } from "react";
+import type { Effort } from "./bindings/Effort";
 import type { ModelCall } from "./bindings/ModelCall";
 import type { Policy } from "./bindings/Policy";
 import type { ProviderModel } from "./bindings/ProviderModel";
@@ -142,7 +143,10 @@ function ConfigTab({ view }: { view: ChatView }) {
     switching || view.model === null ? undefined : listed?.models.find((m) => m.id === view.model);
   const pick = (id: string) => {
     if (browsedId === null) return;
-    view.setConfig(switching ? { provider: browsedId, model: id } : { model: id });
+    // The thinking level carries over when the new model has it; otherwise it's the default.
+    const efforts = listed?.models.find((m) => m.id === id)?.efforts ?? [];
+    const effort = view.effort !== null && efforts.includes(view.effort) ? view.effort : null;
+    view.setConfig(switching ? { provider: browsedId, model: id, effort } : { model: id, effort });
   };
   return (
     <>
@@ -187,6 +191,12 @@ function ConfigTab({ view }: { view: ChatView }) {
         <p className="muted small">Pick a model to switch this chat to {browsedProvider.label}.</p>
       )}
       {ready && <Pending what="the model list" state={list} retry={reloadList} />}
+      {current && (current.efforts.length > 0 || view.effort !== null) && (
+        <>
+          <h2>Thinking</h2>
+          <EffortSelect model={current} value={view.effort} onPick={(effort) => view.setConfig({ effort })} />
+        </>
+      )}
       {view.configError && (
         <p role="alert" className="error">
           {view.configError}
@@ -279,6 +289,51 @@ function ModelSelect({
             </optgroup>
           ))
         : sorted.map(option)}
+    </select>
+  );
+}
+
+const EFFORT_LABELS: Record<Effort, string> = {
+  none: "Off",
+  minimal: "Minimal",
+  low: "Low",
+  medium: "Medium",
+  high: "High",
+  xhigh: "Extra high",
+  max: "Max",
+};
+
+/**
+ * The model's thinking levels, strongest first, after its default (named when the provider says
+ * which it is). A level the model doesn't list, set before a model change or through the API,
+ * gets an option of its own, so the select never shows another level.
+ */
+function EffortSelect({
+  model,
+  value,
+  onPick,
+}: {
+  model: ProviderModel;
+  value: Effort | null;
+  onPick: (effort: Effort | null) => void;
+}) {
+  const levels = value !== null && !model.efforts.includes(value) ? [value, ...model.efforts] : model.efforts;
+  const fallback = model.default_effort;
+  return (
+    <select
+      className="wide-input"
+      aria-label="Thinking"
+      value={value ?? ""}
+      onChange={(event) => onPick(levels.find((level) => level === event.target.value) ?? null)}
+    >
+      <option value="">
+        {fallback === null ? "Default" : `Default (${EFFORT_LABELS[fallback].toLowerCase()})`}
+      </option>
+      {levels.map((level) => (
+        <option key={level} value={level}>
+          {EFFORT_LABELS[level]}
+        </option>
+      ))}
     </select>
   );
 }

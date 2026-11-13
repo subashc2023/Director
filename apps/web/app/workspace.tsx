@@ -8,6 +8,7 @@ import {
   type ReactNode,
 } from "react";
 import { api } from "./api";
+import type { Effort } from "./bindings/Effort";
 import type { Policy } from "./bindings/Policy";
 import type { ProviderInfo } from "./bindings/ProviderInfo";
 import type { ProviderModels } from "./bindings/ProviderModels";
@@ -67,6 +68,8 @@ export interface ChatView {
    */
   provider: string | null;
   model: string | null;
+  /** The thinking level picked; null: the model's default. */
+  effort: Effort | null;
   /** Toolsets the model isn't offered. */
   hiddenToolsets: string[];
   /** Each tool's policy; a tool that isn't in it is allowed. */
@@ -85,6 +88,8 @@ export type ToolPolicies = { [name in string]: Policy };
 export interface ConfigPatch {
   provider?: string;
   model?: string;
+  /** null: back to the model's default. */
+  effort?: Effort | null;
   hiddenToolsets?: string[];
   toolPolicies?: ToolPolicies;
 }
