@@ -156,6 +156,11 @@ const MIGRATIONS: &[&str] = &[
     DROP TABLE chat_entries;
     ALTER TABLE chat_entries_new RENAME TO chat_entries;
     CREATE INDEX chat_entries_by_session ON chat_entries(session_id, id);",
+    // 5: prompt-cache tokens a model call reported (OpenRouter's `prompt_tokens_details`), both
+    // NULL when not reported. Only assistant rows set them; the CHECK from migration 4 isn't
+    // extended (SQLite can't alter it), `chat_store` is the only writer.
+    "ALTER TABLE chat_entries ADD COLUMN cached_tokens INTEGER;
+    ALTER TABLE chat_entries ADD COLUMN cache_write_tokens INTEGER;",
 ];
 
 /// The schema version this build writes: the number of migrations.
@@ -375,6 +380,47 @@ mod tests {
         version_3_database(&empty, &[]);
         let db = Db::open(&empty).unwrap();
         assert!(query::<i64>(&db, "SELECT id FROM chat_sessions").is_empty());
+    }
+
+    #[test]
+    fn migration_5_adds_null_cache_columns_to_version_4_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("director.db");
+        let conn = Connection::open(&path).unwrap();
+        for sql in &MIGRATIONS[..4] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 4).unwrap();
+        conn.execute_batch(
+            "INSERT INTO chat_sessions (title, model) VALUES ('t', 'a/b');
+             INSERT INTO chat_entries (session_id, kind, model, tool_calls, prompt_tokens)
+                 VALUES (1, 'assistant', 'a/b', '[]', 10);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let db = Db::open(&path).unwrap();
+
+        assert_eq!(
+            query::<i64>(&db, "SELECT user_version FROM pragma_user_version"),
+            [SCHEMA_VERSION]
+        );
+        assert_eq!(
+            query::<String>(
+                &db,
+                "SELECT prompt_tokens || '|' || ifnull(cached_tokens, 'null') || '|'
+                        || ifnull(cache_write_tokens, 'null') FROM chat_entries"
+            ),
+            ["10|null|null"]
+        );
+        db.0.lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO chat_entries (session_id, kind, model, tool_calls, cached_tokens, cache_write_tokens)
+                 VALUES (1, 'assistant', 'a/b', '[]', 5, 6)",
+                [],
+            )
+            .unwrap();
     }
 
     #[test]

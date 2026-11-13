@@ -134,6 +134,10 @@ pub struct Completion {
     pub cost: Option<UsdNanos>,
     pub prompt_tokens: Option<u32>,
     pub completion_tokens: Option<u32>,
+    /// Prompt tokens served from the provider's prompt cache.
+    pub cached_tokens: Option<u32>,
+    /// Prompt tokens written to the cache (models with explicit caching only).
+    pub cache_write_tokens: Option<u32>,
     pub finish_reason: FinishReason,
 }
 
@@ -397,10 +401,17 @@ struct WireFunction {
 struct WireUsage {
     prompt_tokens: Option<u64>,
     completion_tokens: Option<u64>,
+    prompt_tokens_details: Option<WirePromptDetails>,
     /// What OpenRouter charged the account's credits.
     cost: Option<f64>,
     is_byok: Option<bool>,
     cost_details: Option<WireCostDetails>,
+}
+
+#[derive(Deserialize)]
+struct WirePromptDetails {
+    cached_tokens: Option<u64>,
+    cache_write_tokens: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -473,6 +484,9 @@ fn parse_completion(body: &[u8], requested_model: &str) -> Result<Completion, Ch
         });
     }
     let usage = response.usage;
+    let details = usage
+        .as_ref()
+        .and_then(|u| u.prompt_tokens_details.as_ref());
     Ok(Completion {
         text: message.content.filter(|text| !text.trim().is_empty()),
         tool_calls,
@@ -488,6 +502,12 @@ fn parse_completion(body: &[u8], requested_model: &str) -> Result<Completion, Ch
         completion_tokens: usage
             .as_ref()
             .and_then(|u| u.completion_tokens)
+            .and_then(|n| u32::try_from(n).ok()),
+        cached_tokens: details
+            .and_then(|d| d.cached_tokens)
+            .and_then(|n| u32::try_from(n).ok()),
+        cache_write_tokens: details
+            .and_then(|d| d.cache_write_tokens)
             .and_then(|n| u32::try_from(n).ok()),
         finish_reason,
     })
@@ -846,6 +866,48 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(second.cost, None);
+    }
+
+    #[tokio::test]
+    async fn parses_cache_tokens_when_reported_and_leaves_them_none_otherwise() {
+        let usage = |usage: Value| {
+            Reply::json(
+                200,
+                json!({
+                    "choices": [{ "finish_reason": "stop", "message": { "role": "assistant", "content": "a" } }],
+                    "usage": usage,
+                }),
+            )
+        };
+        let fake = FakeEndpoint::start(vec![
+            usage(json!({
+                "prompt_tokens": 500,
+                "prompt_tokens_details": { "cached_tokens": 400, "cache_write_tokens": 100, "audio_tokens": 0 },
+            })),
+            // One field missing, the other out of u32 range.
+            usage(json!({ "prompt_tokens_details": { "cached_tokens": 7 } })),
+            usage(json!({ "prompt_tokens_details": { "cached_tokens": 5_000_000_000_u64 } })),
+            // No details object at all.
+            usage(json!({ "prompt_tokens": 500 })),
+        ])
+        .await;
+        let mut got = Vec::new();
+        for _ in 0..4 {
+            let c = client(&fake)
+                .complete("vendor/model", &user("x"), &[])
+                .await
+                .unwrap();
+            got.push((c.cached_tokens, c.cache_write_tokens));
+        }
+        assert_eq!(
+            got,
+            [
+                (Some(400), Some(100)),
+                (Some(7), None),
+                (None, None),
+                (None, None)
+            ]
+        );
     }
 
     #[tokio::test]

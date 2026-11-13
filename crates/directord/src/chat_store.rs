@@ -161,8 +161,8 @@ pub fn insert_assistant(
     conn.execute(
         "INSERT INTO chat_entries
              (session_id, kind, text, tool_calls, reasoning_details, model, cost_nanos,
-              prompt_tokens, completion_tokens)
-         VALUES (?1, 'assistant', ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+              prompt_tokens, completion_tokens, cached_tokens, cache_write_tokens)
+         VALUES (?1, 'assistant', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             session,
             completion.text,
@@ -172,9 +172,19 @@ pub fn insert_assistant(
             completion.cost.map(UsdNanos::nanos),
             completion.prompt_tokens,
             completion.completion_tokens,
+            completion.cached_tokens,
+            completion.cache_write_tokens,
         ],
     )?;
     Ok(())
+}
+
+/// The names of the tool calls in a stored `chat_entries.tool_calls` value, in order.
+pub fn tool_names(tool_calls_json: &str) -> rusqlite::Result<Vec<String>> {
+    Ok(parse_tool_calls(tool_calls_json)?
+        .into_iter()
+        .map(|call| call.name)
+        .collect())
 }
 
 pub fn insert_tool_result(
@@ -527,6 +537,8 @@ mod tests {
             cost: Some(UsdNanos::from_nanos(1_234).unwrap()),
             prompt_tokens: Some(10),
             completion_tokens: Some(2),
+            cached_tokens: Some(6),
+            cache_write_tokens: None,
             finish_reason: crate::chat_completions::FinishReason::Stop,
         }
     }

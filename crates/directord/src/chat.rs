@@ -1383,6 +1383,8 @@ mod tests {
             cost: None,
             prompt_tokens: None,
             completion_tokens: None,
+            cached_tokens: None,
+            cache_write_tokens: None,
             finish_reason: FinishReason::ToolCalls,
         }
     }
@@ -2370,7 +2372,7 @@ mod tests {
             after["spend"],
             json!({
                 "total": 12_500, "model_calls": 1, "unpriced_calls": 0,
-                "prompt_tokens": 5_000, "completion_tokens": 20,
+                "prompt_tokens": 5_000, "completion_tokens": 20, "cached_tokens": 0,
             })
         );
 
@@ -2393,6 +2395,75 @@ mod tests {
         .await;
         let (_, none) = call(&app, Method::GET, &uri, None).await;
         assert_eq!(none["tool_tokens"], 0);
+    }
+
+    #[tokio::test]
+    async fn context_lists_each_model_call_newest_first_with_tools_cache_and_cost() {
+        let with_cache = |message: Value, finish: &str, cached: u32, written: Option<u32>| {
+            let mut details = json!({ "cached_tokens": cached });
+            if let Some(written) = written {
+                details["cache_write_tokens"] = json!(written);
+            }
+            Reply::json(
+                200,
+                json!({
+                    "model": "vendor/model-answered",
+                    "choices": [{ "index": 0, "finish_reason": finish, "message": message }],
+                    "usage": { "prompt_tokens": 100, "completion_tokens": 20, "cost": 0.000_012_5,
+                               "prompt_tokens_details": details },
+                }),
+            )
+        };
+        let calls = json!([
+            { "id": "a", "type": "function", "function": { "name": "list_projects", "arguments": "{}" } },
+            { "id": "b", "type": "function", "function": { "name": "create_project", "arguments": "{\"name\":\"X\"}" } },
+        ]);
+        let h = harness(vec![
+            with_cache(
+                json!({ "role": "assistant", "content": null, "tool_calls": calls }),
+                "tool_calls",
+                60,
+                Some(10),
+            ),
+            with_cache(
+                json!({ "role": "assistant", "content": "done" }),
+                "stop",
+                80,
+                None,
+            ),
+        ])
+        .await;
+        let app = app(&h);
+        let uri = format!("/sessions/{SESSION}/context");
+        let (_, before) = call(&app, Method::GET, &uri, None).await;
+        assert_eq!(before["calls"], json!([]));
+
+        h.say("go").await;
+        let (_, after) = call(&app, Method::GET, &uri, None).await;
+        let listed = after["calls"].as_array().unwrap();
+        assert_eq!(listed.len(), 2);
+        assert!(listed[0]["id"].as_i64() > listed[1]["id"].as_i64());
+        let expect = |cached: u32, written: Value, tools: Value| {
+            json!({
+                "model": "vendor/model-answered", "prompt_tokens": 100, "completion_tokens": 20,
+                "cached_tokens": cached, "cache_write_tokens": written, "cost": 12_500,
+                "tools": tools,
+            })
+        };
+        let strip = |call: &Value| {
+            let mut call = call.clone();
+            let object = call.as_object_mut().unwrap();
+            object.remove("id");
+            object.remove("created_at");
+            call
+        };
+        assert_eq!(strip(&listed[0]), expect(80, Value::Null, json!([])));
+        assert_eq!(
+            strip(&listed[1]),
+            expect(60, json!(10), json!(["list_projects", "create_project"]))
+        );
+        assert!(listed[0]["created_at"].is_string());
+        assert_eq!(after["spend"]["cached_tokens"], 140);
     }
 
     #[tokio::test]
@@ -2435,14 +2506,14 @@ mod tests {
             mine["spend"],
             json!({
                 "total": 37_500, "model_calls": 3, "unpriced_calls": 0,
-                "prompt_tokens": 300, "completion_tokens": 60,
+                "prompt_tokens": 300, "completion_tokens": 60, "cached_tokens": 0,
             })
         );
         assert_eq!(
             theirs["spend"],
             json!({
                 "total": 0, "model_calls": 1, "unpriced_calls": 1,
-                "prompt_tokens": 7, "completion_tokens": 3,
+                "prompt_tokens": 7, "completion_tokens": 3, "cached_tokens": 0,
             })
         );
     }
