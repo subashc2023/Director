@@ -136,6 +136,8 @@ button:disabled {
 /* Supply pages: wider than the default column, with tables. */
 main:has(.wide) {
   max-width: 1100px;
+  /* A grid item won't shrink below its content, which would scroll the page, not the table. */
+  min-width: 0;
 }
 
 .muted {
