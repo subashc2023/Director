@@ -9,6 +9,7 @@
 //! versioned message's parent; a trigger makes it the new head.
 
 use std::error::Error;
+use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Serialize;
@@ -287,24 +288,30 @@ pub fn tool_names(tool_calls_json: &str) -> rusqlite::Result<Vec<String>> {
         .collect())
 }
 
+/// Stores `call`'s result. `ran_for`: how long the tool ran; `None` when it didn't. It is kept in
+/// whole milliseconds, and anything past a `u32`'s (49 days) as that.
 pub fn insert_tool_result(
     conn: &Connection,
     session: i64,
     call: &ToolCall,
     outcome: &Outcome,
+    ran_for: Option<Duration>,
 ) -> rusqlite::Result<()> {
+    let duration_ms = ran_for.map(|ran_for| u32::try_from(ran_for.as_millis()).unwrap_or(u32::MAX));
     conn.execute(
         &format!(
             "INSERT INTO chat_entries
-                 (session_id, kind, text, tool_call_id, tool_name, is_error, parent_id)
-             VALUES (?1, 'tool_result', ?2, ?3, ?4, ?5, {HEAD})"
+                 (session_id, kind, text, tool_call_id, tool_name, is_error, duration_ms,
+                  parent_id)
+             VALUES (?1, 'tool_result', ?2, ?3, ?4, ?5, ?6, {HEAD})"
         ),
         params![
             session,
             outcome.output,
             call.id,
             call.name,
-            outcome.is_error
+            outcome.is_error,
+            duration_ms
         ],
     )?;
     Ok(())
@@ -396,7 +403,7 @@ pub fn repair(conn: &Connection, session: i64) -> rusqlite::Result<()> {
     };
     let mut repaired = false;
     for (_, call) in unanswered_calls(conn, session)? {
-        insert_tool_result(conn, session, &call, &Outcome::error(reason))?;
+        insert_tool_result(conn, session, &call, &Outcome::error(reason), None)?;
         repaired = true;
     }
 
@@ -735,6 +742,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_tool_results_duration_round_trips_in_whole_milliseconds() {
+        let db = open().await;
+        db.call(|conn| {
+            insert_user(conn, S, "go", None)?;
+            let calls = vec![call("a"), call("b"), call("c")];
+            insert_assistant(conn, S, "openrouter", &reply(None, calls))?;
+            let ok = Outcome::ok("ok".into());
+            insert_tool_result(conn, S, &call("a"), &ok, Some(Duration::from_micros(1_999)))?;
+            insert_tool_result(conn, S, &call("b"), &Outcome::error("not run"), None)?;
+            let fifty_days = Duration::from_secs(50 * 24 * 60 * 60);
+            insert_tool_result(conn, S, &call("c"), &ok, Some(fifty_days))
+        })
+        .await
+        .unwrap();
+        let durations: Vec<Option<u32>> = db
+            .call(|conn| entries(conn, S, None))
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|entry| match entry {
+                ChatEntry::ToolResult { duration_ms, .. } => Some(duration_ms),
+                _ => None,
+            })
+            .collect();
+        // Whole milliseconds, rounded down; past a u32's 49 days, its most.
+        assert_eq!(durations, [Some(1), None, Some(u32::MAX)]);
+    }
+
+    #[tokio::test]
     async fn paging_returns_the_newest_page_then_only_what_is_after() {
         let db = open().await;
         db.call(|conn| {
@@ -773,7 +809,7 @@ mod tests {
             insert_notice(conn, S, "boo")?;
             insert_assistant(conn, S, "openrouter", &reply(None, vec![]))?; // said nothing, called nothing
             insert_assistant(conn, S, "openrouter", &reply(None, vec![call("c1")]))?;
-            insert_tool_result(conn, S, &call("c1"), &Outcome::ok("[]".into()))?;
+            insert_tool_result(conn, S, &call("c1"), &Outcome::ok("[]".into()), None)?;
             insert_assistant(conn, S, "openrouter", &reply(Some("done"), vec![]))
         })
         .await
@@ -1041,7 +1077,8 @@ mod tests {
                 "openrouter",
                 &reply(None, vec![call("a"), call("b"), call("c")]),
             )?;
-            insert_tool_result(conn, S, &call("a"), &Outcome::ok("ok".into()))
+            let ran_for = Some(Duration::from_millis(3));
+            insert_tool_result(conn, S, &call("a"), &Outcome::ok("ok".into()), ran_for)
         })
         .await
         .unwrap();
@@ -1063,6 +1100,7 @@ mod tests {
                 tool_call_id,
                 output,
                 is_error,
+                duration_ms,
                 ..
             } = entry
             else {
@@ -1071,6 +1109,7 @@ mod tests {
             assert_eq!(tool_call_id, expected);
             assert!(output.starts_with("not run"));
             assert!(is_error);
+            assert_eq!(*duration_ms, None, "it didn't run");
         }
         // Idempotent: a repaired transcript needs nothing more.
         db.call(|conn| repair(conn, S)).await.unwrap();
@@ -1090,14 +1129,14 @@ mod tests {
             assert!(unanswered_calls(conn, S)?.is_empty());
             insert_user(conn, S, "go", None)?;
             insert_assistant(conn, S, "openrouter", &reply(None, vec![call("old")]))?;
-            insert_tool_result(conn, S, &call("old"), &Outcome::ok("ok".into()))?;
+            insert_tool_result(conn, S, &call("old"), &Outcome::ok("ok".into()), None)?;
             insert_assistant(
                 conn,
                 S,
                 "openrouter",
                 &reply(None, vec![call("a"), call("b"), call("c")]),
             )?;
-            insert_tool_result(conn, S, &call("a"), &Outcome::ok("ok".into()))?;
+            insert_tool_result(conn, S, &call("a"), &Outcome::ok("ok".into()), None)?;
             let ids = |conn: &Connection| -> rusqlite::Result<Vec<(usize, String)>> {
                 Ok(unanswered_calls(conn, S)?
                     .into_iter()
@@ -1105,8 +1144,8 @@ mod tests {
                     .collect())
             };
             assert_eq!(ids(conn)?, [(1, "b".to_owned()), (2, "c".to_owned())]);
-            insert_tool_result(conn, S, &call("b"), &Outcome::ok("ok".into()))?;
-            insert_tool_result(conn, S, &call("c"), &Outcome::ok("ok".into()))?;
+            insert_tool_result(conn, S, &call("b"), &Outcome::ok("ok".into()), None)?;
+            insert_tool_result(conn, S, &call("c"), &Outcome::ok("ok".into()), None)?;
             assert!(ids(conn)?.is_empty());
             Ok(())
         })
@@ -1125,7 +1164,7 @@ mod tests {
                 "openrouter",
                 &reply(None, vec![call("a"), call("b")]),
             )?;
-            insert_tool_result(conn, S, &call("a"), &Outcome::ok("ok".into()))?;
+            insert_tool_result(conn, S, &call("a"), &Outcome::ok("ok".into()), None)?;
             conn.execute("UPDATE chat_sessions SET awaiting_call_id = 'b'", [])?;
             repair(conn, S)
         })

@@ -622,7 +622,7 @@ impl Chat {
                         } else {
                             "not run: an earlier call was denied"
                         };
-                        chat_store::insert_tool_result(&tx, id, &call, &Outcome::error(why))?;
+                        chat_store::insert_tool_result(&tx, id, &call, &Outcome::error(why), None)?;
                     }
                     // Like "Stopped.": a transcript that ends in a tool result looks like an
                     // interrupted turn, and the next message would say so.
@@ -1176,7 +1176,8 @@ enum CallStep {
 /// ask stops here; otherwise the tool runs. An approved call skips only the deny and ask checks.
 /// A database tool's effects and its result row commit in one transaction: after a crash such a
 /// call either has its result or never ran. `get_budget` only reads OpenRouter, so it runs first
-/// and its result is stored after.
+/// and its result is stored after. A tool that runs is timed around its run alone: not the wait
+/// for approval, for the database connection, or for storing the result.
 async fn run_tool(
     db: &Db,
     openrouter: &OpenRouter,
@@ -1187,7 +1188,7 @@ async fn run_tool(
 ) -> rusqlite::Result<CallStep> {
     let Some(toolset) = tools::toolset_of(&call.name) else {
         let outcome = Outcome::error(tools::unknown_tool(&call.name));
-        store_result(db, session, call, outcome).await?;
+        store_result(db, session, call, outcome, None).await?;
         return Ok(CallStep::Answered);
     };
     let policy = settings.policy(&call.name);
@@ -1204,7 +1205,7 @@ async fn run_tool(
     let tool = match Tool::parse(&call.name, &call.arguments) {
         Ok(tool) => tool,
         Err(message) => {
-            store_result(db, session, call, Outcome::error(message)).await?;
+            store_result(db, session, call, Outcome::error(message), None).await?;
             return Ok(CallStep::Answered);
         }
     };
@@ -1213,18 +1214,25 @@ async fn run_tool(
     }
     match tool {
         Tool::GetBudget => {
+            let started = Instant::now();
             let outcome = tools::get_budget(openrouter).await;
-            store_result(db, session, call, outcome).await?;
+            let ran_for = started.elapsed();
+            store_result(db, session, call, outcome, Some(ran_for)).await?;
         }
         Tool::Calculate { expression } => {
-            store_result(db, session, call, tools::calculate(&expression)).await?;
+            let started = Instant::now();
+            let outcome = tools::calculate(&expression);
+            let ran_for = started.elapsed();
+            store_result(db, session, call, outcome, Some(ran_for)).await?;
         }
         Tool::Db(tool) => {
             let call = call.clone();
             db.call(move |conn| {
                 let tx = conn.transaction()?;
+                let started = Instant::now();
                 let outcome = tool.run(&tx)?;
-                chat_store::insert_tool_result(&tx, session, &call, &outcome)?;
+                let ran_for = started.elapsed();
+                chat_store::insert_tool_result(&tx, session, &call, &outcome, Some(ran_for))?;
                 tx.commit()
             })
             .await?;
@@ -1235,17 +1243,19 @@ async fn run_tool(
 
 /// Gives `call` an error result without running it.
 async fn skip(db: &Db, session: i64, call: &ToolCall, reason: &str) -> rusqlite::Result<()> {
-    store_result(db, session, call, Outcome::error(reason)).await
+    store_result(db, session, call, Outcome::error(reason), None).await
 }
 
+/// Stores `call`'s result; `ran_for` as in `chat_store::insert_tool_result`.
 async fn store_result(
     db: &Db,
     session: i64,
     call: &ToolCall,
     outcome: Outcome,
+    ran_for: Option<Duration>,
 ) -> rusqlite::Result<()> {
     let call = call.clone();
-    db.call(move |conn| chat_store::insert_tool_result(conn, session, &call, &outcome))
+    db.call(move |conn| chat_store::insert_tool_result(conn, session, &call, &outcome, ran_for))
         .await
 }
 
@@ -4273,6 +4283,21 @@ mod tests {
             .collect()
     }
 
+    /// The tool results of a transcript as (call id, whether it has a duration), in order.
+    fn timed(entries: &[ChatEntry]) -> Vec<(&str, bool)> {
+        entries
+            .iter()
+            .filter_map(|entry| match entry {
+                ChatEntry::ToolResult {
+                    tool_call_id,
+                    duration_ms,
+                    ..
+                } => Some((tool_call_id.as_str(), duration_ms.is_some())),
+                _ => None,
+            })
+            .collect()
+    }
+
     async fn awaiting(h: &Harness) -> Option<String> {
         let user = h.user;
         h.db.call(move |conn| sessions::get(conn, user, SESSION))
@@ -4574,6 +4599,7 @@ mod tests {
                 true
             )
         );
+        assert_eq!(timed(&entries), [("a", false), ("b", false)]);
         assert_valid(&entries);
         assert_eq!(awaiting(&h).await, None);
         assert_eq!(h.chat.running_turns(), 0);
@@ -4605,6 +4631,72 @@ mod tests {
             tool_messages,
             ["Denied by the user.", "not run: an earlier call was denied"]
         );
+    }
+
+    #[tokio::test]
+    async fn a_result_says_how_long_its_tool_ran_and_one_that_didnt_run_has_no_time() {
+        let h = harness(vec![
+            calls_reply(&[
+                ("calc", "calculate", r#"{"expression":"7 + 8"}"#),
+                ("zero", "calculate", r#"{"expression":"1 / 0"}"#),
+                ("list", "list_projects", "{}"),
+                ("bad", "calculate", "{"),
+                ("unknown", "frobnicate", "{}"),
+                ("denied", "create_project", r#"{"name":"X"}"#),
+                ("hidden", "get_budget", "{}"),
+            ]),
+            text_reply("Done."),
+        ])
+        .await;
+        patch_tools(
+            &h,
+            SESSION,
+            json!({ "hidden_toolsets": ["usage"],
+                    "tool_policies": { "create_project": "deny" } }),
+        )
+        .await;
+        let entries = h.say("go").await;
+
+        // An error the tool itself returned (dividing by zero) ran, so it has a time too.
+        assert_eq!(
+            timed(&entries),
+            [
+                ("calc", true),
+                ("zero", true),
+                ("list", true),
+                ("bad", false),
+                ("unknown", false),
+                ("denied", false),
+                ("hidden", false)
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_approved_calls_time_leaves_out_the_wait_for_approval() {
+        let h = harness(vec![
+            calls_reply(&[("a", "calculate", r#"{"expression":"1 + 1"}"#)]),
+            text_reply("2."),
+        ])
+        .await;
+        patch_tools(
+            &h,
+            SESSION,
+            json!({ "tool_policies": { "calculate": "ask" } }),
+        )
+        .await;
+        h.say("add").await;
+        assert_eq!(awaiting(&h).await.as_deref(), Some("a"));
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        decide_call(&h, "a", true).await;
+
+        let entries = h.transcript().await;
+        let ChatEntry::ToolResult { duration_ms, .. } = &entries[2] else {
+            panic!("expected a tool result, got {:?}", entries[2]);
+        };
+        let ran_for = duration_ms.expect("it ran");
+        assert!(ran_for < 200, "{ran_for} ms counts the wait for approval");
     }
 
     #[tokio::test]
