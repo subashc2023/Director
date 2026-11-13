@@ -1,6 +1,7 @@
 # Message actions: copy, edit, retry, versions
 
-Status: building (2026-11-13) on branch `direct-providers`, after the provider work. The user
+Status: built (2026-11-13) on branch `direct-providers`, after the provider work; awaiting
+review. Daemon in a549359, UI in the commit after it. The user
 asked for it directly ("every message should get a copy button…", "we need an edit button on user
 messages for retries and forking, so arrows and numbers for the branches", "a retry button on user
 messages"); as with direct providers, that request is the go-ahead and this file records the
@@ -113,6 +114,19 @@ Errors: `version_of` or `entry_id` that isn't a user message of the session is a
    bindings.
 2. UI: message actions (copy menu, edit, retry, version arrows), thinking disclosure.
 3. Live check on the database copy, docs, commits.
+
+## What the live check found (2026-11-13, a copy of the database, port 7787)
+
+- Migration 10 on five real sessions: every message one version, transcripts unchanged, and 15
+  earlier OpenRouter replies got their thinking back from stored reasoning details.
+- In the UI, with a free OpenRouter model: Retry made `‹ 2 / 2 ›` with a new answer; Edit of an
+  earlier message started a new branch; the arrows switched between both branches (each keeping
+  its own nested versions), and the branch on screen survived a reload.
+- Copy gave exactly the final answer; Copy all gave both steps' thinking and the answer; the menu
+  closes after a choice. A real clipboard write wasn't confirmed: the app's built-in browser
+  denies clipboard-write permission (the button then says "Copy failed").
+- Ollama (`gpt-oss` 20B) returns its reasoning, which shows as thinking.
+- At phone width the actions stay inside the transcript column.
 
 ## Risks and rollback
 

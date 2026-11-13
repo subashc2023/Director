@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router";
 import { api, ApiError, json } from "./api";
 import type { ChatEntry } from "./bindings/ChatEntry";
@@ -9,6 +9,7 @@ import type { NewSessionReply } from "./bindings/NewSessionReply";
 import type { Session } from "./bindings/Session";
 import type { SessionState } from "./bindings/SessionState";
 import type { SessionUpdate } from "./bindings/SessionUpdate";
+import type { ShowBranch } from "./bindings/ShowBranch";
 import { Composer } from "./composer";
 import { errorText } from "./load";
 import { useWorkspace, type ChatView, type ConfigPatch, type ToolPolicies } from "./workspace";
@@ -20,8 +21,12 @@ const NONE: string[] = [];
 const NO_POLICIES: ToolPolicies = {};
 
 type ToolResult = Extract<ChatEntry, { kind: "tool_result" }>;
+type UserEntry = Extract<ChatEntry, { kind: "user" }>;
+type Reply = Extract<ChatEntry, { kind: "assistant" }>;
 /** Never empty; its first entry is the user message (except in a page that starts mid-turn). */
 type Turn = [ChatEntry, ...ChatEntry[]];
+/** How long "Copied" shows after a copy. */
+const COPIED_MS = 1500;
 
 /** `entries` plus the `incoming` ones that are newer than its last. Ids only ever grow. */
 function append(entries: ChatEntry[], incoming: ChatEntry[]): ChatEntry[] {
@@ -54,6 +59,8 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
   const [running, setRunning] = useState(initial?.session.running ?? false);
   const [draft, setDraft] = useState<ConfigPatch>({});
   const [deciding, setDeciding] = useState(false);
+  /** An edit, retry or version switch is on its way to the daemon. */
+  const [acting, setActing] = useState(false);
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
   const [stopping, setStopping] = useState(false);
@@ -213,6 +220,51 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
     }
   }
 
+  /** Puts the branch of `entryId`, one of a message's versions, on screen. */
+  async function showVersion(entryId: number) {
+    if (session === null || acting) return;
+    setActing(true);
+    setError(null);
+    try {
+      const input: ShowBranch = { entry_id: entryId };
+      const state = await api<SessionState>(`/sessions/${session.id}/branch`, json("POST", input));
+      setEntries(state.entries);
+      setSession(state.session);
+      setRunning(state.session.running);
+    } catch (cause) {
+      setError(errorText(cause));
+    } finally {
+      setActing(false);
+    }
+  }
+
+  /**
+   * Sends `text` as a new version of user message `versionOf` (an edit, or a retry with the same
+   * text) and follows the branch it starts. Whether it was accepted.
+   */
+  async function sendVersion(versionOf: number, text: string): Promise<boolean> {
+    if (session === null || running || acting) return false;
+    setActing(true);
+    setError(null);
+    try {
+      const input: NewChatMessage = { text, version_of: versionOf };
+      await api<ChatEntry>(`/sessions/${session.id}/messages`, json("POST", input));
+      // The transcript now ends on another branch, so it is loaded whole, not appended to.
+      const state = await api<SessionState>(`/sessions/${session.id}`);
+      setEntries(state.entries);
+      setSession(state.session);
+      setRunning(state.session.running);
+      refreshSessions();
+      return true;
+    } catch (cause) {
+      setError(errorText(cause));
+      if (cause instanceof ApiError && cause.status === 409) setRunning(true);
+      return false;
+    } finally {
+      setActing(false);
+    }
+  }
+
   async function stop() {
     if (session === null) return;
     setStopping(true);
@@ -236,6 +288,15 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
   const awaiting = running ? null : (session?.awaiting_approval ?? null);
   const approval: Approval | null =
     awaiting === null ? null : { callId: awaiting, deciding, decide: (allow) => void decide(awaiting, allow) };
+  // Why a message can't be edited, retried or switched to another version right now. An edit or
+  // retry while a call waits for approval answers that call "not run", like a new message does.
+  const busy = running || sending || acting ? "The Director is still answering." : null;
+  const actions: MessageActions = {
+    resendBlocked: busy,
+    switchBlocked: busy ?? (awaiting === null ? null : "Allow or deny the waiting tool call first."),
+    showVersion: (entryId) => void showVersion(entryId),
+    sendVersion,
+  };
 
   const composer = (
     <Composer
@@ -258,20 +319,28 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
     <div className="chat">
       <div className="chat-scroll">
         <div className="chat-column transcript" role="log" aria-live="polite" aria-label="Conversation">
-          {turns.map((turn, index) => (
-            <section key={turn[0].id} className="turn">
-              {turn.map((entry) => (
-                <EntryView
-                  key={entry.id}
-                  entry={entry}
-                  results={results}
-                  called={called}
-                  running={running && index === turns.length - 1}
-                  approval={approval}
-                />
-              ))}
-            </section>
-          ))}
+          {turns.map((turn, index) => {
+            const answering = running && index === turns.length - 1;
+            return (
+              <section key={turn[0].id} className="turn">
+                {turn.map((entry) =>
+                  entry.kind === "user" ? (
+                    <UserMessage key={entry.id} entry={entry} actions={actions} />
+                  ) : (
+                    <EntryView
+                      key={entry.id}
+                      entry={entry}
+                      results={results}
+                      called={called}
+                      running={answering}
+                      approval={approval}
+                    />
+                  ),
+                )}
+                {!answering && <ReplyActions turn={turn} />}
+              </section>
+            );
+          })}
           {pollError && (
             <p role="alert" className="error">
               Lost touch with directord, retrying: {pollError}
@@ -292,6 +361,213 @@ interface Approval {
   decide: (allow: boolean) => void;
 }
 
+/** What a user message's buttons do, and why they can't right now (null: they can). */
+interface MessageActions {
+  resendBlocked: string | null;
+  switchBlocked: string | null;
+  showVersion: (entryId: number) => void;
+  sendVersion: (versionOf: number, text: string) => Promise<boolean>;
+}
+
+/** A user message with Copy, Edit and Retry, and arrows between its versions when it has several. */
+function UserMessage({ entry, actions }: { entry: UserEntry; actions: MessageActions }) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(entry.text);
+  const position = entry.versions.indexOf(entry.id);
+  const previous = entry.versions[position - 1];
+  const next = entry.versions[position + 1];
+  const { resendBlocked, switchBlocked } = actions;
+
+  async function sendEdit() {
+    if (await actions.sendVersion(entry.id, draft)) setEditing(false);
+  }
+
+  if (editing) {
+    return (
+      <div className="msg user editing">
+        <textarea
+          aria-label="Edit message"
+          value={draft}
+          rows={Math.min(12, draft.split("\n").length + 1)}
+          maxLength={20000}
+          autoFocus
+          onChange={(event) => setDraft(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Escape") setEditing(false);
+            if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+              event.preventDefault();
+              if (draft.trim() !== "" && resendBlocked === null) void sendEdit();
+            }
+          }}
+        />
+        <div className="msg-actions">
+          <button type="button" onClick={() => setEditing(false)}>
+            Cancel
+          </button>
+          <button
+            type="button"
+            className="primary"
+            disabled={draft.trim() === "" || resendBlocked !== null}
+            title={resendBlocked ?? undefined}
+            onClick={() => void sendEdit()}
+          >
+            Send
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="user-message">
+      <div className="msg user">{entry.text}</div>
+      <div className="msg-actions">
+        {entry.versions.length > 1 && (
+          <span className="versions" title={switchBlocked ?? undefined}>
+            <button
+              type="button"
+              aria-label="Previous version"
+              disabled={previous === undefined || switchBlocked !== null}
+              onClick={() => previous !== undefined && actions.showVersion(previous)}
+            >
+              ‹
+            </button>
+            <span aria-label={`Version ${position + 1} of ${entry.versions.length}`}>
+              {position + 1} / {entry.versions.length}
+            </span>
+            <button
+              type="button"
+              aria-label="Next version"
+              disabled={next === undefined || switchBlocked !== null}
+              onClick={() => next !== undefined && actions.showVersion(next)}
+            >
+              ›
+            </button>
+          </span>
+        )}
+        <CopyButton text={entry.text} />
+        <button
+          type="button"
+          disabled={resendBlocked !== null}
+          title={resendBlocked ?? undefined}
+          onClick={() => {
+            setDraft(entry.text);
+            setEditing(true);
+          }}
+        >
+          Edit
+        </button>
+        <button
+          type="button"
+          disabled={resendBlocked !== null}
+          title={resendBlocked ?? undefined}
+          onClick={() => void actions.sendVersion(entry.id, entry.text)}
+        >
+          Retry
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * The copy menu under the Director's reply to a turn. Copy: the reply's final answer (its last
+ * text). Copy all: every step's thinking and text, in order.
+ */
+function ReplyActions({ turn }: { turn: Turn }) {
+  const replies = turn.filter((entry): entry is Reply => entry.kind === "assistant");
+  const answer = replies.findLast((reply) => reply.text !== null)?.text ?? null;
+  const all = replies
+    .flatMap((reply) => [reply.thinking === null ? null : `Thinking:\n${reply.thinking}`, reply.text])
+    .filter((part): part is string => part !== null)
+    .join("\n\n");
+  if (all === "") return null;
+  return (
+    <div className="msg-actions reply-actions">
+      <CopyMenu answer={answer} all={all} />
+    </div>
+  );
+}
+
+/** Copies to the clipboard and says how it went, for a moment. */
+function useCopy(): ["idle" | "copied" | "failed", (text: string) => void] {
+  const [state, setState] = useState<"idle" | "copied" | "failed">("idle");
+  useEffect(() => {
+    if (state === "idle") return;
+    const timer = setTimeout(() => setState("idle"), COPIED_MS);
+    return () => clearTimeout(timer);
+  }, [state]);
+  const copy = (text: string) => {
+    navigator.clipboard.writeText(text).then(
+      () => setState("copied"),
+      () => setState("failed"),
+    );
+  };
+  return [state, copy];
+}
+
+const COPY_LABEL = { idle: "Copy", copied: "Copied", failed: "Copy failed" } as const;
+
+function CopyButton({ text }: { text: string }) {
+  const [state, copy] = useCopy();
+  return (
+    <button type="button" onClick={() => copy(text)}>
+      {COPY_LABEL[state]}
+    </button>
+  );
+}
+
+/** A Copy button for `answer`, and a menu to choose between it and `all`. */
+function CopyMenu({ answer, all }: { answer: string | null; all: string }) {
+  const id = useId();
+  const caret = useRef<HTMLButtonElement>(null);
+  const menu = useRef<HTMLDivElement>(null);
+  const [state, copy] = useCopy();
+
+  // The menu opens in the top layer, so it is placed under its button when it opens.
+  useEffect(() => {
+    const element = menu.current;
+    if (element === null) return;
+    const place = (event: Event) => {
+      if ((event as ToggleEvent).newState !== "open" || caret.current === null) return;
+      const box = caret.current.getBoundingClientRect();
+      element.style.top = `${box.bottom + 4}px`;
+      element.style.left = `${box.left}px`;
+    };
+    element.addEventListener("beforetoggle", place);
+    return () => element.removeEventListener("beforetoggle", place);
+  }, []);
+
+  function choose(text: string) {
+    menu.current?.hidePopover();
+    copy(text);
+  }
+
+  return (
+    <span className="split-button">
+      <button
+        type="button"
+        disabled={answer === null}
+        title={answer === null ? "This reply has no answer text" : undefined}
+        onClick={() => answer !== null && copy(answer)}
+      >
+        {COPY_LABEL[state]}
+      </button>
+      <button type="button" ref={caret} popoverTarget={id} aria-label="Copy options">
+        ▾
+      </button>
+      <div id={id} popover="auto" ref={menu} className="menu anchored" aria-label="Copy options">
+        <button type="button" disabled={answer === null} onClick={() => answer !== null && choose(answer)}>
+          Copy <span className="muted small">the final answer</span>
+        </button>
+        <button type="button" onClick={() => choose(all)}>
+          Copy all <span className="muted small">with thinking</span>
+        </button>
+      </div>
+    </span>
+  );
+}
+
 function EntryView({
   entry,
   results,
@@ -299,15 +575,13 @@ function EntryView({
   running,
   approval,
 }: {
-  entry: ChatEntry;
+  entry: Exclude<ChatEntry, UserEntry>;
   results: Map<string, ToolResult>;
   called: Set<string>;
   running: boolean;
   approval: Approval | null;
 }) {
   switch (entry.kind) {
-    case "user":
-      return <div className="msg user">{entry.text}</div>;
     case "notice":
       return (
         <div className="notice" role="status">
@@ -322,8 +596,14 @@ function EntryView({
     case "assistant":
       return (
         <div className="msg assistant">
+          {entry.thinking !== null && (
+            <details className="thinking">
+              <summary className="muted">Thinking</summary>
+              <div className="muted">{entry.thinking}</div>
+            </details>
+          )}
           {entry.text !== null && <div className="text">{entry.text}</div>}
-          {entry.text === null && entry.tool_calls.length === 0 && (
+          {entry.text === null && entry.tool_calls.length === 0 && entry.thinking === null && (
             <div className="muted">(no reply)</div>
           )}
           {entry.tool_calls.map((call) => (

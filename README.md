@@ -12,7 +12,8 @@ end to end. They support four features:
 - **Chat with the Director:** many sessions, each with its own provider (OpenRouter, Anthropic,
   OpenAI or a local Ollama), model (any the provider lists), tool settings (allow, ask or deny per
   tool), context and spend. Each one is an agent loop with tools, a persisted transcript, and the
-  cost of every call.
+  cost of every call. Any message can be copied (a reply's answer, or with its thinking too);
+  editing or retrying a message keeps the earlier versions, with arrows to switch between them.
 - **Usage:** read-only OpenRouter balance, spend, usage, BYOK keys, prices and providers.
 - **Projects.**
 

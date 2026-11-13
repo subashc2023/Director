@@ -1319,6 +1319,80 @@ tbody th {
   font-style: italic;
 }
 
+/* A user message on the right, with its actions under it. */
+.user-message {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  align-self: flex-end;
+  max-width: 85%;
+}
+
+.user-message .msg.user {
+  max-width: 100%;
+}
+
+.msg.user.editing {
+  width: 85%;
+  white-space: normal;
+}
+
+.msg.user.editing .msg-actions {
+  justify-content: flex-end;
+  margin-top: 8px;
+}
+
+/* Small buttons under a message: copy, edit, retry, versions. */
+.msg-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 0.8rem;
+}
+
+.msg-actions button {
+  padding: 2px 8px;
+  color: var(--fg-muted);
+}
+
+.versions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--fg-muted);
+}
+
+.split-button {
+  display: inline-flex;
+}
+
+.split-button > button:first-child {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+.split-button > button:nth-child(2) {
+  border-left: 0;
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+}
+
+/* A menu placed under its button when it opens (CopyMenu sets top and left). */
+.menu.anchored {
+  inset: auto;
+  font-size: 0.9rem;
+}
+
+.thinking {
+  margin-bottom: 6px;
+}
+
+.thinking summary {
+  cursor: pointer;
+  font-size: 0.85rem;
+}
+
 .call {
   margin-top: 8px;
   padding: 4px 8px;
