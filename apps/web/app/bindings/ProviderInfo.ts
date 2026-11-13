@@ -4,10 +4,6 @@ import type { ProviderPricing } from "./ProviderPricing";
 
 export type ProviderInfo = { id: string, label: string,
 /**
- * Forwards calls to other providers; sessions can pick a route.
- */
-routes: boolean,
-/**
  * Where model calls go.
  */
 base_url: string,

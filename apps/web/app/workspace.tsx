@@ -11,7 +11,6 @@ import { api } from "./api";
 import type { Policy } from "./bindings/Policy";
 import type { ProviderInfo } from "./bindings/ProviderInfo";
 import type { ProviderModels } from "./bindings/ProviderModels";
-import type { Route } from "./bindings/Route";
 import type { Session } from "./bindings/Session";
 import type { SessionContext } from "./bindings/SessionContext";
 import type { SessionDefaults } from "./bindings/SessionDefaults";
@@ -68,7 +67,6 @@ export interface ChatView {
    */
   provider: string | null;
   model: string | null;
-  route: Route;
   /** Toolsets the model isn't offered. */
   hiddenToolsets: string[];
   /** Each tool's policy; a tool that isn't in it is allowed. */
@@ -87,12 +85,9 @@ export type ToolPolicies = { [name in string]: Policy };
 export interface ConfigPatch {
   provider?: string;
   model?: string;
-  route?: Route;
   hiddenToolsets?: string[];
   toolPolicies?: ToolPolicies;
 }
-
-export const AUTO_ROUTE: Route = { kind: "auto" };
 
 /** A provider is ready when it needs no key or the key it calls with is saved or in the environment. */
 export function providerReady(provider: ProviderInfo): boolean {
