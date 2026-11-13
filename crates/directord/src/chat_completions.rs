@@ -1,11 +1,12 @@
-//! Client for OpenAI-compatible chat-completions endpoints, non-streaming: OpenRouter, OpenAI and
-//! Ollama, each in its `Dialect`. It reads OpenRouter's extras when they are present: `usage.cost`
-//! (with the BYOK provider's charge) and `reasoning_details`. Everything an endpoint sends is
-//! untrusted: it is parsed into typed values here, once, and callers never see raw JSON except the
-//! opaque `Native` content that must be passed back unchanged.
+//! Client for OpenAI-compatible chat-completions endpoints, non-streaming: OpenRouter and Ollama,
+//! each in its `Dialect`. It reads OpenRouter's extras when they are present: `usage.cost` (with
+//! the BYOK provider's charge) and `reasoning_details`. Everything an endpoint sends is untrusted:
+//! it is parsed into typed values here, once, and callers never see raw JSON except the opaque
+//! `Native` content that must be passed back unchanged.
 //!
-//! `Message`, `Completion` and `ChatError` are also what the Anthropic client (`anthropic`)
-//! speaks, so a session can change provider in the middle of a conversation.
+//! `Message`, `Completion` and `ChatError` are also what the Anthropic and OpenAI clients
+//! (`anthropic`, `openai`) speak, so a session can change provider in the middle of a
+//! conversation.
 
 use std::fmt;
 use std::time::Duration;
@@ -43,7 +44,7 @@ pub struct ToolCall {
 }
 
 /// How much a model thinks before it answers: a session's thinking level. Every provider names
-/// the same levels (OpenRouter's `reasoning.effort`, OpenAI's and Ollama's `reasoning_effort`,
+/// the same levels (OpenRouter's and OpenAI's `reasoning.effort`, Ollama's `reasoning_effort`,
 /// Anthropic's `output_config.effort`), but each model takes only some of them
 /// (`inference::ProviderModel::efforts`). `None` turns thinking off, where a model allows that.
 /// Ordered weakest to strongest.
@@ -108,6 +109,8 @@ pub enum Native {
     OpenRouter(Vec<Value>),
     /// Anthropic's whole `content` array, thinking blocks included (see `anthropic`).
     Anthropic(Vec<Value>),
+    /// OpenAI's whole `output` array, encrypted reasoning included (see `openai`).
+    OpenAi(Vec<Value>),
 }
 
 /// A message of the conversation sent to the model.
@@ -198,8 +201,8 @@ pub enum FinishReason {
 pub struct Completion {
     pub text: Option<String>,
     /// The reasoning text the reply came with, when the provider returned any: OpenRouter's and
-    /// Ollama's `reasoning`, Claude's thinking blocks. Shown and copied, never sent back (the
-    /// provider's own form of it is in `native`).
+    /// Ollama's `reasoning`, Claude's thinking blocks, OpenAI's reasoning summaries. Shown and
+    /// copied, never sent back (the provider's own form of it is in `native`).
     pub thinking: Option<String>,
     /// Ids are non-empty and unique within the reply.
     pub tool_calls: Vec<ToolCall>,
@@ -344,7 +347,7 @@ impl Endpoint<'_> {
     }
 
     /// `request` with the key as a bearer token, if there is one.
-    fn bearer(&self, request: RequestBuilder) -> Result<RequestBuilder, ChatError> {
+    pub(crate) fn bearer(&self, request: RequestBuilder) -> Result<RequestBuilder, ChatError> {
         Ok(match &self.key {
             Some(key) => request.header(
                 header::AUTHORIZATION,
@@ -372,14 +375,14 @@ pub async fn complete(
         "messages": messages.iter().map(|m| m.to_json(dialect)).collect::<Vec<_>>(),
     });
     let max_tokens = match dialect {
-        Dialect::OpenRouter | Dialect::OpenAi => "max_completion_tokens",
+        Dialect::OpenRouter => "max_completion_tokens",
         Dialect::Ollama => "max_tokens",
     };
     body[max_tokens] = MAX_COMPLETION_TOKENS.into();
     if let Some(effort) = effort {
         match dialect {
             Dialect::OpenRouter => body["reasoning"] = json!({ "effort": effort }),
-            Dialect::OpenAi | Dialect::Ollama => body["reasoning_effort"] = json!(effort),
+            Dialect::Ollama => body["reasoning_effort"] = json!(effort),
         }
     }
     if !tools.is_empty() {
@@ -659,7 +662,7 @@ fn parse_completion(
                 .reasoning_details
                 .filter(|details| !details.is_empty())
                 .map(Native::OpenRouter),
-            Dialect::OpenAi | Dialect::Ollama => None,
+            Dialect::Ollama => None,
         },
         model: response.model.unwrap_or_else(|| requested_model.to_owned()),
         cost: usage.as_ref().and_then(WireUsage::total_cost),
@@ -1000,13 +1003,10 @@ mod tests {
     #[tokio::test]
     async fn each_dialect_sends_the_thinking_level_in_its_own_field() {
         let reply = || answer(json!({ "role": "assistant", "content": "ok" }));
-        let fake = FakeEndpoint::start(vec![reply(), reply(), reply()]).await;
+        let fake = FakeEndpoint::start(vec![reply(), reply()]).await;
         let mut client = TestClient::new(&fake);
         client.effort = Some(Effort::Xhigh);
         client.complete("a/b", &user("x"), &[]).await.unwrap();
-        client.dialect = Dialect::OpenAi;
-        client.effort = Some(Effort::None);
-        client.complete("gpt-x", &user("x"), &[]).await.unwrap();
         client.dialect = Dialect::Ollama;
         client.effort = Some(Effort::Low);
         client
@@ -1017,9 +1017,8 @@ mod tests {
         let seen = fake.seen();
         assert_eq!(seen[0].body["reasoning"], json!({ "effort": "xhigh" }));
         assert_eq!(seen[0].body.get("reasoning_effort"), None);
-        assert_eq!(seen[1].body["reasoning_effort"], "none");
+        assert_eq!(seen[1].body["reasoning_effort"], "low");
         assert_eq!(seen[1].body.get("reasoning"), None);
-        assert_eq!(seen[2].body["reasoning_effort"], "low");
     }
 
     #[test]
@@ -1072,25 +1071,20 @@ mod tests {
                 .cloned()
         };
         assert!(echoed(Dialect::OpenRouter, openrouter.clone()).is_some());
-        assert_eq!(echoed(Dialect::OpenAi, openrouter.clone()), None);
         assert_eq!(echoed(Dialect::Ollama, openrouter), None);
         // Another provider's content means nothing here.
         assert_eq!(echoed(Dialect::OpenRouter, anthropic), None);
     }
 
     #[tokio::test]
-    async fn openai_and_ollama_dialects_send_their_own_limit_field_and_keep_no_native_content() {
-        let reply = || {
-            answer(json!({
-                "role": "assistant",
-                "content": "ok",
-                "reasoning_details": [{ "type": "reasoning.text", "text": "hm" }],
-            }))
-        };
-        let fake = FakeEndpoint::start(vec![reply(), reply()]).await;
+    async fn the_ollama_dialect_sends_its_own_limit_field_no_key_and_keeps_no_native_content() {
+        let fake = FakeEndpoint::start(vec![answer(json!({
+            "role": "assistant",
+            "content": "ok",
+            "reasoning_details": [{ "type": "reasoning.text", "text": "hm" }],
+        }))])
+        .await;
         let mut client = TestClient::new(&fake);
-        client.dialect = Dialect::OpenAi;
-        let openai = client.complete("gpt-x", &user("x"), &[]).await.unwrap();
         client.dialect = Dialect::Ollama;
         client.key = None;
         let ollama = client
@@ -1098,14 +1092,12 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!((openai.native, ollama.native), (None, None));
+        assert_eq!(ollama.native, None);
         let seen = fake.seen();
-        assert_eq!(seen[0].body["max_completion_tokens"], 8192);
-        assert_eq!(seen[0].authorization.as_deref(), Some("Bearer sk-test"));
-        // Ollama: `max_tokens`, and no Authorization header at all.
-        assert_eq!(seen[1].body["max_tokens"], 8192);
-        assert!(seen[1].body.get("max_completion_tokens").is_none());
-        assert_eq!(seen[1].authorization, None);
+        // `max_tokens`, and no Authorization header at all.
+        assert_eq!(seen[0].body["max_tokens"], 8192);
+        assert!(seen[0].body.get("max_completion_tokens").is_none());
+        assert_eq!(seen[0].authorization, None);
     }
 
     #[tokio::test]

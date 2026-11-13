@@ -28,8 +28,8 @@ before), but the question is the request; this file records the decisions for re
   /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort to
   'none'."), and the reasoning guide says GPT-6 Astra and GPT-6.1 Sol support no function calling
   there at all. Director always offers tools, so levels on newer OpenAI models need the Responses
-  API (a follow-up, not this change). The live check found it worse: the default fails too (see
-  below).
+  API (a follow-up, not this change; since built, `plans/openai-responses.md`). The live check
+  found it worse: the default fails too (see below).
 - **Ollama** (0.32.14) accepts `reasoning_effort`, but `/api/show` reports only `thinking` as a
   capability, not levels: gpt-oss's template takes low/medium/high, other thinking models only
   on/off (every level means "on").

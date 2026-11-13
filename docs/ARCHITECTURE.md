@@ -5,9 +5,9 @@
 ```
  browser (LAN/Tailscale later) ─┐                   ┌─ SQLite (data/director.db)
  desktop app (Tauri) ───────────┼── HTTP /api ── directord ─┼─ OpenRouter: account and catalog API
- later: TUI, Discord, SMS, ... ─┘        │          └─ the Director's model: OpenRouter, OpenAI or
-                                         │             Ollama (chat completions), or Anthropic
-                                         │             (Messages API)
+ later: TUI, Discord, SMS, ... ─┘        │          └─ the Director's model: OpenRouter or Ollama
+                                         │             (chat completions), OpenAI (Responses
+                                         │             API), or Anthropic (Messages API)
                                          └─ serves the built web UI
 ```
 
@@ -36,8 +36,9 @@ features:
     - The provider (`providers.rs`, a static registry) is where calls go and whose key pays:
       OpenRouter, Anthropic, OpenAI or a local Ollama.
     - `inference.rs` makes each call over its provider's API: `chat_completions.rs`
-      (OpenAI-compatible, in OpenRouter's, OpenAI's or Ollama's dialect) or `anthropic.rs`
-      (Messages API). Each reply's provider-specific content (OpenRouter's reasoning details,
+      (OpenAI-compatible, in OpenRouter's or Ollama's dialect), `openai.rs` (OpenAI's Responses
+      API, stateless) or `anthropic.rs` (Messages API). Each reply's provider-specific content
+      (OpenRouter's reasoning details, OpenAI's whole output with its encrypted reasoning,
       Claude's whole content with its thinking) is stored with the reply and sent back only to
       the same kind of API.
     - `GET /api/providers/:id/models` lists every model the provider has: OpenRouter's public
@@ -48,13 +49,16 @@ features:
     - **Claude's thinking** is replayed verbatim within a turn and dropped from earlier turns,
       which the API always accepts. If a signature still stops matching mid-turn (the history
       window moved, a tool was switched), the call is sent once more without thinking.
+    - **OpenAI's reasoning** is replayed verbatim in every turn (`store: false`, so it comes back
+      encrypted): newer models use earlier turns' reasoning, and the API drops what it can no
+      longer use (another model family, a changed history) instead of refusing it.
     - **Thinking level** (`effort`: none, minimal, low, medium, high, xhigh, max) is the
       session's, or unset for the model's default. Levels belong to models, not providers: each
       listed model carries the ones it takes (OpenRouter's catalog; Anthropic's model list; for
       OpenAI, the catalog entry it is priced as), and the UI offers only those. The daemon checks
       only the name; a provider that can't take a level refuses the call with its own message.
-      OpenAI's chat completions refuse tools with any level but `none` on current reasoning
-      models, its default included (see `plans/thinking-levels.md`).
+      OpenAI calls use the Responses API because its chat completions refuse tools with any
+      level but `none` on current reasoning models (`plans/openai-responses.md`).
   - **Tools come in toolsets:**
     - `projects`: `list_projects` and `create_project`;
     - `usage`: `get_budget`, which reads Usage.
@@ -213,8 +217,9 @@ it), with its tables in `db.rs` migrations and its types in `bindings/`.
 - **Runtime adapters, one module each:**
   - Claude Code over its stream-json stdio protocol.
   - Codex over `codex app-server` JSON-RPC.
-  - Plain models over OpenAI-compatible chat completions or Anthropic's Messages API. These
-    exist (`chat_completions.rs`, `anthropic.rs`, behind `inference.rs`) for the Director chat.
+  - Plain models over OpenAI-compatible chat completions, OpenAI's Responses API or Anthropic's
+    Messages API. These exist (`chat_completions.rs`, `openai.rs`, `anthropic.rs`, behind
+    `inference.rs`) for the Director chat.
 - **Durable runs.** Every agent run appends its events in the same SQLite transaction as the
   state changes they cause. After a crash or reboot, the daemon resumes runs from that log
   instead of redoing paid work.

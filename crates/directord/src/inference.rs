@@ -13,6 +13,7 @@ use crate::chat_completions::{
 };
 use crate::keys::Keys;
 use crate::money::UsdNanos;
+use crate::openai;
 use crate::openrouter::{Price, PricedModel, TokenPrices};
 use crate::pricing::{self, PriceBook};
 use crate::providers::{self, Dialect, Pricing, ProviderDef, Wire};
@@ -104,9 +105,9 @@ impl Inference {
     }
 
     /// Sends `model` at `provider` the conversation, at thinking level `effort` (`None`: the
-    /// model's default; see `chat_completions::complete` and `anthropic::complete`), and sets the
-    /// reply's cost: as the provider reported it, estimated from OpenRouter's prices, or zero for
-    /// a local server. Without the provider's key it is `NotConfigured` and nothing is sent.
+    /// model's default; see each wire's `complete`), and sets the reply's cost: as the provider
+    /// reported it, estimated from OpenRouter's prices, or zero for a local server. Without the
+    /// provider's key it is `NotConfigured` and nothing is sent.
     pub async fn complete(
         &self,
         provider: &ProviderDef,
@@ -122,6 +123,9 @@ impl Inference {
                     &self.http, &endpoint, dialect, model, effort, messages, tools,
                 )
                 .await?
+            }
+            Wire::OpenAiResponses => {
+                openai::complete(&self.http, &endpoint, model, effort, messages, tools).await?
             }
             Wire::AnthropicMessages => {
                 anthropic::complete(&self.http, &endpoint, model, effort, messages, tools).await?
@@ -152,7 +156,8 @@ impl Inference {
                     prices_error: None,
                 });
             }
-            Wire::ChatCompletions(_) => {
+            // OpenAI's and Ollama's lists have the same shape.
+            Wire::ChatCompletions(Dialect::Ollama) | Wire::OpenAiResponses => {
                 chat_completions::list_models(&self.http, &self.endpoint(provider)?)
                     .await?
                     .into_iter()
@@ -193,12 +198,12 @@ impl Inference {
                 };
                 let efforts = match provider.wire {
                     Wire::AnthropicMessages => model.efforts,
-                    Wire::ChatCompletions(Dialect::OpenAi) => priced
+                    Wire::OpenAiResponses => priced
                         .map(|priced| priced.summary.efforts.clone())
                         .unwrap_or_default(),
                     // Ollama's metadata names no levels: gpt-oss takes low to high, other
                     // thinking models only on or off. OpenRouter returned above.
-                    Wire::ChatCompletions(Dialect::Ollama | Dialect::OpenRouter) => Vec::new(),
+                    Wire::ChatCompletions(_) => Vec::new(),
                 };
                 ProviderModel {
                     efforts,
@@ -335,6 +340,22 @@ mod tests {
         )
     }
 
+    fn openai_reply(model: &str, usage: Value) -> Reply {
+        Reply::json(
+            200,
+            json!({
+                "object": "response",
+                "status": "completed",
+                "model": model,
+                "output": [{
+                    "id": "msg_1", "type": "message", "role": "assistant", "status": "completed",
+                    "content": [{ "type": "output_text", "text": "ok", "annotations": [] }],
+                }],
+                "usage": usage,
+            }),
+        )
+    }
+
     fn claude_reply() -> Reply {
         Reply::json(
             200,
@@ -379,7 +400,7 @@ mod tests {
             chat_reply("vendor/model", json!({ "cost": 0.0001 })),
             claude_reply(),
             catalog_reply(),
-            chat_reply("gpt-x", json!({})),
+            openai_reply("gpt-x", json!({})),
             chat_reply("llama3.2:3b", json!({})),
         ])
         .await;
@@ -414,10 +435,11 @@ mod tests {
                 ("/messages", None, Some("sk-ant")),
                 // Anthropic's call is priced from OpenRouter's catalog, which takes no key.
                 ("/models", None, None),
-                ("/chat/completions", Some("Bearer sk-oai"), None),
+                ("/responses", Some("Bearer sk-oai"), None),
                 ("/chat/completions", None, None),
             ]
         );
+        assert_eq!(seen[3].body["store"], false);
         assert_eq!(seen[4].body["max_tokens"], 8192);
     }
 
@@ -428,13 +450,13 @@ mod tests {
             claude_reply(),
             catalog_reply(),
             // OpenAI reports tokens only; the catalog is already read.
-            chat_reply(
+            openai_reply(
                 "gpt-x-2026-01-01",
-                json!({ "prompt_tokens": 1000, "completion_tokens": 10, "cost": 9 }),
+                json!({ "input_tokens": 1000, "output_tokens": 10, "cost": 9 }),
             ),
-            chat_reply(
+            openai_reply(
                 "gpt-unknown",
-                json!({ "prompt_tokens": 1, "completion_tokens": 1 }),
+                json!({ "input_tokens": 1, "output_tokens": 1 }),
             ),
             chat_reply(
                 "llama3.2:3b",
@@ -528,7 +550,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_key_saved_after_startup_is_used_by_the_next_call() {
-        let fake = FakeEndpoint::start(vec![chat_reply("m", json!({}))]).await;
+        let fake = FakeEndpoint::start(vec![openai_reply("m", json!({}))]).await;
         let keys = Keys::detached(&[]);
         let inference = inference(&fake, Arc::clone(&keys));
         let openai = provider("openai");
@@ -548,7 +570,7 @@ mod tests {
         let seen = fake.seen();
         let calls: Vec<_> = seen
             .iter()
-            .filter(|seen| seen.path == "/chat/completions")
+            .filter(|seen| seen.path == "/responses")
             .collect();
         assert_eq!(calls.len(), 1);
         assert_eq!(

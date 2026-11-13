@@ -11,6 +11,7 @@ mod http;
 mod inference;
 mod keys;
 mod money;
+mod openai;
 mod openrouter;
 mod pricing;
 mod projects;

@@ -242,7 +242,8 @@ pub fn insert_assistant(
     let tool_calls = serde_json::to_string(&completion.tool_calls)
         .expect("tool calls are plain strings and always serialize");
     let native = completion.native.as_ref().map(|native| {
-        let (Native::OpenRouter(values) | Native::Anthropic(values)) = native;
+        let (Native::OpenRouter(values) | Native::Anthropic(values) | Native::OpenAi(values)) =
+            native;
         serde_json::to_string(values).expect("JSON values always serialize")
     });
     conn.execute(
@@ -447,8 +448,8 @@ pub fn window_start<E>(
 }
 
 /// Characters an entry adds to the request, as SQL. What the history window is measured in. A
-/// Claude reply counts its text and calls twice, since its native content repeats them: the
-/// window errs short.
+/// Claude or OpenAI reply counts its text and calls twice, since its native content repeats them
+/// (and a Claude reply's earlier-turn thinking isn't sent): the window errs short.
 const ENTRY_CHARS: &str = "length(COALESCE(text, '')) + length(COALESCE(tool_calls, ''))
                            + length(COALESCE(reasoning_details, ''))";
 
@@ -549,12 +550,14 @@ fn message_from_row(row: &Row) -> rusqlite::Result<Option<Message>> {
 }
 
 /// Stored native content as the kind `provider`'s API returns. `None` for a provider whose API
-/// returns none, or one this build doesn't know.
+/// returns none, or one this build doesn't know. (OpenAI replies stored before it moved to the
+/// Responses API have none.)
 fn native(provider: &str, values: Vec<Value>) -> Option<Native> {
     match providers::find(provider)?.wire {
         Wire::ChatCompletions(Dialect::OpenRouter) => Some(Native::OpenRouter(values)),
+        Wire::OpenAiResponses => Some(Native::OpenAi(values)),
         Wire::AnthropicMessages => Some(Native::Anthropic(values)),
-        Wire::ChatCompletions(Dialect::OpenAi | Dialect::Ollama) => None,
+        Wire::ChatCompletions(Dialect::Ollama) => None,
     }
 }
 
@@ -946,21 +949,24 @@ mod tests {
     async fn native_content_comes_back_as_its_providers_kind() {
         let db = open().await;
         let content = vec![json!({ "type": "thinking", "thinking": "", "signature": "s" })];
+        let output = vec![json!({ "type": "reasoning", "summary": [], "encrypted_content": "e" })];
         let with = |native: Native| Completion {
             native: Some(native),
             ..reply(Some("a"), vec![])
         };
-        let (claude, openai) = (
+        let (claude, openai, ollama) = (
             with(Native::Anthropic(content.clone())),
+            with(Native::OpenAi(output.clone())),
             with(Native::OpenRouter(content.clone())),
         );
         db.call(move |conn| {
             insert_user(conn, S, "hi", None)?;
             insert_assistant(conn, S, "anthropic", &claude)?;
-            // OpenAI's API returns no native content; anything stored is never sent back.
             insert_assistant(conn, S, "openai", &openai)?;
+            // Ollama's API returns no native content; anything stored is never sent back.
+            insert_assistant(conn, S, "ollama", &ollama)?;
             // A provider a later build dropped.
-            insert_assistant(conn, S, "gone", &openai)
+            insert_assistant(conn, S, "gone", &ollama)
         })
         .await
         .unwrap();
@@ -972,7 +978,15 @@ mod tests {
                 other => panic!("{other:?}"),
             })
             .collect();
-        assert_eq!(natives, [Some(Native::Anthropic(content)), None, None]);
+        assert_eq!(
+            natives,
+            [
+                Some(Native::Anthropic(content)),
+                Some(Native::OpenAi(output)),
+                None,
+                None
+            ]
+        );
         let providers: Vec<String> = db
             .call(|conn| {
                 conn.prepare("SELECT provider FROM chat_entries WHERE kind = 'assistant'")?
@@ -981,7 +995,7 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(providers, ["anthropic", "openai", "gone"]);
+        assert_eq!(providers, ["anthropic", "openai", "ollama", "gone"]);
     }
 
     #[tokio::test]

@@ -54,6 +54,8 @@ pub struct KeyDef {
 pub enum Wire {
     /// OpenAI-compatible chat completions (`chat_completions`), in this provider's dialect.
     ChatCompletions(Dialect),
+    /// OpenAI's Responses API (`openai`).
+    OpenAiResponses,
     /// Anthropic's Messages API (`anthropic`).
     AnthropicMessages,
 }
@@ -63,7 +65,6 @@ pub enum Wire {
 pub enum Dialect {
     /// Reports each call's cost, and wants its `reasoning_details` passed back.
     OpenRouter,
-    OpenAi,
     /// Ollama's compatibility layer: `max_tokens` rather than `max_completion_tokens`, and no key.
     Ollama,
 }
@@ -133,7 +134,7 @@ const REGISTRY: &[ProviderDef] = &[
             used_for: "Model calls to OpenAI's models.",
         }],
         inference_key: Some(OPENAI_KEY_VAR),
-        wire: Wire::ChatCompletions(Dialect::OpenAi),
+        wire: Wire::OpenAiResponses,
         pricing: Pricing::Catalog {
             author: "openai",
             slug: pricing::openai_slug,

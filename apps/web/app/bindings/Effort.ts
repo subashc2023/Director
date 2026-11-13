@@ -2,7 +2,7 @@
 
 /**
  * How much a model thinks before it answers: a session's thinking level. Every provider names
- * the same levels (OpenRouter's `reasoning.effort`, OpenAI's and Ollama's `reasoning_effort`,
+ * the same levels (OpenRouter's and OpenAI's `reasoning.effort`, Ollama's `reasoning_effort`,
  * Anthropic's `output_config.effort`), but each model takes only some of them
  * (`inference::ProviderModel::efforts`). `None` turns thinking off, where a model allows that.
  * Ordered weakest to strongest.
