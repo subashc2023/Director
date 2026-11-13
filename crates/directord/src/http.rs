@@ -17,15 +17,19 @@ use ts_rs::TS;
 use crate::db::Db;
 use crate::projects;
 
+/// The long-lived services the routes use. Each feature's routes get only the part they need.
+pub struct AppState {
+    pub db: Db,
+}
+
 /// Builds the whole HTTP app. With `web_dir`, also serves that directory (a built SPA) for
 /// every non-API path, falling back to its `index.html`.
-pub fn router(db: Db, web_dir: Option<&Path>) -> Router {
+pub fn router(state: AppState, web_dir: Option<&Path>) -> Router {
     let api = Router::new()
         .route("/health", get(health))
-        .merge(projects::routes())
+        .merge(projects::routes().with_state(state.db))
         // Without this, unknown /api paths would fall through to the web UI's index.html.
-        .fallback(|| async { ApiError::new(StatusCode::NOT_FOUND, "no such API route") })
-        .with_state(db);
+        .fallback(|| async { ApiError::new(StatusCode::NOT_FOUND, "no such API route") });
 
     let mut app = Router::new().nest("/api", api);
     if let Some(dir) = web_dir {
@@ -175,8 +179,14 @@ mod tests {
         (status, String::from_utf8(bytes.to_vec()).unwrap())
     }
 
+    fn test_state() -> AppState {
+        AppState {
+            db: Db::open_in_memory().unwrap(),
+        }
+    }
+
     fn api_only() -> Router {
-        router(Db::open_in_memory().unwrap(), None)
+        router(test_state(), None)
     }
 
     #[tokio::test]
@@ -227,7 +237,7 @@ mod tests {
     async fn unknown_api_paths_404_while_other_paths_serve_the_ui() {
         let web = tempfile::tempdir().unwrap();
         std::fs::write(web.path().join("index.html"), "<!doctype html>ui").unwrap();
-        let app = router(Db::open_in_memory().unwrap(), Some(web.path()));
+        let app = router(test_state(), Some(web.path()));
 
         let (status, body) = send(&app, Method::GET, "/api/nope", HOST, None).await;
         assert_eq!(status, StatusCode::NOT_FOUND);

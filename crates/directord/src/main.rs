@@ -54,7 +54,7 @@ async fn run() -> Result<(), BoxError> {
         db::Db::open(&db_path).map_err(|err| format!("opening {}: {err}", db_path.display()))?;
 
     let web_dir = web_dir()?;
-    let app = http::router(db, web_dir.as_deref());
+    let app = http::router(http::AppState { db }, web_dir.as_deref());
 
     let listener = tokio::net::TcpListener::bind(addr)
         .await
