@@ -21,11 +21,12 @@ versions: Array<number>, } | { "kind": "assistant", id: number, text: string | n
  */
 thinking: string | null, tool_calls: Array<ToolCall>, 
 /**
- * The model that answered, as the endpoint reported it.
+ * The model that answered, as the endpoint reported it; the session's model for a reply
+ * cut by Stop, which reported none.
  */
 model: string, 
 /**
  * The call's total cost, a BYOK provider's charge included. `None` when the endpoint
- * didn't report it.
+ * didn't report it, as for a reply cut by Stop (unless its provider is free).
  */
 cost: UsdNanos | null, prompt_tokens: number | null, completion_tokens: number | null, created_at: string, } | { "kind": "tool_result", id: number, tool_call_id: string, tool_name: string, output: string, is_error: boolean, created_at: string, } | { "kind": "notice", id: number, text: string, created_at: string, };

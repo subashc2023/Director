@@ -35,12 +35,12 @@ use ts_rs::TS;
 
 use crate::auth::UserId;
 use crate::chat_completions::{
-    Call, CallOptions, Delta, FinishReason, Message, ToolCall, ToolSpec, tools_json,
+    Call, CallOptions, Completion, Delta, FinishReason, Message, ToolCall, ToolSpec, tools_json,
 };
 use crate::chat_store::{self, ChatEntry, HISTORY_CHAR_BUDGET};
 use crate::db::Db;
 use crate::http::{ApiError, ApiErrorBody};
-use crate::inference::Inference;
+use crate::inference::{Ended, Inference};
 use crate::money::UsdNanos;
 use crate::openrouter::OpenRouter;
 use crate::providers;
@@ -60,8 +60,12 @@ const DENIED_BY_USER: &str = "Denied by the user.";
 const MAX_RUNNING_TURNS: usize = 4;
 /// Longest user message, in characters. The web UI's textarea `maxLength` mirrors it.
 pub const MAX_USER_CHARS: usize = 20_000;
-/// How long `shutdown` lets running turns reach their next checkpoint before aborting them.
+/// How long `shutdown` lets stopped turns end before aborting them. A model call is cut at once;
+/// a tool call runs to its end.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+/// The notice after a call cut by Stop whose provider reports costs.
+const STOPPED_UNPRICED: &str =
+    "Stopped while the model was replying; the call's cost wasn't reported.";
 /// How long `/live` waits for something new before answering with nothing: under the web
 /// client's own 10-second request timeout.
 const LIVE_WAIT: Duration = Duration::from_secs(8);
@@ -685,9 +689,10 @@ impl Chat {
         self.state(user, id, None).await
     }
 
-    /// Asks the session's running turn to stop at its next checkpoint: before its next model
-    /// call or tool call. A model call already sent is not abandoned (it is already paid for).
-    /// Does nothing when no turn is running.
+    /// Stops the session's running turn. A model call in flight is cut at once: its request is
+    /// dropped and what had streamed is kept as the reply (see `cut_reply`). Otherwise the turn
+    /// stops at its next checkpoint, before its next model call or tool call; a tool call already
+    /// running runs to its end. Does nothing when no turn is running.
     pub async fn stop(&self, user: UserId, id: i64) -> Result<(), SessionError> {
         self.owned(user, id).await?;
         self.stop_turn(id);
@@ -822,8 +827,8 @@ impl Chat {
         reservation.held = None;
     }
 
-    /// Stops every running turn and waits up to `SHUTDOWN_GRACE` in total for them to reach a
-    /// checkpoint, then aborts the rest. An aborted turn is repaired by the next message in its
+    /// Stops every running turn, as `stop` does, and waits up to `SHUTDOWN_GRACE` in total for
+    /// them to end, then aborts the rest. An aborted turn is repaired by the next message in its
     /// session.
     pub async fn shutdown(&self) {
         let running = std::mem::take(&mut self.lock().sessions);
@@ -1023,8 +1028,15 @@ async fn drive_turn(
             tools: &specs,
             on_delta: &on_delta,
         };
-        let reply = match inference.complete(provider, &call).await {
-            Ok(reply) => reply,
+        let mut stopping = stop.clone();
+        let stopped = async move {
+            // An error means the sender is gone (`shutdown` drops it after setting it): a stop
+            // either way.
+            let _ = stopping.wait_for(|stop| *stop).await;
+        };
+        let (reply, cut) = match inference.complete(provider, &call, stopped).await {
+            Ok(Ended::Replied(reply)) => (reply, false),
+            Ok(Ended::Stopped { cost }) => (cut_reply(&live.borrow(), &settings.model, cost), true),
             Err(err) => {
                 tracing::warn!(session, error = %err, "model call failed");
                 return notice(db, session, format!("The model call failed: {err}")).await;
@@ -1045,6 +1057,14 @@ async fn drive_turn(
             .await?;
         live.send_modify(|live| live.entry = Some(entry));
 
+        if cut {
+            let why = if reply.cost.is_some() {
+                "Stopped."
+            } else {
+                STOPPED_UNPRICED
+            };
+            return notice(db, session, why).await;
+        }
         if reply.finish_reason == FinishReason::Length {
             notice(
                 db,
@@ -1078,6 +1098,27 @@ async fn drive_turn(
         format!("Stopped after {MAX_MODEL_CALLS} model calls without a final answer."),
     )
     .await
+}
+
+/// The reply a call cut by Stop leaves: the text and thinking that had streamed (blank is
+/// `None`), which is what the user saw. No tool calls: their arguments may be cut short, and a
+/// stored call would need a result. No native content: a thinking block without its signature
+/// can't be sent back. No token counts, and the session's `model`, since no reply reported them.
+fn cut_reply(live: &Live, model: &str, cost: Option<UsdNanos>) -> Completion {
+    let kept = |streamed: &str| (!streamed.trim().is_empty()).then(|| streamed.to_owned());
+    Completion {
+        text: kept(&live.text),
+        thinking: kept(&live.thinking),
+        tool_calls: Vec::new(),
+        native: None,
+        model: model.to_owned(),
+        cost,
+        prompt_tokens: None,
+        completion_tokens: None,
+        cached_tokens: None,
+        cache_write_tokens: None,
+        finish_reason: FinishReason::Other,
+    }
 }
 
 /// Answers the newest reply's tool calls that have no result yet, in order, each by the rules in
@@ -1494,6 +1535,25 @@ mod tests {
             self.transcript_of(session).await
         }
 
+        /// Waits until `session`'s call in flight has streamed `text`.
+        async fn streamed(&self, session: i64, text: &str) {
+            let arrived = || match self.chat.lock().sessions.get(&session) {
+                Some(TurnState::Running { live, .. }) => live.borrow().text == text,
+                _ => false,
+            };
+            while !arrived() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+
+        /// Waits for `session`'s turn to end, failing the test after 5 s instead of hanging: a
+        /// stopped call that isn't cut waits for a reply these tests hold back.
+        async fn ended(&self, session: i64) {
+            tokio::time::timeout(Duration::from_secs(5), self.chat.wait_for_turn(session))
+                .await
+                .expect("the turn ends without waiting for its reply");
+        }
+
         async fn transcript(&self) -> Vec<ChatEntry> {
             self.transcript_of(SESSION).await
         }
@@ -1610,6 +1670,20 @@ mod tests {
                            "cost": 0.000_012_5 },
             }),
         )
+    }
+
+    /// A streamed chunk that adds `delta` to the reply.
+    fn delta(delta: Value) -> Value {
+        json!({ "model": "vendor/model", "choices": [{ "index": 0, "delta": delta, "finish_reason": null }] })
+    }
+
+    /// A streamed reply that sends `events`, then holds back its end for good.
+    fn streams_then_holds(events: &[Value]) -> Reply {
+        use crate::chat_completions::fake::{Part, sse_bytes};
+        Reply::stream(vec![
+            Part::Bytes(sse_bytes(events)),
+            Part::Wait(Arc::new(Notify::new())),
+        ])
     }
 
     fn kinds(entries: &[ChatEntry]) -> Vec<&'static str> {
@@ -1853,25 +1927,207 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stop_during_a_model_call_leaves_not_run_results_and_the_next_message_works() {
+    async fn stop_during_a_model_call_cuts_it_and_the_next_message_works() {
         let slot: Arc<std::sync::OnceLock<Arc<Chat>>> = Arc::new(std::sync::OnceLock::new());
         let hook_slot = Arc::clone(&slot);
         let h = harness(vec![
+            // Stopped as it arrives, and never answered.
             calls_reply(&[
                 ("a", "create_project", r#"{"name":"never"}"#),
                 ("b", "list_projects", "{}"),
             ])
-            .on_request(move || hook_slot.get().unwrap().stop_turn(SESSION)),
+            .on_request(move || hook_slot.get().unwrap().stop_turn(SESSION))
+            .wait_for(Arc::new(Notify::new())),
             text_reply("back again"),
         ])
         .await;
         slot.set(Arc::clone(&h.chat)).ok().unwrap();
+
+        h.chat
+            .send(h.user, SESSION, "start something".into(), None)
+            .await
+            .unwrap();
+        h.ended(SESSION).await;
+        let entries = h.transcript().await;
+        // Nothing had streamed: an empty reply, which records the call.
+        assert_eq!(kinds(&entries), ["user", "assistant", "notice"]);
+        let ChatEntry::Assistant {
+            text,
+            thinking,
+            tool_calls,
+            cost,
+            ..
+        } = &entries[1]
+        else {
+            panic!()
+        };
+        assert_eq!((text, thinking, cost), (&None, &None, &None));
+        assert!(tool_calls.is_empty());
+        assert_eq!(notice_text(&entries[2]), STOPPED_UNPRICED);
+        assert!(h.project_names().await.is_empty());
+        let spend = h.chat.context(h.user, SESSION).await.unwrap().spend;
+        assert_eq!((spend.model_calls, spend.unpriced_calls), (1, 1));
+
+        let entries = h.say("hello again").await;
+        assert_eq!(kinds(&entries)[3..], ["user", "assistant"]);
+        assert_valid(&entries);
+        // The empty reply isn't sent back.
+        let roles: Vec<Value> = h
+            .request_messages(1)
+            .iter()
+            .map(|message| message["role"].clone())
+            .collect();
+        assert_eq!(roles, ["system", "user", "user"]);
+    }
+
+    #[tokio::test]
+    async fn stop_during_a_streamed_reply_cuts_the_call_and_keeps_what_streamed() {
+        let h = harness(vec![
+            streams_then_holds(&[
+                delta(json!({ "reasoning": "Greet." })),
+                delta(json!({ "content": "Hel" })),
+            ]),
+            text_reply("lo again."),
+        ])
+        .await;
+        h.chat
+            .send(h.user, SESSION, "hi".into(), None)
+            .await
+            .unwrap();
+        h.streamed(SESSION, "Hel").await;
+        h.chat.stop(h.user, SESSION).await.unwrap();
+        h.ended(SESSION).await;
+
+        let entries = h.transcript().await;
+        assert_eq!(kinds(&entries), ["user", "assistant", "notice"]);
+        let ChatEntry::Assistant {
+            text,
+            thinking,
+            tool_calls,
+            model,
+            cost,
+            prompt_tokens,
+            completion_tokens,
+            ..
+        } = &entries[1]
+        else {
+            panic!()
+        };
+        assert_eq!(
+            (text.as_deref(), thinking.as_deref()),
+            (Some("Hel"), Some("Greet."))
+        );
+        assert!(tool_calls.is_empty());
+        // No reply reported a model or usage: the session's model, unpriced.
+        assert_eq!(
+            (model.as_str(), cost, prompt_tokens, completion_tokens),
+            ("vendor/model", &None, &None, &None)
+        );
+        assert_eq!(notice_text(&entries[2]), STOPPED_UNPRICED);
+        // The request was dropped: the fake sees its connection close.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while h.fake.abandoned() == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the call's connection was closed");
+
+        // The model sees the cut reply as its own, so it can carry on from it.
+        let entries = h.say("go on").await;
+        assert_eq!(kinds(&entries)[3..], ["user", "assistant"]);
+        assert_eq!(
+            h.request_messages(1)[2],
+            json!({ "role": "assistant", "content": "Hel" })
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_while_a_tool_call_streams_keeps_the_text_and_no_call() {
+        let h = harness(vec![streams_then_holds(&[
+            delta(json!({ "content": "Let me check" })),
+            delta(json!({ "tool_calls": [{ "index": 0, "id": "c1", "type": "function",
+                                           "function": { "name": "create_project", "arguments": "{\"name\":" } }] })),
+            // Text after the call's first part, so the test knows that part has arrived.
+            delta(json!({ "content": "." })),
+        ])])
+        .await;
+        h.chat
+            .send(h.user, SESSION, "go".into(), None)
+            .await
+            .unwrap();
+        h.streamed(SESSION, "Let me check.").await;
+        h.chat.stop(h.user, SESSION).await.unwrap();
+        h.ended(SESSION).await;
+
+        let entries = h.transcript().await;
+        assert_eq!(kinds(&entries), ["user", "assistant", "notice"]);
+        let ChatEntry::Assistant {
+            text, tool_calls, ..
+        } = &entries[1]
+        else {
+            panic!()
+        };
+        assert_eq!(text.as_deref(), Some("Let me check."));
+        assert!(tool_calls.is_empty());
+        assert!(h.project_names().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_has_arrived_is_kept_whole_when_stop_comes_while_it_is_priced() {
+        let slot: Arc<std::sync::OnceLock<Arc<Chat>>> = Arc::new(std::sync::OnceLock::new());
+        let hook_slot = Arc::clone(&slot);
+        let models = Reply::json(
+            200,
+            json!({ "data": [{ "id": "claude-haiku-5-5" }], "has_more": false }),
+        );
+        let claude = Reply::json(
+            200,
+            json!({
+                "type": "message",
+                "model": "claude-haiku-5-5-20261007",
+                "content": [
+                    { "type": "tool_use", "id": "toolu_a", "name": "create_project", "input": { "name": "never" } },
+                    { "type": "tool_use", "id": "toolu_b", "name": "list_projects", "input": {} },
+                ],
+                "stop_reason": "tool_use",
+                "usage": { "input_tokens": 30, "output_tokens": 5 },
+            }),
+        );
+        // OpenRouter's catalog, read to price the reply: Stop lands while it is read.
+        let catalog = Reply::json(200, json!({ "data": [] }))
+            .on_request(move || hook_slot.get().unwrap().stop_turn(SESSION));
+        let mut h = harness(vec![models, claude, catalog]).await;
+        // Unlike the harness's, this price book reads the fake.
+        let keys = Keys::detached(&[(crate::anthropic::KEY_VAR, "sk-ant-test")]);
+        let catalog_reader = OpenRouter::new(h.fake.base.clone(), Arc::clone(&keys)).unwrap();
+        let base = h.fake.base.clone();
+        let inference = Inference::new(
+            keys,
+            PriceBook::new(Arc::new(catalog_reader)),
+            "vendor/model".into(),
+            move |_| base.clone(),
+        );
+        h.chat = Arc::new(Chat::new(
+            h.db.clone(),
+            Arc::new(inference),
+            keyless_openrouter(),
+        ));
+        slot.set(Arc::clone(&h.chat)).ok().unwrap();
+        let fields = json!({ "provider": "anthropic", "model": "claude-haiku-5-5" });
+        let uri = format!("/sessions/{SESSION}");
+        let (status, _) = call(&app(&h), Method::PATCH, &uri, Some(fields)).await;
+        assert_eq!(status, StatusCode::OK);
 
         let entries = h.say("start something").await;
         assert_eq!(
             kinds(&entries),
             ["user", "assistant", "tool_result", "tool_result", "notice"]
         );
+        let ChatEntry::Assistant { tool_calls, .. } = &entries[1] else {
+            panic!()
+        };
+        assert_eq!(tool_calls.len(), 2);
         for result in &entries[2..4] {
             let ChatEntry::ToolResult {
                 output, is_error, ..
@@ -1882,37 +2138,73 @@ mod tests {
             assert!(*is_error && output.contains("stopped"), "{output}");
         }
         assert_eq!(notice_text(&entries[4]), "Stopped.");
-        assert_eq!(h.fake.seen().len(), 1, "no model call after the stop");
         assert!(h.project_names().await.is_empty());
-
-        let entries = h.say("hello again").await;
-        assert_eq!(kinds(&entries)[5..], ["user", "assistant"]);
-        assert_valid(&entries);
+        assert_eq!(h.fake.seen().len(), 3, "no model call after the stop");
     }
 
     #[tokio::test]
-    async fn shutdown_stops_the_turn_at_its_next_checkpoint_instead_of_abandoning_a_paid_reply() {
-        let g = gated(vec![calls_reply(&[(
-            "a",
-            "create_project",
-            r#"{"name":"never"}"#,
-        )])]);
-        let h = harness(g.replies).await;
+    async fn a_cut_reply_from_a_local_model_costs_nothing() {
+        let h = harness(vec![streams_then_holds(&[delta(
+            json!({ "content": "Hel" }),
+        )])])
+        .await;
+        let fields = json!({ "provider": "ollama", "model": "llama3.2:3b" });
+        let uri = format!("/sessions/{SESSION}");
+        let (status, _) = call(&app(&h), Method::PATCH, &uri, Some(fields)).await;
+        assert_eq!(status, StatusCode::OK);
+        h.chat
+            .send(h.user, SESSION, "hi".into(), None)
+            .await
+            .unwrap();
+        h.streamed(SESSION, "Hel").await;
+        h.chat.stop(h.user, SESSION).await.unwrap();
+        h.ended(SESSION).await;
+
+        let entries = h.transcript().await;
+        assert_eq!(kinds(&entries), ["user", "assistant", "notice"]);
+        let ChatEntry::Assistant { cost, .. } = &entries[1] else {
+            panic!()
+        };
+        assert_eq!(cost.map(UsdNanos::nanos), Some(0));
+        assert_eq!(notice_text(&entries[2]), "Stopped.");
+    }
+
+    #[test]
+    fn a_cut_reply_keeps_only_streamed_text_that_isnt_blank() {
+        // Blank text is dropped, as `anthropic::message_from` drops a whole reply's.
+        let live = Live {
+            call: 1,
+            thinking: "Hm.".into(),
+            text: "\n\n ".into(),
+            entry: None,
+        };
+        let cut = cut_reply(&live, "vendor/model", None);
+        assert_eq!((cut.text, cut.thinking.as_deref()), (None, Some("Hm.")));
+    }
+
+    #[tokio::test]
+    async fn shutdown_during_a_streamed_reply_cuts_it_and_keeps_what_streamed() {
+        let h = harness(vec![streams_then_holds(&[delta(
+            json!({ "content": "Hel" }),
+        )])])
+        .await;
         h.chat
             .send(h.user, SESSION, "go".into(), None)
             .await
             .unwrap();
-        g.arrived[0].notified().await;
-        // The model call is in flight. `shutdown` sets the stop flag in its first poll; only
-        // then is the reply released.
-        tokio::join!(h.chat.shutdown(), async { g.gates[0].notify_one() });
+        h.streamed(SESSION, "Hel").await;
 
+        // Well inside `SHUTDOWN_GRACE`, which a turn waiting for its reply would use up.
+        tokio::time::timeout(Duration::from_secs(1), h.chat.shutdown())
+            .await
+            .expect("shutdown cuts the call instead of waiting for it");
         let entries = h.transcript().await;
-        assert_eq!(
-            kinds(&entries),
-            ["user", "assistant", "tool_result", "notice"]
-        );
-        assert!(h.project_names().await.is_empty());
+        assert_eq!(kinds(&entries), ["user", "assistant", "notice"]);
+        let ChatEntry::Assistant { text, .. } = &entries[1] else {
+            panic!()
+        };
+        assert_eq!(text.as_deref(), Some("Hel"));
+        assert_eq!(notice_text(&entries[2]), STOPPED_UNPRICED);
         assert_eq!(h.chat.running_turns(), 0);
     }
 
@@ -2146,19 +2438,18 @@ mod tests {
         g.arrived[0].notified().await;
         g.arrived[1].notified().await;
 
+        // The stopped session's call is cut while both replies are held back.
         h.chat.stop(h.user, SESSION).await.unwrap();
+        h.ended(SESSION).await;
         for gate in &g.gates {
             gate.notify_one();
         }
         h.chat.wait_idle().await;
 
-        // The stopped session's call wasn't run; the other session's was.
+        // The stopped session's reply never arrived; the other session's tool call ran.
         let stopped = h.transcript().await;
-        assert_eq!(
-            kinds(&stopped),
-            ["user", "assistant", "tool_result", "notice"]
-        );
-        assert_eq!(notice_text(&stopped[3]), "Stopped.");
+        assert_eq!(kinds(&stopped), ["user", "assistant", "notice"]);
+        assert_eq!(notice_text(&stopped[2]), STOPPED_UNPRICED);
         assert_eq!(h.project_names().await, ["p"]);
         assert_eq!(
             h.fake.seen().len(),
@@ -2187,17 +2478,17 @@ mod tests {
         g.arrived[0].notified().await;
         g.arrived[1].notified().await;
 
-        tokio::join!(h.chat.shutdown(), async {
-            g.gates[0].notify_one();
-            g.gates[1].notify_one();
-        });
+        // Both calls are cut; their replies are never released.
+        tokio::time::timeout(Duration::from_secs(1), h.chat.shutdown())
+            .await
+            .expect("shutdown cuts the calls instead of waiting for them");
 
         assert!(h.project_names().await.is_empty());
         for session in [SESSION, other] {
             let entries = h.transcript_of(session).await;
             assert_eq!(
                 kinds(&entries),
-                ["user", "assistant", "tool_result", "notice"],
+                ["user", "assistant", "notice"],
                 "session {session}"
             );
         }

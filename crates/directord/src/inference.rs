@@ -57,6 +57,18 @@ pub struct ProviderModels {
     pub prices_error: Option<String>,
 }
 
+/// How a model call that was started ended.
+#[derive(Debug)]
+pub enum Ended {
+    Replied(Completion),
+    /// `stop` finished first. The request was dropped, which closes its connection: the
+    /// provider's cue to stop generating. What had streamed went to `on_delta`. The provider
+    /// reports no usage for it: `cost` is zero for a free provider, otherwise unknown.
+    Stopped {
+        cost: Option<UsdNanos>,
+    },
+}
+
 pub struct Inference {
     http: Client,
     /// Read on every call, so a key saved in Settings applies at once.
@@ -117,23 +129,41 @@ impl Inference {
         }
     }
 
-    /// Makes `call` at `provider` (see each wire's `complete`), and sets the reply's cost: as the
-    /// provider reported it, estimated from OpenRouter's prices, or zero for a local server.
-    /// Without the provider's key it is `NotConfigured` and nothing is sent.
+    /// Makes `call` at `provider` (see each wire's `complete`) unless `stop` finishes first, and
+    /// sets the reply's cost: as the provider reported it, estimated from OpenRouter's prices, or
+    /// zero for a local server. A reply that has arrived is priced and returned whatever `stop`
+    /// does. Without the provider's key it is `NotConfigured` and nothing is sent.
     pub async fn complete(
         &self,
         provider: &ProviderDef,
         call: &Call<'_>,
-    ) -> Result<Completion, ChatError> {
+        stop: impl Future<Output = ()>,
+    ) -> Result<Ended, ChatError> {
         let endpoint = self.endpoint(provider)?;
-        let mut completion = match provider.wire {
-            Wire::ChatCompletions(dialect) => {
-                chat_completions::complete(&self.http, &endpoint, dialect, call).await?
+        let reply = async {
+            match provider.wire {
+                Wire::ChatCompletions(dialect) => {
+                    chat_completions::complete(&self.http, &endpoint, dialect, call).await
+                }
+                Wire::OpenAiResponses => openai::complete(&self.http, &endpoint, call).await,
+                Wire::AnthropicMessages => {
+                    let adaptive = self.adaptive_thinking(&endpoint, call.model).await;
+                    anthropic::complete(&self.http, &endpoint, call, adaptive).await
+                }
             }
-            Wire::OpenAiResponses => openai::complete(&self.http, &endpoint, call).await?,
-            Wire::AnthropicMessages => {
-                let adaptive = self.adaptive_thinking(&endpoint, call.model).await;
-                anthropic::complete(&self.http, &endpoint, call, adaptive).await?
+        };
+        // Biased toward the reply, so one that is complete when `stop` finishes is kept. Pricing
+        // is outside the race: an OpenRouter catalog read can take seconds, and losing a reply
+        // that has fully arrived would lose its tool calls.
+        let mut completion = tokio::select! {
+            biased;
+            reply = reply => reply?,
+            () = stop => {
+                let cost = match provider.pricing {
+                    Pricing::Free => Some(UsdNanos::ZERO),
+                    Pricing::Reported | Pricing::Catalog { .. } => None,
+                };
+                return Ok(Ended::Stopped { cost });
             }
         };
         completion.cost = match provider.pricing {
@@ -146,7 +176,7 @@ impl Inference {
             },
             Pricing::Free => Some(UsdNanos::ZERO),
         };
-        Ok(completion)
+        Ok(Ended::Replied(completion))
     }
 
     /// Every model `provider` lists, with prices where known. OpenRouter's list is its catalog;
@@ -391,7 +421,13 @@ mod tests {
             tools: &[],
             on_delta: &ignore_delta,
         };
-        inference.complete(provider, &call).await
+        match inference
+            .complete(provider, &call, std::future::pending())
+            .await?
+        {
+            Ended::Replied(completion) => Ok(completion),
+            Ended::Stopped { .. } => panic!("nothing stops this call"),
+        }
     }
 
     /// Every provider, and OpenRouter's catalog, at `fake`.
@@ -656,6 +692,63 @@ mod tests {
                 Some(0),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_has_arrived_is_priced_and_kept_when_stop_finishes_meanwhile() {
+        use tokio::sync::Notify;
+
+        // The catalog request, which prices the reply, lets `stop` finish, and only then is the
+        // catalog released.
+        let (stop_now, release_now, release) = (
+            Arc::new(Notify::new()),
+            Arc::new(Notify::new()),
+            Arc::new(Notify::new()),
+        );
+        let hook = (Arc::clone(&stop_now), Arc::clone(&release_now));
+        let fake = FakeEndpoint::start(vec![
+            claude_list(),
+            Reply::json(
+                200,
+                json!({
+                    "type": "message",
+                    "model": "claude-haiku-5-5-20261007",
+                    "content": [{ "type": "tool_use", "id": "toolu_1", "name": "list_projects", "input": {} }],
+                    "stop_reason": "tool_use",
+                    "usage": { "input_tokens": 1000, "output_tokens": 100 },
+                }),
+            ),
+            catalog_reply()
+                .on_request(move || {
+                    hook.0.notify_one();
+                    hook.1.notify_one();
+                })
+                .wait_for(Arc::clone(&release)),
+        ])
+        .await;
+        let inference = inference(&fake, all_keys());
+        let messages = user();
+        let call = Call {
+            model: "claude-haiku-5-5",
+            options: CallOptions::default(),
+            messages: &messages,
+            tools: &[],
+            on_delta: &ignore_delta,
+        };
+        let (ended, ()) = tokio::join!(
+            inference.complete(provider("anthropic"), &call, stop_now.notified()),
+            async {
+                release_now.notified().await;
+                release.notify_one();
+            },
+        );
+
+        let Ended::Replied(completion) = ended.unwrap() else {
+            panic!("the reply was dropped")
+        };
+        assert_eq!(completion.tool_calls.len(), 1);
+        // 1000 prompt tokens at $1/M and 100 completion tokens at $5/M.
+        assert_eq!(completion.cost.map(UsdNanos::nanos), Some(1_500_000));
     }
 
     #[tokio::test]

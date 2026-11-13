@@ -40,18 +40,20 @@ pub enum ChatEntry {
         /// /api/sessions/:id/branch` switches between them.
         versions: Vec<i64>,
     },
-    /// One model reply: text, tool calls, or both. Both empty when the model said nothing; the
-    /// entry then exists only to record what the call cost.
+    /// One model reply: text, tool calls, or both. Both empty when the model said nothing, or
+    /// was stopped before it did; the entry then exists only to record the call. A reply cut by
+    /// Stop holds the text and thinking that had streamed, and never tool calls.
     Assistant {
         id: i64,
         text: Option<String>,
         /// The reasoning the reply came with, when the provider returned any (many don't).
         thinking: Option<String>,
         tool_calls: Vec<ToolCall>,
-        /// The model that answered, as the endpoint reported it.
+        /// The model that answered, as the endpoint reported it; the session's model for a reply
+        /// cut by Stop, which reported none.
         model: String,
         /// The call's total cost, a BYOK provider's charge included. `None` when the endpoint
-        /// didn't report it.
+        /// didn't report it, as for a reply cut by Stop (unless its provider is free).
         cost: Option<UsdNanos>,
         prompt_tokens: Option<u32>,
         completion_tokens: Option<u32>,
