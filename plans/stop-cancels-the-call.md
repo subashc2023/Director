@@ -324,4 +324,19 @@ full runs, together with `a_key_saved_in_the_app_is_sent_from_the_next_call_and_
 whose fake received the stray request. Using a port nothing listens on, as `keyless_openrouter` in
 the chat tests does (127.0.0.1:9), would remove the race.
 
-Still to check: the free browser check, and the paid check if approved.
+**Free browser check, done 2026-11-13** on the QA copy (port 7787), with
+`google/gemma-4-31b-it:free` on OpenRouter and the daemon logging `h2=debug`:
+
+- Asked for a 600-word story. Pressed Stop with about 1,400 characters of text streamed. The
+  composer's Send button came back 49 ms after the click.
+- The cut reply stayed on screen and in the transcript, ending mid-sentence ("The handwriting
+  was"). It had the session's model, a null cost, no token counts, no tool calls, and its 2,168
+  characters of thinking. The notice "Stopped while the model was replying; the call's cost wasn't
+  reported." was under it. The spend showed 2 calls, 1 unpriced, after the next turn.
+- The client sent `Reset { stream_id: StreamId(1), error_code: CANCEL }` on its HTTP/2 connection
+  to OpenRouter 1.5 ms before the turn finished. That confirms the HTTP/2 assumption for reqwest.
+  h2 logs frame kinds and stream ids only, not header fields or data.
+- "continue" was answered from the cut: the next reply began "elegant, a looping cursive…".
+
+Still to check, only with the user's approval at the time: the paid check on OpenRouter Claude,
+Anthropic and OpenAI, including whether OpenRouter's generation record shows `cancelled`.
