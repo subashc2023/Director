@@ -1,4 +1,4 @@
-import type { ModelSummary } from "./bindings/ModelSummary";
+import type { ProviderModel } from "./bindings/ProviderModel";
 import type { SessionContext } from "./bindings/SessionContext";
 import { compactTokens } from "./format";
 
@@ -13,7 +13,7 @@ export interface ContextUsage {
   free: number | null;
 }
 
-export function contextUsage(context: SessionContext, models: ModelSummary[] | null): ContextUsage {
+export function contextUsage(context: SessionContext, models: ProviderModel[] | null): ContextUsage {
   const used = context.system_prompt_tokens + context.tool_tokens + context.message_tokens;
   const length = models?.find((model) => model.id === context.model)?.context_length ?? null;
   return {

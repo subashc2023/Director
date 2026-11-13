@@ -8,17 +8,16 @@ import {
   type ReactNode,
 } from "react";
 import { api } from "./api";
-import type { ModelCatalog } from "./bindings/ModelCatalog";
-import type { ModelSummary } from "./bindings/ModelSummary";
 import type { Policy } from "./bindings/Policy";
 import type { ProviderInfo } from "./bindings/ProviderInfo";
-import type { Route } from "./bindings/Route";
+import type { ProviderModels } from "./bindings/ProviderModels";
 import type { Session } from "./bindings/Session";
 import type { SessionContext } from "./bindings/SessionContext";
 import type { SessionDefaults } from "./bindings/SessionDefaults";
 import type { ToolsetInfo } from "./bindings/ToolsetInfo";
 import { errorText } from "./load";
 import { usePrefs } from "./prefs";
+import type { SettingsTab } from "./settings-dialog";
 
 /** A call made for the shell: in flight, answered, or failed with a message to show. */
 export type Loadable<T> =
@@ -68,7 +67,6 @@ export interface ChatView {
    */
   provider: string | null;
   model: string | null;
-  route: Route;
   /** Toolsets the model isn't offered. */
   hiddenToolsets: string[];
   /** Each tool's policy; a tool that isn't in it is allowed. */
@@ -87,12 +85,16 @@ export type ToolPolicies = { [name in string]: Policy };
 export interface ConfigPatch {
   provider?: string;
   model?: string;
-  route?: Route;
   hiddenToolsets?: string[];
   toolPolicies?: ToolPolicies;
 }
 
-export const AUTO_ROUTE: Route = { kind: "auto" };
+/** A provider is ready when it needs no key or the key it calls with is saved or in the environment. */
+export function providerReady(provider: ProviderInfo): boolean {
+  if (provider.inference_key === null) return true;
+  const key = provider.keys.find((k) => k.name === provider.inference_key);
+  return key?.source === "saved" || key?.source === "environment";
+}
 
 /** A tool's policy as it applies: unset is allow. */
 export function policyOf(policies: ToolPolicies, tool: string): Policy {
@@ -107,7 +109,8 @@ interface Workspace {
   refreshSessions: () => void;
   /** What a draft's first message creates the session with unless the draft says otherwise. */
   defaults: Loadable<SessionDefaults>;
-  models: Loadable<ModelSummary[]>;
+  /** The open chat's provider's models; reloads when that provider's readiness changes. */
+  models: Loadable<ProviderModels>;
   reloadModels: () => void;
   tools: Loadable<ToolsetInfo[]>;
   reloadTools: () => void;
@@ -116,6 +119,9 @@ interface Workspace {
   reloadProviders: () => void;
   /** The open session's context numbers; loading on a draft. */
   context: Loadable<SessionContext>;
+  /** The open settings tab, null while the dialog is closed. */
+  settings: SettingsTab | null;
+  setSettings: (tab: SettingsTab | null) => void;
   /** The bottom bar's middle, where a docked composer puts its config line. */
   bottomSlot: HTMLElement | null;
   setBottomSlot: (element: HTMLElement | null) => void;
@@ -134,11 +140,18 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const prefs = usePrefs();
   const [view, setView] = useState<ChatView | null>(null);
   const [bottomSlot, setBottomSlot] = useState<HTMLElement | null>(null);
+  const [settings, setSettings] = useState<SettingsTab | null>(null);
   const [sessions, refreshSessions] = useLoad<Session[]>("/sessions");
   const [defaults] = useLoad<SessionDefaults>("/sessions/defaults");
-  const [catalog, reloadModels] = useLoad<ModelCatalog>("/openrouter/models");
   const [tools, reloadTools] = useLoad<ToolsetInfo[]>("/tools");
   const [providers, reloadProviders] = useLoad<ProviderInfo[]>("/providers");
+
+  const providerId = view?.provider ?? null;
+  const providerInfo = providers.status === "ready" ? providers.data.find((p) => p.id === providerId) : undefined;
+  const [models, reloadModels] = useLoad<ProviderModels>(
+    providerId === null ? null : `/providers/${encodeURIComponent(providerId)}/models`,
+    String(providerInfo !== undefined && providerReady(providerInfo)),
+  );
 
   // Refetched when the chat changes, when an entry arrives, when a turn starts or ends, and when
   // the tab is opened.
@@ -147,11 +160,6 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const [context] = useLoad<SessionContext>(
     sessionId === null ? null : `/sessions/${sessionId}/context`,
     `${view?.running ?? false}:${view?.lastEntryId ?? 0}:${watching}`,
-  );
-
-  const models = useMemo<Loadable<ModelSummary[]>>(
-    () => (catalog.status === "ready" ? { status: "ready", data: catalog.data.models } : catalog),
-    [catalog],
   );
 
   const value = useMemo<Workspace>(
@@ -168,6 +176,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       providers,
       reloadProviders,
       context,
+      settings,
+      setSettings,
       bottomSlot,
       setBottomSlot,
     }),
@@ -183,6 +193,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       providers,
       reloadProviders,
       context,
+      settings,
       bottomSlot,
     ],
   );

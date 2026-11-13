@@ -1,18 +1,23 @@
 import { Gauge, PanelRightClose, PanelRightOpen, SlidersHorizontal, Wrench } from "lucide-react";
-import { useEffect, useRef, type ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import type { ModelCall } from "./bindings/ModelCall";
-import type { ModelEndpoint } from "./bindings/ModelEndpoint";
-import type { ModelSummary } from "./bindings/ModelSummary";
 import type { Policy } from "./bindings/Policy";
-import type { Route } from "./bindings/Route";
-import type { RouteSort } from "./bindings/RouteSort";
+import type { ProviderModel } from "./bindings/ProviderModel";
+import type { ProviderModels } from "./bindings/ProviderModels";
 import type { SessionContext } from "./bindings/SessionContext";
 import { contextUsage, usageLabel } from "./context-usage";
 import { compactTokens } from "./format";
 import { formatCost } from "./money";
 import { openRight, setPrefs, usePrefs, type RightTab } from "./prefs";
 import { formatDateTime, formatPrice, formatTokens } from "./usage";
-import { AUTO_ROUTE, policyOf, useLoad, useWorkspace, type ChatView, type Loadable } from "./workspace";
+import {
+  policyOf,
+  providerReady,
+  useLoad,
+  useWorkspace,
+  type ChatView,
+  type Loadable,
+} from "./workspace";
 
 const TABS: { id: RightTab; label: string; icon: typeof Gauge }[] = [
   { id: "config", label: "Config", icon: SlidersHorizontal },
@@ -113,11 +118,32 @@ function Pending({ what, state, retry }: { what: string; state: Loadable<unknown
   );
 }
 
+
 function ConfigTab({ view }: { view: ChatView }) {
-  const { models, reloadModels, providers, reloadProviders } = useWorkspace();
-  const list = models.status === "ready" ? models.data : [];
-  const current = view.model === null ? undefined : list.find((model) => model.id === view.model);
-  const provider = providers.status === "ready" ? providers.data.find((p) => p.id === view.provider) : undefined;
+  const { models, reloadModels, providers, reloadProviders, setSettings } = useWorkspace();
+  // The provider whose models are listed. Choosing one doesn't change the session: model ids differ
+  // per provider, so the session switches when a model is picked.
+  const chat = `${view.session?.id ?? "draft"}:${view.provider ?? ""}`;
+  const [browsed, setBrowsed] = useState({ chat, id: view.provider });
+  if (browsed.chat !== chat) setBrowsed({ chat, id: view.provider });
+  const browsedId = browsed.id;
+  const browsedProvider = providers.status === "ready" ? providers.data.find((p) => p.id === browsedId) : undefined;
+  const ready = browsedProvider !== undefined && providerReady(browsedProvider);
+  const switching = browsedId !== view.provider;
+  // The session provider's list is the workspace's; another provider's is loaded here.
+  const [other, reloadOther] = useLoad<ProviderModels>(
+    switching && browsedId !== null && ready ? `/providers/${encodeURIComponent(browsedId)}/models` : null,
+    String(ready),
+  );
+  const list = switching ? other : models;
+  const reloadList = switching ? reloadOther : reloadModels;
+  const listed = ready && list.status === "ready" ? list.data : null;
+  const current =
+    switching || view.model === null ? undefined : listed?.models.find((m) => m.id === view.model);
+  const pick = (id: string) => {
+    if (browsedId === null) return;
+    view.setConfig(switching ? { provider: browsedId, model: id } : { model: id });
+  };
   return (
     <>
       <h2>Provider</h2>
@@ -125,28 +151,54 @@ function ConfigTab({ view }: { view: ChatView }) {
         <select
           className="wide-input"
           aria-label="Provider"
-          value={view.provider ?? ""}
-          onChange={(event) => view.setConfig({ provider: event.target.value, route: AUTO_ROUTE })}
+          value={browsedId ?? ""}
+          onChange={(event) => setBrowsed({ chat, id: event.target.value })}
         >
           {providers.data.map((p) => (
             <option key={p.id} value={p.id}>
               {p.label}
+              {providerReady(p) ? "" : " (no key)"}
             </option>
           ))}
         </select>
       ) : (
         <Pending what="the providers" state={providers} retry={reloadProviders} />
       )}
+      {browsedProvider && !ready && (
+        <p className="muted small">
+          No {browsedProvider.label} key:{" "}
+          <button type="button" className="link" onClick={() => setSettings("providers")}>
+            add one in Settings → Providers
+          </button>
+          .
+        </p>
+      )}
       <h2>Model</h2>
-      <ModelInput key={view.model ?? ""} view={view} models={list} />
+      {browsedProvider && (
+        <ModelSelect
+          models={listed?.models ?? []}
+          grouped={browsedProvider.id === "openrouter"}
+          selected={switching ? null : view.model}
+          disabled={listed === null}
+          onPick={pick}
+        />
+      )}
+      {switching && browsedProvider && ready && (
+        <p className="muted small">Pick a model to switch this chat to {browsedProvider.label}.</p>
+      )}
+      {ready && <Pending what="the model list" state={list} retry={reloadList} />}
       {view.configError && (
         <p role="alert" className="error">
           {view.configError}
         </p>
       )}
-      <Pending what="the model list" state={models} retry={reloadModels} />
+      {listed?.prices_error != null && <p className="muted small">Prices unavailable: {listed.prices_error}</p>}
       {current && <ModelFacts model={current} />}
-      {provider?.routes && view.model !== null && <RoutePicker key={view.model} view={view} model={view.model} />}
+      {browsedProvider?.pricing === "estimated" && (
+        <p className="muted small">Costs are estimates from OpenRouter's prices.</p>
+      )}
+      {browsedProvider?.pricing === "free" && <p className="muted small">Local: calls cost nothing.</p>}
+      <p className="muted small">Applies from the next call.</p>
       {view.session !== null && (
         <>
           <h2>Session</h2>
@@ -166,55 +218,72 @@ function ConfigTab({ view }: { view: ChatView }) {
   );
 }
 
+function modelLabel(model: ProviderModel): string {
+  return model.supports_tools === false ? `${model.name} (no tools)` : model.name;
+}
+
+const byName = (a: ProviderModel, b: ProviderModel) => a.name.localeCompare(b.name);
+
 /**
- * Uncontrolled, and remounted when the model changes. It commits on the native `change` event
- * (Enter, leaving the field, or picking from the list), not per keystroke, since typing a
- * prefix of one model id must not switch to another.
+ * Every model of a provider in a native select, like the provider's. `selected` null: none is
+ * picked yet (the browsed provider isn't the session's), so a disabled placeholder shows. A
+ * selected id the list lacks gets an option of its own, so the select never shows another model.
+ * `grouped` (OpenRouter): one group per author, the part of the id before the first "/".
  */
-function ModelInput({ view, models }: { view: ChatView; models: ModelSummary[] }) {
-  const input = useRef<HTMLInputElement>(null);
-  const { setConfig, model } = view;
-  // A pinned provider may not serve the new model; sorting applies to any model.
-  const pinned = view.route.kind === "provider";
-  useEffect(() => {
-    const element = input.current;
-    if (element === null) return;
-    const commit = () => {
-      const value = element.value.trim();
-      if (value === "") element.value = model ?? "";
-      else if (value !== model) setConfig(pinned ? { model: value, route: AUTO_ROUTE } : { model: value });
-    };
-    element.addEventListener("change", commit);
-    return () => element.removeEventListener("change", commit);
-  }, [model, setConfig, pinned]);
+function ModelSelect({
+  models,
+  grouped,
+  selected,
+  disabled,
+  onPick,
+}: {
+  models: ProviderModel[];
+  grouped: boolean;
+  selected: string | null;
+  disabled: boolean;
+  onPick: (id: string) => void;
+}) {
+  const option = (model: ProviderModel) => (
+    <option key={model.id} value={model.id}>
+      {modelLabel(model)}
+    </option>
+  );
+  const sorted = [...models].sort(byName);
+  const authors = new Map<string, ProviderModel[]>();
+  if (grouped) {
+    for (const model of sorted) {
+      const slash = model.id.indexOf("/");
+      const author = slash > 0 ? model.id.slice(0, slash) : "other";
+      authors.set(author, [...(authors.get(author) ?? []), model]);
+    }
+  }
+  const unlisted = selected !== null && !models.some((m) => m.id === selected);
   return (
-    <>
-      <input
-        ref={input}
-        className="wide-input"
-        list="tool-models"
-        aria-label="Model"
-        placeholder="author/model"
-        defaultValue={model ?? ""}
-        autoComplete="off"
-        spellCheck={false}
-      />
-      {/* Only models that can call tools. */}
-      <datalist id="tool-models">
-        {models
-          .filter((m) => m.supports_tools)
-          .map((m) => (
-            <option key={m.id} value={m.id}>
-              {m.name}
-            </option>
-          ))}
-      </datalist>
-      <p className="muted small">Applies from the next call.</p>
-    </>
+    <select
+      className="wide-input"
+      aria-label="Model"
+      value={selected ?? ""}
+      disabled={disabled}
+      onChange={(event) => onPick(event.target.value)}
+    >
+      {selected === null && (
+        <option value="" disabled>
+          Choose a model
+        </option>
+      )}
+      {unlisted && <option value={selected}>{selected}</option>}
+      {grouped
+        ? [...authors.keys()].sort().map((author) => (
+            <optgroup key={author} label={author}>
+              {authors.get(author)?.map(option)}
+            </optgroup>
+          ))
+        : sorted.map(option)}
+    </select>
   );
 }
 
-function ModelFacts({ model }: { model: ModelSummary }) {
+function ModelFacts({ model }: { model: ProviderModel }) {
   return (
     <dl className="facts stacked">
       <div>
@@ -223,123 +292,23 @@ function ModelFacts({ model }: { model: ModelSummary }) {
       </div>
       <div>
         <dt>Context</dt>
-        <dd>{formatTokens(model.context_length)} tokens</dd>
+        <dd>{model.context_length === null ? "unknown" : `${formatTokens(model.context_length)} tokens`}</dd>
       </div>
       <div>
         <dt>Input / output, per 1M tokens</dt>
         <dd>
-          {formatPrice(model.prices.prompt)} / {formatPrice(model.prices.completion)}
+          {model.prices === null
+            ? "unknown"
+            : `${formatPrice(model.prices.prompt)} / ${formatPrice(model.prices.completion)}`}
         </dd>
       </div>
+      {model.priced_as !== null && (
+        <div>
+          <dt>Priced as</dt>
+          <dd>{model.priced_as}</dd>
+        </div>
+      )}
     </dl>
-  );
-}
-
-const SORTS: { by: RouteSort; label: string }[] = [
-  { by: "price", label: "Cheapest" },
-  { by: "throughput", label: "Fastest" },
-  { by: "latency", label: "Lowest latency" },
-];
-
-/** "auto", "sort:price" or "provider:fireworks": one radio group covers every kind of route. */
-function routeKey(route: Route): string {
-  switch (route.kind) {
-    case "auto":
-      return "auto";
-    case "sort":
-      return `sort:${route.by}`;
-    case "provider":
-      return `provider:${route.tag}`;
-  }
-}
-
-/**
- * Which upstream serves the model: the router's choice, the best by a measure, or one provider
- * picked from the model's endpoints with their prices and recent speed.
- */
-function RoutePicker({ view, model }: { view: ChatView; model: string }) {
-  const slash = model.indexOf("/");
-  const path = `/openrouter/models/${encodeURIComponent(model.slice(0, slash))}/${encodeURIComponent(model.slice(slash + 1))}/endpoints`;
-  const [endpoints, reload] = useLoad<ModelEndpoint[]>(slash > 0 ? path : null);
-  const selected = routeKey(view.route);
-  const choose = (route: Route) => view.setConfig({ route });
-  const pinnedMissing =
-    view.route.kind === "provider" &&
-    endpoints.status === "ready" &&
-    !endpoints.data.some((endpoint) => view.route.kind === "provider" && endpoint.tag === view.route.tag);
-  return (
-    <>
-      <h2>Route</h2>
-      <div className="segmented compact" role="radiogroup" aria-label="Route">
-        <label>
-          <input type="radio" name="route" checked={selected === "auto"} onChange={() => choose(AUTO_ROUTE)} />
-          Auto
-        </label>
-        {SORTS.map((sort) => (
-          <label key={sort.by}>
-            <input
-              type="radio"
-              name="route"
-              checked={selected === `sort:${sort.by}`}
-              onChange={() => choose({ kind: "sort", by: sort.by })}
-            />
-            {sort.label}
-          </label>
-        ))}
-      </div>
-      {pinnedMissing && view.route.kind === "provider" && (
-        <p role="alert" className="error">
-          {view.route.tag} doesn't serve this model.
-        </p>
-      )}
-      {endpoints.status !== "ready" ? (
-        <Pending what="the model's providers" state={endpoints} retry={reload} />
-      ) : (
-        <table className="rows endpoints">
-          <thead>
-            <tr>
-              <th scope="col">Provider</th>
-              <th scope="col" className="num" title="Input / output, per 1M tokens">
-                $/1M
-              </th>
-              <th scope="col" className="num" title="Median output speed, last 30 minutes">
-                tok/s
-              </th>
-              <th scope="col" className="num" title="Median time to first token, last 30 minutes">
-                Wait
-              </th>
-            </tr>
-          </thead>
-          <tbody>
-            {endpoints.data.map((endpoint) => (
-              <tr key={endpoint.tag} title={endpoint.uptime_1d === null ? undefined : `${endpoint.uptime_1d.toFixed(1)}% up today`}>
-                <th scope="row">
-                  <label>
-                    <input
-                      type="radio"
-                      name="route"
-                      checked={selected === `provider:${endpoint.tag}`}
-                      onChange={() => choose({ kind: "provider", tag: endpoint.tag })}
-                    />
-                    {endpoint.provider}
-                    {endpoint.quantization !== null && <span className="muted"> {endpoint.quantization}</span>}
-                  </label>
-                </th>
-                <td className="num">
-                  {formatPrice(endpoint.prices.prompt)}/{formatPrice(endpoint.prices.completion)}
-                </td>
-                <td className="num">
-                  {endpoint.throughput_tps_p50 === null ? "–" : Math.round(endpoint.throughput_tps_p50)}
-                </td>
-                <td className="num">
-                  {endpoint.latency_ms_p50 === null ? "–" : `${(endpoint.latency_ms_p50 / 1000).toFixed(1)}s`}
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      )}
-    </>
   );
 }
 
@@ -349,7 +318,7 @@ function ContextTab({ view }: { view: ChatView }) {
   if (context.status !== "ready") return <Pending what="the context" state={context} />;
   return (
     <>
-      <Window context={context.data} models={models.status === "ready" ? models.data : null} />
+      <Window context={context.data} models={models.status === "ready" ? models.data.models : null} />
       <Calls context={context.data} />
     </>
   );
@@ -367,7 +336,7 @@ function callTokens(count: number | null): string {
   return count < 100_000 ? count.toLocaleString("en-US") : compactTokens(count);
 }
 
-function Window({ context, models }: { context: SessionContext; models: ModelSummary[] | null }) {
+function Window({ context, models }: { context: SessionContext; models: ProviderModel[] | null }) {
   const usage = contextUsage(context, models);
   const rows: { key: string; label: string; tokens: number }[] = [
     { key: "system", label: "System prompt", tokens: context.system_prompt_tokens },
@@ -439,7 +408,11 @@ function share(tokens: number, length: number | null): string {
 /** The session's totals, then every model call, newest first. */
 function Calls({ context }: { context: SessionContext }) {
   const { calls, spend } = context;
+  const { providers } = useWorkspace();
+  const estimates = providers.status === "ready" ? providers.data.filter((p) => p.pricing === "estimated") : [];
+  const isEstimated = (call: ModelCall) => call.cost !== null && estimates.some((p) => p.id === call.provider);
   if (spend.model_calls === 0) return null;
+  const someEstimated = calls.some(isEstimated);
   const unpriced =
     spend.unpriced_calls === 0
       ? undefined
@@ -473,13 +446,13 @@ function Calls({ context }: { context: SessionContext }) {
             </th>
             <td className="num">{callTokens(spend.prompt_tokens)}</td>
             <td className="num">{callTokens(spend.completion_tokens)}</td>
-            <td className="num" title={unpriced}>
-              {unpriced !== undefined && "≥"}
+            <td className="num" title={unpriced ?? (someEstimated ? ESTIMATE_NOTE : undefined)}>
+              {unpriced !== undefined ? "≥" : someEstimated ? "≈" : ""}
               {formatCost(spend.total)}
             </td>
           </tr>
           {calls.map((call) => (
-            <CallRow key={call.id} call={call} />
+            <CallRow key={call.id} call={call} estimated={isEstimated(call)} />
           ))}
         </tbody>
       </table>
@@ -492,17 +465,19 @@ function Calls({ context }: { context: SessionContext }) {
   );
 }
 
-function CallRow({ call }: { call: ModelCall }) {
+const ESTIMATE_NOTE = "Estimated from OpenRouter's prices";
+
+function CallRow({ call, estimated }: { call: ModelCall; estimated: boolean }) {
   return (
-    <tr title={`${call.model} · ${formatDateTime(call.created_at)}`}>
+    <tr title={`${call.provider} · ${call.model} · ${formatDateTime(call.created_at)}`}>
       <th scope="row">
         {call.tools.length === 0 ? "Reply" : call.tools.join(", ")}
         <span className="muted">{cachedNote(call.cached_tokens, call.prompt_tokens)}</span>
       </th>
       <td className="num">{callTokens(call.prompt_tokens)}</td>
       <td className="num">{callTokens(call.completion_tokens)}</td>
-      <td className="num" title={call.cost === null ? "Cost not reported" : undefined}>
-        {call.cost === null ? "–" : formatCost(call.cost)}
+      <td className="num" title={call.cost === null ? "Cost not reported" : estimated ? ESTIMATE_NOTE : undefined}>
+        {call.cost === null ? "–" : `${estimated ? "≈" : ""}${formatCost(call.cost)}`}
       </td>
     </tr>
   );

@@ -793,41 +793,13 @@ main[data-fill] {
   border-left: 1px solid var(--line);
 }
 
-.endpoints {
-  margin-top: 8px;
-  table-layout: fixed;
-}
-
-.endpoints thead th {
-  font-weight: 500;
-  color: var(--fg-muted);
-  border-bottom: 1px solid var(--line-strong);
-}
-
-.endpoints tbody th {
-  font-weight: inherit;
-}
-
-.endpoints label {
-  display: flex;
-  align-items: center;
-  gap: 6px;
+.link {
+  padding: 0;
+  color: var(--accent);
+  text-decoration: underline;
+  background: none;
+  border: 0;
   cursor: pointer;
-}
-
-.endpoints input {
-  flex: none;
-  margin: 0;
-  accent-color: var(--accent);
-}
-
-.endpoints .num {
-  width: 3.25rem;
-  white-space: nowrap;
-}
-
-.endpoints .num:nth-child(2) {
-  width: 6.5rem;
 }
 
 .switch {

@@ -11,7 +11,7 @@ import type { SessionState } from "./bindings/SessionState";
 import type { SessionUpdate } from "./bindings/SessionUpdate";
 import { Composer } from "./composer";
 import { errorText } from "./load";
-import { AUTO_ROUTE, useWorkspace, type ChatView, type ConfigPatch, type ToolPolicies } from "./workspace";
+import { useWorkspace, type ChatView, type ConfigPatch, type ToolPolicies } from "./workspace";
 
 /** How often a running turn is polled for new entries. */
 const POLL_MS = 1000;
@@ -120,7 +120,6 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
       const update: SessionUpdate = {
         provider: patch.provider ?? null,
         model: patch.model ?? null,
-        route: patch.route ?? null,
         hidden_toolsets: patch.hiddenToolsets ?? null,
         tool_policies: patch.toolPolicies ?? null,
       };
@@ -137,7 +136,6 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
   const shown = defaults.status === "ready" ? defaults.data : null;
   const provider = session?.provider ?? draft.provider ?? shown?.provider ?? null;
   const model = session?.model ?? draft.model ?? shown?.model ?? null;
-  const route = session?.route ?? draft.route ?? AUTO_ROUTE;
   const hiddenToolsets = session?.hidden_toolsets ?? draft.hiddenToolsets ?? NONE;
   const toolPolicies = session?.tool_policies ?? draft.toolPolicies ?? NO_POLICIES;
   const lastEntryId = entries.at(-1)?.id ?? 0;
@@ -146,7 +144,6 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
       session,
       provider,
       model,
-      route,
       hiddenToolsets,
       toolPolicies,
       running,
@@ -154,7 +151,7 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
       configError,
       setConfig: setConfigQuietly,
     }),
-    [session, provider, model, route, hiddenToolsets, toolPolicies, running, lastEntryId, configError, setConfigQuietly],
+    [session, provider, model, hiddenToolsets, toolPolicies, running, lastEntryId, configError, setConfigQuietly],
   );
   useEffect(() => setView(view), [view, setView]);
   useEffect(() => () => setView(null), [setView]);
@@ -194,7 +191,6 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
           text,
           provider: draft.provider ?? null,
           model: draft.model ?? null,
-          route: draft.route ?? null,
           hidden_toolsets: draft.hiddenToolsets ?? [],
           tool_policies: draft.toolPolicies ?? {},
         };
