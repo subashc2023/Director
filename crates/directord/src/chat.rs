@@ -18,7 +18,7 @@
 //! that is someone else's is `NotFound`, the same as a missing one.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -231,7 +231,8 @@ enum TurnState {
     Starting,
     Running {
         task: JoinHandle<()>,
-        stop: Arc<AtomicBool>,
+        /// Set to true to stop the turn; the turn holds the receiver.
+        stop: watch::Sender<bool>,
         /// The turn's call in flight; the turn holds the sender.
         live: watch::Receiver<Live>,
     },
@@ -697,7 +698,7 @@ impl Chat {
         if let Some(TurnState::Running { task, stop, .. }) = self.lock().sessions.get(&id)
             && !task.is_finished()
         {
-            stop.store(true, Ordering::SeqCst);
+            stop.send_replace(true);
         }
     }
 
@@ -804,14 +805,14 @@ impl Chat {
     fn launch(&self, mut reservation: Reservation<'_>, id: i64, approved: Option<String>) {
         // Spawning and recording the task happen under one lock hold, with no await between.
         let mut turns = self.lock();
-        let stop = Arc::new(AtomicBool::new(false));
+        let (stop, stopped) = watch::channel(false);
         let (sender, live) = watch::channel(Live::default());
         let task = tokio::spawn(run_turn(
             self.db.clone(),
             Arc::clone(&self.inference),
             Arc::clone(&self.openrouter),
             id,
-            Arc::clone(&stop),
+            stopped,
             sender,
             approved,
         ));
@@ -829,7 +830,7 @@ impl Chat {
         let mut tasks = Vec::new();
         for (_, turn) in running {
             if let TurnState::Running { task, stop, .. } = turn {
-                stop.store(true, Ordering::SeqCst);
+                stop.send_replace(true);
                 tasks.push(task);
             }
         }
@@ -920,7 +921,7 @@ async fn run_turn(
     inference: Arc<Inference>,
     openrouter: Arc<OpenRouter>,
     session: i64,
-    stop: Arc<AtomicBool>,
+    stop: watch::Receiver<bool>,
     live: watch::Sender<Live>,
     approved: Option<String>,
 ) {
@@ -968,7 +969,7 @@ async fn drive_turn(
     db: &Db,
     inference: &Inference,
     openrouter: &OpenRouter,
-    stop: &AtomicBool,
+    stop: &watch::Receiver<bool>,
     live: &watch::Sender<Live>,
     approved: Option<&str>,
     stats: &mut TurnStats,
@@ -978,7 +979,7 @@ async fn drive_turn(
         return Ok(());
     }
     for _ in 0..MAX_MODEL_CALLS {
-        if stop.load(Ordering::SeqCst) {
+        if *stop.borrow() {
             return notice(db, session, "Stopped.").await;
         }
 
@@ -1087,7 +1088,7 @@ async fn answer_pending(
     db: &Db,
     openrouter: &OpenRouter,
     session: i64,
-    stop: &AtomicBool,
+    stop: &watch::Receiver<bool>,
     approved: Option<&str>,
 ) -> rusqlite::Result<bool> {
     // The settings are read once per reply, so each call sees them as the model call left them.
@@ -1100,7 +1101,7 @@ async fn answer_pending(
         })
         .await?;
     for (index, call) in &pending {
-        if stop.load(Ordering::SeqCst) {
+        if *stop.borrow() {
             skip(db, session, call, "not run: stopped by the user").await?;
         } else if *index >= MAX_TOOL_CALLS_PER_REPLY {
             let why = format!("not run: at most {MAX_TOOL_CALLS_PER_REPLY} tool calls per reply");
