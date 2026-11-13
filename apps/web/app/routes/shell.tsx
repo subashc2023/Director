@@ -1,12 +1,13 @@
-import { Settings } from "lucide-react";
-import { NavLink, Outlet, redirect, useMatches } from "react-router";
+import { useState } from "react";
+import { Link, Outlet, redirect, useMatches } from "react-router";
 import { api } from "../api";
 import type { AuthState } from "../bindings/AuthState";
 import type { Project } from "../bindings/Project";
-import { LeftBody, LeftHeader, UserCorner } from "../left-sidebar";
+import { LeftSidebar, UserCorner } from "../left-sidebar";
 import { settle } from "../load";
 import { usePrefs } from "../prefs";
-import { RightBody, RightHeader } from "../right-sidebar";
+import { RightSidebar, RightTitle } from "../right-sidebar";
+import { SettingsDialog, type SettingsTab } from "../settings-dialog";
 import { useWorkspace, WorkspaceProvider } from "../workspace";
 import type { Route } from "./+types/shell";
 
@@ -57,7 +58,7 @@ export default function Shell({ loaderData }: Route.ComponentProps) {
 }
 
 /**
- * Three rem bars on all four sides and a square in each corner. The sidebars are the left and
+ * Four rem bars on all four sides and a square in each corner. The sidebars are the left and
  * right bars; expanding one widens its column, which turns its corners into rectangles.
  */
 function Grid({ user, projects }: Pick<Route.ComponentProps["loaderData"], "user" | "projects">) {
@@ -66,40 +67,45 @@ function Grid({ user, projects }: Pick<Route.ComponentProps["loaderData"], "user
   const matches = useMatches();
   const handle = pageHandle(matches.at(-1)?.handle);
   const title = view?.session?.title ?? handle.title ?? "Director";
+  const [settings, setSettings] = useState<SettingsTab | null>(null);
 
   return (
     <div className="workspace" data-left={leftOpen ? "open" : "closed"} data-right={rightOpen ? "open" : "closed"}>
       <div className="corner tl">
-        <LeftHeader />
+        <Link to="/" className="logo" aria-label="Director">
+          <span className="logo-d" aria-hidden="true">
+            D
+          </span>
+          {leftOpen && (
+            <span className="logo-rest" aria-hidden="true">
+              irector
+            </span>
+          )}
+        </Link>
       </div>
       <h1 className="topbar">{title}</h1>
-      <div className="corner tr">
-        <RightHeader />
-      </div>
+      <div className="corner tr">{rightOpen && <RightTitle />}</div>
 
       <aside id="left-sidebar" className="side left" aria-label="Navigation">
-        <LeftBody projects={projects} />
+        <LeftSidebar projects={projects} />
       </aside>
       <main data-fill={handle.fill ? "" : undefined}>
         <Outlet />
       </main>
       <aside id="right-sidebar" className="side right" aria-label="Session">
-        <RightBody />
+        <RightSidebar />
       </aside>
 
       <div className="corner bl">
-        <UserCorner user={user} />
+        <UserCorner user={user} onSettings={() => setSettings("account")} />
       </div>
       <footer className="bottombar">
         {/* A docked composer portals its config line in here. */}
         <div className="dock-slot" ref={setBottomSlot} />
       </footer>
-      <div className="corner br">
-        <NavLink to="/settings" className="settings-link" aria-label={rightOpen ? undefined : "Settings"} title="Settings">
-          <Settings size={18} aria-hidden="true" />
-          {rightOpen && <span>Settings</span>}
-        </NavLink>
-      </div>
+      <div className="corner br" />
+
+      <SettingsDialog user={user} tab={settings} onTab={setSettings} onClose={() => setSettings(null)} />
     </div>
   );
 }

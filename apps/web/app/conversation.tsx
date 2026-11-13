@@ -10,7 +10,6 @@ import type { SessionState } from "./bindings/SessionState";
 import type { SessionUpdate } from "./bindings/SessionUpdate";
 import { Composer } from "./composer";
 import { errorText } from "./load";
-import { formatUsd } from "./money";
 import { useWorkspace, type ChatView } from "./workspace";
 
 /** How often a running turn is polled for new entries. */
@@ -132,9 +131,10 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
   const defaultModel = defaults.status === "ready" ? defaults.data.model : null;
   const model = session === null ? (draftModel ?? defaultModel) : session.model;
   const disabledTools = session === null ? draftDisabled : session.disabled_tools;
+  const lastEntryId = entries.at(-1)?.id ?? 0;
   const view = useMemo<ChatView>(
-    () => ({ session, model, disabledTools, running, configError, setModel, setDisabledTools }),
-    [session, model, disabledTools, running, configError, setModel, setDisabledTools],
+    () => ({ session, model, disabledTools, running, lastEntryId, configError, setModel, setDisabledTools }),
+    [session, model, disabledTools, running, lastEntryId, configError, setModel, setDisabledTools],
   );
   useEffect(() => setView(view), [view, setView]);
   useEffect(() => () => setView(null), [setView]);
@@ -218,7 +218,6 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
                   running={running && index === turns.length - 1}
                 />
               ))}
-              <TurnTotal turn={turn} />
             </section>
           ))}
           {pollError && (
@@ -275,16 +274,6 @@ function EntryView({
               running={running}
             />
           ))}
-          <div className="meta">
-            {entry.model} ·{" "}
-            {entry.cost === null ? "cost not reported" : formatUsd(entry.cost)}
-            {entry.prompt_tokens !== null && entry.completion_tokens !== null && (
-              <>
-                {" "}
-                · {entry.prompt_tokens} in, {entry.completion_tokens} out
-              </>
-            )}
-          </div>
         </div>
       );
   }
@@ -330,23 +319,4 @@ function prettyJson(text: string): string {
   } catch {
     return text;
   }
-}
-
-function TurnTotal({ turn }: { turn: ChatEntry[] }) {
-  let nanos = 0;
-  let calls = 0;
-  let unpriced = 0;
-  for (const entry of turn) {
-    if (entry.kind !== "assistant") continue;
-    calls += 1;
-    if (entry.cost === null) unpriced += 1;
-    else nanos += entry.cost;
-  }
-  if (calls === 0) return null;
-  return (
-    <div className="total">
-      This turn: {formatUsd(nanos)} over {calls} model {calls === 1 ? "call" : "calls"}
-      {unpriced > 0 && ` (${unpriced} without a reported cost)`}
-    </div>
-  );
 }

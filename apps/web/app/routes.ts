@@ -12,7 +12,5 @@ export default [
     route("usage/models", "routes/usage-models.tsx"),
     route("usage/models/:author/:slug", "routes/usage-model.tsx"),
     route("projects", "routes/projects.tsx"),
-    route("settings", "routes/settings.tsx"),
-    route("account", "routes/account.tsx"),
   ]),
 ] satisfies RouteConfig;

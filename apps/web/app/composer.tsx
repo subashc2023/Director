@@ -6,6 +6,7 @@ import { openRight } from "./prefs";
 import { useWorkspace, type ChatView } from "./workspace";
 
 const FORM_ID = "composer-form";
+const KEYS_ID = "composer-keys";
 
 /**
  * The message box and its config line. On a draft it's a card floating mid-page, with the line
@@ -45,7 +46,6 @@ export function Composer({
   return (
     <>
       <div className={docked ? "composer docked" : "composer card"}>
-        {!docked && <p className="muted">Say hello. The Director can list and create projects and check OpenRouter spend.</p>}
         <form
           id={FORM_ID}
           onSubmit={(event) => {
@@ -56,7 +56,8 @@ export function Composer({
           {/* maxLength mirrors MAX_USER_CHARS in crates/directord/src/chat.rs */}
           <textarea
             aria-label="Message to the Director"
-            placeholder="Message the Director. Enter sends, Shift+Enter adds a line."
+            aria-describedby={KEYS_ID}
+            placeholder="Send a message"
             rows={3}
             maxLength={20000}
             value={text}
@@ -121,7 +122,13 @@ function ConfigLine({
             : "Context"}
         </span>
       </button>
-      {view.running && <span className="muted working">The Director is working…</span>}
+      {view.running ? (
+        <span className="muted working">Working…</span>
+      ) : (
+        <span id={KEYS_ID} className="muted keys">
+          <kbd>Enter</kbd> send · <kbd>Shift</kbd>+<kbd>Enter</kbd> new line
+        </span>
+      )}
       {view.running ? (
         <button type="button" className="send" onClick={onStop} disabled={stopping}>
           <Square size={14} aria-hidden="true" />

@@ -1,11 +1,12 @@
 import { Gauge, PanelRightClose, PanelRightOpen, SlidersHorizontal, Wrench } from "lucide-react";
 import { useEffect, useRef, type ReactNode } from "react";
+import type { ModelCall } from "./bindings/ModelCall";
 import type { ModelSummary } from "./bindings/ModelSummary";
 import type { SessionContext } from "./bindings/SessionContext";
 import { contextUsage, usageLabel } from "./context-usage";
-import { compactTokens } from "./format";
-import { openRight, setPrefs, usePrefs, type RightTab } from "./prefs";
+import { compactTokens, timeAgo } from "./format";
 import { formatUsd } from "./money";
+import { openRight, setPrefs, usePrefs, type RightTab } from "./prefs";
 import { formatDateTime, formatPrice, formatTokens } from "./usage";
 import { useWorkspace, type ChatView, type Loadable } from "./workspace";
 
@@ -15,71 +16,72 @@ const TABS: { id: RightTab; label: string; icon: typeof Gauge }[] = [
   { id: "tools", label: "Tools", icon: Wrench },
 ];
 
-/** The top-right corner: the expand button, or when open the tabs (the active one named). */
-export function RightHeader() {
+/** The top-right corner while the sidebar is open: the active tab's name. */
+export function RightTitle() {
+  const { rightTab } = usePrefs();
+  return <span className="corner-title">{TABS.find((tab) => tab.id === rightTab)?.label}</span>;
+}
+
+/**
+ * The right sidebar: a strip of square tabs and the toggle, then the active tab. Collapsed, the
+ * strip is a column topped by the toggle; expanded, a row under the top bar ending in it. Either
+ * way the toggle is the square at the window's right edge, just under the corner.
+ */
+export function RightSidebar() {
   const { rightOpen, rightTab } = usePrefs();
   const toggle = (
     <button
       type="button"
-      className="icon-btn"
+      className="square"
       aria-label={rightOpen ? "Collapse the session panel" : "Expand the session panel"}
+      title={rightOpen ? "Collapse" : "Expand"}
       aria-expanded={rightOpen}
       aria-controls="right-sidebar"
       onClick={() => (rightOpen ? setPrefs({ rightOpen: false }) : openRight(rightTab))}
     >
-      {rightOpen ? <PanelRightClose size={18} aria-hidden="true" /> : <PanelRightOpen size={18} aria-hidden="true" />}
+      {rightOpen ? <PanelRightClose size={22} aria-hidden="true" /> : <PanelRightOpen size={22} aria-hidden="true" />}
     </button>
   );
-  if (!rightOpen) return toggle;
+  const tabs = TABS.map((tab) => {
+    const Icon = tab.icon;
+    return (
+      <button
+        key={tab.id}
+        type="button"
+        className="square"
+        aria-label={tab.label}
+        aria-current={rightOpen && tab.id === rightTab ? "true" : undefined}
+        title={tab.label}
+        onClick={() => openRight(tab.id)}
+      >
+        <Icon size={22} aria-hidden="true" />
+      </button>
+    );
+  });
   return (
     <>
-      <div className="tabs-row">
-        {TABS.map((tab) => (
-          <TabButton key={tab.id} tab={tab} active={tab.id === rightTab} named />
-        ))}
+      <div className="strip" role="toolbar" aria-label="Session panel">
+        {rightOpen ? (
+          <>
+            {tabs}
+            <span className="strip-gap" />
+            {toggle}
+          </>
+        ) : (
+          <>
+            {toggle}
+            {tabs}
+          </>
+        )}
       </div>
-      {toggle}
+      {rightOpen && <RightPanel tab={rightTab} />}
     </>
   );
 }
 
-function TabButton({ tab, active, named }: { tab: (typeof TABS)[number]; active: boolean; named: boolean }) {
-  const Icon = tab.icon;
-  return (
-    <button
-      type="button"
-      className="tab"
-      aria-current={active ? "true" : undefined}
-      aria-label={named && active ? undefined : tab.label}
-      title={tab.label}
-      onClick={() => openRight(tab.id)}
-    >
-      <Icon size={16} aria-hidden="true" />
-      {named && active && <span>{tab.label}</span>}
-    </button>
-  );
-}
-
-/** The right sidebar's body: a column of tab icons when collapsed, else the active tab. */
-export function RightBody() {
-  const { rightOpen, rightTab } = usePrefs();
-  if (!rightOpen) {
-    return (
-      <div className="tabs-col">
-        {TABS.map((tab) => (
-          <TabButton key={tab.id} tab={tab} active={false} named={false} />
-        ))}
-      </div>
-    );
-  }
-  return <RightPanel tab={rightTab} />;
-}
-
 function RightPanel({ tab }: { tab: RightTab }) {
   const { view } = useWorkspace();
-  if (view === null) {
-    return <p className="panel muted">Open a chat to see its config, context and tools.</p>;
-  }
+  if (view === null) return <p className="panel muted">No chat open.</p>;
   return (
     <div className="panel" role="region" aria-label={TABS.find((t) => t.id === tab)?.label}>
       {tab === "config" && <ConfigTab view={view} />}
@@ -91,7 +93,7 @@ function RightPanel({ tab }: { tab: RightTab }) {
 
 /** A loading line, or an error with a Retry, for a call the panel depends on. */
 function Pending({ what, state, retry }: { what: string; state: Loadable<unknown>; retry?: () => void }) {
-  if (state.status === "loading") return <p className="muted">Loading {what}…</p>;
+  if (state.status === "loading") return <p className="muted">Loading…</p>;
   if (state.status !== "error") return null;
   return (
     <div>
@@ -122,20 +124,20 @@ function ConfigTab({ view }: { view: ChatView }) {
       )}
       <Pending what="the model list" state={models} retry={reloadModels} />
       {current && <ModelFacts model={current} />}
-      <h2>Session</h2>
-      {view.session === null ? (
-        <p className="muted">Created with your first message.</p>
-      ) : (
-        <dl className="facts stacked">
-          <div>
-            <dt>Title</dt>
-            <dd>{view.session.title}</dd>
-          </div>
-          <div>
-            <dt>Created</dt>
-            <dd>{formatDateTime(view.session.created_at)}</dd>
-          </div>
-        </dl>
+      {view.session !== null && (
+        <>
+          <h2>Session</h2>
+          <dl className="facts stacked">
+            <div>
+              <dt>Title</dt>
+              <dd>{view.session.title}</dd>
+            </div>
+            <div>
+              <dt>Created</dt>
+              <dd>{formatDateTime(view.session.created_at)}</dd>
+            </div>
+          </dl>
+        </>
       )}
     </>
   );
@@ -173,6 +175,7 @@ function ModelInput({ view, models }: { view: ChatView; models: ModelSummary[] }
         autoComplete="off"
         spellCheck={false}
       />
+      {/* Only models that can call tools. */}
       <datalist id="tool-models">
         {models
           .filter((m) => m.supports_tools)
@@ -182,7 +185,7 @@ function ModelInput({ view, models }: { view: ChatView; models: ModelSummary[] }
             </option>
           ))}
       </datalist>
-      <p className="muted">Models that can call tools. A change applies from the next model call.</p>
+      <p className="muted small">Applies from the next call.</p>
     </>
   );
 }
@@ -199,12 +202,10 @@ function ModelFacts({ model }: { model: ModelSummary }) {
         <dd>{formatTokens(model.context_length)} tokens</dd>
       </div>
       <div>
-        <dt>Input, per million tokens</dt>
-        <dd>{formatPrice(model.prices.prompt)}</dd>
-      </div>
-      <div>
-        <dt>Output, per million tokens</dt>
-        <dd>{formatPrice(model.prices.completion)}</dd>
+        <dt>Input / output, per 1M tokens</dt>
+        <dd>
+          {formatPrice(model.prices.prompt)} / {formatPrice(model.prices.completion)}
+        </dd>
       </div>
     </dl>
   );
@@ -212,14 +213,41 @@ function ModelFacts({ model }: { model: ModelSummary }) {
 
 function ContextTab({ view }: { view: ChatView }) {
   const { context, models } = useWorkspace();
-  if (view.session === null) return <p className="muted">Context starts after the first message.</p>;
+  if (view.session === null) return <p className="muted">Starts with the first message.</p>;
   if (context.status !== "ready") return <Pending what="the context" state={context} />;
   return (
-    <ContextBreakdown context={context.data} models={models.status === "ready" ? models.data : null} />
+    <>
+      <Totals context={context.data} />
+      <Window context={context.data} models={models.status === "ready" ? models.data : null} />
+      <Calls context={context.data} />
+    </>
   );
 }
 
-function ContextBreakdown({ context, models }: { context: SessionContext; models: ModelSummary[] | null }) {
+/** "62%": the share of `prompt` tokens read from the cache, or null when it isn't known. */
+function cacheShare(cached: number | null, prompt: number | null): string | null {
+  if (cached === null || prompt === null || prompt === 0) return null;
+  return `${Math.round((cached / prompt) * 100)}%`;
+}
+
+function Totals({ context }: { context: SessionContext }) {
+  const { spend } = context;
+  const cached = cacheShare(spend.cached_tokens, spend.prompt_tokens);
+  return (
+    <>
+      <h2>Session</h2>
+      <p className="total-cost">{formatUsd(spend.total)}</p>
+      <p className="muted small">
+        {spend.model_calls} {spend.model_calls === 1 ? "call" : "calls"} · {compactTokens(spend.prompt_tokens)} in ·{" "}
+        {compactTokens(spend.completion_tokens)} out
+        {cached !== null && ` · ${cached} cached`}
+        {spend.unpriced_calls > 0 && ` · ${spend.unpriced_calls} unpriced`}
+      </p>
+    </>
+  );
+}
+
+function Window({ context, models }: { context: SessionContext; models: ModelSummary[] | null }) {
   const usage = contextUsage(context, models);
   const rows: { key: string; label: string; tokens: number }[] = [
     { key: "system", label: "System prompt", tokens: context.system_prompt_tokens },
@@ -227,10 +255,9 @@ function ContextBreakdown({ context, models }: { context: SessionContext; models
     { key: "messages", label: "Messages", tokens: context.message_tokens },
     { key: "reserve", label: "Output reserve", tokens: context.output_reserve_tokens },
   ];
-  const { spend } = context;
   return (
     <>
-      <h2>Context</h2>
+      <h2>Context window</h2>
       <p>
         <strong>{usageLabel(usage)} used</strong>
         {usage.length !== null && (
@@ -240,9 +267,7 @@ function ContextBreakdown({ context, models }: { context: SessionContext; models
           </span>
         )}
       </p>
-      {usage.length === null ? (
-        <p className="muted">This model isn't in the catalog, so its window size is unknown.</p>
-      ) : (
+      {usage.length !== null && (
         <div
           className="meter"
           role="img"
@@ -281,31 +306,6 @@ function ContextBreakdown({ context, models }: { context: SessionContext; models
           )}
         </tbody>
       </table>
-      <p className="muted small">
-        The system prompt, tool definitions and output reserve are estimates (characters ÷ 4). The
-        model sees at most about {compactTokens(context.message_budget_tokens)} tokens of conversation:
-        older turns drop out.
-      </p>
-      <h2>Spend</h2>
-      <dl className="facts stacked">
-        <div>
-          <dt>This session</dt>
-          <dd className="strong">{formatUsd(spend.total)}</dd>
-        </div>
-        <div>
-          <dt>Model calls</dt>
-          <dd>
-            {spend.model_calls}
-            {spend.unpriced_calls > 0 && ` (${spend.unpriced_calls} without a reported cost)`}
-          </dd>
-        </div>
-        <div>
-          <dt>Tokens</dt>
-          <dd>
-            {spend.prompt_tokens.toLocaleString()} in, {spend.completion_tokens.toLocaleString()} out
-          </dd>
-        </div>
-      </dl>
     </>
   );
 }
@@ -314,6 +314,56 @@ function share(tokens: number, length: number | null): string {
   if (length === null || length === 0) return "";
   const percent = (tokens / length) * 100;
   return percent > 0 && percent < 0.1 ? "<0.1%" : `${percent.toFixed(1)}%`;
+}
+
+/** Every model call of the session, newest first. */
+function Calls({ context }: { context: SessionContext }) {
+  const { calls, spend } = context;
+  if (calls.length === 0) return null;
+  return (
+    <>
+      <h2>Calls</h2>
+      <ol className="calls">
+        {calls.map((call) => (
+          <CallRow key={call.id} call={call} />
+        ))}
+      </ol>
+      {calls.length < spend.model_calls && (
+        <p className="muted small">
+          Latest {calls.length} of {spend.model_calls}.
+        </p>
+      )}
+    </>
+  );
+}
+
+function CallRow({ call }: { call: ModelCall }) {
+  const cached = cacheShare(call.cached_tokens, call.prompt_tokens);
+  const model = call.model.slice(call.model.indexOf("/") + 1);
+  return (
+    <li>
+      <div className="call-line">
+        <span className="call-what">{call.tools.length === 0 ? "Reply" : call.tools.join(", ")}</span>
+        <span className="num" title={call.cost === null ? "Cost not reported" : undefined}>
+          {call.cost === null ? "–" : formatUsd(call.cost)}
+        </span>
+      </div>
+      <div className="call-line muted small">
+        <span className="call-model" title={call.model}>
+          {model}
+        </span>
+        <span className="num">
+          {call.prompt_tokens !== null && `${compactTokens(call.prompt_tokens)} in · `}
+          {call.completion_tokens !== null && `${compactTokens(call.completion_tokens)} out`}
+          {cached !== null && ` · ${cached} cached`}
+          {" · "}
+          <time dateTime={call.created_at} title={formatDateTime(call.created_at)}>
+            {timeAgo(call.created_at)}
+          </time>
+        </span>
+      </div>
+    </li>
+  );
 }
 
 function ToolsTab({ view }: { view: ChatView }) {
@@ -328,8 +378,6 @@ function ToolsTab({ view }: { view: ChatView }) {
   };
   return (
     <>
-      <h2>Tools</h2>
-      <p className="muted">A tool that is off isn't offered to the model.</p>
       {view.configError && (
         <p role="alert" className="error">
           {view.configError}
@@ -338,10 +386,7 @@ function ToolsTab({ view }: { view: ChatView }) {
       <ul className="tool-list">
         {tools.data.map((tool) => (
           <li key={tool.name}>
-            <ToolSwitch
-              checked={!disabled.has(tool.name)}
-              onChange={(on) => toggle(tool.name, on)}
-            >
+            <ToolSwitch checked={!disabled.has(tool.name)} onChange={(on) => toggle(tool.name, on)}>
               <code>{tool.name}</code>
               <span className="tag">{tool.writes ? "writes" : "reads"}</span>
             </ToolSwitch>
@@ -364,12 +409,7 @@ function ToolSwitch({
 }) {
   return (
     <label className="switch">
-      <input
-        type="checkbox"
-        role="switch"
-        checked={checked}
-        onChange={(event) => onChange(event.target.checked)}
-      />
+      <input type="checkbox" role="switch" checked={checked} onChange={(event) => onChange(event.target.checked)} />
       <span className="track" aria-hidden="true" />
       <span className="switch-label">{children}</span>
     </label>

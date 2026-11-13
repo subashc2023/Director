@@ -7,7 +7,7 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
-  UserRound,
+  Settings,
 } from "lucide-react";
 import { useRef, useState } from "react";
 import { Link, NavLink, useLocation, useNavigate } from "react-router";
@@ -28,82 +28,52 @@ const TABS: { id: LeftTab; label: string; to: string; icon: typeof MessagesSquar
   { id: "projects", label: "Projects", to: "/projects", icon: FolderKanban },
 ];
 
-function tabForPath(pathname: string): LeftTab | null {
-  return TABS.find((tab) => pathname === tab.to || pathname.startsWith(`${tab.to}/`))?.id ?? null;
+function tabForPath(pathname: string): LeftTab {
+  return TABS.find((tab) => pathname === tab.to || pathname.startsWith(`${tab.to}/`))?.id ?? "chat";
 }
 
-/** The tab the left sidebar shows: the route's, or on /settings and /account, the last one. */
-function useShownTab(): LeftTab {
-  const { pathname } = useLocation();
-  const active = tabForPath(pathname);
-  const [last, setLast] = useState<LeftTab>(active ?? "chat");
-  if (active !== null && active !== last) setLast(active);
-  return active ?? last;
-}
-
-/** The top-left corner: the expand button, or when open a collapse button and the tabs in a row. */
-export function LeftHeader() {
+/**
+ * The left sidebar: a strip of square tabs (a column when collapsed, a row under the top bar
+ * when expanded) led by the toggle, so the toggle stays under the pointer either way. Expanded,
+ * the current tab's list fills the rest.
+ */
+export function LeftSidebar({ projects }: { projects: Settled<Project[]> }) {
   const { leftOpen } = usePrefs();
-  const toggle = (
-    <button
-      type="button"
-      className="icon-btn"
-      aria-label={leftOpen ? "Collapse the navigation" : "Expand the navigation"}
-      aria-expanded={leftOpen}
-      aria-controls="left-sidebar"
-      onClick={() =>
-        setPrefs({ leftOpen: !leftOpen, ...(isNarrow() && !leftOpen ? { rightOpen: false } : {}) })
-      }
-    >
-      {leftOpen ? <PanelLeftClose size={18} aria-hidden="true" /> : <PanelLeftOpen size={18} aria-hidden="true" />}
-    </button>
-  );
-  if (!leftOpen) return toggle;
+  const { pathname } = useLocation();
+  const tab = tabForPath(pathname);
   return (
     <>
-      {toggle}
-      <nav className="tabs-row" aria-label="Sections">
-        <TabLinks named />
+      <nav className="strip" aria-label="Sections">
+        <button
+          type="button"
+          className="square"
+          aria-label={leftOpen ? "Collapse the navigation" : "Expand the navigation"}
+          title={leftOpen ? "Collapse" : "Expand"}
+          aria-expanded={leftOpen}
+          aria-controls="left-sidebar"
+          onClick={() =>
+            setPrefs({ leftOpen: !leftOpen, ...(isNarrow() && !leftOpen ? { rightOpen: false } : {}) })
+          }
+        >
+          {leftOpen ? <PanelLeftClose size={22} aria-hidden="true" /> : <PanelLeftOpen size={22} aria-hidden="true" />}
+        </button>
+        {TABS.map((item) => {
+          const Icon = item.icon;
+          return (
+            <NavLink key={item.id} to={item.to} className="square" aria-label={item.label} title={item.label}>
+              <Icon size={22} aria-hidden="true" />
+            </NavLink>
+          );
+        })}
       </nav>
+      {leftOpen && (
+        <div className="panel">
+          {tab === "chat" && <ChatList />}
+          {tab === "usage" && <UsageLinks />}
+          {tab === "projects" && <ProjectList projects={projects} />}
+        </div>
+      )}
     </>
-  );
-}
-
-function TabLinks({ named }: { named: boolean }) {
-  return TABS.map((tab) => {
-    const Icon = tab.icon;
-    return (
-      <NavLink
-        key={tab.id}
-        to={tab.to}
-        className="tab"
-        title={tab.label}
-        aria-label={named ? undefined : tab.label}
-      >
-        <Icon size={16} aria-hidden="true" />
-        {named && <span>{tab.label}</span>}
-      </NavLink>
-    );
-  });
-}
-
-/** The left sidebar's body: a column of tab icons when collapsed, else the shown tab's list. */
-export function LeftBody({ projects }: { projects: Settled<Project[]> }) {
-  const { leftOpen } = usePrefs();
-  const tab = useShownTab();
-  if (!leftOpen) {
-    return (
-      <nav className="tabs-col" aria-label="Sections">
-        <TabLinks named={false} />
-      </nav>
-    );
-  }
-  return (
-    <div className="panel">
-      {tab === "chat" && <ChatList />}
-      {tab === "usage" && <UsageLinks />}
-      {tab === "projects" && <ProjectList projects={projects} />}
-    </div>
   );
 }
 
@@ -115,7 +85,7 @@ function ChatList() {
         <Plus size={16} aria-hidden="true" />
         New chat
       </Link>
-      {sessions.status === "loading" && <p className="muted">Loading chats…</p>}
+      {sessions.status === "loading" && <p className="muted">Loading…</p>}
       {sessions.status === "error" && (
         <div>
           <p role="alert" className="error">
@@ -205,7 +175,7 @@ function initials(name: string): string {
 const MENU_ID = "user-menu";
 
 /** The bottom-left corner: your circle (and name when open), which opens the user menu. */
-export function UserCorner({ user }: { user: User }) {
+export function UserCorner({ user, onSettings }: { user: User; onSettings: () => void }) {
   const { leftOpen } = usePrefs();
   const navigate = useNavigate();
   const menu = useRef<HTMLDivElement>(null);
@@ -245,10 +215,16 @@ export function UserCorner({ user }: { user: User }) {
         )}
       </button>
       <div id={MENU_ID} popover="auto" ref={menu} className="menu" aria-label="Account menu">
-        <Link to="/account" onClick={() => menu.current?.hidePopover()}>
-          <UserRound size={16} aria-hidden="true" />
-          Account
-        </Link>
+        <button
+          type="button"
+          onClick={() => {
+            menu.current?.hidePopover();
+            onSettings();
+          }}
+        >
+          <Settings size={16} aria-hidden="true" />
+          Settings
+        </button>
         <button type="button" onClick={() => void signOut()}>
           <LogOut size={16} aria-hidden="true" />
           Sign out

@@ -1,4 +1,13 @@
 import { useSyncExternalStore } from "react";
+import {
+  ACCENTS,
+  DEFAULT_ACCENT,
+  DEFAULT_DARK,
+  DEFAULT_LIGHT,
+  PALETTES,
+  themeTokens,
+  type ThemeMode,
+} from "./themes";
 
 /**
  * Per-device preferences, kept in localStorage: the theme, the chat width, which sidebars are
@@ -6,12 +15,17 @@ import { useSyncExternalStore } from "react";
  * and write is guarded and falls back to the defaults.
  */
 
-export type Theme = "system" | "light" | "dark";
+/** Light, dark, or whichever the device prefers. */
+export type Theme = "system" | ThemeMode;
 export const RIGHT_TABS = ["config", "context", "tools"] as const;
 export type RightTab = (typeof RIGHT_TABS)[number];
 
 export interface Prefs {
   theme: Theme;
+  /** Ids from themes.ts: the palette for each mode, and the accent both use. */
+  lightPalette: string;
+  darkPalette: string;
+  accent: string;
   /** In rem. */
   chatWidth: number;
   leftOpen: boolean;
@@ -23,6 +37,9 @@ export const CHAT_WIDTH = { min: 36, max: 96, step: 4 } as const;
 
 const DEFAULTS: Prefs = {
   theme: "system",
+  lightPalette: DEFAULT_LIGHT,
+  darkPalette: DEFAULT_DARK,
+  accent: DEFAULT_ACCENT,
   chatWidth: 48,
   leftOpen: true,
   rightOpen: false,
@@ -32,6 +49,7 @@ const DEFAULTS: Prefs = {
 const STORAGE_KEY = "director.prefs";
 /** Below this the sidebars overlay the page, so they start collapsed. Mirrors app.css. */
 const NARROW = "(max-width: 719.98px)";
+const PREFERS_DARK = "(prefers-color-scheme: dark)";
 
 export function isNarrow(): boolean {
   return typeof window !== "undefined" && window.matchMedia(NARROW).matches;
@@ -45,6 +63,14 @@ function isRightTab(value: unknown): value is RightTab {
   return RIGHT_TABS.some((tab) => tab === value);
 }
 
+function isPalette(mode: ThemeMode, value: unknown): value is string {
+  return PALETTES.some((palette) => palette.mode === mode && palette.id === value);
+}
+
+function isAccent(value: unknown): value is string {
+  return ACCENTS.some((accent) => accent.id === value);
+}
+
 /** Each field of whatever storage held, or its default when absent or of the wrong type. */
 function parse(text: string | null): Prefs {
   let raw: unknown = null;
@@ -54,9 +80,12 @@ function parse(text: string | null): Prefs {
     // Corrupt JSON: use the defaults.
   }
   const stored: Record<string, unknown> = typeof raw === "object" && raw !== null ? { ...raw } : {};
-  const { theme, chatWidth, leftOpen, rightOpen, rightTab } = stored;
+  const { theme, lightPalette, darkPalette, accent, chatWidth, leftOpen, rightOpen, rightTab } = stored;
   return {
     theme: isTheme(theme) ? theme : DEFAULTS.theme,
+    lightPalette: isPalette("light", lightPalette) ? lightPalette : DEFAULTS.lightPalette,
+    darkPalette: isPalette("dark", darkPalette) ? darkPalette : DEFAULTS.darkPalette,
+    accent: isAccent(accent) ? accent : DEFAULTS.accent,
     chatWidth:
       typeof chatWidth === "number" && chatWidth >= CHAT_WIDTH.min && chatWidth <= CHAT_WIDTH.max
         ? chatWidth
@@ -92,17 +121,39 @@ function narrowed(prefs: Prefs): Prefs {
   return isNarrow() ? { ...prefs, leftOpen: false, rightOpen: false } : prefs;
 }
 
-/** Puts the theme and the chat width on <html>, where app.css reads them. */
+/** The mode the page shows: the chosen one, or on "system" the device's. */
+export function shownMode(theme: Theme): ThemeMode {
+  if (theme !== "system") return theme;
+  return window.matchMedia(PREFERS_DARK).matches ? "dark" : "light";
+}
+
+/**
+ * Puts the theme's colour tokens and the chat width on <html>, where app.css reads them. (Set
+ * through the CSSOM, which the Content-Security-Policy allows, unlike a style attribute.) Until
+ * this runs, app.css falls back to the browser's own Canvas colours.
+ */
 function apply(prefs: Prefs) {
+  const mode = shownMode(prefs.theme);
+  const id = mode === "light" ? prefs.lightPalette : prefs.darkPalette;
+  // parse() only keeps ids that exist, and the defaults exist.
+  const palette = PALETTES.find((p) => p.mode === mode && p.id === id);
+  const accent = ACCENTS.find((a) => a.id === prefs.accent);
+  if (palette === undefined || accent === undefined) throw new Error(`Unknown theme ${mode}/${id}/${prefs.accent}`);
   const root = document.documentElement;
-  if (prefs.theme === "system") root.removeAttribute("data-theme");
-  else root.setAttribute("data-theme", prefs.theme);
+  root.style.colorScheme = mode;
+  for (const [name, value] of Object.entries(themeTokens(palette, accent))) {
+    root.style.setProperty(`--${name}`, value);
+  }
   root.style.setProperty("--chat-width", `${prefs.chatWidth}rem`);
 }
 
 // Runs when the app's first module loads, before React renders, so the right theme is in place
 // for the first paint. (The build's prerender has no document.)
-if (typeof document !== "undefined") apply(current);
+if (typeof document !== "undefined") {
+  apply(current);
+  // On "system", follow the device when it switches between light and dark.
+  window.matchMedia(PREFERS_DARK).addEventListener("change", () => apply(current));
+}
 
 export function setPrefs(patch: Partial<Prefs>) {
   current = { ...current, ...patch };

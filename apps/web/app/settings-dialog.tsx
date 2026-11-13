@@ -1,0 +1,408 @@
+import { Palette as PaletteIcon, UserRound, X } from "lucide-react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useNavigate, useRevalidator } from "react-router";
+import { api, json } from "./api";
+import { PASSWORD } from "./auth";
+import type { ChangePassword } from "./bindings/ChangePassword";
+import type { Login } from "./bindings/Login";
+import type { UpdateProfile } from "./bindings/UpdateProfile";
+import type { User } from "./bindings/User";
+import { errorText } from "./load";
+import { CHAT_WIDTH, setPrefs, shownMode, usePrefs, type Theme } from "./prefs";
+import { ACCENTS, PALETTES, type Palette, type ThemeMode } from "./themes";
+import { formatDateTime } from "./usage";
+import { useLoad } from "./workspace";
+
+export type SettingsTab = "account" | "appearance";
+
+const TABS: { id: SettingsTab; label: string; icon: typeof UserRound }[] = [
+  { id: "account", label: "Account", icon: UserRound },
+  { id: "appearance", label: "Appearance", icon: PaletteIcon },
+];
+
+/**
+ * Settings, as a modal over whatever page is open: a native <dialog> shown with showModal(), so
+ * focus stays inside, Esc closes it and the page behind is inert. Open while `tab` isn't null.
+ */
+export function SettingsDialog({
+  user,
+  tab,
+  onTab,
+  onClose,
+}: {
+  user: User;
+  tab: SettingsTab | null;
+  onTab: (tab: SettingsTab) => void;
+  onClose: () => void;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  // Where the last press began: a press that starts on the backdrop and ends there closes the
+  // dialog, but a text selection dragged out of a field doesn't.
+  const pressedBackdrop = useRef(false);
+
+  useEffect(() => {
+    const element = dialog.current;
+    if (element === null) return;
+    if (tab !== null && !element.open) element.showModal();
+    if (tab === null && element.open) element.close();
+  }, [tab]);
+
+  return (
+    <dialog
+      ref={dialog}
+      className="settings"
+      aria-labelledby="settings-title"
+      onClose={onClose}
+      onPointerDown={(event) => {
+        pressedBackdrop.current = event.target === event.currentTarget;
+      }}
+      onClick={(event) => {
+        if (pressedBackdrop.current && event.target === event.currentTarget) event.currentTarget.close();
+      }}
+    >
+      {tab !== null && (
+        <div className="settings-frame">
+          <header className="settings-head">
+            <h2 id="settings-title">Settings</h2>
+            <button type="button" className="icon-btn" aria-label="Close" onClick={() => dialog.current?.close()}>
+              <X size={18} aria-hidden="true" />
+            </button>
+          </header>
+          <nav className="settings-nav" aria-label="Settings sections">
+            {TABS.map((item) => {
+              const Icon = item.icon;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  aria-current={item.id === tab ? "page" : undefined}
+                  onClick={() => onTab(item.id)}
+                >
+                  <Icon size={16} aria-hidden="true" />
+                  {item.label}
+                </button>
+              );
+            })}
+          </nav>
+          <div className="settings-panel">
+            {tab === "account" ? <AccountSettings user={user} /> : <AppearanceSettings />}
+          </div>
+        </div>
+      )}
+    </dialog>
+  );
+}
+
+/** A form's pending flag, its last error, and whether its last submit worked. */
+function useSubmit(run: (form: HTMLFormElement) => Promise<string | null>) {
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [done, setDone] = useState(false);
+  async function onSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    setPending(true);
+    setError(null);
+    setDone(false);
+    try {
+      const refused = await run(form);
+      setError(refused);
+      setDone(refused === null);
+    } catch (cause) {
+      setError(errorText(cause));
+    } finally {
+      setPending(false);
+    }
+  }
+  return { pending, error, done, onSubmit };
+}
+
+function value(form: HTMLFormElement, name: string): string {
+  const field = form.elements.namedItem(name);
+  return field instanceof HTMLInputElement ? field.value : "";
+}
+
+function AccountSettings({ user }: { user: User }) {
+  return (
+    <>
+      <section>
+        <h3>Profile</h3>
+        <ProfileForm user={user} />
+      </section>
+      <section>
+        <h3>Password</h3>
+        <PasswordForm />
+      </section>
+      <section>
+        <h3>Sign-ins</h3>
+        <Logins />
+      </section>
+    </>
+  );
+}
+
+function ProfileForm({ user }: { user: User }) {
+  const { revalidate } = useRevalidator();
+  const { pending, error, done, onSubmit } = useSubmit(async (form) => {
+    const input: UpdateProfile = { name: value(form, "name") };
+    await api<User>("/me", json("PATCH", input));
+    // The shell's loader holds the name the user menu shows.
+    await revalidate();
+    return null;
+  });
+  return (
+    <form className="stack" onSubmit={(event) => void onSubmit(event)}>
+      <label>
+        Name
+        <input name="name" defaultValue={user.name} autoComplete="name" required />
+      </label>
+      <label>
+        Email
+        <input value={user.email} readOnly />
+      </label>
+      <div className="row">
+        <button type="submit" disabled={pending}>
+          Save
+        </button>
+        {done && <span role="status">Saved.</span>}
+      </div>
+      {error && (
+        <p role="alert" className="error">
+          {error}
+        </p>
+      )}
+    </form>
+  );
+}
+
+function PasswordForm() {
+  const { pending, error, done, onSubmit } = useSubmit(async (form) => {
+    const next = value(form, "new_password");
+    if (next !== value(form, "confirm")) return "The two new passwords differ.";
+    const input: ChangePassword = { current_password: value(form, "current_password"), new_password: next };
+    await api<void>("/me/password", json("POST", input));
+    form.reset();
+    return null;
+  });
+  return (
+    <form className="stack" onSubmit={(event) => void onSubmit(event)}>
+      <label>
+        Current password
+        <input name="current_password" type="password" autoComplete="current-password" required />
+      </label>
+      <label>
+        New password
+        <input
+          name="new_password"
+          type="password"
+          autoComplete="new-password"
+          required
+          minLength={PASSWORD.min}
+          maxLength={PASSWORD.max}
+        />
+      </label>
+      <label>
+        Confirm new password
+        <input
+          name="confirm"
+          type="password"
+          autoComplete="new-password"
+          required
+          minLength={PASSWORD.min}
+          maxLength={PASSWORD.max}
+        />
+      </label>
+      <div className="row">
+        <button type="submit" disabled={pending}>
+          Change password
+        </button>
+        {done && <span role="status">Changed. Other browsers are signed out.</span>}
+      </div>
+      {error && (
+        <p role="alert" className="error">
+          {error}
+        </p>
+      )}
+    </form>
+  );
+}
+
+function Logins() {
+  const [logins, reload] = useLoad<Login[]>("/me/logins");
+  if (logins.status === "loading") return <p className="muted">Loading…</p>;
+  if (logins.status === "error") {
+    return (
+      <div>
+        <p role="alert" className="error">
+          Couldn't load sign-ins: {logins.message}
+        </p>
+        <button type="button" onClick={reload}>
+          Retry
+        </button>
+      </div>
+    );
+  }
+  return (
+    <div className="table-scroll">
+      <table>
+        <thead>
+          <tr>
+            <th>Device</th>
+            <th>Last used</th>
+            <th>
+              <span className="visually-hidden">Sign out</span>
+            </th>
+          </tr>
+        </thead>
+        <tbody>
+          {logins.data.map((login) => (
+            <LoginRow key={login.id} login={login} onSignedOut={reload} />
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+function LoginRow({ login, onSignedOut }: { login: Login; onSignedOut: () => void }) {
+  const navigate = useNavigate();
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  async function signOut() {
+    setPending(true);
+    setError(null);
+    try {
+      await api<void>(`/me/logins/${encodeURIComponent(login.id)}`, { method: "DELETE" });
+    } catch (cause) {
+      setError(errorText(cause));
+      setPending(false);
+      return;
+    }
+    // That was this browser's own login: nothing here is signed in any more.
+    if (login.current) void navigate("/signin");
+    else onSignedOut();
+  }
+  return (
+    <tr>
+      <td>
+        {login.user_agent ?? <span className="muted">Unknown device</span>}
+        {login.current && <span className="tag">this device</span>}
+        <div className="muted small">Signed in {formatDateTime(login.created_at)}</div>
+      </td>
+      <td>{formatDateTime(login.last_seen_at)}</td>
+      <td>
+        <button type="button" onClick={() => void signOut()} disabled={pending}>
+          Sign out
+        </button>
+        {error && (
+          <p role="alert" className="error">
+            {error}
+          </p>
+        )}
+      </td>
+    </tr>
+  );
+}
+
+const MODES: { id: Theme; label: string }[] = [
+  { id: "system", label: "System" },
+  { id: "light", label: "Light" },
+  { id: "dark", label: "Dark" },
+];
+
+/** Settings of this device, not of the account: they live in the browser and apply at once. */
+function AppearanceSettings() {
+  const prefs = usePrefs();
+  const mode = shownMode(prefs.theme);
+  const accent = ACCENTS.find((a) => a.id === prefs.accent);
+  return (
+    <>
+      <p className="muted small">Saved on this device.</p>
+      <fieldset className="setting">
+        <legend>Mode</legend>
+        <div className="segmented">
+          {MODES.map((option) => (
+            <label key={option.id}>
+              <input
+                type="radio"
+                name="theme"
+                checked={prefs.theme === option.id}
+                onChange={() => setPrefs({ theme: option.id })}
+              />
+              {option.label}
+            </label>
+          ))}
+        </div>
+      </fieldset>
+      <PalettePicker mode="dark" selected={prefs.darkPalette} accentFill={accent?.dark} />
+      <PalettePicker mode="light" selected={prefs.lightPalette} accentFill={accent?.light} />
+      <fieldset className="setting">
+        <legend>Accent</legend>
+        <div className="accents">
+          {ACCENTS.map((option) => (
+            <label key={option.id} title={option.label}>
+              <input
+                type="radio"
+                name="accent"
+                checked={prefs.accent === option.id}
+                onChange={() => setPrefs({ accent: option.id })}
+              />
+              <span className="accent-dot" style={{ background: mode === "light" ? option.light : option.dark }} />
+              {option.label}
+            </label>
+          ))}
+        </div>
+      </fieldset>
+      <div className="setting">
+        <label htmlFor="chat-width">Chat width</label>
+        <div className="range-row">
+          <input
+            id="chat-width"
+            type="range"
+            min={CHAT_WIDTH.min}
+            max={CHAT_WIDTH.max}
+            step={CHAT_WIDTH.step}
+            value={prefs.chatWidth}
+            onChange={(event) => setPrefs({ chatWidth: event.target.valueAsNumber })}
+          />
+          <output htmlFor="chat-width">{prefs.chatWidth} rem</output>
+        </div>
+      </div>
+    </>
+  );
+}
+
+function PalettePicker({ mode, selected, accentFill }: { mode: ThemeMode; selected: string; accentFill?: string }) {
+  return (
+    <fieldset className="setting">
+      <legend>{mode === "dark" ? "Dark palette" : "Light palette"}</legend>
+      <div className="palettes">
+        {PALETTES.filter((palette) => palette.mode === mode).map((palette) => (
+          <label key={palette.id}>
+            <input
+              type="radio"
+              name={`${mode}-palette`}
+              checked={selected === palette.id}
+              onChange={() => setPrefs(mode === "dark" ? { darkPalette: palette.id } : { lightPalette: palette.id })}
+            />
+            <PalettePreview palette={palette} accentFill={accentFill} />
+            {palette.label}
+          </label>
+        ))}
+      </div>
+    </fieldset>
+  );
+}
+
+/** A thumbnail of the frame in `palette`: a bar, the page, a line of text and the accent. */
+function PalettePreview({ palette, accentFill }: { palette: Palette; accentFill?: string }) {
+  const { colors } = palette;
+  return (
+    <span className="preview" aria-hidden="true" style={{ background: colors.bg, borderColor: colors["line-strong"] }}>
+      <span className="preview-bar" style={{ background: colors.surface, borderColor: colors.line }} />
+      <span className="preview-text" style={{ background: colors.fg }} />
+      <span className="preview-text short" style={{ background: colors["fg-muted"] }} />
+      <span className="preview-dot" style={{ background: accentFill }} />
+    </span>
+  );
+}

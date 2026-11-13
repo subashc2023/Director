@@ -30,7 +30,7 @@ const LOADING = { status: "loading" } as const;
  * function is called. Each answer replaces the last; a reload keeps showing the old one until
  * the new one arrives, so a refresh doesn't flash. `path` null makes no call.
  */
-function useLoad<T>(path: string | null, key = ""): [Loadable<T>, () => void] {
+export function useLoad<T>(path: string | null, key = ""): [Loadable<T>, () => void] {
   const [result, setResult] = useState<{ path: string; value: Loadable<T> } | null>(null);
   const [tick, setTick] = useState(0);
   useEffect(() => {
@@ -66,6 +66,8 @@ export interface ChatView {
   model: string | null;
   disabledTools: string[];
   running: boolean;
+  /** The newest transcript entry's id (0 for none): the context refetches when it changes. */
+  lastEntryId: number;
   /** Why the last config change was refused, if it was. */
   configError: string | null;
   setModel: (id: string) => void;
@@ -109,12 +111,13 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const [catalog, reloadModels] = useLoad<ModelCatalog>("/openrouter/models");
   const [tools, reloadTools] = useLoad<ToolInfo[]>("/tools");
 
-  // Refetched when the chat changes, when a turn starts or ends, and when the tab is opened.
+  // Refetched when the chat changes, when an entry arrives, when a turn starts or ends, and when
+  // the tab is opened.
   const sessionId = view?.session?.id ?? null;
   const watching = prefs.rightOpen && prefs.rightTab === "context";
   const [context] = useLoad<SessionContext>(
     sessionId === null ? null : `/sessions/${sessionId}/context`,
-    `${view?.running ?? false}:${watching}`,
+    `${view?.running ?? false}:${view?.lastEntryId ?? 0}:${watching}`,
   );
 
   const models = useMemo<Loadable<ModelSummary[]>>(

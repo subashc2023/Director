@@ -1,64 +1,14 @@
 /*
- * Colours are tokens. The dark values appear twice, on purpose: once for "System" when the
- * device prefers dark, and once for an explicit Dark choice (html[data-theme="dark"], set from
- * Settings). Light has no second copy: it is the default and `data-theme="light"` only has to
- * stop the media query from applying.
+ * Colours are tokens only: themes.ts defines them per palette and accent, and prefs.ts puts the
+ * chosen set on <html>. This file holds no colour values (scripts/check-themes.mjs fails the
+ * build if it does), so a palette can't leave a rule half-themed. Until the tokens are applied,
+ * the page uses the browser's own Canvas colours.
  */
 :root {
   color-scheme: light dark;
-  --fg: #17202e;
-  --muted: #5b6575;
-  --bg: #f7f8fa;
-  --panel: #ffffff;
-  --line: #dde1e7;
-  --accent: #b97a0f;
-  --on-accent: #1a1204;
-  --error: #b42318;
-  --seg-system: #5b7fb5;
-  --seg-tools: #8a63b8;
-  --seg-messages: #3f9a78;
-  --seg-reserve: #9aa4b2;
-  --shadow: 0 8px 30px rgb(23 32 46 / 12%);
-  --bar: 3rem;
+  --bar: 4rem;
   --chat-width: 48rem;
   font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-}
-
-:root[data-theme="light"] {
-  color-scheme: light;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) {
-    --fg: #e8edf5;
-    --muted: #9aa4b2;
-    --bg: #11161f;
-    --panel: #18202c;
-    --line: #2a3442;
-    --accent: #f5b942;
-    --error: #ff8a80;
-    --seg-system: #7ea2d8;
-    --seg-tools: #b394dc;
-    --seg-messages: #5dc09c;
-    --seg-reserve: #6b7686;
-    --shadow: 0 8px 30px rgb(0 0 0 / 45%);
-  }
-}
-
-:root[data-theme="dark"] {
-  color-scheme: dark;
-  --fg: #e8edf5;
-  --muted: #9aa4b2;
-  --bg: #11161f;
-  --panel: #18202c;
-  --line: #2a3442;
-  --accent: #f5b942;
-  --error: #ff8a80;
-  --seg-system: #7ea2d8;
-  --seg-tools: #b394dc;
-  --seg-messages: #5dc09c;
-  --seg-reserve: #6b7686;
-  --shadow: 0 8px 30px rgb(0 0 0 / 45%);
 }
 
 * {
@@ -67,8 +17,9 @@
 
 body {
   margin: 0;
-  color: var(--fg);
-  background: var(--bg);
+  color: var(--fg, CanvasText);
+  background: var(--bg, Canvas);
+  accent-color: var(--accent);
 }
 
 :focus-visible {
@@ -91,7 +42,20 @@ h3 {
   font-size: 1rem;
 }
 
-/* Controls */
+a {
+  color: inherit;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* Controls: a fill and a border that stand out from every surface they sit on. */
 
 input:is(:not([type]), [type="text"], [type="email"], [type="password"], [type="search"]),
 button,
@@ -99,10 +63,10 @@ button,
 textarea {
   font: inherit;
   padding: 6px 10px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--line-strong);
   border-radius: 6px;
   color: inherit;
-  background: var(--panel);
+  background: var(--control);
 }
 
 input:is(:not([type]), [type="text"], [type="email"], [type="password"], [type="search"]) {
@@ -110,14 +74,19 @@ input:is(:not([type]), [type="text"], [type="email"], [type="password"], [type="
 }
 
 input[readonly] {
-  color: var(--muted);
-  background: var(--bg);
+  color: var(--fg-muted);
+  background: var(--surface-2);
 }
 
 button,
 .button {
   cursor: pointer;
   text-decoration: none;
+}
+
+button:hover,
+.button:hover {
+  border-color: var(--fg-muted);
 }
 
 button:disabled {
@@ -136,6 +105,15 @@ textarea {
   display: block;
   width: 100%;
   resize: vertical;
+}
+
+kbd {
+  padding: 0 4px;
+  font: inherit;
+  font-size: 0.75rem;
+  border: 1px solid var(--line-strong);
+  border-radius: 4px;
+  background: var(--control);
 }
 
 .row {
@@ -162,7 +140,7 @@ label:has(> input:is(:not([type]), [type="text"], [type="email"], [type="passwor
 }
 
 .error {
-  color: var(--error);
+  color: var(--danger);
 }
 
 .status {
@@ -170,7 +148,7 @@ label:has(> input:is(:not([type]), [type="text"], [type="email"], [type="passwor
 }
 
 .muted {
-  color: var(--muted);
+  color: var(--fg-muted);
 }
 
 .small {
@@ -194,7 +172,7 @@ label:has(> input:is(:not([type]), [type="text"], [type="email"], [type="passwor
   padding: 24px;
   border: 1px solid var(--line);
   border-radius: 12px;
-  background: var(--panel);
+  background: var(--surface);
   box-shadow: var(--shadow);
 }
 
@@ -203,7 +181,7 @@ label:has(> input:is(:not([type]), [type="text"], [type="email"], [type="passwor
   font-size: 1.25rem;
 }
 
-/* The workspace: three rem bars on all four sides, and a corner square where two meet. */
+/* The workspace: four rem bars on all four sides, and a corner square where two meet. */
 
 .workspace {
   --left-w: var(--bar);
@@ -224,7 +202,7 @@ label:has(> input:is(:not([type]), [type="text"], [type="email"], [type="passwor
 }
 
 .workspace[data-right="open"] {
-  --right-w: 22rem;
+  --right-w: 24rem;
 }
 
 .corner,
@@ -233,14 +211,12 @@ label:has(> input:is(:not([type]), [type="text"], [type="email"], [type="passwor
 .side {
   min-width: 0;
   min-height: 0;
-  background: var(--panel);
+  background: var(--surface);
 }
 
 .corner {
   display: flex;
   align-items: center;
-  gap: 4px;
-  padding: 0 4px;
   overflow: hidden;
 }
 
@@ -258,6 +234,7 @@ label:has(> input:is(:not([type]), [type="text"], [type="email"], [type="passwor
 
 .bl {
   grid-area: bl;
+  padding: 0 calc((var(--bar) - 2.25rem) / 2 - 1px);
   border-right: 1px solid var(--line);
   border-top: 1px solid var(--line);
 }
@@ -268,10 +245,35 @@ label:has(> input:is(:not([type]), [type="text"], [type="email"], [type="passwor
   border-top: 1px solid var(--line);
 }
 
-/* A collapsed corner is a square holding one centred control. */
-.workspace[data-left="closed"] :is(.tl, .bl),
-.workspace[data-right="closed"] :is(.tr, .br) {
+/* The logo: a "D", which reads "Director" once the left sidebar opens. */
+.logo {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  height: 100%;
+  padding-left: calc((var(--bar) - 0.72em) / 2);
+  font-size: 1.6rem;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  color: var(--fg);
+  text-decoration: none;
+}
+
+.workspace[data-left="closed"] .logo {
   justify-content: center;
+  padding-left: 0;
+}
+
+.logo-d {
+  color: var(--accent);
+}
+
+.corner-title {
+  padding: 0 16px;
+  overflow: hidden;
+  font-weight: 600;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 .topbar {
@@ -279,7 +281,7 @@ label:has(> input:is(:not([type]), [type="text"], [type="email"], [type="passwor
   display: flex;
   align-items: center;
   margin: 0;
-  padding: 0 16px;
+  padding: 0 20px;
   overflow: hidden;
   font-size: 1rem;
   font-weight: 600;
@@ -303,7 +305,9 @@ label:has(> input:is(:not([type]), [type="text"], [type="email"], [type="passwor
 }
 
 .side {
-  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
 }
 
 .side.left {
@@ -339,8 +343,74 @@ main[data-fill] {
   overflow: hidden;
 }
 
-/* Under 720px an open sidebar covers the page instead of squeezing it. Mirrors NARROW in prefs.ts. */
+/*
+ * Each sidebar's tabs: square icons, a column while it is collapsed and a row of their own
+ * under the top bar while it is expanded. A square is the bar's width less its 1px border.
+ */
+.strip {
+  display: flex;
+  flex: none;
+}
+
+.workspace[data-left="closed"] .left .strip,
+.workspace[data-right="closed"] .right .strip {
+  flex-direction: column;
+}
+
+.workspace[data-left="open"] .left .strip,
+.workspace[data-right="open"] .right .strip {
+  border-bottom: 1px solid var(--line);
+}
+
+.strip-gap {
+  flex: 1;
+}
+
+.square {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: calc(var(--bar) - 1px);
+  height: calc(var(--bar) - 1px);
+  padding: 0;
+  color: var(--fg-muted);
+  text-decoration: none;
+  background: none;
+  border: 0;
+  border-radius: 0;
+  cursor: pointer;
+}
+
+.square:hover {
+  color: var(--fg);
+  background: var(--surface-2);
+}
+
+/* The active tab: filled, with an accent edge facing the page (or the bar, in a row). */
+.square:is(.active, [aria-current]) {
+  color: var(--fg);
+  background: var(--surface-2);
+}
+
+.left .square:is(.active, [aria-current]) {
+  box-shadow: inset -3px 0 0 var(--accent);
+}
+
+.right .square[aria-current] {
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+.workspace[data-left="open"] .left .square:is(.active, [aria-current]),
+.workspace[data-right="open"] .right .square[aria-current] {
+  box-shadow: inset 0 -3px 0 var(--accent);
+}
+
+/* Under 720px the bars are 3rem and an open sidebar covers the page instead of squeezing it. Mirrors NARROW in prefs.ts. */
 @media (max-width: 719.98px) {
+  :root {
+    --bar: 3rem;
+  }
+
   .workspace[data-left="open"] {
     --left-w: var(--bar);
   }
@@ -356,16 +426,21 @@ main[data-fill] {
   }
 
   .workspace[data-right="open"] :is(.tr, .side.right, .br) {
-    width: min(22rem, calc(100vw - var(--bar)));
+    width: min(24rem, calc(100vw - var(--bar)));
     justify-self: end;
     z-index: 5;
+  }
+
+  .logo {
+    font-size: 1.3rem;
   }
 
   main {
     padding: 16px;
   }
 
-  .working {
+  .working,
+  .keys {
     display: none;
   }
 }
@@ -382,81 +457,40 @@ main[data-fill] {
 
 /* Sidebar parts */
 
-.icon-btn,
-.tab,
-.settings-link {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  color: var(--muted);
-  text-decoration: none;
+.icon-btn {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: 2.25rem;
+  height: 2.25rem;
+  padding: 0;
+  color: var(--fg-muted);
   background: none;
   border: 0;
   border-radius: 6px;
   cursor: pointer;
 }
 
-.icon-btn {
-  flex: none;
-  width: 2.25rem;
-  height: 2.25rem;
-  padding: 0;
-}
-
-.tabs-row {
-  display: flex;
-  flex: 1;
-  gap: 2px;
-  min-width: 0;
-}
-
-.tabs-col {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 4px;
-  padding: 8px 0;
-}
-
-.tab {
-  min-width: 0;
-  padding: 6px 8px;
-  font-size: 0.85rem;
-  white-space: nowrap;
-}
-
-.tabs-col .tab {
-  width: 2.25rem;
-  height: 2.25rem;
-  padding: 0;
-}
-
-.icon-btn:hover,
-.tab:hover,
-.settings-link:hover {
+.icon-btn:hover {
   color: var(--fg);
-  background: var(--bg);
-}
-
-.tab:is(.active, [aria-current]),
-.settings-link.active {
-  color: var(--fg);
-  background: var(--bg);
-  box-shadow: inset 0 -2px 0 var(--accent);
+  background: var(--surface-2);
 }
 
 .panel {
+  flex: 1;
+  min-height: 0;
+  margin: 0;
   padding: 12px;
+  overflow: auto;
 }
 
 .panel h2 {
-  margin: 16px 0 6px;
+  margin: 20px 0 6px;
   font-size: 0.75rem;
   font-weight: 600;
   letter-spacing: 0.04em;
   text-transform: uppercase;
-  color: var(--muted);
+  color: var(--fg-muted);
 }
 
 .panel h2:first-child {
@@ -493,7 +527,7 @@ main[data-fill] {
 
 .nav-list a:hover,
 .nav-list a.active {
-  background: var(--bg);
+  background: var(--surface-2);
 }
 
 .nav-list a.active {
@@ -534,13 +568,17 @@ main[data-fill] {
   align-items: center;
   gap: 8px;
   width: 100%;
-  height: 100%;
-  padding: 0 4px;
+  height: 2.75rem;
+  padding: 0;
   text-align: left;
   color: var(--fg);
   background: none;
   border: 0;
-  border-radius: 6px;
+  border-radius: 999px;
+}
+
+.user-btn:hover {
+  background: var(--surface-2);
 }
 
 .workspace[data-left="closed"] .user-btn {
@@ -551,10 +589,10 @@ main[data-fill] {
   display: grid;
   flex: none;
   place-items: center;
-  width: 2rem;
-  height: 2rem;
+  width: 2.25rem;
+  height: 2.25rem;
   border-radius: 50%;
-  font-size: 0.75rem;
+  font-size: 0.8rem;
   font-weight: 700;
   color: var(--on-accent);
   background: var(--accent);
@@ -585,7 +623,7 @@ main[data-fill] {
   margin: 0;
   padding: 4px;
   color: var(--fg);
-  background: var(--panel);
+  background: var(--raised);
   border: 1px solid var(--line);
   border-radius: 8px;
   box-shadow: var(--shadow);
@@ -611,17 +649,7 @@ main[data-fill] {
 }
 
 .menu :is(a, button):hover {
-  background: var(--bg);
-}
-
-.settings-link {
-  width: 100%;
-  height: 100%;
-  padding: 0 8px;
-}
-
-.workspace[data-right="open"] .settings-link {
-  justify-content: flex-start;
+  background: var(--surface-2);
 }
 
 /* Right sidebar panels */
@@ -636,13 +664,23 @@ main[data-fill] {
   margin: 8px 0;
 }
 
+.total-cost {
+  margin: 0;
+  font-size: 1.6rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.total-cost + p {
+  margin-top: 2px;
+}
+
 .meter {
   display: flex;
   height: 10px;
   margin: 8px 0;
   overflow: hidden;
-  background: var(--bg);
-  border: 1px solid var(--line);
+  background: var(--surface-2);
   border-radius: 5px;
 }
 
@@ -672,7 +710,7 @@ main[data-fill] {
   width: 10px;
   height: 10px;
   margin-right: 8px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--line-strong);
   border-radius: 2px;
 }
 
@@ -683,8 +721,38 @@ main[data-fill] {
   border-bottom: 0;
 }
 
+.calls {
+  margin: 4px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.calls li {
+  padding: 8px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.call-line {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.call-what,
+.call-model {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.call-line .num {
+  flex: none;
+}
+
 .tool-list {
-  margin: 8px 0 0;
+  margin: 0;
   padding: 0;
   list-style: none;
 }
@@ -694,8 +762,12 @@ main[data-fill] {
   border-bottom: 1px solid var(--line);
 }
 
+.tool-list li:first-child {
+  padding-top: 0;
+}
+
 .tool-list p {
-  margin: 2px 0 0 44px;
+  margin: 2px 0 0 46px;
 }
 
 .switch {
@@ -714,12 +786,14 @@ main[data-fill] {
   margin: 0;
 }
 
+/* Off: an outlined track; on: an accent track. The thumb contrasts with both. */
 .track {
   position: relative;
   flex: none;
   width: 2.25rem;
   height: 1.25rem;
-  background: var(--line);
+  background: var(--control);
+  border: 1px solid var(--line-strong);
   border-radius: 999px;
   transition: background 0.15s;
 }
@@ -729,18 +803,20 @@ main[data-fill] {
   position: absolute;
   top: 2px;
   left: 2px;
-  width: calc(1.25rem - 4px);
-  height: calc(1.25rem - 4px);
-  background: var(--panel);
+  width: calc(1.25rem - 6px);
+  height: calc(1.25rem - 6px);
+  background: var(--line-strong);
   border-radius: 50%;
   transition: transform 0.15s;
 }
 
 .switch input:checked + .track {
   background: var(--accent);
+  border-color: var(--accent);
 }
 
 .switch input:checked + .track::after {
+  background: var(--on-accent);
   transform: translateX(1rem);
 }
 
@@ -764,10 +840,118 @@ main[data-fill] {
   min-width: 0;
 }
 
-/* Settings */
+/* The settings dialog */
+
+dialog.settings {
+  width: min(52rem, calc(100vw - 32px));
+  max-width: none;
+  height: min(42rem, calc(100dvh - 32px));
+  max-height: none;
+  padding: 0;
+  color: var(--fg);
+  background: var(--raised);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  box-shadow: var(--shadow);
+}
+
+dialog.settings::backdrop {
+  background: var(--backdrop);
+}
+
+.settings-frame {
+  display: grid;
+  grid-template-columns: 12rem minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
+  grid-template-areas:
+    "head head"
+    "nav panel";
+  height: 100%;
+}
+
+.settings-head {
+  grid-area: head;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 10px 10px 20px;
+  border-bottom: 1px solid var(--line);
+}
+
+.settings-head h2 {
+  margin: 0;
+  font-size: 1.1rem;
+}
+
+.settings-nav {
+  grid-area: nav;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 12px;
+  border-right: 1px solid var(--line);
+}
+
+.settings-nav button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  text-align: left;
+  color: var(--fg-muted);
+  background: none;
+  border: 0;
+}
+
+.settings-nav button:hover {
+  color: var(--fg);
+  background: var(--surface-2);
+}
+
+.settings-nav button[aria-current] {
+  color: var(--fg);
+  background: var(--surface-2);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+.settings-panel {
+  grid-area: panel;
+  min-height: 0;
+  padding: 20px 24px;
+  overflow: auto;
+}
+
+.settings-panel section + section {
+  margin-top: 28px;
+}
+
+.settings-panel h3 {
+  margin: 0 0 10px;
+}
+
+@media (max-width: 719.98px) {
+  .settings-frame {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto auto minmax(0, 1fr);
+    grid-template-areas:
+      "head"
+      "nav"
+      "panel";
+  }
+
+  .settings-nav {
+    flex-direction: row;
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .settings-panel {
+    padding: 16px;
+  }
+}
 
 .setting {
-  margin: 20px 0;
+  margin: 0 0 22px;
   padding: 0;
   border: 0;
 }
@@ -776,13 +960,132 @@ main[data-fill] {
 .setting > label {
   display: block;
   padding: 0;
-  margin-bottom: 6px;
+  margin-bottom: 8px;
   font-weight: 600;
 }
 
-.radios {
+/* Radio groups drawn as buttons and swatches. The radio itself stays for the keyboard. */
+:is(.segmented, .palettes, .accents) label {
+  position: relative;
+  cursor: pointer;
+}
+
+:is(.segmented, .palettes, .accents) input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  opacity: 0;
+}
+
+:is(.segmented, .accents) label:has(input:focus-visible),
+.palettes label:has(input:focus-visible) .preview {
+  outline: 2px solid var(--fg);
+  outline-offset: 3px;
+}
+
+.segmented {
   display: flex;
-  gap: 20px;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.segmented label {
+  padding: 6px 14px;
+  background: var(--control);
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+}
+
+.segmented label:has(input:checked) {
+  color: var(--on-accent);
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.palettes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+}
+
+.palettes label {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 0.85rem;
+}
+
+.preview {
+  position: relative;
+  display: block;
+  width: 6.5rem;
+  height: 4rem;
+  overflow: hidden;
+  border: 1px solid;
+  border-radius: 8px;
+}
+
+.palettes label:has(input:checked) .preview {
+  box-shadow: 0 0 0 2px var(--raised), 0 0 0 4px var(--accent);
+}
+
+.preview-bar {
+  position: absolute;
+  inset: 0 0 auto;
+  height: 1rem;
+  border-bottom: 1px solid;
+}
+
+.preview-text {
+  position: absolute;
+  top: 1.6rem;
+  left: 0.6rem;
+  width: 3.75rem;
+  height: 0.3rem;
+  border-radius: 2px;
+}
+
+.preview-text.short {
+  top: 2.25rem;
+  width: 2.5rem;
+}
+
+.preview-dot {
+  position: absolute;
+  right: 0.6rem;
+  bottom: 0.6rem;
+  width: 0.8rem;
+  height: 0.8rem;
+  border-radius: 50%;
+}
+
+.accents {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.accents label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 12px 4px 6px;
+  font-size: 0.85rem;
+  background: var(--control);
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+}
+
+.accents label:has(input:checked) {
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+.accent-dot {
+  width: 1rem;
+  height: 1rem;
+  border-radius: 50%;
 }
 
 .range-row {
@@ -814,7 +1117,7 @@ main[data-fill] {
 }
 
 .list time {
-  color: var(--muted);
+  color: var(--fg-muted);
 }
 
 section h2 {
@@ -840,7 +1143,7 @@ td {
 }
 
 thead th {
-  color: var(--muted);
+  color: var(--fg-muted);
   font-weight: 500;
   white-space: nowrap;
 }
@@ -858,8 +1161,8 @@ tbody th {
   margin-left: 6px;
   padding: 1px 6px;
   font-size: 0.8rem;
-  color: var(--muted);
-  border: 1px solid var(--line);
+  color: var(--fg-muted);
+  border: 1px solid var(--line-strong);
   border-radius: 4px;
 }
 
@@ -871,7 +1174,7 @@ tbody th {
 }
 
 .facts dt {
-  color: var(--muted);
+  color: var(--fg-muted);
   font-size: 0.85rem;
 }
 
@@ -922,7 +1225,7 @@ tbody th {
   padding: 8px 12px;
   border: 1px solid var(--line);
   border-radius: 8px;
-  background: var(--panel);
+  background: var(--surface);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
@@ -933,17 +1236,10 @@ tbody th {
   border-color: var(--accent);
 }
 
-.msg .meta,
-.total {
-  color: var(--muted);
-  font-size: 0.85rem;
-  white-space: normal;
-}
-
 .notice {
   padding: 6px 12px;
   border-left: 3px solid var(--accent);
-  color: var(--muted);
+  color: var(--fg-muted);
   font-style: italic;
 }
 
@@ -952,12 +1248,12 @@ tbody th {
   padding: 4px 8px;
   border: 1px solid var(--line);
   border-radius: 6px;
-  background: var(--bg);
+  background: var(--surface-2);
   white-space: normal;
 }
 
 .call.failed {
-  border-color: var(--error);
+  border-color: var(--danger);
 }
 
 .call summary {
@@ -966,7 +1262,7 @@ tbody th {
 
 .call .label {
   margin-top: 6px;
-  color: var(--muted);
+  color: var(--fg-muted);
   font-size: 0.85rem;
 }
 
@@ -989,14 +1285,6 @@ tbody th {
 .composer.card {
   width: min(var(--chat-width), 100%);
   padding: 16px;
-  background: var(--panel);
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  box-shadow: var(--shadow);
-}
-
-.composer.card > p:first-child {
-  margin: 0 0 12px;
 }
 
 .composer.card .config-line {
@@ -1029,8 +1317,10 @@ tbody th {
   min-width: 0;
 }
 
+/* On a narrow bar the chips' text gives way, down to their icons; Send always shows. */
 .chip {
   display: inline-flex;
+  flex: 0 1 auto;
   align-items: center;
   gap: 6px;
   min-width: 0;
@@ -1038,23 +1328,16 @@ tbody th {
   padding: 2px 10px;
   overflow: hidden;
   font-size: 0.8rem;
-  color: var(--muted);
+  color: var(--fg-muted);
   white-space: nowrap;
-  background: var(--bg);
+  background: var(--surface-2);
+  border: 1px solid transparent;
   border-radius: 999px;
-}
-
-/* On a narrow bar the chips' text gives way, down to their icons; Send always shows. */
-.chip {
-  flex: 0 1 auto;
-}
-
-.send {
-  flex: none;
 }
 
 .chip:hover {
   color: var(--fg);
+  border-color: var(--line-strong);
 }
 
 .chip svg {
@@ -1066,20 +1349,22 @@ tbody th {
   text-overflow: ellipsis;
 }
 
-.working {
+.working,
+.keys {
   margin-left: auto;
-  font-size: 0.85rem;
+  font-size: 0.8rem;
   white-space: nowrap;
 }
 
 .send {
   display: inline-flex;
+  flex: none;
   align-items: center;
   gap: 4px;
   margin-left: auto;
   white-space: nowrap;
 }
 
-.working + .send {
+:is(.working, .keys) + .send {
   margin-left: 0;
 }
