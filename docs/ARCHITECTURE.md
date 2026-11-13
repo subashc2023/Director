@@ -31,11 +31,22 @@ features:
 - **The Director chat** (`chat.rs`, `sessions.rs`, `chat_store.rs`, `tools.rs`,
   `chat_completions.rs`, `/chat`).
   - Each user has many sessions with the Director, an LLM with tools.
-  - Each session has its own model and tool switches.
-  - The tools:
-    - `list_projects`;
-    - `create_project`;
-    - `get_budget`, which reads Usage.
+  - **Provider, model and route.** Each session has its own.
+    - The provider (`providers.rs`, a static registry; today only OpenRouter) is where calls go
+      and whose key pays.
+    - The route says which upstream serves the model: OpenRouter's choice, sorted by price,
+      throughput or latency, or one endpoint pinned with no fallback. It is sent as OpenRouter's
+      `provider` object.
+  - **Tools come in toolsets:**
+    - `projects`: `list_projects` and `create_project`;
+    - `usage`: `get_budget`, which reads Usage.
+  - **Tool settings per session:**
+    - A hidden toolset's tools aren't offered, and are refused if called anyway.
+    - Each tool is allow (the default), ask or deny. Deny keeps the tool offered and answers each
+      call with an error.
+    - **Ask** ends the turn and stores the waiting call on the session. Nothing waits in memory.
+    - The user's decision goes to `POST /api/sessions/:id/decision`. Allow resumes the turn with
+      that call. Deny answers it and ends the turn. A new message instead answers it "not run".
   - **Turns.** A turn runs as a background task that appends every step to `chat_entries` as it
     happens, and the UI polls for new entries. One turn runs per session, at most four at once.
   - **Context.** `GET /api/sessions/:id/context` returns three things:
@@ -44,8 +55,19 @@ features:
       what the provider reported for the last call; the split is estimated at characters ÷ 4;
     - the latest 200 model calls, each with its tools, tokens, prompt-cache hits and cost.
 
-Keys come from environment variables (`OPENROUTER_API_KEY`, `OPENROUTER_MANAGEMENT_KEY`) and are
-held in a `Secret` type that never prints.
+**Keys** (`keys.rs`):
+
+- **Slots.** Each key is a slot named by its environment variable: `OPENROUTER_API_KEY` and
+  `OPENROUTER_MANAGEMENT_KEY`.
+- **Values.** A key saved through `PUT /api/providers/keys/:name` wins over the environment
+  (`.env` included). Saved keys are sealed with AES-256-GCM in `provider_keys`:
+  - the slot name is the associated data;
+  - the master key is in `<data dir>/secret.key`.
+- **Reads.** The OpenRouter clients read the store on every request.
+- **Clients** see only a key's source and its last four characters. In memory a key is a `Secret`,
+  which never prints.
+- **Any signed-in account can manage keys** while there is only the owner. Invites will need an
+  admin check there (see the tenancy proposal in `plans/providers-and-tool-policy.md`).
 
 ## Decisions
 
@@ -129,7 +151,8 @@ dependency plus a string type in the UI.
 - **Exactly once.** A tool that writes commits its effect and its result in one transaction, so
   after a crash a call either finished or never ran. The next turn's repair step marks unfinished
   calls "not run".
-- **No automatic resume.** That would spend money with nobody watching.
+- **No automatic resume.** That would spend money with nobody watching. A turn stopped to ask
+  about a tool call resumes only on the user's allow.
 - **Hard limits:**
   - 10 model calls and 16 tool calls per reply;
   - 8,192 output tokens and 120 s per call;

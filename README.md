@@ -9,8 +9,8 @@ This repository is the start of that: the daemon, the web UI and the desktop she
 end to end. They support four features:
 
 - **Accounts.** The first visit creates the owner account; after that you sign in.
-- **Chat with the Director:** many sessions, each with its own model, tool switches, context and
-  spend. Each one is an agent loop with tools, a persisted transcript, and the cost of every call.
+- **Chat with the Director:** many sessions, each with its own provider, model and route, tool
+  settings (allow, ask or deny per tool), context and spend. Each one is an agent loop with tools, a persisted transcript, and the cost of every call.
 - **Usage:** read-only OpenRouter balance, spend, usage, BYOK keys, prices and providers.
 - **Projects.**
 
@@ -69,14 +69,29 @@ Daemon settings are environment variables:
 | `DIRECTOR_DATA_DIR`         | `data`                       | Directory for `director.db`.                                                            |
 | `DIRECTOR_WEB_DIR`          | `apps/web/build/client`      | Built UI to serve; when unset and absent, API only.                                     |
 | `RUST_LOG`                  | `info`                       | Log filter, e.g. `info,tower_http=debug` for requests.                                  |
-| `OPENROUTER_API_KEY`        | unset                        | OpenRouter inference key: the Director's model calls and the Usage page's key section.  |
-| `OPENROUTER_MANAGEMENT_KEY` | unset                        | OpenRouter management key, used read-only: balance, 30-day activity, BYOK keys.         |
+| `OPENROUTER_API_KEY`        | unset                        | OpenRouter inference key: model calls and the Usage page's key section. Or Settings.    |
+| `OPENROUTER_MANAGEMENT_KEY` | unset                        | OpenRouter management key, read-only: balance, 30-day activity, BYOK keys. Or Settings. |
 | `DIRECTOR_MODEL`            | `anthropic/claude-haiku-5.5` | The model new chat sessions start with. A `:free` model costs nothing.                  |
 
-An unset OpenRouter key makes the features that need it answer 503 and name the variable; a key
-that is set but empty stops startup. The model catalog needs no key. The daemon computes the UI's
-Content-Security-Policy from the `index.html` it finds at startup, so restart it after rebuilding
-the UI.
+**Where a key comes from:**
+
+- **Saved in the app.** Settings → Providers. A saved key wins over the environment, and applies
+  from the next call without a restart. Removing it makes the environment's key apply again.
+- **The environment.** That includes `./.env`: the daemon loads it from its working directory at
+  startup. It never overrides variables that are already set, and it can also hold the other
+  variables above.
+- **Errors.** A missing key makes the features that need it answer 503, naming both ways to set
+  it. A key that is set but empty, or a malformed `.env`, stops startup. The model catalog needs
+  no key.
+
+Saved keys are encrypted (AES-256-GCM) in `director.db`, with a master key in
+`<data dir>/secret.key`, created at first start. Back the two up together. A copy of
+`director.db` alone has no usable keys, and without the original `secret.key` a saved key shows
+as unreadable and must be entered again. Clients only ever see where a key comes from and its last
+four characters.
+
+The daemon computes the UI's Content-Security-Policy from the `index.html` it finds at startup, so
+restart it after rebuilding the UI.
 
 ## Check
 

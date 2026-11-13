@@ -221,7 +221,8 @@ function KeyForm({ provider, info, onChange }: { provider: string; info: KeyInfo
             Remove
           </button>
         )}
-        {save.done && <span role="status">Saved.</span>}
+        {/* Only while that save is the key in use: a Remove since then makes it untrue. */}
+        {save.done && info.source === "saved" && <span role="status">Saved.</span>}
       </div>
       {error && (
         <p role="alert" className="error">

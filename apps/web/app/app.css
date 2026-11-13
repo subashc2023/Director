@@ -991,6 +991,19 @@ dialog.settings::backdrop {
   margin: 0 0 10px;
 }
 
+/* One form per key: its name and use, where the key in use comes from, then the field. */
+.key-form {
+  gap: 6px;
+}
+
+.key-form + .key-form {
+  margin-top: 22px;
+}
+
+.key-form p {
+  margin: 0;
+}
+
 @media (max-width: 719.98px) {
   .settings-frame {
     grid-template-columns: minmax(0, 1fr);

@@ -33,8 +33,9 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   }
   if (res.status === 401 && !path.startsWith("/auth/")) goToSignIn();
   if (!res.ok) throw new ApiError(res.status, await errorMessage(res));
-  // A 204 has no body; call it as api<void>(...).
-  if (res.status === 204) return undefined as T;
+  // A response without a body (a 204, or a 202 such as an allowed tool call's) is called as
+  // api<void>(...).
+  if (res.status === 204 || res.headers.get("content-length") === "0") return undefined as T;
   // Unchecked: T comes from bindings/, generated from the daemon's own Rust types.
   return (await res.json()) as T;
 }

@@ -1,6 +1,6 @@
 # Providers, keys in the app, tool policy, and the call table
 
-Status: in progress. Branch `providers`, off `ui-polish`. The user said "go ahead and get started",
+Status: built, awaiting review. Branch `providers`, off `ui-polish`. The user said "go ahead and get started",
 so this plan is a record, not a proposal waiting for approval. One exception: multi-tenancy (point
 3) is a recommendation the user decides on; nothing of it is built here.
 
@@ -280,7 +280,25 @@ pub enum RouteSort { Price, Throughput, Latency }
 
 ## Multi-tenancy proposal (not built; the user decides)
 
-**Recommendation: org → teams → members, with keys held by the org and granted to teams.**
+### How others do it
+
+From their docs, read 2026-11-13. "Unconfirmed" means the docs didn't show it.
+
+| Product    | Levels                                   | Who adds provider keys                                             | Access                                                        | Budgets                                                            | Personal provider keys                       |
+| ---------- | ---------------------------------------- | ------------------------------------------------------------------ | ------------------------------------------------------------- | ------------------------------------------------------------------ | -------------------------------------------- |
+| OpenRouter | org → workspaces; admin, member          | BYOK per workspace; admins manage every org key                    | Members see only their own API keys; credits pooled           | Per-workspace guardrail; per-key credit limits                     | Members make OpenRouter keys, not provider keys |
+| LiteLLM    | org → team → user → virtual key          | Proxy admin; team BYOK is Enterprise                               | Teams get models, not raw keys                                | `max_budget` at team, user and key; per member in a team           | No                                           |
+| Portkey    | org → workspaces                         | Org admins, and workspace admins, as "integrations"                | Enabled per workspace, with a model allow-list; write-only    | Per workspace per integration                                      | Unconfirmed                                  |
+| Dify       | one workspace; owner, admin, editor, member | Owner and admins                                                | Shared with the whole workspace                               | Unconfirmed                                                        | Unconfirmed                                  |
+| Open WebUI | instance; groups                         | Admins (instance-wide)                                             | Models shared with users or groups                            | None found                                                         | In the browser only, if the admin allows it  |
+| LibreChat  | instance                                 | The operator (environment), or each user (`user_provided`)          | Environment keys are shared with everyone                     | None                                                               | Yes, encrypted, with an expiry               |
+
+Keys are encrypted at rest with a server-held key in LiteLLM (`LITELLM_SALT_KEY`) and LibreChat
+(`CREDS_KEY`); Portkey keeps them in a vault and decrypts them only at request time.
+
+### Recommendation
+
+**Org → teams → members, with keys held by the org and granted to teams.**
 
 - **Org.** The tenant boundary. Every row carries `org_id`, and every query filters on it.
   - A self-hosted install is one org, made at setup.
@@ -292,14 +310,18 @@ pub enum RouteSort { Price, Throughput, Latency }
 - **Teams.** Flat groups of members. A team isn't a tenant: it is what a key is granted to and
   what a budget attaches to.
 - **Keys.** An org key is managed by admins and granted to the whole org or to chosen teams;
-  members never see it. A personal key is allowed if the org permits it. Keys are write-only
-  after saving.
+  members never see it. Keys are write-only after saving.
+  - Personal provider keys are rare server-side; only LibreChat stores them. Leave them out until
+    someone asks.
 - **Choosing a key.** A session picks one of the keys it may use, defaulting to the org's.
   Granting is how keys "trickle down"; there is no hidden precedence chain.
 - **Budgets.** One per grant, and optionally per member.
   - Director enforces it from recorded call costs.
-  - For OpenRouter, an admin can instead mint a child key per team with a credit limit, through
-    the provisioning API, so OpenRouter enforces it.
+  - For OpenRouter, an admin can instead mint a child key per team with a credit limit, so
+    OpenRouter enforces it.
+    - The provisioning API is `POST /api/v1/keys` with `name` and `limit`; `PATCH` sets
+      `limit_reset`, `include_byok_in_limit` and `disabled`.
+    - It needs a management key, which in an OpenRouter org only an admin can make.
 - **The environment's keys** belong to the deployment.
   - **Self-hosted:** they are the single org's keys.
   - **Managed:** they are the operator's, and are never offered to customer orgs.
@@ -355,3 +377,68 @@ per-grant spend. A slice of its own, after direct providers.
   Environment keys are unaffected.
 - **`.env` loading** reads a file the daemon didn't before. `.env` is added to `.gitignore`.
 - **Pinned routes** fail instead of falling back when that provider is down. The notice says so.
+
+## Progress
+
+- `38a5f5d` This plan and migration 6.
+- `94983b4` The calls table, costs in cents, and the two-line key hint.
+- `92b4c99` Tool policy (agent). Making ask behave as allow failed 6 of its tests.
+- `440e1ca` Providers, keys and routes (agent). Making the environment win over saved keys failed 3
+  of its tests.
+- `def6ff8` and `5c14bc6` merge both.
+  - `sessions::update` takes a `Changes` struct, because 8 arguments fail clippy.
+  - 207 tests before, 264 after; none dropped.
+- `694eb74` The UI for all of it, then a commit with the live check's fixes and the docs.
+
+### Live check
+
+On a copy of the database (schema 5, so migrations 6 and 7 ran on real rows), with the free model,
+on port 7787.
+
+Verified:
+
+- **Asking:**
+  - a draft's "ask" on `create_project` carried into the new session;
+  - the turn stopped with Allow and Deny on the call;
+  - "Needs approval" in the composer, and a ring on the chat in the list.
+- **Allow** resumed the turn, and the reply arrived live.
+- **Deny** answered the call with an error, added "Stopped: a tool call was denied.", and made no
+  model call.
+- **Hiding Projects:**
+  - the chip read "1 tool";
+  - "All tools" showed off;
+  - the model's call anyway got "isn't offered", with no ask.
+- **The calls table:** a total, then 5 rows with in, out and cost.
+- **Routes:**
+  - Fastest, then the model's one provider pinned (`nvidia/nvfp4`). Both calls succeeded, so
+    OpenRouter accepts `sort` and `order` with `allow_fallbacks: false`;
+  - the stored route read back.
+- **Settings → Providers:**
+  - both keys showed "From …" with their last four characters;
+  - a made-up management key showed "Saved here … Overrides …";
+  - the database files hold its slot name but not the key;
+  - Remove went back to the environment's key.
+- **Layout:** the two-line key hint beside Send, and the Tools panel on a phone.
+- **No console errors.**
+
+Fixed during the check:
+
+- **Allow's 202 response.** It has no body, and the UI's `api()` parsed it as JSON. Now any
+  response with `Content-Length: 0` is empty.
+- **"Saved."** stayed after a Remove.
+- **The two key forms** sat too close together.
+
+## Deviations
+
+- **Deny adds a notice.** Besides the results, deny writes "Stopped: a tool call was denied."
+  Without it, the next message's repair would report a false interruption.
+- **An approved call** is still refused if its toolset was hidden while it waited.
+- **`last4`** is empty for keys under 8 characters, since four characters would give most of
+  them away.
+- **AES-GCM comes from `aws-lc-rs`**, already in the graph through rustls, rather than `ring`,
+  which isn't in the normal graph.
+- **A PATCH that changes the provider or route** checks the resulting pair before writing, so two
+  racing PATCHes could store a route on a provider that doesn't route. That can't happen while
+  OpenRouter is the only provider.
+- **The `confirm()` before Remove** was checked with a stub. The browser pane dismisses native
+  dialogs.
