@@ -4,8 +4,8 @@ import type { ModelCall } from "./bindings/ModelCall";
 import type { ModelSummary } from "./bindings/ModelSummary";
 import type { SessionContext } from "./bindings/SessionContext";
 import { contextUsage, usageLabel } from "./context-usage";
-import { compactTokens, timeAgo } from "./format";
-import { formatUsd } from "./money";
+import { compactTokens } from "./format";
+import { formatCost } from "./money";
 import { openRight, setPrefs, usePrefs, type RightTab } from "./prefs";
 import { formatDateTime, formatPrice, formatTokens } from "./usage";
 import { useWorkspace, type ChatView, type Loadable } from "./workspace";
@@ -217,35 +217,22 @@ function ContextTab({ view }: { view: ChatView }) {
   if (context.status !== "ready") return <Pending what="the context" state={context} />;
   return (
     <>
-      <Totals context={context.data} />
       <Window context={context.data} models={models.status === "ready" ? models.data : null} />
       <Calls context={context.data} />
     </>
   );
 }
 
-/** "62%": the share of `prompt` tokens read from the cache, or null when it isn't known. */
-function cacheShare(cached: number | null, prompt: number | null): string | null {
-  if (cached === null || prompt === null || prompt === 0) return null;
-  return `${Math.round((cached / prompt) * 100)}%`;
+/** " · 62% cached": the share of `prompt` tokens read from the cache; empty when it is 0 or unknown. */
+function cachedNote(cached: number | null, prompt: number | null): string {
+  if (cached === null || cached === 0 || prompt === null || prompt === 0) return "";
+  return ` · ${Math.round((cached / prompt) * 100)}% cached`;
 }
 
-function Totals({ context }: { context: SessionContext }) {
-  const { spend } = context;
-  // The total counts calls that didn't report their cache as 0, so a 0 here means "unknown".
-  const cached = spend.cached_tokens === 0 ? null : cacheShare(spend.cached_tokens, spend.prompt_tokens);
-  return (
-    <>
-      <h2>Session</h2>
-      <p className="total-cost">{formatUsd(spend.total)}</p>
-      <p className="muted small">
-        {spend.model_calls} {spend.model_calls === 1 ? "call" : "calls"} · {compactTokens(spend.prompt_tokens)} in ·{" "}
-        {compactTokens(spend.completion_tokens)} out
-        {cached !== null && ` · ${cached} cached`}
-        {spend.unpriced_calls > 0 && ` · ${spend.unpriced_calls} unpriced`}
-      </p>
-    </>
-  );
+/** Exact up to 99,999, then "123k": the calls table's columns stay narrow. */
+function callTokens(count: number | null): string {
+  if (count === null) return "–";
+  return count < 100_000 ? count.toLocaleString("en-US") : compactTokens(count);
 }
 
 function Window({ context, models }: { context: SessionContext; models: ModelSummary[] | null }) {
@@ -317,18 +304,53 @@ function share(tokens: number, length: number | null): string {
   return percent > 0 && percent < 0.1 ? "<0.1%" : `${percent.toFixed(1)}%`;
 }
 
-/** Every model call of the session, newest first. */
+/** The session's totals, then every model call, newest first. */
 function Calls({ context }: { context: SessionContext }) {
   const { calls, spend } = context;
-  if (calls.length === 0) return null;
+  if (spend.model_calls === 0) return null;
+  const unpriced =
+    spend.unpriced_calls === 0
+      ? undefined
+      : `${spend.unpriced_calls} ${spend.unpriced_calls === 1 ? "call" : "calls"} reported no cost`;
   return (
     <>
       <h2>Calls</h2>
-      <ol className="calls">
-        {calls.map((call) => (
-          <CallRow key={call.id} call={call} />
-        ))}
-      </ol>
+      <table className="rows calls">
+        <thead>
+          <tr>
+            <th scope="col">
+              <span className="visually-hidden">Step</span>
+            </th>
+            <th scope="col" className="num">
+              In
+            </th>
+            <th scope="col" className="num">
+              Out
+            </th>
+            <th scope="col" className="num">
+              Cost
+            </th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr className="total">
+            <th scope="row">
+              Total ({spend.model_calls} {spend.model_calls === 1 ? "call" : "calls"})
+              {/* Calls that didn't report their cache count as 0 here, so 0 means unknown. */}
+              <span className="muted">{cachedNote(spend.cached_tokens, spend.prompt_tokens)}</span>
+            </th>
+            <td className="num">{callTokens(spend.prompt_tokens)}</td>
+            <td className="num">{callTokens(spend.completion_tokens)}</td>
+            <td className="num" title={unpriced}>
+              {unpriced !== undefined && "≥"}
+              {formatCost(spend.total)}
+            </td>
+          </tr>
+          {calls.map((call) => (
+            <CallRow key={call.id} call={call} />
+          ))}
+        </tbody>
+      </table>
       {calls.length < spend.model_calls && (
         <p className="muted small">
           Latest {calls.length} of {spend.model_calls}.
@@ -339,31 +361,18 @@ function Calls({ context }: { context: SessionContext }) {
 }
 
 function CallRow({ call }: { call: ModelCall }) {
-  const cached = cacheShare(call.cached_tokens, call.prompt_tokens);
-  const model = call.model.slice(call.model.indexOf("/") + 1);
   return (
-    <li>
-      <div className="call-line">
-        <span className="call-what">{call.tools.length === 0 ? "Reply" : call.tools.join(", ")}</span>
-        <span className="num" title={call.cost === null ? "Cost not reported" : undefined}>
-          {call.cost === null ? "–" : formatUsd(call.cost)}
-        </span>
-      </div>
-      <div className="call-line muted small">
-        <span className="call-model" title={call.model}>
-          {model}
-        </span>
-        <span className="num">
-          {call.prompt_tokens !== null && `${compactTokens(call.prompt_tokens)} in · `}
-          {call.completion_tokens !== null && `${compactTokens(call.completion_tokens)} out`}
-          {cached !== null && ` · ${cached} cached`}
-          {" · "}
-          <time dateTime={call.created_at} title={formatDateTime(call.created_at)}>
-            {timeAgo(call.created_at)}
-          </time>
-        </span>
-      </div>
-    </li>
+    <tr title={`${call.model} · ${formatDateTime(call.created_at)}`}>
+      <th scope="row">
+        {call.tools.length === 0 ? "Reply" : call.tools.join(", ")}
+        <span className="muted">{cachedNote(call.cached_tokens, call.prompt_tokens)}</span>
+      </th>
+      <td className="num">{callTokens(call.prompt_tokens)}</td>
+      <td className="num">{callTokens(call.completion_tokens)}</td>
+      <td className="num" title={call.cost === null ? "Cost not reported" : undefined}>
+        {call.cost === null ? "–" : formatCost(call.cost)}
+      </td>
+    </tr>
   );
 }
 

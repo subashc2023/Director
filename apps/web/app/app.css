@@ -664,17 +664,6 @@ main[data-fill] {
   margin: 8px 0;
 }
 
-.total-cost {
-  margin: 0;
-  font-size: 1.6rem;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-}
-
-.total-cost + p {
-  margin-top: 2px;
-}
-
 .meter {
   display: flex;
   height: 10px;
@@ -721,34 +710,34 @@ main[data-fill] {
   border-bottom: 0;
 }
 
+/* Fixed layout so a long step name is cut with an ellipsis instead of widening the table. */
 .calls {
-  margin: 4px 0 0;
-  padding: 0;
-  list-style: none;
+  table-layout: fixed;
 }
 
-.calls li {
-  padding: 8px 0;
-  border-bottom: 1px solid var(--line);
+.calls :is(thead, .total) :is(th, td) {
+  border-bottom: 1px solid var(--line-strong);
 }
 
-.call-line {
-  display: flex;
-  justify-content: space-between;
-  gap: 8px;
-  min-width: 0;
+.calls thead th {
+  font-weight: 500;
+  color: var(--fg-muted);
 }
 
-.call-what,
-.call-model {
-  min-width: 0;
+.calls .total {
+  font-weight: 600;
+}
+
+.calls tbody th {
   overflow: hidden;
+  font-weight: inherit;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.call-line .num {
-  flex: none;
+.calls .num {
+  width: 4.75rem;
+  white-space: nowrap;
 }
 
 .tool-list {
@@ -1364,6 +1353,22 @@ tbody th {
   margin-left: auto;
   font-size: 0.8rem;
   white-space: nowrap;
+}
+
+/* Two lines, right-aligned against Send. `.keys` itself keeps its display, which the
+   narrow-screen rules set to none. */
+.keys {
+  font-size: 0.75rem;
+  line-height: 1.3;
+  text-align: right;
+}
+
+.keys > span {
+  display: block;
+}
+
+.keys kbd {
+  font-size: 0.7rem;
 }
 
 .send {

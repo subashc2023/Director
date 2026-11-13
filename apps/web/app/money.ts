@@ -17,3 +17,17 @@ export function formatUsd(nanos: UsdNanos): string {
   const usd = nanos / NANOS_PER_USD;
   return nanos === 0 || Math.abs(usd) >= 0.01 ? cents.format(usd) : subCent.format(usd);
 }
+
+const NANOS_PER_CENT = 1e7;
+const twoDigits = new Intl.NumberFormat("en-US", { maximumSignificantDigits: 2 });
+
+/**
+ * Formats what model calls cost: in cents to two significant digits under a dollar ("0.026¢",
+ * "12¢"), so a small cost has no run of zeros, and as dollars from a dollar up ("$1.23"). Balances
+ * and prices use `formatUsd`.
+ */
+export function formatCost(nanos: UsdNanos): string {
+  // Rounded first, so 99.6¢ becomes "$1.00" rather than "100¢".
+  const roundedCents = Number((nanos / NANOS_PER_CENT).toPrecision(2));
+  return Math.abs(roundedCents) < 100 ? `${twoDigits.format(roundedCents)}¢` : cents.format(nanos / NANOS_PER_USD);
+}

@@ -1,7 +1,7 @@
 import { ArrowUp, Gauge, SlidersHorizontal, Square, Wrench } from "lucide-react";
 import { createPortal } from "react-dom";
 import { contextUsage, usageLabel } from "./context-usage";
-import { formatUsd } from "./money";
+import { formatCost } from "./money";
 import { openRight } from "./prefs";
 import { useWorkspace, type ChatView } from "./workspace";
 
@@ -118,7 +118,7 @@ function ConfigLine({
         <Gauge size={14} aria-hidden="true" />
         <span className="chip-text">
           {context.status === "ready" && usage !== null
-            ? `${usageLabel(usage)} · ${formatUsd(context.data.spend.total)}`
+            ? `${usageLabel(usage)} · ${formatCost(context.data.spend.total)}`
             : "Context"}
         </span>
       </button>
@@ -126,7 +126,12 @@ function ConfigLine({
         <span className="muted working">Working…</span>
       ) : (
         <span id={KEYS_ID} className="muted keys">
-          <kbd>Enter</kbd> send · <kbd>Shift</kbd>+<kbd>Enter</kbd> new line
+          <span>
+            <kbd>Enter</kbd> send
+          </span>
+          <span>
+            <kbd>Shift</kbd>+<kbd>Enter</kbd> new line
+          </span>
         </span>
       )}
       {view.running ? (
