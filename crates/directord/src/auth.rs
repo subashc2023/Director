@@ -1,0 +1,859 @@
+//! Accounts: sign-up, sign-in, and the logins (signed-in browsers) that prove who is calling.
+//!
+//! A login is a random 256-bit token in an HttpOnly cookie. The database keeps only its SHA-256,
+//! so a copy of the file can't be replayed as cookies. Passwords are Argon2id hashes.
+//! `http::authenticate` runs `Auth::identify` on every `/api` request and turns a valid login
+//! into the `UserId` extension that handlers take.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use argon2::Argon2;
+use argon2::password_hash::phc::PasswordHash;
+use argon2::password_hash::{Error as HashError, PasswordHasher, PasswordVerifier};
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::routing::{delete, get, post};
+use axum::{Extension, Json, Router};
+use rusqlite::{Connection, OptionalExtension, Row};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::sync::Semaphore;
+use ts_rs::TS;
+
+use crate::db::Db;
+use crate::http::ApiError;
+
+const COOKIE_NAME: &str = "director_login";
+const COOKIE_MAX_AGE_SECS: u32 = 30 * 24 * 60 * 60;
+const TOKEN_BYTES: usize = 32;
+const USER_AGENT_MAX_CHARS: usize = 300;
+
+const NAME_MAX_CHARS: usize = 100;
+const EMAIL_MIN_CHARS: usize = 3;
+const EMAIL_MAX_CHARS: usize = 254;
+/// NIST SP 800-63B-4's minimum for a password that is the only factor.
+const PASSWORD_MIN_CHARS: usize = 15;
+/// Caps the hashing work one request can ask for.
+const PASSWORD_MAX_CHARS: usize = 256;
+
+const THROTTLE_MAX_FAILURES: u32 = 5;
+const THROTTLE_WINDOW: Duration = Duration::from_secs(15 * 60);
+/// Argon2 runs in 19 MiB each; this bounds the memory and threads a burst of sign-ins can take.
+const MAX_CONCURRENT_HASHES: usize = 4;
+
+/// An Argon2id hash (default parameters) of a password nobody knows. An unknown email is
+/// verified against it, so a sign-in takes as long whether or not the account exists.
+const DUMMY_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$tXPKxNIkeLqFpjXpgA0Ojg$\
+                          NZhaBkqNySWlsAMZsMie4iYCcAulzKP0T5cclySWPCQ";
+
+/// SQLite expressions for "now" and its offsets, in the format the tables store.
+const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
+const IN_30_DAYS: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+30 days')";
+const AN_HOUR_AGO: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-1 hour')";
+
+/// The signed-in user. The auth middleware puts it in request extensions; handlers take
+/// `Extension<UserId>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UserId(pub i64);
+
+/// The login a request came in with, if any. The auth middleware puts it in the extensions of
+/// every `/api` request, including the public ones.
+#[derive(Clone, Copy, Debug)]
+pub struct Caller(pub Option<LoginRef>);
+
+#[derive(Clone, Copy, Debug)]
+pub struct LoginRef {
+    pub id: i64,
+    pub user_id: i64,
+}
+
+#[derive(Serialize, TS)]
+#[ts(export)]
+pub struct AuthState {
+    /// No account exists yet: the first visitor creates the owner.
+    pub needs_setup: bool,
+    /// The signed-in user, if this request has a valid login.
+    pub user: Option<User>,
+}
+
+#[derive(Serialize, TS)]
+#[ts(export)]
+pub struct User {
+    pub id: i64,
+    pub email: String,
+    pub name: String,
+    /// UTC timestamp, RFC 3339 with milliseconds.
+    pub created_at: String,
+}
+
+#[derive(Deserialize, TS)]
+#[ts(export)]
+pub struct SignUp {
+    /// Trimmed; 1 to 100 characters.
+    pub name: String,
+    /// Trimmed and lowercased; 3 to 254 characters, one `@` with text on both sides.
+    pub email: String,
+    /// 15 to 256 characters.
+    pub password: String,
+}
+
+#[derive(Deserialize, TS)]
+#[ts(export)]
+pub struct SignIn {
+    pub email: String,
+    pub password: String,
+}
+
+#[derive(Deserialize, TS)]
+#[ts(export)]
+pub struct UpdateProfile {
+    /// Trimmed; 1 to 100 characters.
+    pub name: String,
+}
+
+#[derive(Deserialize, TS)]
+#[ts(export)]
+pub struct ChangePassword {
+    pub current_password: String,
+    /// 15 to 256 characters.
+    pub new_password: String,
+}
+
+#[derive(Serialize, TS)]
+#[ts(export)]
+pub struct Login {
+    pub id: i64,
+    pub user_agent: Option<String>,
+    pub created_at: String,
+    pub last_seen_at: String,
+    /// The login this request was made with.
+    pub current: bool,
+}
+
+/// The account service: the database, the sign-in throttle and the hashing limit.
+pub struct Auth {
+    db: Db,
+    throttle: Mutex<Throttle>,
+    hashing: Semaphore,
+}
+
+/// What `Auth::identify` found for a request's cookie.
+pub struct Identified {
+    pub login: LoginRef,
+    /// Set when this request extended the login: the cookie should be re-issued with a fresh
+    /// `Max-Age`, or the browser would drop it 30 days after sign-in however often it is used.
+    pub reissue_cookie: Option<String>,
+}
+
+impl Auth {
+    pub fn new(db: Db) -> Self {
+        Self {
+            db,
+            throttle: Mutex::new(Throttle::default()),
+            hashing: Semaphore::new(MAX_CONCURRENT_HASHES),
+        }
+    }
+
+    /// The login the request's cookie names, if it is valid and unexpired. Extends the login
+    /// (`last_seen_at`, `expires_at`) when it was last extended over an hour ago.
+    pub async fn identify(&self, headers: &HeaderMap) -> Result<Option<Identified>, ApiError> {
+        let Some(token) = cookie_token(headers) else {
+            return Ok(None);
+        };
+        let token_hash = hash_token(&token);
+        let found = self
+            .db
+            .call(move |conn| {
+                let row = conn
+                    .query_row(
+                        &format!(
+                            "SELECT id, user_id, last_seen_at <= {AN_HOUR_AGO} FROM logins
+                             WHERE token_hash = ?1 AND expires_at > {NOW}"
+                        ),
+                        [&token_hash],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, bool>(2)?)),
+                    )
+                    .optional()?;
+                let Some((id, user_id, stale)) = row else {
+                    return Ok(None);
+                };
+                if stale {
+                    conn.execute(
+                        &format!(
+                            "UPDATE logins SET last_seen_at = {NOW}, expires_at = {IN_30_DAYS}
+                             WHERE id = ?1"
+                        ),
+                        [id],
+                    )?;
+                }
+                Ok(Some((LoginRef { id, user_id }, stale)))
+            })
+            .await?;
+        Ok(found.map(|(login, stale)| Identified {
+            login,
+            reissue_cookie: stale.then(|| set_cookie(&token)),
+        }))
+    }
+
+    /// Argon2id hash of `password` as a PHC string, on a blocking thread.
+    async fn hash(&self, password: String) -> Result<String, ApiError> {
+        let _permit = self.hashing.acquire().await.expect("never closed");
+        let hashed = tokio::task::spawn_blocking(move || {
+            Argon2::default()
+                .hash_password(password.as_bytes())
+                .map(|hash| hash.to_string())
+        })
+        .await
+        .map_err(internal)?;
+        hashed.map_err(internal)
+    }
+
+    /// Whether `password` matches the PHC string `hash`, on a blocking thread. A hash that
+    /// can't be parsed or checked is a bug or a damaged database, not a wrong password.
+    async fn verify(&self, password: String, hash: String) -> Result<bool, ApiError> {
+        let _permit = self.hashing.acquire().await.expect("never closed");
+        let checked = tokio::task::spawn_blocking(move || {
+            let parsed = PasswordHash::new(&hash)?;
+            Argon2::default().verify_password(password.as_bytes(), &parsed)
+        })
+        .await
+        .map_err(internal)?;
+        match checked {
+            Ok(()) => Ok(true),
+            Err(HashError::PasswordInvalid) => Ok(false),
+            Err(err) => Err(internal(err)),
+        }
+    }
+
+    fn throttle(&self) -> std::sync::MutexGuard<'_, Throttle> {
+        self.throttle
+            .lock()
+            .expect("throttle is never held across a panic")
+    }
+
+    /// 429 while `email` has used up its failures for the current window.
+    fn check_throttle(&self, email: &str) -> Result<(), ApiError> {
+        match self.throttle().blocked_for(email, Instant::now()) {
+            None => Ok(()),
+            Some(wait) => Err(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                format!(
+                    "too many failed attempts; try again in {} minutes",
+                    wait.as_secs().div_ceil(60).max(1)
+                ),
+            )),
+        }
+    }
+}
+
+fn internal(err: impl std::fmt::Display) -> ApiError {
+    tracing::error!(error = %err, "password hashing or token generation failed");
+    ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+}
+
+/// Failed sign-ins per email, in memory (resets on restart; enough while the daemon is
+/// loopback-only). Windows are pruned as failures are recorded. Each recorded failure cost an
+/// Argon2 hash, so the map can't grow faster than a few entries a second.
+#[derive(Default)]
+struct Throttle {
+    windows: HashMap<String, Window>,
+}
+
+struct Window {
+    started: Instant,
+    failures: u32,
+}
+
+impl Throttle {
+    /// How long `email` stays blocked, if it is.
+    fn blocked_for(&self, email: &str, now: Instant) -> Option<Duration> {
+        let window = self.windows.get(email)?;
+        let ends = window.started + THROTTLE_WINDOW;
+        (window.failures >= THROTTLE_MAX_FAILURES && now < ends).then(|| ends - now)
+    }
+
+    fn record_failure(&mut self, email: &str, now: Instant) {
+        self.windows
+            .retain(|_, w| now < w.started + THROTTLE_WINDOW);
+        self.windows
+            .entry(email.to_owned())
+            .and_modify(|w| w.failures += 1)
+            .or_insert(Window {
+                started: now,
+                failures: 1,
+            });
+    }
+
+    fn clear(&mut self, email: &str) {
+        self.windows.remove(email);
+    }
+}
+
+pub fn routes() -> Router<Arc<Auth>> {
+    Router::new()
+        .route("/auth", get(auth_state))
+        .route("/auth/signup", post(sign_up))
+        .route("/auth/signin", post(sign_in))
+        .route("/auth/signout", post(sign_out))
+        .route("/me", get(me).patch(update_me))
+        .route("/me/password", post(change_password))
+        .route("/me/logins", get(list_logins))
+        .route("/me/logins/{id}", delete(revoke_login))
+}
+
+async fn auth_state(
+    State(auth): State<Arc<Auth>>,
+    Extension(Caller(caller)): Extension<Caller>,
+) -> Result<Json<AuthState>, ApiError> {
+    let state = auth
+        .db
+        .call(move |conn| {
+            let needs_setup =
+                conn.query_row("SELECT NOT EXISTS (SELECT 1 FROM users)", [], |r| r.get(0))?;
+            let user = match caller {
+                Some(login) => user_by_id(conn, login.user_id)?,
+                None => None,
+            };
+            Ok(AuthState { needs_setup, user })
+        })
+        .await?;
+    Ok(Json(state))
+}
+
+async fn sign_up(
+    State(auth): State<Arc<Auth>>,
+    headers: HeaderMap,
+    Json(input): Json<SignUp>,
+) -> Result<(StatusCode, [(header::HeaderName, String); 1], Json<User>), ApiError> {
+    let name = parse_name(&input.name).map_err(ApiError::bad_request)?;
+    let email = parse_email(&input.email).map_err(ApiError::bad_request)?;
+    parse_new_password(&input.password).map_err(ApiError::bad_request)?;
+
+    // Cheap early answer; the transaction below is the check that counts.
+    if any_user(&auth.db).await? {
+        return Err(sign_up_closed());
+    }
+    let password_hash = auth.hash(input.password).await?;
+    let (token, token_hash) = new_token()?;
+    let user_agent = user_agent(&headers);
+    let user = auth
+        .db
+        .call(move |conn| {
+            let tx = conn.transaction()?;
+            let taken: bool =
+                tx.query_row("SELECT EXISTS (SELECT 1 FROM users)", [], |r| r.get(0))?;
+            if taken {
+                return Ok(None);
+            }
+            let user = tx.query_row(
+                "INSERT INTO users (email, name, password_hash) VALUES (?1, ?2, ?3)
+                 RETURNING id, email, name, created_at",
+                (&email, &name, &password_hash),
+                user_from_row,
+            )?;
+            // Chat sessions that predate accounts have no owner; a later change adopts them for
+            // this first user here, inside the same transaction, so a crash can't leave a user
+            // with half of them.
+            insert_login(&tx, user.id, &token_hash, user_agent.as_deref())?;
+            tx.commit()?;
+            Ok(Some(user))
+        })
+        .await?
+        .ok_or_else(sign_up_closed)?;
+    tracing::info!(user_id = user.id, "owner account created");
+    Ok((
+        StatusCode::CREATED,
+        [(header::SET_COOKIE, set_cookie(&token))],
+        Json(user),
+    ))
+}
+
+fn sign_up_closed() -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "an account already exists; sign in instead",
+    )
+}
+
+async fn any_user(db: &Db) -> rusqlite::Result<bool> {
+    db.call(|conn| conn.query_row("SELECT EXISTS (SELECT 1 FROM users)", [], |r| r.get(0)))
+        .await
+}
+
+async fn sign_in(
+    State(auth): State<Arc<Auth>>,
+    headers: HeaderMap,
+    Json(input): Json<SignIn>,
+) -> Result<([(header::HeaderName, String); 1], Json<User>), ApiError> {
+    let wrong = || ApiError::new(StatusCode::UNAUTHORIZED, "wrong email or password");
+    let email = input.email.trim().to_lowercase();
+    // No account can have these, so answering early reveals nothing and skips the hash.
+    if email.chars().count() > EMAIL_MAX_CHARS
+        || input.password.chars().count() > PASSWORD_MAX_CHARS
+    {
+        return Err(wrong());
+    }
+    auth.check_throttle(&email)?;
+
+    let lookup = email.clone();
+    let account = auth
+        .db
+        .call(move |conn| {
+            conn.query_row(
+                "SELECT id, password_hash FROM users WHERE email = ?1",
+                [&lookup],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()
+        })
+        .await?;
+    let (user_id, hash) = match &account {
+        Some((id, hash)) => (Some(*id), hash.clone()),
+        None => (None, DUMMY_HASH.to_owned()),
+    };
+    let matches = auth.verify(input.password, hash).await?;
+    let Some(user_id) = user_id.filter(|_| matches) else {
+        auth.throttle().record_failure(&email, Instant::now());
+        return Err(wrong());
+    };
+    auth.throttle().clear(&email);
+
+    let (token, token_hash) = new_token()?;
+    let user_agent = user_agent(&headers);
+    let user = auth
+        .db
+        .call(move |conn| {
+            let tx = conn.transaction()?;
+            insert_login(&tx, user_id, &token_hash, user_agent.as_deref())?;
+            let user = user_by_id(&tx, user_id)?;
+            tx.commit()?;
+            Ok(user)
+        })
+        .await?
+        .ok_or_else(|| internal("user vanished during sign-in"))?;
+    Ok(([(header::SET_COOKIE, set_cookie(&token))], Json(user)))
+}
+
+async fn sign_out(
+    State(auth): State<Arc<Auth>>,
+    Extension(Caller(caller)): Extension<Caller>,
+) -> Result<(StatusCode, [(header::HeaderName, &'static str); 1]), ApiError> {
+    if let Some(login) = caller {
+        auth.db
+            .call(move |conn| conn.execute("DELETE FROM logins WHERE id = ?1", [login.id]))
+            .await?;
+    }
+    Ok((StatusCode::NO_CONTENT, [(header::SET_COOKIE, CLEAR_COOKIE)]))
+}
+
+async fn me(
+    State(auth): State<Arc<Auth>>,
+    Extension(user_id): Extension<UserId>,
+) -> Result<Json<User>, ApiError> {
+    Ok(Json(current_user(&auth.db, user_id).await?))
+}
+
+async fn update_me(
+    State(auth): State<Arc<Auth>>,
+    Extension(user_id): Extension<UserId>,
+    Json(input): Json<UpdateProfile>,
+) -> Result<Json<User>, ApiError> {
+    let name = parse_name(&input.name).map_err(ApiError::bad_request)?;
+    let user = auth
+        .db
+        .call(move |conn| {
+            conn.query_row(
+                "UPDATE users SET name = ?1 WHERE id = ?2
+                 RETURNING id, email, name, created_at",
+                (&name, user_id.0),
+                user_from_row,
+            )
+        })
+        .await?;
+    Ok(Json(user))
+}
+
+async fn change_password(
+    State(auth): State<Arc<Auth>>,
+    Extension(user_id): Extension<UserId>,
+    Extension(Caller(caller)): Extension<Caller>,
+    Json(input): Json<ChangePassword>,
+) -> Result<StatusCode, ApiError> {
+    parse_new_password(&input.new_password).map_err(ApiError::bad_request)?;
+    let (email, hash) = auth
+        .db
+        .call(move |conn| {
+            conn.query_row(
+                "SELECT email, password_hash FROM users WHERE id = ?1",
+                [user_id.0],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+        })
+        .await?;
+    // A stolen login must not be able to guess the current password without limit.
+    auth.check_throttle(&email)?;
+    if input.current_password.chars().count() > PASSWORD_MAX_CHARS
+        || !auth.verify(input.current_password, hash).await?
+    {
+        auth.throttle().record_failure(&email, Instant::now());
+        return Err(ApiError::bad_request("the current password is wrong"));
+    }
+    auth.throttle().clear(&email);
+
+    let new_hash = auth.hash(input.new_password).await?;
+    // Every other login may belong to whoever knew the old password.
+    let keep = caller.map_or(-1, |login| login.id);
+    auth.db
+        .call(move |conn| {
+            let tx = conn.transaction()?;
+            tx.execute(
+                "UPDATE users SET password_hash = ?1 WHERE id = ?2",
+                (&new_hash, user_id.0),
+            )?;
+            tx.execute(
+                "DELETE FROM logins WHERE user_id = ?1 AND id <> ?2",
+                (user_id.0, keep),
+            )?;
+            tx.commit()
+        })
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_logins(
+    State(auth): State<Arc<Auth>>,
+    Extension(user_id): Extension<UserId>,
+    Extension(Caller(caller)): Extension<Caller>,
+) -> Result<Json<Vec<Login>>, ApiError> {
+    let current = caller.map(|login| login.id);
+    let logins = auth
+        .db
+        .call(move |conn| {
+            conn.prepare(&format!(
+                "SELECT id, user_agent, created_at, last_seen_at FROM logins
+                 WHERE user_id = ?1 AND expires_at > {NOW} ORDER BY id DESC"
+            ))?
+            .query_map([user_id.0], |row| login_from_row(row, current))?
+            .collect()
+        })
+        .await?;
+    Ok(Json(logins))
+}
+
+/// Signs out one of the user's devices. Revoking the login this request uses also clears the
+/// cookie.
+async fn revoke_login(
+    State(auth): State<Arc<Auth>>,
+    Extension(user_id): Extension<UserId>,
+    Extension(Caller(caller)): Extension<Caller>,
+    Path(id): Path<i64>,
+) -> Result<(StatusCode, HeaderMap), ApiError> {
+    let deleted = auth
+        .db
+        .call(move |conn| {
+            conn.execute(
+                "DELETE FROM logins WHERE id = ?1 AND user_id = ?2",
+                (id, user_id.0),
+            )
+        })
+        .await?;
+    if deleted == 0 {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "no such sign-in"));
+    }
+    let mut headers = HeaderMap::new();
+    if caller.is_some_and(|login| login.id == id) {
+        headers.insert(header::SET_COOKIE, HeaderValue::from_static(CLEAR_COOKIE));
+    }
+    Ok((StatusCode::NO_CONTENT, headers))
+}
+
+/// A `Set-Cookie` value that clears the cookie.
+const CLEAR_COOKIE: &str = "director_login=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0";
+
+async fn current_user(db: &Db, user_id: UserId) -> Result<User, ApiError> {
+    db.call(move |conn| user_by_id(conn, user_id.0))
+        .await?
+        .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "sign in first"))
+}
+
+fn user_by_id(conn: &Connection, id: i64) -> rusqlite::Result<Option<User>> {
+    conn.query_row(
+        "SELECT id, email, name, created_at FROM users WHERE id = ?1",
+        [id],
+        user_from_row,
+    )
+    .optional()
+}
+
+fn user_from_row(row: &Row) -> rusqlite::Result<User> {
+    Ok(User {
+        id: row.get(0)?,
+        email: row.get(1)?,
+        name: row.get(2)?,
+        created_at: row.get(3)?,
+    })
+}
+
+fn login_from_row(row: &Row, current: Option<i64>) -> rusqlite::Result<Login> {
+    let id = row.get(0)?;
+    Ok(Login {
+        id,
+        user_agent: row.get(1)?,
+        created_at: row.get(2)?,
+        last_seen_at: row.get(3)?,
+        current: current == Some(id),
+    })
+}
+
+/// Stores a login for `user_id` that lasts 30 days, and drops logins that have already expired.
+fn insert_login(
+    conn: &Connection,
+    user_id: i64,
+    token_hash: &str,
+    user_agent: Option<&str>,
+) -> rusqlite::Result<()> {
+    conn.execute(&format!("DELETE FROM logins WHERE expires_at <= {NOW}"), [])?;
+    conn.execute(
+        &format!(
+            "INSERT INTO logins (user_id, token_hash, user_agent, expires_at)
+             VALUES (?1, ?2, ?3, {IN_30_DAYS})"
+        ),
+        (user_id, token_hash, user_agent),
+    )?;
+    Ok(())
+}
+
+/// 32 bytes from the OS generator, as the cookie value (64 hex characters) and the SHA-256 the
+/// database stores.
+fn new_token() -> Result<(String, String), ApiError> {
+    let mut bytes = [0u8; TOKEN_BYTES];
+    getrandom::fill(&mut bytes).map_err(internal)?;
+    let token = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let hash = hash_token(&token);
+    Ok((token, hash))
+}
+
+pub(crate) fn hash_token(token: &str) -> String {
+    format!("{:x}", Sha256::digest(token.as_bytes()))
+}
+
+fn set_cookie(token: &str) -> String {
+    format!(
+        "{COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={COOKIE_MAX_AGE_SECS}"
+    )
+}
+
+/// The login token in the request's cookies, if one is present and shaped like a token.
+fn cookie_token(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .filter_map(|pair| pair.trim().strip_prefix("director_login="))
+        .find(|token| {
+            token.len() == TOKEN_BYTES * 2 && token.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+        .map(str::to_owned)
+}
+
+/// The User-Agent header cut to 300 characters, for the list of signed-in devices.
+fn user_agent(headers: &HeaderMap) -> Option<String> {
+    let value = headers.get(header::USER_AGENT)?.to_str().ok()?;
+    Some(value.chars().take(USER_AGENT_MAX_CHARS).collect())
+}
+
+/// `raw` trimmed, 1 to 100 characters. The error is the reason, ready to show.
+fn parse_name(raw: &str) -> Result<String, String> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err("name must not be empty".to_owned());
+    }
+    if name.chars().count() > NAME_MAX_CHARS {
+        return Err(format!("name must be at most {NAME_MAX_CHARS} characters"));
+    }
+    Ok(name.to_owned())
+}
+
+/// `raw` trimmed and lowercased: 3 to 254 characters, one `@` with text on both sides, no
+/// whitespace or control characters. Nothing is emailed, so this is only an identifier.
+fn parse_email(raw: &str) -> Result<String, String> {
+    let email = raw.trim().to_lowercase();
+    let length = email.chars().count();
+    if !(EMAIL_MIN_CHARS..=EMAIL_MAX_CHARS).contains(&length) {
+        return Err(format!(
+            "email must be {EMAIL_MIN_CHARS} to {EMAIL_MAX_CHARS} characters"
+        ));
+    }
+    if email.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("email must not contain spaces or control characters".to_owned());
+    }
+    match email.split_once('@') {
+        Some((local, domain))
+            if !local.is_empty() && !domain.is_empty() && !domain.contains('@') =>
+        {
+            Ok(email)
+        }
+        _ => Err("email must look like name@example.com".to_owned()),
+    }
+}
+
+fn parse_new_password(password: &str) -> Result<(), String> {
+    let length = password.chars().count();
+    if (PASSWORD_MIN_CHARS..=PASSWORD_MAX_CHARS).contains(&length) {
+        Ok(())
+    } else {
+        Err(format!(
+            "password must be {PASSWORD_MIN_CHARS} to {PASSWORD_MAX_CHARS} characters"
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn hashes_verify_and_the_dummy_hash_is_a_valid_default_argon2id_hash() {
+        let auth = Auth::new(Db::open_in_memory().unwrap());
+        let hash = auth.hash("correct horse battery".to_owned()).await.unwrap();
+        assert!(
+            hash.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"),
+            "{hash}"
+        );
+        assert!(
+            auth.verify("correct horse battery".into(), hash.clone())
+                .await
+                .unwrap()
+        );
+        assert!(
+            !auth
+                .verify("correct horse batterz".into(), hash)
+                .await
+                .unwrap()
+        );
+
+        // Same cost as a real hash, and it verifies (as false) instead of failing to parse.
+        assert!(DUMMY_HASH.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"));
+        assert!(
+            !auth
+                .verify("anything".into(), DUMMY_HASH.to_owned())
+                .await
+                .unwrap()
+        );
+        // A damaged stored hash is an error, not a wrong password.
+        assert!(auth.verify("x".into(), "not a hash".into()).await.is_err());
+    }
+
+    #[test]
+    fn names_emails_and_passwords_are_validated() {
+        assert_eq!(parse_name("  Ada \n").unwrap(), "Ada");
+        assert!(parse_name("  ").is_err());
+        assert!(parse_name(&"a".repeat(NAME_MAX_CHARS)).is_ok());
+        assert!(parse_name(&"a".repeat(NAME_MAX_CHARS + 1)).is_err());
+
+        assert_eq!(
+            parse_email("  Ada@Example.COM ").unwrap(),
+            "ada@example.com"
+        );
+        for bad in [
+            "",
+            "a@",
+            "@b",
+            "ab",
+            "a@b@c",
+            "a b@c",
+            "a@b\u{7}",
+            "no-at-sign",
+        ] {
+            assert!(parse_email(bad).is_err(), "{bad:?}");
+        }
+        assert!(parse_email("a@b").is_ok());
+        let local = |n: usize| format!("{}@b", "a".repeat(n));
+        assert!(parse_email(&local(EMAIL_MAX_CHARS - 2)).is_ok());
+        assert!(parse_email(&local(EMAIL_MAX_CHARS - 1)).is_err());
+
+        assert!(parse_new_password(&"p".repeat(PASSWORD_MIN_CHARS - 1)).is_err());
+        assert!(parse_new_password(&"p".repeat(PASSWORD_MIN_CHARS)).is_ok());
+        // Length counts characters, not bytes.
+        assert!(parse_new_password(&"é".repeat(PASSWORD_MAX_CHARS)).is_ok());
+        assert!(parse_new_password(&"é".repeat(PASSWORD_MAX_CHARS + 1)).is_err());
+    }
+
+    #[test]
+    fn throttle_blocks_the_sixth_attempt_until_the_window_passes() {
+        let mut throttle = Throttle::default();
+        let start = Instant::now();
+        for _ in 0..THROTTLE_MAX_FAILURES - 1 {
+            throttle.record_failure("a@b", start);
+        }
+        assert!(throttle.blocked_for("a@b", start).is_none());
+        throttle.record_failure("a@b", start);
+        assert!(throttle.blocked_for("a@b", start).is_some());
+        assert!(throttle.blocked_for("other@b", start).is_none());
+
+        let almost = start + THROTTLE_WINDOW - Duration::from_secs(1);
+        assert!(throttle.blocked_for("a@b", almost).is_some());
+        let after = start + THROTTLE_WINDOW;
+        assert!(throttle.blocked_for("a@b", after).is_none());
+        // A failure after the window starts a new one rather than extending the old.
+        throttle.record_failure("a@b", after);
+        assert!(throttle.blocked_for("a@b", after).is_none());
+
+        throttle.clear("a@b");
+        assert!(throttle.windows.is_empty());
+    }
+
+    #[test]
+    fn cookie_token_needs_a_64_hex_value_under_our_name() {
+        let token = "ab".repeat(32);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            format!("theme=dark; director_login={token}; other=1")
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(cookie_token(&headers), Some(token.clone()));
+
+        for bad in [
+            format!("director_login={}", &token[..63]),
+            format!("director_login={}", "zz".repeat(32)),
+            format!("xdirector_login={token}"),
+            String::new(),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::COOKIE, bad.parse().unwrap());
+            assert_eq!(cookie_token(&headers), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn tokens_are_random_and_stored_as_their_sha256() {
+        let (token, hash) = new_token().unwrap();
+        assert_eq!(token.len(), 64);
+        assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(hash, hash_token(&token));
+        assert_eq!(hash.len(), 64);
+        assert_ne!(token, hash);
+        assert_ne!(token, new_token().unwrap().0);
+        // SHA-256("abc"), FIPS 180-2 test vector.
+        assert_eq!(
+            hash_token("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn user_agent_is_cut_to_300_characters() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::USER_AGENT, "u".repeat(400).parse().unwrap());
+        assert_eq!(
+            user_agent(&headers).unwrap().chars().count(),
+            USER_AGENT_MAX_CHARS
+        );
+        assert_eq!(user_agent(&HeaderMap::new()), None);
+    }
+}
