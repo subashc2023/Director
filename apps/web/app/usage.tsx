@@ -51,7 +51,7 @@ export function priceNote(prices: TokenPrices): string | null {
 export function modelPath(id: string): string | null {
   const parts = id.split("/");
   return parts.length === 2 && parts.every((part) => part !== "")
-    ? `/supply/models/${parts.map(encodeURIComponent).join("/")}`
+    ? `/usage/models/${parts.map(encodeURIComponent).join("/")}`
     : null;
 }
 

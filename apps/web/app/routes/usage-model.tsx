@@ -7,8 +7,8 @@ import {
   PriceCell,
   priceNote,
   RouteError,
-} from "../supply";
-import type { Route } from "./+types/supply-model";
+} from "../usage";
+import type { Route } from "./+types/usage-model";
 
 export async function clientLoader({ params }: Route.ClientLoaderArgs) {
   const id = `${params.author}/${params.slug}`;
@@ -16,7 +16,7 @@ export async function clientLoader({ params }: Route.ClientLoaderArgs) {
   return { id, endpoints: await api<ModelEndpoint[]>(path) };
 }
 
-export default function SupplyModel({ loaderData }: Route.ComponentProps) {
+export default function UsageModel({ loaderData }: Route.ComponentProps) {
   const { id, endpoints } = loaderData;
   const hasPerformance = endpoints.some((e) => e.latency_ms_p50 !== null || e.throughput_tps_p50 !== null);
   return (
@@ -24,7 +24,7 @@ export default function SupplyModel({ loaderData }: Route.ComponentProps) {
       <h1>{id}</h1>
       <p className="muted">
         Providers serving this model. Prices are US dollars per million tokens.{" "}
-        <Link to="/supply/models">Back to models</Link>
+        <Link to="/usage/models">Back to models</Link>
       </p>
       {endpoints.length === 0 ? (
         <p>No provider serves this model right now.</p>

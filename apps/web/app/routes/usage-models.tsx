@@ -2,14 +2,14 @@ import { useState } from "react";
 import { Link } from "react-router";
 import { api } from "../api";
 import type { ModelCatalog } from "../bindings/ModelCatalog";
-import { formatTokens, modelPath, PriceCell, priceNote, RouteError } from "../supply";
-import type { Route } from "./+types/supply-models";
+import { formatTokens, modelPath, PriceCell, priceNote, RouteError } from "../usage";
+import type { Route } from "./+types/usage-models";
 
 export function clientLoader(): Promise<ModelCatalog> {
   return api<ModelCatalog>("/openrouter/models");
 }
 
-export default function SupplyModels({ loaderData }: Route.ComponentProps) {
+export default function UsageModels({ loaderData }: Route.ComponentProps) {
   const [filter, setFilter] = useState("");
   const needle = filter.trim().toLowerCase();
   const models = loaderData.models.filter(
@@ -20,7 +20,7 @@ export default function SupplyModels({ loaderData }: Route.ComponentProps) {
     <div className="wide">
       <h1>Models</h1>
       <p className="muted">
-        Prices are US dollars per million tokens. <Link to="/supply">Back to Supply</Link>
+        Prices are US dollars per million tokens. <Link to="/usage">Back to Usage</Link>
       </p>
       <div className="row">
         <input

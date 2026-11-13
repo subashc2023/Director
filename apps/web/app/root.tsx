@@ -36,11 +36,8 @@ export default function App() {
       <nav>
         <strong>Director</strong>
         <NavLink to="/chat">Chat</NavLink>
-        <NavLink to="/" end>
-          Overview
-        </NavLink>
         <NavLink to="/projects">Projects</NavLink>
-        <NavLink to="/supply">Supply</NavLink>
+        <NavLink to="/usage">Usage</NavLink>
       </nav>
       <main>
         <Outlet />
