@@ -5,6 +5,17 @@ export function compactTokens(count: number): string {
   return String(count);
 }
 
+/** "<1 ms", "15 ms", "1.4 s", "2 min 5 s": how long something ran, from whole milliseconds. */
+export function formatDuration(ms: number): string {
+  if (ms < 1) return "<1 ms";
+  if (ms < 1000) return `${ms} ms`;
+  // Rounded first, so 59.96 s shows as 1 min 0 s, not 60 s.
+  const tenths = Math.round(ms / 100);
+  if (tenths < 600) return `${tenths / 10} s`;
+  const seconds = Math.round(ms / 1000);
+  return `${Math.floor(seconds / 60)} min ${seconds % 60} s`;
+}
+
 const units: [limit: number, unit: Intl.RelativeTimeFormatUnit, seconds: number][] = [
   [60, "second", 1],
   [3600, "minute", 60],

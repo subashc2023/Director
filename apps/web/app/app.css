@@ -1618,8 +1618,8 @@ tbody th {
 }
 
 /*
- * A tool call: a wrench, its name, arguments and status on one line; an arrow and its result on
- * the next. Each line is cut to fit; `whole` (opened, or waiting for approval) wraps both in full,
+ * A tool call: a wrench, its name, arguments and status on one line; an arrow, its result and how
+ * long the tool ran on the next. Each line is cut to fit; `whole` (opened, or waiting for approval) wraps both in full,
  * one argument a line. A finished call is green (ok) or red (failed): a tinted block and border,
  * or, with data-tool-style="outline" on <html>, the border only.
  */
@@ -1707,7 +1707,8 @@ tbody th {
   display: block;
 }
 
-.call-status {
+.call-status,
+.call-time {
   flex: none;
   color: var(--fg-muted);
   font-size: 0.85rem;

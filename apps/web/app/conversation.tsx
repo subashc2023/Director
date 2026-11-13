@@ -12,6 +12,7 @@ import type { SessionState } from "./bindings/SessionState";
 import type { SessionUpdate } from "./bindings/SessionUpdate";
 import type { ShowBranch } from "./bindings/ShowBranch";
 import { Composer } from "./composer";
+import { formatDuration } from "./format";
 import { errorText } from "./load";
 import { useWorkspace, type ChatView, type ConfigPatch, type ToolPolicies } from "./workspace";
 
@@ -885,6 +886,7 @@ function ToolRow({
   const whole = open || asking;
   const pairs = args === null ? null : argPairs(args);
   const output = result?.output ?? null;
+  const ranFor = result?.duration_ms ?? null;
   // One line drops line breaks, so text that has them can always be opened.
   const multiline =
     (output?.includes("\n") ?? false) ||
@@ -949,6 +951,12 @@ function ToolRow({
           <div ref={resultLine} className="call-result">
             {whole ? prettyJson(output) : output}
           </div>
+          {/* Outside the part cut to fit, so it always shows. None when the tool didn't run. */}
+          {ranFor !== null && (
+            <span className="call-time" title="How long the tool ran">
+              {formatDuration(ranFor)}
+            </span>
+          )}
         </div>
       )}
       {asking && (
