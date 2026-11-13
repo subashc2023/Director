@@ -250,6 +250,10 @@ const MIGRATIONS: &[&str] = &[
     // 11: a session's thinking level (`chat_completions::Effort`); NULL: the model's default.
     "ALTER TABLE chat_sessions ADD COLUMN effort TEXT
         CHECK (effort IN ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'));",
+    // 12: the most tokens a session's replies may use (`CallOptions::max_output_tokens`); NULL:
+    // the daemon's default. The upper bound is a `u32`'s.
+    "ALTER TABLE chat_sessions ADD COLUMN max_output_tokens INTEGER
+        CHECK (max_output_tokens BETWEEN 1 AND 4294967295);",
 ];
 
 /// The schema version this build writes: the number of migrations.
@@ -779,6 +783,36 @@ mod tests {
             conn.execute("UPDATE chat_sessions SET effort = 'ultra'", [])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn migration_12_gives_earlier_sessions_the_default_reply_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("director.db");
+        let conn = Connection::open(&path).unwrap();
+        for sql in &MIGRATIONS[..11] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 11).unwrap();
+        conn.execute_batch("INSERT INTO chat_sessions (title, model) VALUES ('t', 'a/b');")
+            .unwrap();
+        drop(conn);
+
+        let db = Db::open(&path).unwrap();
+
+        assert_eq!(
+            query::<String>(
+                &db,
+                "SELECT COALESCE(max_output_tokens, 'null') FROM chat_sessions"
+            ),
+            ["null"]
+        );
+        let conn = db.0.lock().unwrap();
+        let set =
+            |tokens: i64| conn.execute("UPDATE chat_sessions SET max_output_tokens = ?1", [tokens]);
+        assert!(set(64_000).is_ok());
+        assert!(set(0).is_err());
+        assert!(set(4_294_967_296).is_err());
     }
 
     #[test]

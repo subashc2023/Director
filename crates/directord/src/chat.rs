@@ -33,7 +33,7 @@ use tokio::time::Instant;
 use ts_rs::TS;
 
 use crate::auth::UserId;
-use crate::chat_completions::{FinishReason, Message, ToolCall, ToolSpec, tools_json};
+use crate::chat_completions::{CallOptions, FinishReason, Message, ToolCall, ToolSpec, tools_json};
 use crate::chat_store::{self, ChatEntry, HISTORY_CHAR_BUDGET};
 use crate::db::Db;
 use crate::http::{ApiError, ApiErrorBody};
@@ -356,6 +356,9 @@ impl Chat {
             tool_policies: input.tool_policies,
         };
         tools::check_policies(&tools.tool_policies).map_err(SessionError::Invalid)?;
+        if let Some(tokens) = input.max_output_tokens {
+            sessions::check_max_output_tokens(tokens).map_err(SessionError::Invalid)?;
+        }
         self.inference
             .ready(provider)
             .map_err(SessionError::NotConfigured)?;
@@ -363,13 +366,16 @@ impl Chat {
         let mut reservation = self.reserve(None)?;
         let title = sessions::title_from(&input.text);
         let text = input.text;
-        let effort = input.effort;
+        let options = CallOptions {
+            effort: input.effort,
+            max_output_tokens: input.max_output_tokens,
+        };
         let (mut session, entry) = self
             .db
             .call(move |conn| {
                 let tx = conn.transaction()?;
                 let session =
-                    sessions::create(&tx, user, &title, &model, &tools, provider.id, effort)?;
+                    sessions::create(&tx, user, &title, &model, &tools, provider.id, options)?;
                 let entry = chat_store::insert_user(&tx, session.id, &text, None)?;
                 tx.commit()?;
                 Ok((session, entry))
@@ -381,10 +387,10 @@ impl Chat {
         Ok(NewSessionReply { session, entry })
     }
 
-    /// Changes the session's provider, model, thinking level and/or tool settings; applies from
-    /// its next model call. A new provider or model is checked against the other as they will be
-    /// after the change: an OpenRouter session can't take `claude-haiku-5-5`, nor move to
-    /// OpenRouter while it keeps that model.
+    /// Changes the session's provider, model, thinking level, reply limit and/or tool settings;
+    /// applies from its next model call. A new provider or model is checked against the other as
+    /// they will be after the change: an OpenRouter session can't take `claude-haiku-5-5`, nor
+    /// move to OpenRouter while it keeps that model.
     pub async fn update(
         &self,
         user: UserId,
@@ -403,8 +409,12 @@ impl Chat {
         let tool_policies = update.tool_policies;
         let provider = update.provider;
         let effort = update.effort;
+        let max_output_tokens = update.max_output_tokens;
         if let Some(provider) = &provider {
             providers::check_provider(provider).map_err(SessionError::Invalid)?;
+        }
+        if let Some(Some(tokens)) = max_output_tokens {
+            sessions::check_max_output_tokens(tokens).map_err(SessionError::Invalid)?;
         }
         let updated = self
             .db
@@ -433,6 +443,7 @@ impl Chat {
                     tool_policies: tool_policies.as_ref(),
                     provider: provider.as_deref(),
                     effort,
+                    max_output_tokens,
                 };
                 let session = sessions::update(&tx, user, id, &changes)?;
                 tx.commit()?;
@@ -623,6 +634,7 @@ impl Chat {
                     settings.model,
                     prompt.chars().count(),
                     tool_chars(&specs),
+                    settings.options.output_limit(),
                 )
             })
             .await?;
@@ -873,7 +885,7 @@ async fn drive_turn(
             .complete(
                 provider,
                 &settings.model,
-                settings.effort,
+                settings.options,
                 &messages,
                 &specs,
             )
@@ -1243,7 +1255,7 @@ mod tests {
                     "vendor/model",
                     &Default::default(),
                     "openrouter",
-                    None,
+                    CallOptions::default(),
                 )?;
                 assert_eq!(session.id, SESSION);
                 Ok(user)
@@ -1294,7 +1306,7 @@ mod tests {
                         model,
                         &Default::default(),
                         "openrouter",
-                        None,
+                        CallOptions::default(),
                     )
                 })
                 .await
@@ -2120,7 +2132,7 @@ mod tests {
                     "a/b",
                     &Default::default(),
                     "openrouter",
-                    None,
+                    CallOptions::default(),
                 )?;
                 Ok(user)
             })
@@ -2702,6 +2714,71 @@ mod tests {
             .map(|n| seen[n].body.get("reasoning").cloned())
             .collect();
         assert_eq!(sent, [None, Some(json!({ "effort": "high" })), None]);
+    }
+
+    #[tokio::test]
+    async fn the_reply_limit_goes_with_each_call_and_a_change_applies_to_the_next() {
+        let h = harness(vec![text_reply("a"), text_reply("b"), text_reply("c")]).await;
+        let app = app(&h);
+        let uri = format!("/sessions/{SESSION}");
+        let patch = |body: Value| {
+            let app = app.clone();
+            let uri = uri.clone();
+            async move { call(&app, Method::PATCH, &uri, Some(body)).await }
+        };
+        let reserve = || {
+            let app = app.clone();
+            let uri = format!("{uri}/context");
+            async move { call(&app, Method::GET, &uri, None).await.1["output_reserve_tokens"].clone() }
+        };
+
+        h.say("at the default").await;
+        assert_eq!(reserve().await, 8_192);
+        let (status, session) = patch(json!({ "max_output_tokens": 32_768 })).await;
+        assert_eq!(
+            (status, &session["max_output_tokens"]),
+            (StatusCode::OK, &json!(32_768))
+        );
+        assert_eq!(reserve().await, 32_768);
+        h.say("at 32k").await;
+        // Zero is refused and changes nothing.
+        let (status, body) = patch(json!({ "max_output_tokens": 0 })).await;
+        assert_eq!(
+            (status, &body["error"]),
+            (
+                StatusCode::BAD_REQUEST,
+                &json!("max_output_tokens must be at least 1")
+            )
+        );
+        let (_, session) = patch(json!({ "max_output_tokens": null })).await;
+        assert_eq!(session["max_output_tokens"], Value::Null);
+        h.say("at the default again").await;
+
+        let seen = h.fake.seen();
+        let sent: Vec<&Value> = (0..3)
+            .map(|n| &seen[n].body["max_completion_tokens"])
+            .collect();
+        assert_eq!(sent, [&json!(8_192), &json!(32_768), &json!(8_192)]);
+    }
+
+    #[tokio::test]
+    async fn a_new_session_can_start_with_a_reply_limit_but_not_zero() {
+        let h = harness(vec![text_reply("a")]).await;
+        let app = app(&h);
+        let new = |max_output_tokens: u32| {
+            json!({
+                "text": "hi", "model": null, "max_output_tokens": max_output_tokens,
+                "hidden_toolsets": [], "tool_policies": {},
+            })
+        };
+        let (status, body) = call(&app, Method::POST, "/sessions", Some(new(0))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let (status, reply) = call(&app, Method::POST, "/sessions", Some(new(16_384))).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+        assert_eq!(reply["session"]["max_output_tokens"], 16_384);
+        h.chat.wait_idle().await;
+        assert_eq!(h.fake.seen().len(), 1);
+        assert_eq!(h.fake.seen()[0].body["max_completion_tokens"], 16_384);
     }
 
     #[tokio::test]
@@ -4129,7 +4206,7 @@ mod tests {
                     "a/b",
                     &Default::default(),
                     "openrouter",
-                    None,
+                    CallOptions::default(),
                 )?;
                 chat_store::insert_user(conn, 1, "go", None)?;
                 conn.execute(

@@ -21,10 +21,12 @@ use crate::money::UsdNanos;
 use crate::providers::{self, Dialect};
 use crate::secret::Secret;
 
-/// Upper bound on the tokens one call may generate.
-pub const MAX_COMPLETION_TOKENS: u32 = 8_192;
-/// The whole call, from connecting to the last byte of the body.
-pub const CALL_TIMEOUT: Duration = Duration::from_secs(120);
+/// The tokens one call's reply may use, thinking included, unless its session sets a limit.
+pub const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 8_192;
+/// How long a call at the default limit may take, from connecting to the last byte of the body.
+const BASE_CALL_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long any call may take, whatever its limit.
+const MAX_CALL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// The whole of a model-list request.
 pub const LIST_TIMEOUT: Duration = Duration::from_secs(20);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -98,6 +100,33 @@ impl Effort {
         efforts.sort_unstable_by(|a, b| b.cmp(a));
         efforts.dedup();
         efforts
+    }
+}
+
+/// What a session asks of each of its model calls besides the conversation. `None`s are defaults:
+/// the model's thinking level, and `DEFAULT_MAX_OUTPUT_TOKENS`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CallOptions {
+    pub effort: Option<Effort>,
+    /// Most tokens the reply may use, thinking included. Not checked against the model's own
+    /// limit: a provider refuses a limit its model can't take.
+    pub max_output_tokens: Option<u32>,
+}
+
+impl CallOptions {
+    /// The reply's token limit.
+    pub fn output_limit(self) -> u32 {
+        self.max_output_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS)
+    }
+
+    /// How long the call may take: 120 seconds per 8,192 tokens of its limit, at least 120
+    /// seconds and at most 30 minutes. Replies aren't streamed, so nothing arrives before the
+    /// whole reply, and a larger limit is room for a longer one.
+    pub fn timeout(self) -> Duration {
+        let base = BASE_CALL_TIMEOUT.as_secs();
+        let scaled =
+            (base * u64::from(self.output_limit())).div_ceil(u64::from(DEFAULT_MAX_OUTPUT_TOKENS));
+        Duration::from_secs(scaled.clamp(base, MAX_CALL_TIMEOUT.as_secs()))
     }
 }
 
@@ -240,8 +269,9 @@ pub enum ChatError {
     PaymentRequired(String),
     /// Network failure, 408, 429, 5xx, or an error the model's provider reported.
     Unavailable(String),
-    /// The call did not finish within `CALL_TIMEOUT` (`LIST_TIMEOUT` for a model list).
-    Timeout,
+    /// The call did not finish within this time (`CallOptions::timeout`, or `LIST_TIMEOUT` for a
+    /// model list).
+    Timeout(Duration),
     /// Any other 4xx: the endpoint refused the request (unknown model, no tool support, ...).
     Refused { status: u16, message: String },
     /// A 2xx whose body is oversized, not JSON, or not shaped like a completion.
@@ -266,10 +296,10 @@ impl fmt::Display for ChatError {
                 write!(f, "out of credits or over a spending limit: {message}")
             }
             ChatError::Unavailable(message) => write!(f, "the model is unavailable: {message}"),
-            ChatError::Timeout => write!(
+            ChatError::Timeout(limit) => write!(
                 f,
                 "the model did not answer within {} seconds",
-                CALL_TIMEOUT.as_secs()
+                limit.as_secs()
             ),
             ChatError::Refused { status, message } => {
                 write!(f, "the request was refused ({status}): {message}")
@@ -299,11 +329,11 @@ pub fn tools_json(tools: &[ToolSpec]) -> Vec<Value> {
         .collect()
 }
 
-/// The HTTP client model calls and model lists share. Panics if the TLS stack can't initialize,
-/// which is a broken installation, not a runtime condition.
+/// The HTTP client model calls and model lists share; each request's whole timeout is set by
+/// `send`. Panics if the TLS stack can't initialize, which is a broken installation, not a
+/// runtime condition.
 pub fn http_client() -> Client {
     Client::builder()
-        .timeout(CALL_TIMEOUT)
         .connect_timeout(CONNECT_TIMEOUT)
         // A redirect would carry the request, and the key, to a host nobody configured.
         .redirect(redirect::Policy::none())
@@ -360,13 +390,14 @@ impl Endpoint<'_> {
 
 /// Sends `model` the conversation and returns its reply. One attempt, no retries: a retry could
 /// be billed twice, and the caller decides what a failure means. No `tools` field is sent when
-/// `tools` is empty, and no thinking level without `effort` (the model's default applies).
+/// `tools` is empty, and no thinking level without `options.effort` (the model's default
+/// applies).
 pub async fn complete(
     http: &Client,
     endpoint: &Endpoint<'_>,
     dialect: Dialect,
     model: &str,
-    effort: Option<Effort>,
+    options: CallOptions,
     messages: &[Message],
     tools: &[ToolSpec],
 ) -> Result<Completion, ChatError> {
@@ -378,8 +409,8 @@ pub async fn complete(
         Dialect::OpenRouter => "max_completion_tokens",
         Dialect::Ollama => "max_tokens",
     };
-    body[max_tokens] = MAX_COMPLETION_TOKENS.into();
-    if let Some(effort) = effort {
+    body[max_tokens] = options.output_limit().into();
+    if let Some(effort) = options.effort {
         match dialect {
             Dialect::OpenRouter => body["reasoning"] = json!({ "effort": effort }),
             Dialect::Ollama => body["reasoning_effort"] = json!(effort),
@@ -392,7 +423,7 @@ pub async fn complete(
         .post(endpoint.url("chat/completions"))
         .header(header::CONTENT_TYPE, "application/json")
         .body(body.to_string());
-    let (status, bytes) = send(endpoint.bearer(request)?).await?;
+    let (status, bytes) = send(endpoint.bearer(request)?, options.timeout()).await?;
     if (200..300).contains(&status) {
         parse_completion(&bytes, model, dialect, endpoint.slot())
     } else {
@@ -415,8 +446,8 @@ pub async fn list_models(http: &Client, endpoint: &Endpoint<'_>) -> Result<Vec<S
     struct Entry {
         id: String,
     }
-    let request = http.get(endpoint.url("models")).timeout(LIST_TIMEOUT);
-    let (status, bytes) = send(endpoint.bearer(request)?).await?;
+    let request = http.get(endpoint.url("models"));
+    let (status, bytes) = send(endpoint.bearer(request)?, LIST_TIMEOUT).await?;
     if !(200..300).contains(&status) {
         return Err(error_for_status(
             status,
@@ -429,15 +460,20 @@ pub async fn list_models(http: &Client, endpoint: &Endpoint<'_>) -> Result<Vec<S
     Ok(list.data.into_iter().map(|entry| entry.id).collect())
 }
 
-/// Sends `request`; its status and body, read up to `MAX_BODY_BYTES`.
-pub(crate) async fn send(request: RequestBuilder) -> Result<(u16, Vec<u8>), ChatError> {
-    let response = request.send().await.map_err(transport_error)?;
+/// Sends `request`, which must finish within `timeout`; its status and body, read up to
+/// `MAX_BODY_BYTES`.
+pub(crate) async fn send(
+    request: RequestBuilder,
+    timeout: Duration,
+) -> Result<(u16, Vec<u8>), ChatError> {
+    let failed = |err| transport_error(err, timeout);
+    let response = request.timeout(timeout).send().await.map_err(failed)?;
     let status = response.status().as_u16();
-    Ok((status, read_capped(response).await?))
+    Ok((status, read_capped(response, timeout).await?))
 }
 
 /// Reads the body, failing once it exceeds `MAX_BODY_BYTES`.
-async fn read_capped(mut response: Response) -> Result<Vec<u8>, ChatError> {
+async fn read_capped(mut response: Response, timeout: Duration) -> Result<Vec<u8>, ChatError> {
     let too_big = || ChatError::BadResponse(format!("body over {MAX_BODY_BYTES} bytes"));
     if response
         .content_length()
@@ -446,7 +482,11 @@ async fn read_capped(mut response: Response) -> Result<Vec<u8>, ChatError> {
         return Err(too_big());
     }
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|err| transport_error(err, timeout))?
+    {
         if body.len() + chunk.len() > MAX_BODY_BYTES {
             return Err(too_big());
         }
@@ -455,9 +495,10 @@ async fn read_capped(mut response: Response) -> Result<Vec<u8>, ChatError> {
     Ok(body)
 }
 
-fn transport_error(err: reqwest::Error) -> ChatError {
+/// `timeout`: the request's, which is what a timeout means it passed.
+fn transport_error(err: reqwest::Error, timeout: Duration) -> ChatError {
     if err.is_timeout() {
-        ChatError::Timeout
+        ChatError::Timeout(timeout)
     } else {
         // Without the URL: it is configuration, not information.
         ChatError::Unavailable(err.without_url().to_string())
@@ -829,14 +870,14 @@ mod tests {
     use super::*;
     use crate::openrouter::INFERENCE_KEY_VAR;
 
-    /// Calls the fake in OpenRouter's dialect with a key and no thinking level, unless a test
+    /// Calls the fake in OpenRouter's dialect with a key and the default options, unless a test
     /// changes them.
     struct TestClient {
         http: Client,
         base: Url,
         dialect: Dialect,
         key: Option<&'static str>,
-        effort: Option<Effort>,
+        options: CallOptions,
     }
 
     impl TestClient {
@@ -850,7 +891,7 @@ mod tests {
                 base,
                 dialect: Dialect::OpenRouter,
                 key: Some("sk-test"),
-                effort: None,
+                options: CallOptions::default(),
             }
         }
 
@@ -875,7 +916,7 @@ mod tests {
                 &self.endpoint(),
                 self.dialect,
                 model,
-                self.effort,
+                self.options,
                 messages,
                 tools,
             )
@@ -1005,10 +1046,10 @@ mod tests {
         let reply = || answer(json!({ "role": "assistant", "content": "ok" }));
         let fake = FakeEndpoint::start(vec![reply(), reply()]).await;
         let mut client = TestClient::new(&fake);
-        client.effort = Some(Effort::Xhigh);
+        client.options.effort = Some(Effort::Xhigh);
         client.complete("a/b", &user("x"), &[]).await.unwrap();
         client.dialect = Dialect::Ollama;
-        client.effort = Some(Effort::Low);
+        client.options.effort = Some(Effort::Low);
         client
             .complete("gpt-oss:20b", &user("x"), &[])
             .await
@@ -1019,6 +1060,57 @@ mod tests {
         assert_eq!(seen[0].body.get("reasoning_effort"), None);
         assert_eq!(seen[1].body["reasoning_effort"], "low");
         assert_eq!(seen[1].body.get("reasoning"), None);
+    }
+
+    #[tokio::test]
+    async fn each_dialect_sends_the_sessions_reply_limit_in_its_own_field() {
+        let reply = || answer(json!({ "role": "assistant", "content": "ok" }));
+        let fake = FakeEndpoint::start(vec![reply(), reply()]).await;
+        let mut client = TestClient::new(&fake);
+        client.options.max_output_tokens = Some(32_768);
+        client.complete("a/b", &user("x"), &[]).await.unwrap();
+        client.dialect = Dialect::Ollama;
+        client.options.max_output_tokens = Some(1_024);
+        client
+            .complete("gpt-oss:20b", &user("x"), &[])
+            .await
+            .unwrap();
+
+        let seen = fake.seen();
+        assert_eq!(seen[0].body["max_completion_tokens"], 32_768);
+        assert_eq!(seen[1].body["max_tokens"], 1_024);
+    }
+
+    #[test]
+    fn a_calls_timeout_grows_with_its_limit_between_two_and_thirty_minutes() {
+        let timeout = |max_output_tokens| {
+            CallOptions {
+                effort: None,
+                max_output_tokens,
+            }
+            .timeout()
+            .as_secs()
+        };
+        assert_eq!(timeout(None), 120);
+        assert_eq!(timeout(Some(8_192)), 120);
+        assert_eq!(timeout(Some(1_024)), 120);
+        assert_eq!(timeout(Some(32_768)), 480);
+        assert_eq!(timeout(Some(64_000)), 938);
+        assert_eq!(timeout(Some(128_000)), 1_800);
+        assert_eq!(timeout(Some(u32::MAX)), 1_800);
+    }
+
+    #[tokio::test]
+    async fn a_call_that_outlasts_its_timeout_says_how_long_it_had() {
+        let never = std::sync::Arc::new(tokio::sync::Notify::new());
+        let fake = FakeEndpoint::start(vec![Reply::json(200, json!({})).wait_for(never)]).await;
+        let request = http_client().get(fake.base.clone());
+        let err = send(request, Duration::from_millis(200)).await.unwrap_err();
+        assert_eq!(err, ChatError::Timeout(Duration::from_millis(200)));
+        assert_eq!(
+            ChatError::Timeout(Duration::from_secs(480)).to_string(),
+            "the model did not answer within 480 seconds"
+        );
     }
 
     #[test]

@@ -6,7 +6,12 @@ export type ModelSummary = {
 /**
  * A valid `ModelId`: `author/slug`.
  */
-id: string, name: string, context_length: number, input_modalities: Array<string>, output_modalities: Array<string>, 
+id: string, name: string, context_length: number, 
+/**
+ * Most tokens a reply may use, as the endpoint OpenRouter routes to first allows
+ * (`top_provider.max_completion_tokens`); `None` when the catalog doesn't say.
+ */
+max_output_tokens: number | null, input_modalities: Array<string>, output_modalities: Array<string>, 
 /**
  * `"tools"` is in the model's `supported_parameters`: it can be offered tools. A model
  * whose entry lists no parameters is reported as not supporting them.

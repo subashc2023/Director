@@ -9,7 +9,7 @@ use ts_rs::TS;
 
 use crate::anthropic;
 use crate::chat_completions::{
-    self, ApiKey, ChatError, Completion, Effort, Endpoint, LIST_TIMEOUT, Message, ToolSpec,
+    self, ApiKey, CallOptions, ChatError, Completion, Effort, Endpoint, Message, ToolSpec,
 };
 use crate::keys::Keys;
 use crate::money::UsdNanos;
@@ -26,6 +26,10 @@ pub struct ProviderModel {
     pub id: String,
     pub name: String,
     pub context_length: Option<u32>,
+    /// Most tokens a reply may use, thinking included, when the provider says: OpenRouter's from
+    /// its catalog, Anthropic's from its model list, OpenAI's from the catalog entry it is priced
+    /// as (OpenAI's list doesn't say); Ollama's list doesn't say.
+    pub max_output_tokens: Option<u32>,
     /// Per 1M tokens. `None`: no price known, so calls with it are unpriced.
     pub prices: Option<TokenPrices>,
     /// Whether it can be offered tools; `None` when the provider doesn't say.
@@ -104,15 +108,15 @@ impl Inference {
         }
     }
 
-    /// Sends `model` at `provider` the conversation, at thinking level `effort` (`None`: the
-    /// model's default; see each wire's `complete`), and sets the reply's cost: as the provider
-    /// reported it, estimated from OpenRouter's prices, or zero for a local server. Without the
-    /// provider's key it is `NotConfigured` and nothing is sent.
+    /// Sends `model` at `provider` the conversation with the session's `options` (see each wire's
+    /// `complete`), and sets the reply's cost: as the provider reported it, estimated from
+    /// OpenRouter's prices, or zero for a local server. Without the provider's key it is
+    /// `NotConfigured` and nothing is sent.
     pub async fn complete(
         &self,
         provider: &ProviderDef,
         model: &str,
-        effort: Option<Effort>,
+        options: CallOptions,
         messages: &[Message],
         tools: &[ToolSpec],
     ) -> Result<Completion, ChatError> {
@@ -120,15 +124,15 @@ impl Inference {
         let mut completion = match provider.wire {
             Wire::ChatCompletions(dialect) => {
                 chat_completions::complete(
-                    &self.http, &endpoint, dialect, model, effort, messages, tools,
+                    &self.http, &endpoint, dialect, model, options, messages, tools,
                 )
                 .await?
             }
             Wire::OpenAiResponses => {
-                openai::complete(&self.http, &endpoint, model, effort, messages, tools).await?
+                openai::complete(&self.http, &endpoint, model, options, messages, tools).await?
             }
             Wire::AnthropicMessages => {
-                anthropic::complete(&self.http, &endpoint, model, effort, messages, tools).await?
+                anthropic::complete(&self.http, &endpoint, model, options, messages, tools).await?
             }
         };
         completion.cost = match provider.pricing {
@@ -165,6 +169,7 @@ impl Inference {
                         id,
                         name: None,
                         context_length: None,
+                        max_output_tokens: None,
                         efforts: Vec::new(),
                     })
                     .collect()
@@ -196,17 +201,21 @@ impl Inference {
                     }
                     _ => None,
                 };
-                let efforts = match provider.wire {
-                    Wire::AnthropicMessages => model.efforts,
-                    Wire::OpenAiResponses => priced
-                        .map(|priced| priced.summary.efforts.clone())
-                        .unwrap_or_default(),
+                let (efforts, max_output_tokens) = match provider.wire {
+                    Wire::AnthropicMessages => (model.efforts, model.max_output_tokens),
+                    Wire::OpenAiResponses => priced.map_or((Vec::new(), None), |priced| {
+                        (
+                            priced.summary.efforts.clone(),
+                            priced.summary.max_output_tokens,
+                        )
+                    }),
                     // Ollama's metadata names no levels: gpt-oss takes low to high, other
                     // thinking models only on or off. OpenRouter returned above.
-                    Wire::ChatCompletions(_) => Vec::new(),
+                    Wire::ChatCompletions(_) => (Vec::new(), None),
                 };
                 ProviderModel {
                     efforts,
+                    max_output_tokens,
                     // Neither Anthropic nor OpenAI says, and the catalog's is OpenRouter's own.
                     default_effort: None,
                     name: model.name.unwrap_or_else(|| model.id.clone()),
@@ -250,6 +259,7 @@ fn catalog_model(model: &PricedModel) -> ProviderModel {
         id: summary.id.clone(),
         name: summary.name.clone(),
         context_length: Some(summary.context_length),
+        max_output_tokens: summary.max_output_tokens,
         prices: Some(summary.prices.clone()),
         supports_tools: Some(summary.supports_tools),
         priced_as: None,
@@ -281,10 +291,9 @@ pub fn list_failure(source: &str, err: &ChatError) -> String {
         ChatError::PaymentRequired(message) | ChatError::Unavailable(message) => {
             format!("{source} is unavailable: {message}")
         }
-        ChatError::Timeout => format!(
-            "{source} didn't answer within {} seconds",
-            LIST_TIMEOUT.as_secs()
-        ),
+        ChatError::Timeout(limit) => {
+            format!("{source} didn't answer within {} seconds", limit.as_secs())
+        }
         ChatError::Refused { status, message } => {
             format!("{source} refused the request ({status}): {message}")
         }
@@ -294,6 +303,8 @@ pub fn list_failure(source: &str, err: &ChatError) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use serde_json::{Value, json};
 
     use super::*;
@@ -379,6 +390,7 @@ mod tests {
                 "pricing": { "prompt": prompt, "completion": completion },
                 "supported_parameters": ["tools"],
                 "reasoning": { "supported_efforts": ["high", "low", "none"], "default_effort": "low" },
+                "top_provider": { "max_completion_tokens": 128000 },
             })
         };
         Reply::json(
@@ -412,7 +424,7 @@ mod tests {
             ("ollama", "llama3.2:3b"),
         ] {
             inference
-                .complete(provider(id), model, None, &user(), &[])
+                .complete(provider(id), model, CallOptions::default(), &user(), &[])
                 .await
                 .unwrap();
         }
@@ -474,7 +486,7 @@ mod tests {
             ("ollama", "llama3.2:3b"),
         ] {
             let completion = inference
-                .complete(provider(id), model, None, &user(), &[])
+                .complete(provider(id), model, CallOptions::default(), &user(), &[])
                 .await
                 .unwrap();
             costs.push(completion.cost.map(UsdNanos::nanos));
@@ -500,7 +512,7 @@ mod tests {
             .complete(
                 provider("anthropic"),
                 "claude-haiku-5-5",
-                None,
+                CallOptions::default(),
                 &user(),
                 &[],
             )
@@ -524,7 +536,7 @@ mod tests {
             assert_eq!(inference.ready(provider(id)), Err(slot));
             assert_eq!(
                 inference
-                    .complete(provider(id), "m", None, &user(), &[])
+                    .complete(provider(id), "m", CallOptions::default(), &user(), &[])
                     .await
                     .unwrap_err(),
                 ChatError::NotConfigured(slot)
@@ -559,7 +571,7 @@ mod tests {
         keys.save(OPENAI_KEY, "sk-saved-later").await.unwrap();
         assert_eq!(inference.ready(openai), Ok(()));
         inference
-            .complete(openai, "m", None, &user(), &[])
+            .complete(openai, "m", CallOptions::default(), &user(), &[])
             .await
             .unwrap();
         // Removing it takes effect at once too.
@@ -594,7 +606,7 @@ mod tests {
             Reply::json(200, json!({ "data": [{ "id": "llama3.2:3b" }] })),
             Reply::json(
                 200,
-                json!({ "data": [{ "id": "claude-haiku-5-5", "capabilities": {
+                json!({ "data": [{ "id": "claude-haiku-5-5", "max_tokens": 64000, "capabilities": {
                     "effort": { "supported": true, "high": { "supported": true } },
                 } }], "has_more": false }),
             ),
@@ -646,6 +658,13 @@ mod tests {
         assert_eq!(levels(embedding), (vec![], None));
         assert_eq!(levels(&anthropic.models[0]), (vec![Effort::High], None));
         assert_eq!(levels(&ollama.models[0]), (vec![], None));
+        // Reply limits come from the same places as the levels.
+        let most = |model: &ProviderModel| model.max_output_tokens;
+        assert_eq!(most(&openrouter.models[0]), Some(128_000));
+        assert_eq!(most(gpt), Some(128_000));
+        assert_eq!(most(embedding), None);
+        assert_eq!(most(&anthropic.models[0]), Some(64_000));
+        assert_eq!(most(&ollama.models[0]), None);
         assert_eq!(fake.seen().len(), 4);
     }
 
@@ -681,7 +700,7 @@ mod tests {
             "Ollama is unavailable: error sending request"
         );
         assert_eq!(
-            list_failure("OpenAI", &ChatError::Timeout),
+            list_failure("OpenAI", &ChatError::Timeout(Duration::from_secs(20))),
             "OpenAI didn't answer within 20 seconds"
         );
         assert_eq!(

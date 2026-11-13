@@ -19,4 +19,10 @@ tool_policies: { [key in string]: Policy } | null, provider: string | null,
  * takes the level: a model call it can't take fails with the provider's message (OpenRouter
  * uses the nearest level the model has).
  */
-effort?: Effort | null, };
+effort?: Effort | null, 
+/**
+ * Left out: unchanged. `null`: the default (8,192). At least 1; the daemon doesn't check it
+ * against the model's own limit, so a model call it's too large for fails with the
+ * provider's message.
+ */
+max_output_tokens?: number | null, };

@@ -38,6 +38,11 @@ provider: string,
  */
 effort: Effort | null, 
 /**
+ * Most tokens each of its replies may use, thinking included; `null`: 8,192. A reply that
+ * reaches it is cut off. A change applies from the session's next model call.
+ */
+max_output_tokens: number | null, 
+/**
  * Whether a turn is running in this session.
  */
 running: boolean, 

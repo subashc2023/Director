@@ -26,4 +26,8 @@ provider: string | null,
 /**
  * `null` or left out: the model's default.
  */
-effort?: Effort | null, };
+effort?: Effort | null, 
+/**
+ * At least 1; `null` or left out: the default (8,192).
+ */
+max_output_tokens?: number | null, };

@@ -17,35 +17,38 @@
 //! gives none). OpenAI refuses it when the organization isn't verified; that refusal comes before
 //! the model runs, so the call is sent once more without asking for summaries.
 
+use std::time::Duration;
+
 use reqwest::{Client, header};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::chat_completions::{
-    self, ChatError, Completion, Effort, Endpoint, FinishReason, MAX_COMPLETION_TOKENS, Message,
-    Native, ToolCall, ToolSpec, arguments_object, error_for_status, error_message, tokens,
+    self, CallOptions, ChatError, Completion, Endpoint, FinishReason, Message, Native, ToolCall,
+    ToolSpec, arguments_object, error_for_status, error_message, tokens,
 };
 
 /// Sends `model` the conversation and returns its reply. One attempt, plus one more without
 /// summaries if OpenAI refused to give them (see the module comment); that refusal comes before
 /// any output, so nothing is billed twice. No `tools` field is sent when `tools` is empty, and no
-/// thinking level without `effort` (the model's default applies).
+/// thinking level without `options.effort` (the model's default applies).
 pub async fn complete(
     http: &Client,
     endpoint: &Endpoint<'_>,
     model: &str,
-    effort: Option<Effort>,
+    options: CallOptions,
     messages: &[Message],
     tools: &[ToolSpec],
 ) -> Result<Completion, ChatError> {
-    let body = |summaries| request_body(model, effort, messages, tools, summaries);
-    let (mut status, mut bytes) = post(http, endpoint, &body(true)).await?;
+    let body = |summaries| request_body(model, options, messages, tools, summaries);
+    let timeout = options.timeout();
+    let (mut status, mut bytes) = post(http, endpoint, &body(true), timeout).await?;
     if refuses_summaries(status, &bytes) {
         tracing::warn!(
             refusal = %error_message(&bytes),
             "OpenAI refused reasoning summaries; sending the call without them"
         );
-        (status, bytes) = post(http, endpoint, &body(false)).await?;
+        (status, bytes) = post(http, endpoint, &body(false), timeout).await?;
     }
     if (200..300).contains(&status) {
         parse_response(&bytes, model)
@@ -62,12 +65,13 @@ async fn post(
     http: &Client,
     endpoint: &Endpoint<'_>,
     body: &Value,
+    timeout: Duration,
 ) -> Result<(u16, Vec<u8>), ChatError> {
     let request = http
         .post(endpoint.url("responses"))
         .header(header::CONTENT_TYPE, "application/json")
         .body(body.to_string());
-    chat_completions::send(endpoint.bearer(request)?).await
+    chat_completions::send(endpoint.bearer(request)?, timeout).await
 }
 
 /// Whether OpenAI refused the request's `reasoning.summary`: a 400 that names it as the
@@ -89,7 +93,7 @@ fn refuses_summaries(status: u16, body: &[u8]) -> bool {
 /// The request body. `summaries` asks for reasoning summaries (see the module comment).
 fn request_body(
     model: &str,
-    effort: Option<Effort>,
+    options: CallOptions,
     messages: &[Message],
     tools: &[ToolSpec],
     summaries: bool,
@@ -135,7 +139,7 @@ fn request_body(
         "input": input,
         // Nothing kept at OpenAI; reasoning comes back encrypted instead (see the module comment).
         "store": false,
-        "max_output_tokens": MAX_COMPLETION_TOKENS,
+        "max_output_tokens": options.output_limit(),
     });
     if !instructions.is_empty() {
         body["instructions"] = instructions.join("\n\n").into();
@@ -144,7 +148,7 @@ fn request_body(
         // The most detailed summary the model has.
         body["reasoning"] = json!({ "summary": "auto" });
     }
-    if let Some(effort) = effort {
+    if let Some(effort) = options.effort {
         body["reasoning"]["effort"] = json!(effort);
     }
     if !tools.is_empty() {
@@ -361,7 +365,7 @@ mod tests {
 
     use super::*;
     use crate::chat_completions::fake::{FakeEndpoint, Reply};
-    use crate::chat_completions::{ApiKey, http_client};
+    use crate::chat_completions::{ApiKey, Effort, http_client};
     use crate::secret::Secret;
 
     const KEY_VAR: &str = "OPENAI_API_KEY";
@@ -378,7 +382,7 @@ mod tests {
 
     async fn call_with(
         fake: &FakeEndpoint,
-        effort: Option<Effort>,
+        options: CallOptions,
         messages: &[Message],
         tools: &[ToolSpec],
     ) -> Result<Completion, ChatError> {
@@ -386,7 +390,7 @@ mod tests {
             &http_client(),
             &endpoint(fake),
             "gpt-x",
-            effort,
+            options,
             messages,
             tools,
         )
@@ -394,7 +398,15 @@ mod tests {
     }
 
     async fn call(fake: &FakeEndpoint, messages: &[Message]) -> Result<Completion, ChatError> {
-        call_with(fake, None, messages, &[]).await
+        call_with(fake, CallOptions::default(), messages, &[]).await
+    }
+
+    /// Thinking level `effort` and the default limit.
+    fn at(effort: Effort) -> CallOptions {
+        CallOptions {
+            effort: Some(effort),
+            max_output_tokens: None,
+        }
     }
 
     fn user(text: &str) -> Message {
@@ -496,9 +508,11 @@ mod tests {
             description: "Lists projects.",
             parameters: json!({ "type": "object", "properties": {} }),
         }];
-        call_with(&fake, Some(Effort::Low), &history, &tools)
-            .await
-            .unwrap();
+        let options = CallOptions {
+            effort: Some(Effort::Low),
+            max_output_tokens: Some(16_384),
+        };
+        call_with(&fake, options, &history, &tools).await.unwrap();
 
         let seen = fake.seen();
         assert_eq!(
@@ -511,7 +525,7 @@ mod tests {
             json!({
                 "model": "gpt-x",
                 "store": false,
-                "max_output_tokens": 8192,
+                "max_output_tokens": 16_384,
                 "instructions": "be brief",
                 "reasoning": { "summary": "auto", "effort": "low" },
                 "input": [
@@ -571,9 +585,7 @@ mod tests {
         ])
         .await;
         let hi = [user("hi")];
-        let got = call_with(&fake, Some(Effort::High), &hi, &[])
-            .await
-            .unwrap();
+        let got = call_with(&fake, at(Effort::High), &hi, &[]).await.unwrap();
         assert_eq!(got.text.as_deref(), Some("ok"));
         // Only once: a second refusal is the call's error.
         assert_eq!(
@@ -586,7 +598,7 @@ mod tests {
         );
         // Another parameter's refusal is not about summaries: not sent again.
         assert!(matches!(
-            call_with(&fake, Some(Effort::Max), &hi, &[]).await,
+            call_with(&fake, at(Effort::Max), &hi, &[]).await,
             Err(ChatError::Refused { status: 400, .. })
         ));
 

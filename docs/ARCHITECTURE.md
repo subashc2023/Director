@@ -61,6 +61,10 @@ features:
       only the name; a provider that can't take a level refuses the call with its own message.
       OpenAI calls use the Responses API because its chat completions refuse tools with any
       level but `none` on current reasoning models (`plans/openai-responses.md`).
+    - **Reply length** (`max_output_tokens`) is the session's, or unset for 8,192; thinking counts
+      toward it. Like levels, each listed model carries its own limit where the provider says,
+      and the UI offers limits up to it; the daemon checks only that it is at least 1. Replies
+      aren't streamed, so a call's timeout grows with its limit (`plans/reply-length.md`).
   - **Tools come in toolsets:**
     - `projects`: `list_projects` and `create_project`;
     - `usage`: `get_budget`, which reads Usage.
@@ -187,7 +191,8 @@ dependency plus a string type in the UI.
   about a tool call resumes only on the user's allow.
 - **Hard limits:**
   - 10 model calls and 16 tool calls per reply;
-  - 8,192 output tokens and 120 s per call;
+  - per call, the session's reply length (8,192 output tokens unless it sets one) and 120 s per
+    8,192 tokens of it, at most 30 minutes;
   - a bounded history window.
 - **Untrusted output.** Model output, including tool names and arguments, is parsed into typed
   values before anything runs.

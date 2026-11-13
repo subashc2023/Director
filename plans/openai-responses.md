@@ -159,3 +159,4 @@ With summaries (3 more paid calls, approved; estimated $0.000198):
   counts it, so it reaches back a little less far.
 - `max_output_tokens` stays 8192 for every provider, reasoning included; at high levels a reply
   can run out before it answers (the transcript says so). OpenAI suggests reserving 25,000.
+  (Since: a session can set its own limit, `plans/reply-length.md`.)

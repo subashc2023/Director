@@ -20,9 +20,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::chat_completions::{
-    self, ChatError, Completion, Effort, Endpoint, FinishReason, LIST_TIMEOUT,
-    MAX_COMPLETION_TOKENS, Message, Native, ToolCall, ToolSpec, arguments_object, error_for_status,
-    error_message, tokens,
+    self, CallOptions, ChatError, Completion, Effort, Endpoint, FinishReason, LIST_TIMEOUT,
+    Message, Native, ToolCall, ToolSpec, arguments_object, error_for_status, error_message, tokens,
 };
 
 /// Anthropic's API root.
@@ -39,21 +38,21 @@ const MAX_MODEL_PAGES: usize = 10;
 /// Sends `model` the conversation and returns its reply. One attempt, plus one more without
 /// thinking blocks if Claude refused a stale signature (see the module comment); that refusal
 /// comes before any output, so nothing is billed twice. No `tools` field is sent when `tools` is
-/// empty, and no effort without `effort` (the model's default applies).
+/// empty, and no effort without `options.effort` (the model's default applies).
 pub async fn complete(
     http: &Client,
     endpoint: &Endpoint<'_>,
     model: &str,
-    effort: Option<Effort>,
+    options: CallOptions,
     messages: &[Message],
     tools: &[ToolSpec],
 ) -> Result<Completion, ChatError> {
-    let (body, sent_thinking) = request_body(model, effort, messages, tools, true);
-    match post_message(http, endpoint, &body, model).await {
+    let (body, sent_thinking) = request_body(model, options, messages, tools, true);
+    match post_message(http, endpoint, &body, model, options).await {
         Err(err) if sent_thinking && is_stale_thinking(&err) => {
             tracing::warn!(%err, "Claude refused a thinking block; sending the turn without them");
-            let (body, _) = request_body(model, effort, messages, tools, false);
-            post_message(http, endpoint, &body, model).await
+            let (body, _) = request_body(model, options, messages, tools, false);
+            post_message(http, endpoint, &body, model, options).await
         }
         result => result,
     }
@@ -66,6 +65,8 @@ pub struct ListedModel {
     pub name: Option<String>,
     /// The context window in tokens.
     pub context_length: Option<u32>,
+    /// Most tokens a reply may use (`max_tokens`).
+    pub max_output_tokens: Option<u32>,
     /// The efforts it takes (`capabilities.effort`), strongest first; empty when it takes none.
     pub efforts: Vec<Effort>,
 }
@@ -87,6 +88,7 @@ pub async fn list_models(
         id: String,
         display_name: Option<String>,
         max_input_tokens: Option<u64>,
+        max_tokens: Option<u64>,
         /// A tree with `{"supported": bool}` at each leaf, e.g. `effort.max.supported`.
         #[serde(default)]
         capabilities: Value,
@@ -104,8 +106,8 @@ pub async fn list_models(
         if let Some(after) = &after {
             url.query_pairs_mut().append_pair("after_id", after);
         }
-        let request = with_headers(http.get(url).timeout(LIST_TIMEOUT), endpoint)?;
-        let (status, bytes) = chat_completions::send(request).await?;
+        let request = with_headers(http.get(url), endpoint)?;
+        let (status, bytes) = chat_completions::send(request, LIST_TIMEOUT).await?;
         if !(200..300).contains(&status) {
             return Err(error_for_status(
                 status,
@@ -126,6 +128,7 @@ pub async fn list_models(
                 id: entry.id,
                 name: entry.display_name,
                 context_length: tokens(entry.max_input_tokens),
+                max_output_tokens: tokens(entry.max_tokens),
             }
         }));
         if !page.has_more {
@@ -157,12 +160,14 @@ async fn post_message(
     endpoint: &Endpoint<'_>,
     body: &Value,
     model: &str,
+    options: CallOptions,
 ) -> Result<Completion, ChatError> {
     let request = http
         .post(endpoint.url("messages"))
         .header(header::CONTENT_TYPE, "application/json")
         .body(body.to_string());
-    let (status, bytes) = chat_completions::send(with_headers(request, endpoint)?).await?;
+    let request = with_headers(request, endpoint)?;
+    let (status, bytes) = chat_completions::send(request, options.timeout()).await?;
     if (200..300).contains(&status) {
         parse_message(&bytes, model)
     } else {
@@ -185,7 +190,7 @@ fn is_stale_thinking(err: &ChatError) -> bool {
 /// current turn's (the module comment says why); earlier turns never have any.
 fn request_body(
     model: &str,
-    effort: Option<Effort>,
+    options: CallOptions,
     messages: &[Message],
     tools: &[ToolSpec],
     keep_thinking: bool,
@@ -245,7 +250,7 @@ fn request_body(
 
     let mut body = json!({
         "model": model,
-        "max_tokens": MAX_COMPLETION_TOKENS,
+        "max_tokens": options.output_limit(),
         "messages": turns
             .into_iter()
             .map(|(role, content)| json!({ "role": role, "content": content }))
@@ -257,7 +262,7 @@ fn request_body(
     if !system.is_empty() {
         body["system"] = system.join("\n\n").into();
     }
-    if let Some(effort) = effort {
+    if let Some(effort) = options.effort {
         body["output_config"] = json!({ "effort": effort });
     }
     if !tools.is_empty() {
@@ -434,19 +439,19 @@ mod tests {
     }
 
     async fn call(fake: &FakeEndpoint, messages: &[Message]) -> Result<Completion, ChatError> {
-        call_at(fake, None, messages).await
+        call_with(fake, CallOptions::default(), messages).await
     }
 
-    async fn call_at(
+    async fn call_with(
         fake: &FakeEndpoint,
-        effort: Option<Effort>,
+        options: CallOptions,
         messages: &[Message],
     ) -> Result<Completion, ChatError> {
         complete(
             &http_client(),
             &endpoint(fake),
             "claude-x",
-            effort,
+            options,
             messages,
             &[],
         )
@@ -542,7 +547,10 @@ mod tests {
             &http_client(),
             &endpoint(&fake),
             "claude-x",
-            Some(Effort::Xhigh),
+            CallOptions {
+                effort: Some(Effort::Xhigh),
+                max_output_tokens: Some(64_000),
+            },
             &history,
             &tools,
         )
@@ -562,7 +570,7 @@ mod tests {
             seen[0].body,
             json!({
                 "model": "claude-x",
-                "max_tokens": 8192,
+                "max_tokens": 64_000,
                 "system": "be brief",
                 "output_config": { "effort": "xhigh" },
                 "cache_control": { "type": "ephemeral" },
@@ -632,11 +640,18 @@ mod tests {
             result("toolu_a"),
         ];
         assert_eq!(
-            call_at(&fake, Some(Effort::Low), &history)
-                .await
-                .unwrap()
-                .text
-                .as_deref(),
+            call_with(
+                &fake,
+                CallOptions {
+                    effort: Some(Effort::Low),
+                    max_output_tokens: None,
+                },
+                &history
+            )
+            .await
+            .unwrap()
+            .text
+            .as_deref(),
             Some("ok")
         );
         // Only once: a second refusal is the call's error.
@@ -813,7 +828,7 @@ mod tests {
 
     #[tokio::test]
     async fn lists_every_page_of_models() {
-        let model = |id: &str| json!({ "type": "model", "id": id, "display_name": id.to_uppercase(), "max_input_tokens": 200_000 });
+        let model = |id: &str| json!({ "type": "model", "id": id, "display_name": id.to_uppercase(), "max_input_tokens": 200_000, "max_tokens": 64_000 });
         let supported = |yes: bool| json!({ "supported": yes });
         let mut with_efforts = model("claude-a");
         with_efforts["capabilities"] = json!({
@@ -845,6 +860,7 @@ mod tests {
                     id: "claude-a".into(),
                     name: Some("CLAUDE-A".into()),
                     context_length: Some(200_000),
+                    max_output_tokens: Some(64_000),
                     // Unsupported and unknown levels are left out.
                     efforts: vec![Effort::Max, Effort::High, Effort::Medium, Effort::Low],
                 },
@@ -852,6 +868,7 @@ mod tests {
                     id: "claude-b".into(),
                     name: None,
                     context_length: None,
+                    max_output_tokens: None,
                     efforts: vec![],
                 },
             ]

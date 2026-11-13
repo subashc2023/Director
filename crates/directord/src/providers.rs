@@ -370,7 +370,7 @@ async fn models(
     Ok(Json(inference.models(provider).await.map_err(|err| {
         let status = match err {
             ChatError::NotConfigured(_) => StatusCode::SERVICE_UNAVAILABLE,
-            ChatError::Timeout => StatusCode::GATEWAY_TIMEOUT,
+            ChatError::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
             _ => StatusCode::BAD_GATEWAY,
         };
         ApiError::new(status, list_failure(provider.label, &err))

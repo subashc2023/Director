@@ -19,7 +19,7 @@ message_tokens: number,
  */
 message_budget_tokens: number, 
 /**
- * Output tokens each call may use (`max_completion_tokens`).
+ * Output tokens each call may use: the session's reply limit.
  */
 output_reserve_tokens: number, 
 /**

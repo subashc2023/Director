@@ -11,6 +11,12 @@ export type ProviderModel = {
  */
 id: string, name: string, context_length: number | null, 
 /**
+ * Most tokens a reply may use, thinking included, when the provider says: OpenRouter's from
+ * its catalog, Anthropic's from its model list, OpenAI's from the catalog entry it is priced
+ * as (OpenAI's list doesn't say); Ollama's list doesn't say.
+ */
+max_output_tokens: number | null, 
+/**
  * Per 1M tokens. `None`: no price known, so calls with it are unpriced.
  */
 prices: TokenPrices | null, 

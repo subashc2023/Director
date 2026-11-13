@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::auth::UserId;
-use crate::chat_completions::{Effort, MAX_COMPLETION_TOKENS};
+use crate::chat_completions::{CallOptions, Effort};
 use crate::chat_store::{self, ChatEntry, HISTORY_CHAR_BUDGET};
 use crate::money::UsdNanos;
 use crate::tools::{Policy, ToolSettings};
@@ -45,6 +45,9 @@ pub struct Session {
     /// The thinking level its model calls ask for; `null`: the model's default. A change applies
     /// from the session's next model call.
     pub effort: Option<Effort>,
+    /// Most tokens each of its replies may use, thinking included; `null`: 8,192. A reply that
+    /// reaches it is cut off. A change applies from the session's next model call.
+    pub max_output_tokens: Option<u32>,
     /// Whether a turn is running in this session.
     pub running: bool,
     /// UTC, RFC 3339 with milliseconds, like every timestamp in the API.
@@ -78,6 +81,9 @@ pub struct NewSession {
     /// `null` or left out: the model's default.
     #[ts(optional = nullable)]
     pub effort: Option<Effort>,
+    /// At least 1; `null` or left out: the default (8,192).
+    #[ts(optional = nullable)]
+    pub max_output_tokens: Option<u32>,
 }
 
 /// What a new session starts with when `NewSession` leaves a field out.
@@ -115,6 +121,12 @@ pub struct SessionUpdate {
     #[serde(default, with = "present")]
     #[ts(optional, as = "Option<Option<Effort>>")]
     pub effort: Option<Option<Effort>>,
+    /// Left out: unchanged. `null`: the default (8,192). At least 1; the daemon doesn't check it
+    /// against the model's own limit, so a model call it's too large for fails with the
+    /// provider's message.
+    #[serde(default, with = "present")]
+    #[ts(optional, as = "Option<Option<u32>>")]
+    pub max_output_tokens: Option<Option<u32>>,
 }
 
 /// A field whose `null` isn't the same as leaving it out: `Some(None)` for `null`, `None` (by
@@ -145,7 +157,7 @@ pub struct SessionContext {
     pub message_tokens: u32,
     /// Most conversation the history window keeps (its character budget / 4).
     pub message_budget_tokens: u32,
-    /// Output tokens each call may use (`max_completion_tokens`).
+    /// Output tokens each call may use: the session's reply limit.
     pub output_reserve_tokens: u32,
     /// The newest model call's reported tokens, if it reported them.
     pub last_call: Option<CallTokens>,
@@ -207,11 +219,11 @@ pub struct Settings {
     pub model: String,
     pub tools: ToolSettings,
     pub provider: String,
-    pub effort: Option<Effort>,
+    pub options: CallOptions,
 }
 
 const COLUMNS: &str = "id, title, model, hidden_toolsets, tool_policies, awaiting_call_id, \
-                       provider, effort, created_at, updated_at";
+                       provider, effort, max_output_tokens, created_at, updated_at";
 
 fn session_from_row(row: &rusqlite::Row) -> rusqlite::Result<Session> {
     let tools = tool_settings_from_row(row)?;
@@ -224,6 +236,7 @@ fn session_from_row(row: &rusqlite::Row) -> rusqlite::Result<Session> {
         awaiting_approval: row.get("awaiting_call_id")?,
         provider: row.get("provider")?,
         effort: effort_from_row(row)?,
+        max_output_tokens: row.get("max_output_tokens")?,
         running: false,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
@@ -303,8 +316,8 @@ pub fn title_from(text: &str) -> String {
 }
 
 /// Creates `user`'s session. `tools` must come from `tools::parse_hidden` and
-/// `tools::check_policies`, and `provider` must have passed
-/// `providers::check_provider`. Call it in the transaction that stores the first message.
+/// `tools::check_policies`, `provider` must have passed `providers::check_provider`, and a reply
+/// limit `check_max_output_tokens`. Call it in the transaction that stores the first message.
 pub fn create(
     conn: &Connection,
     user: UserId,
@@ -312,13 +325,13 @@ pub fn create(
     model: &str,
     tools: &ToolSettings,
     provider: &str,
-    effort: Option<Effort>,
+    options: CallOptions,
 ) -> rusqlite::Result<Session> {
     conn.query_row(
         &format!(
-            "INSERT INTO chat_sessions
-                 (user_id, title, model, hidden_toolsets, tool_policies, provider, effort)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) RETURNING {COLUMNS}"
+            "INSERT INTO chat_sessions (user_id, title, model, hidden_toolsets, tool_policies,
+                                        provider, effort, max_output_tokens)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) RETURNING {COLUMNS}"
         ),
         params![
             user.0,
@@ -327,10 +340,19 @@ pub fn create(
             hidden_json(&tools.hidden_toolsets),
             policies_json(&tools.tool_policies),
             provider,
-            effort.map(Effort::as_str)
+            options.effort.map(Effort::as_str),
+            options.max_output_tokens
         ],
         session_from_row,
     )
+}
+
+/// Whether `tokens` can be a session's reply limit.
+pub fn check_max_output_tokens(tokens: u32) -> Result<(), String> {
+    if tokens == 0 {
+        return Err("max_output_tokens must be at least 1".into());
+    }
+    Ok(())
 }
 
 /// `user`'s session `id`, or `None` if it doesn't exist or is someone else's.
@@ -364,6 +386,8 @@ pub struct Changes<'a> {
     pub provider: Option<&'a str>,
     /// `Some(None)` sets the model's default.
     pub effort: Option<Option<Effort>>,
+    /// `Some(None)` sets the default; a limit must have passed `check_max_output_tokens`.
+    pub max_output_tokens: Option<Option<u32>>,
 }
 
 /// Makes `changes`, and moves `updated_at`, in `user`'s session `id`. `None` if it doesn't exist
@@ -383,6 +407,7 @@ pub fn update(
                                       ELSE json_patch(tool_policies, ?5) END,
                  provider = COALESCE(?6, provider),
                  effort = CASE WHEN ?7 THEN ?8 ELSE effort END,
+                 max_output_tokens = CASE WHEN ?9 THEN ?10 ELSE max_output_tokens END,
                  updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
              WHERE id = ?1 AND user_id = ?2 RETURNING {COLUMNS}"
         ),
@@ -394,7 +419,9 @@ pub fn update(
             changes.tool_policies.map(policies_patch),
             changes.provider,
             changes.effort.is_some(),
-            changes.effort.flatten().map(Effort::as_str)
+            changes.effort.flatten().map(Effort::as_str),
+            changes.max_output_tokens.is_some(),
+            changes.max_output_tokens.flatten()
         ],
         session_from_row,
     )
@@ -434,7 +461,7 @@ pub fn touch(conn: &Connection, id: i64) -> rusqlite::Result<()> {
 /// model call, which is how a change applies from the next call.
 pub fn settings(conn: &Connection, id: i64) -> rusqlite::Result<Settings> {
     conn.query_row(
-        "SELECT model, hidden_toolsets, tool_policies, provider, effort
+        "SELECT model, hidden_toolsets, tool_policies, provider, effort, max_output_tokens
          FROM chat_sessions WHERE id = ?1",
         [id],
         |row| {
@@ -442,7 +469,10 @@ pub fn settings(conn: &Connection, id: i64) -> rusqlite::Result<Settings> {
                 model: row.get("model")?,
                 tools: tool_settings_from_row(row)?,
                 provider: row.get("provider")?,
-                effort: effort_from_row(row)?,
+                options: CallOptions {
+                    effort: effort_from_row(row)?,
+                    max_output_tokens: row.get("max_output_tokens")?,
+                },
             })
         },
     )
@@ -463,13 +493,15 @@ fn estimate_tokens(chars: usize) -> u32 {
 }
 
 /// The context the session's next model call would use. `system_prompt_chars` and `tool_chars`
-/// are the sizes of the system prompt and the `tools` array that call would send.
+/// are the sizes of the system prompt and the `tools` array that call would send, and
+/// `output_limit` its reply limit.
 pub fn context(
     conn: &Connection,
     id: i64,
     model: String,
     system_prompt_chars: usize,
     tool_chars: usize,
+    output_limit: u32,
 ) -> rusqlite::Result<SessionContext> {
     let system_prompt_tokens = estimate_tokens(system_prompt_chars);
     let tool_tokens = estimate_tokens(tool_chars);
@@ -488,7 +520,7 @@ pub fn context(
         tool_tokens,
         message_tokens,
         message_budget_tokens: estimate_tokens(HISTORY_CHAR_BUDGET),
-        output_reserve_tokens: MAX_COMPLETION_TOKENS,
+        output_reserve_tokens: output_limit,
         last_call,
         spend: spend(conn, id)?,
         calls: calls(conn, id)?,
@@ -628,7 +660,15 @@ pub mod tests {
                     ("get_budget", Policy::Allow),
                 ]),
             };
-            let session = create(conn, ann, "t", "a/b", &tools, "openrouter", None)?;
+            let session = create(
+                conn,
+                ann,
+                "t",
+                "a/b",
+                &tools,
+                "openrouter",
+                CallOptions::default(),
+            )?;
             let stored = |conn: &Connection| -> rusqlite::Result<String> {
                 conn.query_row("SELECT tool_policies FROM chat_sessions", [], |r| r.get(0))
             };
@@ -702,7 +742,7 @@ pub mod tests {
                 "a/b",
                 &Default::default(),
                 "openrouter",
-                None,
+                CallOptions::default(),
             )?
             .id;
             set_awaiting(conn, id, "call-1")?;
@@ -766,7 +806,7 @@ pub mod tests {
                 "a/b",
                 &Default::default(),
                 "openrouter",
-                None,
+                CallOptions::default(),
             )?;
             let second = create(
                 conn,
@@ -775,7 +815,7 @@ pub mod tests {
                 "a/b",
                 &hide_usage(),
                 "openrouter",
-                None,
+                CallOptions::default(),
             )?;
             let theirs = create(
                 conn,
@@ -784,7 +824,7 @@ pub mod tests {
                 "a/b",
                 &Default::default(),
                 "openrouter",
-                None,
+                CallOptions::default(),
             )?;
             assert_eq!(second.hidden_toolsets, ["usage"]);
             assert!(!first.running);
@@ -826,7 +866,15 @@ pub mod tests {
         let db = Db::open_in_memory().unwrap();
         db.call(|conn| {
             let ann = insert_user(conn, "ann@example.com");
-            let session = create(conn, ann, "t", "a/b", &hide_usage(), "openrouter", None)?;
+            let session = create(
+                conn,
+                ann,
+                "t",
+                "a/b",
+                &hide_usage(),
+                "openrouter",
+                CallOptions::default(),
+            )?;
             let old = "2020-01-01T00:00:00.000Z";
             conn.execute("UPDATE chat_sessions SET updated_at = ?1", [old])?;
 
@@ -868,7 +916,7 @@ pub mod tests {
     }
 
     #[tokio::test]
-    async fn the_thinking_level_is_stored_kept_by_other_changes_and_cleared_by_null() {
+    async fn the_level_and_reply_limit_are_stored_kept_by_other_changes_and_cleared_by_null() {
         let db = Db::open_in_memory().unwrap();
         db.call(|conn| {
             let ann = insert_user(conn, "ann@example.com");
@@ -879,9 +927,13 @@ pub mod tests {
                 "a/b",
                 &Default::default(),
                 "openrouter",
-                None,
+                CallOptions::default(),
             )?;
-            assert_eq!(plain.effort, None);
+            assert_eq!((plain.effort, plain.max_output_tokens), (None, None));
+            let chosen = CallOptions {
+                effort: Some(Effort::Xhigh),
+                max_output_tokens: Some(64_000),
+            };
             let session = create(
                 conn,
                 ann,
@@ -889,11 +941,16 @@ pub mod tests {
                 "a/b",
                 &Default::default(),
                 "openrouter",
-                Some(Effort::Xhigh),
+                chosen,
             )?;
-            assert_eq!(session.effort, Some(Effort::Xhigh));
-            let change = |effort| Changes {
+            assert_eq!(
+                (session.effort, session.max_output_tokens),
+                (Some(Effort::Xhigh), Some(64_000))
+            );
+            assert_eq!(settings(conn, session.id)?.options, chosen);
+            let change = |effort, max_output_tokens| Changes {
                 effort,
+                max_output_tokens,
                 ..Default::default()
             };
 
@@ -902,14 +959,42 @@ pub mod tests {
                 ..Default::default()
             };
             let kept = update(conn, ann, session.id, &model_only)?.unwrap();
-            assert_eq!(kept.effort, Some(Effort::Xhigh));
-            let set = update(conn, ann, session.id, &change(Some(Some(Effort::None))))?;
+            assert_eq!(
+                (kept.effort, kept.max_output_tokens),
+                (Some(Effort::Xhigh), Some(64_000))
+            );
+            // Each is changed alone.
+            let set = update(
+                conn,
+                ann,
+                session.id,
+                &change(Some(Some(Effort::None)), None),
+            )?;
+            assert_eq!(
+                settings(conn, session.id)?.options,
+                CallOptions {
+                    effort: Some(Effort::None),
+                    max_output_tokens: Some(64_000),
+                }
+            );
             assert_eq!(set.unwrap().effort, Some(Effort::None));
-            assert_eq!(settings(conn, session.id)?.effort, Some(Effort::None));
-            let cleared = update(conn, ann, session.id, &change(Some(None)))?.unwrap();
-            assert_eq!(cleared.effort, None);
-            assert_eq!(settings(conn, session.id)?.effort, None);
-            assert_eq!(get(conn, ann, plain.id)?.unwrap().effort, None);
+            let set = update(conn, ann, session.id, &change(None, Some(Some(1_024))))?;
+            assert_eq!(set.unwrap().max_output_tokens, Some(1_024));
+            assert_eq!(
+                settings(conn, session.id)?.options,
+                CallOptions {
+                    effort: Some(Effort::None),
+                    max_output_tokens: Some(1_024),
+                }
+            );
+            let cleared = update(conn, ann, session.id, &change(Some(None), Some(None)))?.unwrap();
+            assert_eq!((cleared.effort, cleared.max_output_tokens), (None, None));
+            assert_eq!(settings(conn, session.id)?.options, CallOptions::default());
+            let untouched = get(conn, ann, plain.id)?.unwrap();
+            assert_eq!(
+                (untouched.effort, untouched.max_output_tokens),
+                (None, None)
+            );
 
             // The column takes only the levels' names.
             let unknown = conn.execute(
@@ -924,12 +1009,26 @@ pub mod tests {
     }
 
     #[test]
-    fn an_update_tells_a_left_out_level_from_a_null_one() {
-        let parse = |json: &str| serde_json::from_str::<SessionUpdate>(json).unwrap().effort;
-        assert_eq!(parse("{}"), None);
-        assert_eq!(parse(r#"{"effort": null}"#), Some(None));
-        assert_eq!(parse(r#"{"effort": "max"}"#), Some(Some(Effort::Max)));
+    fn an_update_tells_a_left_out_level_or_limit_from_a_null_one() {
+        let parse = |json: &str| serde_json::from_str::<SessionUpdate>(json).unwrap();
+        let effort = |json: &str| parse(json).effort;
+        assert_eq!(effort("{}"), None);
+        assert_eq!(effort(r#"{"effort": null}"#), Some(None));
+        assert_eq!(effort(r#"{"effort": "max"}"#), Some(Some(Effort::Max)));
         assert!(serde_json::from_str::<SessionUpdate>(r#"{"effort": "ultra"}"#).is_err());
+        let limit = |json: &str| parse(json).max_output_tokens;
+        assert_eq!(limit("{}"), None);
+        assert_eq!(limit(r#"{"max_output_tokens": null}"#), Some(None));
+        assert_eq!(limit(r#"{"max_output_tokens": 32768}"#), Some(Some(32_768)));
+        for bad in ["-1", "1.5", "4294967296", "\"8k\""] {
+            let json = format!(r#"{{"max_output_tokens": {bad}}}"#);
+            assert!(
+                serde_json::from_str::<SessionUpdate>(&json).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(check_max_output_tokens(0).is_err());
+        assert_eq!(check_max_output_tokens(1), Ok(()));
     }
 
     #[tokio::test]
@@ -951,7 +1050,7 @@ pub mod tests {
                 "a/b",
                 &Default::default(),
                 "openrouter",
-                None,
+                CallOptions::default(),
             )?;
 
             assert_eq!(adopt_orphan_sessions(conn, ann)?, 2);
@@ -998,7 +1097,7 @@ pub mod tests {
                 "x/y",
                 &Default::default(),
                 "openrouter",
-                None,
+                CallOptions::default(),
             )?
             .id;
             let b = create(
@@ -1008,7 +1107,7 @@ pub mod tests {
                 "x/y",
                 &Default::default(),
                 "openrouter",
-                None,
+                CallOptions::default(),
             )?
             .id;
             insert_call(conn, a, Some(1_000), Some((100, 10)))?;
@@ -1035,7 +1134,7 @@ pub mod tests {
                 "x/y",
                 &Default::default(),
                 "openrouter",
-                None,
+                CallOptions::default(),
             )?
             .id;
             assert_eq!(
@@ -1067,7 +1166,7 @@ pub mod tests {
                 "x/y",
                 &Default::default(),
                 "openrouter",
-                None,
+                CallOptions::default(),
             )?
             .id;
             insert_call(conn, a, None, None)?;
@@ -1096,7 +1195,7 @@ pub mod tests {
                 "x/y",
                 &Default::default(),
                 "openrouter",
-                None,
+                CallOptions::default(),
             )?
             .id;
             let b = create(
@@ -1106,7 +1205,7 @@ pub mod tests {
                 "x/y",
                 &Default::default(),
                 "openrouter",
-                None,
+                CallOptions::default(),
             )?
             .id;
             let total = MAX_LISTED_CALLS + 5;
@@ -1130,7 +1229,7 @@ pub mod tests {
             // The five oldest calls fell off the end, and none of b's is in the list.
             assert_eq!(listed[0].id, i64::from(total));
             assert_eq!(listed.last().unwrap().id, 6);
-            let full = context(conn, a, "x/y".into(), 0, 0)?;
+            let full = context(conn, a, "x/y".into(), 0, 0, 8_192)?;
             assert_eq!(full.calls.len(), MAX_LISTED_CALLS as usize);
             assert_eq!(full.spend.model_calls, total);
             Ok(())
@@ -1151,7 +1250,7 @@ pub mod tests {
                 "x/y",
                 &Default::default(),
                 "openrouter",
-                None,
+                CallOptions::default(),
             )?
             .id;
             // 12 characters of user text and a 6-character notice that is never sent.
@@ -1159,18 +1258,19 @@ pub mod tests {
             chat_store::insert_notice(conn, id, "ignore")?;
 
             // 41 characters of system prompt is 11 tokens; 8 of tools is 2.
-            let before = context(conn, id, "x/y".into(), 41, 8)?;
+            let before = context(conn, id, "x/y".into(), 41, 8, 32_768)?;
             assert_eq!(before.system_prompt_tokens, 11);
             assert_eq!(before.tool_tokens, 2);
             assert_eq!(before.message_tokens, 3);
             assert_eq!(before.last_call, None);
             assert_eq!(before.message_budget_tokens, 50_000);
-            assert_eq!(before.output_reserve_tokens, 8_192);
+            // The reserve is the session's reply limit.
+            assert_eq!(before.output_reserve_tokens, 32_768);
             assert_eq!(before.model, "x/y");
 
             // A reply that reported 100 + 20 tokens: messages are the total minus the estimates.
             insert_call(conn, id, Some(5), Some((100, 20)))?;
-            let after = context(conn, id, "x/y".into(), 41, 8)?;
+            let after = context(conn, id, "x/y".into(), 41, 8, 8_192)?;
             assert_eq!(
                 after.last_call,
                 Some(CallTokens {
@@ -1184,12 +1284,12 @@ pub mod tests {
             // The newest call that reported tokens is the one used; one that didn't is skipped.
             insert_call(conn, id, Some(5), Some((300, 40)))?;
             insert_call(conn, id, None, None)?;
-            let newest = context(conn, id, "x/y".into(), 41, 8)?;
+            let newest = context(conn, id, "x/y".into(), 41, 8, 8_192)?;
             assert_eq!(newest.last_call.unwrap().prompt_tokens, 300);
             assert_eq!(newest.spend.unpriced_calls, 1);
 
             // Estimates larger than the reported total leave 0, not an underflow.
-            let tiny = context(conn, id, "x/y".into(), 4_000, 4_000)?;
+            let tiny = context(conn, id, "x/y".into(), 4_000, 4_000, 8_192)?;
             assert_eq!(tiny.message_tokens, 0);
             Ok(())
         })

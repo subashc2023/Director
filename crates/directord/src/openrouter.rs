@@ -35,7 +35,8 @@ pub const BASE_URL: &str = "https://openrouter.ai/api/v1";
 pub const INFERENCE_KEY_VAR: &str = "OPENROUTER_API_KEY";
 pub const MANAGEMENT_KEY_VAR: &str = "OPENROUTER_MANAGEMENT_KEY";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const TOTAL_TIMEOUT: Duration = Duration::from_secs(20);
+/// The whole of a request, from connecting to the last byte of the body.
+pub(crate) const TOTAL_TIMEOUT: Duration = Duration::from_secs(20);
 /// The catalog is under 1 MiB today.
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 /// Longest piece of OpenRouter's own error text passed on to the UI.
@@ -182,6 +183,9 @@ pub struct ModelSummary {
     pub id: String,
     pub name: String,
     pub context_length: u32,
+    /// Most tokens a reply may use, as the endpoint OpenRouter routes to first allows
+    /// (`top_provider.max_completion_tokens`); `None` when the catalog doesn't say.
+    pub max_output_tokens: Option<u32>,
     pub input_modalities: Vec<String>,
     pub output_modalities: Vec<String>,
     /// `"tools"` is in the model's `supported_parameters`: it can be offered tools. A model
@@ -691,6 +695,13 @@ struct RawModel {
     supported_parameters: Option<Vec<String>>,
     /// Absent for models that don't think.
     reasoning: Option<RawReasoning>,
+    /// The endpoint OpenRouter routes to first.
+    top_provider: Option<RawTopProvider>,
+}
+
+#[derive(Deserialize)]
+struct RawTopProvider {
+    max_completion_tokens: Option<u32>,
 }
 
 /// Only what the model picker needs; `mandatory` (thinking can't be turned off) shows as `none`
@@ -978,6 +989,7 @@ fn priced_model(entry: &serde_json::Value) -> Result<PricedModel, String> {
             id: raw.id,
             name: raw.name,
             context_length: raw.context_length,
+            max_output_tokens: raw.top_provider.and_then(|top| top.max_completion_tokens),
             input_modalities: raw.architecture.input_modalities,
             output_modalities: raw.architecture.output_modalities,
             supports_tools: raw
@@ -1680,6 +1692,8 @@ mod tests {
         );
         let gemini = by_id("google/gemini-4-hydrogen");
         assert_eq!(gemini["context_length"], 1_048_576);
+        assert_eq!(gemini["max_output_tokens"], 65_536);
+        assert_eq!(by_id("openrouter/auto")["max_output_tokens"], Value::Null);
         assert_eq!(
             gemini["input_modalities"],
             json!(["audio", "file", "image", "text", "video"])

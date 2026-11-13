@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::chat_completions::{ChatError, Completion};
 use crate::money::UsdNanos;
-use crate::openrouter::{OpenRouter, OpenRouterError, Price, PricedModel};
+use crate::openrouter::{self, OpenRouter, OpenRouterError, Price, PricedModel};
 
 /// How long one read of the catalog is used.
 const FRESH_FOR: Duration = Duration::from_secs(60 * 60);
@@ -193,7 +193,7 @@ impl PriceBook {
 /// The catalog needs no key, so only these failures can happen; any other is unavailability.
 fn chat_error(err: OpenRouterError) -> ChatError {
     match err {
-        OpenRouterError::Timeout => ChatError::Timeout,
+        OpenRouterError::Timeout => ChatError::Timeout(openrouter::TOTAL_TIMEOUT),
         OpenRouterError::Unavailable(message) => ChatError::Unavailable(message),
         OpenRouterError::BadResponse(message) => ChatError::BadResponse(message),
         other => ChatError::Unavailable(other.to_string()),
@@ -222,6 +222,7 @@ mod tests {
                 id: id.into(),
                 name: id.into(),
                 context_length: 200_000,
+                max_output_tokens: None,
                 input_modalities: vec![],
                 output_modalities: vec![],
                 supports_tools: true,
