@@ -21,6 +21,7 @@ const CONTRAST_RULES: readonly ContrastRule[] = [
   { fg: "fg", on: SURFACES, min: 7 },
   { fg: "fg-muted", on: SURFACES, min: 4.5 },
   { fg: "danger", on: SURFACES, min: 4.5 },
+  { fg: "success", on: SURFACES, min: 4.5 },
   { fg: "accent", on: SURFACES, min: 3 },
   { fg: "on-accent", on: ["accent"], min: 4.5 },
   { fg: "line-strong", on: ["bg", "surface", "raised"], min: 3 },
@@ -38,7 +39,7 @@ const MIN_ACCENT_DANGER_DISTANCE = 0.12;
 
 const HEX = /^#[0-9a-f]{6}$/i;
 const HEX_TOKENS: readonly TokenName[] = [
-  "bg", "surface", "surface-2", "raised", "control", "fg", "fg-muted", "danger", "line",
+  "bg", "surface", "surface-2", "raised", "control", "fg", "fg-muted", "danger", "success", "line",
   "line-strong", "accent", "on-accent", ...SEGMENTS,
 ];
 

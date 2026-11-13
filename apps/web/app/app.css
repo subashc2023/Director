@@ -1565,6 +1565,10 @@ tbody th {
   font-size: 0.85rem;
 }
 
+/*
+ * A tool call: its name, arguments and status on one line, its result on the next. Each line is
+ * cut to fit; `whole` (opened, or waiting for approval) wraps both in full, one argument a line.
+ */
 .call {
   margin-top: 8px;
   padding: 4px 8px;
@@ -1582,27 +1586,78 @@ tbody th {
   border-color: var(--accent);
 }
 
-.approve {
+.call-line {
   display: flex;
+  align-items: baseline;
   gap: 8px;
-  margin: 8px 0 4px;
 }
 
-.call summary {
-  cursor: pointer;
+/* A name the model made up can be long: it wraps rather than push the status out. */
+.call-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-weight: 600;
 }
 
-.call .label {
-  margin-top: 6px;
+.call-args,
+.call-result {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.call-args {
+  flex: 1;
+}
+
+.call-result {
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 0.85rem;
+}
+
+.call.whole :is(.call-args, .call-result) {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.call.whole .arg {
+  display: block;
+}
+
+.call-status {
+  flex: none;
   color: var(--fg-muted);
   font-size: 0.85rem;
 }
 
-.call pre {
-  margin: 2px 0 4px;
-  overflow-x: auto;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
+.call-status.ok {
+  color: var(--success);
+  font-weight: 600;
+}
+
+.call-status.error {
+  color: var(--danger);
+  font-weight: 600;
+}
+
+.call-toggle {
+  flex: none;
+  align-self: center;
+  padding: 2px;
+  border-color: transparent;
+  color: var(--fg-muted);
+  background: transparent;
+}
+
+.call.whole .call-toggle .icon {
+  transform: rotate(180deg);
+}
+
+.approve {
+  display: flex;
+  gap: 8px;
+  margin: 8px 0 4px;
 }
 
 /* The composer: a floating card on a draft, a textarea on the bottom bar once docked. */

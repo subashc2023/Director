@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router";
 import { api, ApiError, json } from "./api";
 import type { ChatEntry } from "./bindings/ChatEntry";
@@ -670,7 +670,7 @@ function CopyButton({ text }: { text: string }) {
   );
 }
 
-/** Lines drawn in the text colour, 16px: two squares, a pen, a circling arrow, a check. */
+/** Lines drawn in the text colour, 16px: two squares, a pen, a circling arrow, a check, a chevron. */
 const ICON_PATHS = {
   copy: (
     <>
@@ -691,6 +691,7 @@ const ICON_PATHS = {
     </>
   ),
   check: <path d="M20 6 9 17l-5-5" />,
+  chevron: <path d="m6 9 6 6 6-6" />,
 } as const;
 
 function Icon({ name }: { name: keyof typeof ICON_PATHS }) {
@@ -860,17 +861,72 @@ function ToolRow({
   approval: Approval | null;
 }) {
   const asking = result === null && approval !== null && approval.callId === callId;
+  const [open, setOpen] = useState(false);
+  const [clipped, setClipped] = useState(false);
+  const argsLine = useRef<HTMLSpanElement>(null);
+  const resultLine = useRef<HTMLDivElement>(null);
+  // A call waiting for approval shows its arguments whole: the user sees what they allow.
+  const whole = open || asking;
+  const pairs = args === null ? null : argPairs(args);
+  const output = result?.output ?? null;
+  // One line drops line breaks, so text that has them can always be opened.
+  const multiline =
+    (output?.includes("\n") ?? false) ||
+    (pairs === null
+      ? (args?.includes("\n") ?? false)
+      : pairs.some(([, value]) => typeof value === "string" && value.includes("\n")));
+
+  // Whether either line is cut short, measured while they are one line each (open, they wrap).
+  useLayoutEffect(() => {
+    if (whole) return;
+    const lines = [argsLine.current, resultLine.current].filter((line) => line !== null);
+    const measure = () => setClipped(lines.some((line) => line.scrollWidth > line.clientWidth));
+    measure();
+    const observer = new ResizeObserver(measure);
+    for (const line of lines) observer.observe(line);
+    return () => observer.disconnect();
+  }, [whole, args, output]);
+
   let status: string;
   if (result !== null) status = result.is_error ? "error" : "ok";
   else if (asking) status = "needs your approval";
   // A later call of the same reply waits for the one being asked about.
   else if (approval !== null) status = "waiting";
   else status = running ? "running…" : "no result";
+  const tone = result === null ? "" : result.is_error ? " error" : " ok";
   return (
-    <details className={result?.is_error ? "call failed" : asking ? "call asking" : "call"} open={asking || undefined}>
-      <summary>
-        <code>{name}</code> <span className="muted">{status}</span>
-      </summary>
+    <div className={`call${result?.is_error ? " failed" : asking ? " asking" : ""}${whole ? " whole" : ""}`}>
+      <div className="call-line">
+        <code className="call-name">{name}</code>
+        <span ref={argsLine} className="call-args">
+          {pairs === null
+            ? args
+            : pairs.map(([key, value], index) => (
+                <span key={key} className="arg">
+                  {!whole && index > 0 && ", "}
+                  <span className="muted">{key}:</span> {valueText(value, whole)}
+                </span>
+              ))}
+        </span>
+        <span className={`call-status${tone}`}>{status}</span>
+        {(clipped || multiline) && !asking && (
+          <button
+            type="button"
+            className="icon-button call-toggle"
+            aria-expanded={open}
+            aria-label={open ? "Show less" : "Show all"}
+            title={open ? "Show less" : "Show all"}
+            onClick={() => setOpen(!open)}
+          >
+            <Icon name="chevron" />
+          </button>
+        )}
+      </div>
+      {output !== null && (
+        <div ref={resultLine} className="call-result">
+          {whole ? prettyJson(output) : output}
+        </div>
+      )}
       {asking && (
         <div className="approve">
           <button type="button" className="primary" disabled={approval.deciding} onClick={() => approval.decide(true)}>
@@ -881,23 +937,27 @@ function ToolRow({
           </button>
         </div>
       )}
-      {args !== null && (
-        <>
-          <div className="label">Arguments</div>
-          <pre>{prettyJson(args)}</pre>
-        </>
-      )}
-      {result !== null && (
-        <>
-          <div className="label">Result</div>
-          <pre>{prettyJson(result.output)}</pre>
-        </>
-      )}
-    </details>
+    </div>
   );
 }
 
-/** Indents `text` if it is JSON; the model's arguments may not be, so otherwise it is as is. */
+/** A tool call's arguments as name-value pairs; null when they aren't a JSON object. */
+function argPairs(args: string): [string, unknown][] | null {
+  try {
+    const value: unknown = JSON.parse(args);
+    return typeof value === "object" && value !== null && !Array.isArray(value) ? Object.entries(value) : null;
+  } catch {
+    // The model's arguments may not be JSON: they show as written.
+    return null;
+  }
+}
+
+/** An argument's value: a string as is, anything else as JSON, indented when shown `whole`. */
+function valueText(value: unknown, whole: boolean): string {
+  return typeof value === "string" ? value : JSON.stringify(value, null, whole ? 2 : undefined);
+}
+
+/** Indents `text` if it is JSON; a tool's output may not be (an error, or cut short), so otherwise as is. */
 function prettyJson(text: string): string {
   try {
     return JSON.stringify(JSON.parse(text), null, 2);

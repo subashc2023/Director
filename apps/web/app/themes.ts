@@ -17,6 +17,7 @@ export type TokenName =
   | "fg"
   | "fg-muted"
   | "danger"
+  | "success"
   | "line"
   | "line-strong"
   | "accent"
@@ -61,6 +62,7 @@ export const PALETTES: readonly Palette[] = [
       fg: "#09090b",
       "fg-muted": "#52525b",
       danger: "#b91c1c",
+      success: "#166534",
       line: "#d4d4d8",
       "line-strong": "#85858f",
       "seg-system": "#3b6fb6",
@@ -84,6 +86,7 @@ export const PALETTES: readonly Palette[] = [
       fg: "#0c0a09",
       "fg-muted": "#57534e",
       danger: "#b91c1c",
+      success: "#166534",
       line: "#d6d3d1",
       "line-strong": "#87827d",
       "seg-system": "#3b6fb6",
@@ -107,6 +110,7 @@ export const PALETTES: readonly Palette[] = [
       fg: "#fafafa",
       "fg-muted": "#a1a1aa",
       danger: "#f87171",
+      success: "#4ade80",
       line: "#34343a",
       "line-strong": "#75757e",
       "seg-system": "#6fa8e0",
@@ -130,6 +134,7 @@ export const PALETTES: readonly Palette[] = [
       fg: "#f4f4f5",
       "fg-muted": "#9a9aa3",
       danger: "#ff7a7a",
+      success: "#4ade80",
       line: "#28282b",
       "line-strong": "#6a6a72",
       "seg-system": "#6fa8e0",
@@ -153,6 +158,7 @@ export const PALETTES: readonly Palette[] = [
       fg: "#e8edf5",
       "fg-muted": "#9aa4b2",
       danger: "#ff8a80",
+      success: "#4ade80",
       line: "#2a3442",
       "line-strong": "#6b7b92",
       "seg-system": "#6fa8e0",
