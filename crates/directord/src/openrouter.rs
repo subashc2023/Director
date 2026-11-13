@@ -786,7 +786,7 @@ impl TryFrom<RawActivityRow> for ActivityRow {
         Ok(Self {
             spend: money(raw.usage, "usage")?,
             byok_spend: money(raw.byok_usage_inference, "byok_usage_inference")?,
-            date: raw.date,
+            date: day(&raw.date)?,
             model: raw.model,
             requests: raw.requests,
             byok_requests: raw.byok_requests,
@@ -794,6 +794,22 @@ impl TryFrom<RawActivityRow> for ActivityRow {
             completion_tokens: raw.completion_tokens,
             reasoning_tokens: raw.reasoning_tokens,
         })
+    }
+}
+
+/// The `YYYY-MM-DD` at the start of an activity date. OpenRouter documents a bare day but sends
+/// `2026-10-13 00:00:00`; both are accepted, anything else is a bad response.
+fn day(date: &str) -> Result<String, OpenRouterError> {
+    let day = date.get(..10).filter(|day| {
+        day.bytes().enumerate().all(|(i, b)| match i {
+            4 | 7 => b == b'-',
+            _ => b.is_ascii_digit(),
+        })
+    });
+    match (day, date.len()) {
+        (Some(day), 10) => Ok(day.to_owned()),
+        (Some(day), _) if date.as_bytes()[10] == b' ' => Ok(day.to_owned()),
+        _ => Err(bad_response("activity date", "not a YYYY-MM-DD day")),
     }
 }
 
@@ -1498,6 +1514,23 @@ mod tests {
                  "completion_tokens": 325, "reasoning_tokens": 25},
             ])
         );
+    }
+
+    #[test]
+    fn activity_days_accept_a_bare_day_or_a_day_with_midnight() {
+        assert_eq!(day("2026-10-13").unwrap(), "2026-10-13");
+        assert_eq!(day("2026-10-13 00:00:00").unwrap(), "2026-10-13");
+        for bad in [
+            "",
+            "2026-10",
+            "2026/10/13",
+            "2026-10-1x",
+            "2026-10-13T00:00:00",
+            "20261013 00",
+            "2026-10-1é",
+        ] {
+            assert!(day(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[tokio::test]
