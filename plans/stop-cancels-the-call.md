@@ -1,8 +1,9 @@
 # Stop cancels the model call in flight
 
-Status: **proposed 2026-11-13, awaiting approval.** The user asked "Write the Stop plan" after the
-streaming work listed it first under what's left (`plans/streaming-and-parity.md`, decision 6 and
-"Left"). Branch: `direct-providers`, after 0441e07. Nothing is built yet.
+Status: **built 2026-11-13** on `direct-providers` (9c7b903, e54bc20, 1e2da67 and the docs
+commit), approved with the picks below. See "Progress" at the end for what differs from the plan
+and what is still unchecked. The user asked "Write the Stop plan" after the streaming work listed
+it first under what's left (`plans/streaming-and-parity.md`, decision 6 and "Left").
 
 ## Goal
 
@@ -277,3 +278,50 @@ build). Then a mutation pass over the new branches:
   until its own timeout.
 - A model call that times out is also unpriced, but leaves only a notice, so the spend doesn't
   count it. That gap was already there.
+
+## Progress
+
+Built as planned, with the three picks: one signal for Stop and shutdown, the cut text sent back,
+pricing cut OpenRouter replies left for later. Steps 1 to 4 are committed, each with `cargo fmt`,
+clippy and every daemon test green.
+
+Where the build differs from the plan:
+
+- **A fourth existing test changed.** `shutdown_stops_every_running_turn` also expected "not run"
+  results. Under open question 1 both sessions now end with a cut reply and the notice, and the
+  test no longer releases the replies.
+- **Test 3 is the renamed existing test.** "Stop before anything streamed" was the same case as
+  `stop_during_a_model_call_cuts_it_and_the_next_message_works`, so its checks went there: the
+  empty unpriced entry, one unpriced call in the spend, and a next request without the entry. That
+  test's reply is now held back, so the cut doesn't depend on timing.
+- **`abandoned()` doesn't need the gate opened.** The fake's streamed body owns a guard that counts
+  the reply when the server drops the body before the last part was sent, which it does once it
+  sees the connection close. `dropping_a_call_mid_stream_closes_its_connection` in
+  `chat_completions.rs` pins the HTTP/1.1 assumption on its own.
+- **One more test:** `a_cut_reply_keeps_only_streamed_text_that_isnt_blank`, since blank text is
+  dropped the way `anthropic::message_from` drops a whole reply's.
+- **`ChatEntry`'s docs** say what a cut reply holds (the session's model, a null cost). This
+  regenerated `bindings/ChatEntry.ts`. The doc text changed; the shape didn't.
+
+Mutation pass (each mutant applied, the daemon tests run, then reverted):
+
+- never racing: the 7 cut tests fail, each on its time limit;
+- racing the pricing too: both "reply has arrived" tests fail;
+- a free provider's cut reply unpriced: the Ollama test fails;
+- the notice always "Stopped.": 4 tests fail; always the unpriced notice: the Ollama test fails;
+- the cut not ending the turn: 6 tests fail;
+- blank streamed text kept: the blank-text test fails;
+- **unbiased select: survives.** It differs only when the reply ends in the same poll as Stop
+  lands. A black-box test can't place both there without timing tricks, so the bias rests on its
+  comment.
+- Storing tool calls or native content, and skipping `live.entry`, have no separate code to
+  mutate: `Live` holds no tool calls or native content, and a cut reply is stored through the
+  same path as a finished one.
+
+Found while testing, not changed: `openrouter::tests::a_dead_server_is_unavailable` binds a port
+and drops it, and on Windows another test's fake can be given that port. It failed once in six
+full runs, together with `a_key_saved_in_the_app_is_sent_from_the_next_call_and_beats_the_environment`,
+whose fake received the stray request. Using a port nothing listens on, as `keyless_openrouter` in
+the chat tests does (127.0.0.1:9), would remove the race.
+
+Still to check: the free browser check, and the paid check if approved.

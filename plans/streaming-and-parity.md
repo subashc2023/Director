@@ -120,7 +120,9 @@ Ollama (`/v1/chat/completions`):
    - OpenAI requests carry `prompt_cache_key` with the same value.
    - The session id travels in `CallOptions::conversation`.
 6. **Stop still waits for the call in flight.** Cancelling mid-stream would leave a partial reply
-   with no usage and possibly half a tool call; it needs its own design (follow-up).
+   with no usage and possibly half a tool call; it needs its own design (follow-up). Superseded
+   2026-11-13 by `plans/stop-cancels-the-call.md`: Stop now cuts the call and keeps its streamed
+   text and thinking, unpriced.
 
 ## Interfaces
 
@@ -230,7 +232,7 @@ Claude's thinking text on Anthropic's own API (below).
 Left, roughly by value:
 - **Stop that cancels the call in flight.** Closing the stream cancels on OpenAI and on
   OpenRouter's supported providers. It needs a decision on what a cut reply stores (text without
-  usage, never half a tool call). Proposed in `plans/stop-cancels-the-call.md`.
+  usage, never half a tool call). Built in `plans/stop-cancels-the-call.md`.
 - **Tool choice and parallel calls** (`tool_choice`, OpenAI `parallel_tool_calls`, Anthropic
   `disable_parallel_tool_use`). Not needed while every tool is cheap.
 - **Server-side tools**: web search and fetch on Anthropic, OpenAI and OpenRouter. Each is a new

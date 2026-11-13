@@ -220,6 +220,11 @@ dependency plus a string type in the UI.
   calls "not run".
 - **No automatic resume.** That would spend money with nobody watching. A turn stopped to ask
   about a tool call resumes only on the user's allow.
+- **Stop cuts the model call in flight.** It drops the request, which closes the connection, the
+  provider's cue to stop generating. What had streamed is stored as the reply: its text and
+  thinking, never tool calls or native content. The cost is unknown, so the spend counts the call
+  as unpriced. A tool call in progress runs to its end, and shutdown stops turns the same way
+  (`plans/stop-cancels-the-call.md`).
 - **Hard limits:**
   - 10 model calls and 16 tool calls per reply;
   - per call, the session's reply length (8,192 output tokens unless it sets one) and 120 s per
