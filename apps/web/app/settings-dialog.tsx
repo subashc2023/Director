@@ -435,22 +435,13 @@ function AppearanceSettings() {
   return (
     <>
       <p className="muted small">Saved on this device.</p>
-      <fieldset className="setting">
-        <legend>Mode</legend>
-        <div className="segmented">
-          {MODES.map((option) => (
-            <label key={option.id}>
-              <input
-                type="radio"
-                name="theme"
-                checked={prefs.theme === option.id}
-                onChange={() => setPrefs({ theme: option.id })}
-              />
-              {option.label}
-            </label>
-          ))}
-        </div>
-      </fieldset>
+      <Segmented
+        legend="Mode"
+        name="theme"
+        options={MODES}
+        value={prefs.theme}
+        onChange={(theme) => setPrefs({ theme })}
+      />
       <PalettePicker mode="dark" selected={prefs.darkPalette} accentFill={accent?.dark} />
       <PalettePicker mode="light" selected={prefs.lightPalette} accentFill={accent?.light} />
       <fieldset className="setting">
@@ -486,6 +477,35 @@ function AppearanceSettings() {
         </div>
       </div>
     </>
+  );
+}
+
+/** A setting with a few choices, drawn as a row of buttons. */
+function Segmented<T extends string>({
+  legend,
+  name,
+  options,
+  value,
+  onChange,
+}: {
+  legend: string;
+  name: string;
+  options: readonly { id: T; label: string }[];
+  value: T;
+  onChange: (value: T) => void;
+}) {
+  return (
+    <fieldset className="setting">
+      <legend>{legend}</legend>
+      <div className="segmented">
+        {options.map((option) => (
+          <label key={option.id}>
+            <input type="radio" name={name} checked={value === option.id} onChange={() => onChange(option.id)} />
+            {option.label}
+          </label>
+        ))}
+      </div>
+    </fieldset>
   );
 }
 
