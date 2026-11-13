@@ -1,20 +1,24 @@
 //! HTTP surface: the JSON API under `/api`, plus the built web UI when one is available.
 
+use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
-use axum::extract::Request;
+use axum::extract::{Request, State};
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use serde::Serialize;
-use tower_http::cors::CorsLayer;
+use sha2::{Digest, Sha256};
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 use ts_rs::TS;
 
+use crate::auth::{self, Auth, Caller, UserId};
 use crate::chat::{self, Chat};
 use crate::db::Db;
 use crate::openrouter::{self, OpenRouter, OpenRouterError};
@@ -23,15 +27,25 @@ use crate::projects;
 /// The long-lived services the routes use. Each feature's routes get only the part they need.
 pub struct AppState {
     pub db: Db,
+    pub auth: Arc<Auth>,
     pub openrouter: Arc<OpenRouter>,
     pub chat: Arc<Chat>,
 }
 
 /// Builds the whole HTTP app. With `web_dir`, also serves that directory (a built SPA) for
-/// every non-API path, falling back to its `index.html`.
-pub fn router(state: AppState, web_dir: Option<&Path>) -> Router {
+/// every non-API path, falling back to its `index.html`; fails if that file can't be read,
+/// since the Content-Security-Policy is derived from it.
+///
+/// Every `/api` route needs a login except those `is_public` lists: `authenticate` is the one
+/// check, applied to the whole app, so a route added anywhere is protected by default.
+pub fn router(state: AppState, web_dir: Option<&Path>) -> io::Result<Router> {
+    let csp = web_dir
+        .map(content_security_policy)
+        .transpose()?
+        .map(|policy| HeaderValue::from_str(&policy).expect("a policy built from ASCII parts"));
     let api = Router::new()
         .route("/health", get(health))
+        .merge(auth::routes().with_state(Arc::clone(&state.auth)))
         .merge(projects::routes().with_state(state.db))
         .merge(openrouter::routes().with_state(state.openrouter))
         .merge(chat::routes().with_state(state.chat))
@@ -44,9 +58,13 @@ pub fn router(state: AppState, web_dir: Option<&Path>) -> Router {
         app = app
             .fallback_service(ServeDir::new(dir).fallback(ServeFile::new(dir.join("index.html"))));
     }
-    app.layer(middleware::from_fn(require_loopback_host))
-        .layer(desktop_cors())
-        .layer(TraceLayer::new_for_http())
+    // The last layer added runs first: headers wrap everything, so refusals carry them too.
+    Ok(app
+        .layer(middleware::from_fn_with_state(state.auth, authenticate))
+        .layer(middleware::from_fn(require_local_origin))
+        .layer(middleware::from_fn(require_loopback_host))
+        .layer(middleware::from_fn_with_state(csp, security_headers))
+        .layer(TraceLayer::new_for_http()))
 }
 
 #[derive(Serialize, TS)]
@@ -76,7 +94,7 @@ pub struct ApiErrorBody {
 }
 
 impl ApiError {
-    fn new(status: StatusCode, message: impl Into<String>) -> Self {
+    pub fn new(status: StatusCode, message: impl Into<String>) -> Self {
         Self {
             status,
             message: message.into(),
@@ -126,11 +144,10 @@ impl From<OpenRouterError> for ApiError {
     }
 }
 
-/// The permission check for every route. Until the daemon has authentication, its permission
-/// model is "can reach the loopback socket": `main` refuses non-loopback binds, and this rejects
-/// requests whose Host isn't a loopback name. Without it, any web page could drive the API by
-/// pointing its own hostname at 127.0.0.1 (DNS rebinding), since the browser would then treat
-/// the daemon as that page's own origin.
+/// Rejects requests whose Host isn't a loopback name (`main` also refuses non-loopback binds).
+/// Without it, any web page could drive the API by pointing its own hostname at 127.0.0.1 (DNS
+/// rebinding): the browser would treat the daemon as that page's own origin and send the login
+/// cookie along.
 async fn require_loopback_host(req: Request, next: Next) -> Response {
     let host = req
         .headers()
@@ -156,16 +173,153 @@ fn is_loopback_host(host: &str) -> bool {
     name.eq_ignore_ascii_case("localhost") || name == "127.0.0.1" || name == "[::1]"
 }
 
-/// The packaged desktop app loads its UI from a Tauri origin and calls the daemon cross-origin.
-/// (In development its UI comes from the Vite dev server, which proxies /api: same origin.)
-fn desktop_cors() -> CorsLayer {
-    CorsLayer::new()
-        .allow_origin([
-            HeaderValue::from_static("tauri://localhost"), // macOS, Linux
-            HeaderValue::from_static("http://tauri.localhost"), // Windows
-        ])
-        .allow_methods([Method::GET, Method::POST])
-        .allow_headers([header::CONTENT_TYPE])
+/// Refuses a state-changing request (anything but GET and HEAD) that a page on another site
+/// sent: its `Origin` must be http(s) on a loopback name, any port (so the Vite dev server
+/// works). Requests without `Origin`, such as `curl`'s, pass; the browser always sends it on
+/// cross-site POSTs. `SameSite=Strict` already keeps the login cookie off those requests; this
+/// is the second layer. With no CORS headers anywhere, a preflight (OPTIONS) from another
+/// origin is refused here too.
+async fn require_local_origin(req: Request, next: Next) -> Response {
+    if !matches!(*req.method(), Method::GET | Method::HEAD)
+        && let Some(origin) = req.headers().get(header::ORIGIN)
+        && !origin.to_str().is_ok_and(is_loopback_origin)
+    {
+        return ApiError::new(StatusCode::FORBIDDEN, "cross-origin request refused")
+            .into_response();
+    }
+    next.run(req).await
+}
+
+/// True for `http://` or `https://` followed by a loopback host and optional port, and nothing
+/// else (so not `null`, and not a name with a path or credentials).
+fn is_loopback_origin(origin: &str) -> bool {
+    origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+        .is_some_and(is_loopback_host)
+}
+
+fn is_api_path(path: &str) -> bool {
+    path == "/api" || path.starts_with("/api/")
+}
+
+/// The only `/api` requests that work without a login. Anything not listed here, including
+/// paths that match no route, needs one.
+fn is_public(method: &Method, path: &str) -> bool {
+    match path {
+        "/api/health" | "/api/auth" => matches!(*method, Method::GET | Method::HEAD),
+        "/api/auth/signup" | "/api/auth/signin" | "/api/auth/signout" => *method == Method::POST,
+        _ => false,
+    }
+}
+
+/// Finds who an `/api` request is from and puts it in the request's extensions: `Caller` for
+/// every `/api` request, and `UserId` when there is a valid login. Without one, only the
+/// `is_public` requests go on; the rest get 401. Static UI paths are public.
+async fn authenticate(State(auth): State<Arc<Auth>>, mut req: Request, next: Next) -> Response {
+    let path = req.uri().path();
+    if !is_api_path(path) {
+        return next.run(req).await;
+    }
+    let public = is_public(req.method(), path);
+    let identified = match auth.identify(req.headers()).await {
+        Ok(identified) => identified,
+        Err(err) => return err.into_response(),
+    };
+    let login = identified.as_ref().map(|found| found.login);
+    match login {
+        Some(login) => {
+            req.extensions_mut().insert(UserId(login.user_id));
+        }
+        None if !public => {
+            return ApiError::new(StatusCode::UNAUTHORIZED, "sign in first").into_response();
+        }
+        None => {}
+    }
+    req.extensions_mut().insert(Caller(login));
+
+    let mut res = next.run(req).await;
+    // Don't overwrite a cookie the handler set, such as the one that signs out.
+    if let Some(cookie) = identified.and_then(|found| found.reissue_cookie)
+        && !res.headers().contains_key(header::SET_COOKIE)
+        && let Ok(value) = HeaderValue::from_str(&cookie)
+    {
+        res.headers_mut().insert(header::SET_COOKIE, value);
+    }
+    res
+}
+
+/// Headers every response gets: no content-type sniffing and no Referer. API responses are
+/// never cached, since they hold per-user data; everything else gets the page policy (when a
+/// web UI is served), which only matters for `index.html`.
+async fn security_headers(
+    State(csp): State<Option<HeaderValue>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let api = is_api_path(req.uri().path());
+    let mut res = next.run(req).await;
+    let headers = res.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    if api {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    } else if let Some(csp) = csp {
+        headers.insert(header::CONTENT_SECURITY_POLICY, csp);
+    }
+    res
+}
+
+/// The Content-Security-Policy for the served UI. React Router's SPA build puts inline
+/// `<script>`s in `index.html`, so each is allowed by its hash, computed here from the file
+/// being served; everything else must come from the daemon's own origin.
+fn content_security_policy(web_dir: &Path) -> io::Result<String> {
+    let html = std::fs::read_to_string(web_dir.join("index.html"))?;
+    let hashes: String = inline_script_hashes(&html)
+        .iter()
+        .map(|hash| format!(" 'sha256-{hash}'"))
+        .collect();
+    Ok(format!(
+        "default-src 'self'; script-src 'self'{hashes}; style-src 'self'; img-src 'self' data:; \
+         connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; \
+         frame-ancestors 'none'"
+    ))
+}
+
+/// Standard base64 of the SHA-256 of each inline `<script>` body (those without a `src`), as a
+/// CSP hash source wants it. The scan is for build output we serve, not for arbitrary HTML.
+fn inline_script_hashes(html: &str) -> Vec<String> {
+    let lower = html.to_ascii_lowercase();
+    let mut hashes = Vec::new();
+    let mut at = 0;
+    while let Some(found) = lower[at..].find("<script") {
+        let tag = at + found;
+        let after_name = tag + "<script".len();
+        // `<scripts` or `<script-x` is some other element.
+        if !lower[after_name..].starts_with(|c: char| c.is_ascii_whitespace() || c == '>') {
+            at = after_name;
+            continue;
+        }
+        let Some(tag_end) = lower[after_name..].find('>').map(|i| after_name + i) else {
+            break;
+        };
+        let body_start = tag_end + 1;
+        let Some(body_end) = lower[body_start..].find("</script").map(|i| body_start + i) else {
+            break;
+        };
+        if !lower[after_name..tag_end].contains("src=") {
+            let digest = Sha256::digest(&html.as_bytes()[body_start..body_end]);
+            hashes.push(STANDARD.encode(digest));
+        }
+        at = body_end;
+    }
+    hashes
 }
 
 #[cfg(test)]
@@ -187,10 +341,26 @@ mod tests {
         host: &str,
         body: Option<Value>,
     ) -> (StatusCode, String) {
+        let (status, _, body) = send_with(app, method, uri, host, &[], body).await;
+        (status, body)
+    }
+
+    /// `send` with extra request headers, and the response headers back.
+    async fn send_with(
+        app: &Router,
+        method: Method,
+        uri: &str,
+        host: &str,
+        headers: &[(&str, &str)],
+        body: Option<Value>,
+    ) -> (StatusCode, axum::http::HeaderMap, String) {
         let mut req = Request::builder()
             .method(method)
             .uri(uri)
             .header(header::HOST, host);
+        for (name, value) in headers {
+            req = req.header(*name, *value);
+        }
         let body = match body {
             Some(json) => {
                 req = req.header(header::CONTENT_TYPE, "application/json");
@@ -199,9 +369,21 @@ mod tests {
             None => Body::empty(),
         };
         let res = app.clone().oneshot(req.body(body).unwrap()).await.unwrap();
-        let status = res.status();
+        let (status, headers) = (res.status(), res.headers().clone());
         let bytes = res.into_body().collect().await.unwrap().to_bytes();
-        (status, String::from_utf8(bytes.to_vec()).unwrap())
+        (status, headers, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
+    async fn get_me(app: &Router, cookie: &str) -> (StatusCode, axum::http::HeaderMap, String) {
+        send_with(
+            app,
+            Method::GET,
+            "/api/me",
+            HOST,
+            &[("cookie", cookie)],
+            None,
+        )
+        .await
     }
 
     fn test_state() -> AppState {
@@ -222,18 +404,74 @@ mod tests {
                 Arc::new(completions),
                 Arc::clone(&openrouter),
             )),
+            auth: Arc::new(Auth::new(db.clone())),
             db,
             openrouter,
         }
     }
 
+    /// The API with no web UI and nobody signed in.
     fn api_only() -> Router {
-        router(test_state(), None)
+        router(test_state(), None).unwrap()
+    }
+
+    const EMAIL: &str = "ada@example.com";
+    const PASSWORD: &str = "correct horse battery staple";
+
+    /// The `director_login=<token>` pair from a response's `Set-Cookie`.
+    fn cookie_pair(headers: &axum::http::HeaderMap) -> String {
+        let set = headers[header::SET_COOKIE].to_str().unwrap();
+        set.split(';').next().unwrap().to_owned()
+    }
+
+    async fn sign_up_as(app: &Router, email: &str) -> String {
+        let (status, headers, body) = send_with(
+            app,
+            Method::POST,
+            "/api/auth/signup",
+            HOST,
+            &[],
+            Some(json!({ "name": "Ada", "email": email, "password": PASSWORD })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        cookie_pair(&headers)
+    }
+
+    async fn sign_in_as(app: &Router, email: &str, password: &str) -> (StatusCode, String) {
+        let (status, headers, _) = send_with(
+            app,
+            Method::POST,
+            "/api/auth/signin",
+            HOST,
+            &[],
+            Some(json!({ "email": email, "password": password })),
+        )
+        .await;
+        let cookie = headers
+            .get(header::SET_COOKIE)
+            .map(|_| cookie_pair(&headers))
+            .unwrap_or_default();
+        (status, cookie)
+    }
+
+    /// The API with an owner already signed up; every request carries their login cookie.
+    async fn signed_in() -> Router {
+        let app = api_only();
+        let cookie = sign_up_as(&app, EMAIL).await;
+        app.layer(middleware::from_fn(move |mut req: Request, next: Next| {
+            let cookie = cookie.clone();
+            async move {
+                req.headers_mut()
+                    .insert(header::COOKIE, HeaderValue::from_str(&cookie).unwrap());
+                next.run(req).await
+            }
+        }))
     }
 
     #[tokio::test]
     async fn created_projects_are_listed_in_order() {
-        let app = api_only();
+        let app = signed_in().await;
         let (status, body) = send(&app, Method::GET, "/api/projects", HOST, None).await;
         assert_eq!((status, body.as_str()), (StatusCode::OK, "[]"));
 
@@ -263,7 +501,7 @@ mod tests {
     #[tokio::test]
     async fn blank_name_is_a_400_with_a_json_error() {
         let (status, body) = send(
-            &api_only(),
+            &signed_in().await,
             Method::POST,
             "/api/projects",
             HOST,
@@ -279,9 +517,18 @@ mod tests {
     async fn unknown_api_paths_404_while_other_paths_serve_the_ui() {
         let web = tempfile::tempdir().unwrap();
         std::fs::write(web.path().join("index.html"), "<!doctype html>ui").unwrap();
-        let app = router(test_state(), Some(web.path()));
+        let app = router(test_state(), Some(web.path())).unwrap();
+        let cookie = sign_up_as(&app, EMAIL).await;
 
-        let (status, body) = send(&app, Method::GET, "/api/nope", HOST, None).await;
+        let (status, _, body) = send_with(
+            &app,
+            Method::GET,
+            "/api/nope",
+            HOST,
+            &[("cookie", &cookie)],
+            None,
+        )
+        .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert!(serde_json::from_str::<Value>(&body).unwrap()["error"].is_string());
 
@@ -310,7 +557,7 @@ mod tests {
     #[tokio::test]
     async fn an_unset_openrouter_key_is_a_503_naming_the_variable() {
         let (status, body) = send(
-            &api_only(),
+            &signed_in().await,
             Method::GET,
             "/api/openrouter/balance",
             HOST,
@@ -354,6 +601,655 @@ mod tests {
             status(OpenRouterError::BadResponse("x".into())),
             StatusCode::BAD_GATEWAY
         );
+    }
+
+    fn json_of(body: &str) -> Value {
+        serde_json::from_str(body).unwrap_or_else(|err| panic!("{err}: {body}"))
+    }
+
+    /// An API plus a handle on its database, for tests that must reach into it.
+    fn app_with_db() -> (Router, Db) {
+        let state = test_state();
+        let db = state.db.clone();
+        (router(state, None).unwrap(), db)
+    }
+
+    #[tokio::test]
+    async fn signup_creates_the_owner_once() {
+        let app = api_only();
+        let (_, _, body) = send_with(&app, Method::GET, "/api/auth", HOST, &[], None).await;
+        assert_eq!(json_of(&body), json!({ "needs_setup": true, "user": null }));
+
+        let (status, headers, body) = send_with(
+            &app,
+            Method::POST,
+            "/api/auth/signup",
+            HOST,
+            &[],
+            Some(json!({ "name": " Ada ", "email": "  Ada@Example.COM ", "password": PASSWORD })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let user = json_of(&body);
+        assert_eq!(
+            (user["name"].as_str(), user["email"].as_str()),
+            (Some("Ada"), Some(EMAIL))
+        );
+        assert!(user.get("password_hash").is_none() && user.get("password").is_none());
+        let cookie = cookie_pair(&headers);
+
+        let (_, _, body) = send_with(
+            &app,
+            Method::GET,
+            "/api/auth",
+            HOST,
+            &[("cookie", &cookie)],
+            None,
+        )
+        .await;
+        let state = json_of(&body);
+        assert_eq!(state["needs_setup"], false);
+        assert_eq!(state["user"]["email"], EMAIL);
+        // Without the cookie, the same call knows nobody.
+        let (_, _, body) = send_with(&app, Method::GET, "/api/auth", HOST, &[], None).await;
+        assert_eq!(
+            json_of(&body),
+            json!({ "needs_setup": false, "user": null })
+        );
+
+        let (status, _, body) = send_with(
+            &app,
+            Method::POST,
+            "/api/auth/signup",
+            HOST,
+            &[],
+            Some(json!({ "name": "Eve", "email": "eve@example.com", "password": PASSWORD })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let (status, _) = sign_in_as(&app, "eve@example.com", PASSWORD).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn two_simultaneous_signups_make_one_owner() {
+        let app = api_only();
+        let signup = |email: &'static str| {
+            send_with(
+                &app,
+                Method::POST,
+                "/api/auth/signup",
+                HOST,
+                &[],
+                Some(json!({ "name": "N", "email": email, "password": PASSWORD })),
+            )
+        };
+        let (a, b) = tokio::join!(signup("a@example.com"), signup("b@example.com"));
+        let mut statuses = [a.0, b.0];
+        statuses.sort();
+        assert_eq!(statuses, [StatusCode::CREATED, StatusCode::CONFLICT]);
+    }
+
+    #[tokio::test]
+    async fn signup_rejects_invalid_fields() {
+        let app = api_only();
+        let good = json!({ "name": "Ada", "email": EMAIL, "password": PASSWORD });
+        for (field, value) in [
+            ("name", "  "),
+            ("email", "not-an-email"),
+            ("email", "a b@c"),
+            ("password", "too short"),
+        ] {
+            let mut input = good.clone();
+            input[field] = json!(value);
+            let (status, _, body) = send_with(
+                &app,
+                Method::POST,
+                "/api/auth/signup",
+                HOST,
+                &[],
+                Some(input),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{field}={value}: {body}");
+            assert!(json_of(&body)["error"].is_string());
+        }
+        // None of that created an account.
+        let (_, _, body) = send_with(&app, Method::GET, "/api/auth", HOST, &[], None).await;
+        assert_eq!(json_of(&body)["needs_setup"], true);
+    }
+
+    #[tokio::test]
+    async fn the_login_cookie_has_the_agreed_attributes_and_only_its_hash_is_stored() {
+        let (app, db) = app_with_db();
+        let (_, headers, _) = send_with(
+            &app,
+            Method::POST,
+            "/api/auth/signup",
+            HOST,
+            &[("user-agent", &"u".repeat(400))],
+            Some(json!({ "name": "Ada", "email": EMAIL, "password": PASSWORD })),
+        )
+        .await;
+        let set = headers[header::SET_COOKIE].to_str().unwrap();
+        let token = set
+            .strip_prefix("director_login=")
+            .and_then(|rest| {
+                rest.strip_suffix("; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000")
+            })
+            .unwrap_or_else(|| panic!("unexpected cookie: {set}"));
+        assert_eq!(token.len(), 64);
+        assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
+
+        let (hash, user_agent): (String, String) = db
+            .call(|conn| {
+                conn.query_row("SELECT token_hash, user_agent FROM logins", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+            })
+            .await
+            .unwrap();
+        assert_ne!(hash, token);
+        assert_eq!(hash, crate::auth::hash_token(token));
+        assert_eq!(user_agent.len(), 300);
+    }
+
+    #[tokio::test]
+    async fn a_wrong_password_and_an_unknown_email_are_the_same_401() {
+        let app = api_only();
+        sign_up_as(&app, EMAIL).await;
+        let attempt = |email: &'static str, password: &'static str| {
+            let app = app.clone();
+            async move {
+                send_with(
+                    &app,
+                    Method::POST,
+                    "/api/auth/signin",
+                    HOST,
+                    &[],
+                    Some(json!({ "email": email, "password": password })),
+                )
+                .await
+            }
+        };
+        let (wrong_status, wrong_headers, wrong_body) = attempt(EMAIL, "not the password!!").await;
+        let (unknown_status, unknown_headers, unknown_body) =
+            attempt("nobody@example.com", PASSWORD).await;
+        assert_eq!(wrong_status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            json_of(&wrong_body),
+            json!({ "error": "wrong email or password" })
+        );
+        assert_eq!((wrong_status, wrong_body), (unknown_status, unknown_body));
+        assert!(!wrong_headers.contains_key(header::SET_COOKIE));
+        assert!(!unknown_headers.contains_key(header::SET_COOKIE));
+
+        let (status, cookie) = sign_in_as(&app, " ADA@example.com ", PASSWORD).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(cookie.starts_with("director_login="));
+    }
+
+    #[tokio::test]
+    async fn the_sixth_attempt_in_a_window_is_throttled_even_with_the_right_password() {
+        let app = api_only();
+        sign_up_as(&app, EMAIL).await;
+        for _ in 0..5 {
+            let (status, _) = sign_in_as(&app, EMAIL, "wrong password here").await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+        let (status, cookie) = sign_in_as(&app, EMAIL, PASSWORD).await;
+        assert_eq!(
+            (status, cookie.as_str()),
+            (StatusCode::TOO_MANY_REQUESTS, "")
+        );
+        // The block is per email.
+        let (status, _) = sign_in_as(&app, "other@example.com", "wrong password here").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn protected_routes_need_a_login_and_public_ones_do_not() {
+        let app = api_only();
+        let sign_in_first = json!({ "error": "sign in first" });
+        for (method, uri) in [
+            (Method::GET, "/api/projects"),
+            (Method::POST, "/api/projects"),
+            (Method::GET, "/api/me"),
+            (Method::GET, "/api/me/logins"),
+            (Method::GET, "/api/openrouter/balance"),
+            (Method::GET, "/api/chat"),
+            (Method::GET, "/api/no-such-route"),
+            (Method::GET, "/api/health/"),
+            (Method::DELETE, "/api/health"),
+        ] {
+            let (status, _, body) = send_with(&app, method.clone(), uri, HOST, &[], None).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri}");
+            assert_eq!(json_of(&body), sign_in_first, "{method} {uri}");
+        }
+        // A cookie that is well-formed but names no login is no login.
+        let forged = format!("director_login={}", "ab".repeat(32));
+        let (status, _, _) = send_with(
+            &app,
+            Method::GET,
+            "/api/me",
+            HOST,
+            &[("cookie", &forged)],
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let (status, _, _) = send_with(&app, Method::GET, "/api/health", HOST, &[], None).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, _) = send_with(&app, Method::GET, "/api/auth", HOST, &[], None).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, _) =
+            send_with(&app, Method::POST, "/api/auth/signout", HOST, &[], None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn cross_origin_writes_are_refused_but_local_and_originless_ones_pass() {
+        let app = api_only();
+        let signin = |origin: Option<&'static str>| {
+            let app = app.clone();
+            async move {
+                let headers: Vec<(&str, &str)> =
+                    origin.map(|o| ("origin", o)).into_iter().collect();
+                send_with(
+                    &app,
+                    Method::POST,
+                    "/api/auth/signin",
+                    HOST,
+                    &headers,
+                    Some(json!({ "email": EMAIL, "password": PASSWORD })),
+                )
+                .await
+                .0
+            }
+        };
+        for origin in [
+            "http://evil.example",
+            "https://localhost.evil.example",
+            "http://127.0.0.1.evil.example:7777",
+            "http://localhost@evil.example",
+            "null",
+            "tauri://localhost",
+            "http://tauri.localhost",
+        ] {
+            assert_eq!(
+                signin(Some(origin)).await,
+                StatusCode::FORBIDDEN,
+                "{origin}"
+            );
+        }
+        // Not 403: these reach the handler, which has no such account.
+        for origin in [
+            None,
+            Some("http://localhost:7778"),
+            Some("http://127.0.0.1:7777"),
+            Some("http://[::1]:7777"),
+            Some("https://localhost"),
+        ] {
+            assert_eq!(signin(origin).await, StatusCode::UNAUTHORIZED, "{origin:?}");
+        }
+        // Reads are not subject to the check, and no CORS headers are ever sent.
+        let (status, headers, _) = send_with(
+            &app,
+            Method::GET,
+            "/api/health",
+            HOST,
+            &[("origin", "http://evil.example")],
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!headers.contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+        let (status, headers, _) = send_with(
+            &app,
+            Method::OPTIONS,
+            "/api/projects",
+            HOST,
+            &[
+                ("origin", "http://tauri.localhost"),
+                ("access-control-request-method", "POST"),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(!headers.contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+    }
+
+    #[tokio::test]
+    async fn an_expired_login_is_rejected() {
+        let (app, db) = app_with_db();
+        let cookie = sign_up_as(&app, EMAIL).await;
+        assert_eq!(get_me(&app, &cookie).await.0, StatusCode::OK);
+
+        db.call(|conn| {
+            conn.execute(
+                "UPDATE logins SET expires_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-1 second')",
+                [],
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(get_me(&app, &cookie).await.0, StatusCode::UNAUTHORIZED);
+        let (_, _, body) = send_with(
+            &app,
+            Method::GET,
+            "/api/auth",
+            HOST,
+            &[("cookie", &cookie)],
+            None,
+        )
+        .await;
+        assert_eq!(json_of(&body)["user"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn using_a_login_extends_it_at_most_once_an_hour() {
+        let (app, db) = app_with_db();
+        let cookie = sign_up_as(&app, EMAIL).await;
+        let expiry = || async {
+            db.call(|conn| {
+                conn.query_row("SELECT expires_at FROM logins", [], |r| {
+                    r.get::<_, String>(0)
+                })
+            })
+            .await
+            .unwrap()
+        };
+        // Seen two hours ago, one day from expiry.
+        db.call(|conn| {
+            conn.execute(
+                "UPDATE logins SET
+                   last_seen_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-2 hours'),
+                   expires_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+1 day')",
+                [],
+            )
+        })
+        .await
+        .unwrap();
+        let (status, headers, _) = get_me(&app, &cookie).await;
+        assert_eq!(status, StatusCode::OK);
+        // Extended to about 30 days out, and the cookie's own lifetime renewed to match.
+        let extended = expiry().await;
+        let in_29_days: String = db
+            .call(|c| {
+                c.query_row(
+                    "SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+29 days')",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+            .await
+            .unwrap();
+        assert!(extended > in_29_days, "{extended} vs {in_29_days}");
+        assert!(
+            headers[header::SET_COOKIE]
+                .to_str()
+                .unwrap()
+                .contains("Max-Age=2592000")
+        );
+
+        // Used again right away: nothing written, no new cookie.
+        let (_, headers, _) = get_me(&app, &cookie).await;
+        assert_eq!(expiry().await, extended);
+        assert!(!headers.contains_key(header::SET_COOKIE));
+    }
+
+    #[tokio::test]
+    async fn changing_the_password_signs_out_every_other_login() {
+        let app = api_only();
+        let first = sign_up_as(&app, EMAIL).await;
+        let (_, second) = sign_in_as(&app, EMAIL, PASSWORD).await;
+        let as_user = |cookie: &str, method: Method, uri: &str, body: Option<Value>| {
+            let (app, cookie, uri) = (app.clone(), cookie.to_owned(), uri.to_owned());
+            async move { send_with(&app, method, &uri, HOST, &[("cookie", &cookie)], body).await }
+        };
+        let new_password = "an entirely new passphrase";
+
+        // A wrong current password, or a short new one, changes nothing.
+        for body in [
+            json!({ "current_password": "wrong wrong wrong", "new_password": new_password }),
+            json!({ "current_password": PASSWORD, "new_password": "short" }),
+        ] {
+            let (status, _, _) =
+                as_user(&first, Method::POST, "/api/me/password", Some(body)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+        assert_eq!(
+            as_user(&second, Method::GET, "/api/me", None).await.0,
+            StatusCode::OK
+        );
+
+        let (status, _, _) = as_user(
+            &first,
+            Method::POST,
+            "/api/me/password",
+            Some(json!({ "current_password": PASSWORD, "new_password": new_password })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(
+            as_user(&first, Method::GET, "/api/me", None).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            as_user(&second, Method::GET, "/api/me", None).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            sign_in_as(&app, EMAIL, PASSWORD).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            sign_in_as(&app, EMAIL, new_password).await.0,
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn logins_can_be_listed_revoked_and_signed_out() {
+        let (app, db) = app_with_db();
+        let first = sign_up_as(&app, EMAIL).await;
+        let (_, second) = sign_in_as(&app, EMAIL, PASSWORD).await;
+        let call = |cookie: &str, method: Method, uri: &str| {
+            let (app, cookie, uri) = (app.clone(), cookie.to_owned(), uri.to_owned());
+            async move { send_with(&app, method, &uri, HOST, &[("cookie", &cookie)], None).await }
+        };
+
+        let (_, _, body) = call(&first, Method::GET, "/api/me/logins").await;
+        let logins = json_of(&body);
+        let logins = logins.as_array().unwrap();
+        // Newest first; `current` marks the one this request used.
+        assert_eq!(logins.len(), 2);
+        assert_eq!(
+            (logins[0]["current"].clone(), logins[1]["current"].clone()),
+            (json!(false), json!(true))
+        );
+        let (newest, oldest) = (
+            logins[0]["id"].as_i64().unwrap(),
+            logins[1]["id"].as_i64().unwrap(),
+        );
+        assert!(newest > oldest);
+
+        // Another account's login is a 404, not a deletion.
+        let other_login: i64 = db
+            .call(|conn| {
+                conn.execute(
+                    "INSERT INTO users (id, email, name, password_hash) VALUES (2, 'e@x', 'E', 'x')",
+                    [],
+                )?;
+                conn.query_row(
+                    "INSERT INTO logins (user_id, token_hash, expires_at)
+                     VALUES (2, 'h', '9999-01-01T00:00:00.000Z') RETURNING id",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+            .await
+            .unwrap();
+        let (status, _, _) = call(
+            &first,
+            Method::DELETE,
+            &format!("/api/me/logins/{other_login}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _, _) = call(&first, Method::DELETE, "/api/me/logins/99999").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Revoking the other device leaves this one signed in and its cookie alone.
+        let (status, headers, _) =
+            call(&first, Method::DELETE, &format!("/api/me/logins/{newest}")).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(!headers.contains_key(header::SET_COOKIE));
+        assert_eq!(
+            call(&second, Method::GET, "/api/me").await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(call(&first, Method::GET, "/api/me").await.0, StatusCode::OK);
+
+        // Revoking the current one signs out and clears the cookie.
+        let (status, headers, _) =
+            call(&first, Method::DELETE, &format!("/api/me/logins/{oldest}")).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(
+            headers[header::SET_COOKIE]
+                .to_str()
+                .unwrap()
+                .contains("Max-Age=0")
+        );
+        assert_eq!(
+            call(&first, Method::GET, "/api/me").await.0,
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Sign out deletes this login and clears the cookie.
+        let (_, third) = sign_in_as(&app, EMAIL, PASSWORD).await;
+        let (status, headers, _) = call(&third, Method::POST, "/api/auth/signout").await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(
+            headers[header::SET_COOKIE]
+                .to_str()
+                .unwrap()
+                .starts_with("director_login=;")
+        );
+        assert_eq!(
+            call(&third, Method::GET, "/api/me").await.0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[tokio::test]
+    async fn the_profile_name_can_be_changed() {
+        let app = signed_in().await;
+        let (status, body) = send(
+            &app,
+            Method::PATCH,
+            "/api/me",
+            HOST,
+            Some(json!({ "name": " Ada L. " })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(json_of(&body)["name"], "Ada L.");
+        let (_, body) = send(&app, Method::GET, "/api/me", HOST, None).await;
+        assert_eq!(json_of(&body)["name"], "Ada L.");
+        let (status, _) = send(
+            &app,
+            Method::PATCH,
+            "/api/me",
+            HOST,
+            Some(json!({ "name": " " })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn csp_allows_exactly_the_inline_scripts_in_index_html() {
+        let web = tempfile::tempdir().unwrap();
+        std::fs::write(
+            web.path().join("index.html"),
+            "<!doctype html><head><SCRIPT src=\"/a.js\"></SCRIPT><script-x>no</script-x></head>\
+             <body><script>abc</script><scripts>x</scripts>\
+             <script type=\"module\" async=\"\">abc2\n</script><script></script></body>",
+        )
+        .unwrap();
+        let csp = content_security_policy(web.path()).unwrap();
+        // The hash of "abc" is a published SHA-256 test vector; "" is the third (empty) script.
+        let sha = |text: &str| STANDARD.encode(Sha256::digest(text.as_bytes()));
+        assert_eq!(sha("abc"), "ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=");
+        let scripts = format!(
+            "script-src 'self' 'sha256-{}' 'sha256-{}' 'sha256-{}';",
+            sha("abc"),
+            sha("abc2\n"),
+            sha("")
+        );
+        assert!(csp.contains(&scripts), "{csp}");
+        assert!(csp.starts_with("default-src 'self'; "));
+        assert!(csp.ends_with("frame-ancestors 'none'"));
+        // A missing index.html is an error at startup, not a policy that blocks the UI.
+        assert!(content_security_policy(&web.path().join("nope")).is_err());
+    }
+
+    #[tokio::test]
+    async fn the_served_ui_gets_the_policy_built_from_its_index_html() {
+        let web = tempfile::tempdir().unwrap();
+        std::fs::write(
+            web.path().join("index.html"),
+            "<html><body><script>window.a = 1;</script><script type=\"module\" async=\"\">import \"/x.js\";</script>\
+             <!--$--><script>window.b = 2;</script></body></html>",
+        )
+        .unwrap();
+        let app = router(test_state(), Some(web.path())).unwrap();
+        let (_, headers, _) = send_with(&app, Method::GET, "/", HOST, &[], None).await;
+        let csp = headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+        assert_eq!(csp.matches("'sha256-").count(), 3, "{csp}");
+    }
+
+    #[tokio::test]
+    async fn responses_carry_the_security_headers() {
+        let web = tempfile::tempdir().unwrap();
+        std::fs::write(web.path().join("index.html"), "<script>1</script>").unwrap();
+        let app = router(test_state(), Some(web.path())).unwrap();
+
+        for (uri, host) in [
+            ("/api/health", HOST),
+            ("/api/projects", HOST),         // 401
+            ("/api/health", "evil.example"), // 403 from the host guard
+            ("/", HOST),
+            ("/some/client/route", HOST),
+        ] {
+            let (_, headers, _) = send_with(&app, Method::GET, uri, host, &[], None).await;
+            assert_eq!(
+                headers[header::X_CONTENT_TYPE_OPTIONS],
+                "nosniff",
+                "{uri} {host}"
+            );
+            assert_eq!(
+                headers[header::REFERRER_POLICY],
+                "no-referrer",
+                "{uri} {host}"
+            );
+            let is_api = uri.starts_with("/api");
+            assert_eq!(
+                headers
+                    .get(header::CACHE_CONTROL)
+                    .map(|v| v.to_str().unwrap()),
+                is_api.then_some("no-store"),
+                "{uri} {host}"
+            );
+            assert_eq!(
+                headers.contains_key(header::CONTENT_SECURITY_POLICY),
+                !is_api,
+                "{uri} {host}"
+            );
+        }
     }
 
     #[test]

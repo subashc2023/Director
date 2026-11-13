@@ -6,3 +6,9 @@ members = ["crates/directord", "apps/desktop/src-tauri"]
 version = "0.1.0"
 edition = "2024"
 publish = false
+
+# Argon2 fills 19 MiB per hash; unoptimized it takes seconds, which makes every sign-in test slow.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3

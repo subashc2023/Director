@@ -6,8 +6,7 @@
   "build": {
     "beforeDevCommand": "pnpm --filter @director/web dev",
     "devUrl": "http://localhost:7778",
-    "beforeBuildCommand": "pnpm --filter @director/web build",
-    "frontendDist": "../../web/build/client"
+    "frontendDist": "../connecting"
   },
   "app": {
     "windows": [
@@ -20,7 +19,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self' ipc: http://ipc.localhost; connect-src 'self' ipc: http://ipc.localhost http://127.0.0.1:7777"
+      "csp": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src ipc: http://ipc.localhost http://127.0.0.1:7777"
     }
   },
   "bundle": {

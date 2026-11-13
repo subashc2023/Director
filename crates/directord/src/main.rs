@@ -1,6 +1,7 @@
 //! directord: the always-on Director daemon. It owns all state; every client (web UI, desktop
 //! app, and later the TUI and chat channels) talks to it over HTTP.
 
+mod auth;
 mod chat;
 mod chat_completions;
 mod chat_store;
@@ -51,7 +52,8 @@ async fn run() -> Result<(), BoxError> {
         .map_err(|err| format!("DIRECTOR_ADDR: {err}"))?;
     if !addr.ip().is_loopback() {
         return Err(format!(
-            "DIRECTOR_ADDR={addr} is not a loopback address; the daemon has no authentication yet"
+            "DIRECTOR_ADDR={addr} is not a loopback address; the daemon serves plain HTTP and \
+             only loopback is supported"
         )
         .into());
     }
@@ -82,12 +84,14 @@ async fn run() -> Result<(), BoxError> {
     let web_dir = web_dir()?;
     let app = http::router(
         http::AppState {
+            auth: Arc::new(auth::Auth::new(db.clone())),
             db,
             openrouter,
             chat: Arc::clone(&chat),
         },
         web_dir.as_deref(),
-    );
+    )
+    .map_err(|err| format!("reading the web UI's index.html: {err}"))?;
 
     let listener = tokio::net::TcpListener::bind(addr)
         .await
