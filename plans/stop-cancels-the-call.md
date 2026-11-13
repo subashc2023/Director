@@ -338,5 +338,41 @@ the chat tests does (127.0.0.1:9), would remove the race.
   h2 logs frame kinds and stream ids only, not header fields or data.
 - "continue" was answered from the cut: the next reply began "elegant, a looping cursive…".
 
-Still to check, only with the user's approval at the time: the paid check on OpenRouter Claude,
-Anthropic and OpenAI, including whether OpenRouter's generation record shows `cancelled`.
+**Paid check, done 2026-11-13** with the user's approval, on the QA copy. A script asked each
+route for a 600-word story at effort low (no tools, replies capped at 2000 tokens) and called
+`/stop` once `/live` had shown 100 characters of text:
+
+| Route | Stop after | Turn ended after the stop call | `/live` vs stored text | Follow-up quoted the cut |
+|---|---|---|---|---|
+| OpenRouter `anthropic/claude-haiku-5.5` | 1.4 s, 140 chars | 6 ms | equal (140) | "loo" |
+| Anthropic `claude-haiku-5-5` | 2.0 s, 311 chars | 6 ms | 311 of 320 (see below) | "wedged beh" |
+| Anthropic, again | 2.1 s, 280 chars | 5 ms | equal (280) | "The lens room smelled of br" |
+| OpenAI `gpt-6-luna` | 4.5 s, 123 chars | 4 ms | a prefix: 123 of 127 | "between the sea and" |
+
+- Each cut reply kept its thinking exactly as `/live` served it, had the session's model, no
+  cost, no token counts and no tool calls. Each had the unpriced notice under it, and each
+  session's spend showed 2 calls, 1 unpriced.
+- When `/live` showed less than was stored, the extra text had streamed after the script's last
+  poll and before the cut. The turn had ended by the next poll, so that text reached the client
+  only through the stored entry, as `LiveUpdate::running` documents. On the OpenAI run the
+  script checked that what `/live` served is a prefix of the stored text; the extra was " and".
+  The first Anthropic run predates that check.
+- All three providers were reached over HTTP/2, and each cut sent
+  `Reset { error_code: CANCEL }` 1.4 to 2.3 ms before the turn finished.
+- The follow-ups show that a cut reply sent back as plain text works on all three wires,
+  Anthropic's included (a cut reply has no `native` content, so `anthropic::request_body`
+  rebuilds it as text).
+- **OpenRouter's generation record.** A scratch script streamed the same request straight to
+  OpenRouter over HTTP/2 and closed it after 106 characters (2.2 s). The record for that id said
+  `cancelled: true`, `tokens_completion: 41`, `total_cost: 0.0000247` (41 tokens, against about
+  800 for a whole 600-word story). That is, billing stopped at the cut. The upstream was "Claude
+  Platform on AWS", not BYOK. The record took 48 s to appear, which bounds how soon a follow-up
+  could price a cut reply.
+- Two false starts, both the script's: at its default effort (medium) Haiku 5.5 spent all 1000
+  tokens thinking and wrote no text, so nothing was cut; and the first `/stop` call had no JSON
+  body and got a 400, so that turn ran to its end ($0.00064).
+- Spend: $0.0016 reported across the priced calls, plus the four cut calls, which report
+  nothing. At this price ($0.50 per million output tokens) even four whole 2000-token replies
+  would add only $0.004.
+- Not verified: what Anthropic and OpenAI bill for a cut call. Their APIs report no usage for
+  it, and per-call billing isn't visible without an admin key.
