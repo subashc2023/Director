@@ -219,7 +219,7 @@ function KeyForm({ provider, info, onChange }: { provider: string; info: KeyInfo
           name="key"
           type="password"
           aria-label={`${provider} ${info.label}`}
-          placeholder={saved || info.source === "environment" ? "Paste a new key" : "Paste a key"}
+          placeholder={`Paste ${saved || info.source === "environment" ? "a new" : "the"} ${info.label}`}
           autoComplete="off"
           spellCheck={false}
           required

@@ -1422,8 +1422,22 @@ tbody th {
 }
 
 .msg-actions button {
+  min-height: 26px;
   padding: 2px 8px;
   color: var(--fg-muted);
+}
+
+/* Copy, edit and retry: an icon, square, with any word (a failed copy) beside it. */
+.msg-actions button.icon-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 5px;
+}
+
+.icon {
+  display: block;
+  flex: none;
 }
 
 .versions {

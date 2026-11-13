@@ -3,6 +3,7 @@ import { useNavigate } from "react-router";
 import { api, ApiError, json } from "./api";
 import type { ChatEntry } from "./bindings/ChatEntry";
 import type { Decision } from "./bindings/Decision";
+import type { LiveUpdate } from "./bindings/LiveUpdate";
 import type { NewChatMessage } from "./bindings/NewChatMessage";
 import type { NewSession } from "./bindings/NewSession";
 import type { NewSessionReply } from "./bindings/NewSessionReply";
@@ -27,6 +28,15 @@ type Reply = Extract<ChatEntry, { kind: "assistant" }>;
 type Turn = [ChatEntry, ...ChatEntry[]];
 /** How long "Copied" shows after a copy. */
 const COPIED_MS = 1500;
+
+/** The model call in flight, as far as it has streamed in (from `/live`). */
+interface LiveCall {
+  call: number;
+  thinking: string;
+  text: string;
+  /** The reply's entry once stored: the live copy shows until the entries include it. */
+  entry: number | null;
+}
 
 /** `entries` plus the `incoming` ones that are newer than its last. Ids only ever grow. */
 function append(entries: ChatEntry[], incoming: ChatEntry[]): ChatEntry[] {
@@ -67,26 +77,41 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
   const [error, setError] = useState<string | null>(null);
   const [pollError, setPollError] = useState<string | null>(null);
   const [configError, setConfigError] = useState<string | null>(null);
+  const [live, setLive] = useState<LiveCall | null>(null);
   const lastId = useRef(0);
   const wasRunning = useRef(running);
   const end = useRef<HTMLDivElement>(null);
+  /** Runs the entries poll now instead of at its next tick; a no-op while no turn runs. */
+  const pollNow = useRef(() => {});
   const sessionId = session?.id ?? null;
 
   useEffect(() => {
     lastId.current = entries.at(-1)?.id ?? 0;
     end.current?.scrollIntoView({ block: "end" });
   }, [entries]);
+  useEffect(() => {
+    if (live !== null) end.current?.scrollIntoView({ block: "end" });
+  }, [live]);
 
   // While a turn runs, ask only for what's new. Each request starts after the previous one
-  // finished, so a slow daemon is never hit with overlapping polls.
+  // finished, so a slow daemon is never hit with overlapping polls; one asked for meanwhile runs
+  // right after.
   useEffect(() => {
     if (!running || sessionId === null) {
       setStopping(false);
       return;
     }
     let cancelled = false;
-    let timer: ReturnType<typeof setTimeout>;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let inFlight = false;
+    let again = false;
     const poll = async () => {
+      clearTimeout(timer);
+      if (inFlight) {
+        again = true;
+        return;
+      }
+      inFlight = true;
       try {
         const state = await api<SessionState>(`/sessions/${sessionId}?after=${lastId.current}`);
         if (cancelled) return;
@@ -97,13 +122,70 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
       } catch (cause) {
         if (cancelled) return;
         setPollError(errorText(cause));
+      } finally {
+        inFlight = false;
       }
-      timer = setTimeout(poll, POLL_MS);
+      if (again) {
+        again = false;
+        void poll();
+      } else {
+        timer = setTimeout(poll, POLL_MS);
+      }
     };
+    pollNow.current = () => void poll();
     timer = setTimeout(poll, POLL_MS);
     return () => {
       cancelled = true;
       clearTimeout(timer);
+      pollNow.current = () => {};
+    };
+  }, [running, sessionId]);
+
+  // While a turn runs, follow its call in flight as it streams in: each request waits on the
+  // daemon until there is more than this page has (a long poll), then this asks again from where
+  // that answer ended.
+  useEffect(() => {
+    if (!running || sessionId === null) {
+      setLive(null);
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      let current: LiveCall | null = null;
+      let have = "call=0&thinking=0&text=0&stored=false";
+      while (!cancelled) {
+        let update: LiveUpdate;
+        try {
+          update = await api<LiveUpdate>(`/sessions/${sessionId}/live?${have}`);
+        } catch {
+          // The entries poll says so when the daemon is out of reach; try again at its pace.
+          await new Promise((resolve) => setTimeout(resolve, POLL_MS));
+          continue;
+        }
+        if (cancelled) return;
+        // Asked after the turn ended: no call in flight. Keep showing the last one until the
+        // entries poll brings its stored reply.
+        if (!update.running && update.call === 0) {
+          pollNow.current();
+          return;
+        }
+        const before: Pick<LiveCall, "thinking" | "text"> =
+          update.reset || current === null ? { thinking: "", text: "" } : current;
+        current = {
+          call: update.call,
+          thinking: before.thinking + update.thinking,
+          text: before.text + update.text,
+          entry: update.entry,
+        };
+        setLive(current);
+        have = `call=${update.call}&thinking=${update.thinking_end}&text=${update.text_end}&stored=${update.entry !== null}`;
+        // The reply is stored, or the turn is over: fetch the entries now, not at the next tick.
+        if (update.entry !== null || !update.running) pollNow.current();
+        if (!update.running) return;
+      }
+    })();
+    return () => {
+      cancelled = true;
     };
   }, [running, sessionId]);
 
@@ -307,6 +389,14 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
     if (entry.kind === "assistant") for (const call of entry.tool_calls) called.add(call.id);
   }
   const turns = groupTurns(entries);
+  // The streamed copy of a reply shows until the reply itself is among the entries.
+  const streaming =
+    running &&
+    live !== null &&
+    (live.thinking !== "" || live.text !== "") &&
+    !(live.entry !== null && lastEntryId >= live.entry)
+      ? live
+      : null;
   const awaiting = running ? null : (session?.awaiting_approval ?? null);
   const approval: Approval | null =
     awaiting === null ? null : { callId: awaiting, deciding, decide: (allow) => void decide(awaiting, allow) };
@@ -359,6 +449,7 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
                     />
                   ),
                 )}
+                {answering && streaming !== null && <LiveReply live={streaming} />}
                 {!answering && <ReplyActions turn={turn} />}
               </section>
             );
@@ -470,22 +561,26 @@ function UserMessage({ entry, actions }: { entry: UserEntry; actions: MessageAct
         <CopyButton text={entry.text} />
         <button
           type="button"
+          className="icon-button"
+          aria-label="Edit"
           disabled={resendBlocked !== null}
-          title={resendBlocked ?? undefined}
+          title={resendBlocked ?? "Edit"}
           onClick={() => {
             setDraft(entry.text);
             setEditing(true);
           }}
         >
-          Edit
+          <Icon name="edit" />
         </button>
         <button
           type="button"
+          className="icon-button"
+          aria-label="Retry"
           disabled={resendBlocked !== null}
-          title={resendBlocked ?? undefined}
+          title={resendBlocked ?? "Retry"}
           onClick={() => void actions.sendVersion(entry.id, entry.text)}
         >
-          Retry
+          <Icon name="retry" />
         </button>
       </div>
     </div>
@@ -530,12 +625,89 @@ function useCopy(): ["idle" | "copied" | "failed", (text: string) => void] {
 
 const COPY_LABEL = { idle: "Copy", copied: "Copied", failed: "Copy failed" } as const;
 
+/** The copy icon, a check once copied, and a word when it failed. */
+function CopyFace({ state }: { state: "idle" | "copied" | "failed" }) {
+  return (
+    <>
+      <Icon name={state === "copied" ? "check" : "copy"} />
+      {state === "failed" && <span>Failed</span>}
+    </>
+  );
+}
+
 function CopyButton({ text }: { text: string }) {
   const [state, copy] = useCopy();
   return (
-    <button type="button" onClick={() => copy(text)}>
-      {COPY_LABEL[state]}
+    <button
+      type="button"
+      className="icon-button"
+      aria-label={COPY_LABEL[state]}
+      title={COPY_LABEL[state]}
+      onClick={() => copy(text)}
+    >
+      <CopyFace state={state} />
     </button>
+  );
+}
+
+/** Lines drawn in the text colour, 16px: two squares, a pen, a circling arrow, a check. */
+const ICON_PATHS = {
+  copy: (
+    <>
+      <rect x="9" y="9" width="11" height="11" rx="2" />
+      <path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1" />
+    </>
+  ),
+  edit: (
+    <>
+      <path d="M12 20h9" />
+      <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z" />
+    </>
+  ),
+  retry: (
+    <>
+      <path d="M21 12a9 9 0 1 1-2.64-6.36L21 8" />
+      <path d="M21 3v5h-5" />
+    </>
+  ),
+  check: <path d="M20 6 9 17l-5-5" />,
+} as const;
+
+function Icon({ name }: { name: keyof typeof ICON_PATHS }) {
+  return (
+    <svg
+      className="icon"
+      viewBox="0 0 24 24"
+      width="16"
+      height="16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      focusable="false"
+    >
+      {ICON_PATHS[name]}
+    </svg>
+  );
+}
+
+/**
+ * A reply as it streams in, until it is stored. Its thinking is open while nothing else has
+ * come, then folds away like a stored reply's. Busy, so a screen reader waits for the whole.
+ */
+function LiveReply({ live }: { live: LiveCall }) {
+  return (
+    <div className="msg assistant streaming" aria-busy="true">
+      {live.thinking !== "" && (
+        <details className="thinking" open={live.text === ""}>
+          <summary className="muted">Thinking</summary>
+          <div className="muted">{live.thinking}</div>
+        </details>
+      )}
+      {live.text !== "" && <div className="text">{live.text}</div>}
+    </div>
   );
 }
 
@@ -569,11 +741,13 @@ function CopyMenu({ answer, all }: { answer: string | null; all: string }) {
     <span className="split-button">
       <button
         type="button"
+        className="icon-button"
+        aria-label={COPY_LABEL[state]}
         disabled={answer === null}
-        title={answer === null ? "This reply has no answer text" : undefined}
+        title={answer === null ? "This reply has no answer text" : COPY_LABEL[state]}
         onClick={() => answer !== null && copy(answer)}
       >
-        {COPY_LABEL[state]}
+        <CopyFace state={state} />
       </button>
       <button type="button" ref={caret} popoverTarget={id} aria-label="Copy options">
         ▾
