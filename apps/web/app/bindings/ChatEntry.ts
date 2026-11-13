@@ -29,4 +29,10 @@ model: string,
  * The call's total cost, a BYOK provider's charge included. `None` when the endpoint
  * didn't report it, as for a reply cut by Stop (unless its provider is free).
  */
-cost: UsdNanos | null, prompt_tokens: number | null, completion_tokens: number | null, created_at: string, } | { "kind": "tool_result", id: number, tool_call_id: string, tool_name: string, output: string, is_error: boolean, created_at: string, } | { "kind": "notice", id: number, text: string, created_at: string, };
+cost: UsdNanos | null, prompt_tokens: number | null, completion_tokens: number | null, created_at: string, } | { "kind": "tool_result", id: number, tool_call_id: string, tool_name: string, output: string, is_error: boolean, 
+/**
+ * How long the tool ran, in milliseconds: not the wait for approval or for the database.
+ * `None` when it didn't run (skipped, denied, unknown, not approved, interrupted) or the
+ * result is older than this field.
+ */
+duration_ms: number | null, created_at: string, } | { "kind": "notice", id: number, text: string, created_at: string, };

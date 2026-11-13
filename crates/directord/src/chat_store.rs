@@ -66,6 +66,10 @@ pub enum ChatEntry {
         tool_name: String,
         output: String,
         is_error: bool,
+        /// How long the tool ran, in milliseconds: not the wait for approval or for the database.
+        /// `None` when it didn't run (skipped, denied, unknown, not approved, interrupted) or the
+        /// result is older than this field.
+        duration_ms: Option<u32>,
         created_at: String,
     },
     /// Written by the daemon, never shown to the model: errors, stops, limits, interruptions.
@@ -80,7 +84,7 @@ pub enum ChatEntry {
 /// deliberately absent: the UI doesn't need it. `versions` is a user entry's siblings of its kind,
 /// as a JSON array.
 const ENTRY_COLUMNS: &str = "id, kind, text, thinking, tool_calls, tool_call_id, tool_name, \
-    is_error, model, cost_nanos, prompt_tokens, completion_tokens, created_at, \
+    is_error, duration_ms, model, cost_nanos, prompt_tokens, completion_tokens, created_at, \
     CASE WHEN kind = 'user' THEN (
         SELECT json_group_array(v.id ORDER BY v.id) FROM chat_entries v
         WHERE v.session_id = chat_entries.session_id AND v.kind = 'user'
@@ -138,6 +142,7 @@ fn entry_from_row(row: &Row) -> rusqlite::Result<ChatEntry> {
             tool_name: row.get("tool_name")?,
             output: row.get("text")?,
             is_error: row.get("is_error")?,
+            duration_ms: row.get("duration_ms")?,
             created_at,
         }),
         "notice" => Ok(ChatEntry::Notice {

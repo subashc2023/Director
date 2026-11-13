@@ -261,6 +261,12 @@ const MIGRATIONS: &[&str] = &[
         rules      TEXT NOT NULL CHECK (json_valid(rules) AND json_type(rules) = 'array'),
         updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
     ) STRICT;",
+    // 14: how long a tool result's tool ran, in milliseconds (`ChatEntry::ToolResult`); NULL when
+    // it didn't run, and for every earlier result. Migration 4's CHECK can't be altered, but a
+    // column can bring its own. The upper bound is a `u32`'s.
+    "ALTER TABLE chat_entries ADD COLUMN duration_ms INTEGER
+        CHECK (duration_ms IS NULL
+               OR (kind = 'tool_result' AND duration_ms BETWEEN 0 AND 4294967295));",
 ];
 
 /// The schema version this build writes: the number of migrations.
@@ -868,6 +874,48 @@ mod tests {
             .query_row("SELECT count(*) FROM model_visibility", [], |r| r.get(0))
             .unwrap();
         assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn migration_14_adds_tool_durations() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("director.db");
+        let conn = Connection::open(&path).unwrap();
+        for sql in &MIGRATIONS[..13] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 13).unwrap();
+        conn.execute_batch(
+            "INSERT INTO chat_sessions (id, title, model) VALUES (1, 't', 'a/b');
+             INSERT INTO chat_entries (session_id, kind, text) VALUES (1, 'user', 'hi');
+             INSERT INTO chat_entries (session_id, kind, text, tool_call_id, tool_name, is_error)
+                 VALUES (1, 'tool_result', '15', 'c', 'calculate', 0);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let db = Db::open(&path).unwrap();
+
+        assert_eq!(
+            query::<String>(
+                &db,
+                "SELECT COALESCE(duration_ms, 'null') FROM chat_entries ORDER BY id"
+            ),
+            ["null", "null"]
+        );
+        let conn = db.0.lock().unwrap();
+        let set = |kind: &str, ms: i64| {
+            conn.execute(
+                "UPDATE chat_entries SET duration_ms = ?2 WHERE kind = ?1",
+                rusqlite::params![kind, ms],
+            )
+        };
+        assert!(set("tool_result", 0).is_ok());
+        assert!(set("tool_result", 4_294_967_295).is_ok());
+        assert!(set("tool_result", -1).is_err());
+        assert!(set("tool_result", 4_294_967_296).is_err());
+        // Only a tool result has a duration.
+        assert!(set("user", 5).is_err());
     }
 
     #[test]
