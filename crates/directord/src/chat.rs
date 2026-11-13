@@ -1040,6 +1040,9 @@ async fn run_tool(
             let outcome = tools::get_budget(openrouter).await;
             store_result(db, session, call, outcome).await?;
         }
+        Tool::Calculate { expression } => {
+            store_result(db, session, call, tools::calculate(&expression)).await?;
+        }
         Tool::Db(tool) => {
             let call = call.clone();
             db.call(move |conn| {
@@ -1550,7 +1553,7 @@ mod tests {
         assert_eq!(messages[1], json!({ "role": "user", "content": "hi" }));
         assert_eq!(
             h.request_tools(0).unwrap(),
-            ["list_projects", "create_project", "get_budget"]
+            ["list_projects", "create_project", "get_budget", "calculate"]
         );
     }
 
@@ -2437,7 +2440,7 @@ mod tests {
         assert_eq!(session["hidden_toolsets"], json!(["usage"]));
         assert_eq!(
             session["tool_policies"],
-            json!({ "create_project": "ask", "get_budget": "allow", "list_projects": "allow" })
+            json!({ "calculate": "allow", "create_project": "ask", "get_budget": "allow", "list_projects": "allow" })
         );
         assert_eq!(session["awaiting_approval"], Value::Null);
         assert_eq!(session["running"], true);
@@ -2445,11 +2448,11 @@ mod tests {
         assert_eq!(reply["entry"]["text"], long.as_str());
 
         h.chat.wait_for_turn(2).await;
-        // The turn ran on the session's model with only the shown toolset on.
+        // The turn ran on the session's model with only the shown toolsets on.
         assert_eq!(h.fake.seen()[0].body["model"], "other/model");
         assert_eq!(
             h.request_tools(0).unwrap(),
-            ["list_projects", "create_project"]
+            ["list_projects", "create_project", "calculate"]
         );
         assert_eq!(kinds(&h.transcript_of(2).await), ["user", "assistant"]);
         assert!(h.transcript().await.is_empty());
@@ -2599,32 +2602,32 @@ mod tests {
         };
         assert_eq!(
             patch(json!({})).await,
-            json!({ "create_project": "allow", "get_budget": "allow", "list_projects": "allow" }),
+            json!({ "calculate": "allow", "create_project": "allow", "get_budget": "allow", "list_projects": "allow" }),
             "every tool shows, allow by default"
         );
         assert_eq!(
             patch(json!({ "tool_policies": { "create_project": "ask" } })).await,
-            json!({ "create_project": "ask", "get_budget": "allow", "list_projects": "allow" })
+            json!({ "calculate": "allow", "create_project": "ask", "get_budget": "allow", "list_projects": "allow" })
         );
         // The next PATCH names other tools: create_project keeps its policy.
         assert_eq!(
             patch(json!({ "tool_policies": { "get_budget": "deny", "list_projects": "ask" } }))
                 .await,
-            json!({ "create_project": "ask", "get_budget": "deny", "list_projects": "ask" })
+            json!({ "calculate": "allow", "create_project": "ask", "get_budget": "deny", "list_projects": "ask" })
         );
         // Naming a tool sets it, allow included, and the others stay.
         assert_eq!(
             patch(json!({ "tool_policies": { "create_project": "allow" } })).await,
-            json!({ "create_project": "allow", "get_budget": "deny", "list_projects": "ask" })
+            json!({ "calculate": "allow", "create_project": "allow", "get_budget": "deny", "list_projects": "ask" })
         );
         // Other fields, and an empty map, leave them be.
         assert_eq!(
             patch(json!({ "model": "a/b", "hidden_toolsets": ["usage"] })).await,
-            json!({ "create_project": "allow", "get_budget": "deny", "list_projects": "ask" })
+            json!({ "calculate": "allow", "create_project": "allow", "get_budget": "deny", "list_projects": "ask" })
         );
         assert_eq!(
             patch(json!({ "tool_policies": {} })).await,
-            json!({ "create_project": "allow", "get_budget": "deny", "list_projects": "ask" })
+            json!({ "calculate": "allow", "create_project": "allow", "get_budget": "deny", "list_projects": "ask" })
         );
     }
 
@@ -3286,7 +3289,7 @@ mod tests {
         let entries = h.say("make a project").await;
 
         // The request left the toolset's tools out of `tools` and out of the prompt's list.
-        assert_eq!(h.request_tools(0).unwrap(), ["get_budget"]);
+        assert_eq!(h.request_tools(0).unwrap(), ["get_budget", "calculate"]);
         let prompt = h.request_messages(0)[0]["content"]
             .as_str()
             .unwrap()
@@ -3329,11 +3332,11 @@ mod tests {
         )
         .await;
         h.say("one").await;
-        assert_eq!(h.request_tools(0).unwrap().len(), 3);
+        assert_eq!(h.request_tools(0).unwrap().len(), 4);
         h.say_in(other, "two").await;
         assert_eq!(
             h.request_tools(1).unwrap(),
-            ["list_projects", "create_project"]
+            ["list_projects", "create_project", "calculate"]
         );
     }
 
@@ -3344,7 +3347,7 @@ mod tests {
             &app(&h),
             Method::PATCH,
             &format!("/sessions/{SESSION}"),
-            Some(json!({ "hidden_toolsets": ["projects", "usage"] })),
+            Some(json!({ "hidden_toolsets": ["projects", "usage", "calculator"] })),
         )
         .await;
         h.say("hi").await;
@@ -3384,7 +3387,14 @@ mod tests {
             .iter()
             .map(|s| (s["id"].as_str().unwrap(), s["label"].as_str().unwrap()))
             .collect();
-        assert_eq!(sets, [("projects", "Projects"), ("usage", "Usage")]);
+        assert_eq!(
+            sets,
+            [
+                ("projects", "Projects"),
+                ("usage", "Usage"),
+                ("calculator", "Calculator")
+            ]
+        );
         let tools: Vec<&Value> = body
             .as_array()
             .unwrap()
@@ -3400,7 +3410,8 @@ mod tests {
             [
                 ("list_projects", false),
                 ("create_project", true),
-                ("get_budget", false)
+                ("get_budget", false),
+                ("calculate", false)
             ]
         );
         assert_eq!(body[0]["tools"].as_array().unwrap().len(), 2);
@@ -3529,7 +3540,7 @@ mod tests {
             &app,
             Method::PATCH,
             &format!("/sessions/{SESSION}"),
-            Some(json!({ "hidden_toolsets": ["usage", "projects"] })),
+            Some(json!({ "hidden_toolsets": ["usage", "projects", "calculator"] })),
         )
         .await;
         let (_, none) = call(&app, Method::GET, &uri, None).await;
@@ -3746,7 +3757,7 @@ mod tests {
         // A denied tool stays offered; a hidden one doesn't.
         assert_eq!(
             h.request_tools(0).unwrap(),
-            ["list_projects", "create_project"]
+            ["list_projects", "create_project", "calculate"]
         );
         assert_valid(&entries);
         assert_eq!(

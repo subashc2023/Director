@@ -67,7 +67,8 @@ features:
       aren't streamed, so a call's timeout grows with its limit (`plans/reply-length.md`).
   - **Tools come in toolsets:**
     - `projects`: `list_projects` and `create_project`;
-    - `usage`: `get_budget`, which reads Usage.
+    - `usage`: `get_budget`, which reads Usage;
+    - `calculator`: `calculate`, arithmetic in 64-bit floating point, for testing tool calls.
   - **Tool settings per session:**
     - A hidden toolset's tools aren't offered, and are refused if called anyway.
     - Each tool is allow (the default), ask or deny. Deny keeps the tool offered and answers each

@@ -680,6 +680,7 @@ pub mod tests {
                     ("list_projects", Policy::Allow),
                     ("create_project", Policy::Ask),
                     ("get_budget", Policy::Allow),
+                    ("calculate", Policy::Allow),
                 ])
             );
 
