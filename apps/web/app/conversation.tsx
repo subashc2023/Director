@@ -169,6 +169,20 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
           pollNow.current();
           return;
         }
+        // The daemon stores a call's reply before it starts the next call. When the next call
+        // starts within one answer, the reply's entry never shows here: fetch the entries before
+        // the live copy goes, so the reply doesn't leave the screen until the poll's next tick.
+        // Both state changes land in one render.
+        const stored = current?.entry ?? null;
+        if (current !== null && update.call !== current.call && (stored === null || lastId.current < stored)) {
+          try {
+            const state = await api<SessionState>(`/sessions/${sessionId}?after=${lastId.current}`);
+            if (!cancelled) setEntries((entries) => append(entries, state.entries));
+          } catch {
+            // The entries poll says so when the daemon is out of reach, and brings the reply.
+          }
+          if (cancelled) return;
+        }
         const before: Pick<LiveCall, "thinking" | "text"> =
           update.reset || current === null ? { thinking: "", text: "" } : current;
         current = {
@@ -397,6 +411,11 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
     !(live.entry !== null && lastEntryId >= live.entry)
       ? live
       : null;
+  // The newest thinking block stays open; the one before folds when a newer one starts streaming.
+  const openThinking =
+    streaming !== null && streaming.thinking !== ""
+      ? null
+      : (entries.findLast((entry) => entry.kind === "assistant" && entry.thinking !== null)?.id ?? null);
   const awaiting = running ? null : (session?.awaiting_approval ?? null);
   const approval: Approval | null =
     awaiting === null ? null : { callId: awaiting, deciding, decide: (allow) => void decide(awaiting, allow) };
@@ -444,6 +463,7 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
                       entry={entry}
                       results={results}
                       called={called}
+                      thinkingOpen={entry.id === openThinking}
                       running={answering}
                       approval={approval}
                     />
@@ -694,14 +714,14 @@ function Icon({ name }: { name: keyof typeof ICON_PATHS }) {
 }
 
 /**
- * A reply as it streams in, until it is stored. Its thinking is open while nothing else has
- * come, then folds away like a stored reply's. Busy, so a screen reader waits for the whole.
+ * A reply as it streams in, until it is stored. Its thinking is the newest, so it is open. Busy,
+ * so a screen reader waits for the whole.
  */
 function LiveReply({ live }: { live: LiveCall }) {
   return (
     <div className="msg assistant streaming" aria-busy="true">
       {live.thinking !== "" && (
-        <details className="thinking" open={live.text === ""}>
+        <details className="thinking" open>
           <summary className="muted">Thinking</summary>
           <div className="muted">{live.thinking}</div>
         </details>
@@ -764,16 +784,22 @@ function CopyMenu({ answer, all }: { answer: string | null; all: string }) {
   );
 }
 
+/**
+ * A transcript entry other than a user message. `thinkingOpen`: a reply's thinking shows open (it
+ * is the newest); otherwise folded, until opened by hand.
+ */
 function EntryView({
   entry,
   results,
   called,
+  thinkingOpen,
   running,
   approval,
 }: {
   entry: Exclude<ChatEntry, UserEntry>;
   results: Map<string, ToolResult>;
   called: Set<string>;
+  thinkingOpen: boolean;
   running: boolean;
   approval: Approval | null;
 }) {
@@ -793,7 +819,7 @@ function EntryView({
       return (
         <div className="msg assistant">
           {entry.thinking !== null && (
-            <details className="thinking">
+            <details className="thinking" open={thinkingOpen}>
               <summary className="muted">Thinking</summary>
               <div className="muted">{entry.thinking}</div>
             </details>
