@@ -130,8 +130,9 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
         hidden_toolsets: patch.hiddenToolsets ?? null,
         tool_policies: patch.toolPolicies ?? null,
       };
-      // Left out keeps the level; null sets the model's default.
+      // Left out keeps the level or limit; null sets the default.
       if (patch.effort !== undefined) update.effort = patch.effort;
+      if (patch.maxOutputTokens !== undefined) update.max_output_tokens = patch.maxOutputTokens;
       try {
         setSession(await api<Session>(`/sessions/${sessionId}`, json("PATCH", update)));
       } catch (cause) {
@@ -147,6 +148,7 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
   const model = session?.model ?? draft.model ?? shown?.model ?? null;
   // A session's null is a choice (the model's default), not a gap to fill from the draft.
   const effort = session !== null ? session.effort : (draft.effort ?? null);
+  const maxOutputTokens = session !== null ? session.max_output_tokens : (draft.maxOutputTokens ?? null);
   const hiddenToolsets = session?.hidden_toolsets ?? draft.hiddenToolsets ?? NONE;
   const toolPolicies = session?.tool_policies ?? draft.toolPolicies ?? NO_POLICIES;
   const lastEntryId = entries.at(-1)?.id ?? 0;
@@ -156,6 +158,7 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
       provider,
       model,
       effort,
+      maxOutputTokens,
       hiddenToolsets,
       toolPolicies,
       running,
@@ -168,6 +171,7 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
       provider,
       model,
       effort,
+      maxOutputTokens,
       hiddenToolsets,
       toolPolicies,
       running,
@@ -215,6 +219,7 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
           provider: draft.provider ?? null,
           model: draft.model ?? null,
           effort: draft.effort ?? null,
+          max_output_tokens: draft.maxOutputTokens ?? null,
           hidden_toolsets: draft.hiddenToolsets ?? [],
           tool_policies: draft.toolPolicies ?? {},
         };

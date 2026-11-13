@@ -70,6 +70,8 @@ export interface ChatView {
   model: string | null;
   /** The thinking level picked; null: the model's default. */
   effort: Effort | null;
+  /** Most tokens a reply may use; null: the daemon's default (8,192). */
+  maxOutputTokens: number | null;
   /** Toolsets the model isn't offered. */
   hiddenToolsets: string[];
   /** Each tool's policy; a tool that isn't in it is allowed. */
@@ -90,6 +92,8 @@ export interface ConfigPatch {
   model?: string;
   /** null: back to the model's default. */
   effort?: Effort | null;
+  /** null: back to the default. */
+  maxOutputTokens?: number | null;
   hiddenToolsets?: string[];
   toolPolicies?: ToolPolicies;
 }

@@ -143,10 +143,16 @@ function ConfigTab({ view }: { view: ChatView }) {
     switching || view.model === null ? undefined : listed?.models.find((m) => m.id === view.model);
   const pick = (id: string) => {
     if (browsedId === null) return;
-    // The thinking level carries over when the new model has it; otherwise it's the default.
-    const efforts = listed?.models.find((m) => m.id === id)?.efforts ?? [];
+    const picked = listed?.models.find((m) => m.id === id);
+    // The thinking level and reply limit carry over when the new model takes them; otherwise
+    // they are the defaults.
+    const efforts = picked?.efforts ?? [];
     const effort = view.effort !== null && efforts.includes(view.effort) ? view.effort : null;
-    view.setConfig(switching ? { provider: browsedId, model: id, effort } : { model: id, effort });
+    const most = picked?.max_output_tokens ?? null;
+    const limit = view.maxOutputTokens;
+    const maxOutputTokens = limit !== null && (most === null || limit <= most) ? limit : null;
+    const config = { model: id, effort, maxOutputTokens };
+    view.setConfig(switching ? { provider: browsedId, ...config } : config);
   };
   return (
     <>
@@ -195,6 +201,17 @@ function ConfigTab({ view }: { view: ChatView }) {
         <>
           <h2>Thinking</h2>
           <EffortSelect model={current} value={view.effort} onPick={(effort) => view.setConfig({ effort })} />
+        </>
+      )}
+      {!switching && view.model !== null && (
+        <>
+          <h2>Reply length</h2>
+          <ReplyLimitSelect
+            most={current?.max_output_tokens ?? null}
+            value={view.maxOutputTokens}
+            onPick={(maxOutputTokens) => view.setConfig({ maxOutputTokens })}
+          />
+          <p className="muted small">The most a reply may use, thinking included. A reply that reaches it is cut off.</p>
         </>
       )}
       {view.configError && (
@@ -334,6 +351,50 @@ function EffortSelect({
           {EFFORT_LABELS[level]}
         </option>
       ))}
+    </select>
+  );
+}
+
+/** Mirrors DEFAULT_MAX_OUTPUT_TOKENS in crates/directord/src/chat_completions.rs. */
+const DEFAULT_REPLY_LIMIT = 8_192;
+/** The limits offered, those below the model's own most (all of them when it doesn't say). */
+const REPLY_LIMITS = [4_096, 16_384, 32_768, 65_536, 131_072];
+
+const tokenCount = (tokens: number) => `${tokens.toLocaleString("en-US")} tokens`;
+
+/**
+ * The reply limit: the default, then limits up to `most`, the model's own (null when the provider
+ * doesn't say). A limit the list lacks, set before a model change or through the API, gets an
+ * option of its own, so the select never shows another.
+ */
+function ReplyLimitSelect({
+  most,
+  value,
+  onPick,
+}: {
+  most: number | null;
+  value: number | null;
+  onPick: (tokens: number | null) => void;
+}) {
+  const limits = new Set(REPLY_LIMITS.filter((tokens) => most === null || tokens < most));
+  if (most !== null) limits.add(most);
+  if (value !== null) limits.add(value);
+  return (
+    <select
+      className="wide-input"
+      aria-label="Reply length"
+      value={value ?? ""}
+      onChange={(event) => onPick(event.target.value === "" ? null : Number(event.target.value))}
+    >
+      <option value="">Default ({tokenCount(DEFAULT_REPLY_LIMIT)})</option>
+      {[...limits]
+        .sort((a, b) => a - b)
+        .map((tokens) => (
+          <option key={tokens} value={tokens}>
+            {tokenCount(tokens)}
+            {tokens === most ? " (most)" : ""}
+          </option>
+        ))}
     </select>
   );
 }
