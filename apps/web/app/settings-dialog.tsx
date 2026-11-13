@@ -1,9 +1,10 @@
-import { Palette as PaletteIcon, UserRound, X } from "lucide-react";
+import { KeyRound, Palette as PaletteIcon, UserRound, X } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useNavigate, useRevalidator } from "react-router";
 import { api, json } from "./api";
 import { PASSWORD } from "./auth";
 import type { ChangePassword } from "./bindings/ChangePassword";
+import type { KeyInfo } from "./bindings/KeyInfo";
 import type { Login } from "./bindings/Login";
 import type { UpdateProfile } from "./bindings/UpdateProfile";
 import type { User } from "./bindings/User";
@@ -11,12 +12,13 @@ import { errorText } from "./load";
 import { CHAT_WIDTH, setPrefs, shownMode, usePrefs, type Theme } from "./prefs";
 import { ACCENTS, PALETTES, type Palette, type ThemeMode } from "./themes";
 import { formatDateTime } from "./usage";
-import { useLoad } from "./workspace";
+import { useLoad, useWorkspace } from "./workspace";
 
-export type SettingsTab = "account" | "appearance";
+export type SettingsTab = "account" | "providers" | "appearance";
 
 const TABS: { id: SettingsTab; label: string; icon: typeof UserRound }[] = [
   { id: "account", label: "Account", icon: UserRound },
+  { id: "providers", label: "Providers", icon: KeyRound },
   { id: "appearance", label: "Appearance", icon: PaletteIcon },
 ];
 
@@ -86,7 +88,9 @@ export function SettingsDialog({
           </nav>
           {/* Keyed, so each tab opens scrolled to its top. */}
           <div className="settings-panel" key={tab}>
-            {tab === "account" ? <AccountSettings user={user} /> : <AppearanceSettings />}
+            {tab === "account" && <AccountSettings user={user} />}
+            {tab === "providers" && <ProviderSettings />}
+            {tab === "appearance" && <AppearanceSettings />}
           </div>
         </div>
       )}
@@ -121,6 +125,111 @@ function useSubmit(run: (form: HTMLFormElement) => Promise<string | null>) {
 function value(form: HTMLFormElement, name: string): string {
   const field = form.elements.namedItem(name);
   return field instanceof HTMLInputElement ? field.value : "";
+}
+
+/** Each provider's keys: where the one in use comes from, and a form to save or remove one. */
+function ProviderSettings() {
+  const { providers, reloadProviders } = useWorkspace();
+  if (providers.status === "loading") return <p className="muted">Loading…</p>;
+  if (providers.status === "error") {
+    return (
+      <div>
+        <p role="alert" className="error">
+          Couldn't load the providers: {providers.message}
+        </p>
+        <button type="button" onClick={reloadProviders}>
+          Retry
+        </button>
+      </div>
+    );
+  }
+  return (
+    <>
+      {providers.data.map((provider) => (
+        <section key={provider.id}>
+          <h3>{provider.label}</h3>
+          {provider.keys.map((key) => (
+            <KeyForm key={key.name} provider={provider.label} info={key} onChange={reloadProviders} />
+          ))}
+        </section>
+      ))}
+    </>
+  );
+}
+
+function keyStatus(info: KeyInfo): string {
+  const ending = info.last4 === null ? "" : `, ending ${info.last4}`;
+  switch (info.source) {
+    case "saved":
+      return `Saved here${ending}${info.in_environment ? `. Overrides ${info.name}.` : "."}`;
+    case "environment":
+      return `From ${info.name}${ending}.`;
+    case "missing":
+      return "Not set.";
+    case "unreadable":
+      return "Saved here, but it can't be decrypted: the data folder's secret.key changed. Save it again or remove it.";
+  }
+}
+
+function KeyForm({ provider, info, onChange }: { provider: string; info: KeyInfo; onChange: () => void }) {
+  const path = `/providers/keys/${encodeURIComponent(info.name)}`;
+  const save = useSubmit(async (form) => {
+    await api<KeyInfo>(path, json("PUT", { key: value(form, "key") }));
+    form.reset();
+    onChange();
+    return null;
+  });
+  const [removing, setRemoving] = useState(false);
+  const [removeError, setRemoveError] = useState<string | null>(null);
+  async function remove() {
+    const after = info.in_environment ? `Calls will use ${info.name} again.` : "Nothing will be set.";
+    if (!window.confirm(`Remove the saved ${provider} ${info.label.toLowerCase()}? ${after}`)) return;
+    setRemoving(true);
+    setRemoveError(null);
+    try {
+      await api<KeyInfo>(path, { method: "DELETE" });
+      onChange();
+    } catch (cause) {
+      setRemoveError(errorText(cause));
+    } finally {
+      setRemoving(false);
+    }
+  }
+  const saved = info.source === "saved" || info.source === "unreadable";
+  const error = save.error ?? removeError;
+  return (
+    <form className="stack key-form" onSubmit={(event) => void save.onSubmit(event)}>
+      <div>
+        <strong>{info.label}</strong> <span className="muted small">· {info.used_for}</span>
+      </div>
+      <p className={info.source === "unreadable" ? "error small" : "muted small"}>{keyStatus(info)}</p>
+      <div className="row">
+        <input
+          name="key"
+          type="password"
+          aria-label={`${provider} ${info.label}`}
+          placeholder={saved || info.source === "environment" ? "Paste a new key" : "Paste a key"}
+          autoComplete="off"
+          spellCheck={false}
+          required
+        />
+        <button type="submit" disabled={save.pending}>
+          Save
+        </button>
+        {saved && (
+          <button type="button" disabled={removing} onClick={() => void remove()}>
+            Remove
+          </button>
+        )}
+        {save.done && <span role="status">Saved.</span>}
+      </div>
+      {error && (
+        <p role="alert" className="error">
+          {error}
+        </p>
+      )}
+    </form>
+  );
 }
 
 function AccountSettings({ user }: { user: User }) {

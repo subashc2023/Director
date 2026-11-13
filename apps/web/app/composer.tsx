@@ -94,10 +94,14 @@ function ConfigLine({
   onStop: () => void;
 }) {
   const { models, tools, context } = useWorkspace();
+  // Tools the model is offered: those in toolsets that aren't hidden.
   const enabled =
     tools.status === "ready"
-      ? tools.data.filter((tool) => !view.disabledTools.includes(tool.name)).length
+      ? tools.data
+          .filter((toolset) => !view.hiddenToolsets.includes(toolset.id))
+          .reduce((count, toolset) => count + toolset.tools.length, 0)
       : null;
+  const awaiting = !view.running && view.session?.awaiting_approval != null;
   const usage =
     context.status === "ready"
       ? contextUsage(context.data, models.status === "ready" ? models.data : null)
@@ -122,8 +126,8 @@ function ConfigLine({
             : "Context"}
         </span>
       </button>
-      {view.running ? (
-        <span className="muted working">Working…</span>
+      {view.running || awaiting ? (
+        <span className="muted working">{awaiting ? "Needs approval" : "Working…"}</span>
       ) : (
         <span id={KEYS_ID} className="muted keys">
           <span>

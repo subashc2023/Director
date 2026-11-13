@@ -107,6 +107,9 @@ function ChatList() {
                   <span className="nav-title">{session.title}</span>
                   <span className="nav-meta muted">
                     {session.running && <span className="dot" role="img" aria-label="running" />}
+                    {!session.running && session.awaiting_approval !== null && (
+                      <span className="dot asking" role="img" aria-label="needs approval" />
+                    )}
                     <time dateTime={session.updated_at}>{timeAgo(session.updated_at)}</time>
                   </span>
                 </NavLink>

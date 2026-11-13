@@ -10,10 +10,13 @@ import {
 import { api } from "./api";
 import type { ModelCatalog } from "./bindings/ModelCatalog";
 import type { ModelSummary } from "./bindings/ModelSummary";
+import type { Policy } from "./bindings/Policy";
+import type { ProviderInfo } from "./bindings/ProviderInfo";
+import type { Route } from "./bindings/Route";
 import type { Session } from "./bindings/Session";
 import type { SessionContext } from "./bindings/SessionContext";
 import type { SessionDefaults } from "./bindings/SessionDefaults";
-import type { ToolInfo } from "./bindings/ToolInfo";
+import type { ToolsetInfo } from "./bindings/ToolsetInfo";
 import { errorText } from "./load";
 import { usePrefs } from "./prefs";
 
@@ -60,18 +63,40 @@ export function useLoad<T>(path: string | null, key = ""): [Loadable<T>, () => v
 export interface ChatView {
   session: Session | null;
   /**
-   * The session's model; on a draft, the one picked so far, else the daemon's default (null
-   * until that has loaded).
+   * The session's provider and model; on a draft, the ones picked so far, else the daemon's
+   * defaults (null until those have loaded).
    */
+  provider: string | null;
   model: string | null;
-  disabledTools: string[];
+  route: Route;
+  /** Toolsets the model isn't offered. */
+  hiddenToolsets: string[];
+  /** Each tool's policy; a tool that isn't in it is allowed. */
+  toolPolicies: ToolPolicies;
   running: boolean;
   /** The newest transcript entry's id (0 for none): the context refetches when it changes. */
   lastEntryId: number;
   /** Why the last config change was refused, if it was. */
   configError: string | null;
-  setModel: (id: string) => void;
-  setDisabledTools: (names: string[]) => void;
+  /** Changes the fields given; `toolPolicies` is merged into the current ones. */
+  setConfig: (patch: ConfigPatch) => void;
+}
+
+export type ToolPolicies = { [name in string]: Policy };
+
+export interface ConfigPatch {
+  provider?: string;
+  model?: string;
+  route?: Route;
+  hiddenToolsets?: string[];
+  toolPolicies?: ToolPolicies;
+}
+
+export const AUTO_ROUTE: Route = { kind: "auto" };
+
+/** A tool's policy as it applies: unset is allow. */
+export function policyOf(policies: ToolPolicies, tool: string): Policy {
+  return policies[tool] ?? "allow";
 }
 
 interface Workspace {
@@ -84,8 +109,11 @@ interface Workspace {
   defaults: Loadable<SessionDefaults>;
   models: Loadable<ModelSummary[]>;
   reloadModels: () => void;
-  tools: Loadable<ToolInfo[]>;
+  tools: Loadable<ToolsetInfo[]>;
   reloadTools: () => void;
+  /** The providers and where each of their keys comes from. */
+  providers: Loadable<ProviderInfo[]>;
+  reloadProviders: () => void;
   /** The open session's context numbers; loading on a draft. */
   context: Loadable<SessionContext>;
   /** The bottom bar's middle, where a docked composer puts its config line. */
@@ -109,7 +137,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const [sessions, refreshSessions] = useLoad<Session[]>("/sessions");
   const [defaults] = useLoad<SessionDefaults>("/sessions/defaults");
   const [catalog, reloadModels] = useLoad<ModelCatalog>("/openrouter/models");
-  const [tools, reloadTools] = useLoad<ToolInfo[]>("/tools");
+  const [tools, reloadTools] = useLoad<ToolsetInfo[]>("/tools");
+  const [providers, reloadProviders] = useLoad<ProviderInfo[]>("/providers");
 
   // Refetched when the chat changes, when an entry arrives, when a turn starts or ends, and when
   // the tab is opened.
@@ -136,6 +165,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       reloadModels,
       tools,
       reloadTools,
+      providers,
+      reloadProviders,
       context,
       bottomSlot,
       setBottomSlot,
@@ -149,6 +180,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       reloadModels,
       tools,
       reloadTools,
+      providers,
+      reloadProviders,
       context,
       bottomSlot,
     ],

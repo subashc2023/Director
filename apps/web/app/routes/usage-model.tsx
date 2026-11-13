@@ -81,8 +81,8 @@ export default function UsageModel({ loaderData }: Route.ComponentProps) {
       {!hasPerformance && endpoints.length > 0 && (
         <p className="muted">
           OpenRouter reports first-token time and speed only to callers with a key, and only when a
-          provider had traffic in the last 30 minutes. Set OPENROUTER_API_KEY and restart directord
-          to see them.
+          provider had traffic in the last 30 minutes. Add an OpenRouter API key in Settings →
+          Providers to see them.
         </p>
       )}
     </div>

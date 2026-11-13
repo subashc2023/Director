@@ -557,6 +557,13 @@ main[data-fill] {
   animation: pulse 1.2s ease-in-out infinite;
 }
 
+/* A session waiting for the user: a still ring rather than the running pulse. */
+.dot.asking {
+  background: transparent;
+  border: 2px solid var(--accent);
+  animation: none;
+}
+
 @keyframes pulse {
   50% {
     opacity: 0.3;
@@ -756,7 +763,71 @@ main[data-fill] {
 }
 
 .tool-list p {
-  margin: 2px 0 0 46px;
+  margin: 2px 0 0;
+}
+
+/* A row with a name on the left and its controls on the right: "All tools", a toolset, a tool. */
+.tool-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.tool-head.all {
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--line-strong);
+}
+
+.toolset {
+  margin-top: 14px;
+}
+
+.toolset > .tool-head {
+  margin-bottom: 8px;
+}
+
+.toolset .tool-list {
+  padding-left: 12px;
+  border-left: 1px solid var(--line);
+}
+
+.endpoints {
+  margin-top: 8px;
+  table-layout: fixed;
+}
+
+.endpoints thead th {
+  font-weight: 500;
+  color: var(--fg-muted);
+  border-bottom: 1px solid var(--line-strong);
+}
+
+.endpoints tbody th {
+  font-weight: inherit;
+}
+
+.endpoints label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.endpoints input {
+  flex: none;
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+.endpoints .num {
+  width: 3.25rem;
+  white-space: nowrap;
+}
+
+.endpoints .num:nth-child(2) {
+  width: 6.5rem;
 }
 
 .switch {
@@ -992,6 +1063,35 @@ dialog.settings::backdrop {
   color: var(--on-accent);
   background: var(--accent);
   border-color: var(--accent);
+}
+
+/* Joined buttons, small enough to sit at the end of a sidebar row. */
+.segmented.compact {
+  flex: none;
+  flex-wrap: nowrap;
+  gap: 0;
+}
+
+.segmented.compact label {
+  padding: 1px 7px;
+  font-size: 0.75rem;
+  border-radius: 0;
+}
+
+.segmented.compact label + label {
+  margin-left: -1px;
+}
+
+.segmented.compact label:first-child {
+  border-radius: 5px 0 0 5px;
+}
+
+.segmented.compact label:last-child {
+  border-radius: 0 5px 5px 0;
+}
+
+.segmented.compact label:has(input:checked) {
+  z-index: 1;
 }
 
 .palettes {
@@ -1245,6 +1345,16 @@ tbody th {
 
 .call.failed {
   border-color: var(--danger);
+}
+
+.call.asking {
+  border-color: var(--accent);
+}
+
+.approve {
+  display: flex;
+  gap: 8px;
+  margin: 8px 0 4px;
 }
 
 .call summary {

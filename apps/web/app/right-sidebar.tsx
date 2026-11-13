@@ -1,14 +1,18 @@
 import { Gauge, PanelRightClose, PanelRightOpen, SlidersHorizontal, Wrench } from "lucide-react";
 import { useEffect, useRef, type ReactNode } from "react";
 import type { ModelCall } from "./bindings/ModelCall";
+import type { ModelEndpoint } from "./bindings/ModelEndpoint";
 import type { ModelSummary } from "./bindings/ModelSummary";
+import type { Policy } from "./bindings/Policy";
+import type { Route } from "./bindings/Route";
+import type { RouteSort } from "./bindings/RouteSort";
 import type { SessionContext } from "./bindings/SessionContext";
 import { contextUsage, usageLabel } from "./context-usage";
 import { compactTokens } from "./format";
 import { formatCost } from "./money";
 import { openRight, setPrefs, usePrefs, type RightTab } from "./prefs";
 import { formatDateTime, formatPrice, formatTokens } from "./usage";
-import { useWorkspace, type ChatView, type Loadable } from "./workspace";
+import { AUTO_ROUTE, policyOf, useLoad, useWorkspace, type ChatView, type Loadable } from "./workspace";
 
 const TABS: { id: RightTab; label: string; icon: typeof Gauge }[] = [
   { id: "config", label: "Config", icon: SlidersHorizontal },
@@ -110,11 +114,29 @@ function Pending({ what, state, retry }: { what: string; state: Loadable<unknown
 }
 
 function ConfigTab({ view }: { view: ChatView }) {
-  const { models, reloadModels } = useWorkspace();
+  const { models, reloadModels, providers, reloadProviders } = useWorkspace();
   const list = models.status === "ready" ? models.data : [];
   const current = view.model === null ? undefined : list.find((model) => model.id === view.model);
+  const provider = providers.status === "ready" ? providers.data.find((p) => p.id === view.provider) : undefined;
   return (
     <>
+      <h2>Provider</h2>
+      {providers.status === "ready" ? (
+        <select
+          className="wide-input"
+          aria-label="Provider"
+          value={view.provider ?? ""}
+          onChange={(event) => view.setConfig({ provider: event.target.value, route: AUTO_ROUTE })}
+        >
+          {providers.data.map((p) => (
+            <option key={p.id} value={p.id}>
+              {p.label}
+            </option>
+          ))}
+        </select>
+      ) : (
+        <Pending what="the providers" state={providers} retry={reloadProviders} />
+      )}
       <h2>Model</h2>
       <ModelInput key={view.model ?? ""} view={view} models={list} />
       {view.configError && (
@@ -124,6 +146,7 @@ function ConfigTab({ view }: { view: ChatView }) {
       )}
       <Pending what="the model list" state={models} retry={reloadModels} />
       {current && <ModelFacts model={current} />}
+      {provider?.routes && view.model !== null && <RoutePicker key={view.model} view={view} model={view.model} />}
       {view.session !== null && (
         <>
           <h2>Session</h2>
@@ -150,19 +173,20 @@ function ConfigTab({ view }: { view: ChatView }) {
  */
 function ModelInput({ view, models }: { view: ChatView; models: ModelSummary[] }) {
   const input = useRef<HTMLInputElement>(null);
-  const setModel = view.setModel;
-  const model = view.model;
+  const { setConfig, model } = view;
+  // A pinned provider may not serve the new model; sorting applies to any model.
+  const pinned = view.route.kind === "provider";
   useEffect(() => {
     const element = input.current;
     if (element === null) return;
     const commit = () => {
       const value = element.value.trim();
       if (value === "") element.value = model ?? "";
-      else if (value !== model) setModel(value);
+      else if (value !== model) setConfig(pinned ? { model: value, route: AUTO_ROUTE } : { model: value });
     };
     element.addEventListener("change", commit);
     return () => element.removeEventListener("change", commit);
-  }, [model, setModel]);
+  }, [model, setConfig, pinned]);
   return (
     <>
       <input
@@ -208,6 +232,114 @@ function ModelFacts({ model }: { model: ModelSummary }) {
         </dd>
       </div>
     </dl>
+  );
+}
+
+const SORTS: { by: RouteSort; label: string }[] = [
+  { by: "price", label: "Cheapest" },
+  { by: "throughput", label: "Fastest" },
+  { by: "latency", label: "Lowest latency" },
+];
+
+/** "auto", "sort:price" or "provider:fireworks": one radio group covers every kind of route. */
+function routeKey(route: Route): string {
+  switch (route.kind) {
+    case "auto":
+      return "auto";
+    case "sort":
+      return `sort:${route.by}`;
+    case "provider":
+      return `provider:${route.tag}`;
+  }
+}
+
+/**
+ * Which upstream serves the model: the router's choice, the best by a measure, or one provider
+ * picked from the model's endpoints with their prices and recent speed.
+ */
+function RoutePicker({ view, model }: { view: ChatView; model: string }) {
+  const slash = model.indexOf("/");
+  const path = `/openrouter/models/${encodeURIComponent(model.slice(0, slash))}/${encodeURIComponent(model.slice(slash + 1))}/endpoints`;
+  const [endpoints, reload] = useLoad<ModelEndpoint[]>(slash > 0 ? path : null);
+  const selected = routeKey(view.route);
+  const choose = (route: Route) => view.setConfig({ route });
+  const pinnedMissing =
+    view.route.kind === "provider" &&
+    endpoints.status === "ready" &&
+    !endpoints.data.some((endpoint) => view.route.kind === "provider" && endpoint.tag === view.route.tag);
+  return (
+    <>
+      <h2>Route</h2>
+      <div className="segmented compact" role="radiogroup" aria-label="Route">
+        <label>
+          <input type="radio" name="route" checked={selected === "auto"} onChange={() => choose(AUTO_ROUTE)} />
+          Auto
+        </label>
+        {SORTS.map((sort) => (
+          <label key={sort.by}>
+            <input
+              type="radio"
+              name="route"
+              checked={selected === `sort:${sort.by}`}
+              onChange={() => choose({ kind: "sort", by: sort.by })}
+            />
+            {sort.label}
+          </label>
+        ))}
+      </div>
+      {pinnedMissing && view.route.kind === "provider" && (
+        <p role="alert" className="error">
+          {view.route.tag} doesn't serve this model.
+        </p>
+      )}
+      {endpoints.status !== "ready" ? (
+        <Pending what="the model's providers" state={endpoints} retry={reload} />
+      ) : (
+        <table className="rows endpoints">
+          <thead>
+            <tr>
+              <th scope="col">Provider</th>
+              <th scope="col" className="num" title="Input / output, per 1M tokens">
+                $/1M
+              </th>
+              <th scope="col" className="num" title="Median output speed, last 30 minutes">
+                tok/s
+              </th>
+              <th scope="col" className="num" title="Median time to first token, last 30 minutes">
+                Wait
+              </th>
+            </tr>
+          </thead>
+          <tbody>
+            {endpoints.data.map((endpoint) => (
+              <tr key={endpoint.tag} title={endpoint.uptime_1d === null ? undefined : `${endpoint.uptime_1d.toFixed(1)}% up today`}>
+                <th scope="row">
+                  <label>
+                    <input
+                      type="radio"
+                      name="route"
+                      checked={selected === `provider:${endpoint.tag}`}
+                      onChange={() => choose({ kind: "provider", tag: endpoint.tag })}
+                    />
+                    {endpoint.provider}
+                    {endpoint.quantization !== null && <span className="muted"> {endpoint.quantization}</span>}
+                  </label>
+                </th>
+                <td className="num">
+                  {formatPrice(endpoint.prices.prompt)}/{formatPrice(endpoint.prices.completion)}
+                </td>
+                <td className="num">
+                  {endpoint.throughput_tps_p50 === null ? "–" : Math.round(endpoint.throughput_tps_p50)}
+                </td>
+                <td className="num">
+                  {endpoint.latency_ms_p50 === null ? "–" : `${(endpoint.latency_ms_p50 / 1000).toFixed(1)}s`}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </>
   );
 }
 
@@ -376,16 +508,37 @@ function CallRow({ call }: { call: ModelCall }) {
   );
 }
 
+const POLICIES: { id: Policy; label: string }[] = [
+  { id: "allow", label: "Allow" },
+  { id: "ask", label: "Ask" },
+  { id: "deny", label: "Deny" },
+];
+
+/**
+ * Which toolsets the model is offered, and what each tool may do when called. The "All tools"
+ * row and each toolset's row set everything below them at once; their policy shows no choice
+ * while the tools below differ.
+ */
 function ToolsTab({ view }: { view: ChatView }) {
   const { tools, reloadTools } = useWorkspace();
   if (tools.status !== "ready") return <Pending what="the tools" state={tools} retry={reloadTools} />;
-  const disabled = new Set(view.disabledTools);
-  const toggle = (name: string, on: boolean) => {
-    const next = new Set(disabled);
-    if (on) next.delete(name);
-    else next.add(name);
-    view.setDisabledTools([...next]);
+  const toolsets = tools.data;
+  const hidden = new Set(view.hiddenToolsets);
+  const setShown = (ids: string[], shown: boolean) => {
+    const next = new Set(hidden);
+    for (const id of ids) {
+      if (shown) next.delete(id);
+      else next.add(id);
+    }
+    view.setConfig({ hiddenToolsets: [...next].sort() });
   };
+  const setPolicy = (names: string[], policy: Policy) =>
+    view.setConfig({ toolPolicies: Object.fromEntries(names.map((name) => [name, policy])) });
+  const shared = (names: string[]): Policy | null => {
+    const policies = new Set(names.map((name) => policyOf(view.toolPolicies, name)));
+    return policies.size === 1 ? ([...policies][0] ?? null) : null;
+  };
+  const allNames = toolsets.flatMap((toolset) => toolset.tools.map((tool) => tool.name));
   return (
     <>
       {view.configError && (
@@ -393,18 +546,75 @@ function ToolsTab({ view }: { view: ChatView }) {
           {view.configError}
         </p>
       )}
-      <ul className="tool-list">
-        {tools.data.map((tool) => (
-          <li key={tool.name}>
-            <ToolSwitch checked={!disabled.has(tool.name)} onChange={(on) => toggle(tool.name, on)}>
-              <code>{tool.name}</code>
-              <span className="tag">{tool.writes ? "writes" : "reads"}</span>
-            </ToolSwitch>
-            <p className="muted small">{tool.description}</p>
-          </li>
-        ))}
-      </ul>
+      <div className="tool-head all">
+        <ToolSwitch checked={hidden.size === 0} onChange={(on) => setShown(toolsets.map((t) => t.id), on)}>
+          <strong>All tools</strong>
+        </ToolSwitch>
+        <PolicyPicker name="policy-all" label="All tools" value={shared(allNames)} onChange={(p) => setPolicy(allNames, p)} />
+      </div>
+      {toolsets.map((toolset) => {
+        const names = toolset.tools.map((tool) => tool.name);
+        return (
+          <section key={toolset.id} className="toolset">
+            <div className="tool-head">
+              <ToolSwitch checked={!hidden.has(toolset.id)} onChange={(on) => setShown([toolset.id], on)}>
+                <strong>{toolset.label}</strong>
+                {hidden.has(toolset.id) && <span className="tag">hidden</span>}
+              </ToolSwitch>
+              <PolicyPicker
+                name={`policy-set-${toolset.id}`}
+                label={toolset.label}
+                value={shared(names)}
+                onChange={(p) => setPolicy(names, p)}
+              />
+            </div>
+            <ul className="tool-list">
+              {toolset.tools.map((tool) => (
+                <li key={tool.name}>
+                  <div className="tool-head">
+                    <span className="switch-label">
+                      <code>{tool.name}</code>
+                      <span className="tag">{tool.writes ? "writes" : "reads"}</span>
+                    </span>
+                    <PolicyPicker
+                      name={`policy-${tool.name}`}
+                      label={tool.name}
+                      value={policyOf(view.toolPolicies, tool.name)}
+                      onChange={(p) => setPolicy([tool.name], p)}
+                    />
+                  </div>
+                  <p className="muted small">{tool.description}</p>
+                </li>
+              ))}
+            </ul>
+          </section>
+        );
+      })}
     </>
+  );
+}
+
+/** Allow / ask / deny as one radio group; `value` null selects none (the tools below differ). */
+function PolicyPicker({
+  name,
+  label,
+  value,
+  onChange,
+}: {
+  name: string;
+  label: string;
+  value: Policy | null;
+  onChange: (policy: Policy) => void;
+}) {
+  return (
+    <div className="segmented compact" role="radiogroup" aria-label={`${label}: when the model calls it`}>
+      {POLICIES.map((policy) => (
+        <label key={policy.id}>
+          <input type="radio" name={name} checked={value === policy.id} onChange={() => onChange(policy.id)} />
+          {policy.label}
+        </label>
+      ))}
+    </div>
   );
 }
 

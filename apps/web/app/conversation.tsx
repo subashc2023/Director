@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router";
 import { api, ApiError, json } from "./api";
 import type { ChatEntry } from "./bindings/ChatEntry";
+import type { Decision } from "./bindings/Decision";
 import type { NewChatMessage } from "./bindings/NewChatMessage";
 import type { NewSession } from "./bindings/NewSession";
 import type { NewSessionReply } from "./bindings/NewSessionReply";
@@ -10,10 +11,13 @@ import type { SessionState } from "./bindings/SessionState";
 import type { SessionUpdate } from "./bindings/SessionUpdate";
 import { Composer } from "./composer";
 import { errorText } from "./load";
-import { useWorkspace, type ChatView } from "./workspace";
+import { AUTO_ROUTE, useWorkspace, type ChatView, type ConfigPatch, type ToolPolicies } from "./workspace";
 
 /** How often a running turn is polled for new entries. */
 const POLL_MS = 1000;
+/** A draft's defaults, kept stable so the published view only changes when something does. */
+const NONE: string[] = [];
+const NO_POLICIES: ToolPolicies = {};
 
 type ToolResult = Extract<ChatEntry, { kind: "tool_result" }>;
 /** Never empty; its first entry is the user message (except in a page that starts mid-turn). */
@@ -38,9 +42,9 @@ function groupTurns(entries: ChatEntry[]): Turn[] {
 }
 
 /**
- * One chat: a session's transcript, or (`initial` null) a draft whose model and tool switches
- * live here until the first message creates the session. Publishes its config to the shell for
- * the right sidebar. Mount it with `key` set to the session id, so each session starts clean.
+ * One chat: a session's transcript, or (`initial` null) a draft whose config lives here until
+ * the first message creates the session. Publishes its config to the shell for the right
+ * sidebar. Mount it with `key` set to the session id, so each session starts clean.
  */
 export function Conversation({ initial }: { initial: SessionState | null }) {
   const navigate = useNavigate();
@@ -48,8 +52,8 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
   const [session, setSession] = useState<Session | null>(initial?.session ?? null);
   const [entries, setEntries] = useState(initial?.entries ?? []);
   const [running, setRunning] = useState(initial?.session.running ?? false);
-  const [draftModel, setDraftModel] = useState<string | null>(null);
-  const [draftDisabled, setDraftDisabled] = useState<string[]>([]);
+  const [draft, setDraft] = useState<ConfigPatch>({});
+  const [deciding, setDeciding] = useState(false);
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
   const [stopping, setStopping] = useState(false);
@@ -103,16 +107,22 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
   }, [running, refreshSessions]);
 
   const setConfig = useCallback(
-    async (patch: { model?: string; disabledTools?: string[] }) => {
+    async (patch: ConfigPatch) => {
       setConfigError(null);
       if (sessionId === null) {
-        if (patch.model !== undefined) setDraftModel(patch.model);
-        if (patch.disabledTools !== undefined) setDraftDisabled(patch.disabledTools);
+        setDraft((current) => ({
+          ...current,
+          ...patch,
+          toolPolicies: { ...current.toolPolicies, ...patch.toolPolicies },
+        }));
         return;
       }
       const update: SessionUpdate = {
+        provider: patch.provider ?? null,
         model: patch.model ?? null,
-        disabled_tools: patch.disabledTools ?? null,
+        route: patch.route ?? null,
+        hidden_toolsets: patch.hiddenToolsets ?? null,
+        tool_policies: patch.toolPolicies ?? null,
       };
       try {
         setSession(await api<Session>(`/sessions/${sessionId}`, json("PATCH", update)));
@@ -122,22 +132,57 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
     },
     [sessionId],
   );
-  const setModel = useCallback((model: string) => void setConfig({ model }), [setConfig]);
-  const setDisabledTools = useCallback(
-    (disabledTools: string[]) => void setConfig({ disabledTools }),
-    [setConfig],
-  );
+  const setConfigQuietly = useCallback((patch: ConfigPatch) => void setConfig(patch), [setConfig]);
 
-  const defaultModel = defaults.status === "ready" ? defaults.data.model : null;
-  const model = session === null ? (draftModel ?? defaultModel) : session.model;
-  const disabledTools = session === null ? draftDisabled : session.disabled_tools;
+  const shown = defaults.status === "ready" ? defaults.data : null;
+  const provider = session?.provider ?? draft.provider ?? shown?.provider ?? null;
+  const model = session?.model ?? draft.model ?? shown?.model ?? null;
+  const route = session?.route ?? draft.route ?? AUTO_ROUTE;
+  const hiddenToolsets = session?.hidden_toolsets ?? draft.hiddenToolsets ?? NONE;
+  const toolPolicies = session?.tool_policies ?? draft.toolPolicies ?? NO_POLICIES;
   const lastEntryId = entries.at(-1)?.id ?? 0;
   const view = useMemo<ChatView>(
-    () => ({ session, model, disabledTools, running, lastEntryId, configError, setModel, setDisabledTools }),
-    [session, model, disabledTools, running, lastEntryId, configError, setModel, setDisabledTools],
+    () => ({
+      session,
+      provider,
+      model,
+      route,
+      hiddenToolsets,
+      toolPolicies,
+      running,
+      lastEntryId,
+      configError,
+      setConfig: setConfigQuietly,
+    }),
+    [session, provider, model, route, hiddenToolsets, toolPolicies, running, lastEntryId, configError, setConfigQuietly],
   );
   useEffect(() => setView(view), [view, setView]);
   useEffect(() => () => setView(null), [setView]);
+
+  /** Answers the call the turn stopped at; allowing it resumes the turn. */
+  async function decide(callId: string, allow: boolean) {
+    if (session === null || deciding) return;
+    setDeciding(true);
+    setError(null);
+    try {
+      const decision: Decision = { call_id: callId, allow };
+      await api<void>(`/sessions/${session.id}/decision`, json("POST", decision));
+      if (allow) {
+        setSession({ ...session, awaiting_approval: null });
+        setRunning(true);
+      } else {
+        // The denial's results are stored; no turn runs to bring them, so fetch them once.
+        const state = await api<SessionState>(`/sessions/${session.id}?after=${lastId.current}`);
+        setEntries((current) => append(current, state.entries));
+        setSession(state.session);
+      }
+      refreshSessions();
+    } catch (cause) {
+      setError(errorText(cause));
+    } finally {
+      setDeciding(false);
+    }
+  }
 
   async function send() {
     if (text.trim() === "" || running || sending) return;
@@ -145,7 +190,14 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
     setError(null);
     try {
       if (session === null) {
-        const input: NewSession = { text, model: draftModel, disabled_tools: draftDisabled };
+        const input: NewSession = {
+          text,
+          provider: draft.provider ?? null,
+          model: draft.model ?? null,
+          route: draft.route ?? null,
+          hidden_toolsets: draft.hiddenToolsets ?? [],
+          tool_policies: draft.toolPolicies ?? {},
+        };
         const reply = await api<NewSessionReply>("/sessions", json("POST", input));
         refreshSessions();
         void navigate(`/chat/${reply.session.id}`);
@@ -185,6 +237,9 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
     if (entry.kind === "assistant") for (const call of entry.tool_calls) called.add(call.id);
   }
   const turns = groupTurns(entries);
+  const awaiting = running ? null : (session?.awaiting_approval ?? null);
+  const approval: Approval | null =
+    awaiting === null ? null : { callId: awaiting, deciding, decide: (allow) => void decide(awaiting, allow) };
 
   const composer = (
     <Composer
@@ -216,6 +271,7 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
                   results={results}
                   called={called}
                   running={running && index === turns.length - 1}
+                  approval={approval}
                 />
               ))}
             </section>
@@ -233,16 +289,25 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
   );
 }
 
+/** The tool call a stopped turn waits on, and how to answer it. */
+interface Approval {
+  callId: string;
+  deciding: boolean;
+  decide: (allow: boolean) => void;
+}
+
 function EntryView({
   entry,
   results,
   called,
   running,
+  approval,
 }: {
   entry: ChatEntry;
   results: Map<string, ToolResult>;
   called: Set<string>;
   running: boolean;
+  approval: Approval | null;
 }) {
   switch (entry.kind) {
     case "user":
@@ -256,7 +321,7 @@ function EntryView({
     case "tool_result":
       // Normally shown inside its call; this is a result whose call isn't in the page.
       return called.has(entry.tool_call_id) ? null : (
-        <ToolRow name={entry.tool_name} args={null} result={entry} running={false} />
+        <ToolRow name={entry.tool_name} args={null} result={entry} running={false} approval={null} callId={null} />
       );
     case "assistant":
       return (
@@ -268,10 +333,12 @@ function EntryView({
           {entry.tool_calls.map((call) => (
             <ToolRow
               key={call.id}
+              callId={call.id}
               name={call.name}
               args={call.arguments}
               result={results.get(call.id) ?? null}
               running={running}
+              approval={approval}
             />
           ))}
         </div>
@@ -280,22 +347,42 @@ function EntryView({
 }
 
 function ToolRow({
+  callId,
   name,
   args,
   result,
   running,
+  approval,
 }: {
+  callId: string | null;
   name: string;
   args: string | null;
   result: ToolResult | null;
   running: boolean;
+  approval: Approval | null;
 }) {
-  const status = result === null ? (running ? "running…" : "no result") : result.is_error ? "error" : "ok";
+  const asking = result === null && approval !== null && approval.callId === callId;
+  let status: string;
+  if (result !== null) status = result.is_error ? "error" : "ok";
+  else if (asking) status = "needs your approval";
+  // A later call of the same reply waits for the one being asked about.
+  else if (approval !== null) status = "waiting";
+  else status = running ? "running…" : "no result";
   return (
-    <details className={result?.is_error ? "call failed" : "call"}>
+    <details className={result?.is_error ? "call failed" : asking ? "call asking" : "call"} open={asking || undefined}>
       <summary>
         <code>{name}</code> <span className="muted">{status}</span>
       </summary>
+      {asking && (
+        <div className="approve">
+          <button type="button" className="primary" disabled={approval.deciding} onClick={() => approval.decide(true)}>
+            Allow
+          </button>
+          <button type="button" disabled={approval.deciding} onClick={() => approval.decide(false)}>
+            Deny
+          </button>
+        </div>
+      )}
       {args !== null && (
         <>
           <div className="label">Arguments</div>
