@@ -23,6 +23,10 @@ export type TokenName =
   | "tool"
   | "bubble"
   | "on-bubble"
+  | "glow-1"
+  | "glow-2"
+  | "glow-3"
+  | "glow-4"
   | "line"
   | "line-strong"
   | "accent"
@@ -73,6 +77,10 @@ export const PALETTES: readonly Palette[] = [
       success: "#166534",
       tool: "#6d28d9",
       bubble: "#2563eb",
+      "glow-1": "#1d4ed8",
+      "glow-2": "#7e22ce",
+      "glow-3": "#be185d",
+      "glow-4": "#b03a0a",
       line: "#d4d4d8",
       "line-strong": "#85858f",
       "seg-system": "#3b6fb6",
@@ -99,6 +107,10 @@ export const PALETTES: readonly Palette[] = [
       success: "#166534",
       tool: "#6d28d9",
       bubble: "#2563eb",
+      "glow-1": "#1d4ed8",
+      "glow-2": "#7e22ce",
+      "glow-3": "#be185d",
+      "glow-4": "#b03a0a",
       line: "#d6d3d1",
       "line-strong": "#87827d",
       "seg-system": "#3b6fb6",
@@ -125,6 +137,10 @@ export const PALETTES: readonly Palette[] = [
       success: "#4ade80",
       tool: "#c4b5fd",
       bubble: "#2f6fe4",
+      "glow-1": "#60a5fa",
+      "glow-2": "#c084fc",
+      "glow-3": "#f472b6",
+      "glow-4": "#fb923c",
       line: "#34343a",
       "line-strong": "#75757e",
       "seg-system": "#6fa8e0",
@@ -151,6 +167,10 @@ export const PALETTES: readonly Palette[] = [
       success: "#4ade80",
       tool: "#c4b5fd",
       bubble: "#2f6fe4",
+      "glow-1": "#60a5fa",
+      "glow-2": "#c084fc",
+      "glow-3": "#f472b6",
+      "glow-4": "#fb923c",
       line: "#28282b",
       "line-strong": "#6a6a72",
       "seg-system": "#6fa8e0",
@@ -177,6 +197,10 @@ export const PALETTES: readonly Palette[] = [
       success: "#4ade80",
       tool: "#c4b5fd",
       bubble: "#2f6fe4",
+      "glow-1": "#60a5fa",
+      "glow-2": "#c084fc",
+      "glow-3": "#f472b6",
+      "glow-4": "#fb923c",
       line: "#2a3442",
       "line-strong": "#6b7b92",
       "seg-system": "#6fa8e0",

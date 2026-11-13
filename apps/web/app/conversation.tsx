@@ -735,7 +735,9 @@ function LiveReply({ live }: { live: LiveCall }) {
     <div className="msg assistant streaming" aria-busy="true">
       {live.thinking !== "" && (
         <details className="thinking" open>
-          <summary className="muted">Thinking</summary>
+          <summary className="muted">
+            <span className="glow">Thinking</span>
+          </summary>
           <div className="muted">{live.thinking}</div>
         </details>
       )}
@@ -833,7 +835,9 @@ function EntryView({
         <div className="msg assistant">
           {entry.thinking !== null && (
             <details className="thinking" open={thinkingOpen}>
-              <summary className="muted">Thinking</summary>
+              <summary className="muted">
+                <span className="glow">Thinking</span>
+              </summary>
               <div className="muted">{entry.thinking}</div>
             </details>
           )}

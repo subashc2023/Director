@@ -1585,6 +1585,39 @@ tbody th {
 }
 
 /*
+ * "Thinking" written in a gradient of the glow colours, which flows while the thinking streams in.
+ * It sits in a span so the summary's marker keeps its own colour. The gradient is two widths wide
+ * and starts and ends on the same colour, so moving it by its width loops without a jump.
+ */
+.glow {
+  color: transparent;
+  font-weight: 600;
+  background: linear-gradient(90deg, var(--glow-1), var(--glow-2), var(--glow-3), var(--glow-4), var(--glow-1))
+    0 0 / 200% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+}
+
+.streaming .glow {
+  animation: glow-flow 3s linear infinite;
+}
+
+@keyframes glow-flow {
+  from {
+    background-position: 200% 0;
+  }
+  to {
+    background-position: 0 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .streaming .glow {
+    animation: none;
+  }
+}
+
+/*
  * A tool call: a wrench, its name, arguments and status on one line; an arrow and its result on
  * the next. Each line is cut to fit; `whole` (opened, or waiting for approval) wraps both in full,
  * one argument a line. A finished call is green (ok) or red (failed): a tinted block and border,
