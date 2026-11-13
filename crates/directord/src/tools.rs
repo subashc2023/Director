@@ -80,18 +80,18 @@ pub fn specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "list_projects",
-            description: "List all projects, oldest first, as a JSON array of {id, name, created_at}.",
+            description: "List every project, oldest first.",
             parameters: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
         },
         ToolSpec {
             name: "create_project",
-            description: "Create a project. Returns the new project as JSON.",
+            description: "Create a project.",
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "name": {
                         "type": "string",
-                        "description": "The project's name: 1 to 200 characters."
+                        "description": "1 to 200 characters."
                     }
                 },
                 "required": ["name"],
@@ -100,10 +100,7 @@ pub fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "get_budget",
-            description: "Read OpenRouter spending: the account's credit balance; this API key's \
-                spend today, this week, this month and all time, in OpenRouter credits and, \
-                separately, what providers charged the business's own keys (BYOK); the key's \
-                limit; and the budget that blocks requests first. Amounts are exact US dollars.",
+            description: "Read the OpenRouter credit balance and this key's spend and spending limits.",
             parameters: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
         },
     ]
@@ -465,6 +462,8 @@ mod tests {
         let writes: Vec<bool> = infos.iter().map(|i| i.writes).collect();
         assert_eq!(writes, [false, true, false]);
         assert!(infos.iter().all(|i| !i.description.is_empty()));
+        // The model sees the output's shape; descriptions don't spend tokens restating the format.
+        assert!(infos.iter().all(|i| !i.description.contains("JSON")));
         // The writing list can't name a tool that doesn't exist.
         for name in WRITING_TOOLS {
             assert!(names.contains(&name), "{name}");
