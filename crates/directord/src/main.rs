@@ -18,6 +18,7 @@ mod projects;
 mod providers;
 mod secret;
 mod sessions;
+mod sse;
 mod tools;
 
 use std::collections::HashMap;

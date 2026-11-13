@@ -230,15 +230,15 @@ pub fn insert_notice(conn: &Connection, session: i64, text: &str) -> rusqlite::R
     Ok(())
 }
 
-/// Stores a reply from `provider` (a `providers` id). Its native content goes in
-/// `reasoning_details`, a name from when OpenRouter's was the only kind; `history` reads it back
-/// as the provider's kind.
+/// Stores a reply from `provider` (a `providers` id) and returns its entry's id. Its native
+/// content goes in `reasoning_details`, a name from when OpenRouter's was the only kind; `history`
+/// reads it back as the provider's kind.
 pub fn insert_assistant(
     conn: &Connection,
     session: i64,
     provider: &str,
     completion: &Completion,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<i64> {
     let tool_calls = serde_json::to_string(&completion.tool_calls)
         .expect("tool calls are plain strings and always serialize");
     let native = completion.native.as_ref().map(|native| {
@@ -269,7 +269,7 @@ pub fn insert_assistant(
             completion.thinking,
         ],
     )?;
-    Ok(())
+    Ok(conn.last_insert_rowid())
 }
 
 /// The names of the tool calls in a stored `chat_entries.tool_calls` value, in order.

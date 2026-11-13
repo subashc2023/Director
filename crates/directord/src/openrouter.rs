@@ -192,8 +192,9 @@ pub struct ModelSummary {
     /// whose entry lists no parameters is reported as not supporting them.
     pub supports_tools: bool,
     pub prices: TokenPrices,
-    /// The thinking levels it takes (`reasoning.supported_efforts`), strongest first. Empty when
-    /// it has none to pick: it doesn't think, or thinking is only on or off.
+    /// The thinking levels it takes (`reasoning.supported_efforts`), strongest first. Just `none`
+    /// when thinking is only on or off, and empty when it doesn't think or there is nothing to
+    /// pick (see `RawReasoning::efforts`).
     pub efforts: Vec<Effort>,
     /// The level OpenRouter uses when a request names none (`reasoning.default_effort`).
     pub default_effort: Option<Effort>,
@@ -710,6 +711,28 @@ struct RawTopProvider {
 struct RawReasoning {
     supported_efforts: Option<Vec<String>>,
     default_effort: Option<String>,
+    #[serde(default)]
+    mandatory: bool,
+}
+
+impl RawReasoning {
+    /// The levels to offer, strongest first. A model that thinks without levels to pick (only on
+    /// or off) is offered `none`, unless its thinking can't be turned off: calls without a level
+    /// ask it to think (`chat_completions::request_body`), so off is the one choice left.
+    fn efforts(&self) -> Vec<Effort> {
+        let listed = Effort::strongest_first(
+            self.supported_efforts
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .map(String::as_str),
+        );
+        if listed.is_empty() && !self.mandatory {
+            vec![Effort::None]
+        } else {
+            listed
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -976,13 +999,7 @@ fn priced_model(entry: &serde_json::Value) -> Result<PricedModel, String> {
     Ok(PricedModel {
         summary: ModelSummary {
             prices,
-            efforts: Effort::strongest_first(
-                reasoning
-                    .and_then(|r| r.supported_efforts.as_deref())
-                    .unwrap_or_default()
-                    .iter()
-                    .map(String::as_str),
-            ),
+            efforts: reasoning.map(RawReasoning::efforts).unwrap_or_default(),
             default_effort: reasoning
                 .and_then(|r| r.default_effort.as_deref())
                 .and_then(Effort::parse),
@@ -1739,7 +1756,8 @@ mod tests {
             ]
         );
         // Thinking levels: the model's own, strongest first, with OpenRouter's default. A model
-        // that only switches thinking on or off (deepseek), or doesn't think, has none to pick.
+        // that only switches thinking on or off (deepseek) can be switched off; one that doesn't
+        // think has none to pick.
         let levels = |id: &str| {
             let model = by_id(id);
             (model["efforts"].clone(), model["default_effort"].clone())
@@ -1754,7 +1772,7 @@ mod tests {
         );
         assert_eq!(
             levels("~deepseek/deepseek-pro-latest"),
-            (json!([]), json!(null))
+            (json!(["none"]), json!(null))
         );
         assert_eq!(levels("openrouter/auto"), (json!([]), json!(null)));
         // Off-peak (time-of-day) overrides aren't prompt-size tiers: the base price stands, and

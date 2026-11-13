@@ -8,9 +8,7 @@ use serde::Serialize;
 use ts_rs::TS;
 
 use crate::anthropic;
-use crate::chat_completions::{
-    self, ApiKey, CallOptions, ChatError, Completion, Effort, Endpoint, Message, ToolSpec,
-};
+use crate::chat_completions::{self, ApiKey, Call, ChatError, Completion, Effort, Endpoint};
 use crate::keys::Keys;
 use crate::money::UsdNanos;
 use crate::openai;
@@ -108,32 +106,21 @@ impl Inference {
         }
     }
 
-    /// Sends `model` at `provider` the conversation with the session's `options` (see each wire's
-    /// `complete`), and sets the reply's cost: as the provider reported it, estimated from
-    /// OpenRouter's prices, or zero for a local server. Without the provider's key it is
-    /// `NotConfigured` and nothing is sent.
+    /// Makes `call` at `provider` (see each wire's `complete`), and sets the reply's cost: as the
+    /// provider reported it, estimated from OpenRouter's prices, or zero for a local server.
+    /// Without the provider's key it is `NotConfigured` and nothing is sent.
     pub async fn complete(
         &self,
         provider: &ProviderDef,
-        model: &str,
-        options: CallOptions,
-        messages: &[Message],
-        tools: &[ToolSpec],
+        call: &Call<'_>,
     ) -> Result<Completion, ChatError> {
         let endpoint = self.endpoint(provider)?;
         let mut completion = match provider.wire {
             Wire::ChatCompletions(dialect) => {
-                chat_completions::complete(
-                    &self.http, &endpoint, dialect, model, options, messages, tools,
-                )
-                .await?
+                chat_completions::complete(&self.http, &endpoint, dialect, call).await?
             }
-            Wire::OpenAiResponses => {
-                openai::complete(&self.http, &endpoint, model, options, messages, tools).await?
-            }
-            Wire::AnthropicMessages => {
-                anthropic::complete(&self.http, &endpoint, model, options, messages, tools).await?
-            }
+            Wire::OpenAiResponses => openai::complete(&self.http, &endpoint, call).await?,
+            Wire::AnthropicMessages => anthropic::complete(&self.http, &endpoint, call).await?,
         };
         completion.cost = match provider.pricing {
             Pricing::Reported => completion.cost,
@@ -324,12 +311,31 @@ mod tests {
 
     use super::*;
     use crate::chat_completions::fake::{FakeEndpoint, Reply};
+    use crate::chat_completions::{CallOptions, Message, ignore_delta};
     use crate::openrouter::{INFERENCE_KEY_VAR, OpenRouter};
 
     const OPENAI_KEY: &str = "OPENAI_API_KEY";
 
     fn provider(id: &str) -> &'static ProviderDef {
         providers::find(id).unwrap()
+    }
+
+    /// `model` at `provider` says "hi", with no tools.
+    async fn call(
+        inference: &Inference,
+        provider: &ProviderDef,
+        model: &str,
+        options: CallOptions,
+    ) -> Result<Completion, ChatError> {
+        let messages = user();
+        let call = Call {
+            model,
+            options,
+            messages: &messages,
+            tools: &[],
+            on_delta: &ignore_delta,
+        };
+        inference.complete(provider, &call).await
     }
 
     /// Every provider, and OpenRouter's catalog, at `fake`.
@@ -438,8 +444,7 @@ mod tests {
             ("openai", "gpt-x"),
             ("ollama", "llama3.2:3b"),
         ] {
-            inference
-                .complete(provider(id), model, CallOptions::default(), &user(), &[])
+            call(&inference, provider(id), model, CallOptions::default())
                 .await
                 .unwrap();
         }
@@ -492,19 +497,11 @@ mod tests {
         let inference = inference(&fake, keys);
         let options = CallOptions::default();
         let anthropic = provider("anthropic");
-        inference
-            .complete(anthropic, "claude-haiku-5-5", options, &user(), &[])
+        call(&inference, anthropic, "claude-haiku-5-5", options)
             .await
             .unwrap();
         inference.models(anthropic).await.unwrap();
-        inference
-            .complete(
-                provider("openrouter"),
-                "vendor/model",
-                options,
-                &user(),
-                &[],
-            )
+        call(&inference, provider("openrouter"), "vendor/model", options)
             .await
             .unwrap();
 
@@ -558,8 +555,7 @@ mod tests {
             ("openai", "gpt-unknown"),
             ("ollama", "llama3.2:3b"),
         ] {
-            let completion = inference
-                .complete(provider(id), model, CallOptions::default(), &user(), &[])
+            let completion = call(&inference, provider(id), model, CallOptions::default())
                 .await
                 .unwrap();
             costs.push(completion.cost.map(UsdNanos::nanos));
@@ -581,16 +577,14 @@ mod tests {
     #[tokio::test]
     async fn a_call_whose_prices_cant_be_read_still_succeeds_unpriced() {
         let fake = FakeEndpoint::start(vec![claude_reply(), down()]).await;
-        let completion = inference(&fake, all_keys())
-            .complete(
-                provider("anthropic"),
-                "claude-haiku-5-5",
-                CallOptions::default(),
-                &user(),
-                &[],
-            )
-            .await
-            .unwrap();
+        let completion = call(
+            &inference(&fake, all_keys()),
+            provider("anthropic"),
+            "claude-haiku-5-5",
+            CallOptions::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             (completion.text.as_deref(), completion.cost),
             (Some("ok"), None)
@@ -608,8 +602,7 @@ mod tests {
         ] {
             assert_eq!(inference.ready(provider(id)), Err(slot));
             assert_eq!(
-                inference
-                    .complete(provider(id), "m", CallOptions::default(), &user(), &[])
+                call(&inference, provider(id), "m", CallOptions::default())
                     .await
                     .unwrap_err(),
                 ChatError::NotConfigured(slot)
@@ -643,8 +636,7 @@ mod tests {
 
         keys.save(OPENAI_KEY, "sk-saved-later").await.unwrap();
         assert_eq!(inference.ready(openai), Ok(()));
-        inference
-            .complete(openai, "m", CallOptions::default(), &user(), &[])
+        call(&inference, openai, "m", CallOptions::default())
             .await
             .unwrap();
         // Removing it takes effect at once too.

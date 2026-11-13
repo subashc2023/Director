@@ -472,6 +472,7 @@ pub fn settings(conn: &Connection, id: i64) -> rusqlite::Result<Settings> {
                 options: CallOptions {
                     effort: effort_from_row(row)?,
                     max_output_tokens: row.get("max_output_tokens")?,
+                    conversation: None,
                 },
             })
         },
@@ -934,6 +935,7 @@ pub mod tests {
             let chosen = CallOptions {
                 effort: Some(Effort::Xhigh),
                 max_output_tokens: Some(64_000),
+                conversation: None,
             };
             let session = create(
                 conn,
@@ -976,6 +978,7 @@ pub mod tests {
                 CallOptions {
                     effort: Some(Effort::None),
                     max_output_tokens: Some(64_000),
+                    conversation: None,
                 }
             );
             assert_eq!(set.unwrap().effort, Some(Effort::None));
@@ -986,6 +989,7 @@ pub mod tests {
                 CallOptions {
                     effort: Some(Effort::None),
                     max_output_tokens: Some(1_024),
+                    conversation: None,
                 }
             );
             let cleared = update(conn, ann, session.id, &change(Some(None), Some(None)))?.unwrap();

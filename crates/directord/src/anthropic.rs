@@ -1,6 +1,8 @@
-//! Client for Anthropic's Messages API (`POST /v1/messages`), non-streaming, over plain HTTP:
-//! Anthropic has no Rust SDK. It speaks `chat_completions`' `Message`, `Completion` and
-//! `ChatError`, so a session can move between providers in the middle of a conversation.
+//! Client for Anthropic's Messages API (`POST /v1/messages`), over plain HTTP: Anthropic has no
+//! Rust SDK. It speaks `chat_completions`' `Message`, `Call`, `Completion` and `ChatError`, so a
+//! session can move between providers in the middle of a conversation. Replies stream: their
+//! events are put back together into the message a call without streaming returns (`Assembly`),
+//! and that is parsed as one.
 //!
 //! Thinking. Claude may think before it answers, and each thinking block carries a signature
 //! bound to the conversation before it. While a turn is in progress (the replies and tool results
@@ -17,11 +19,12 @@
 
 use reqwest::{Client, Url, header};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::chat_completions::{
-    self, CallOptions, ChatError, Completion, Effort, Endpoint, FinishReason, LIST_TIMEOUT,
-    Message, Native, ToolCall, ToolSpec, arguments_object, error_for_status, error_message, tokens,
+    self, Answer, Call, CallOptions, ChatError, Completion, Delta, Effort, Endpoint, FinishReason,
+    LIST_TIMEOUT, Message, Native, OnDelta, ToolCall, ToolSpec, arguments_object, error_for_status,
+    error_message, tokens, truncate_chars,
 };
 
 /// Anthropic's API root.
@@ -40,24 +43,24 @@ const MODELS_PAGE_LIMIT: u32 = 1_000;
 /// Pages of the model list read before giving up: far more models than Anthropic has.
 const MAX_MODEL_PAGES: usize = 10;
 
-/// Sends `model` the conversation and returns its reply. One attempt, plus one more without
-/// thinking blocks if Claude refused a stale signature (see the module comment); that refusal
-/// comes before any output, so nothing is billed twice. No `tools` field is sent when `tools` is
-/// empty, and no effort without `options.effort` (the model's default applies).
+/// Sends the call's model the conversation and returns its reply, streaming it to
+/// `call.on_delta`. One attempt, plus one more without thinking blocks if Claude refused a stale
+/// signature (see the module comment); that refusal comes before any output, so nothing is billed
+/// twice. No `tools` field is sent when the call offers none, and no effort without
+/// `options.effort` (the model's default applies).
 pub async fn complete(
     http: &Client,
     endpoint: &Endpoint<'_>,
-    model: &str,
-    options: CallOptions,
-    messages: &[Message],
-    tools: &[ToolSpec],
+    call: &Call<'_>,
 ) -> Result<Completion, ChatError> {
-    let (body, sent_thinking) = request_body(model, options, messages, tools, true);
-    match post_message(http, endpoint, &body, model, options).await {
+    let (body, sent_thinking) =
+        request_body(call.model, call.options, call.messages, call.tools, true);
+    match post_message(http, endpoint, &body, call).await {
         Err(err) if sent_thinking && is_stale_thinking(&err) => {
             tracing::warn!(%err, "Claude refused a thinking block; sending the turn without them");
-            let (body, _) = request_body(model, options, messages, tools, false);
-            post_message(http, endpoint, &body, model, options).await
+            let (body, _) =
+                request_body(call.model, call.options, call.messages, call.tools, false);
+            post_message(http, endpoint, &body, call).await
         }
         result => result,
     }
@@ -164,23 +167,173 @@ async fn post_message(
     http: &Client,
     endpoint: &Endpoint<'_>,
     body: &Value,
-    model: &str,
-    options: CallOptions,
+    call: &Call<'_>,
 ) -> Result<Completion, ChatError> {
     let request = http
         .post(endpoint.url("messages"))
         .header(header::CONTENT_TYPE, "application/json")
         .body(body.to_string());
     let request = with_headers(request, endpoint)?;
-    let (status, bytes) = chat_completions::send(request, options.timeout()).await?;
-    if (200..300).contains(&status) {
-        parse_message(&bytes, model)
-    } else {
-        Err(error_for_status(
+    let mut assembly = Assembly::default();
+    let (status, answer) =
+        chat_completions::send_streaming(request, call.options.timeout(), |event| {
+            assembly.add(&event.data, call.on_delta)
+        })
+        .await?;
+    match answer {
+        Answer::Streamed => assembly.finish(call.model),
+        Answer::Whole(bytes) if (200..300).contains(&status) => parse_message(&bytes, call.model),
+        Answer::Whole(bytes) => Err(error_for_status(
             status,
             error_message(&bytes),
             endpoint.slot(),
-        ))
+        )),
+    }
+}
+
+/// A streamed message so far, put back together as the message it stands for. Each block's
+/// `index` is its place in `content`; tool input arrives as JSON text in pieces and is parsed when
+/// its block stops.
+#[derive(Default)]
+struct Assembly {
+    model: Option<String>,
+    blocks: Vec<Value>,
+    /// Each block's `input_json_delta`s so far.
+    inputs: Vec<String>,
+    stop_reason: Option<Value>,
+    /// `message_start`'s, then each `message_delta`'s fields over it (they are totals so far).
+    usage: Map<String, Value>,
+    stopped: bool,
+    /// Thinking has been shown, so the next thinking block's first delta starts after a gap, as
+    /// `Completion::thinking` joins blocks.
+    shown_thinking: bool,
+    gap_before_thinking: bool,
+}
+
+impl Assembly {
+    fn add(&mut self, data: &str, on_delta: OnDelta<'_>) -> Result<(), ChatError> {
+        let bad = |what: &str| ChatError::BadResponse(what.to_owned());
+        let event: Value =
+            serde_json::from_str(data).map_err(|_| bad("a stream event isn't JSON"))?;
+        let index = || -> Result<usize, ChatError> {
+            event["index"]
+                .as_u64()
+                .and_then(|index| usize::try_from(index).ok())
+                .ok_or_else(|| bad("a block event has no index"))
+        };
+        match event["type"].as_str() {
+            Some("message_start") => {
+                let message = &event["message"];
+                self.model = message["model"].as_str().map(str::to_owned);
+                if let Some(Value::Object(usage)) = message.get("usage") {
+                    self.usage.clone_from(usage);
+                }
+            }
+            Some("content_block_start") => {
+                if index()? != self.blocks.len() {
+                    return Err(bad("content blocks arrived out of order"));
+                }
+                let block = event["content_block"].clone();
+                if block["type"] == "thinking" {
+                    self.gap_before_thinking = self.shown_thinking;
+                }
+                self.blocks.push(block);
+                self.inputs.push(String::new());
+            }
+            Some("content_block_delta") => {
+                let index = index()?;
+                let block = self
+                    .blocks
+                    .get_mut(index)
+                    .ok_or_else(|| bad("a delta for a block that never started"))?;
+                let delta = &event["delta"];
+                let piece = |field: &str| delta[field].as_str().unwrap_or_default();
+                match delta["type"].as_str() {
+                    Some("text_delta") => {
+                        on_delta(Delta::Text(piece("text")));
+                        append(block, "text", piece("text"));
+                    }
+                    Some("thinking_delta") => {
+                        let thinking = piece("thinking");
+                        if !thinking.is_empty() {
+                            if self.gap_before_thinking {
+                                on_delta(Delta::Thinking("\n\n"));
+                                self.gap_before_thinking = false;
+                            }
+                            on_delta(Delta::Thinking(thinking));
+                            self.shown_thinking = true;
+                        }
+                        append(block, "thinking", thinking);
+                    }
+                    Some("signature_delta") => append(block, "signature", piece("signature")),
+                    Some("input_json_delta") => self.inputs[index].push_str(piece("partial_json")),
+                    // Kinds added later aren't read; the block keeps what it started with.
+                    _ => {}
+                }
+            }
+            Some("content_block_stop") => {
+                let index = index()?;
+                let block = self
+                    .blocks
+                    .get_mut(index)
+                    .ok_or_else(|| bad("a stop for a block that never started"))?;
+                if matches!(block["type"].as_str(), Some("tool_use" | "server_tool_use")) {
+                    let input = self.inputs[index].trim();
+                    block["input"] = if input.is_empty() {
+                        json!({})
+                    } else {
+                        serde_json::from_str(input)
+                            .map_err(|_| bad("a tool call's streamed input isn't JSON"))?
+                    };
+                }
+            }
+            Some("message_delta") => {
+                if let Some(reason) = event["delta"].get("stop_reason") {
+                    self.stop_reason = Some(reason.clone());
+                }
+                if let Some(Value::Object(usage)) = event.get("usage") {
+                    for (field, value) in usage {
+                        self.usage.insert(field.clone(), value.clone());
+                    }
+                }
+            }
+            Some("message_stop") => self.stopped = true,
+            // After a 200: overloaded, or failed while generating.
+            Some("error") => {
+                let message = event["error"]["message"].as_str().unwrap_or("no message");
+                return Err(ChatError::Unavailable(truncate_chars(message)));
+            }
+            // `ping`, and event types added later.
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// The reply, once the stream has ended. A stream that ended before `message_stop` is a
+    /// `BadResponse`: what arrived may be cut anywhere.
+    fn finish(self, requested_model: &str) -> Result<Completion, ChatError> {
+        if !self.stopped {
+            return Err(ChatError::BadResponse(
+                "the stream ended before the message did".into(),
+            ));
+        }
+        let message = json!({
+            "model": self.model,
+            "content": self.blocks,
+            "stop_reason": self.stop_reason,
+            "usage": self.usage,
+        });
+        let message: WireMessage = serde_json::from_value(message)
+            .map_err(|err| ChatError::BadResponse(format!("not a message: {err}")))?;
+        message_from(message, requested_model)
+    }
+}
+
+/// Appends `piece` to the block's text field `field`, creating it if it isn't there.
+fn append(block: &mut Value, field: &str, piece: &str) {
+    match block.get_mut(field) {
+        Some(Value::String(text)) => text.push_str(piece),
+        _ => block[field] = piece.into(),
     }
 }
 
@@ -255,6 +408,7 @@ fn request_body(
 
     let mut body = json!({
         "model": model,
+        "stream": true,
         "max_tokens": options.output_limit(),
         "messages": turns
             .into_iter()
@@ -362,9 +516,13 @@ enum WireBlock {
 }
 
 fn parse_message(body: &[u8], requested_model: &str) -> Result<Completion, ChatError> {
+    let message: WireMessage = serde_json::from_slice(body)
+        .map_err(|err| ChatError::BadResponse(format!("not a message: {err}")))?;
+    message_from(message, requested_model)
+}
+
+fn message_from(message: WireMessage, requested_model: &str) -> Result<Completion, ChatError> {
     let bad = |what: String| ChatError::BadResponse(what);
-    let message: WireMessage =
-        serde_json::from_slice(body).map_err(|err| bad(format!("not a message: {err}")))?;
     let mut text = String::new();
     let mut thoughts: Vec<String> = Vec::new();
     let mut tool_calls: Vec<ToolCall> = Vec::new();
@@ -430,7 +588,7 @@ mod tests {
 
     use super::*;
     use crate::chat_completions::fake::{FakeEndpoint, Reply};
-    use crate::chat_completions::{ApiKey, http_client};
+    use crate::chat_completions::{ApiKey, http_client, ignore_delta};
     use crate::secret::Secret;
 
     fn endpoint(fake: &FakeEndpoint) -> Endpoint<'_> {
@@ -453,15 +611,24 @@ mod tests {
         options: CallOptions,
         messages: &[Message],
     ) -> Result<Completion, ChatError> {
-        complete(
-            &http_client(),
-            &endpoint(fake),
-            "claude-x",
+        streamed(fake, options, messages, &[], &ignore_delta).await
+    }
+
+    async fn streamed(
+        fake: &FakeEndpoint,
+        options: CallOptions,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        on_delta: OnDelta<'_>,
+    ) -> Result<Completion, ChatError> {
+        let call = Call {
+            model: "claude-x",
             options,
             messages,
-            &[],
-        )
-        .await
+            tools,
+            on_delta,
+        };
+        complete(&http_client(), &endpoint(fake), &call).await
     }
 
     fn reply(content: Value, stop_reason: &str) -> Reply {
@@ -549,19 +716,14 @@ mod tests {
             description: "Lists projects.",
             parameters: json!({ "type": "object", "properties": {} }),
         }];
-        complete(
-            &http_client(),
-            &endpoint(&fake),
-            "claude-x",
-            CallOptions {
-                effort: Some(Effort::Xhigh),
-                max_output_tokens: Some(64_000),
-            },
-            &history,
-            &tools,
-        )
-        .await
-        .unwrap();
+        let options = CallOptions {
+            effort: Some(Effort::Xhigh),
+            max_output_tokens: Some(64_000),
+            conversation: Some(7),
+        };
+        streamed(&fake, options, &history, &tools, &ignore_delta)
+            .await
+            .unwrap();
 
         let seen = fake.seen();
         assert_eq!(
@@ -576,6 +738,7 @@ mod tests {
             seen[0].body,
             json!({
                 "model": "claude-x",
+                "stream": true,
                 "max_tokens": 64_000,
                 "system": "be brief",
                 "output_config": { "effort": "xhigh" },
@@ -651,6 +814,7 @@ mod tests {
                 CallOptions {
                     effort: Some(Effort::Low),
                     max_output_tokens: None,
+                    conversation: None,
                 },
                 &history
             )
@@ -892,5 +1056,156 @@ mod tests {
         assert_eq!(seen[0].path, "/models?limit=1000");
         assert_eq!(seen[1].path, "/models?limit=1000&after_id=claude-a");
         assert_eq!(seen[1].headers["x-api-key"], "sk-ant-test");
+    }
+
+    fn block_start(index: u64, block: Value) -> Value {
+        json!({ "type": "content_block_start", "index": index, "content_block": block })
+    }
+
+    fn block_delta(index: u64, delta: Value) -> Value {
+        json!({ "type": "content_block_delta", "index": index, "delta": delta })
+    }
+
+    fn block_stop(index: u64) -> Value {
+        json!({ "type": "content_block_stop", "index": index })
+    }
+
+    fn message_start() -> Value {
+        json!({ "type": "message_start", "message": {
+            "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-x-20261007",
+            "content": [], "stop_reason": null,
+            "usage": { "input_tokens": 10, "cache_creation_input_tokens": 200,
+                       "cache_read_input_tokens": 3000, "output_tokens": 1 },
+        } })
+    }
+
+    #[tokio::test]
+    async fn a_streamed_message_is_the_message_it_would_have_been_whole() {
+        let stream = Reply::sse(&[
+            message_start(),
+            json!({ "type": "ping" }),
+            block_start(
+                0,
+                json!({ "type": "thinking", "thinking": "", "signature": "" }),
+            ),
+            block_delta(0, json!({ "type": "thinking_delta", "thinking": "Hmm, " })),
+            block_delta(0, json!({ "type": "thinking_delta", "thinking": "two." })),
+            block_delta(
+                0,
+                json!({ "type": "signature_delta", "signature": "sig-Hmm, two." }),
+            ),
+            block_stop(0),
+            block_start(1, json!({ "type": "text", "text": "" })),
+            block_delta(1, json!({ "type": "text_delta", "text": "Check" })),
+            block_delta(1, json!({ "type": "text_delta", "text": "ing." })),
+            block_stop(1),
+            block_start(
+                2,
+                json!({ "type": "tool_use", "id": "toolu_1", "name": "list_projects", "input": {} }),
+            ),
+            block_delta(2, json!({ "type": "input_json_delta", "partial_json": "" })),
+            block_delta(
+                2,
+                json!({ "type": "input_json_delta", "partial_json": "{\"a\":" }),
+            ),
+            block_delta(
+                2,
+                json!({ "type": "input_json_delta", "partial_json": "1}" }),
+            ),
+            block_stop(2),
+            block_start(
+                3,
+                json!({ "type": "tool_use", "id": "toolu_2", "name": "get_budget", "input": {} }),
+            ),
+            block_stop(3),
+            block_start(
+                4,
+                json!({ "type": "thinking", "thinking": "", "signature": "" }),
+            ),
+            block_delta(4, json!({ "type": "thinking_delta", "thinking": "More." })),
+            block_stop(4),
+            json!({ "type": "message_delta", "delta": { "stop_reason": "tool_use", "stop_sequence": null },
+                    "usage": { "output_tokens": 7 } }),
+            json!({ "type": "message_stop" }),
+        ]);
+        let whole = reply(
+            json!([
+                thinking("Hmm, two."),
+                { "type": "text", "text": "Checking." },
+                { "type": "tool_use", "id": "toolu_1", "name": "list_projects", "input": { "a": 1 } },
+                { "type": "tool_use", "id": "toolu_2", "name": "get_budget", "input": {} },
+                { "type": "thinking", "thinking": "More.", "signature": "" },
+            ]),
+            "tool_use",
+        );
+        let fake = FakeEndpoint::start(vec![stream, whole]).await;
+        let deltas = std::sync::Mutex::new(Vec::new());
+        let on_delta = |delta: Delta<'_>| deltas.lock().unwrap().push(format!("{delta:?}"));
+        let user = [Message::User("hi".into())];
+        let streamed = streamed(&fake, CallOptions::default(), &user, &[], &on_delta)
+            .await
+            .unwrap();
+        let in_one_piece = call(&fake, &user).await.unwrap();
+
+        assert_eq!(streamed, in_one_piece);
+        assert_eq!(streamed.thinking.as_deref(), Some("Hmm, two.\n\nMore."));
+        assert_eq!(streamed.tool_calls[0].arguments, r#"{"a":1}"#);
+        // Input and cache counts come from `message_start`, output from `message_delta`.
+        assert_eq!(
+            (streamed.prompt_tokens, streamed.completion_tokens),
+            (Some(3210), Some(7))
+        );
+        assert_eq!(
+            deltas.into_inner().unwrap(),
+            [
+                r#"Thinking("Hmm, ")"#,
+                r#"Thinking("two.")"#,
+                r#"Text("Check")"#,
+                r#"Text("ing.")"#,
+                r#"Thinking("\n\n")"#,
+                r#"Thinking("More.")"#,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_errors_or_ends_early_is_no_reply() {
+        let fake = FakeEndpoint::start(vec![
+            Reply::sse(&[
+                message_start(),
+                json!({ "type": "error", "error": { "type": "overloaded_error", "message": "Overloaded" } }),
+            ]),
+            Reply::sse(&[
+                message_start(),
+                block_start(0, json!({ "type": "text", "text": "" })),
+                block_delta(0, json!({ "type": "text_delta", "text": "Hal" })),
+            ]),
+            Reply::sse(&[
+                message_start(),
+                block_start(0, json!({ "type": "tool_use", "id": "t", "name": "x", "input": {} })),
+                block_delta(0, json!({ "type": "input_json_delta", "partial_json": "{\"a\"" })),
+                block_stop(0),
+            ]),
+            Reply::sse(&[message_start(), block_start(1, json!({ "type": "text", "text": "" }))]),
+        ])
+        .await;
+        let user = [Message::User("hi".into())];
+        assert_eq!(
+            call(&fake, &user).await.unwrap_err(),
+            ChatError::Unavailable("Overloaded".into())
+        );
+        assert_eq!(
+            call(&fake, &user).await.unwrap_err(),
+            ChatError::BadResponse("the stream ended before the message did".into())
+        );
+        assert_eq!(
+            call(&fake, &user).await.unwrap_err(),
+            ChatError::BadResponse("a tool call's streamed input isn't JSON".into())
+        );
+        assert_eq!(
+            call(&fake, &user).await.unwrap_err(),
+            ChatError::BadResponse("content blocks arrived out of order".into())
+        );
+        assert_eq!(fake.seen()[0].body["stream"], true);
     }
 }

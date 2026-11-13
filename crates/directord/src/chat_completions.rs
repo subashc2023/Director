@@ -1,10 +1,16 @@
-//! Client for OpenAI-compatible chat-completions endpoints, non-streaming: OpenRouter and Ollama,
-//! each in its `Dialect`. It reads OpenRouter's extras when they are present: `usage.cost` (with
-//! the BYOK provider's charge) and `reasoning_details`. Everything an endpoint sends is untrusted:
-//! it is parsed into typed values here, once, and callers never see raw JSON except the opaque
-//! `Native` content that must be passed back unchanged.
+//! Client for OpenAI-compatible chat-completions endpoints: OpenRouter and Ollama, each in its
+//! `Dialect`. It reads OpenRouter's extras when they are present: `usage.cost` (with the BYOK
+//! provider's charge) and `reasoning_details`. Everything an endpoint sends is untrusted: it is
+//! parsed into typed values here, once, and callers never see raw JSON except the opaque `Native`
+//! content that must be passed back unchanged.
 //!
-//! `Message`, `Completion` and `ChatError` are also what the Anthropic and OpenAI clients
+//! Streaming. Every call asks for a stream, and the reply's thinking and text go to the caller's
+//! `Call::on_delta` as they arrive. The chunks are put back together into the response a call
+//! without streaming would have had, and that is parsed as one (`Assembly`): validation, replay
+//! and costs have one path, whichever way the reply came. An endpoint that answers in one piece
+//! anyway is parsed the same way.
+//!
+//! `Message`, `Call`, `Completion` and `ChatError` are also what the Anthropic and OpenAI clients
 //! (`anthropic`, `openai`) speak, so a session can change provider in the middle of a
 //! conversation.
 
@@ -20,6 +26,7 @@ use ts_rs::TS;
 use crate::money::UsdNanos;
 use crate::providers::{self, Dialect};
 use crate::secret::Secret;
+use crate::sse;
 
 /// The tokens one call's reply may use, thinking included, unless its session sets a limit.
 pub const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 8_192;
@@ -32,6 +39,9 @@ pub const LIST_TIMEOUT: Duration = Duration::from_secs(20);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Largest response body read, error bodies included.
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+/// Most bytes of a streamed reply read. A stream spends a hundred or more bytes of framing per
+/// token, so a 128,000-token reply is about 25 MB; the cap only stops a runaway stream.
+const MAX_STREAM_BYTES: usize = 64 * 1024 * 1024;
 /// Longest endpoint error message kept, in characters.
 const ERROR_MESSAGE_MAX_CHARS: usize = 300;
 
@@ -111,6 +121,10 @@ pub struct CallOptions {
     /// Most tokens the reply may use, thinking included. Not checked against the model's own
     /// limit: a provider refuses a limit its model can't take.
     pub max_output_tokens: Option<u32>,
+    /// The session the call belongs to. Providers that route by a conversation key get one made
+    /// from it (`conversation_key`), so each call of a conversation lands where the previous
+    /// call's prompt is cached.
+    pub conversation: Option<i64>,
 }
 
 impl CallOptions {
@@ -119,15 +133,49 @@ impl CallOptions {
         self.max_output_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS)
     }
 
-    /// How long the call may take: 120 seconds per 8,192 tokens of its limit, at least 120
-    /// seconds and at most 30 minutes. Replies aren't streamed, so nothing arrives before the
-    /// whole reply, and a larger limit is room for a longer one.
+    /// How long the call may take, from connecting to the stream's last byte: 120 seconds per
+    /// 8,192 tokens of its limit, at least 120 seconds and at most 30 minutes. There is no limit
+    /// on the silence between chunks: a reasoning model can think for minutes before it sends
+    /// anything.
     pub fn timeout(self) -> Duration {
         let base = BASE_CALL_TIMEOUT.as_secs();
         let scaled =
             (base * u64::from(self.output_limit())).div_ceil(u64::from(DEFAULT_MAX_OUTPUT_TOKENS));
         Duration::from_secs(scaled.clamp(base, MAX_CALL_TIMEOUT.as_secs()))
     }
+}
+
+/// The key a provider that routes by conversation gets for session `id`: OpenRouter's
+/// `session_id` and OpenAI's `prompt_cache_key`.
+pub(crate) fn conversation_key(id: i64) -> String {
+    format!("director-session-{id}")
+}
+
+/// A piece of a reply as it streams in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Delta<'a> {
+    /// More of its thinking (as `Completion::thinking` will have it).
+    Thinking(&'a str),
+    /// More of its answer text.
+    Text(&'a str),
+}
+
+/// Where a call's deltas go. Called from the task making the call, between reads of the stream,
+/// so it must be quick.
+pub type OnDelta<'a> = &'a (dyn Fn(Delta<'_>) + Send + Sync);
+
+/// For tests that only want the whole reply.
+#[cfg(test)]
+pub fn ignore_delta(_: Delta<'_>) {}
+
+/// One model call: the model, what the session asks of it, the conversation, and where the reply
+/// goes as it streams in. The `Completion` it returns is the whole reply either way.
+pub struct Call<'a> {
+    pub model: &'a str,
+    pub options: CallOptions,
+    pub messages: &'a [Message],
+    pub tools: &'a [ToolSpec],
+    pub on_delta: OnDelta<'a>,
 }
 
 /// A reply's provider-specific content: passed back unchanged in later calls to the same kind of
@@ -403,51 +451,83 @@ impl Endpoint<'_> {
     }
 }
 
-/// Sends `model` the conversation and returns its reply. One attempt, no retries: a retry could
-/// be billed twice, and the caller decides what a failure means. No `tools` field is sent when
-/// `tools` is empty, and no thinking level without `options.effort` (the model's default
-/// applies).
+/// Sends the call's model the conversation and returns its reply, streaming it to
+/// `call.on_delta` as it arrives. One attempt, no retries: a retry could be billed twice, and the
+/// caller decides what a failure means.
 pub async fn complete(
     http: &Client,
     endpoint: &Endpoint<'_>,
     dialect: Dialect,
-    model: &str,
-    options: CallOptions,
-    messages: &[Message],
-    tools: &[ToolSpec],
+    call: &Call<'_>,
 ) -> Result<Completion, ChatError> {
-    let mut body = json!({
-        "model": model,
-        "messages": messages.iter().map(|m| m.to_json(dialect)).collect::<Vec<_>>(),
-    });
-    let max_tokens = match dialect {
-        Dialect::OpenRouter => "max_completion_tokens",
-        Dialect::Ollama => "max_tokens",
-    };
-    body[max_tokens] = options.output_limit().into();
-    if let Some(effort) = options.effort {
-        match dialect {
-            Dialect::OpenRouter => body["reasoning"] = json!({ "effort": effort }),
-            Dialect::Ollama => body["reasoning_effort"] = json!(effort),
-        }
-    }
-    if !tools.is_empty() {
-        body["tools"] = tools_json(tools).into();
-    }
     let request = http
         .post(endpoint.url("chat/completions"))
         .header(header::CONTENT_TYPE, "application/json")
-        .body(body.to_string());
-    let (status, bytes) = send(endpoint.bearer(request)?, options.timeout()).await?;
-    if (200..300).contains(&status) {
-        parse_completion(&bytes, model, dialect, endpoint.slot())
-    } else {
-        Err(error_for_status(
+        .body(request_body(dialect, call).to_string());
+    let mut assembly = Assembly::default();
+    let (status, answer) =
+        send_streaming(endpoint.bearer(request)?, call.options.timeout(), |event| {
+            assembly.add(&event.data, call.on_delta)
+        })
+        .await?;
+    match answer {
+        Answer::Streamed => assembly.finish(call.model, dialect, endpoint.slot()),
+        Answer::Whole(bytes) if (200..300).contains(&status) => {
+            parse_completion(&bytes, call.model, dialect, endpoint.slot())
+        }
+        Answer::Whole(bytes) => Err(error_for_status(
             status,
             error_message(&bytes),
             endpoint.slot(),
-        ))
+        )),
     }
+}
+
+/// The request body. No `tools` field is sent when the call offers none.
+///
+/// Thinking: a session's level goes in the dialect's field. Without one, OpenRouter is asked to
+/// think anyway (`reasoning.enabled`), at the model's own default level: many of its models,
+/// Claude among them, don't think unless asked, and a model that can't think ignores the field.
+/// Ollama's thinking models think by default.
+///
+/// Caching: OpenRouter gets the conversation's `session_id`, which keeps the calls of a
+/// conversation on one upstream provider and so on its cache, and for Claude a top-level
+/// `cache_control`, which caches the conversation up to its last block as on Anthropic's own API.
+/// The other models OpenRouter serves cache on their own.
+fn request_body(dialect: Dialect, call: &Call<'_>) -> Value {
+    let options = call.options;
+    let mut body = json!({
+        "model": call.model,
+        "messages": call.messages.iter().map(|m| m.to_json(dialect)).collect::<Vec<_>>(),
+        "stream": true,
+    });
+    match dialect {
+        Dialect::OpenRouter => {
+            body["max_completion_tokens"] = options.output_limit().into();
+            body["reasoning"] = match options.effort {
+                Some(effort) => json!({ "effort": effort }),
+                None => json!({ "enabled": true }),
+            };
+            if let Some(id) = options.conversation {
+                body["session_id"] = conversation_key(id).into();
+            }
+            if call.model.starts_with("anthropic/") {
+                body["cache_control"] = json!({ "type": "ephemeral" });
+            }
+        }
+        Dialect::Ollama => {
+            body["max_tokens"] = options.output_limit().into();
+            if let Some(effort) = options.effort {
+                body["reasoning_effort"] = json!(effort);
+            }
+            // OpenRouter always ends a stream with the usage; Ollama only when asked.
+            body["stream_options"] = json!({ "include_usage": true });
+        }
+    }
+    if !call.tools.is_empty() {
+        body["tools"] = tools_json(call.tools).into();
+    }
+    body
 }
 
 /// The ids `GET {base}/models` lists, in the shape OpenAI and Ollama share:
@@ -485,6 +565,50 @@ pub(crate) async fn send(
     let response = request.timeout(timeout).send().await.map_err(failed)?;
     let status = response.status().as_u16();
     Ok((status, read_capped(response, timeout).await?))
+}
+
+/// How a 2xx to a streaming request came: as an event stream, already read through `on_event`,
+/// or in one piece (an endpoint that didn't stream). Anything else is `Whole`, read for its error.
+pub(crate) enum Answer {
+    Streamed,
+    Whole(Vec<u8>),
+}
+
+/// Sends `request`, which asked for a stream and must finish within `timeout`. A 2xx event stream
+/// is read as it arrives, each event going to `on_event`, whose error ends the call. Any other
+/// response is read whole, up to `MAX_BODY_BYTES`.
+pub(crate) async fn send_streaming(
+    request: RequestBuilder,
+    timeout: Duration,
+    mut on_event: impl FnMut(sse::Event) -> Result<(), ChatError>,
+) -> Result<(u16, Answer), ChatError> {
+    let failed = |err| transport_error(err, timeout);
+    let mut response = request.timeout(timeout).send().await.map_err(failed)?;
+    let status = response.status().as_u16();
+    let is_stream = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.to_ascii_lowercase().starts_with("text/event-stream"));
+    if !(200..300).contains(&status) || !is_stream {
+        return Ok((status, Answer::Whole(read_capped(response, timeout).await?)));
+    }
+    let bad = ChatError::BadResponse;
+    let mut parser = sse::Parser::default();
+    let mut read = 0;
+    while let Some(chunk) = response.chunk().await.map_err(failed)? {
+        read += chunk.len();
+        if read > MAX_STREAM_BYTES {
+            return Err(bad(format!("stream over {MAX_STREAM_BYTES} bytes")));
+        }
+        for event in parser.feed(&chunk).map_err(bad)? {
+            on_event(event)?;
+        }
+    }
+    if let Some(event) = parser.finish().map_err(bad)? {
+        on_event(event)?;
+    }
+    Ok((status, Answer::Streamed))
 }
 
 /// Reads the body, failing once it exceeds `MAX_BODY_BYTES`.
@@ -561,7 +685,8 @@ pub(crate) fn error_message(body: &[u8]) -> String {
     }
 }
 
-fn truncate_chars(text: &str) -> String {
+/// `text` cut to `ERROR_MESSAGE_MAX_CHARS`, for an endpoint's error message.
+pub(crate) fn truncate_chars(text: &str) -> String {
     match text.char_indices().nth(ERROR_MESSAGE_MAX_CHARS) {
         Some((end, _)) => format!("{}…", &text[..end]),
         None => text.to_owned(),
@@ -657,9 +782,33 @@ fn parse_completion(
     dialect: Dialect,
     key: Option<&'static str>,
 ) -> Result<Completion, ChatError> {
+    let response: WireResponse = serde_json::from_slice(body)
+        .map_err(|err| ChatError::BadResponse(format!("not a completion: {err}")))?;
+    completion_from(response, requested_model, dialect, key)
+}
+
+/// The text of the readable `reasoning_details` (OpenRouter's `reasoning.text` and
+/// `reasoning.summary`; encrypted ones have none), for a reply whose `reasoning` is empty.
+fn details_text(details: &[Value]) -> Option<String> {
+    let parts: Vec<&str> = details
+        .iter()
+        .filter_map(|detail| match detail["type"].as_str() {
+            Some("reasoning.text") => detail["text"].as_str(),
+            Some("reasoning.summary") => detail["summary"].as_str(),
+            _ => None,
+        })
+        .filter(|text| !text.trim().is_empty())
+        .collect();
+    Some(parts.join("\n\n")).filter(|text| !text.is_empty())
+}
+
+fn completion_from(
+    response: WireResponse,
+    requested_model: &str,
+    dialect: Dialect,
+    key: Option<&'static str>,
+) -> Result<Completion, ChatError> {
     let bad = |what: String| ChatError::BadResponse(what);
-    let response: WireResponse =
-        serde_json::from_slice(body).map_err(|err| bad(format!("not a completion: {err}")))?;
     if let Some(error) = &response.error {
         let status = error.code.as_ref().and_then(Value::as_u64);
         return Err(error_for_status(
@@ -708,9 +857,14 @@ fn parse_completion(
     let details = usage
         .as_ref()
         .and_then(|u| u.prompt_tokens_details.as_ref());
+    // Some models fill only `reasoning_details`, not `reasoning`.
+    let thinking = message
+        .reasoning
+        .filter(|text| !text.trim().is_empty())
+        .or_else(|| details_text(message.reasoning_details.as_deref().unwrap_or_default()));
     Ok(Completion {
         text: message.content.filter(|text| !text.trim().is_empty()),
-        thinking: message.reasoning.filter(|text| !text.trim().is_empty()),
+        thinking,
         tool_calls,
         // Only OpenRouter's are read back (see `Message::to_json`).
         native: match dialect {
@@ -730,6 +884,223 @@ fn parse_completion(
     })
 }
 
+/// One chunk of a streamed chat completion: the same response with `delta`s for `message`s.
+#[derive(Deserialize)]
+struct WireChunk {
+    model: Option<String>,
+    #[serde(default)]
+    choices: Vec<WireChunkChoice>,
+    /// The last chunk's; kept as sent and read with the rest of the response.
+    usage: Option<Value>,
+    error: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct WireChunkChoice {
+    delta: Option<WireDelta>,
+    finish_reason: Option<String>,
+    error: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct WireDelta {
+    content: Option<String>,
+    reasoning: Option<String>,
+    reasoning_details: Option<Vec<Value>>,
+    tool_calls: Option<Vec<WireToolCallDelta>>,
+}
+
+/// A fragment of a tool call: its `id` and name come first, then the arguments in pieces.
+#[derive(Deserialize)]
+struct WireToolCallDelta {
+    index: Option<usize>,
+    id: Option<String>,
+    function: Option<WireFunctionDelta>,
+}
+
+#[derive(Deserialize)]
+struct WireFunctionDelta {
+    name: Option<String>,
+    arguments: Option<String>,
+}
+
+/// The `reasoning_details` fields whose text arrives in pieces.
+const DETAIL_TEXT_FIELDS: [&str; 4] = ["text", "summary", "data", "signature"];
+
+/// A streamed chat completion so far, put back together as the response it stands for.
+#[derive(Default)]
+struct Assembly {
+    model: Option<String>,
+    content: String,
+    reasoning: String,
+    details: Vec<Value>,
+    calls: Vec<(String, String, String)>,
+    finish_reason: Option<String>,
+    choice_error: Option<Value>,
+    usage: Option<Value>,
+    error: Option<Value>,
+}
+
+impl Assembly {
+    /// Takes one event's data, and passes the thinking and text it adds to `on_delta`.
+    fn add(&mut self, data: &str, on_delta: OnDelta<'_>) -> Result<(), ChatError> {
+        if data == "[DONE]" {
+            return Ok(());
+        }
+        let chunk: WireChunk = serde_json::from_str(data)
+            .map_err(|err| ChatError::BadResponse(format!("not a completion chunk: {err}")))?;
+        if chunk.model.is_some() {
+            self.model = chunk.model;
+        }
+        if chunk.usage.is_some() {
+            self.usage = chunk.usage;
+        }
+        if chunk.error.is_some() {
+            self.error = chunk.error;
+        }
+        // One choice is asked for; any other is ignored, as in a whole response.
+        let Some(choice) = chunk.choices.into_iter().next() else {
+            return Ok(());
+        };
+        if choice.finish_reason.is_some() {
+            self.finish_reason = choice.finish_reason;
+        }
+        if choice.error.is_some() {
+            self.choice_error = choice.error;
+        }
+        let Some(delta) = choice.delta else {
+            return Ok(());
+        };
+        if let Some(text) = delta.content.filter(|text| !text.is_empty()) {
+            on_delta(Delta::Text(&text));
+            self.content.push_str(&text);
+        }
+        let reasoning = delta.reasoning.unwrap_or_default();
+        if !reasoning.is_empty() {
+            on_delta(Delta::Thinking(&reasoning));
+            self.reasoning.push_str(&reasoning);
+        }
+        for piece in delta.reasoning_details.unwrap_or_default() {
+            // Shown from the details only when `reasoning` doesn't carry the same text.
+            if reasoning.is_empty()
+                && let Some(text) = details_text(std::slice::from_ref(&piece))
+            {
+                on_delta(Delta::Thinking(&text));
+            }
+            merge_detail(&mut self.details, piece);
+        }
+        for call in delta.tool_calls.unwrap_or_default() {
+            self.add_call(call)?;
+        }
+        Ok(())
+    }
+
+    fn add_call(&mut self, piece: WireToolCallDelta) -> Result<(), ChatError> {
+        let index = piece.index.unwrap_or(match piece.id {
+            Some(_) => self.calls.len(),
+            None => self.calls.len().saturating_sub(1),
+        });
+        if index == self.calls.len() {
+            self.calls.push(Default::default());
+        }
+        let Some((id, name, arguments)) = self.calls.get_mut(index) else {
+            return Err(ChatError::BadResponse(
+                "a tool call fragment skips an index".into(),
+            ));
+        };
+        if let Some(more) = piece.id.filter(|more| !more.is_empty()) {
+            *id = more;
+        }
+        if let Some(function) = piece.function {
+            if name.is_empty()
+                && let Some(more) = function.name
+            {
+                *name = more;
+            }
+            arguments.push_str(&function.arguments.unwrap_or_default());
+        }
+        Ok(())
+    }
+
+    /// The reply, once the stream has ended. A stream that ended before the reply did (no finish
+    /// reason, no error) is a `BadResponse`: what arrived may be cut anywhere.
+    fn finish(
+        self,
+        requested_model: &str,
+        dialect: Dialect,
+        key: Option<&'static str>,
+    ) -> Result<Completion, ChatError> {
+        let failed = self.error.is_some() || self.choice_error.is_some();
+        if self.finish_reason.is_none() && !failed {
+            return Err(ChatError::BadResponse(
+                "the stream ended before the reply did".into(),
+            ));
+        }
+        let some_text = |text: String| Some(text).filter(|text| !text.is_empty());
+        let mut message = json!({
+            "content": some_text(self.content),
+            "reasoning": some_text(self.reasoning),
+        });
+        if !self.details.is_empty() {
+            message["reasoning_details"] = self.details.into();
+        }
+        if !self.calls.is_empty() {
+            message["tool_calls"] = self
+                .calls
+                .into_iter()
+                .map(|(id, name, arguments)| {
+                    json!({ "id": id, "function": { "name": name, "arguments": arguments } })
+                })
+                .collect();
+        }
+        let response = json!({
+            "model": self.model,
+            "choices": [{
+                "message": message,
+                "finish_reason": self.finish_reason,
+                "error": self.choice_error,
+            }],
+            "usage": self.usage,
+            "error": self.error,
+        });
+        let response: WireResponse = serde_json::from_value(response)
+            .map_err(|err| ChatError::BadResponse(format!("not a completion: {err}")))?;
+        completion_from(response, requested_model, dialect, key)
+    }
+}
+
+/// Adds a streamed piece of `reasoning_details` to the ones so far: a piece with the `index` and
+/// `type` of an earlier one continues it (its text fields are appended, a field it didn't have is
+/// filled in), anything else is a new one. They go back to OpenRouter as merged.
+fn merge_detail(details: &mut Vec<Value>, piece: Value) {
+    let continues = |detail: &Value| {
+        piece.get("index").is_some_and(Value::is_u64)
+            && detail.get("index") == piece.get("index")
+            && detail.get("type") == piece.get("type")
+    };
+    let Some(position) = details.iter().position(continues) else {
+        details.push(piece);
+        return;
+    };
+    // Both are objects: only an object has an `index`.
+    if let (Value::Object(into), Value::Object(from)) = (&mut details[position], piece) {
+        for (field, value) in from {
+            match (into.get_mut(&field), value) {
+                (Some(Value::String(have)), Value::String(more))
+                    if DETAIL_TEXT_FIELDS.contains(&field.as_str()) =>
+                {
+                    have.push_str(&more);
+                }
+                (Some(slot), value) if slot.is_null() => *slot = value,
+                (Some(_), _) => {}
+                (None, value) => {
+                    into.insert(field, value);
+                }
+            }
+        }
+    }
+}
+
 /// A scripted fake endpoint on `127.0.0.1:0`, shared by the tests of every module that calls a
 /// model. It answers any method on any path from one script, in order, and records each request.
 #[cfg(test)]
@@ -738,19 +1109,29 @@ pub mod fake {
     use std::sync::{Arc, Mutex};
 
     use axum::Router;
-    use axum::body::Bytes;
+    use axum::body::{Body, Bytes};
     use axum::extract::State;
     use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
-    use axum::response::IntoResponse;
+    use axum::response::{IntoResponse, Response};
+    use http_body_util::channel::Channel;
     use serde_json::Value;
     use tokio::sync::Notify;
     use tokio::task::JoinHandle;
 
     use super::Url;
 
+    /// A part of a streamed reply.
+    pub enum Part {
+        Bytes(Vec<u8>),
+        /// Nothing more is sent until `notify_one` on this.
+        Wait(Arc<Notify>),
+    }
+
     pub struct Reply {
         pub status: u16,
         pub body: Vec<u8>,
+        /// Set: the body is a `text/event-stream` sent in these parts instead of `body`.
+        pub stream: Option<Vec<Part>>,
         /// Runs when the request arrives, before the reply is sent.
         pub on_request: Option<Box<dyn FnOnce() + Send>>,
         /// The reply waits for `notify_one` on this before it is sent.
@@ -766,8 +1147,22 @@ pub mod fake {
             Self {
                 status,
                 body,
+                stream: None,
                 on_request: None,
                 gate: None,
+            }
+        }
+
+        /// A 200 event stream, one `data:` event per value, sent in one go.
+        pub fn sse(events: &[Value]) -> Self {
+            Self::stream(vec![Part::Bytes(sse_bytes(events))])
+        }
+
+        /// A 200 event stream sent in `parts`.
+        pub fn stream(parts: Vec<Part>) -> Self {
+            Self {
+                stream: Some(parts),
+                ..Self::raw(200, Vec::new())
             }
         }
 
@@ -834,13 +1229,27 @@ pub mod fake {
         }
     }
 
+    /// `events` as `data:` events: JSON values serialized, strings (such as `[DONE]`) as they are,
+    /// and strings starting with `:` as comment lines (keepalives).
+    pub fn sse_bytes(events: &[Value]) -> Vec<u8> {
+        events
+            .iter()
+            .map(|event| match event {
+                Value::String(comment) if comment.starts_with(':') => format!("{comment}\n\n"),
+                Value::String(raw) => format!("data: {raw}\n\n"),
+                event => format!("data: {event}\n\n"),
+            })
+            .collect::<String>()
+            .into_bytes()
+    }
+
     async fn handle(
         State(shared): State<Arc<Shared>>,
         method: Method,
         uri: Uri,
         headers: HeaderMap,
         body: Bytes,
-    ) -> impl IntoResponse {
+    ) -> Response {
         shared.seen.lock().unwrap().push(Seen {
             method,
             path: uri
@@ -862,17 +1271,41 @@ pub mod fake {
                 if let Some(gate) = reply.gate {
                     gate.notified().await;
                 }
+                let status = StatusCode::from_u16(reply.status).unwrap();
+                let Some(parts) = reply.stream else {
+                    return (
+                        status,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        reply.body,
+                    )
+                        .into_response();
+                };
+                let (mut sender, body) = Channel::<Bytes, std::convert::Infallible>::new(4);
+                tokio::spawn(async move {
+                    for part in parts {
+                        match part {
+                            Part::Bytes(bytes) => {
+                                if sender.send_data(Bytes::from(bytes)).await.is_err() {
+                                    return;
+                                }
+                            }
+                            Part::Wait(gate) => gate.notified().await,
+                        }
+                    }
+                });
                 (
-                    StatusCode::from_u16(reply.status).unwrap(),
-                    [(header::CONTENT_TYPE, "application/json")],
-                    reply.body,
+                    status,
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    Body::new(body),
                 )
+                    .into_response()
             }
             None => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 [(header::CONTENT_TYPE, "application/json")],
                 br#"{"error":{"message":"fake endpoint: script exhausted"}}"#.to_vec(),
-            ),
+            )
+                .into_response(),
         }
     }
 }
@@ -927,16 +1360,24 @@ mod tests {
             messages: &[Message],
             tools: &[ToolSpec],
         ) -> Result<Completion, ChatError> {
-            complete(
-                &self.http,
-                &self.endpoint(),
-                self.dialect,
+            self.streamed(model, messages, tools, &ignore_delta).await
+        }
+
+        async fn streamed(
+            &self,
+            model: &str,
+            messages: &[Message],
+            tools: &[ToolSpec],
+            on_delta: OnDelta<'_>,
+        ) -> Result<Completion, ChatError> {
+            let call = Call {
                 model,
-                self.options,
+                options: self.options,
                 messages,
                 tools,
-            )
-            .await
+                on_delta,
+            };
+            complete(&self.http, &self.endpoint(), self.dialect, &call).await
         }
 
         async fn list_models(&self) -> Result<Vec<String>, ChatError> {
@@ -1010,7 +1451,10 @@ mod tests {
             seen[0].body,
             json!({
                 "model": "vendor/model",
+                "stream": true,
                 "max_completion_tokens": 8192,
+                // No level picked: think at the model's own (see `request_body`).
+                "reasoning": { "enabled": true },
                 "messages": [
                     { "role": "system", "content": "be brief" },
                     { "role": "user", "content": "hi" },
@@ -1103,6 +1547,7 @@ mod tests {
             CallOptions {
                 effort: None,
                 max_output_tokens,
+                conversation: None,
             }
             .timeout()
             .as_secs()
@@ -1635,5 +2080,229 @@ mod tests {
             (&Method::GET, "/models")
         );
         assert_eq!(seen[0].authorization.as_deref(), Some("Bearer sk-test"));
+    }
+
+    /// Collects a call's deltas, joining runs of one kind: `("thinking" | "text", what)`.
+    #[derive(Default)]
+    struct Deltas(std::sync::Mutex<Vec<(&'static str, String)>>);
+
+    impl Deltas {
+        fn push(&self, delta: Delta<'_>) {
+            let (kind, more) = match delta {
+                Delta::Thinking(more) => ("thinking", more),
+                Delta::Text(more) => ("text", more),
+            };
+            let mut seen = self.0.lock().unwrap();
+            match seen.last_mut() {
+                Some((last, text)) if *last == kind => text.push_str(more),
+                _ => seen.push((kind, more.to_owned())),
+            }
+        }
+
+        fn take(&self) -> Vec<(&'static str, String)> {
+            std::mem::take(&mut self.0.lock().unwrap())
+        }
+    }
+
+    /// `events` as an event stream sent a few bytes at a time.
+    fn trickled(events: &[Value]) -> Reply {
+        let bytes = super::fake::sse_bytes(events);
+        Reply::stream(
+            bytes
+                .chunks(7)
+                .map(|chunk| super::fake::Part::Bytes(chunk.to_vec()))
+                .collect(),
+        )
+    }
+
+    fn chunk(delta: Value) -> Value {
+        json!({ "id": "gen-1", "model": "vendor/model-2026", "choices": [{ "index": 0, "delta": delta, "finish_reason": null }] })
+    }
+
+    #[tokio::test]
+    async fn a_streamed_reply_is_the_completion_its_whole_twin_would_be() {
+        let usage = json!({ "prompt_tokens": 12, "completion_tokens": 30, "cost": 0.000_042,
+                            "prompt_tokens_details": { "cached_tokens": 4 } });
+        let stream = trickled(&[
+            json!(": OPENROUTER PROCESSING"),
+            chunk(json!({ "role": "assistant", "content": "" })),
+            chunk(json!({ "reasoning": "Let me ", "reasoning_details": [
+                { "type": "reasoning.text", "text": "Let me ", "format": "f", "index": 0 } ] })),
+            chunk(json!({ "reasoning": "think. é", "reasoning_details": [
+                { "type": "reasoning.text", "text": "think. é", "index": 0, "signature": null } ] })),
+            chunk(json!({ "reasoning_details": [
+                { "type": "reasoning.text", "index": 0, "signature": "sig" },
+                { "type": "reasoning.encrypted", "data": "xyz", "index": 1 } ] })),
+            chunk(json!({ "content": "Two " })),
+            chunk(json!({ "content": "calls." })),
+            chunk(
+                json!({ "tool_calls": [{ "index": 0, "id": "c1", "type": "function",
+                                           "function": { "name": "list_projects", "arguments": "" } }] }),
+            ),
+            chunk(
+                json!({ "tool_calls": [{ "index": 0, "function": { "arguments": "{\"a\":" } }] }),
+            ),
+            chunk(
+                json!({ "tool_calls": [{ "index": 0, "function": { "arguments": "1}" } },
+                                         { "index": 1, "id": "c2", "function": { "name": "get_budget", "arguments": "{}" } }] }),
+            ),
+            json!({ "id": "gen-1", "model": "vendor/model-2026", "usage": usage,
+                    "choices": [{ "index": 0, "delta": { "content": "" }, "finish_reason": "tool_calls" }] }),
+            json!("[DONE]"),
+        ]);
+        let whole = Reply::json(
+            200,
+            json!({
+                "model": "vendor/model-2026",
+                "choices": [{ "finish_reason": "tool_calls", "message": {
+                    "role": "assistant",
+                    "content": "Two calls.",
+                    "reasoning": "Let me think. é",
+                    "reasoning_details": [
+                        { "type": "reasoning.text", "text": "Let me think. é", "format": "f", "index": 0, "signature": "sig" },
+                        { "type": "reasoning.encrypted", "data": "xyz", "index": 1 },
+                    ],
+                    "tool_calls": [
+                        { "id": "c1", "type": "function", "function": { "name": "list_projects", "arguments": "{\"a\":1}" } },
+                        { "id": "c2", "type": "function", "function": { "name": "get_budget", "arguments": "{}" } },
+                    ],
+                } }],
+                "usage": usage,
+            }),
+        );
+        let fake = FakeEndpoint::start(vec![stream, whole]).await;
+        let client = TestClient::new(&fake);
+        let deltas = Deltas::default();
+        let streamed = client
+            .streamed("vendor/model", &user("x"), &[], &|delta| deltas.push(delta))
+            .await
+            .unwrap();
+        let in_one_piece = client
+            .complete("vendor/model", &user("x"), &[])
+            .await
+            .unwrap();
+
+        assert_eq!(streamed, in_one_piece);
+        assert_eq!(streamed.thinking.as_deref(), Some("Let me think. é"));
+        assert_eq!(streamed.tool_calls.len(), 2);
+        assert_eq!(streamed.cached_tokens, Some(4));
+        assert_eq!(
+            deltas.take(),
+            [
+                ("thinking", "Let me think. é".to_owned()),
+                ("text", "Two calls.".to_owned())
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn ollamas_stream_ends_with_a_usage_chunk_it_was_asked_for() {
+        let fake = FakeEndpoint::start(vec![trickled(&[
+            chunk(json!({ "role": "assistant", "reasoning": "Hm." })),
+            chunk(json!({ "tool_calls": [{ "index": 0, "id": "call_1", "type": "function",
+                                           "function": { "name": "get_time", "arguments": "{}" } }] })),
+            json!({ "model": "gpt-oss:20b", "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }] }),
+            json!({ "model": "gpt-oss:20b", "choices": [], "usage": { "prompt_tokens": 70, "completion_tokens": 9 } }),
+            json!("[DONE]"),
+        ])])
+        .await;
+        let mut client = TestClient::new(&fake);
+        client.dialect = Dialect::Ollama;
+        client.key = None;
+        let got = client
+            .complete("gpt-oss:20b", &user("x"), &[])
+            .await
+            .unwrap();
+        assert_eq!(got.thinking.as_deref(), Some("Hm."));
+        assert_eq!(got.tool_calls[0].name, "get_time");
+        assert_eq!(got.finish_reason, FinishReason::ToolCalls);
+        assert_eq!(
+            (got.prompt_tokens, got.completion_tokens),
+            (Some(70), Some(9))
+        );
+        assert_eq!(got.native, None);
+
+        let body = &fake.seen()[0].body;
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["stream_options"], json!({ "include_usage": true }));
+        // Ollama's thinking models think by default; nothing is sent for it.
+        assert_eq!(body.get("reasoning"), None);
+        assert_eq!(body.get("session_id"), None);
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_fails_or_stops_short_is_an_error_not_a_reply() {
+        let failed = trickled(&[
+            chunk(json!({ "content": "Hal" })),
+            json!({ "error": { "code": 502, "message": "Provider disconnected unexpectedly" },
+                    "choices": [{ "index": 0, "delta": { "content": "" }, "finish_reason": "error" }] }),
+            json!("[DONE]"),
+        ]);
+        let cut = trickled(&[chunk(json!({ "content": "Half a rep" }))]);
+        let junk = trickled(&[json!("not json")]);
+        let fake = FakeEndpoint::start(vec![failed, cut, junk]).await;
+        let client = TestClient::new(&fake);
+        let err = client.complete("a/b", &user("x"), &[]).await.unwrap_err();
+        assert_eq!(
+            err,
+            ChatError::Unavailable("Provider disconnected unexpectedly".into())
+        );
+        let err = client.complete("a/b", &user("x"), &[]).await.unwrap_err();
+        assert_eq!(
+            err,
+            ChatError::BadResponse("the stream ended before the reply did".into())
+        );
+        let err = client.complete("a/b", &user("x"), &[]).await.unwrap_err();
+        assert!(matches!(err, ChatError::BadResponse(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn thinking_is_read_from_reasoning_details_when_reasoning_is_empty() {
+        let fake = FakeEndpoint::start(vec![answer(json!({
+            "role": "assistant",
+            "content": "ok",
+            "reasoning": null,
+            "reasoning_details": [
+                { "type": "reasoning.summary", "summary": "Weighed two options." },
+                { "type": "reasoning.encrypted", "data": "opaque" },
+                { "type": "reasoning.text", "text": "Then picked one." },
+            ],
+        }))])
+        .await;
+        let got = TestClient::new(&fake)
+            .complete("openai/gpt-x", &user("x"), &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            got.thinking.as_deref(),
+            Some("Weighed two options.\n\nThen picked one.")
+        );
+    }
+
+    #[tokio::test]
+    async fn claude_on_openrouter_is_cached_and_every_call_names_its_conversation() {
+        let reply = || answer(json!({ "role": "assistant", "content": "ok" }));
+        let fake = FakeEndpoint::start(vec![reply(), reply()]).await;
+        let mut client = TestClient::new(&fake);
+        client.options.conversation = Some(42);
+        client
+            .complete("anthropic/claude-haiku-5.5", &user("x"), &[])
+            .await
+            .unwrap();
+        client
+            .complete("openai/gpt-x", &user("x"), &[])
+            .await
+            .unwrap();
+
+        let seen = fake.seen();
+        assert_eq!(
+            seen[0].body["cache_control"],
+            json!({ "type": "ephemeral" })
+        );
+        // The other models OpenRouter serves cache on their own.
+        assert_eq!(seen[1].body.get("cache_control"), None);
+        for seen in seen.iter() {
+            assert_eq!(seen.body["session_id"], "director-session-42");
+        }
     }
 }

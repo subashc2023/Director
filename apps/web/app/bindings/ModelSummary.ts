@@ -18,8 +18,9 @@ max_output_tokens: number | null, input_modalities: Array<string>, output_modali
  */
 supports_tools: boolean, prices: TokenPrices, 
 /**
- * The thinking levels it takes (`reasoning.supported_efforts`), strongest first. Empty when
- * it has none to pick: it doesn't think, or thinking is only on or off.
+ * The thinking levels it takes (`reasoning.supported_efforts`), strongest first. Just `none`
+ * when thinking is only on or off, and empty when it doesn't think or there is nothing to
+ * pick (see `RawReasoning::efforts`).
  */
 efforts: Array<Effort>, 
 /**

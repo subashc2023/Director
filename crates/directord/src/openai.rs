@@ -1,7 +1,11 @@
-//! Client for OpenAI's Responses API (`POST /v1/responses`), non-streaming, over plain HTTP. It
-//! speaks `chat_completions`' `Message`, `Completion` and `ChatError`, so a session can move
+//! Client for OpenAI's Responses API (`POST /v1/responses`), over plain HTTP. It speaks
+//! `chat_completions`' `Message`, `Call`, `Completion` and `ChatError`, so a session can move
 //! between providers in the middle of a conversation. OpenAI's chat completions refuse function
 //! tools while a current reasoning model thinks; on this API its models do both.
+//!
+//! Streaming. Text and summary deltas go to `Call::on_delta` as they arrive; the stream's last
+//! event carries the whole response, as a call without streaming returns it, and that is what is
+//! parsed and kept.
 //!
 //! State. Nothing is kept at OpenAI (`store: false`): every call sends the whole conversation, and
 //! each reasoning item comes back with its reasoning encrypted. Every OpenAI reply's whole `output`
@@ -24,40 +28,67 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::chat_completions::{
-    self, CallOptions, ChatError, Completion, Endpoint, FinishReason, Message, Native, ToolCall,
-    ToolSpec, arguments_object, error_for_status, error_message, tokens,
+    self, Answer, Call, CallOptions, ChatError, Completion, Delta, Endpoint, FinishReason, Message,
+    Native, OnDelta, ToolCall, ToolSpec, arguments_object, conversation_key, error_for_status,
+    error_message, tokens, truncate_chars,
 };
 
-/// Sends `model` the conversation and returns its reply. One attempt, plus one more without
-/// summaries if OpenAI refused to give them (see the module comment); that refusal comes before
-/// any output, so nothing is billed twice. No `tools` field is sent when `tools` is empty, and no
-/// thinking level without `options.effort` (the model's default applies).
+/// Sends the call's model the conversation and returns its reply, streaming it to
+/// `call.on_delta`. One attempt, plus one more without summaries if OpenAI refused to give them
+/// (see the module comment); that refusal comes before any output, so nothing is billed twice.
+/// No `tools` field is sent when the call offers none, and no thinking level without
+/// `options.effort` (the model's default applies).
 pub async fn complete(
     http: &Client,
     endpoint: &Endpoint<'_>,
-    model: &str,
-    options: CallOptions,
-    messages: &[Message],
-    tools: &[ToolSpec],
+    call: &Call<'_>,
 ) -> Result<Completion, ChatError> {
-    let body = |summaries| request_body(model, options, messages, tools, summaries);
-    let timeout = options.timeout();
-    let (mut status, mut bytes) = post(http, endpoint, &body(true), timeout).await?;
-    if refuses_summaries(status, &bytes) {
+    let body = |summaries| {
+        request_body(
+            call.model,
+            call.options,
+            call.messages,
+            call.tools,
+            summaries,
+        )
+    };
+    let timeout = call.options.timeout();
+    let mut assembly = Assembly::default();
+    let (mut status, mut answer) = post(
+        http,
+        endpoint,
+        &body(true),
+        timeout,
+        &mut assembly,
+        call.on_delta,
+    )
+    .await?;
+    if let Answer::Whole(bytes) = &answer
+        && refuses_summaries(status, bytes)
+    {
         tracing::warn!(
-            refusal = %error_message(&bytes),
+            refusal = %error_message(bytes),
             "OpenAI refused reasoning summaries; sending the call without them"
         );
-        (status, bytes) = post(http, endpoint, &body(false), timeout).await?;
+        assembly = Assembly::default();
+        (status, answer) = post(
+            http,
+            endpoint,
+            &body(false),
+            timeout,
+            &mut assembly,
+            call.on_delta,
+        )
+        .await?;
     }
-    if (200..300).contains(&status) {
-        parse_response(&bytes, model)
-    } else {
-        Err(error_for_status(
+    match answer {
+        Answer::Streamed => assembly.finish(call.model),
+        Answer::Whole(bytes) if (200..300).contains(&status) => parse_response(&bytes, call.model),
+        Answer::Whole(bytes) => Err(error_for_status(
             status,
             error_message(&bytes),
             endpoint.slot(),
-        ))
+        )),
     }
 }
 
@@ -66,12 +97,76 @@ async fn post(
     endpoint: &Endpoint<'_>,
     body: &Value,
     timeout: Duration,
-) -> Result<(u16, Vec<u8>), ChatError> {
+    assembly: &mut Assembly,
+    on_delta: OnDelta<'_>,
+) -> Result<(u16, Answer), ChatError> {
     let request = http
         .post(endpoint.url("responses"))
         .header(header::CONTENT_TYPE, "application/json")
         .body(body.to_string());
-    chat_completions::send(endpoint.bearer(request)?, timeout).await
+    chat_completions::send_streaming(endpoint.bearer(request)?, timeout, |event| {
+        assembly.add(&event.data, on_delta)
+    })
+    .await
+}
+
+/// A streamed response so far: the text and summary deltas are shown as they come, and the last
+/// event's `response` is the reply.
+#[derive(Default)]
+struct Assembly {
+    response: Option<Value>,
+    /// Where the last text and summary deltas came from: a delta from another item or summary
+    /// part starts after a gap, as `Completion` joins them.
+    text_from: Option<u64>,
+    summary_from: Option<(u64, u64)>,
+}
+
+impl Assembly {
+    fn add(&mut self, data: &str, on_delta: OnDelta<'_>) -> Result<(), ChatError> {
+        let event: Value = serde_json::from_str(data)
+            .map_err(|_| ChatError::BadResponse("a stream event isn't JSON".into()))?;
+        let delta = event["delta"].as_str().unwrap_or_default();
+        match event["type"].as_str() {
+            Some("response.output_text.delta" | "response.refusal.delta") if !delta.is_empty() => {
+                let from = event["output_index"].as_u64();
+                if self.text_from.is_some() && self.text_from != from {
+                    on_delta(Delta::Text("\n\n"));
+                }
+                self.text_from = from;
+                on_delta(Delta::Text(delta));
+            }
+            Some("response.reasoning_summary_text.delta") if !delta.is_empty() => {
+                let from = event["output_index"]
+                    .as_u64()
+                    .zip(event["summary_index"].as_u64());
+                if self.summary_from.is_some() && self.summary_from != from {
+                    on_delta(Delta::Thinking("\n\n"));
+                }
+                self.summary_from = from;
+                on_delta(Delta::Thinking(delta));
+            }
+            Some("response.completed" | "response.incomplete" | "response.failed") => {
+                self.response = Some(event["response"].clone());
+            }
+            Some("error") => {
+                let message = event["message"].as_str().unwrap_or("no message");
+                return Err(ChatError::Unavailable(truncate_chars(message)));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// The reply: the response the stream ended with. One that ended before it is a
+    /// `BadResponse`.
+    fn finish(self, requested_model: &str) -> Result<Completion, ChatError> {
+        let response = self.response.ok_or_else(|| {
+            ChatError::BadResponse("the stream ended before the response did".into())
+        })?;
+        let response: WireResponse = serde_json::from_value(response)
+            .map_err(|err| ChatError::BadResponse(format!("not a response: {err}")))?;
+        response_from(response, requested_model)
+    }
 }
 
 /// Whether OpenAI refused the request's `reasoning.summary`: a 400 that names it as the
@@ -139,8 +234,13 @@ fn request_body(
         "input": input,
         // Nothing kept at OpenAI; reasoning comes back encrypted instead (see the module comment).
         "store": false,
+        "stream": true,
         "max_output_tokens": options.output_limit(),
     });
+    // Caching is automatic; the key routes a conversation's calls to where its prefix is cached.
+    if let Some(id) = options.conversation {
+        body["prompt_cache_key"] = conversation_key(id).into();
+    }
     if !instructions.is_empty() {
         body["instructions"] = instructions.join("\n\n").into();
     }
@@ -273,11 +373,16 @@ struct WireSummary {
 }
 
 fn parse_response(body: &[u8], requested_model: &str) -> Result<Completion, ChatError> {
+    let response: WireResponse = serde_json::from_slice(body)
+        .map_err(|err| ChatError::BadResponse(format!("not a response: {err}")))?;
+    response_from(response, requested_model)
+}
+
+fn response_from(response: WireResponse, requested_model: &str) -> Result<Completion, ChatError> {
     let bad = |what: String| ChatError::BadResponse(what);
-    let response: WireResponse =
-        serde_json::from_slice(body).map_err(|err| bad(format!("not a response: {err}")))?;
-    if response.error.is_some() {
-        return Err(ChatError::Unavailable(error_message(body)));
+    if let Some(error) = &response.error {
+        let message = error["message"].as_str().unwrap_or("no message");
+        return Err(ChatError::Unavailable(truncate_chars(message)));
     }
     if response.status.as_deref() == Some("failed") {
         return Err(ChatError::Unavailable(
@@ -365,7 +470,7 @@ mod tests {
 
     use super::*;
     use crate::chat_completions::fake::{FakeEndpoint, Reply};
-    use crate::chat_completions::{ApiKey, Effort, http_client};
+    use crate::chat_completions::{ApiKey, Effort, http_client, ignore_delta};
     use crate::secret::Secret;
 
     const KEY_VAR: &str = "OPENAI_API_KEY";
@@ -387,15 +492,24 @@ mod tests {
         messages: &[Message],
         tools: &[ToolSpec],
     ) -> Result<Completion, ChatError> {
-        complete(
-            &http_client(),
-            &endpoint(fake),
-            "gpt-x",
+        streamed(fake, options, messages, tools, &ignore_delta).await
+    }
+
+    async fn streamed(
+        fake: &FakeEndpoint,
+        options: CallOptions,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        on_delta: OnDelta<'_>,
+    ) -> Result<Completion, ChatError> {
+        let call = Call {
+            model: "gpt-x",
             options,
             messages,
             tools,
-        )
-        .await
+            on_delta,
+        };
+        complete(&http_client(), &endpoint(fake), &call).await
     }
 
     async fn call(fake: &FakeEndpoint, messages: &[Message]) -> Result<Completion, ChatError> {
@@ -407,6 +521,7 @@ mod tests {
         CallOptions {
             effort: Some(effort),
             max_output_tokens: None,
+            conversation: None,
         }
     }
 
@@ -512,6 +627,7 @@ mod tests {
         let options = CallOptions {
             effort: Some(Effort::Low),
             max_output_tokens: Some(16_384),
+            conversation: Some(7),
         };
         call_with(&fake, options, &history, &tools).await.unwrap();
 
@@ -526,7 +642,9 @@ mod tests {
             json!({
                 "model": "gpt-x",
                 "store": false,
+                "stream": true,
                 "max_output_tokens": 16_384,
+                "prompt_cache_key": "director-session-7",
                 "instructions": "be brief",
                 "reasoning": { "summary": "auto", "effort": "low" },
                 "input": [
@@ -819,5 +937,107 @@ mod tests {
             let err = call(&fake, &[user("hi")]).await.unwrap_err();
             assert!(matches!(err, ChatError::BadResponse(_)), "{err:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_streamed_response_shows_summaries_and_text_as_they_come_and_keeps_the_last_events() {
+        let mut thought = reasoning("rs_1");
+        thought["summary"] = json!([
+            { "type": "summary_text", "text": "Plan it." },
+            { "type": "summary_text", "text": "Then act." },
+        ]);
+        let output = json!([
+            thought,
+            message("msg_1", "Done.", "final_answer"),
+            function_call("fc_1", "call_1", "{}")
+        ]);
+        let event = |kind: &str, fields: Value| {
+            let mut event = fields;
+            event["type"] = kind.into();
+            event
+        };
+        let summary = |index: u64, delta: &str| {
+            event(
+                "response.reasoning_summary_text.delta",
+                json!({ "item_id": "rs_1", "output_index": 0, "summary_index": index, "delta": delta }),
+            )
+        };
+        let text = |delta: &str| {
+            event(
+                "response.output_text.delta",
+                json!({ "item_id": "msg_1", "output_index": 1, "content_index": 0, "delta": delta }),
+            )
+        };
+        let stream = Reply::sse(&[
+            event(
+                "response.created",
+                json!({ "response": response("in_progress", json!([]), None) }),
+            ),
+            event(
+                "response.output_item.added",
+                json!({ "output_index": 0, "item": reasoning("rs_1") }),
+            ),
+            summary(0, "Plan "),
+            summary(0, "it."),
+            summary(1, "Then act."),
+            text("Do"),
+            text("ne."),
+            event(
+                "response.function_call_arguments.delta",
+                json!({ "item_id": "fc_1", "output_index": 2, "delta": "{}" }),
+            ),
+            event(
+                "response.completed",
+                json!({ "response": response("completed", output.clone(), None) }),
+            ),
+        ]);
+        let fake = FakeEndpoint::start(vec![stream, reply(output)]).await;
+        let deltas = std::sync::Mutex::new(Vec::new());
+        let on_delta = |delta: Delta<'_>| deltas.lock().unwrap().push(format!("{delta:?}"));
+        let streamed = streamed(&fake, CallOptions::default(), &[user("hi")], &[], &on_delta)
+            .await
+            .unwrap();
+        let in_one_piece = call(&fake, &[user("hi")]).await.unwrap();
+
+        assert_eq!(streamed, in_one_piece);
+        assert_eq!(streamed.thinking.as_deref(), Some("Plan it.\n\nThen act."));
+        assert_eq!(
+            deltas.into_inner().unwrap(),
+            [
+                r#"Thinking("Plan ")"#,
+                r#"Thinking("it.")"#,
+                r#"Thinking("\n\n")"#,
+                r#"Thinking("Then act.")"#,
+                r#"Text("Do")"#,
+                r#"Text("ne.")"#,
+            ]
+        );
+        assert_eq!(fake.seen()[0].body["stream"], true);
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_errors_or_ends_early_is_no_reply() {
+        let fake = FakeEndpoint::start(vec![
+            Reply::sse(&[
+                json!({ "type": "response.output_text.delta", "output_index": 0, "delta": "Hal" }),
+                json!({ "type": "error", "code": "server_error", "message": "The server had an error" }),
+            ]),
+            Reply::sse(&[json!({ "type": "response.output_text.delta", "output_index": 0, "delta": "Hal" })]),
+            Reply::sse(&[json!({ "type": "response.failed", "response": {
+                "status": "failed", "error": { "code": "server_error", "message": "It broke" }, "output": [] } })]),
+        ])
+        .await;
+        assert_eq!(
+            call(&fake, &[user("hi")]).await.unwrap_err(),
+            ChatError::Unavailable("The server had an error".into())
+        );
+        assert_eq!(
+            call(&fake, &[user("hi")]).await.unwrap_err(),
+            ChatError::BadResponse("the stream ended before the response did".into())
+        );
+        assert_eq!(
+            call(&fake, &[user("hi")]).await.unwrap_err(),
+            ChatError::Unavailable("It broke".into())
+        );
     }
 }

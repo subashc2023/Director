@@ -18,7 +18,7 @@
 //! that is someone else's is `NotFound`, the same as a missing one.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -27,13 +27,16 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use ts_rs::TS;
 
 use crate::auth::UserId;
-use crate::chat_completions::{CallOptions, FinishReason, Message, ToolCall, ToolSpec, tools_json};
+use crate::chat_completions::{
+    Call, CallOptions, Delta, FinishReason, Message, ToolCall, ToolSpec, tools_json,
+};
 use crate::chat_store::{self, ChatEntry, HISTORY_CHAR_BUDGET};
 use crate::db::Db;
 use crate::http::{ApiError, ApiErrorBody};
@@ -59,6 +62,82 @@ const MAX_RUNNING_TURNS: usize = 4;
 pub const MAX_USER_CHARS: usize = 20_000;
 /// How long `shutdown` lets running turns reach their next checkpoint before aborting them.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+/// How long `/live` waits for something new before answering with nothing: under the web
+/// client's own 10-second request timeout.
+const LIVE_WAIT: Duration = Duration::from_secs(8);
+/// Once something new arrives, how long `/live` lets more gather before it answers, so a fast
+/// model's tokens go out a few to a request rather than one each.
+const LIVE_BATCH: Duration = Duration::from_millis(40);
+
+/// Numbers each model call, so a client's offsets into one call's text are never applied to
+/// another's, in this session or the next turn.
+static NEXT_CALL: AtomicU64 = AtomicU64::new(1);
+
+/// The model call a turn has in flight, as far as it has streamed in: what `/live` serves. The
+/// turn writes it; each `/live` request reads it.
+#[derive(Clone, Debug, Default)]
+struct Live {
+    /// From `NEXT_CALL`; 0 before the turn's first call.
+    call: u64,
+    thinking: String,
+    text: String,
+    /// The reply's entry, once it is stored.
+    entry: Option<i64>,
+}
+
+impl Live {
+    /// Whether this is more than a client with `have` holds, or doesn't fit what it holds.
+    fn is_news_for(&self, have: &LiveQuery) -> bool {
+        self.call != have.call
+            || self.thinking.len() != have.thinking
+            || self.text.len() != have.text
+            || (self.entry.is_some() && !have.stored)
+    }
+
+    /// What a client with `have` is missing. Offsets that don't fit this call (another call's, or
+    /// not where a character starts) get everything, marked `reset`.
+    fn update_for(&self, have: &LiveQuery, running: bool) -> LiveUpdate {
+        let reset = have.call != self.call
+            || !self.thinking.is_char_boundary(have.thinking)
+            || !self.text.is_char_boundary(have.text);
+        let (thinking, text) = if reset {
+            (0, 0)
+        } else {
+            (have.thinking, have.text)
+        };
+        LiveUpdate {
+            running,
+            call: self.call,
+            reset,
+            thinking: self.thinking[thinking..].to_owned(),
+            text: self.text[text..].to_owned(),
+            thinking_end: self.thinking.len(),
+            text_end: self.text.len(),
+            entry: self.entry,
+        }
+    }
+}
+
+/// The call in flight, as `/live` answers.
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct LiveUpdate {
+    /// The session's turn is still running. Once false, everything it did is in the entries and
+    /// there is nothing more to wait for.
+    pub running: bool,
+    /// The call in flight, or the turn's last one; 0 before its first. Echo it back.
+    pub call: u64,
+    /// `thinking` and `text` are the call's whole, not a continuation of what the client has.
+    pub reset: bool,
+    /// What's new of the call's thinking and text.
+    pub thinking: String,
+    pub text: String,
+    /// Where they now end, as offsets to echo back (bytes; opaque to the client).
+    pub thinking_end: usize,
+    pub text_end: usize,
+    /// The call's reply entry, once stored: the client reads the entries and drops the live text.
+    pub entry: Option<i64>,
+}
 
 /// The Director's standing instructions, before the tool list. Today's date follows the rules.
 const SYSTEM_PROMPT_INTRO: &str = "\
@@ -153,6 +232,8 @@ enum TurnState {
     Running {
         task: JoinHandle<()>,
         stop: Arc<AtomicBool>,
+        /// The turn's call in flight; the turn holds the sender.
+        live: watch::Receiver<Live>,
     },
 }
 
@@ -369,6 +450,7 @@ impl Chat {
         let options = CallOptions {
             effort: input.effort,
             max_output_tokens: input.max_output_tokens,
+            conversation: None,
         };
         let (mut session, entry) = self
             .db
@@ -612,11 +694,43 @@ impl Chat {
     }
 
     fn stop_turn(&self, id: i64) {
-        if let Some(TurnState::Running { task, stop }) = self.lock().sessions.get(&id)
+        if let Some(TurnState::Running { task, stop, .. }) = self.lock().sessions.get(&id)
             && !task.is_finished()
         {
             stop.store(true, Ordering::SeqCst);
         }
+    }
+
+    /// What a client with `have` is missing of the session's call in flight (see `live`).
+    async fn live_update(
+        &self,
+        user: UserId,
+        id: i64,
+        have: LiveQuery,
+    ) -> Result<LiveUpdate, SessionError> {
+        self.owned(user, id).await?;
+        let receiver = match self.lock().sessions.get(&id) {
+            Some(TurnState::Running { task, live, .. }) if !task.is_finished() => {
+                Some(live.clone())
+            }
+            _ => None,
+        };
+        let Some(mut live) = receiver else {
+            return Ok(Live::default().update_for(&have, false));
+        };
+        let deadline = Instant::now() + LIVE_WAIT;
+        let mut running = true;
+        if !live.borrow_and_update().is_news_for(&have) {
+            match tokio::time::timeout_at(deadline, live.changed()).await {
+                Ok(Ok(())) => tokio::time::sleep(LIVE_BATCH).await,
+                // The turn dropped its sender: it has ended, its entries all stored.
+                Ok(Err(_)) => running = false,
+                // Nothing new in the time: answer so, and the client asks again.
+                Err(_) => {}
+            }
+        }
+        let update = live.borrow().update_for(&have, running);
+        Ok(update)
     }
 
     /// What the session's next model call would carry and what its calls have cost so far.
@@ -691,15 +805,19 @@ impl Chat {
         // Spawning and recording the task happen under one lock hold, with no await between.
         let mut turns = self.lock();
         let stop = Arc::new(AtomicBool::new(false));
+        let (sender, live) = watch::channel(Live::default());
         let task = tokio::spawn(run_turn(
             self.db.clone(),
             Arc::clone(&self.inference),
             Arc::clone(&self.openrouter),
             id,
             Arc::clone(&stop),
+            sender,
             approved,
         ));
-        turns.sessions.insert(id, TurnState::Running { task, stop });
+        turns
+            .sessions
+            .insert(id, TurnState::Running { task, stop, live });
         reservation.held = None;
     }
 
@@ -710,7 +828,7 @@ impl Chat {
         let running = std::mem::take(&mut self.lock().sessions);
         let mut tasks = Vec::new();
         for (_, turn) in running {
-            if let TurnState::Running { task, stop } = turn {
+            if let TurnState::Running { task, stop, .. } = turn {
                 stop.store(true, Ordering::SeqCst);
                 tasks.push(task);
             }
@@ -803,6 +921,7 @@ async fn run_turn(
     openrouter: Arc<OpenRouter>,
     session: i64,
     stop: Arc<AtomicBool>,
+    live: watch::Sender<Live>,
     approved: Option<String>,
 ) {
     let mut stats = TurnStats {
@@ -816,6 +935,7 @@ async fn run_turn(
         &inference,
         &openrouter,
         &stop,
+        &live,
         approved.as_deref(),
         &mut stats,
     )
@@ -849,6 +969,7 @@ async fn drive_turn(
     inference: &Inference,
     openrouter: &OpenRouter,
     stop: &AtomicBool,
+    live: &watch::Sender<Live>,
     approved: Option<&str>,
     stats: &mut TurnStats,
 ) -> rusqlite::Result<()> {
@@ -881,16 +1002,27 @@ async fn drive_turn(
         let specs = tools::offered_specs(&settings.tools.hidden_toolsets);
         let mut messages = vec![Message::System(system_prompt(&date, &specs))];
         messages.extend(history);
-        let reply = match inference
-            .complete(
-                provider,
-                &settings.model,
-                settings.options,
-                &messages,
-                &specs,
-            )
-            .await
-        {
+        live.send_replace(Live {
+            call: NEXT_CALL.fetch_add(1, Ordering::Relaxed),
+            ..Live::default()
+        });
+        let on_delta = |delta: Delta<'_>| {
+            live.send_modify(|live| match delta {
+                Delta::Thinking(more) => live.thinking.push_str(more),
+                Delta::Text(more) => live.text.push_str(more),
+            });
+        };
+        let call = Call {
+            model: &settings.model,
+            options: CallOptions {
+                conversation: Some(session),
+                ..settings.options
+            },
+            messages: &messages,
+            tools: &specs,
+            on_delta: &on_delta,
+        };
+        let reply = match inference.complete(provider, &call).await {
             Ok(reply) => reply,
             Err(err) => {
                 tracing::warn!(session, error = %err, "model call failed");
@@ -907,8 +1039,10 @@ async fn drive_turn(
             None => stats.unpriced_calls += 1,
         }
         let stored = reply.clone();
-        db.call(move |conn| chat_store::insert_assistant(conn, session, provider.id, &stored))
+        let entry = db
+            .call(move |conn| chat_store::insert_assistant(conn, session, provider.id, &stored))
             .await?;
+        live.send_modify(|live| live.entry = Some(entry));
 
         if reply.finish_reason == FinishReason::Length {
             notice(
@@ -1089,7 +1223,34 @@ pub fn routes() -> Router<Arc<Chat>> {
         .route("/sessions/{id}/decision", post(decide))
         .route("/sessions/{id}/stop", post(stop))
         .route("/sessions/{id}/context", get(context))
+        .route("/sessions/{id}/live", get(live))
         .route("/tools", get(list_tools))
+}
+
+/// What a client already has of the call in flight: the `call` and offsets the last answer gave
+/// (all 0 at first), and whether that answer named the call's stored entry.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LiveQuery {
+    #[serde(default)]
+    call: u64,
+    #[serde(default)]
+    thinking: usize,
+    #[serde(default)]
+    text: usize,
+    #[serde(default)]
+    stored: bool,
+}
+
+/// The model call in flight as it streams in. Answers as soon as there is more than the client
+/// has, or when the turn ends, or after `LIVE_WAIT` with nothing new: a long poll.
+async fn live(
+    State(chat): State<Arc<Chat>>,
+    Extension(user): Extension<UserId>,
+    Path(id): Path<i64>,
+    Query(have): Query<LiveQuery>,
+) -> Result<Json<LiveUpdate>, SessionError> {
+    Ok(Json(chat.live_update(user, id, have).await?))
 }
 
 async fn list(
@@ -2286,6 +2447,105 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_reply_shows_live_as_it_streams_then_names_its_stored_entry() {
+        use crate::chat_completions::fake::{Part, sse_bytes};
+        let chunk = |delta: Value, finish: Option<&str>| json!({ "model": "vendor/model", "choices": [{ "index": 0, "delta": delta, "finish_reason": finish }] });
+        let halfway = Arc::new(Notify::new());
+        let reply = Reply::stream(vec![
+            Part::Bytes(sse_bytes(&[
+                chunk(json!({ "reasoning": "Greet é." }), None),
+                chunk(json!({ "content": "Hel" }), None),
+            ])),
+            Part::Wait(Arc::clone(&halfway)),
+            Part::Bytes(sse_bytes(&[
+                chunk(json!({ "content": "lo!" }), None),
+                json!({ "model": "vendor/model", "usage": { "prompt_tokens": 5, "completion_tokens": 2, "cost": 0.000_001 },
+                        "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }] }),
+                json!("[DONE]"),
+            ])),
+        ]);
+        let h = harness(vec![reply]).await;
+        let app = app(&h);
+        let live = |query: String| {
+            let app = app.clone();
+            async move {
+                let (status, update) = call(
+                    &app,
+                    Method::GET,
+                    &format!("/sessions/{SESSION}/live?{query}"),
+                    None,
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK);
+                update
+            }
+        };
+        // No turn: nothing to wait for.
+        let idle = live(String::new()).await;
+        assert_eq!(
+            (idle["running"].clone(), idle["call"].clone()),
+            (json!(false), json!(0))
+        );
+
+        h.chat
+            .send(h.user, SESSION, "hi".into(), None)
+            .await
+            .unwrap();
+        // The first answer holds what has streamed so far: everything, as the client has nothing.
+        let mut first = live(String::new()).await;
+        while first["text"] != "Hel" {
+            first = live(String::new()).await;
+        }
+        assert_eq!(first["running"], true);
+        assert_eq!(first["reset"], true);
+        assert_eq!(first["thinking"], "Greet é.");
+        assert_eq!(first["entry"], Value::Null);
+        let call_id = first["call"].as_u64().unwrap();
+        assert!(call_id > 0);
+        let at = |update: &Value| {
+            format!(
+                "call={}&thinking={}&text={}",
+                update["call"], update["thinking_end"], update["text_end"]
+            )
+        };
+        // Thinking is counted in bytes: "é" is two.
+        assert_eq!(
+            (first["thinking_end"].as_u64(), first["text_end"].as_u64()),
+            (Some(9), Some(3))
+        );
+
+        // Asked again with those offsets, it waits for more; the rest is released meanwhile.
+        let waiting = tokio::spawn(live(at(&first)));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiting.is_finished(), "nothing new yet, so it waits");
+        halfway.notify_one();
+        let mut next = waiting.await.unwrap();
+        let mut text = first["text"].as_str().unwrap().to_owned();
+        while next["entry"].is_null() && next["running"] == true {
+            assert_eq!(next["reset"], false);
+            text.push_str(next["text"].as_str().unwrap());
+            next = live(at(&next)).await;
+        }
+        text.push_str(next["text"].as_str().unwrap());
+        assert_eq!(text, "Hello!");
+        assert_eq!(next["call"].as_u64(), Some(call_id));
+
+        h.chat.wait_for_turn(SESSION).await;
+        let entries = h.transcript().await;
+        let ChatEntry::Assistant { id, text, .. } = &entries[1] else {
+            panic!("{entries:?}")
+        };
+        assert_eq!(text.as_deref(), Some("Hello!"));
+        if next["running"] == true {
+            assert_eq!(next["entry"].as_i64(), Some(*id));
+        }
+        // Offsets that don't fit (another call's) get the call whole; once the turn is over,
+        // there is nothing left to wait for.
+        let after = live(format!("call={call_id}&thinking=999&text=1&stored=true")).await;
+        assert_eq!(after["running"], false);
+    }
+
+    #[tokio::test]
     async fn another_users_session_is_404_everywhere_and_nothing_happens() {
         let h = harness(vec![text_reply("never sent")]).await;
         let bob =
@@ -2305,6 +2565,7 @@ mod tests {
             ),
             (Method::POST, format!("{uri}/stop"), Some(json!({}))),
             (Method::GET, format!("{uri}/context"), None),
+            (Method::GET, format!("{uri}/live"), None),
             // A session that doesn't exist at all answers the same way.
             (Method::GET, "/sessions/999".to_owned(), None),
         ] {
@@ -2716,7 +2977,17 @@ mod tests {
         let sent: Vec<Option<Value>> = (0..3)
             .map(|n| seen[n].body.get("reasoning").cloned())
             .collect();
-        assert_eq!(sent, [None, Some(json!({ "effort": "high" })), None]);
+        // At the default, OpenRouter is asked to think at the model's own level.
+        let default = Some(json!({ "enabled": true }));
+        assert_eq!(
+            sent,
+            [default.clone(), Some(json!({ "effort": "high" })), default]
+        );
+        // Each call names its conversation, so OpenRouter keeps it where it is cached.
+        assert!(
+            seen.iter()
+                .all(|seen| seen.body["session_id"] == format!("director-session-{SESSION}"))
+        );
     }
 
     #[tokio::test]
