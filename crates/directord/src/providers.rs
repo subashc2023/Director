@@ -1,7 +1,5 @@
 //! The model providers Director can call, and the API for their keys. A small static registry:
-//! a provider is where a session's model calls go and whose key pays for them. A provider that
-//! `routes` forwards calls to other providers (OpenRouter), so a session can say which one serves
-//! its model: that is the `Route`.
+//! a provider is where a session's model calls go and whose key pays for them.
 //!
 //! Keys are held by `keys::Keys`; this module only names the slots and checks what comes in.
 
@@ -12,7 +10,6 @@ use axum::http::StatusCode;
 use axum::routing::{get, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 use ts_rs::TS;
 
 use crate::http::ApiError;
@@ -23,14 +20,10 @@ use crate::openrouter;
 pub const DEFAULT_PROVIDER: &str = "openrouter";
 /// Longest API key accepted, in characters.
 const KEY_MAX_CHARS: usize = 1_000;
-/// Longest pinned-provider tag accepted, in characters.
-const TAG_MAX_CHARS: usize = 100;
 
 pub struct ProviderDef {
     pub id: &'static str,
     pub label: &'static str,
-    /// Forwards calls to other providers; sessions can pick a route.
-    pub routes: bool,
     /// The API root: model calls go to `{base_url}/chat/completions`.
     pub base_url: &'static str,
     pub keys: &'static [KeyDef],
@@ -46,7 +39,6 @@ pub struct KeyDef {
 const REGISTRY: &[ProviderDef] = &[ProviderDef {
     id: DEFAULT_PROVIDER,
     label: "OpenRouter",
-    routes: true,
     base_url: openrouter::BASE_URL,
     keys: &[
         KeyDef {
@@ -101,8 +93,6 @@ pub fn missing_key_message(name: &str) -> String {
 pub struct ProviderInfo {
     pub id: String,
     pub label: String,
-    /// Forwards calls to other providers; sessions can pick a route.
-    pub routes: bool,
     pub keys: Vec<KeyInfo>,
 }
 
@@ -138,93 +128,18 @@ pub enum KeySource {
     Unreadable,
 }
 
-/// Which provider serves a model, for a provider that routes.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
-#[ts(export)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Route {
-    /// The provider's own default.
-    Auto,
-    /// The provider picks among the model's upstreams by this.
-    Sort { by: RouteSort },
-    /// One upstream, by its endpoint `tag`, with no fallback: if it fails, the call fails.
-    Provider { tag: String },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export)]
-#[serde(rename_all = "snake_case")]
-pub enum RouteSort {
-    Price,
-    Throughput,
-    Latency,
-}
-
-impl RouteSort {
-    fn as_str(self) -> &'static str {
-        match self {
-            RouteSort::Price => "price",
-            RouteSort::Throughput => "throughput",
-            RouteSort::Latency => "latency",
-        }
-    }
-}
-
-impl Route {
-    /// The `provider` object of an OpenRouter chat-completions request, or `None` when the
-    /// request carries none (auto). Field names and values are from OpenRouter's provider-routing
-    /// docs, https://openrouter.ai/docs/features/provider-routing: `sort` is `"price"`,
-    /// `"throughput"` or `"latency"`; `order` lists endpoint tags to try in order, and
-    /// `allow_fallbacks: false` keeps it to those.
-    pub fn openrouter_preferences(&self) -> Option<Value> {
-        match self {
-            Route::Auto => None,
-            Route::Sort { by } => Some(json!({ "sort": by.as_str() })),
-            Route::Provider { tag } => Some(json!({ "order": [tag], "allow_fallbacks": false })),
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------------------------
 // Checks
 // ---------------------------------------------------------------------------------------------
 
-/// Whether a session may use `provider` with `route`; the error is a message for the client.
-pub fn check_session(provider: &str, route: &Route) -> Result<(), String> {
-    let Some(def) = find(provider) else {
-        return Err(format!(
+/// The provider a session asks for, if it exists; the error is a message for the client.
+pub fn check_provider(provider: &str) -> Result<&'static ProviderDef, String> {
+    find(provider).ok_or_else(|| {
+        format!(
             "unknown provider {:?}",
             provider.chars().take(60).collect::<String>()
-        ));
-    };
-    if *route != Route::Auto && !def.routes {
-        return Err(format!("{} has no routes; use auto", def.label));
-    }
-    if let Route::Provider { tag } = route {
-        check_tag(tag)?;
-    }
-    Ok(())
-}
-
-/// An endpoint tag as OpenRouter writes them: `provider[/variant[/region]]`, like `deepinfra/fp8`
-/// or `azure/global`. Parts are letters, digits, `.`, `_` and `-`, and not `.` or `..`.
-fn check_tag(tag: &str) -> Result<(), String> {
-    let part_ok = |part: &str| {
-        !part.is_empty()
-            && part != "."
-            && part != ".."
-            && part
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    };
-    if tag.chars().count() <= TAG_MAX_CHARS && tag.split('/').all(part_ok) {
-        Ok(())
-    } else {
-        Err(format!(
-            "a pinned provider is an endpoint tag such as deepinfra/fp8: letters, digits, . _ - \
-             and / between parts, at most {TAG_MAX_CHARS} characters"
-        ))
-    }
+        )
+    })
 }
 
 /// The key to store: `raw` without surrounding whitespace. The error never repeats the key.
@@ -280,7 +195,6 @@ async fn list(State(keys): State<Arc<Keys>>) -> Json<Vec<ProviderInfo>> {
             .map(|provider| ProviderInfo {
                 id: provider.id.to_owned(),
                 label: provider.label.to_owned(),
-                routes: provider.routes,
                 keys: provider
                     .keys
                     .iter()
@@ -333,69 +247,13 @@ mod tests {
     }
 
     #[test]
-    fn routes_check_against_the_provider() {
-        let pinned = Route::Provider {
-            tag: "deepinfra/fp8".into(),
-        };
-        assert!(check_session("openrouter", &Route::Auto).is_ok());
-        assert!(check_session("openrouter", &pinned).is_ok());
+    fn only_registered_providers_pass() {
+        assert_eq!(check_provider("openrouter").unwrap().label, "OpenRouter");
         assert!(
-            check_session(
-                "openrouter",
-                &Route::Sort {
-                    by: RouteSort::Price
-                }
-            )
-            .is_ok()
-        );
-        assert!(
-            check_session("nope", &Route::Auto)
+            check_provider("nope")
+                .map(|provider| provider.id)
                 .unwrap_err()
                 .contains("unknown provider")
-        );
-        let too_long = "a".repeat(101);
-        for tag in [
-            "",
-            "/a",
-            "a//b",
-            "a b",
-            "a/b/",
-            "x?y",
-            "a/../b",
-            ".",
-            too_long.as_str(),
-        ] {
-            assert!(
-                check_session("openrouter", &Route::Provider { tag: tag.into() }).is_err(),
-                "{tag:?}"
-            );
-        }
-        for tag in ["claude-on-aws", "azure/global", "baseten/fp4/us", "a.b_c-1"] {
-            assert!(
-                check_session("openrouter", &Route::Provider { tag: tag.into() }).is_ok(),
-                "{tag:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn routes_serialize_as_the_api_documents() {
-        let json = |route: &Route| serde_json::to_value(route).unwrap();
-        assert_eq!(json(&Route::Auto), json!({ "kind": "auto" }));
-        assert_eq!(
-            json(&Route::Sort {
-                by: RouteSort::Throughput
-            }),
-            json!({ "kind": "sort", "by": "throughput" })
-        );
-        assert_eq!(
-            json(&Route::Provider { tag: "a/b".into() }),
-            json!({ "kind": "provider", "tag": "a/b" })
-        );
-        // The shape the database default (migration 6) stores.
-        assert_eq!(
-            serde_json::from_str::<Route>(r#"{"kind":"auto"}"#).unwrap(),
-            Route::Auto
         );
     }
 

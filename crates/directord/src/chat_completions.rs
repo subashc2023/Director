@@ -16,7 +16,7 @@ use ts_rs::TS;
 use crate::keys::Keys;
 use crate::money::UsdNanos;
 use crate::openrouter::INFERENCE_KEY_VAR;
-use crate::providers::{self, Route};
+use crate::providers;
 
 /// Upper bound on the tokens one call may generate.
 pub const MAX_COMPLETION_TOKENS: u32 = 8_192;
@@ -254,11 +254,10 @@ impl ChatCompletions {
 
     /// Sends the conversation to `model` and returns its reply. One attempt, no retries: a retry
     /// could be billed twice, and the caller decides what a failure means. No `tools` field is
-    /// sent when `tools` is empty, and no `provider` field when `route` is auto.
+    /// sent when `tools` is empty.
     pub async fn complete(
         &self,
         model: &str,
-        route: &Route,
         messages: &[Message],
         tools: &[ToolSpec],
     ) -> Result<Completion, ChatError> {
@@ -273,9 +272,6 @@ impl ChatCompletions {
         });
         if !tools.is_empty() {
             body["tools"] = tools_json(tools).into();
-        }
-        if let Some(preferences) = route.openrouter_preferences() {
-            body["provider"] = preferences;
         }
 
         let mut auth =
@@ -666,7 +662,6 @@ pub mod fake {
 mod tests {
     use super::fake::{FakeEndpoint, Reply};
     use super::*;
-    use crate::providers::RouteSort;
 
     fn client(fake: &FakeEndpoint) -> ChatCompletions {
         ChatCompletions::new(
@@ -721,7 +716,7 @@ mod tests {
             parameters: json!({ "type": "object", "properties": {} }),
         }];
         client(&fake)
-            .complete("vendor/model", &Route::Auto, &history, &tools)
+            .complete("vendor/model", &history, &tools)
             .await
             .unwrap();
 
@@ -767,14 +762,8 @@ mod tests {
         ])
         .await;
         let client = client(&fake);
-        client
-            .complete("a/one", &Route::Auto, &user("x"), &[])
-            .await
-            .unwrap();
-        client
-            .complete("b/two", &Route::Auto, &user("x"), &[])
-            .await
-            .unwrap();
+        client.complete("a/one", &user("x"), &[]).await.unwrap();
+        client.complete("b/two", &user("x"), &[]).await.unwrap();
 
         let models: Vec<String> = fake
             .seen()
@@ -813,7 +802,7 @@ mod tests {
         )])
         .await;
         let got = client(&fake)
-            .complete("vendor/model", &Route::Auto, &user("hi"), &[])
+            .complete("vendor/model", &user("hi"), &[])
             .await
             .unwrap();
         assert_eq!(got.text.as_deref(), Some("Hello"));
@@ -843,7 +832,7 @@ mod tests {
         }))])
         .await;
         let got = client(&fake)
-            .complete("vendor/model", &Route::Auto, &user("hi"), &[])
+            .complete("vendor/model", &user("hi"), &[])
             .await
             .unwrap();
         assert_eq!(got.text, None);
@@ -873,7 +862,7 @@ mod tests {
         ])
         .await;
         let first = client(&fake)
-            .complete("vendor/model", &Route::Auto, &user("x"), &[])
+            .complete("vendor/model", &user("x"), &[])
             .await
             .unwrap();
         // No `model` in the reply: the requested one stands in.
@@ -882,7 +871,7 @@ mod tests {
             (None, None, "vendor/model")
         );
         let second = client(&fake)
-            .complete("vendor/model", &Route::Auto, &user("x"), &[])
+            .complete("vendor/model", &user("x"), &[])
             .await
             .unwrap();
         assert_eq!(second.cost, None);
@@ -914,7 +903,7 @@ mod tests {
         let mut got = Vec::new();
         for _ in 0..4 {
             let c = client(&fake)
-                .complete("vendor/model", &Route::Auto, &user("x"), &[])
+                .complete("vendor/model", &user("x"), &[])
                 .await
                 .unwrap();
             got.push((c.cached_tokens, c.cache_write_tokens));
@@ -962,7 +951,7 @@ mod tests {
         for _ in 0..3 {
             costs.push(
                 client
-                    .complete("vendor/model", &Route::Auto, &user("x"), &[])
+                    .complete("vendor/model", &user("x"), &[])
                     .await
                     .unwrap()
                     .cost,
@@ -995,7 +984,7 @@ mod tests {
         for _ in 0..6 {
             errors.push(
                 client
-                    .complete("vendor/model", &Route::Auto, &user("x"), &[])
+                    .complete("vendor/model", &user("x"), &[])
                     .await
                     .unwrap_err(),
             );
@@ -1036,7 +1025,7 @@ mod tests {
         )])
         .await;
         let ChatError::PaymentRequired(message) = client(&fake)
-            .complete("vendor/model", &Route::Auto, &user("x"), &[])
+            .complete("vendor/model", &user("x"), &[])
             .await
             .unwrap_err()
         else {
@@ -1066,14 +1055,14 @@ mod tests {
         let client = client(&fake);
         assert_eq!(
             client
-                .complete("vendor/model", &Route::Auto, &user("x"), &[])
+                .complete("vendor/model", &user("x"), &[])
                 .await
                 .unwrap_err(),
             ChatError::PaymentRequired("Out of credits".into())
         );
         assert_eq!(
             client
-                .complete("vendor/model", &Route::Auto, &user("x"), &[])
+                .complete("vendor/model", &user("x"), &[])
                 .await
                 .unwrap_err(),
             ChatError::Unavailable("Provider disconnected".into())
@@ -1099,7 +1088,7 @@ mod tests {
         let client = client(&fake);
         for _ in 0..4 {
             let err = client
-                .complete("vendor/model", &Route::Auto, &user("x"), &[])
+                .complete("vendor/model", &user("x"), &[])
                 .await
                 .unwrap_err();
             assert!(matches!(err, ChatError::BadResponse(_)), "{err:?}");
@@ -1110,7 +1099,7 @@ mod tests {
     async fn an_oversized_body_is_a_bad_response() {
         let fake = FakeEndpoint::start(vec![Reply::raw(200, vec![b' '; MAX_BODY_BYTES + 1])]).await;
         let err = client(&fake)
-            .complete("vendor/model", &Route::Auto, &user("x"), &[])
+            .complete("vendor/model", &user("x"), &[])
             .await
             .unwrap_err();
         assert!(matches!(err, ChatError::BadResponse(_)), "{err:?}");
@@ -1122,7 +1111,7 @@ mod tests {
         let client = ChatCompletions::new(fake.base.clone(), Keys::detached(&[]), "m".into());
         assert_eq!(
             client
-                .complete("vendor/model", &Route::Auto, &user("x"), &[])
+                .complete("vendor/model", &user("x"), &[])
                 .await
                 .unwrap_err(),
             ChatError::NotConfigured
@@ -1146,7 +1135,7 @@ mod tests {
         assert!(!client.has_key());
         assert_eq!(
             client
-                .complete("vendor/model", &Route::Auto, &user("x"), &[])
+                .complete("vendor/model", &user("x"), &[])
                 .await
                 .unwrap_err(),
             ChatError::NotConfigured
@@ -1157,7 +1146,7 @@ mod tests {
             .unwrap();
         assert!(client.has_key());
         client
-            .complete("vendor/model", &Route::Auto, &user("x"), &[])
+            .complete("vendor/model", &user("x"), &[])
             .await
             .unwrap();
         // Removing it takes effect at once too.
@@ -1173,51 +1162,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn each_route_sets_the_provider_object_and_auto_sets_none() {
-        let replies = (0..5)
-            .map(|_| answer(json!({ "role": "assistant", "content": "ok" })))
-            .collect();
-        let fake = FakeEndpoint::start(replies).await;
-        let client = client(&fake);
-        let routes = [
-            Route::Auto,
-            Route::Sort {
-                by: RouteSort::Price,
-            },
-            Route::Sort {
-                by: RouteSort::Throughput,
-            },
-            Route::Sort {
-                by: RouteSort::Latency,
-            },
-            Route::Provider {
-                tag: "deepinfra/fp8".into(),
-            },
-        ];
-        for route in &routes {
-            client
-                .complete("vendor/model", route, &user("x"), &[])
-                .await
-                .unwrap();
-        }
-        let sent: Vec<Option<Value>> = fake
-            .seen()
-            .iter()
-            .map(|seen| seen.body.get("provider").cloned())
-            .collect();
-        assert_eq!(
-            sent,
-            [
-                None,
-                Some(json!({ "sort": "price" })),
-                Some(json!({ "sort": "throughput" })),
-                Some(json!({ "sort": "latency" })),
-                Some(json!({ "order": ["deepinfra/fp8"], "allow_fallbacks": false })),
-            ]
-        );
-    }
-
-    #[tokio::test]
     async fn a_dead_endpoint_is_unavailable() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
@@ -1228,7 +1172,7 @@ mod tests {
             "m".into(),
         );
         let err = client
-            .complete("vendor/model", &Route::Auto, &user("x"), &[])
+            .complete("vendor/model", &user("x"), &[])
             .await
             .unwrap_err();
         assert!(matches!(err, ChatError::Unavailable(_)), "{err:?}");

@@ -1331,7 +1331,6 @@ mod tests {
         let listing = json_of(&body);
         assert_eq!(listing[0]["id"], "openrouter");
         assert_eq!(listing[0]["label"], "OpenRouter");
-        assert_eq!(listing[0]["routes"], true);
         let api = api_key_info(&listing);
         assert_eq!(api["name"], "OPENROUTER_API_KEY");
         assert_eq!(api["source"], "environment");

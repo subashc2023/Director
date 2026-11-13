@@ -203,6 +203,8 @@ const MIGRATIONS: &[&str] = &[
                                WHERE h.value = 'usage'))
     );
     ALTER TABLE chat_sessions DROP COLUMN disabled_tools;",
+    // 8: per-session routes (which upstream OpenRouter uses) are gone; OpenRouter picks.
+    "ALTER TABLE chat_sessions DROP COLUMN route;",
 ];
 
 /// The schema version this build writes: the number of migrations.
@@ -466,7 +468,7 @@ mod tests {
     }
 
     #[test]
-    fn migration_6_gives_version_5_sessions_default_tool_settings_and_route() {
+    fn migration_6_gives_version_5_sessions_default_tool_settings_and_a_provider() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("director.db");
         let conn = Connection::open(&path).unwrap();
@@ -487,10 +489,11 @@ mod tests {
             query::<String>(
                 &db,
                 "SELECT hidden_toolsets || '|' || tool_policies || '|'
-                        || ifnull(awaiting_call_id, 'null') || '|' || provider || '|' || route
+                        || ifnull(awaiting_call_id, 'null') || '|' || provider
                  FROM chat_sessions"
             ),
-            [r#"[]|{}|null|openrouter|{"kind":"auto"}"#]
+            // The route migration 6 also added is dropped by migration 8.
+            [r#"[]|{}|null|openrouter"#]
         );
         assert!(query::<String>(&db, "SELECT name FROM provider_keys").is_empty());
     }
@@ -568,6 +571,38 @@ mod tests {
                 [],
             )
             .unwrap();
+    }
+
+    #[test]
+    fn migration_8_drops_the_route_and_keeps_the_rest_of_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("director.db");
+        let conn = Connection::open(&path).unwrap();
+        for sql in &MIGRATIONS[..7] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 7).unwrap();
+        conn.execute(
+            "INSERT INTO chat_sessions (title, model, route)
+             VALUES ('t', 'a/b', '{\"kind\":\"sort\",\"by\":\"price\"}')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let db = Db::open(&path).unwrap();
+
+        assert!(
+            query::<String>(
+                &db,
+                "SELECT name FROM pragma_table_info('chat_sessions') WHERE name = 'route'"
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            query::<String>(&db, "SELECT title || '|' || provider FROM chat_sessions"),
+            ["t|openrouter"]
+        );
     }
 
     #[test]
