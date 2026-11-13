@@ -3,12 +3,13 @@ import {
   isRouteErrorResponse,
   Links,
   Meta,
-  NavLink,
   Outlet,
   Scripts,
   ScrollRestoration,
 } from "react-router";
 import type { Route } from "./+types/root";
+// Imported for its side effect too: it puts the saved theme on <html> before the first render.
+import "./prefs";
 import "./app.css";
 
 export function Layout({ children }: { children: ReactNode }) {
@@ -31,22 +32,7 @@ export function Layout({ children }: { children: ReactNode }) {
 }
 
 export default function App() {
-  return (
-    <div className="shell">
-      <nav>
-        <strong>Director</strong>
-        <NavLink to="/chat">Chat</NavLink>
-        <NavLink to="/" end>
-          Overview
-        </NavLink>
-        <NavLink to="/projects">Projects</NavLink>
-        <NavLink to="/supply">Supply</NavLink>
-      </nav>
-      <main>
-        <Outlet />
-      </main>
-    </div>
-  );
+  return <Outlet />;
 }
 
 export function HydrateFallback() {

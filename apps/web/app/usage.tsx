@@ -1,21 +1,10 @@
 import { Suspense, type ReactNode } from "react";
-import { Await, isRouteErrorResponse, Link, useRevalidator } from "react-router";
+import { Await, Link, useRevalidator } from "react-router";
 import type { Price } from "./bindings/Price";
 import type { TokenPrices } from "./bindings/TokenPrices";
 import type { UsdNanos } from "./bindings/UsdNanos";
+import type { Settled } from "./load";
 import { formatUsd } from "./money";
-
-/** What one section of a page got: its data, or the message to show in its place. */
-export type Settled<T> = { ok: true; data: T } | { ok: false; error: string };
-
-/** Never rejects, so one failed call can't blank the sections that worked. */
-export async function settle<T>(call: Promise<T>): Promise<Settled<T>> {
-  try {
-    return { ok: true, data: await call };
-  } catch (error) {
-    return { ok: false, error: error instanceof Error ? error.message : String(error) };
-  }
-}
 
 const perMillion = new Intl.NumberFormat("en-US", {
   style: "currency",
@@ -51,7 +40,7 @@ export function priceNote(prices: TokenPrices): string | null {
 export function modelPath(id: string): string | null {
   const parts = id.split("/");
   return parts.length === 2 && parts.every((part) => part !== "")
-    ? `/supply/models/${parts.map(encodeURIComponent).join("/")}`
+    ? `/usage/models/${parts.map(encodeURIComponent).join("/")}`
     : null;
 }
 
@@ -101,27 +90,6 @@ function SectionError({ message }: { message: string }) {
         Retry
       </button>
     </div>
-  );
-}
-
-/** A route's own error screen, so the nav stays when only this page's call failed. */
-export function RouteError({ title, error }: { title: string; error: unknown }) {
-  const { revalidate, state } = useRevalidator();
-  const message = isRouteErrorResponse(error)
-    ? `${error.status} ${error.statusText}`
-    : error instanceof Error
-      ? error.message
-      : String(error);
-  return (
-    <>
-      <h1>{title}</h1>
-      <p role="alert" className="error">
-        {message}
-      </p>
-      <button type="button" onClick={() => void revalidate()} disabled={state !== "idle"}>
-        Retry
-      </button>
-    </>
   );
 }
 

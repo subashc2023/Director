@@ -1,14 +1,11 @@
 import { Link } from "react-router";
 import { api } from "../api";
 import type { ModelEndpoint } from "../bindings/ModelEndpoint";
-import {
-  formatPercent,
-  formatTokens,
-  PriceCell,
-  priceNote,
-  RouteError,
-} from "../supply";
-import type { Route } from "./+types/supply-model";
+import { RouteError } from "../load";
+import { formatPercent, formatTokens, PriceCell, priceNote } from "../usage";
+import type { Route } from "./+types/usage-model";
+
+export const handle = { title: "Usage · Model" };
 
 export async function clientLoader({ params }: Route.ClientLoaderArgs) {
   const id = `${params.author}/${params.slug}`;
@@ -16,15 +13,15 @@ export async function clientLoader({ params }: Route.ClientLoaderArgs) {
   return { id, endpoints: await api<ModelEndpoint[]>(path) };
 }
 
-export default function SupplyModel({ loaderData }: Route.ComponentProps) {
+export default function UsageModel({ loaderData }: Route.ComponentProps) {
   const { id, endpoints } = loaderData;
   const hasPerformance = endpoints.some((e) => e.latency_ms_p50 !== null || e.throughput_tps_p50 !== null);
   return (
     <div className="wide">
-      <h1>{id}</h1>
+      <h2>{id}</h2>
       <p className="muted">
         Providers serving this model. Prices are US dollars per million tokens.{" "}
-        <Link to="/supply/models">Back to models</Link>
+        <Link to="/usage/models">Back to models</Link>
       </p>
       {endpoints.length === 0 ? (
         <p>No provider serves this model right now.</p>

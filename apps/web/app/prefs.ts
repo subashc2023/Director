@@ -1,0 +1,131 @@
+import { useSyncExternalStore } from "react";
+
+/**
+ * Per-device preferences, kept in localStorage: the theme, the chat width, which sidebars are
+ * open and which right-hand tab is showing. Storage can be blocked or hold junk, so every read
+ * and write is guarded and falls back to the defaults.
+ */
+
+export type Theme = "system" | "light" | "dark";
+export const RIGHT_TABS = ["config", "context", "tools"] as const;
+export type RightTab = (typeof RIGHT_TABS)[number];
+
+export interface Prefs {
+  theme: Theme;
+  /** In rem. */
+  chatWidth: number;
+  leftOpen: boolean;
+  rightOpen: boolean;
+  rightTab: RightTab;
+}
+
+export const CHAT_WIDTH = { min: 36, max: 96, step: 4 } as const;
+
+const DEFAULTS: Prefs = {
+  theme: "system",
+  chatWidth: 48,
+  leftOpen: true,
+  rightOpen: false,
+  rightTab: "config",
+};
+
+const STORAGE_KEY = "director.prefs";
+/** Below this the sidebars overlay the page, so they start collapsed. Mirrors app.css. */
+const NARROW = "(max-width: 719.98px)";
+
+export function isNarrow(): boolean {
+  return typeof window !== "undefined" && window.matchMedia(NARROW).matches;
+}
+
+function isTheme(value: unknown): value is Theme {
+  return value === "system" || value === "light" || value === "dark";
+}
+
+function isRightTab(value: unknown): value is RightTab {
+  return RIGHT_TABS.some((tab) => tab === value);
+}
+
+/** Each field of whatever storage held, or its default when absent or of the wrong type. */
+function parse(text: string | null): Prefs {
+  let raw: unknown = null;
+  try {
+    raw = text === null ? null : JSON.parse(text);
+  } catch {
+    // Corrupt JSON: use the defaults.
+  }
+  const stored: Record<string, unknown> = typeof raw === "object" && raw !== null ? { ...raw } : {};
+  const { theme, chatWidth, leftOpen, rightOpen, rightTab } = stored;
+  return {
+    theme: isTheme(theme) ? theme : DEFAULTS.theme,
+    chatWidth:
+      typeof chatWidth === "number" && chatWidth >= CHAT_WIDTH.min && chatWidth <= CHAT_WIDTH.max
+        ? chatWidth
+        : DEFAULTS.chatWidth,
+    leftOpen: typeof leftOpen === "boolean" ? leftOpen : DEFAULTS.leftOpen,
+    rightOpen: typeof rightOpen === "boolean" ? rightOpen : DEFAULTS.rightOpen,
+    rightTab: isRightTab(rightTab) ? rightTab : DEFAULTS.rightTab,
+  };
+}
+
+function readStorage(): string | null {
+  try {
+    return window.localStorage.getItem(STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function writeStorage(prefs: Prefs) {
+  try {
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(prefs));
+  } catch {
+    // Blocked or full: the preference lasts until the page closes.
+  }
+}
+
+/** What storage holds, which the open flags under `current` may override on a narrow screen. */
+let stored: Prefs = typeof window === "undefined" ? DEFAULTS : parse(readStorage());
+let current: Prefs = narrowed(stored);
+const listeners = new Set<() => void>();
+
+function narrowed(prefs: Prefs): Prefs {
+  return isNarrow() ? { ...prefs, leftOpen: false, rightOpen: false } : prefs;
+}
+
+/** Puts the theme and the chat width on <html>, where app.css reads them. */
+function apply(prefs: Prefs) {
+  const root = document.documentElement;
+  if (prefs.theme === "system") root.removeAttribute("data-theme");
+  else root.setAttribute("data-theme", prefs.theme);
+  root.style.setProperty("--chat-width", `${prefs.chatWidth}rem`);
+}
+
+// Runs when the app's first module loads, before React renders, so the right theme is in place
+// for the first paint. (The build's prerender has no document.)
+if (typeof document !== "undefined") apply(current);
+
+export function setPrefs(patch: Partial<Prefs>) {
+  current = { ...current, ...patch };
+  // Opening or closing a sidebar on a narrow screen isn't a choice about the wide layout, so
+  // those two flags keep their stored values there.
+  const { leftOpen, rightOpen } = stored;
+  stored = { ...stored, ...patch };
+  if (isNarrow()) stored = { ...stored, leftOpen, rightOpen };
+  writeStorage(stored);
+  apply(current);
+  for (const listener of listeners) listener();
+}
+
+/** Expands the right sidebar on `tab`. Under 720px the sidebars overlay the page, so the left one closes. */
+export function openRight(tab: RightTab) {
+  setPrefs({ rightOpen: true, rightTab: tab, ...(isNarrow() ? { leftOpen: false } : {}) });
+}
+
+function subscribe(listener: () => void) {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+export function usePrefs(): Prefs {
+  return useSyncExternalStore(subscribe, () => current, () => DEFAULTS);
+}

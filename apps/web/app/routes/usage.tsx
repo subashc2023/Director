@@ -6,14 +6,17 @@ import type { Budget } from "../bindings/Budget";
 import type { ByokKeys } from "../bindings/ByokKeys";
 import type { KeyStatus } from "../bindings/KeyStatus";
 import { formatUsd } from "../money";
-import { formatDateTime, ModelLink, Section, settle } from "../supply";
-import type { Route } from "./+types/supply";
+import { settle } from "../load";
+import { formatDateTime, ModelLink, Section } from "../usage";
+import type { Route } from "./+types/usage";
 
 /**
  * Each section is its own call and shows its own error, e.g. "Set OPENROUTER_MANAGEMENT_KEY and
  * restart directord". The loader returns promises that never reject, so the page renders at
  * once and each section fills in as its call finishes.
  */
+export const handle = { title: "Usage" };
+
 export function clientLoader() {
   return {
     balance: settle(api<Balance>("/openrouter/balance")),
@@ -23,12 +26,11 @@ export function clientLoader() {
   };
 }
 
-export default function Supply({ loaderData }: Route.ComponentProps) {
+export default function Usage({ loaderData }: Route.ComponentProps) {
   return (
     <div className="wide">
-      <h1>Supply</h1>
       <p className="muted">
-        What OpenRouter lets Director spend, read live. <Link to="/supply/models">Models and prices</Link>
+        What OpenRouter lets Director spend, read live. <Link to="/usage/models">Models and prices</Link>
       </p>
 
       <Section title="Balance" result={loaderData.balance}>
