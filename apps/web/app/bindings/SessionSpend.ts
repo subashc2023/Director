@@ -5,4 +5,12 @@ export type SessionSpend = {
 /**
  * Sum of the calls that reported a cost, BYOK charges included.
  */
-total: UsdNanos, model_calls: number, unpriced_calls: number, prompt_tokens: number, completion_tokens: number, };
+total: UsdNanos, model_calls: number, unpriced_calls: number, 
+/**
+ * Total prompt tokens, cached ones included.
+ */
+prompt_tokens: number, completion_tokens: number, 
+/**
+ * Prompt tokens served from the provider's cache; calls that didn't report it count as 0.
+ */
+cached_tokens: number, };

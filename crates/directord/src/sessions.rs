@@ -97,6 +97,33 @@ pub struct SessionContext {
     /// The newest model call's reported tokens, if it reported them.
     pub last_call: Option<CallTokens>,
     pub spend: SessionSpend,
+    /// The session's model calls, newest first, at most `MAX_LISTED_CALLS`; `spend.model_calls`
+    /// counts them all.
+    pub calls: Vec<ModelCall>,
+}
+
+/// Most calls `SessionContext::calls` lists.
+const MAX_LISTED_CALLS: u32 = 200;
+
+/// One model call: an assistant entry and what it reported.
+#[derive(Debug, PartialEq, Serialize, TS)]
+#[ts(export)]
+pub struct ModelCall {
+    /// The assistant entry's id.
+    pub id: i64,
+    pub created_at: String,
+    /// The model that answered, as the endpoint reported it.
+    pub model: String,
+    pub prompt_tokens: Option<u32>,
+    pub completion_tokens: Option<u32>,
+    /// Prompt tokens read from the provider's prompt cache.
+    pub cached_tokens: Option<u32>,
+    /// Prompt tokens written to the cache (models with explicit caching only).
+    pub cache_write_tokens: Option<u32>,
+    /// Total cost, BYOK charge included; None when not reported.
+    pub cost: Option<UsdNanos>,
+    /// Names of the tools this call asked to run, in order; empty when it only replied.
+    pub tools: Vec<String>,
 }
 
 #[derive(Debug, PartialEq, Serialize, TS)]
@@ -113,8 +140,11 @@ pub struct SessionSpend {
     pub total: UsdNanos,
     pub model_calls: u32,
     pub unpriced_calls: u32,
+    /// Total prompt tokens, cached ones included.
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
+    /// Prompt tokens served from the provider's cache; calls that didn't report it count as 0.
+    pub cached_tokens: u32,
 }
 
 /// What a turn needs to know about its session before each model call.
@@ -298,7 +328,44 @@ pub fn context(
         output_reserve_tokens: MAX_COMPLETION_TOKENS,
         last_call,
         spend: spend(conn, id)?,
+        calls: calls(conn, id)?,
     })
+}
+
+/// The session's newest `MAX_LISTED_CALLS` model calls, newest first.
+fn calls(conn: &Connection, id: i64) -> rusqlite::Result<Vec<ModelCall>> {
+    conn.prepare_cached(
+        "SELECT id, created_at, model, prompt_tokens, completion_tokens, cached_tokens,
+                cache_write_tokens, cost_nanos, tool_calls
+         FROM chat_entries WHERE session_id = ?1 AND kind = 'assistant'
+         ORDER BY id DESC LIMIT ?2",
+    )?
+    .query_map(params![id, MAX_LISTED_CALLS], |row| {
+        let cost: Option<i64> = row.get("cost_nanos")?;
+        let tool_calls: String = row.get("tool_calls")?;
+        Ok(ModelCall {
+            id: row.get("id")?,
+            created_at: row.get("created_at")?,
+            model: row.get("model")?,
+            prompt_tokens: row.get("prompt_tokens")?,
+            completion_tokens: row.get("completion_tokens")?,
+            cached_tokens: row.get("cached_tokens")?,
+            cache_write_tokens: row.get("cache_write_tokens")?,
+            cost: cost
+                .map(|nanos| {
+                    UsdNanos::from_nanos(nanos).map_err(|err| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            0,
+                            rusqlite::types::Type::Integer,
+                            err.into(),
+                        )
+                    })
+                })
+                .transpose()?,
+            tools: chat_store::tool_names(&tool_calls)?,
+        })
+    })?
+    .collect()
 }
 
 /// The newest assistant entry that reported both token counts.
@@ -321,21 +388,24 @@ fn last_call(conn: &Connection, id: i64) -> rusqlite::Result<Option<CallTokens>>
 
 /// What the session's model calls reported. Each assistant entry is one call.
 fn spend(conn: &Connection, id: i64) -> rusqlite::Result<SessionSpend> {
-    let (total, calls, unpriced, prompt, completion): (i64, i64, i64, i64, i64) = conn.query_row(
-        "SELECT COALESCE(SUM(cost_nanos), 0), COUNT(*), COALESCE(SUM(cost_nanos IS NULL), 0),
-                    COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0)
+    let (total, calls, unpriced, prompt, completion, cached): (i64, i64, i64, i64, i64, i64) = conn
+        .query_row(
+            "SELECT COALESCE(SUM(cost_nanos), 0), COUNT(*), COALESCE(SUM(cost_nanos IS NULL), 0),
+                    COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0),
+                    COALESCE(SUM(cached_tokens), 0)
              FROM chat_entries WHERE session_id = ?1 AND kind = 'assistant'",
-        [id],
-        |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-            ))
-        },
-    )?;
+            [id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )?;
     // Token and call counts past u32 are far beyond any real session; they stop at the maximum.
     let count = |n: i64| u32::try_from(n).unwrap_or(u32::MAX);
     Ok(SessionSpend {
@@ -346,6 +416,7 @@ fn spend(conn: &Connection, id: i64) -> rusqlite::Result<SessionSpend> {
         unpriced_calls: count(unpriced),
         prompt_tokens: count(prompt),
         completion_tokens: count(completion),
+        cached_tokens: count(cached),
     })
 }
 
@@ -525,6 +596,7 @@ pub mod tests {
                     unpriced_calls: 1,
                     prompt_tokens: 300,
                     completion_tokens: 30,
+                    cached_tokens: 0,
                 }
             );
             let empty = create(conn, ann, "c", "x/y", &[])?.id;
@@ -536,8 +608,58 @@ pub mod tests {
                     unpriced_calls: 0,
                     prompt_tokens: 0,
                     completion_tokens: 0,
+                    cached_tokens: 0,
                 }
             );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn spend_sums_cached_tokens_counting_unreported_as_zero() {
+        let db = Db::open_in_memory().unwrap();
+        db.call(|conn| {
+            let ann = insert_user(conn, "ann@example.com");
+            let a = create(conn, ann, "a", "x/y", &[])?.id;
+            insert_call(conn, a, None, None)?;
+            insert_call(conn, a, None, None)?;
+            insert_call(conn, a, None, None)?;
+            conn.execute(
+                "UPDATE chat_entries SET cached_tokens = id * 10 WHERE id <> 2",
+                [],
+            )?;
+            assert_eq!(spend(conn, a)?.cached_tokens, 10 + 30);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_call_list_is_newest_first_capped_and_one_sessions_own() {
+        let db = Db::open_in_memory().unwrap();
+        db.call(|conn| {
+            let ann = insert_user(conn, "ann@example.com");
+            let a = create(conn, ann, "a", "x/y", &[])?.id;
+            let b = create(conn, ann, "b", "x/y", &[])?.id;
+            let total = MAX_LISTED_CALLS + 5;
+            for _ in 0..total {
+                insert_call(conn, a, Some(1), Some((1, 1)))?;
+            }
+            insert_call(conn, b, Some(1), Some((1, 1)))?;
+            chat_store::insert_user(conn, a, "not a call")?;
+
+            let listed = calls(conn, a)?;
+            assert_eq!(listed.len(), MAX_LISTED_CALLS as usize);
+            assert!(listed.windows(2).all(|pair| pair[0].id > pair[1].id));
+            // The five oldest calls fell off the end, and none of b's is in the list.
+            assert_eq!(listed[0].id, i64::from(total));
+            assert_eq!(listed.last().unwrap().id, 6);
+            let full = context(conn, a, "x/y".into(), 0, 0)?;
+            assert_eq!(full.calls.len(), MAX_LISTED_CALLS as usize);
+            assert_eq!(full.spend.model_calls, total);
             Ok(())
         })
         .await
