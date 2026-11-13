@@ -54,6 +54,8 @@ Daemon settings are environment variables:
 | `DIRECTOR_DATA_DIR` | `data`                  | Directory for `director.db`.                           |
 | `DIRECTOR_WEB_DIR`  | `apps/web/build/client` | Built UI to serve; when unset and absent, API only.    |
 | `RUST_LOG`          | `info`                  | Log filter, e.g. `info,tower_http=debug` for requests. |
+| `OPENROUTER_API_KEY` | unset                  | Key for the Director's model calls; without it, `/chat` can't send. |
+| `DIRECTOR_MODEL`    | `anthropic/claude-haiku-5.5` | The Director's OpenRouter model. A `:free` model costs nothing. |
 
 ## Check
 

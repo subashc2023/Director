@@ -291,3 +291,41 @@ Free model only: `DIRECTOR_MODEL=nvidia/nemotron-3.5-lightning:free`.
 ## Progress
 
 - 2026-11-12: plan written; base commits `b54f6df` (AppState) and `f692570` (dependencies).
+- 2026-11-13: steps 1 to 4 built on the `director-chat` worktree branch. Step 5 (`get_budget`, docs)
+  is left for after the merge with supply.
+  - Live check with `nvidia/nemotron-3.5-lightning:free` through the browser pane and the HTTP API:
+    create and list tool calls, the cost reading $0.00, the transcript surviving a daemon restart,
+    Stop leaving a "not run" result and a "Stopped." notice with the next message working, and the 503
+    message inline without a key. The desktop app (end-to-end step 6) was not run.
+  - The default model `anthropic/claude-haiku-5.5` was never called.
+
+### Deviations from the plan
+
+- **`max_completion_tokens`, not `max_tokens`.** OpenRouter's current docs mark `max_tokens` deprecated.
+  The limit is still 8,192.
+- **`reasoning_details` is stored and passed back.** The docs require unchanged `reasoning_details`
+  on the assistant message when a reasoning model continues after a tool call. Migration 2 has a
+  `reasoning_details` column (a JSON array, assistant rows only). The API type `ChatEntry` doesn't
+  carry it. The free model returns it (`format: "unknown"`) and accepted it back.
+- **Tool-call arguments that aren't a JSON object are echoed to the model as `{}`.** The stored call
+  keeps what the model wrote and the daemon still answers it with an error. Some providers refuse
+  such arguments, which would otherwise wedge the conversation until the call left the window.
+- **A reply with no text and no tool calls is stored as an assistant entry** (cost kept) plus a
+  notice, and is left out of what the model sees. A reply cut off at the token limit gets a notice.
+- **An extra limit: 16 tool calls run per model reply.** The rest get "not run" results. Without it,
+  one reply could carry thousands of calls.
+- **`ChatError` has a `Refused { status, message }` variant** for 4xx other than 401, 402, 403, 408
+  and 429 (an unknown model, a model without tool support, a bad request).
+- **Errors inside a 200 body count as errors.** OpenRouter can send them there, as a top-level
+  `error` or with `finish_reason: "error"`.
+- **Repair also runs when a turn was cut off before any dangling call exists** (the transcript ends
+  in a user message or a tool result), and it runs in the same transaction that stores the new user
+  message, so its notice sorts before it.
+- **`Starting` turn state.** Storing the user message is an await, and the lock is never held across
+  one. A turn is `Idle`, `Starting` or `Running`; a guard resets `Starting` if the request is dropped.
+- **`projects::all(conn)`** joins `parse_name` and `insert` as shared functions, so the tool lists
+  inside its transaction.
+- **`#[cfg_attr(not(test), expect(dead_code))]` on `mod money`.** The shared `money.rs` must stay
+  byte-identical, and `checked_sub` is only used by the supply slice. Remove the attribute at the
+  merge; the compiler reports it as unfulfilled once `checked_sub` is used.
+- **`api.ts` resolves a 204** (the stop route has no body).
