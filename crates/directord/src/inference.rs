@@ -1,7 +1,8 @@
 //! Model calls and model lists for every provider in `providers`: which API a provider speaks,
 //! which key goes with it, and what each call cost.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use reqwest::{Client, Url};
 use serde::Serialize;
@@ -64,6 +65,9 @@ pub struct Inference {
     bases: Vec<(&'static str, Url)>,
     prices: PriceBook,
     default_model: String,
+    /// Each model Anthropic's list named when last read, and whether it takes adaptive thinking.
+    /// Read again only for a model it doesn't name yet: a model's capabilities don't change.
+    anthropic_thinking: Mutex<HashMap<String, bool>>,
 }
 
 impl Inference {
@@ -85,6 +89,7 @@ impl Inference {
                 .collect(),
             prices,
             default_model,
+            anthropic_thinking: Mutex::default(),
         }
     }
 
@@ -126,7 +131,10 @@ impl Inference {
                 chat_completions::complete(&self.http, &endpoint, dialect, call).await?
             }
             Wire::OpenAiResponses => openai::complete(&self.http, &endpoint, call).await?,
-            Wire::AnthropicMessages => anthropic::complete(&self.http, &endpoint, call).await?,
+            Wire::AnthropicMessages => {
+                let adaptive = self.adaptive_thinking(&endpoint, call.model).await;
+                anthropic::complete(&self.http, &endpoint, call, adaptive).await?
+            }
         };
         completion.cost = match provider.pricing {
             Pricing::Reported => completion.cost,
@@ -164,6 +172,7 @@ impl Inference {
                         context_length: None,
                         max_output_tokens: None,
                         efforts: Vec::new(),
+                        adaptive_thinking: false,
                     })
                     .collect()
             }
@@ -260,6 +269,43 @@ impl Inference {
             key,
             headers,
         })
+    }
+
+    /// Whether Anthropic's `model` takes adaptive thinking (`anthropic::complete` then asks for
+    /// it), from Anthropic's model list, read when `anthropic_thinking` doesn't name the model. A
+    /// model the fresh list doesn't name either is taken not to. When the list can't be read, that
+    /// is logged and the call goes without asking, as calls did before; the next call reads again.
+    async fn adaptive_thinking(&self, endpoint: &Endpoint<'_>, model: &str) -> bool {
+        if let Some(&adaptive) = self.thinking_lock().get(model) {
+            return adaptive;
+        }
+        // Not under the lock: the read takes a moment. Calls that miss meanwhile read it too,
+        // which costs a request, not a wrong answer.
+        match anthropic::list_models(&self.http, endpoint).await {
+            Ok(models) => {
+                let mut known = self.thinking_lock();
+                known.extend(
+                    models
+                        .into_iter()
+                        .map(|listed| (listed.id, listed.adaptive_thinking)),
+                );
+                *known.entry(model.to_owned()).or_insert(false)
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    model,
+                    "reading Anthropic's model list failed; the call doesn't ask for thinking"
+                );
+                false
+            }
+        }
+    }
+
+    fn thinking_lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, bool>> {
+        self.anthropic_thinking
+            .lock()
+            .expect("the thinking lock is never held across a panic")
     }
 }
 
@@ -411,6 +457,27 @@ mod tests {
         )
     }
 
+    /// Anthropic's model list: Haiku 5.5 takes adaptive thinking, Haiku 4.5 doesn't.
+    fn claude_list() -> Reply {
+        let model = |id: &str, adaptive: bool| {
+            json!({
+                "type": "model",
+                "id": id,
+                "capabilities": { "thinking": {
+                    "supported": true,
+                    "types": { "adaptive": { "supported": adaptive }, "enabled": { "supported": true } },
+                } },
+            })
+        };
+        Reply::json(
+            200,
+            json!({
+                "data": [model("claude-haiku-5-5", true), model("claude-haiku-4-5-20251001", false)],
+                "has_more": false,
+            }),
+        )
+    }
+
     fn catalog_reply() -> Reply {
         let entry = |id: &str, prompt: &str, completion: &str| {
             json!({
@@ -441,6 +508,7 @@ mod tests {
     async fn each_provider_gets_its_own_api_and_key() {
         let fake = FakeEndpoint::start(vec![
             chat_reply("vendor/model", json!({ "cost": 0.0001 })),
+            claude_list(),
             claude_reply(),
             catalog_reply(),
             openai_reply("gpt-x", json!({})),
@@ -474,6 +542,8 @@ mod tests {
             sent,
             [
                 ("/chat/completions", Some("Bearer sk-or"), None),
+                // Anthropic's list says whether the model takes adaptive thinking.
+                ("/models?limit=1000", None, Some("sk-ant")),
                 ("/messages", None, Some("sk-ant")),
                 // Anthropic's call is priced from OpenRouter's catalog, which takes no key.
                 ("/models", None, None),
@@ -481,8 +551,8 @@ mod tests {
                 ("/chat/completions", None, None),
             ]
         );
-        assert_eq!(seen[3].body["store"], false);
-        assert_eq!(seen[4].body["max_tokens"], 8192);
+        assert_eq!(seen[4].body["store"], false);
+        assert_eq!(seen[5].body["max_tokens"], 8192);
         // No workspace is set, so none is named.
         assert!(
             seen.iter()
@@ -493,6 +563,7 @@ mod tests {
     #[tokio::test]
     async fn a_set_workspace_goes_with_every_anthropic_request_and_nowhere_else() {
         let fake = FakeEndpoint::start(vec![
+            claude_list(),
             claude_reply(),
             catalog_reply(),
             Reply::json(200, json!({ "data": [], "has_more": false })),
@@ -526,6 +597,8 @@ mod tests {
         assert_eq!(
             workspaces,
             [
+                // The call's own read of the model list, for its thinking.
+                ("/models?limit=1000", Some("wrkspc_01Test")),
                 ("/messages", Some("wrkspc_01Test")),
                 // OpenRouter's catalog, for the price.
                 ("/models", None),
@@ -539,6 +612,7 @@ mod tests {
     async fn costs_are_reported_estimated_or_free() {
         let fake = FakeEndpoint::start(vec![
             chat_reply("vendor/model", json!({ "cost": 0.0001 })),
+            claude_list(),
             claude_reply(),
             catalog_reply(),
             // OpenAI reports tokens only; the catalog is already read.
@@ -586,7 +660,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_call_whose_prices_cant_be_read_still_succeeds_unpriced() {
-        let fake = FakeEndpoint::start(vec![claude_reply(), down()]).await;
+        let fake = FakeEndpoint::start(vec![claude_list(), claude_reply(), down()]).await;
         let completion = call(
             &inference(&fake, all_keys()),
             provider("anthropic"),
@@ -598,6 +672,110 @@ mod tests {
         assert_eq!(
             (completion.text.as_deref(), completion.cost),
             (Some("ok"), None)
+        );
+    }
+
+    /// Each request's path, and for a message, its `thinking` field ("-" when it has none).
+    fn paths_and_thinking(fake: &FakeEndpoint) -> Vec<(String, String)> {
+        fake.seen()
+            .iter()
+            .map(|seen| {
+                let thinking = match seen.path.as_str() {
+                    "/messages" => seen
+                        .body
+                        .get("thinking")
+                        .map_or_else(|| "-".to_owned(), Value::to_string),
+                    _ => String::new(),
+                };
+                (seen.path.clone(), thinking)
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn claude_is_asked_to_think_where_its_model_list_says_it_can() {
+        let fake = FakeEndpoint::start(vec![
+            claude_list(),
+            claude_reply(),
+            catalog_reply(),
+            claude_reply(),
+            claude_reply(),
+            claude_list(),
+            claude_reply(),
+        ])
+        .await;
+        let inference = inference(&fake, all_keys());
+        for model in [
+            "claude-haiku-5-5",
+            "claude-haiku-4-5-20251001",
+            "claude-haiku-5-5",
+            "claude-unlisted",
+        ] {
+            call(
+                &inference,
+                provider("anthropic"),
+                model,
+                CallOptions::default(),
+            )
+            .await
+            .unwrap();
+        }
+
+        let asked = r#"{"display":"summarized","type":"adaptive"}"#;
+        let list = || ("/models?limit=1000".to_owned(), String::new());
+        let message = |thinking: &str| ("/messages".to_owned(), thinking.to_owned());
+        assert_eq!(
+            paths_and_thinking(&fake),
+            [
+                list(),
+                message(asked),
+                // OpenRouter's catalog, for the price.
+                ("/models".to_owned(), String::new()),
+                // The list is read once for the models it names...
+                message("-"),
+                message(asked),
+                // ...and again for one it didn't, which takes no thinking field.
+                list(),
+                message("-"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_model_list_that_cant_be_read_leaves_thinking_out_and_is_read_again() {
+        let fake = FakeEndpoint::start(vec![
+            down(),
+            claude_reply(),
+            catalog_reply(),
+            claude_list(),
+            claude_reply(),
+        ])
+        .await;
+        let inference = inference(&fake, all_keys());
+        for _ in 0..2 {
+            call(
+                &inference,
+                provider("anthropic"),
+                "claude-haiku-5-5",
+                CallOptions::default(),
+            )
+            .await
+            .unwrap();
+        }
+
+        let list = || ("/models?limit=1000".to_owned(), String::new());
+        assert_eq!(
+            paths_and_thinking(&fake),
+            [
+                list(),
+                ("/messages".to_owned(), "-".to_owned()),
+                ("/models".to_owned(), String::new()),
+                list(),
+                (
+                    "/messages".to_owned(),
+                    r#"{"display":"summarized","type":"adaptive"}"#.to_owned()
+                ),
+            ]
         );
     }
 

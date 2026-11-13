@@ -65,7 +65,12 @@ features:
       model it doesn't list is unpriced. Ollama calls cost nothing.
     - **Claude's thinking** is replayed verbatim within a turn and dropped from earlier turns,
       which the API always accepts. If a signature still stops matching mid-turn (the history
-      window moved, a tool was switched), the call is sent once more without thinking.
+      window moved, a tool was switched), the call is sent once more without thinking. A model
+      whose list entry takes adaptive thinking is asked for it with summaries (`thinking: {type:
+      "adaptive", display: "summarized"}`). Claude 5 models otherwise think without showing it, and
+      Opus/Sonnet 4.6 to Opus 4.8 don't think. Older models refuse `adaptive` and get no
+      `thinking` field. The daemon reads Anthropic's model list once per model it hasn't seen
+      (`inference.rs`); if the read fails, the call goes without asking.
     - **OpenAI's reasoning** is replayed verbatim in every turn (`store: false`, so it comes back
       encrypted): newer models use earlier turns' reasoning, and the API drops what it can no
       longer use (another model family, a changed history) instead of refusing it. What a reply
@@ -79,8 +84,9 @@ features:
       OpenAI calls use the Responses API because its chat completions refuse tools with any
       level but `none` on current reasoning models (`plans/openai-responses.md`). Unset on
       OpenRouter still asks the model to think (`reasoning.enabled`), at its own default level:
-      many of its models, Claude among them, don't think unless asked. A model that thinks with
-      no levels to pick is offered off (`none`).
+      many of its models, Claude among them, don't think unless asked. Anthropic's own API does
+      the same through adaptive thinking (above). A model that thinks with no levels to pick is
+      offered off (`none`).
     - **Reply length** (`max_output_tokens`) is the session's, or unset for 8,192; thinking counts
       toward it. Like levels, each listed model carries its own limit where the provider says,
       and the UI offers limits up to it; the daemon checks only that it is at least 1. A call's

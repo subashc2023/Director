@@ -16,15 +16,20 @@
 //! dropping an old turn, a tool switched on or off, the date in the system prompt. Claude then
 //! refuses the request with a 400 before generating anything, so it is sent once more without
 //! any thinking blocks, which the API always accepts.
+//!
+//! A model that takes adaptive thinking (its model list says so) is asked for it with summaries:
+//! Claude 5 models think by default but leave the text out, and Opus/Sonnet 4.6 to Opus 4.8
+//! don't think unless asked. Older models (Haiku 4.5 and the other 4.5s) refuse `adaptive`, so
+//! they get no `thinking` field and don't think.
 
 use reqwest::{Client, Url, header};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::chat_completions::{
-    self, Answer, Call, CallOptions, ChatError, Completion, Delta, Effort, Endpoint, FinishReason,
-    LIST_TIMEOUT, Message, Native, OnDelta, ToolCall, ToolSpec, arguments_object, error_for_status,
-    error_message, tokens, truncate_chars,
+    self, Answer, Call, ChatError, Completion, Delta, Effort, Endpoint, FinishReason, LIST_TIMEOUT,
+    Message, Native, OnDelta, ToolCall, arguments_object, error_for_status, error_message, tokens,
+    truncate_chars,
 };
 
 /// Anthropic's API root.
@@ -47,20 +52,20 @@ const MAX_MODEL_PAGES: usize = 10;
 /// `call.on_delta`. One attempt, plus one more without thinking blocks if Claude refused a stale
 /// signature (see the module comment); that refusal comes before any output, so nothing is billed
 /// twice. No `tools` field is sent when the call offers none, and no effort without
-/// `options.effort` (the model's default applies).
+/// `options.effort` (the model's default applies). `adaptive_thinking` is the model's
+/// `ListedModel::adaptive_thinking`: it asks for adaptive thinking with summaries.
 pub async fn complete(
     http: &Client,
     endpoint: &Endpoint<'_>,
     call: &Call<'_>,
+    adaptive_thinking: bool,
 ) -> Result<Completion, ChatError> {
-    let (body, sent_thinking) =
-        request_body(call.model, call.options, call.messages, call.tools, true);
-    match post_message(http, endpoint, &body, call).await {
+    let body = |keep_thinking| request_body(call, adaptive_thinking, keep_thinking);
+    let (first, sent_thinking) = body(true);
+    match post_message(http, endpoint, &first, call).await {
         Err(err) if sent_thinking && is_stale_thinking(&err) => {
             tracing::warn!(%err, "Claude refused a thinking block; sending the turn without them");
-            let (body, _) =
-                request_body(call.model, call.options, call.messages, call.tools, false);
-            post_message(http, endpoint, &body, call).await
+            post_message(http, endpoint, &body(false).0, call).await
         }
         result => result,
     }
@@ -77,6 +82,8 @@ pub struct ListedModel {
     pub max_output_tokens: Option<u32>,
     /// The efforts it takes (`capabilities.effort`), strongest first; empty when it takes none.
     pub efforts: Vec<Effort>,
+    /// It takes `thinking: {type: "adaptive"}` (`capabilities.thinking.types.adaptive`).
+    pub adaptive_thinking: bool,
 }
 
 /// Every model the key can use, following the list's pages.
@@ -133,6 +140,8 @@ pub async fn list_models(
                         .map(Effort::as_str)
                         .filter(|name| entry.capabilities["effort"][name]["supported"] == true),
                 ),
+                adaptive_thinking: entry.capabilities["thinking"]["types"]["adaptive"]["supported"]
+                    == true,
                 id: entry.id,
                 name: entry.display_name,
                 context_length: tokens(entry.max_input_tokens),
@@ -346,13 +355,14 @@ fn is_stale_thinking(err: &ChatError) -> bool {
 
 /// The request body, and whether it carries any thinking block. `keep_thinking` keeps the
 /// current turn's (the module comment says why); earlier turns never have any.
-fn request_body(
-    model: &str,
-    options: CallOptions,
-    messages: &[Message],
-    tools: &[ToolSpec],
-    keep_thinking: bool,
-) -> (Value, bool) {
+fn request_body(call: &Call<'_>, adaptive_thinking: bool, keep_thinking: bool) -> (Value, bool) {
+    let Call {
+        model,
+        options,
+        messages,
+        tools,
+        ..
+    } = *call;
     let turn_start = messages
         .iter()
         .rposition(|message| matches!(message, Message::User(_)))
@@ -423,6 +433,9 @@ fn request_body(
     }
     if let Some(effort) = options.effort {
         body["output_config"] = json!({ "effort": effort });
+    }
+    if adaptive_thinking {
+        body["thinking"] = json!({ "type": "adaptive", "display": "summarized" });
     }
     if !tools.is_empty() {
         body["tools"] = tools
@@ -588,7 +601,7 @@ mod tests {
 
     use super::*;
     use crate::chat_completions::fake::{FakeEndpoint, Reply};
-    use crate::chat_completions::{ApiKey, http_client, ignore_delta};
+    use crate::chat_completions::{ApiKey, CallOptions, ToolSpec, http_client, ignore_delta};
     use crate::secret::Secret;
 
     fn endpoint(fake: &FakeEndpoint) -> Endpoint<'_> {
@@ -628,7 +641,9 @@ mod tests {
             tools,
             on_delta,
         };
-        complete(&http_client(), &endpoint(fake), &call).await
+        // As for a model without adaptive thinking; `adaptive_thinking_is_asked_for_with_summaries`
+        // covers the other kind.
+        complete(&http_client(), &endpoint(fake), &call, false).await
     }
 
     fn reply(content: Value, stop_reason: &str) -> Reply {
@@ -844,6 +859,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn adaptive_thinking_is_asked_for_with_summaries() {
+        let stale = Reply::json(
+            400,
+            json!({ "type": "error", "error": {
+                "type": "invalid_request_error",
+                "message": "Invalid `signature` in `thinking` block",
+            } }),
+        );
+        let fake = FakeEndpoint::start(vec![stale, done(), done()]).await;
+        let history = vec![
+            Message::User("go".into()),
+            claude_called("toolu_a", "hm"),
+            result("toolu_a"),
+        ];
+        for adaptive_thinking in [true, false] {
+            let call = Call {
+                model: "claude-x",
+                options: CallOptions::default(),
+                messages: &history,
+                tools: &[],
+                on_delta: &ignore_delta,
+            };
+            complete(&http_client(), &endpoint(&fake), &call, adaptive_thinking)
+                .await
+                .unwrap();
+        }
+
+        let seen = fake.seen();
+        let asked = json!({ "type": "adaptive", "display": "summarized" });
+        // The retry without thinking blocks still asks for thinking.
+        assert_eq!(seen[0].body["thinking"], asked);
+        assert_eq!(seen[1].body["thinking"], asked);
+        assert_eq!(
+            seen[1].body["messages"][1]["content"][0]["type"],
+            "tool_use"
+        );
+        assert_eq!(seen[2].body.get("thinking"), None);
+    }
+
+    #[tokio::test]
     async fn other_refusals_and_requests_without_thinking_are_not_retried() {
         let refused = |message: &str| {
             Reply::json(
@@ -1033,6 +1088,7 @@ mod tests {
                     max_output_tokens: Some(64_000),
                     // Unsupported and unknown levels are left out.
                     efforts: vec![Effort::Max, Effort::High, Effort::Medium, Effort::Low],
+                    adaptive_thinking: true,
                 },
                 ListedModel {
                     id: "claude-b".into(),
@@ -1040,6 +1096,7 @@ mod tests {
                     context_length: None,
                     max_output_tokens: None,
                     efforts: vec![],
+                    adaptive_thinking: false,
                 },
             ]
         );

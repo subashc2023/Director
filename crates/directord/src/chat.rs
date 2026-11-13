@@ -3259,7 +3259,14 @@ mod tests {
                 "usage": { "input_tokens": 30, "output_tokens": 5 },
             }),
         );
-        let h = harness(vec![text_reply("one"), claude, text_reply("three")]).await;
+        // Anthropic's model list, which the Claude call reads for whether to ask for thinking.
+        let models = Reply::json(
+            200,
+            json!({ "data": [{ "id": "claude-haiku-5-5", "capabilities": { "thinking": {
+                "types": { "adaptive": { "supported": true } },
+            } } }], "has_more": false }),
+        );
+        let h = harness(vec![text_reply("one"), models, claude, text_reply("three")]).await;
         let app = app(&h);
         let uri = format!("/sessions/{SESSION}");
         let switch = |provider: &str, model: &str| {
@@ -3281,11 +3288,16 @@ mod tests {
             let paths: Vec<&str> = seen.iter().map(|seen| seen.path.as_str()).collect();
             assert_eq!(
                 paths,
-                ["/chat/completions", "/messages", "/chat/completions"]
+                [
+                    "/chat/completions",
+                    "/models?limit=1000",
+                    "/messages",
+                    "/chat/completions"
+                ]
             );
             // Claude gets OpenRouter's reply as plain text, in its own format.
             assert_eq!(
-                seen[1].body["messages"],
+                seen[2].body["messages"],
                 json!([
                     { "role": "user", "content": [{ "type": "text", "text": "first" }] },
                     { "role": "assistant", "content": [{ "type": "text", "text": "one" }] },
@@ -3293,13 +3305,13 @@ mod tests {
                 ])
             );
             assert!(
-                seen[1].body["system"]
+                seen[2].body["system"]
                     .as_str()
                     .unwrap()
                     .contains("Director")
             );
             // Back on OpenRouter, Claude's reply is text again, without its thinking.
-            let messages = seen[2].body["messages"].as_array().unwrap();
+            let messages = seen[3].body["messages"].as_array().unwrap();
             assert_eq!(
                 messages[4],
                 json!({ "role": "assistant", "content": "two" })

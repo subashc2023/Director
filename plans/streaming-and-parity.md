@@ -63,8 +63,8 @@ Anthropic (`/v1/messages`):
 - Claude 5.5 models think by default but omit the thinking text unless `thinking: {type:
   "adaptive", display: "summarized"}` is sent. Which models take that is in the model list's
   `capabilities.thinking.types`; live: Haiku, Sonnet and Opus 5.5 have `adaptive`, Haiku 4.5
-  has only `enabled` (a budget). Not done: it changes every Anthropic request and needs a paid
-  call to check (follow-up).
+  has only `enabled` (a budget). Built afterwards; see "Claude's thinking on Anthropic's API"
+  below.
 
 OpenAI (`/v1/responses`):
 - Stream: `stream: true`; SSE with `event:` and `data:`, dispatch on `data.type`.
@@ -188,13 +188,46 @@ Not checked live: Ollama (not running).
 ## Parity: what each provider offers that isn't used yet
 
 Built: streaming, thinking on OpenRouter by default, Claude caching on OpenRouter, conversation
-keys (OpenRouter `session_id`, OpenAI `prompt_cache_key`), the Anthropic workspace header.
+keys (OpenRouter `session_id`, OpenAI `prompt_cache_key`), the Anthropic workspace header, and
+Claude's thinking text on Anthropic's own API (below).
+
+### Claude's thinking on Anthropic's API (built 2026-11-13, approved: "Yes, add it")
+
+- The request: models that take adaptive thinking are sent `thinking: {type: "adaptive",
+  display: "summarized"}`.
+  - Claude 5 models think by default but leave the text out without it.
+  - Opus/Sonnet 4.6 to Opus 4.8 don't think unless asked, so at Default they now think, as
+    they do through OpenRouter.
+- Facts checked:
+  - Anthropic's model list (free) carries `capabilities.thinking.types.{adaptive, enabled,
+    disabled, between_tools}`, and nothing about `display`.
+  - `adaptive` is listed from Opus/Sonnet 4.6 on. Haiku 4.5, Opus 4.5 and Sonnet 4.5 lack it, and
+    Haiku 4.5 refuses it live: 400 "adaptive thinking is not supported on this model".
+  - The docs date `display` from Opus 4.7, but Sonnet 4.6 accepted `display: "summarized"` live,
+    so the `adaptive` flag alone decides.
+- Options:
+  - (a) Read the capability from the model list. **Picked.**
+    - `Inference` keeps a map from model id to whether it takes adaptive thinking.
+    - The map is filled from the list the first time a call's model isn't in it; a model the fresh
+      list doesn't name either counts as no.
+    - There is no expiry: a model's capabilities don't change, and a restart re-reads.
+    - When the read fails, the call is logged and goes without asking, as before, and the next
+      call reads again.
+  - (b) Send it to every model and retry without on a 400. Rejected: a fallback that runs after a
+    failure, and two requests per call forever on older models.
+  - (c) A rule on the model id. Rejected: guesses what the list already says.
+- Interfaces:
+  - `anthropic::ListedModel::adaptive_thinking`;
+  - `anthropic::complete(http, endpoint, call, adaptive_thinking)`;
+  - `request_body(call, adaptive_thinking, keep_thinking)`.
+- Live, $0.0011 in all:
+  - Sonnet 4.6 and Haiku 4.5 probes.
+  - A Haiku 5.5 tool turn ($0.00065). Call 1 stored 231 characters of thinking, equal to what
+    streamed; call 2 was accepted with that block replayed, and read 1,918 cached tokens.
+  - A no-tool call ($0.00037). It streamed 645 characters of thinking in 5 updates, equal to what
+    was stored.
 
 Left, roughly by value:
-- **Claude's thinking text on Anthropic's own API.** 5.5 models omit it unless sent `thinking:
-  {type: "adaptive", display: "summarized"}`, which only models whose list entry has
-  `capabilities.thinking.types.adaptive.supported` take. Needs the model list's capabilities at
-  call time, and a live check.
 - **Stop that cancels the call in flight.** Closing the stream cancels on OpenAI and on
   OpenRouter's supported providers. It needs a decision on what a cut reply stores (text without
   usage, never half a tool call).
