@@ -9,7 +9,7 @@ use ts_rs::TS;
 
 use crate::anthropic;
 use crate::chat_completions::{
-    self, ApiKey, ChatError, Completion, Endpoint, LIST_TIMEOUT, Message, ToolSpec,
+    self, ApiKey, ChatError, Completion, Effort, Endpoint, LIST_TIMEOUT, Message, ToolSpec,
 };
 use crate::keys::Keys;
 use crate::money::UsdNanos;
@@ -31,6 +31,12 @@ pub struct ProviderModel {
     pub supports_tools: Option<bool>,
     /// For estimated pricing: the OpenRouter catalog entry whose prices are used.
     pub priced_as: Option<String>,
+    /// The thinking levels a session on it can pick, strongest first; empty when there are none
+    /// to pick. OpenRouter's from its catalog, Anthropic's from its model list, OpenAI's from
+    /// the catalog entry it is priced as (OpenAI's list doesn't say); Ollama's list doesn't say.
+    pub efforts: Vec<Effort>,
+    /// The level used when a session picks none, when the provider says (OpenRouter only).
+    pub default_effort: Option<Effort>,
 }
 
 #[derive(Debug, Serialize, TS)]
@@ -97,25 +103,28 @@ impl Inference {
         }
     }
 
-    /// Sends `model` at `provider` the conversation (see `chat_completions::complete` and
-    /// `anthropic::complete`), and sets the reply's cost: as the provider reported it, estimated
-    /// from OpenRouter's prices, or zero for a local server. Without the provider's key it is
-    /// `NotConfigured` and nothing is sent.
+    /// Sends `model` at `provider` the conversation, at thinking level `effort` (`None`: the
+    /// model's default; see `chat_completions::complete` and `anthropic::complete`), and sets the
+    /// reply's cost: as the provider reported it, estimated from OpenRouter's prices, or zero for
+    /// a local server. Without the provider's key it is `NotConfigured` and nothing is sent.
     pub async fn complete(
         &self,
         provider: &ProviderDef,
         model: &str,
+        effort: Option<Effort>,
         messages: &[Message],
         tools: &[ToolSpec],
     ) -> Result<Completion, ChatError> {
         let endpoint = self.endpoint(provider)?;
         let mut completion = match provider.wire {
             Wire::ChatCompletions(dialect) => {
-                chat_completions::complete(&self.http, &endpoint, dialect, model, messages, tools)
-                    .await?
+                chat_completions::complete(
+                    &self.http, &endpoint, dialect, model, effort, messages, tools,
+                )
+                .await?
             }
             Wire::AnthropicMessages => {
-                anthropic::complete(&self.http, &endpoint, model, messages, tools).await?
+                anthropic::complete(&self.http, &endpoint, model, effort, messages, tools).await?
             }
         };
         completion.cost = match provider.pricing {
@@ -151,6 +160,7 @@ impl Inference {
                         id,
                         name: None,
                         context_length: None,
+                        efforts: Vec::new(),
                     })
                     .collect()
             }
@@ -181,7 +191,19 @@ impl Inference {
                     }
                     _ => None,
                 };
+                let efforts = match provider.wire {
+                    Wire::AnthropicMessages => model.efforts,
+                    Wire::ChatCompletions(Dialect::OpenAi) => priced
+                        .map(|priced| priced.summary.efforts.clone())
+                        .unwrap_or_default(),
+                    // Ollama's metadata names no levels: gpt-oss takes low to high, other
+                    // thinking models only on or off. OpenRouter returned above.
+                    Wire::ChatCompletions(Dialect::Ollama | Dialect::OpenRouter) => Vec::new(),
+                };
                 ProviderModel {
+                    efforts,
+                    // Neither Anthropic nor OpenAI says, and the catalog's is OpenRouter's own.
+                    default_effort: None,
                     name: model.name.unwrap_or_else(|| model.id.clone()),
                     id: model.id,
                     context_length: model.context_length,
@@ -226,6 +248,8 @@ fn catalog_model(model: &PricedModel) -> ProviderModel {
         prices: Some(summary.prices.clone()),
         supports_tools: Some(summary.supports_tools),
         priced_as: None,
+        efforts: summary.efforts.clone(),
+        default_effort: summary.default_effort,
     }
 }
 
@@ -333,6 +357,7 @@ mod tests {
                 "architecture": { "input_modalities": ["text"], "output_modalities": ["text"] },
                 "pricing": { "prompt": prompt, "completion": completion },
                 "supported_parameters": ["tools"],
+                "reasoning": { "supported_efforts": ["high", "low", "none"], "default_effort": "low" },
             })
         };
         Reply::json(
@@ -366,7 +391,7 @@ mod tests {
             ("ollama", "llama3.2:3b"),
         ] {
             inference
-                .complete(provider(id), model, &user(), &[])
+                .complete(provider(id), model, None, &user(), &[])
                 .await
                 .unwrap();
         }
@@ -427,7 +452,7 @@ mod tests {
             ("ollama", "llama3.2:3b"),
         ] {
             let completion = inference
-                .complete(provider(id), model, &user(), &[])
+                .complete(provider(id), model, None, &user(), &[])
                 .await
                 .unwrap();
             costs.push(completion.cost.map(UsdNanos::nanos));
@@ -450,7 +475,13 @@ mod tests {
     async fn a_call_whose_prices_cant_be_read_still_succeeds_unpriced() {
         let fake = FakeEndpoint::start(vec![claude_reply(), down()]).await;
         let completion = inference(&fake, all_keys())
-            .complete(provider("anthropic"), "claude-haiku-5-5", &user(), &[])
+            .complete(
+                provider("anthropic"),
+                "claude-haiku-5-5",
+                None,
+                &user(),
+                &[],
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -471,7 +502,7 @@ mod tests {
             assert_eq!(inference.ready(provider(id)), Err(slot));
             assert_eq!(
                 inference
-                    .complete(provider(id), "m", &user(), &[])
+                    .complete(provider(id), "m", None, &user(), &[])
                     .await
                     .unwrap_err(),
                 ChatError::NotConfigured(slot)
@@ -505,7 +536,10 @@ mod tests {
 
         keys.save(OPENAI_KEY, "sk-saved-later").await.unwrap();
         assert_eq!(inference.ready(openai), Ok(()));
-        inference.complete(openai, "m", &user(), &[]).await.unwrap();
+        inference
+            .complete(openai, "m", None, &user(), &[])
+            .await
+            .unwrap();
         // Removing it takes effect at once too.
         keys.remove(OPENAI_KEY).await.unwrap();
         assert_eq!(inference.ready(openai), Err(OPENAI_KEY));
@@ -536,6 +570,12 @@ mod tests {
             ),
             catalog_reply(),
             Reply::json(200, json!({ "data": [{ "id": "llama3.2:3b" }] })),
+            Reply::json(
+                200,
+                json!({ "data": [{ "id": "claude-haiku-5-5", "capabilities": {
+                    "effort": { "supported": true, "high": { "supported": true } },
+                } }], "has_more": false }),
+            ),
         ])
         .await;
         let inference = inference(&fake, all_keys());
@@ -570,7 +610,21 @@ mod tests {
             ollama.models[0].prices.as_ref().unwrap().prompt,
             free().prompt
         );
-        assert_eq!(fake.seen().len(), 3);
+
+        // Thinking levels: OpenRouter's with its default; OpenAI's from the entry it is priced
+        // as, without OpenRouter's default; Anthropic's from its own list, not the catalog's.
+        let anthropic = inference.models(provider("anthropic")).await.unwrap();
+        let levels = |model: &ProviderModel| (model.efforts.clone(), model.default_effort);
+        let catalog_levels = vec![Effort::High, Effort::Low, Effort::None];
+        assert_eq!(
+            levels(&openrouter.models[0]),
+            (catalog_levels.clone(), Some(Effort::Low))
+        );
+        assert_eq!(levels(gpt), (catalog_levels, None));
+        assert_eq!(levels(embedding), (vec![], None));
+        assert_eq!(levels(&anthropic.models[0]), (vec![Effort::High], None));
+        assert_eq!(levels(&ollama.models[0]), (vec![], None));
+        assert_eq!(fake.seen().len(), 4);
     }
 
     #[tokio::test]

@@ -143,6 +143,10 @@ OpenRouter id). A missing key is a 503 naming that provider's slot; Ollama needs
 
 - OpenRouter: 472 models listed; a free model's turn with a tool call worked, cost $0.
 - OpenAI: 96 models listed, 50 priced from the catalog. No call made (paid; needs approval).
+  Later (with thinking levels, `plans/thinking-levels.md`): `gpt-6-luna` refuses every call that
+  offers tools on chat completions unless `reasoning_effort` is `none`, its default included.
+  With `none` it answered, and the estimate matched the tokens. Current OpenAI reasoning models
+  need the Responses API to think while using tools.
 - Ollama (`gpt-oss` 20B, local): 4 models listed; a turn with a tool call worked, cost $0.
 - A live session moved OpenRouter → Ollama → OpenRouter mid-conversation; each call is recorded
   with its own provider.

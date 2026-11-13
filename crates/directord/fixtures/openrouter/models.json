@@ -56,7 +56,17 @@
         "temperature",
         "tool_choice",
         "tools"
-      ]
+      ],
+      "reasoning": {
+        "mandatory": true,
+        "supported_efforts": [
+          "xhigh",
+          "high",
+          "medium",
+          "low"
+        ],
+        "default_effort": "medium"
+      }
     },
     {
       "id": "openai/gpt-6.1-terra-pro",
@@ -133,7 +143,12 @@
         "completion": "0.000008",
         "input_cache_read": "0.0000000999"
       },
-      "supported_parameters": null
+      "supported_parameters": null,
+      "reasoning": {
+        "mandatory": false,
+        "default_enabled": true,
+        "supports_max_tokens": true
+      }
     },
     {
       "id": "tencent/hy3",
@@ -168,6 +183,16 @@
             "input_cache_read": "0.000000020625"
           }
         ]
+      },
+      "reasoning": {
+        "mandatory": false,
+        "default_enabled": true,
+        "supported_efforts": [
+          "high",
+          "low",
+          "none"
+        ],
+        "default_effort": "high"
       }
     }
   ]

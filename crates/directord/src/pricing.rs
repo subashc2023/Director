@@ -232,6 +232,8 @@ mod tests {
                     cache_write: Some(per_million(1.25)),
                     higher_above_prompt_tokens: tiers.first().map(|t| t.above_prompt_tokens),
                 },
+                efforts: vec![],
+                default_effort: None,
             },
             tiers,
         }

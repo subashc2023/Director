@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::auth::UserId;
-use crate::chat_completions::MAX_COMPLETION_TOKENS;
+use crate::chat_completions::{Effort, MAX_COMPLETION_TOKENS};
 use crate::chat_store::{self, ChatEntry, HISTORY_CHAR_BUDGET};
 use crate::money::UsdNanos;
 use crate::tools::{Policy, ToolSettings};
@@ -42,6 +42,9 @@ pub struct Session {
     /// A `providers` id: where the session's model calls go and whose key pays. A change
     /// applies from the session's next model call.
     pub provider: String,
+    /// The thinking level its model calls ask for; `null`: the model's default. A change applies
+    /// from the session's next model call.
+    pub effort: Option<Effort>,
     /// Whether a turn is running in this session.
     pub running: bool,
     /// UTC, RFC 3339 with milliseconds, like every timestamp in the API.
@@ -72,6 +75,9 @@ pub struct NewSession {
     pub tool_policies: BTreeMap<String, Policy>,
     /// Defaults to `providers::DEFAULT_PROVIDER`.
     pub provider: Option<String>,
+    /// `null` or left out: the model's default.
+    #[ts(optional = nullable)]
+    pub effort: Option<Effort>,
 }
 
 /// What a new session starts with when `NewSession` leaves a field out.
@@ -103,6 +109,27 @@ pub struct SessionUpdate {
     /// Merged into the session's policies: tools left out keep theirs.
     pub tool_policies: Option<BTreeMap<String, Policy>>,
     pub provider: Option<String>,
+    /// Left out: unchanged. `null`: the model's default. The daemon doesn't check that the model
+    /// takes the level: a model call it can't take fails with the provider's message (OpenRouter
+    /// uses the nearest level the model has).
+    #[serde(default, with = "present")]
+    #[ts(optional, as = "Option<Option<Effort>>")]
+    pub effort: Option<Option<Effort>>,
+}
+
+/// A field whose `null` isn't the same as leaving it out: `Some(None)` for `null`, `None` (by
+/// `default`) when it's left out. A `with` module, not `deserialize_with`, because ts-rs reads
+/// `with` (and then wants the `ts(as)` type).
+mod present {
+    use serde::{Deserialize, Deserializer};
+
+    pub fn deserialize<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+    where
+        D: Deserializer<'de>,
+        T: Deserialize<'de>,
+    {
+        Option::<T>::deserialize(deserializer).map(Some)
+    }
 }
 
 #[derive(Debug, Serialize, TS)]
@@ -180,10 +207,11 @@ pub struct Settings {
     pub model: String,
     pub tools: ToolSettings,
     pub provider: String,
+    pub effort: Option<Effort>,
 }
 
 const COLUMNS: &str = "id, title, model, hidden_toolsets, tool_policies, awaiting_call_id, \
-                       provider, created_at, updated_at";
+                       provider, effort, created_at, updated_at";
 
 fn session_from_row(row: &rusqlite::Row) -> rusqlite::Result<Session> {
     let tools = tool_settings_from_row(row)?;
@@ -195,10 +223,26 @@ fn session_from_row(row: &rusqlite::Row) -> rusqlite::Result<Session> {
         hidden_toolsets: tools.hidden_toolsets,
         awaiting_approval: row.get("awaiting_call_id")?,
         provider: row.get("provider")?,
+        effort: effort_from_row(row)?,
         running: false,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
     })
+}
+
+/// The column's CHECK keeps it to `Effort`'s names.
+fn effort_from_row(row: &rusqlite::Row) -> rusqlite::Result<Option<Effort>> {
+    let name: Option<String> = row.get("effort")?;
+    name.map(|name| {
+        Effort::parse(&name).ok_or_else(|| {
+            rusqlite::Error::FromSqlConversionFailure(
+                0,
+                rusqlite::types::Type::Text,
+                format!("chat_sessions.effort: unknown level {name:?}").into(),
+            )
+        })
+    })
+    .transpose()
 }
 
 fn tool_settings_from_row(row: &rusqlite::Row) -> rusqlite::Result<ToolSettings> {
@@ -268,12 +312,13 @@ pub fn create(
     model: &str,
     tools: &ToolSettings,
     provider: &str,
+    effort: Option<Effort>,
 ) -> rusqlite::Result<Session> {
     conn.query_row(
         &format!(
             "INSERT INTO chat_sessions
-                 (user_id, title, model, hidden_toolsets, tool_policies, provider)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6) RETURNING {COLUMNS}"
+                 (user_id, title, model, hidden_toolsets, tool_policies, provider, effort)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) RETURNING {COLUMNS}"
         ),
         params![
             user.0,
@@ -281,7 +326,8 @@ pub fn create(
             model,
             hidden_json(&tools.hidden_toolsets),
             policies_json(&tools.tool_policies),
-            provider
+            provider,
+            effort.map(Effort::as_str)
         ],
         session_from_row,
     )
@@ -316,6 +362,8 @@ pub struct Changes<'a> {
     /// Merged into the stored policies. Checked by `tools::check_policies`.
     pub tool_policies: Option<&'a BTreeMap<String, Policy>>,
     pub provider: Option<&'a str>,
+    /// `Some(None)` sets the model's default.
+    pub effort: Option<Option<Effort>>,
 }
 
 /// Makes `changes`, and moves `updated_at`, in `user`'s session `id`. `None` if it doesn't exist
@@ -334,6 +382,7 @@ pub fn update(
                  tool_policies = CASE WHEN ?5 IS NULL THEN tool_policies
                                       ELSE json_patch(tool_policies, ?5) END,
                  provider = COALESCE(?6, provider),
+                 effort = CASE WHEN ?7 THEN ?8 ELSE effort END,
                  updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
              WHERE id = ?1 AND user_id = ?2 RETURNING {COLUMNS}"
         ),
@@ -343,7 +392,9 @@ pub fn update(
             changes.model,
             changes.hidden_toolsets.map(hidden_json),
             changes.tool_policies.map(policies_patch),
-            changes.provider
+            changes.provider,
+            changes.effort.is_some(),
+            changes.effort.flatten().map(Effort::as_str)
         ],
         session_from_row,
     )
@@ -383,13 +434,15 @@ pub fn touch(conn: &Connection, id: i64) -> rusqlite::Result<()> {
 /// model call, which is how a change applies from the next call.
 pub fn settings(conn: &Connection, id: i64) -> rusqlite::Result<Settings> {
     conn.query_row(
-        "SELECT model, hidden_toolsets, tool_policies, provider FROM chat_sessions WHERE id = ?1",
+        "SELECT model, hidden_toolsets, tool_policies, provider, effort
+         FROM chat_sessions WHERE id = ?1",
         [id],
         |row| {
             Ok(Settings {
                 model: row.get("model")?,
                 tools: tool_settings_from_row(row)?,
                 provider: row.get("provider")?,
+                effort: effort_from_row(row)?,
             })
         },
     )
@@ -575,7 +628,7 @@ pub mod tests {
                     ("get_budget", Policy::Allow),
                 ]),
             };
-            let session = create(conn, ann, "t", "a/b", &tools, "openrouter")?;
+            let session = create(conn, ann, "t", "a/b", &tools, "openrouter", None)?;
             let stored = |conn: &Connection| -> rusqlite::Result<String> {
                 conn.query_row("SELECT tool_policies FROM chat_sessions", [], |r| r.get(0))
             };
@@ -642,7 +695,16 @@ pub mod tests {
         let db = Db::open_in_memory().unwrap();
         db.call(|conn| {
             let ann = insert_user(conn, "ann@example.com");
-            let id = create(conn, ann, "t", "a/b", &Default::default(), "openrouter")?.id;
+            let id = create(
+                conn,
+                ann,
+                "t",
+                "a/b",
+                &Default::default(),
+                "openrouter",
+                None,
+            )?
+            .id;
             set_awaiting(conn, id, "call-1")?;
             assert_eq!(
                 get(conn, ann, id)?.unwrap().awaiting_approval.as_deref(),
@@ -697,9 +759,33 @@ pub mod tests {
         db.call(|conn| {
             let ann = insert_user(conn, "ann@example.com");
             let bob = insert_user(conn, "bob@example.com");
-            let first = create(conn, ann, "first", "a/b", &Default::default(), "openrouter")?;
-            let second = create(conn, ann, "second", "a/b", &hide_usage(), "openrouter")?;
-            let theirs = create(conn, bob, "bobs", "a/b", &Default::default(), "openrouter")?;
+            let first = create(
+                conn,
+                ann,
+                "first",
+                "a/b",
+                &Default::default(),
+                "openrouter",
+                None,
+            )?;
+            let second = create(
+                conn,
+                ann,
+                "second",
+                "a/b",
+                &hide_usage(),
+                "openrouter",
+                None,
+            )?;
+            let theirs = create(
+                conn,
+                bob,
+                "bobs",
+                "a/b",
+                &Default::default(),
+                "openrouter",
+                None,
+            )?;
             assert_eq!(second.hidden_toolsets, ["usage"]);
             assert!(!first.running);
             assert_eq!(first.awaiting_approval, None);
@@ -740,7 +826,7 @@ pub mod tests {
         let db = Db::open_in_memory().unwrap();
         db.call(|conn| {
             let ann = insert_user(conn, "ann@example.com");
-            let session = create(conn, ann, "t", "a/b", &hide_usage(), "openrouter")?;
+            let session = create(conn, ann, "t", "a/b", &hide_usage(), "openrouter", None)?;
             let old = "2020-01-01T00:00:00.000Z";
             conn.execute("UPDATE chat_sessions SET updated_at = ?1", [old])?;
 
@@ -782,6 +868,71 @@ pub mod tests {
     }
 
     #[tokio::test]
+    async fn the_thinking_level_is_stored_kept_by_other_changes_and_cleared_by_null() {
+        let db = Db::open_in_memory().unwrap();
+        db.call(|conn| {
+            let ann = insert_user(conn, "ann@example.com");
+            let plain = create(
+                conn,
+                ann,
+                "t",
+                "a/b",
+                &Default::default(),
+                "openrouter",
+                None,
+            )?;
+            assert_eq!(plain.effort, None);
+            let session = create(
+                conn,
+                ann,
+                "t",
+                "a/b",
+                &Default::default(),
+                "openrouter",
+                Some(Effort::Xhigh),
+            )?;
+            assert_eq!(session.effort, Some(Effort::Xhigh));
+            let change = |effort| Changes {
+                effort,
+                ..Default::default()
+            };
+
+            let model_only = Changes {
+                model: Some("c/d"),
+                ..Default::default()
+            };
+            let kept = update(conn, ann, session.id, &model_only)?.unwrap();
+            assert_eq!(kept.effort, Some(Effort::Xhigh));
+            let set = update(conn, ann, session.id, &change(Some(Some(Effort::None))))?;
+            assert_eq!(set.unwrap().effort, Some(Effort::None));
+            assert_eq!(settings(conn, session.id)?.effort, Some(Effort::None));
+            let cleared = update(conn, ann, session.id, &change(Some(None)))?.unwrap();
+            assert_eq!(cleared.effort, None);
+            assert_eq!(settings(conn, session.id)?.effort, None);
+            assert_eq!(get(conn, ann, plain.id)?.unwrap().effort, None);
+
+            // The column takes only the levels' names.
+            let unknown = conn.execute(
+                "UPDATE chat_sessions SET effort = 'ultra' WHERE id = ?1",
+                [session.id],
+            );
+            assert!(unknown.is_err(), "{unknown:?}");
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn an_update_tells_a_left_out_level_from_a_null_one() {
+        let parse = |json: &str| serde_json::from_str::<SessionUpdate>(json).unwrap().effort;
+        assert_eq!(parse("{}"), None);
+        assert_eq!(parse(r#"{"effort": null}"#), Some(None));
+        assert_eq!(parse(r#"{"effort": "max"}"#), Some(Some(Effort::Max)));
+        assert!(serde_json::from_str::<SessionUpdate>(r#"{"effort": "ultra"}"#).is_err());
+    }
+
+    #[tokio::test]
     async fn adoption_gives_ownerless_sessions_to_the_user_and_leaves_owned_ones() {
         let db = Db::open_in_memory().unwrap();
         db.call(|conn| {
@@ -793,7 +944,15 @@ pub mod tests {
                     [title],
                 )?;
             }
-            let bobs = create(conn, bob, "bobs", "a/b", &Default::default(), "openrouter")?;
+            let bobs = create(
+                conn,
+                bob,
+                "bobs",
+                "a/b",
+                &Default::default(),
+                "openrouter",
+                None,
+            )?;
 
             assert_eq!(adopt_orphan_sessions(conn, ann)?, 2);
             let mut titles: Vec<String> = list(conn, ann)?.into_iter().map(|s| s.title).collect();
@@ -832,8 +991,26 @@ pub mod tests {
         let db = Db::open_in_memory().unwrap();
         db.call(|conn| {
             let ann = insert_user(conn, "ann@example.com");
-            let a = create(conn, ann, "a", "x/y", &Default::default(), "openrouter")?.id;
-            let b = create(conn, ann, "b", "x/y", &Default::default(), "openrouter")?.id;
+            let a = create(
+                conn,
+                ann,
+                "a",
+                "x/y",
+                &Default::default(),
+                "openrouter",
+                None,
+            )?
+            .id;
+            let b = create(
+                conn,
+                ann,
+                "b",
+                "x/y",
+                &Default::default(),
+                "openrouter",
+                None,
+            )?
+            .id;
             insert_call(conn, a, Some(1_000), Some((100, 10)))?;
             insert_call(conn, a, Some(250), Some((200, 20)))?;
             insert_call(conn, a, None, None)?; // no cost, no tokens reported
@@ -851,7 +1028,16 @@ pub mod tests {
                     cached_tokens: 0,
                 }
             );
-            let empty = create(conn, ann, "c", "x/y", &Default::default(), "openrouter")?.id;
+            let empty = create(
+                conn,
+                ann,
+                "c",
+                "x/y",
+                &Default::default(),
+                "openrouter",
+                None,
+            )?
+            .id;
             assert_eq!(
                 spend(conn, empty)?,
                 SessionSpend {
@@ -874,7 +1060,16 @@ pub mod tests {
         let db = Db::open_in_memory().unwrap();
         db.call(|conn| {
             let ann = insert_user(conn, "ann@example.com");
-            let a = create(conn, ann, "a", "x/y", &Default::default(), "openrouter")?.id;
+            let a = create(
+                conn,
+                ann,
+                "a",
+                "x/y",
+                &Default::default(),
+                "openrouter",
+                None,
+            )?
+            .id;
             insert_call(conn, a, None, None)?;
             insert_call(conn, a, None, None)?;
             insert_call(conn, a, None, None)?;
@@ -894,8 +1089,26 @@ pub mod tests {
         let db = Db::open_in_memory().unwrap();
         db.call(|conn| {
             let ann = insert_user(conn, "ann@example.com");
-            let a = create(conn, ann, "a", "x/y", &Default::default(), "openrouter")?.id;
-            let b = create(conn, ann, "b", "x/y", &Default::default(), "openrouter")?.id;
+            let a = create(
+                conn,
+                ann,
+                "a",
+                "x/y",
+                &Default::default(),
+                "openrouter",
+                None,
+            )?
+            .id;
+            let b = create(
+                conn,
+                ann,
+                "b",
+                "x/y",
+                &Default::default(),
+                "openrouter",
+                None,
+            )?
+            .id;
             let total = MAX_LISTED_CALLS + 5;
             for _ in 0..total {
                 insert_call(conn, a, Some(1), Some((1, 1)))?;
@@ -931,7 +1144,16 @@ pub mod tests {
         let db = Db::open_in_memory().unwrap();
         db.call(|conn| {
             let ann = insert_user(conn, "ann@example.com");
-            let id = create(conn, ann, "t", "x/y", &Default::default(), "openrouter")?.id;
+            let id = create(
+                conn,
+                ann,
+                "t",
+                "x/y",
+                &Default::default(),
+                "openrouter",
+                None,
+            )?
+            .id;
             // 12 characters of user text and a 6-character notice that is never sent.
             chat_store::insert_user(conn, id, "twelve chars", None)?;
             chat_store::insert_notice(conn, id, "ignore")?;

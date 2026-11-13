@@ -42,6 +42,64 @@ pub struct ToolCall {
     pub arguments: String,
 }
 
+/// How much a model thinks before it answers: a session's thinking level. Every provider names
+/// the same levels (OpenRouter's `reasoning.effort`, OpenAI's and Ollama's `reasoning_effort`,
+/// Anthropic's `output_config.effort`), but each model takes only some of them
+/// (`inference::ProviderModel::efforts`). `None` turns thinking off, where a model allows that.
+/// Ordered weakest to strongest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export)]
+pub enum Effort {
+    None,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+}
+
+impl Effort {
+    pub const ALL: [Effort; 7] = [
+        Effort::None,
+        Effort::Minimal,
+        Effort::Low,
+        Effort::Medium,
+        Effort::High,
+        Effort::Xhigh,
+        Effort::Max,
+    ];
+
+    /// The name every provider uses, and the database stores.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Effort::None => "none",
+            Effort::Minimal => "minimal",
+            Effort::Low => "low",
+            Effort::Medium => "medium",
+            Effort::High => "high",
+            Effort::Xhigh => "xhigh",
+            Effort::Max => "max",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Effort> {
+        Effort::ALL
+            .into_iter()
+            .find(|effort| effort.as_str() == name)
+    }
+
+    /// `names` as levels, strongest first, without repeats. Names this build doesn't know are
+    /// left out: a model's newer level is simply not offered.
+    pub fn strongest_first<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<Effort> {
+        let mut efforts: Vec<Effort> = names.into_iter().filter_map(Effort::parse).collect();
+        efforts.sort_unstable_by(|a, b| b.cmp(a));
+        efforts.dedup();
+        efforts
+    }
+}
+
 /// A reply's provider-specific content: passed back unchanged in later calls to the same kind of
 /// endpoint, and ignored by the others.
 #[derive(Clone, Debug, PartialEq)]
@@ -299,12 +357,13 @@ impl Endpoint<'_> {
 
 /// Sends `model` the conversation and returns its reply. One attempt, no retries: a retry could
 /// be billed twice, and the caller decides what a failure means. No `tools` field is sent when
-/// `tools` is empty.
+/// `tools` is empty, and no thinking level without `effort` (the model's default applies).
 pub async fn complete(
     http: &Client,
     endpoint: &Endpoint<'_>,
     dialect: Dialect,
     model: &str,
+    effort: Option<Effort>,
     messages: &[Message],
     tools: &[ToolSpec],
 ) -> Result<Completion, ChatError> {
@@ -317,6 +376,12 @@ pub async fn complete(
         Dialect::Ollama => "max_tokens",
     };
     body[max_tokens] = MAX_COMPLETION_TOKENS.into();
+    if let Some(effort) = effort {
+        match dialect {
+            Dialect::OpenRouter => body["reasoning"] = json!({ "effort": effort }),
+            Dialect::OpenAi | Dialect::Ollama => body["reasoning_effort"] = json!(effort),
+        }
+    }
     if !tools.is_empty() {
         body["tools"] = tools_json(tools).into();
     }
@@ -761,12 +826,14 @@ mod tests {
     use super::*;
     use crate::openrouter::INFERENCE_KEY_VAR;
 
-    /// Calls the fake in OpenRouter's dialect with a key, unless a test changes either.
+    /// Calls the fake in OpenRouter's dialect with a key and no thinking level, unless a test
+    /// changes them.
     struct TestClient {
         http: Client,
         base: Url,
         dialect: Dialect,
         key: Option<&'static str>,
+        effort: Option<Effort>,
     }
 
     impl TestClient {
@@ -780,6 +847,7 @@ mod tests {
                 base,
                 dialect: Dialect::OpenRouter,
                 key: Some("sk-test"),
+                effort: None,
             }
         }
 
@@ -804,6 +872,7 @@ mod tests {
                 &self.endpoint(),
                 self.dialect,
                 model,
+                self.effort,
                 messages,
                 tools,
             )
@@ -926,6 +995,47 @@ mod tests {
             .map(|seen| seen.body["model"].as_str().unwrap().to_owned())
             .collect();
         assert_eq!(models, ["a/one", "b/two"]);
+    }
+
+    #[tokio::test]
+    async fn each_dialect_sends_the_thinking_level_in_its_own_field() {
+        let reply = || answer(json!({ "role": "assistant", "content": "ok" }));
+        let fake = FakeEndpoint::start(vec![reply(), reply(), reply()]).await;
+        let mut client = TestClient::new(&fake);
+        client.effort = Some(Effort::Xhigh);
+        client.complete("a/b", &user("x"), &[]).await.unwrap();
+        client.dialect = Dialect::OpenAi;
+        client.effort = Some(Effort::None);
+        client.complete("gpt-x", &user("x"), &[]).await.unwrap();
+        client.dialect = Dialect::Ollama;
+        client.effort = Some(Effort::Low);
+        client
+            .complete("gpt-oss:20b", &user("x"), &[])
+            .await
+            .unwrap();
+
+        let seen = fake.seen();
+        assert_eq!(seen[0].body["reasoning"], json!({ "effort": "xhigh" }));
+        assert_eq!(seen[0].body.get("reasoning_effort"), None);
+        assert_eq!(seen[1].body["reasoning_effort"], "none");
+        assert_eq!(seen[1].body.get("reasoning"), None);
+        assert_eq!(seen[2].body["reasoning_effort"], "low");
+    }
+
+    #[test]
+    fn levels_come_strongest_first_without_repeats_or_unknown_names() {
+        assert_eq!(
+            Effort::strongest_first(["low", "max", "ultra", "none", "low", "xhigh"]),
+            [Effort::Max, Effort::Xhigh, Effort::Low, Effort::None]
+        );
+        for effort in Effort::ALL {
+            assert_eq!(Effort::parse(effort.as_str()), Some(effort));
+            assert_eq!(
+                json!(effort),
+                effort.as_str(),
+                "serde and the database agree"
+            );
+        }
     }
 
     #[test]

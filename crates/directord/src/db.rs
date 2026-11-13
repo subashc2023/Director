@@ -247,6 +247,9 @@ const MIGRATIONS: &[&str] = &[
     BEGIN
         UPDATE chat_sessions SET head_id = NEW.id WHERE id = NEW.session_id;
     END;",
+    // 11: a session's thinking level (`chat_completions::Effort`); NULL: the model's default.
+    "ALTER TABLE chat_sessions ADD COLUMN effort TEXT
+        CHECK (effort IN ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'));",
 ];
 
 /// The schema version this build writes: the number of migrations.
@@ -747,6 +750,34 @@ mod tests {
         assert_eq!(
             query::<i64>(&db, "SELECT head_id FROM chat_sessions WHERE id = 2"),
             [6]
+        );
+    }
+
+    #[test]
+    fn migration_11_gives_earlier_sessions_the_models_default_thinking_level() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("director.db");
+        let conn = Connection::open(&path).unwrap();
+        for sql in &MIGRATIONS[..10] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 10).unwrap();
+        conn.execute_batch("INSERT INTO chat_sessions (title, model) VALUES ('t', 'a/b');")
+            .unwrap();
+        drop(conn);
+
+        let db = Db::open(&path).unwrap();
+
+        assert_eq!(
+            query::<String>(&db, "SELECT COALESCE(effort, 'null') FROM chat_sessions"),
+            ["null"]
+        );
+        let conn = db.0.lock().unwrap();
+        conn.execute("UPDATE chat_sessions SET effort = 'xhigh'", [])
+            .unwrap();
+        assert!(
+            conn.execute("UPDATE chat_sessions SET effort = 'ultra'", [])
+                .is_err()
         );
     }
 

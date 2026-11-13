@@ -363,11 +363,13 @@ impl Chat {
         let mut reservation = self.reserve(None)?;
         let title = sessions::title_from(&input.text);
         let text = input.text;
+        let effort = input.effort;
         let (mut session, entry) = self
             .db
             .call(move |conn| {
                 let tx = conn.transaction()?;
-                let session = sessions::create(&tx, user, &title, &model, &tools, provider.id)?;
+                let session =
+                    sessions::create(&tx, user, &title, &model, &tools, provider.id, effort)?;
                 let entry = chat_store::insert_user(&tx, session.id, &text, None)?;
                 tx.commit()?;
                 Ok((session, entry))
@@ -379,10 +381,10 @@ impl Chat {
         Ok(NewSessionReply { session, entry })
     }
 
-    /// Changes the session's provider, model and/or tool settings; applies from its next model
-    /// call. A new provider or model is checked against the other as they will be after the
-    /// change: an OpenRouter session can't take `claude-haiku-5-5`, nor move to OpenRouter while
-    /// it keeps that model.
+    /// Changes the session's provider, model, thinking level and/or tool settings; applies from
+    /// its next model call. A new provider or model is checked against the other as they will be
+    /// after the change: an OpenRouter session can't take `claude-haiku-5-5`, nor move to
+    /// OpenRouter while it keeps that model.
     pub async fn update(
         &self,
         user: UserId,
@@ -400,6 +402,7 @@ impl Chat {
         }
         let tool_policies = update.tool_policies;
         let provider = update.provider;
+        let effort = update.effort;
         if let Some(provider) = &provider {
             providers::check_provider(provider).map_err(SessionError::Invalid)?;
         }
@@ -429,6 +432,7 @@ impl Chat {
                     hidden_toolsets: hidden_toolsets.as_deref(),
                     tool_policies: tool_policies.as_ref(),
                     provider: provider.as_deref(),
+                    effort,
                 };
                 let session = sessions::update(&tx, user, id, &changes)?;
                 tx.commit()?;
@@ -866,7 +870,13 @@ async fn drive_turn(
         let mut messages = vec![Message::System(system_prompt(&date, &specs))];
         messages.extend(history);
         let reply = match inference
-            .complete(provider, &settings.model, &messages, &specs)
+            .complete(
+                provider,
+                &settings.model,
+                settings.effort,
+                &messages,
+                &specs,
+            )
             .await
         {
             Ok(reply) => reply,
@@ -1233,6 +1243,7 @@ mod tests {
                     "vendor/model",
                     &Default::default(),
                     "openrouter",
+                    None,
                 )?;
                 assert_eq!(session.id, SESSION);
                 Ok(user)
@@ -1283,6 +1294,7 @@ mod tests {
                         model,
                         &Default::default(),
                         "openrouter",
+                        None,
                     )
                 })
                 .await
@@ -2101,7 +2113,15 @@ mod tests {
         let user = db
             .call(|conn| {
                 let user = insert_user(conn, "ann@example.com");
-                sessions::create(conn, user, "t", "a/b", &Default::default(), "openrouter")?;
+                sessions::create(
+                    conn,
+                    user,
+                    "t",
+                    "a/b",
+                    &Default::default(),
+                    "openrouter",
+                    None,
+                )?;
                 Ok(user)
             })
             .await
@@ -2645,6 +2665,66 @@ mod tests {
 
         assert_eq!(h.fake.seen()[0].body["model"], "vendor/model");
         assert_eq!(h.fake.seen()[1].body["model"], "changed/mid-turn");
+    }
+
+    #[tokio::test]
+    async fn the_thinking_level_goes_with_each_call_and_a_change_applies_to_the_next() {
+        let h = harness(vec![text_reply("a"), text_reply("b"), text_reply("c")]).await;
+        let app = app(&h);
+        let uri = format!("/sessions/{SESSION}");
+        let patch = |body: Value| {
+            let app = app.clone();
+            let uri = uri.clone();
+            async move { call(&app, Method::PATCH, &uri, Some(body)).await }
+        };
+
+        h.say("at the default").await;
+        let (status, session) = patch(json!({ "effort": "high" })).await;
+        assert_eq!(
+            (status, &session["effort"]),
+            (StatusCode::OK, &json!("high"))
+        );
+        // A change that leaves the level out keeps it.
+        let (_, session) = patch(json!({ "model": "other/model" })).await;
+        assert_eq!(session["effort"], "high");
+        h.say("at high").await;
+        let (_, session) = patch(json!({ "effort": null })).await;
+        assert_eq!(session["effort"], Value::Null);
+        h.say("at the default again").await;
+        // A name that isn't a level is refused like any malformed field, and changes nothing.
+        let (status, _) = patch(json!({ "effort": "ultra" })).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        let (_, state) = call(&app, Method::GET, &uri, None).await;
+        assert_eq!(state["session"]["effort"], Value::Null);
+
+        let seen = h.fake.seen();
+        let sent: Vec<Option<Value>> = (0..3)
+            .map(|n| seen[n].body.get("reasoning").cloned())
+            .collect();
+        assert_eq!(sent, [None, Some(json!({ "effort": "high" })), None]);
+    }
+
+    #[tokio::test]
+    async fn a_new_session_can_start_at_a_thinking_level() {
+        let h = harness(vec![text_reply("a")]).await;
+        let app = app(&h);
+        let (status, reply) = call(
+            &app,
+            Method::POST,
+            "/sessions",
+            Some(json!({
+                "text": "hi", "model": null, "effort": "low",
+                "hidden_toolsets": [], "tool_policies": {},
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+        assert_eq!(reply["session"]["effort"], "low");
+        h.chat.wait_idle().await;
+        assert_eq!(
+            h.fake.seen()[0].body["reasoning"],
+            json!({ "effort": "low" })
+        );
     }
 
     #[tokio::test]
@@ -4042,7 +4122,15 @@ mod tests {
         let user = db
             .call(|conn| {
                 let user = insert_user(conn, "ann@example.com");
-                sessions::create(conn, user, "t", "a/b", &Default::default(), "openrouter")?;
+                sessions::create(
+                    conn,
+                    user,
+                    "t",
+                    "a/b",
+                    &Default::default(),
+                    "openrouter",
+                    None,
+                )?;
                 chat_store::insert_user(conn, 1, "go", None)?;
                 conn.execute(
                     "INSERT INTO chat_entries (session_id, kind, model, tool_calls)

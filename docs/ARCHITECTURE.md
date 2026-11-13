@@ -48,6 +48,13 @@ features:
     - **Claude's thinking** is replayed verbatim within a turn and dropped from earlier turns,
       which the API always accepts. If a signature still stops matching mid-turn (the history
       window moved, a tool was switched), the call is sent once more without thinking.
+    - **Thinking level** (`effort`: none, minimal, low, medium, high, xhigh, max) is the
+      session's, or unset for the model's default. Levels belong to models, not providers: each
+      listed model carries the ones it takes (OpenRouter's catalog; Anthropic's model list; for
+      OpenAI, the catalog entry it is priced as), and the UI offers only those. The daemon checks
+      only the name; a provider that can't take a level refuses the call with its own message.
+      OpenAI's chat completions refuse tools with any level but `none` on current reasoning
+      models, its default included (see `plans/thinking-levels.md`).
   - **Tools come in toolsets:**
     - `projects`: `list_projects` and `create_project`;
     - `usage`: `get_budget`, which reads Usage.
