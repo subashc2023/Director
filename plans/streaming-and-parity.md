@@ -58,12 +58,13 @@ Anthropic (`/v1/messages`):
 - Already caching: requests carry top-level automatic `cache_control` (since 262683c).
 - Workspace: `anthropic-workspace-id: wrkspc_…` on every request for a key not scoped to a
   workspace. Live: with no header the API refuses ("not scoped to a workspace"); a made-up ID
-  gets 404. The user's ID got 503 "credential validation failed" (Anthropic side or access;
-  unresolved).
+  gets 404. The user's ID first got 503 "credential validation failed" twice, then, an hour
+  later, the model list (free) answered 200 with 15 models, both directly and through the daemon.
 - Claude 5.5 models think by default but omit the thinking text unless `thinking: {type:
   "adaptive", display: "summarized"}` is sent. Which models take that is in the model list's
-  `capabilities.thinking.types.adaptive.supported`. Not done: it can't be checked live while the
-  workspace answers 503 (follow-up).
+  `capabilities.thinking.types`; live: Haiku, Sonnet and Opus 5.5 have `adaptive`, Haiku 4.5
+  has only `enabled` (a budget). Not done: it changes every Anthropic request and needs a paid
+  call to check (follow-up).
 
 OpenAI (`/v1/responses`):
 - Stream: `stream: true`; SSE with `event:` and `data:`, dispatch on `data.type`.
@@ -155,8 +156,10 @@ Checked live without spending, on a QA daemon (port 7787, database copy):
   then the streamed copy gave way to the stored reply. The thinking picker for Gemma offers
   Default and Off.
 
-Not checked live: Anthropic (the user's workspace answers 503 "credential validation failed")
-and OpenAI streams (each needs a paid call), and Ollama (not running).
+Not checked live: Anthropic and OpenAI streams (each needs a paid call), Claude's streamed
+`reasoning_details` replayed across a tool call on OpenRouter (Claude now thinks by default
+there; paid), and Ollama (not running). Anthropic's workspace header was checked on the free
+model list.
 
 ## Parity: what each provider offers that isn't used yet
 

@@ -86,7 +86,8 @@ Other providers' base URLs are fixed. The daemon ignores the SDKs' variables suc
 
 **What a call costs.** OpenRouter reports each call's cost. Anthropic and OpenAI report only
 tokens, so the daemon estimates the cost from OpenRouter's public price list (read at most once an
-hour), including prompt-cache and long-prompt prices; the UI marks these with `≈`. A model the list
+hour), including prompt-cache and long-prompt prices; the UI marks these costs with `≈`, and the
+prices of each model priced this way with ⓘ. A model the list
 doesn't have is unpriced, never counted as free. Ollama calls cost nothing.
 
 **Where a key comes from:**
