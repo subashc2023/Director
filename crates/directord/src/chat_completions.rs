@@ -1106,6 +1106,7 @@ fn merge_detail(details: &mut Vec<Value>, piece: Value) {
 #[cfg(test)]
 pub mod fake {
     use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     use axum::Router;
@@ -1113,6 +1114,7 @@ pub mod fake {
     use axum::extract::State;
     use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
     use axum::response::{IntoResponse, Response};
+    use http_body_util::BodyExt;
     use http_body_util::channel::Channel;
     use serde_json::Value;
     use tokio::sync::Notify;
@@ -1191,6 +1193,23 @@ pub mod fake {
     struct Shared {
         script: Mutex<VecDeque<Reply>>,
         seen: Mutex<Vec<Seen>>,
+        abandoned: AtomicUsize,
+    }
+
+    /// Owned by a streamed reply's body. The server drops the body once the reply has ended, or
+    /// once it sees the client's connection close; dropped before the reply's last part was sent
+    /// (`sent`), it counts the reply abandoned.
+    struct Unfinished {
+        sent: Arc<AtomicBool>,
+        shared: Arc<Shared>,
+    }
+
+    impl Drop for Unfinished {
+        fn drop(&mut self) {
+            if !self.sent.load(Ordering::SeqCst) {
+                self.shared.abandoned.fetch_add(1, Ordering::SeqCst);
+            }
+        }
     }
 
     pub struct FakeEndpoint {
@@ -1205,6 +1224,7 @@ pub mod fake {
             let shared = Arc::new(Shared {
                 script: Mutex::new(script.into()),
                 seen: Mutex::new(Vec::new()),
+                abandoned: AtomicUsize::new(0),
             });
             let app = Router::new()
                 .fallback(handle)
@@ -1220,6 +1240,12 @@ pub mod fake {
         /// The requests received so far, oldest first.
         pub fn seen(&self) -> std::sync::MutexGuard<'_, Vec<Seen>> {
             self.shared.seen.lock().unwrap()
+        }
+
+        /// Streamed replies whose client went away before their last part was sent. Counted when
+        /// the server notices the connection close, a moment after the client drops it.
+        pub fn abandoned(&self) -> usize {
+            self.shared.abandoned.load(Ordering::SeqCst)
         }
     }
 
@@ -1281,6 +1307,11 @@ pub mod fake {
                         .into_response();
                 };
                 let (mut sender, body) = Channel::<Bytes, std::convert::Infallible>::new(4);
+                let sent = Arc::new(AtomicBool::new(false));
+                let unfinished = Unfinished {
+                    sent: Arc::clone(&sent),
+                    shared: Arc::clone(&shared),
+                };
                 tokio::spawn(async move {
                     for part in parts {
                         match part {
@@ -1292,6 +1323,13 @@ pub mod fake {
                             Part::Wait(gate) => gate.notified().await,
                         }
                     }
+                    // Before `sender` drops, which ends the body.
+                    sent.store(true, Ordering::SeqCst);
+                });
+                // The closure owns `unfinished`, so it drops with the body.
+                let body = body.map_frame(move |frame| {
+                    let _owned = &unfinished;
+                    frame
                 });
                 (
                     status,
@@ -2193,6 +2231,59 @@ mod tests {
                 ("text", "Two calls.".to_owned())
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn dropping_a_call_mid_stream_closes_its_connection() {
+        use super::fake::Part;
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+
+        let finish = json!({ "id": "gen-1", "model": "vendor/model-2026",
+                             "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }] });
+        let never = Arc::new(Notify::new());
+        let fake = FakeEndpoint::start(vec![
+            Reply::stream(vec![
+                Part::Bytes(super::fake::sse_bytes(&[chunk(
+                    json!({ "content": "Hel" }),
+                )])),
+                Part::Wait(never),
+                Part::Bytes(super::fake::sse_bytes(&[finish.clone(), json!("[DONE]")])),
+            ]),
+            trickled(&[
+                chunk(json!({ "content": "Whole." })),
+                finish,
+                json!("[DONE]"),
+            ]),
+        ])
+        .await;
+        let client = TestClient::new(&fake);
+
+        // The call is dropped once its first text has arrived, as a stopped turn drops it.
+        let first_text = Notify::new();
+        let on_delta = |_: Delta<'_>| first_text.notify_one();
+        let messages = user("x");
+        tokio::select! {
+            _ = client.streamed("vendor/model", &messages, &[], &on_delta) => {
+                panic!("the reply can't end while its stream waits");
+            }
+            () = first_text.notified() => {}
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while fake.abandoned() == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the server saw the connection close");
+
+        // A reply read to its end isn't counted.
+        let whole = client
+            .complete("vendor/model", &user("x"), &[])
+            .await
+            .unwrap();
+        assert_eq!(whole.text.as_deref(), Some("Whole."));
+        assert_eq!(fake.abandoned(), 1);
     }
 
     #[tokio::test]
