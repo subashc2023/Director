@@ -69,7 +69,7 @@ Daemon settings are environment variables:
 | `DIRECTOR_DATA_DIR`         | `data`                       | Directory for `director.db`.                                                            |
 | `DIRECTOR_WEB_DIR`          | `apps/web/build/client`      | Built UI to serve; when unset and absent, API only.                                     |
 | `RUST_LOG`                  | `info`                       | Log filter, e.g. `info,tower_http=debug` for requests.                                  |
-| `OPENROUTER_API_KEY`        | unset                        | OpenRouter inference key: the Director's model calls and the Supply page's key section. |
+| `OPENROUTER_API_KEY`        | unset                        | OpenRouter inference key: the Director's model calls and the Usage page's key section.  |
 | `OPENROUTER_MANAGEMENT_KEY` | unset                        | OpenRouter management key, used read-only: balance, 30-day activity, BYOK keys.         |
 | `DIRECTOR_MODEL`            | `anthropic/claude-haiku-5.5` | The model new chat sessions start with. A `:free` model costs nothing.                  |
 
@@ -84,6 +84,20 @@ the UI.
 pnpm check
 ```
 
-Runs `cargo fmt --check`, `clippy -D warnings`, `cargo test` (which also regenerates
-`apps/web/app/bindings`), the TypeScript typecheck and the web build. Changing an API type in
-Rust without updating the UI fails the typecheck.
+Runs:
+
+- `cargo fmt --check`;
+- `clippy -D warnings`;
+- `cargo test`, which also regenerates `apps/web/app/bindings`;
+- the TypeScript typecheck;
+- the theme check (`apps/web/scripts/check-themes.mjs`);
+- the web build.
+
+Changing an API type in Rust without updating the UI fails the typecheck.
+
+The theme check fails in two cases:
+
+- **Contrast.** Some palette and accent pair in `apps/web/app/themes.ts` leaves text, controls or
+  states below their contrast minimum. The rules are in `theme-check.ts`.
+- **Colour use in `app.css`.** The file uses a colour value, or a variable that isn't a theme
+  token. All colours come from tokens.

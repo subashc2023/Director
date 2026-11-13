@@ -232,7 +232,8 @@ function cacheShare(cached: number | null, prompt: number | null): string | null
 
 function Totals({ context }: { context: SessionContext }) {
   const { spend } = context;
-  const cached = cacheShare(spend.cached_tokens, spend.prompt_tokens);
+  // The total counts calls that didn't report their cache as 0, so a 0 here means "unknown".
+  const cached = spend.cached_tokens === 0 ? null : cacheShare(spend.cached_tokens, spend.prompt_tokens);
   return (
     <>
       <h2>Session</h2>

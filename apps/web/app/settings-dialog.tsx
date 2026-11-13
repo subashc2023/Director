@@ -84,7 +84,8 @@ export function SettingsDialog({
               );
             })}
           </nav>
-          <div className="settings-panel">
+          {/* Keyed, so each tab opens scrolled to its top. */}
+          <div className="settings-panel" key={tab}>
             {tab === "account" ? <AccountSettings user={user} /> : <AppearanceSettings />}
           </div>
         </div>

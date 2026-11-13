@@ -914,7 +914,9 @@ dialog.settings::backdrop {
   box-shadow: inset 3px 0 0 var(--accent);
 }
 
+/* Positioned, so visually hidden text inside it can't stretch the dialog's own scroll area. */
 .settings-panel {
+  position: relative;
   grid-area: panel;
   min-height: 0;
   padding: 20px 24px;
@@ -1315,6 +1317,14 @@ tbody th {
   align-items: center;
   gap: 8px;
   min-width: 0;
+  container-type: inline-size;
+}
+
+/* The key hint is the first thing to go when the line is short, before the chips' text. */
+@container (max-width: 44rem) {
+  .keys {
+    display: none;
+  }
 }
 
 /* On a narrow bar the chips' text gives way, down to their icons; Send always shows. */

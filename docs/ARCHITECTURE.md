@@ -38,9 +38,11 @@ features:
     - `get_budget`, which reads Usage.
   - **Turns.** A turn runs as a background task that appends every step to `chat_entries` as it
     happens, and the UI polls for new entries. One turn runs per session, at most four at once.
-  - **Context.** `GET /api/sessions/:id/context` splits the context window into system prompt,
-    tool definitions and messages. The total is what the provider reported for the last call; the
-    split is estimated at characters ÷ 4.
+  - **Context.** `GET /api/sessions/:id/context` returns three things:
+    - the session's spend;
+    - the context window, split into system prompt, tool definitions and messages. The total is
+      what the provider reported for the last call; the split is estimated at characters ÷ 4;
+    - the latest 200 model calls, each with its tools, tokens, prompt-cache hits and cost.
 
 Keys come from environment variables (`OPENROUTER_API_KEY`, `OPENROUTER_MANAGEMENT_KEY`) and are
 held in a `Secret` type that never prints.

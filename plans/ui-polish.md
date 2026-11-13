@@ -1,6 +1,6 @@
 # UI polish: 4rem frame, settings modal, themes, per-call context
 
-Status: in progress. Branch `ui-polish`, off `workspace`. The user said "go ahead and get started",
+Status: built, awaiting review. Branch `ui-polish`, off `workspace`. The user said "go ahead and get started",
 so this plan is a record rather than a proposal waiting for approval.
 
 ## Goal
@@ -163,8 +163,9 @@ entry arrives, not only when a turn starts and ends: one loopback GET per entry.
   - `const PALETTES: readonly Palette[]` and `const ACCENTS: readonly Accent[]`;
   - `function themeTokens(palette, accent): Record<TokenName, string>`.
 
-  `theme-check.ts` exports `themeProblems(): string[]` and
-  `cssProblems(css: string, layoutVars: readonly string[]): string[]`.
+  `theme-check.ts` exports `themeProblems(palettes, accents, tokensFor): string[]` (it takes the
+  data as parameters, so it needs only type imports) and
+  `cssProblems(css: string, knownVars: readonly string[]): string[]`.
 - **The tokens:**
   - surfaces: `bg`, `surface`, `surface-2`, `raised`, `control`;
   - text: `fg`, `fg-muted`, `danger`;
@@ -218,3 +219,49 @@ entry arrives, not only when a turn starts and ends: one loopback GET per entry.
 - **Prefs:** a stored `theme` keeps working; new fields fall back to their defaults.
 - **Routes:** `/settings` and `/account` stop existing, and bookmarks to them land on the 404
   page.
+
+## Progress
+
+- `f418f06` Plan.
+- `9e2e89a` Theme data and the contrast check (agent, merged as `9728eeb`).
+  - 25 palette × accent pairs pass.
+  - A deliberately broken `fg-muted` failed 25 checks.
+- `6a9b374` and `660758b` Migration 5, the per-call list and the tool text (agent, merged as
+  `d33852f`).
+  - 206 daemon tests pass.
+  - Making the parser ignore `cached_tokens` fails the parsing test and the context-route test;
+    I ran this after the merge.
+- `af31fee` The UI, plus a follow-up commit with fixes from the live check.
+
+### Live check
+
+On a copy of the database, with the free model, on port 7787. The user's own daemon was holding
+7777.
+
+Verified:
+
+- the 4rem frame and the logo;
+- the strips in both states, with the toggle staying put;
+- the settings modal from the user menu:
+  - a profile save updates the user corner;
+  - Esc closes it;
+- Obsidian with Blue, then Light with Stone and Green, each surviving a reload;
+- a live turn adds its two calls to the Context list as entries arrive;
+- the transcript has no meta lines;
+- the phone layout, and the right sidebar as an overlay;
+- no console errors.
+
+Fixed during the check:
+
+- the sign-ins table's visually hidden header stretched the dialog's scroll area;
+- the settings panel kept its scroll position between tabs;
+- the key hint squeezed the chips to their icons on a short line, so it now hides first, through a
+  container query;
+- the session's "0% cached" counted calls that reported no cache data.
+
+## Deviations
+
+- **Bars on narrow screens.** Under 720px the bars are 3rem, not 4rem. Two 4rem sidebars took a
+  third of a 375px phone.
+- **Corners.** The top-right corner is empty while the right sidebar is collapsed, and the
+  bottom-right corner is always empty.
