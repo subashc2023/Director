@@ -830,6 +830,31 @@ main[data-fill] {
   width: 6.5rem;
 }
 
+/* The model browser reuses .endpoints: name, context, price. */
+.endpoints.models .num:nth-child(2) {
+  width: 3.25rem;
+}
+
+.endpoints.models .num:nth-child(3) {
+  width: 6.5rem;
+}
+
+.models .model-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.link {
+  padding: 0;
+  color: var(--accent);
+  text-decoration: underline;
+  background: none;
+  border: 0;
+  cursor: pointer;
+}
+
 .switch {
   position: relative;
   display: flex;

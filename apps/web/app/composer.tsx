@@ -104,7 +104,7 @@ function ConfigLine({
   const awaiting = !view.running && view.session?.awaiting_approval != null;
   const usage =
     context.status === "ready"
-      ? contextUsage(context.data, models.status === "ready" ? models.data : null)
+      ? contextUsage(context.data, models.status === "ready" ? models.data.models : null)
       : null;
   return (
     <div className="config-line">

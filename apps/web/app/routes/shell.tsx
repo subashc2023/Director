@@ -1,4 +1,3 @@
-import { useState } from "react";
 import { Link, Outlet, redirect, useMatches } from "react-router";
 import { api } from "../api";
 import type { AuthState } from "../bindings/AuthState";
@@ -7,7 +6,7 @@ import { LeftSidebar, UserCorner } from "../left-sidebar";
 import { settle } from "../load";
 import { usePrefs } from "../prefs";
 import { RightSidebar, RightTitle } from "../right-sidebar";
-import { SettingsDialog, type SettingsTab } from "../settings-dialog";
+import { SettingsDialog } from "../settings-dialog";
 import { useWorkspace, WorkspaceProvider } from "../workspace";
 import type { Route } from "./+types/shell";
 
@@ -63,11 +62,10 @@ export default function Shell({ loaderData }: Route.ComponentProps) {
  */
 function Grid({ user, projects }: Pick<Route.ComponentProps["loaderData"], "user" | "projects">) {
   const { leftOpen, rightOpen } = usePrefs();
-  const { view, setBottomSlot } = useWorkspace();
+  const { view, setBottomSlot, settings, setSettings } = useWorkspace();
   const matches = useMatches();
   const handle = pageHandle(matches.at(-1)?.handle);
   const title = view?.session?.title ?? handle.title ?? "Director";
-  const [settings, setSettings] = useState<SettingsTab | null>(null);
 
   return (
     <div className="workspace" data-left={leftOpen ? "open" : "closed"} data-right={rightOpen ? "open" : "closed"}>
