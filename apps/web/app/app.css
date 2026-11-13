@@ -60,6 +60,7 @@ a {
 input:is(:not([type]), [type="text"], [type="email"], [type="password"], [type="search"]),
 button,
 .button,
+select,
 textarea {
   font: inherit;
   padding: 6px 10px;
@@ -85,8 +86,66 @@ button,
 }
 
 button:hover,
-.button:hover {
+.button:hover,
+select:enabled:hover {
   border-color: var(--fg-muted);
+}
+
+select:disabled {
+  opacity: 0.6;
+}
+
+/*
+ * Where the browser has the customizable select (Chromium, so the desktop app's WebView2 too),
+ * the open list is themed like the menus. Elsewhere selects keep the browser's own list.
+ */
+@supports (appearance: base-select) {
+  select,
+  ::picker(select) {
+    appearance: base-select;
+  }
+
+  select::picker-icon {
+    color: var(--fg-muted);
+  }
+
+  /* As wide as the select; long names wrap. */
+  ::picker(select) {
+    width: anchor-size(width);
+    margin-block: 4px;
+    padding: 4px;
+    color: var(--fg);
+    background: var(--raised);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    box-shadow: var(--shadow);
+  }
+
+  option {
+    padding: 6px 10px;
+    white-space: normal;
+    border-radius: 6px;
+  }
+
+  option:is(:hover, :focus-visible) {
+    background: var(--surface-2);
+    outline: none;
+  }
+
+  option::checkmark {
+    color: var(--accent);
+  }
+
+  optgroup {
+    padding-top: 6px;
+    font-size: 0.8rem;
+    color: var(--fg-muted);
+  }
+
+  optgroup option {
+    font-size: 1rem;
+    color: var(--fg);
+  }
 }
 
 button:disabled {
@@ -234,7 +293,6 @@ label:has(> input:is(:not([type]), [type="text"], [type="email"], [type="passwor
 
 .bl {
   grid-area: bl;
-  padding: 0 calc((var(--bar) - 2.25rem) / 2 - 1px);
   border-right: 1px solid var(--line);
   border-top: 1px solid var(--line);
 }
@@ -360,6 +418,12 @@ main[data-fill] {
 .workspace[data-left="open"] .left .strip,
 .workspace[data-right="open"] .right .strip {
   border-bottom: 1px solid var(--line);
+}
+
+/* Expanded, the left strip's tabs share the sidebar's width, so the row reaches its edge. */
+.workspace[data-left="open"] .left .square {
+  flex: 1 1 0;
+  width: auto;
 }
 
 .strip-gap {
@@ -570,22 +634,28 @@ main[data-fill] {
   }
 }
 
+/* The whole corner is the button, so its hover fills the corner square like the tabs'. */
 .user-btn {
   display: flex;
+  align-self: stretch;
   align-items: center;
   gap: 8px;
   width: 100%;
-  height: 2.75rem;
-  padding: 0;
+  padding: 0 calc((var(--bar) - 2.25rem) / 2 - 1px);
   text-align: left;
   color: var(--fg);
   background: none;
   border: 0;
-  border-radius: 999px;
+  border-radius: 0;
 }
 
 .user-btn:hover {
   background: var(--surface-2);
+}
+
+/* Inside, since the corner clips anything past its edge. */
+.user-btn:focus-visible {
+  outline-offset: -2px;
 }
 
 .workspace[data-left="closed"] .user-btn {
@@ -1536,8 +1606,16 @@ tbody th {
   display: block;
 }
 
+/* Inline-block, so each key's border box counts toward its line's height and the two lines
+   can't overlap. */
 .keys kbd {
+  display: inline-block;
   font-size: 0.7rem;
+  line-height: 1.3;
+}
+
+.keys > span + span {
+  margin-top: 3px;
 }
 
 .send {
