@@ -1363,12 +1363,19 @@ mod tests {
                 .into_response();
         }
         match fake.answers.get(path) {
-            Some((status, body)) => (
-                StatusCode::from_u16(*status).unwrap(),
-                [(header::CONTENT_TYPE, "application/json")],
-                body.clone(),
-            )
-                .into_response(),
+            Some((status, body)) => {
+                let mut response = (
+                    StatusCode::from_u16(*status).unwrap(),
+                    [(header::CONTENT_TYPE, "application/json")],
+                    body.clone(),
+                )
+                    .into_response();
+                if (300..400).contains(status) {
+                    let location = header::HeaderValue::from_static("/api/v1/models");
+                    response.headers_mut().insert(header::LOCATION, location);
+                }
+                response
+            }
             None => (
                 StatusCode::NOT_FOUND,
                 json!({"error": {"code": 404, "message": "no such thing"}}).to_string(),
@@ -1834,6 +1841,59 @@ mod tests {
         // Exactly at the cap is accepted.
         client.max_body_bytes = size;
         assert!(client.models().await.is_ok());
+    }
+
+    /// Answers every request with `chunks` as a chunked body and no `Content-Length`, so only
+    /// the cap on bytes actually read can stop it.
+    fn chunked_server(chunks: &'static [&'static str]) -> Url {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base =
+            Url::parse(&format!("http://{}/api/v1", listener.local_addr().unwrap())).unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut request = [0u8; 4096];
+                // A small GET arrives in one read; the content doesn't matter.
+                assert!(stream.read(&mut request).unwrap() > 0);
+                let mut response = String::from(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                     Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                );
+                for chunk in chunks {
+                    response += &format!("{:x}\r\n{chunk}\r\n", chunk.len());
+                }
+                response += "0\r\n\r\n";
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
+        base
+    }
+
+    #[tokio::test]
+    async fn a_chunked_body_with_no_length_is_capped_while_it_streams() {
+        let base = chunked_server(&["{\"data\"", ":[]}"]); // 11 bytes of valid JSON
+        let mut client = client(base, false, false);
+        client.max_body_bytes = 10;
+        let err = client.models().await.unwrap_err();
+        assert!(
+            matches!(&err, OpenRouterError::BadResponse(m) if m.contains("larger")),
+            "{err:?}"
+        );
+        client.max_body_bytes = 11;
+        assert_eq!(client.models().await.unwrap().models.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_redirect_is_not_followed_so_a_key_never_travels_with_it() {
+        let (base, seen) =
+            fake_openrouter(&[("/byok", 302, ""), ("/models", 200, MODELS_JSON)]).await;
+        let err = client(base, false, true).byok_keys().await.unwrap_err();
+        assert!(
+            matches!(&err, OpenRouterError::Unavailable(m) if m.starts_with("HTTP 302")),
+            "{err:?}"
+        );
+        assert_eq!(seen.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
