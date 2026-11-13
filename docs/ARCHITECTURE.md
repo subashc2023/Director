@@ -42,7 +42,12 @@ features:
       Claude's whole content with its thinking) is stored with the reply and sent back only to
       the same kind of API.
     - `GET /api/providers/:id/models` lists every model the provider has: OpenRouter's public
-      catalog, or the provider's own list priced from that catalog.
+      catalog, or the provider's own list priced from that catalog. Each model carries a family
+      (`families.rs`: "GPT 6.1", "Claude 5.5") and, on OpenRouter, a group (its author).
+    - **Model visibility** (`visibility.rs`, migration 13). Each account keeps rules that hide or
+      show models in the picker, by provider, group, family or model, the most specific rule
+      winning and no rule meaning shown. `GET` and `PUT /api/models/visibility` read and replace
+      the list; clients apply it, and the model list stays complete.
     - **Cost.** OpenRouter reports it. Anthropic and OpenAI calls are estimated from OpenRouter's
       price list (`pricing.rs`, read at most hourly), cache and long-prompt prices included; a
       model it doesn't list is unpriced. Ollama calls cost nothing.

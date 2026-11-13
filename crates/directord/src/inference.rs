@@ -11,6 +11,7 @@ use crate::anthropic;
 use crate::chat_completions::{
     self, ApiKey, CallOptions, ChatError, Completion, Effort, Endpoint, Message, ToolSpec,
 };
+use crate::families;
 use crate::keys::Keys;
 use crate::money::UsdNanos;
 use crate::openai;
@@ -25,6 +26,11 @@ pub struct ProviderModel {
     /// What a session stores as its model.
     pub id: String,
     pub name: String,
+    /// What the model is listed under: OpenRouter's author, the part of the id before the first
+    /// "/". `None` for the other providers.
+    pub group: Option<String>,
+    /// The model's family within the provider, such as "GPT 6.1" (`families::family`).
+    pub family: String,
     pub context_length: Option<u32>,
     /// Most tokens a reply may use, thinking included, when the provider says: OpenRouter's from
     /// its catalog, Anthropic's from its model list, OpenAI's from the catalog entry it is priced
@@ -219,6 +225,8 @@ impl Inference {
                     // Neither Anthropic nor OpenAI says, and the catalog's is OpenRouter's own.
                     default_effort: None,
                     name: model.name.unwrap_or_else(|| model.id.clone()),
+                    group: None,
+                    family: families::family(&model.id),
                     id: model.id,
                     context_length: model.context_length,
                     prices: match provider.pricing {
@@ -273,6 +281,8 @@ fn catalog_model(model: &PricedModel) -> ProviderModel {
     ProviderModel {
         id: summary.id.clone(),
         name: summary.name.clone(),
+        group: families::author(&summary.id),
+        family: families::family(&summary.id),
         context_length: Some(summary.context_length),
         max_output_tokens: summary.max_output_tokens,
         prices: Some(summary.prices.clone()),
@@ -738,6 +748,18 @@ mod tests {
         assert_eq!(most(embedding), None);
         assert_eq!(most(&anthropic.models[0]), Some(64_000));
         assert_eq!(most(&ollama.models[0]), None);
+        // Groups are OpenRouter's authors only; families come from the id either way.
+        let placed = |model: &ProviderModel| (model.group.clone(), model.family.clone());
+        assert_eq!(
+            placed(&openrouter.models[0]),
+            (Some("anthropic".to_owned()), "Claude 5.5".to_owned())
+        );
+        assert_eq!(placed(gpt), (None, "GPT".to_owned()));
+        assert_eq!(
+            placed(&anthropic.models[0]),
+            (None, "Claude 5.5".to_owned())
+        );
+        assert_eq!(placed(&ollama.models[0]), (None, "Llama 3.2".to_owned()));
         assert_eq!(fake.seen().len(), 4);
     }
 

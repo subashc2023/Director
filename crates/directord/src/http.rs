@@ -25,6 +25,7 @@ use crate::inference::Inference;
 use crate::openrouter::{self, OpenRouter, OpenRouterError};
 use crate::projects;
 use crate::providers;
+use crate::visibility;
 
 /// The long-lived services the routes use. Each feature's routes get only the part they need.
 pub struct AppState {
@@ -49,7 +50,8 @@ pub fn router(state: AppState, web_dir: Option<&Path>) -> io::Result<Router> {
     let api = Router::new()
         .route("/health", get(health))
         .merge(auth::routes().with_state(Arc::clone(&state.auth)))
-        .merge(projects::routes().with_state(state.db))
+        .merge(projects::routes().with_state(state.db.clone()))
+        .merge(visibility::routes().with_state(state.db))
         .merge(openrouter::routes().with_state(state.openrouter))
         .merge(chat::routes().with_state(state.chat))
         .merge(providers::routes().with_state(state.inference))
@@ -875,6 +877,8 @@ mod tests {
             (Method::GET, "/api/me/logins"),
             (Method::GET, "/api/openrouter/balance"),
             (Method::GET, "/api/chat"),
+            (Method::GET, "/api/models/visibility"),
+            (Method::PUT, "/api/models/visibility"),
             (Method::GET, "/api/no-such-route"),
             (Method::GET, "/api/health/"),
             (Method::DELETE, "/api/health"),

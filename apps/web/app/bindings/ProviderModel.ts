@@ -9,7 +9,16 @@ export type ProviderModel = {
 /**
  * What a session stores as its model.
  */
-id: string, name: string, context_length: number | null, 
+id: string, name: string, 
+/**
+ * What the model is listed under: OpenRouter's author, the part of the id before the first
+ * "/". `None` for the other providers.
+ */
+group: string | null, 
+/**
+ * The model's family within the provider, such as "GPT 6.1" (`families::family`).
+ */
+family: string, context_length: number | null, 
 /**
  * Most tokens a reply may use, thinking included, when the provider says: OpenRouter's from
  * its catalog, Anthropic's from its model list, OpenAI's from the catalog entry it is priced
