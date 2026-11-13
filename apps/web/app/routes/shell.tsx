@@ -40,6 +40,14 @@ export async function clientLoader({ request }: Route.ClientLoaderArgs) {
   return { user: auth.user, projects: await settle(api<Project[]>("/projects")) };
 }
 
+/**
+ * Every navigation reloads the shell: the Director creates projects from the chat, and another
+ * browser can sign this one out, neither of which is a route action here. Two loopback calls.
+ */
+export function shouldRevalidate() {
+  return true;
+}
+
 export default function Shell({ loaderData }: Route.ComponentProps) {
   return (
     <WorkspaceProvider>
