@@ -3,13 +3,17 @@
 
 mod db;
 mod http;
+mod money;
+mod openrouter;
 mod projects;
+mod secret;
 
 use std::env::{self, VarError};
 use std::error::Error;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use tracing_subscriber::EnvFilter;
 
@@ -54,7 +58,8 @@ async fn run() -> Result<(), BoxError> {
         db::Db::open(&db_path).map_err(|err| format!("opening {}: {err}", db_path.display()))?;
 
     let web_dir = web_dir()?;
-    let app = http::router(http::AppState { db }, web_dir.as_deref());
+    let openrouter = Arc::new(openrouter::OpenRouter::from_env()?);
+    let app = http::router(http::AppState { db, openrouter }, web_dir.as_deref());
 
     let listener = tokio::net::TcpListener::bind(addr)
         .await

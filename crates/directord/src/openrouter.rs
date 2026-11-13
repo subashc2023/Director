@@ -1,0 +1,1909 @@
+//! OpenRouter's account and catalog API, read-only. This is the only module that talks to it;
+//! inference goes through a different client. Every call is a GET with a timeout, a body cap and
+//! no retries (the UI has a Retry button), and every answer is parsed into the types below once,
+//! here.
+//!
+//! Keys come from the environment (`OPENROUTER_API_KEY` for inference, and
+//! `OPENROUTER_MANAGEMENT_KEY` for account calls). Each call sends only the key it needs, and
+//! only to the fixed base URL. Nothing is cached: every call reads OpenRouter live.
+
+use std::cmp::Reverse;
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::extract::{Path, State};
+use axum::routing::get;
+use axum::{Json, Router};
+use reqwest::{Client, Url};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use ts_rs::TS;
+
+use crate::http::ApiError;
+use crate::money::UsdNanos;
+use crate::secret::Secret;
+
+const BASE_URL: &str = "https://openrouter.ai/api/v1";
+const INFERENCE_KEY_VAR: &str = "OPENROUTER_API_KEY";
+const MANAGEMENT_KEY_VAR: &str = "OPENROUTER_MANAGEMENT_KEY";
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const TOTAL_TIMEOUT: Duration = Duration::from_secs(20);
+/// The catalog is under 1 MiB today.
+const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// Longest piece of OpenRouter's own error text passed on to the UI.
+const UPSTREAM_MESSAGE_CHARS: usize = 300;
+/// Provider keys fetched per call; the UI shows `ByokKeys::total` so a longer list is visible.
+const BYOK_PAGE_LIMIT: u32 = 100;
+/// A price in dollars per token times 10^15 is nanodollars per million tokens (1e9 * 1e6).
+const PRICE_DECIMAL_SHIFT: i32 = 15;
+
+// ---------------------------------------------------------------------------------------------
+// API types (generated to apps/web/app/bindings)
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct KeyStatus {
+    /// OpenRouter's masked form of the key, e.g. `sk-or-v1-au7...890`.
+    pub label: String,
+    pub is_free_tier: bool,
+    /// Spend in OpenRouter credits.
+    pub spend: PeriodSpend,
+    /// Spend charged by the provider on your own key (BYOK).
+    pub byok_spend: PeriodSpend,
+    /// The key's own limit. `None`: no limit on this key.
+    pub limit: Option<KeyLimit>,
+    /// Every budget layer, in the order OpenRouter enforces them.
+    pub budgets: Vec<Budget>,
+    /// The budget that blocks requests first. `None`: nothing is budgeted.
+    pub effective_budget: Option<Budget>,
+    pub free_model_requests_today: FreeModelRequests,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct PeriodSpend {
+    pub today: UsdNanos,
+    pub this_week: UsdNanos,
+    pub this_month: UsdNanos,
+    pub all_time: UsdNanos,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct KeyLimit {
+    pub limit: UsdNanos,
+    pub remaining: UsdNanos,
+    /// How often the limit resets (`daily`, `weekly`, `monthly`). `None`: never.
+    pub reset: Option<String>,
+    pub includes_byok: bool,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct Budget {
+    /// Whose budget this is, e.g. `member`, `key`. OpenRouter adds values over time.
+    pub scope: String,
+    pub limit: UsdNanos,
+    pub spent: UsdNanos,
+    pub remaining: UsdNanos,
+    /// Reset interval, e.g. `weekly`. `None`: never.
+    pub reset: Option<String>,
+    /// UTC time of the next reset, as OpenRouter sends it.
+    pub resets_at: Option<String>,
+    pub includes_byok: bool,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct FreeModelRequests {
+    pub used: u32,
+    pub limit: u32,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct Balance {
+    pub purchased: UsdNanos,
+    pub used: UsdNanos,
+    pub remaining: UsdNanos,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct ActivitySummary {
+    /// First and last UTC day (`YYYY-MM-DD`) that has activity. `None` when there is none.
+    pub first_day: Option<String>,
+    pub last_day: Option<String>,
+    /// One entry per model over the whole window, highest spend first.
+    pub by_model: Vec<ModelUsage>,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct ModelUsage {
+    pub model: String,
+    pub spend: UsdNanos,
+    pub byok_spend: UsdNanos,
+    pub requests: u64,
+    pub byok_requests: u64,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub reasoning_tokens: u64,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct ByokKeys {
+    /// How many provider keys the account has; `keys` holds at most the first 100.
+    pub total: u32,
+    pub keys: Vec<ByokKey>,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct ByokKey {
+    pub provider: String,
+    /// The name given when the key was attached. OpenRouter doesn't require one.
+    pub name: Option<String>,
+    /// OpenRouter's masked form of the provider key.
+    pub label: String,
+    pub disabled: bool,
+    pub created_at: String,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct ModelCatalog {
+    pub models: Vec<ModelSummary>,
+    /// Entries the daemon couldn't parse; they are left out of `models`.
+    pub skipped: Vec<SkippedModel>,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct SkippedModel {
+    pub id: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct ModelSummary {
+    /// A valid `ModelId`: `author/slug`.
+    pub id: String,
+    pub name: String,
+    pub context_length: u32,
+    pub input_modalities: Vec<String>,
+    pub output_modalities: Vec<String>,
+    pub prices: TokenPrices,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct TokenPrices {
+    pub prompt: Price,
+    pub completion: Price,
+    pub cache_read: Option<Price>,
+    pub cache_write: Option<Price>,
+    /// Prompts longer than this many tokens cost more (OpenRouter's price `overrides`; the
+    /// lowest threshold if there are several). `None`: one price at every length.
+    pub higher_above_prompt_tokens: Option<u32>,
+}
+
+#[derive(Debug, PartialEq, Serialize, TS)]
+#[ts(export)]
+#[serde(tag = "kind")]
+pub enum Price {
+    /// Nanodollars per million tokens. Zero is free.
+    PerMillionTokens { usd_nanos: UsdNanos },
+    /// OpenRouter reports `-1`: the price depends on the model the router picks.
+    Variable,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct ModelEndpoint {
+    pub provider: String,
+    pub tag: String,
+    pub quantization: Option<String>,
+    pub context_length: u32,
+    pub max_completion_tokens: Option<u32>,
+    pub prices: TokenPrices,
+    /// OpenRouter's endpoint status code; 0 is healthy.
+    pub status: i32,
+    /// Percent of requests that succeeded. `None`: no traffic in the window.
+    pub uptime_30m: Option<f64>,
+    pub uptime_1d: Option<f64>,
+    /// Median time to first token and median output speed over the last 30 minutes. OpenRouter
+    /// reports them only to callers with a key, and only when there was traffic.
+    pub latency_ms_p50: Option<f64>,
+    pub throughput_tps_p50: Option<f64>,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Model IDs
+// ---------------------------------------------------------------------------------------------
+
+/// `author/slug`: exactly one `/`, each side 1 to 128 characters of `[A-Za-z0-9._:~-]` and
+/// neither `.` nor `..`. Aliases start with `~` (`~anthropic/claude-sonnet-latest`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelId(String);
+
+impl ModelId {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let valid = raw.split_once('/').is_some_and(|(author, slug)| {
+            [author, slug].iter().all(|seg| {
+                (1..=128).contains(&seg.len())
+                    && *seg != "."
+                    && *seg != ".."
+                    && seg.bytes().all(
+                        |b| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b':' | b'~' | b'-'),
+                    )
+            })
+        });
+        if valid {
+            Ok(Self(raw.to_owned()))
+        } else {
+            Err(format!(
+                "invalid model ID {:?}: expected author/slug",
+                raw.chars().take(60).collect::<String>()
+            ))
+        }
+    }
+
+    fn author(&self) -> &str {
+        self.0.split_once('/').map_or("", |(author, _)| author)
+    }
+
+    fn slug(&self) -> &str {
+        self.0.split_once('/').map_or("", |(_, slug)| slug)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug)]
+pub enum OpenRouterError {
+    /// The environment variable holding the key this call needs isn't set. Nothing was sent.
+    NotConfigured {
+        env_var: &'static str,
+    },
+    /// OpenRouter answered 401 or 403 to the key from `env_var`.
+    Rejected {
+        env_var: &'static str,
+        message: String,
+    },
+    NotFound,
+    Timeout,
+    /// Network failure, 429, 5xx, or any other unexpected status.
+    Unavailable(String),
+    /// The body was too large or didn't parse.
+    BadResponse(String),
+}
+
+impl fmt::Display for OpenRouterError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotConfigured { env_var } => {
+                write!(f, "{env_var} is not set; set it and restart directord")
+            }
+            Self::Rejected { env_var, message } => {
+                write!(f, "OpenRouter rejected {env_var}: {message}")
+            }
+            Self::NotFound => f.write_str("OpenRouter doesn't know that model"),
+            Self::Timeout => f.write_str("OpenRouter didn't answer in time"),
+            Self::Unavailable(why) => write!(f, "OpenRouter is unavailable: {why}"),
+            Self::BadResponse(why) => write!(f, "unexpected answer from OpenRouter: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for OpenRouterError {}
+
+fn bad_response(what: &str, err: impl fmt::Display) -> OpenRouterError {
+    OpenRouterError::BadResponse(format!("{what}: {err}"))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Client
+// ---------------------------------------------------------------------------------------------
+
+/// A key and the variable it came from, for one call.
+struct Auth<'a> {
+    secret: &'a Secret,
+    env_var: &'static str,
+}
+
+pub struct OpenRouter {
+    http: Client,
+    base: Url,
+    inference_key: Option<Secret>,
+    management_key: Option<Secret>,
+    max_body_bytes: usize,
+}
+
+impl OpenRouter {
+    /// Reads `OPENROUTER_API_KEY` and `OPENROUTER_MANAGEMENT_KEY`. A key that is unset is fine
+    /// (its calls answer `NotConfigured`); one that is set but blank is an error. Logs which
+    /// keys are set, never their values.
+    pub fn from_env() -> Result<Self, String> {
+        let inference = Secret::from_env(INFERENCE_KEY_VAR)?;
+        let management = Secret::from_env(MANAGEMENT_KEY_VAR)?;
+        tracing::info!(
+            inference_key = inference.is_some(),
+            management_key = management.is_some(),
+            "OpenRouter keys"
+        );
+        let base = Url::parse(BASE_URL).expect("BASE_URL is a valid URL");
+        Self::new(base, inference, management)
+    }
+
+    /// A client for the API at `base`; tests point it at a fake server.
+    pub(crate) fn new(
+        base: Url,
+        inference_key: Option<Secret>,
+        management_key: Option<Secret>,
+    ) -> Result<Self, String> {
+        let http = Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(TOTAL_TIMEOUT)
+            // A redirect could carry the key to another host.
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(concat!("directord/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|err| format!("building the OpenRouter HTTP client: {err}"))?;
+        Ok(Self {
+            http,
+            base,
+            inference_key,
+            management_key,
+            max_body_bytes: MAX_BODY_BYTES,
+        })
+    }
+
+    /// This key's spend, limits and budgets. Needs `OPENROUTER_API_KEY`.
+    pub async fn key_status(&self) -> Result<KeyStatus, OpenRouterError> {
+        let auth = Self::require(&self.inference_key, INFERENCE_KEY_VAR)?;
+        let raw: Envelope<RawKey> = self.get_json(self.url(&["key"]), Some(auth)).await?;
+        key_status(raw.data)
+    }
+
+    /// Credits purchased and used. Needs `OPENROUTER_MANAGEMENT_KEY`.
+    pub async fn balance(&self) -> Result<Balance, OpenRouterError> {
+        let auth = Self::require(&self.management_key, MANAGEMENT_KEY_VAR)?;
+        let raw: Envelope<RawCredits> = self.get_json(self.url(&["credits"]), Some(auth)).await?;
+        let purchased = money(raw.data.total_credits, "total_credits")?;
+        let used = money(raw.data.total_usage, "total_usage")?;
+        let remaining = purchased
+            .checked_sub(used)
+            .ok_or_else(|| bad_response("balance", "out of range"))?;
+        Ok(Balance {
+            purchased,
+            used,
+            remaining,
+        })
+    }
+
+    /// Spend and tokens per model over OpenRouter's last 30 completed UTC days. Needs
+    /// `OPENROUTER_MANAGEMENT_KEY`.
+    pub async fn activity(&self) -> Result<ActivitySummary, OpenRouterError> {
+        let auth = Self::require(&self.management_key, MANAGEMENT_KEY_VAR)?;
+        let raw: Envelope<Vec<RawActivityRow>> =
+            self.get_json(self.url(&["activity"]), Some(auth)).await?;
+        let rows = raw
+            .data
+            .into_iter()
+            .map(ActivityRow::try_from)
+            .collect::<Result<Vec<_>, _>>()?;
+        summarize_activity(rows).map_err(|why| bad_response("activity", why))
+    }
+
+    /// The provider keys attached to the account (the first 100). Needs
+    /// `OPENROUTER_MANAGEMENT_KEY`.
+    pub async fn byok_keys(&self) -> Result<ByokKeys, OpenRouterError> {
+        let auth = Self::require(&self.management_key, MANAGEMENT_KEY_VAR)?;
+        let mut url = self.url(&["byok"]);
+        url.query_pairs_mut()
+            .append_pair("limit", &BYOK_PAGE_LIMIT.to_string());
+        let raw: RawByokList = self.get_json(url, Some(auth)).await?;
+        Ok(ByokKeys {
+            total: raw.total_count,
+            keys: raw
+                .data
+                .into_iter()
+                .map(|key| ByokKey {
+                    provider: key.provider,
+                    name: key.name,
+                    label: key.label,
+                    disabled: key.disabled,
+                    created_at: key.created_at,
+                })
+                .collect(),
+        })
+    }
+
+    /// The public model catalog. Needs no key. An entry that doesn't parse is reported in
+    /// `skipped`; the rest are returned.
+    pub async fn models(&self) -> Result<ModelCatalog, OpenRouterError> {
+        let envelope: Envelope<Vec<serde_json::Value>> =
+            self.get_json(self.url(&["models"]), None).await?;
+        Ok(catalog(envelope.data))
+    }
+
+    /// Every provider serving `model`, with price, uptime and (when OpenRouter reports them)
+    /// latency and throughput. Needs no key, but sends the inference key when one is set,
+    /// because OpenRouter reports latency and throughput only to callers with a key.
+    pub async fn endpoints(&self, model: &ModelId) -> Result<Vec<ModelEndpoint>, OpenRouterError> {
+        let auth = self.inference_key.as_ref().map(|secret| Auth {
+            secret,
+            env_var: INFERENCE_KEY_VAR,
+        });
+        let url = self.url(&["models", model.author(), model.slug(), "endpoints"]);
+        let raw: Envelope<RawEndpointList> = self.get_json(url, auth).await?;
+        raw.data
+            .endpoints
+            .into_iter()
+            .map(model_endpoint)
+            .collect::<Result<_, String>>()
+            .map_err(|why| bad_response("endpoints", why))
+    }
+
+    fn require<'a>(
+        key: &'a Option<Secret>,
+        env_var: &'static str,
+    ) -> Result<Auth<'a>, OpenRouterError> {
+        key.as_ref()
+            .map(|secret| Auth { secret, env_var })
+            .ok_or(OpenRouterError::NotConfigured { env_var })
+    }
+
+    /// `segments` are appended to the base path, each percent-encoded as one path segment, so a
+    /// value can't change the path.
+    fn url(&self, segments: &[&str]) -> Url {
+        let mut url = self.base.clone();
+        url.path_segments_mut()
+            .expect("the base URL is http(s)")
+            .pop_if_empty()
+            .extend(segments);
+        url
+    }
+
+    async fn get_json<T: DeserializeOwned>(
+        &self,
+        url: Url,
+        auth: Option<Auth<'_>>,
+    ) -> Result<T, OpenRouterError> {
+        let started = Instant::now();
+        let result = match self.fetch(&url, auth, started).await {
+            Ok(body) => serde_json::from_slice(&body).map_err(|err| bad_response(url.path(), err)),
+            Err(err) => Err(err),
+        };
+        if let Err(err) = &result {
+            tracing::warn!(
+                path = url.path(),
+                ms = started.elapsed().as_millis() as u64,
+                error = %err,
+                "OpenRouter call failed"
+            );
+        }
+        result
+    }
+
+    /// The body of a 200 answer; any other outcome is mapped to an `OpenRouterError`.
+    async fn fetch(
+        &self,
+        url: &Url,
+        auth: Option<Auth<'_>>,
+        started: Instant,
+    ) -> Result<Vec<u8>, OpenRouterError> {
+        let mut request = self.http.get(url.clone());
+        if let Some(auth) = &auth {
+            request = request.bearer_auth(auth.secret.expose());
+        }
+        let response = request.send().await.map_err(transport_error)?;
+        let status = response.status();
+        tracing::debug!(
+            path = url.path(),
+            status = status.as_u16(),
+            ms = started.elapsed().as_millis() as u64,
+            "OpenRouter answered"
+        );
+        let body = read_capped(response, self.max_body_bytes).await?;
+        if status.is_success() {
+            return Ok(body);
+        }
+        let message = upstream_message(&body, auth.as_ref().map(|a| a.secret));
+        match (status.as_u16(), auth) {
+            (401 | 403, Some(auth)) => Err(OpenRouterError::Rejected {
+                env_var: auth.env_var,
+                message,
+            }),
+            (404, _) => Err(OpenRouterError::NotFound),
+            (code, _) => Err(OpenRouterError::Unavailable(format!(
+                "HTTP {code}: {message}"
+            ))),
+        }
+    }
+}
+
+fn transport_error(err: reqwest::Error) -> OpenRouterError {
+    if err.is_timeout() {
+        OpenRouterError::Timeout
+    } else {
+        OpenRouterError::Unavailable(err.without_url().to_string())
+    }
+}
+
+/// The whole body, or `BadResponse` once it passes `max` bytes.
+async fn read_capped(
+    mut response: reqwest::Response,
+    max: usize,
+) -> Result<Vec<u8>, OpenRouterError> {
+    let too_large = || OpenRouterError::BadResponse(format!("body is larger than {max} bytes"));
+    if response.content_length().is_some_and(|n| n > max as u64) {
+        return Err(too_large());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
+        if body.len() + chunk.len() > max {
+            return Err(too_large());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// OpenRouter's own error text, for diagnosis: `error.message` when the body has one, else the
+/// body. Cut to 300 characters, with the key blanked out in case it was echoed.
+fn upstream_message(body: &[u8], key: Option<&Secret>) -> String {
+    let text = String::from_utf8_lossy(body);
+    let mut message = serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|v| v["error"]["message"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| text.into_owned());
+    if let Some(key) = key {
+        message = message.replace(key.expose(), "[redacted]");
+    }
+    message.chars().take(UPSTREAM_MESSAGE_CHARS).collect()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Parsing: OpenRouter's JSON -> our types
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct Envelope<T> {
+    data: T,
+}
+
+#[derive(Deserialize)]
+struct RawKey {
+    label: String,
+    is_free_tier: bool,
+    usage: f64,
+    usage_daily: f64,
+    usage_weekly: f64,
+    usage_monthly: f64,
+    byok_usage: f64,
+    byok_usage_daily: f64,
+    byok_usage_weekly: f64,
+    byok_usage_monthly: f64,
+    include_byok_in_limit: bool,
+    limit: Option<f64>,
+    limit_remaining: Option<f64>,
+    limit_reset: Option<String>,
+    budgets: Vec<RawBudget>,
+    effective_budget: Option<RawBudget>,
+    free_model_daily_requests: RawFreeRequests,
+}
+
+#[derive(Deserialize)]
+struct RawBudget {
+    scope: String,
+    limit_usd: f64,
+    spend_usd: f64,
+    remaining_usd: f64,
+    reset_interval: Option<String>,
+    resets_at: Option<String>,
+    include_byok: bool,
+}
+
+#[derive(Deserialize)]
+struct RawFreeRequests {
+    used: u32,
+    limit: u32,
+}
+
+#[derive(Deserialize)]
+struct RawCredits {
+    total_credits: f64,
+    total_usage: f64,
+}
+
+#[derive(Deserialize)]
+struct RawActivityRow {
+    date: String,
+    model: String,
+    usage: f64,
+    byok_usage_inference: f64,
+    requests: u64,
+    byok_requests: u64,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    reasoning_tokens: u64,
+}
+
+#[derive(Deserialize)]
+struct RawByokList {
+    data: Vec<RawByokKey>,
+    total_count: u32,
+}
+
+#[derive(Deserialize)]
+struct RawByokKey {
+    provider: String,
+    name: Option<String>,
+    label: String,
+    disabled: bool,
+    created_at: String,
+}
+
+#[derive(Deserialize)]
+struct RawModel {
+    id: String,
+    name: String,
+    context_length: u32,
+    architecture: RawArchitecture,
+    pricing: RawPricing,
+}
+
+#[derive(Deserialize)]
+struct RawArchitecture {
+    input_modalities: Vec<String>,
+    output_modalities: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct RawPricing {
+    prompt: String,
+    completion: String,
+    input_cache_read: Option<String>,
+    input_cache_write: Option<String>,
+    #[serde(default)]
+    overrides: Vec<RawPriceOverride>,
+}
+
+#[derive(Deserialize)]
+struct RawPriceOverride {
+    min_prompt_tokens: u32,
+}
+
+#[derive(Deserialize)]
+struct RawEndpointList {
+    endpoints: Vec<RawEndpoint>,
+}
+
+#[derive(Deserialize)]
+struct RawEndpoint {
+    provider_name: String,
+    tag: String,
+    quantization: Option<String>,
+    context_length: u32,
+    max_completion_tokens: Option<u32>,
+    pricing: RawPricing,
+    status: i32,
+    uptime_last_30m: Option<f64>,
+    uptime_last_1d: Option<f64>,
+    latency_last_30m: Option<RawPercentiles>,
+    throughput_last_30m: Option<RawPercentiles>,
+}
+
+#[derive(Deserialize)]
+struct RawPercentiles {
+    p50: Option<f64>,
+}
+
+/// An account figure that arrived as a JSON double. The error names the field, never the value.
+fn money(usd: f64, field: &str) -> Result<UsdNanos, OpenRouterError> {
+    UsdNanos::from_usd(usd).map_err(|_| bad_response(field, "not a representable dollar amount"))
+}
+
+fn key_status(raw: RawKey) -> Result<KeyStatus, OpenRouterError> {
+    let limit = match (raw.limit, raw.limit_remaining) {
+        (Some(limit), Some(remaining)) => Some(KeyLimit {
+            limit: money(limit, "limit")?,
+            remaining: money(remaining, "limit_remaining")?,
+            reset: raw.limit_reset,
+            includes_byok: raw.include_byok_in_limit,
+        }),
+        (None, _) => None,
+        (Some(_), None) => return Err(bad_response("key", "limit without limit_remaining")),
+    };
+    Ok(KeyStatus {
+        label: raw.label,
+        is_free_tier: raw.is_free_tier,
+        spend: PeriodSpend {
+            today: money(raw.usage_daily, "usage_daily")?,
+            this_week: money(raw.usage_weekly, "usage_weekly")?,
+            this_month: money(raw.usage_monthly, "usage_monthly")?,
+            all_time: money(raw.usage, "usage")?,
+        },
+        byok_spend: PeriodSpend {
+            today: money(raw.byok_usage_daily, "byok_usage_daily")?,
+            this_week: money(raw.byok_usage_weekly, "byok_usage_weekly")?,
+            this_month: money(raw.byok_usage_monthly, "byok_usage_monthly")?,
+            all_time: money(raw.byok_usage, "byok_usage")?,
+        },
+        limit,
+        budgets: raw
+            .budgets
+            .into_iter()
+            .map(budget)
+            .collect::<Result<_, _>>()?,
+        effective_budget: raw.effective_budget.map(budget).transpose()?,
+        free_model_requests_today: FreeModelRequests {
+            used: raw.free_model_daily_requests.used,
+            limit: raw.free_model_daily_requests.limit,
+        },
+    })
+}
+
+fn budget(raw: RawBudget) -> Result<Budget, OpenRouterError> {
+    Ok(Budget {
+        scope: raw.scope,
+        limit: money(raw.limit_usd, "limit_usd")?,
+        spent: money(raw.spend_usd, "spend_usd")?,
+        remaining: money(raw.remaining_usd, "remaining_usd")?,
+        reset: raw.reset_interval,
+        resets_at: raw.resets_at,
+        includes_byok: raw.include_byok,
+    })
+}
+
+/// One day of activity for one model and provider, with money already in nanodollars.
+struct ActivityRow {
+    date: String,
+    model: String,
+    spend: UsdNanos,
+    byok_spend: UsdNanos,
+    requests: u64,
+    byok_requests: u64,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    reasoning_tokens: u64,
+}
+
+impl TryFrom<RawActivityRow> for ActivityRow {
+    type Error = OpenRouterError;
+
+    fn try_from(raw: RawActivityRow) -> Result<Self, Self::Error> {
+        Ok(Self {
+            spend: money(raw.usage, "usage")?,
+            byok_spend: money(raw.byok_usage_inference, "byok_usage_inference")?,
+            date: raw.date,
+            model: raw.model,
+            requests: raw.requests,
+            byok_requests: raw.byok_requests,
+            prompt_tokens: raw.prompt_tokens,
+            completion_tokens: raw.completion_tokens,
+            reasoning_tokens: raw.reasoning_tokens,
+        })
+    }
+}
+
+/// Sums rows per model, highest spend first (ties by model name, so the order is stable), and
+/// finds the first and last day. A sum that overflows is an error.
+fn summarize_activity(rows: Vec<ActivityRow>) -> Result<ActivitySummary, String> {
+    let mut first_day: Option<String> = None;
+    let mut last_day: Option<String> = None;
+    let mut by_model: HashMap<String, ModelUsage> = HashMap::new();
+    for row in rows {
+        // ISO dates order the same as strings.
+        if first_day.as_deref().is_none_or(|d| row.date.as_str() < d) {
+            first_day = Some(row.date.clone());
+        }
+        if last_day.as_deref().is_none_or(|d| row.date.as_str() > d) {
+            last_day = Some(row.date.clone());
+        }
+        let usage = by_model
+            .entry(row.model.clone())
+            .or_insert_with(|| ModelUsage {
+                model: row.model.clone(),
+                spend: UsdNanos::ZERO,
+                byok_spend: UsdNanos::ZERO,
+                requests: 0,
+                byok_requests: 0,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                reasoning_tokens: 0,
+            });
+        let overflow = || format!("totals for {} overflow", row.model);
+        usage.spend = usage.spend.checked_add(row.spend).ok_or_else(overflow)?;
+        usage.byok_spend = usage
+            .byok_spend
+            .checked_add(row.byok_spend)
+            .ok_or_else(overflow)?;
+        usage.requests = usage
+            .requests
+            .checked_add(row.requests)
+            .ok_or_else(overflow)?;
+        usage.byok_requests = usage
+            .byok_requests
+            .checked_add(row.byok_requests)
+            .ok_or_else(overflow)?;
+        usage.prompt_tokens = usage
+            .prompt_tokens
+            .checked_add(row.prompt_tokens)
+            .ok_or_else(overflow)?;
+        usage.completion_tokens = usage
+            .completion_tokens
+            .checked_add(row.completion_tokens)
+            .ok_or_else(overflow)?;
+        usage.reasoning_tokens = usage
+            .reasoning_tokens
+            .checked_add(row.reasoning_tokens)
+            .ok_or_else(overflow)?;
+    }
+    let mut by_model: Vec<ModelUsage> = by_model.into_values().collect();
+    by_model.sort_by(|a, b| {
+        (Reverse(a.spend.nanos()), &a.model).cmp(&(Reverse(b.spend.nanos()), &b.model))
+    });
+    Ok(ActivitySummary {
+        first_day,
+        last_day,
+        by_model,
+    })
+}
+
+/// Parses each catalog entry on its own, so one bad entry doesn't hide the other 470.
+fn catalog(entries: Vec<serde_json::Value>) -> ModelCatalog {
+    let mut models = Vec::with_capacity(entries.len());
+    let mut skipped = Vec::new();
+    for entry in &entries {
+        match model_summary(entry) {
+            Ok(model) => models.push(model),
+            Err(reason) => {
+                let id: String = entry["id"]
+                    .as_str()
+                    .unwrap_or("(no id)")
+                    .chars()
+                    .take(100)
+                    .collect();
+                tracing::warn!(model = %id, %reason, "skipping a catalog entry that doesn't parse");
+                skipped.push(SkippedModel { id, reason });
+            }
+        }
+    }
+    ModelCatalog { models, skipped }
+}
+
+fn model_summary(entry: &serde_json::Value) -> Result<ModelSummary, String> {
+    let raw = RawModel::deserialize(entry).map_err(|err| err.to_string())?;
+    ModelId::parse(&raw.id)?;
+    Ok(ModelSummary {
+        prices: token_prices(raw.pricing)?,
+        id: raw.id,
+        name: raw.name,
+        context_length: raw.context_length,
+        input_modalities: raw.architecture.input_modalities,
+        output_modalities: raw.architecture.output_modalities,
+    })
+}
+
+fn model_endpoint(raw: RawEndpoint) -> Result<ModelEndpoint, String> {
+    Ok(ModelEndpoint {
+        provider: raw.provider_name,
+        tag: raw.tag,
+        quantization: raw.quantization,
+        context_length: raw.context_length,
+        max_completion_tokens: raw.max_completion_tokens,
+        prices: token_prices(raw.pricing)?,
+        status: raw.status,
+        uptime_30m: raw.uptime_last_30m,
+        uptime_1d: raw.uptime_last_1d,
+        latency_ms_p50: raw.latency_last_30m.and_then(|p| p.p50),
+        throughput_tps_p50: raw.throughput_last_30m.and_then(|p| p.p50),
+    })
+}
+
+fn token_prices(raw: RawPricing) -> Result<TokenPrices, String> {
+    let optional = |price: Option<String>, field: &str| {
+        price
+            .map(|p| parse_price(&p).map_err(|err| format!("{field}: {err}")))
+            .transpose()
+    };
+    Ok(TokenPrices {
+        prompt: parse_price(&raw.prompt).map_err(|err| format!("prompt: {err}"))?,
+        completion: parse_price(&raw.completion).map_err(|err| format!("completion: {err}"))?,
+        cache_read: optional(raw.input_cache_read, "input_cache_read")?,
+        cache_write: optional(raw.input_cache_write, "input_cache_write")?,
+        higher_above_prompt_tokens: raw.overrides.iter().map(|o| o.min_prompt_tokens).min(),
+    })
+}
+
+/// A price OpenRouter sends as a decimal string in dollars per token, e.g. `"0.000003"`, as
+/// nanodollars per million tokens. `"-1"` is `Variable`. Other negatives, empty and non-numeric
+/// strings are errors. Rounds half up to the nanodollar, using integer digits only: these
+/// strings run to 22 decimal places, more than a double holds.
+fn parse_price(text: &str) -> Result<Price, String> {
+    if text == "-1" {
+        return Ok(Price::Variable);
+    }
+    let nanos = per_token_to_nanos_per_million(text)?;
+    let usd_nanos = UsdNanos::from_nanos(nanos).map_err(|err| err.to_string())?;
+    Ok(Price::PerMillionTokens { usd_nanos })
+}
+
+/// `text` (digits, an optional fraction, an optional `e` exponent) times 1e15, rounded half up.
+fn per_token_to_nanos_per_million(text: &str) -> Result<i64, String> {
+    let not_a_price = || {
+        format!(
+            "{:?} is not a price",
+            text.chars().take(40).collect::<String>()
+        )
+    };
+    let (mantissa, exponent) = match text.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (
+            mantissa,
+            exponent.parse::<i32>().map_err(|_| not_a_price())?,
+        ),
+        None => (text, 0),
+    };
+    if exponent.abs() > 400 {
+        return Err(not_a_price());
+    }
+    let (int_part, frac_part) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let has_point = mantissa.contains('.');
+    let all_digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    if int_part.is_empty()
+        || !all_digits(int_part)
+        || !all_digits(frac_part)
+        || (has_point && frac_part.is_empty())
+    {
+        return Err(not_a_price());
+    }
+
+    let digits = format!("{int_part}{frac_part}");
+    let digits = digits.trim_start_matches('0');
+    // value = digits * 10^(exponent - frac_len), so the result is digits * 10^shift.
+    let shift = PRICE_DECIMAL_SHIFT + exponent - frac_part.len() as i32;
+    let too_large = || {
+        format!(
+            "{:?} is too large",
+            text.chars().take(40).collect::<String>()
+        )
+    };
+    if digits.is_empty() {
+        return Ok(0);
+    }
+    if shift >= 0 {
+        if digits.len() as i32 + shift > 18 {
+            return Err(too_large());
+        }
+        let value: i64 = digits.parse().map_err(|_| not_a_price())?;
+        return Ok(value * 10i64.pow(shift as u32));
+    }
+    let dropped = (-shift) as usize;
+    if dropped > digits.len() {
+        return Ok(0); // below 0.1 nanodollar
+    }
+    let (kept, rest) = digits.split_at(digits.len() - dropped);
+    if kept.len() > 18 {
+        return Err(too_large());
+    }
+    let kept: i64 = if kept.is_empty() {
+        0
+    } else {
+        kept.parse().map_err(|_| not_a_price())?
+    };
+    let round_up = rest.as_bytes()[0] >= b'5';
+    Ok(kept + i64::from(round_up))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Routes
+// ---------------------------------------------------------------------------------------------
+
+/// The `/openrouter/*` routes. Like every route, they sit behind the loopback-Host check in
+/// `http::router`; the account routes return account data, so that is their permission check.
+pub fn routes() -> Router<Arc<OpenRouter>> {
+    Router::new()
+        .route("/openrouter/key", get(key))
+        .route("/openrouter/balance", get(balance))
+        .route("/openrouter/activity", get(activity))
+        .route("/openrouter/byok", get(byok))
+        .route("/openrouter/models", get(models))
+        .route(
+            "/openrouter/models/{author}/{slug}/endpoints",
+            get(endpoints),
+        )
+}
+
+async fn key(State(openrouter): State<Arc<OpenRouter>>) -> Result<Json<KeyStatus>, ApiError> {
+    Ok(Json(openrouter.key_status().await?))
+}
+
+async fn balance(State(openrouter): State<Arc<OpenRouter>>) -> Result<Json<Balance>, ApiError> {
+    Ok(Json(openrouter.balance().await?))
+}
+
+async fn activity(
+    State(openrouter): State<Arc<OpenRouter>>,
+) -> Result<Json<ActivitySummary>, ApiError> {
+    Ok(Json(openrouter.activity().await?))
+}
+
+async fn byok(State(openrouter): State<Arc<OpenRouter>>) -> Result<Json<ByokKeys>, ApiError> {
+    Ok(Json(openrouter.byok_keys().await?))
+}
+
+async fn models(State(openrouter): State<Arc<OpenRouter>>) -> Result<Json<ModelCatalog>, ApiError> {
+    Ok(Json(openrouter.models().await?))
+}
+
+async fn endpoints(
+    State(openrouter): State<Arc<OpenRouter>>,
+    Path((author, slug)): Path<(String, String)>,
+) -> Result<Json<Vec<ModelEndpoint>>, ApiError> {
+    let model = ModelId::parse(&format!("{author}/{slug}")).map_err(ApiError::bad_request)?;
+    Ok(Json(openrouter.endpoints(&model).await?))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use axum::body::Body;
+    use axum::extract::Request;
+    use axum::http::{HeaderMap, StatusCode, Uri, header};
+    use axum::response::IntoResponse;
+    use http_body_util::BodyExt;
+    use serde_json::{Value, json};
+    use tower::ServiceExt;
+
+    use super::*;
+
+    const INFERENCE: &str = "test-inference-key";
+    const MANAGEMENT: &str = "test-management-key";
+
+    const KEY_JSON: &str = include_str!("../fixtures/openrouter/key.json");
+    const CREDITS_JSON: &str = include_str!("../fixtures/openrouter/credits.json");
+    const ACTIVITY_JSON: &str = include_str!("../fixtures/openrouter/activity.json");
+    const BYOK_JSON: &str = include_str!("../fixtures/openrouter/byok.json");
+    const MODELS_JSON: &str = include_str!("../fixtures/openrouter/models.json");
+    const ENDPOINTS_JSON: &str = include_str!("../fixtures/openrouter/endpoints.json");
+
+    // --- prices ---------------------------------------------------------------------------
+
+    fn per_million(text: &str) -> i64 {
+        match parse_price(text).unwrap() {
+            Price::PerMillionTokens { usd_nanos } => usd_nanos.nanos(),
+            Price::Variable => panic!("{text} parsed as variable"),
+        }
+    }
+
+    #[test]
+    fn prices_become_nanodollars_per_million_tokens() {
+        assert_eq!(per_million("0.000003"), 3_000_000_000); // $3/M
+        assert_eq!(per_million("0"), 0);
+        assert_eq!(per_million("0.0"), 0);
+        assert_eq!(per_million("1e-7"), 100_000_000); // $0.10/M
+        assert_eq!(per_million("1E-7"), 100_000_000);
+        assert_eq!(per_million("3e-6"), 3_000_000_000);
+        assert_eq!(per_million("0.00003"), 30_000_000_000);
+        assert_eq!(per_million("2"), 2_000_000_000_000_000); // $2 per token
+        // 22 decimal places, as OpenRouter sends some cache-write prices.
+        assert_eq!(per_million("0.0000000833333333333333"), 83_333_333);
+        assert_eq!(per_million("0.0000000833333335000000"), 83_333_334);
+    }
+
+    #[test]
+    fn prices_round_half_up_to_the_nanodollar() {
+        // 1e-15 $/token = 1e-9 $/M = exactly 1 nanodollar per million.
+        assert_eq!(per_million("0.000000000000001"), 1);
+        assert_eq!(per_million("0.0000000000000005"), 1);
+        assert_eq!(per_million("0.0000000000000004999"), 0);
+        assert_eq!(per_million("0.00000000000000000000000001"), 0);
+    }
+
+    #[test]
+    fn minus_one_is_variable_and_other_junk_is_rejected() {
+        assert_eq!(parse_price("-1").unwrap(), Price::Variable);
+        for bad in [
+            "",
+            "abc",
+            "-2",
+            "-0",
+            "-0.5",
+            "+1",
+            " 1",
+            "1 ",
+            ".5",
+            "5.",
+            "1e",
+            "e5",
+            "1e-",
+            "0x10",
+            "NaN",
+            "inf",
+            "1.2.3",
+            "1e999",
+            "1e2147483648",
+            "1__0",
+        ] {
+            assert!(parse_price(bad).is_err(), "{bad:?} should be rejected");
+        }
+        // Past the ceiling of what UsdNanos holds ($9M per million tokens).
+        assert!(parse_price("10").is_err());
+        assert!(parse_price("99999999999999999999").is_err());
+    }
+
+    /// Law: a price written with `n` as its trailing digits agrees with plain integer math.
+    #[test]
+    fn price_parsing_agrees_with_integer_arithmetic() {
+        for n in (0u64..100_000).step_by(37).chain([999_999_999_999, 1]) {
+            // "0.000000000000" + n at 12 decimals: n * 1e-12 $/token = n * 1000 nanodollars/M.
+            let text = format!("0.{n:012}");
+            assert_eq!(per_million(&text), n as i64 * 1000, "{text}");
+        }
+    }
+
+    // --- model IDs ------------------------------------------------------------------------
+
+    #[test]
+    fn model_ids_are_one_author_and_one_slug() {
+        for ok in [
+            "anthropic/claude-sonnet-4.5",
+            "~anthropic/claude-sonnet-latest",
+            "baidu/ernie-5.5-flash-preview:free",
+            "a/b",
+            &format!("{0}/{0}", "x".repeat(128)),
+        ] {
+            let id = ModelId::parse(ok).unwrap();
+            assert_eq!(format!("{}/{}", id.author(), id.slug()), ok);
+        }
+        for bad in [
+            "",
+            "x",
+            "/",
+            "a/",
+            "/b",
+            "a/b/c",
+            "../x",
+            "x/..",
+            "./x",
+            "x/.",
+            "a b/c",
+            "a/b?c",
+            "a/b#c",
+            "a/b%2Fc",
+            "a\\b/c",
+            "é/x",
+            "a/b\n",
+            &format!("{}/y", "x".repeat(129)),
+        ] {
+            assert!(ModelId::parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_model_id_cannot_change_the_request_path() {
+        let client = OpenRouter::new(Url::parse("http://h/api/v1").unwrap(), None, None).unwrap();
+        let id = ModelId::parse("~a/b:c").unwrap();
+        let url = client.url(&["models", id.author(), id.slug(), "endpoints"]);
+        assert_eq!(url.path(), "/api/v1/models/~a/b:c/endpoints");
+        // Even a raw segment with a slash or a dot-dot stays one segment.
+        let url = client.url(&["models", "a/b", "..", "endpoints"]);
+        assert!(
+            url.path().starts_with("/api/v1/models/a%2Fb/"),
+            "{}",
+            url.path()
+        );
+        assert!(!url.path().contains(".."), "{}", url.path());
+    }
+
+    // --- activity -------------------------------------------------------------------------
+
+    fn row(date: &str, model: &str, spend: f64, requests: u64) -> ActivityRow {
+        ActivityRow {
+            date: date.to_owned(),
+            model: model.to_owned(),
+            spend: UsdNanos::from_usd(spend).unwrap(),
+            byok_spend: UsdNanos::from_usd(spend / 2.0).unwrap(),
+            requests,
+            byok_requests: 1,
+            prompt_tokens: 10,
+            completion_tokens: 20,
+            reasoning_tokens: 30,
+        }
+    }
+
+    #[test]
+    fn no_activity_is_an_empty_summary() {
+        let summary = summarize_activity(vec![]).unwrap();
+        assert_eq!(summary.first_day, None);
+        assert_eq!(summary.last_day, None);
+        assert!(summary.by_model.is_empty());
+    }
+
+    #[test]
+    fn one_row_is_one_model() {
+        let summary = summarize_activity(vec![row("2026-11-09", "a/x", 0.5, 4)]).unwrap();
+        assert_eq!(summary.first_day.as_deref(), Some("2026-11-09"));
+        assert_eq!(summary.last_day.as_deref(), Some("2026-11-09"));
+        let [usage] = &summary.by_model[..] else {
+            panic!("one model expected")
+        };
+        assert_eq!(usage.spend.nanos(), 500_000_000);
+        assert_eq!(usage.byok_spend.nanos(), 250_000_000);
+        assert_eq!(
+            (usage.requests, usage.byok_requests, usage.prompt_tokens),
+            (4, 1, 10)
+        );
+        assert_eq!((usage.completion_tokens, usage.reasoning_tokens), (20, 30));
+    }
+
+    #[test]
+    fn rows_for_one_model_are_summed_and_models_sort_by_spend() {
+        let summary = summarize_activity(vec![
+            row("2026-11-10", "a/cheap", 0.1, 1),
+            row("2026-11-11", "b/big", 1.0, 2),
+            row("2026-11-09", "a/cheap", 0.1, 1),
+            row("2026-11-08", "b/big", 0.25, 3),
+            row("2026-11-10", "c/tie", 0.2, 1), // ties with a/cheap's 0.2 total
+        ])
+        .unwrap();
+        assert_eq!(summary.first_day.as_deref(), Some("2026-11-08"));
+        assert_eq!(summary.last_day.as_deref(), Some("2026-11-11"));
+        let seen: Vec<(&str, i64, u64, u64)> = summary
+            .by_model
+            .iter()
+            .map(|u| {
+                (
+                    u.model.as_str(),
+                    u.spend.nanos(),
+                    u.requests,
+                    u.prompt_tokens,
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("b/big", 1_250_000_000, 5, 20),
+                ("a/cheap", 200_000_000, 2, 20),
+                ("c/tie", 200_000_000, 1, 10),
+            ]
+        );
+    }
+
+    #[test]
+    fn totals_that_overflow_are_an_error() {
+        let mut a = row("2026-11-09", "a/x", 8_000_000.0, 1);
+        let b = row("2026-11-09", "a/x", 8_000_000.0, 1);
+        assert!(summarize_activity(vec![a, b]).is_err());
+        a = row("2026-11-09", "a/x", 0.0, u64::MAX);
+        let b = row("2026-11-10", "a/x", 0.0, 1);
+        assert!(summarize_activity(vec![a, b]).is_err());
+    }
+
+    // --- a fake OpenRouter ----------------------------------------------------------------
+
+    /// What the fake saw: the request path with its query, and whether it carried `Authorization`
+    /// (and with which value).
+    type Seen = (String, Option<String>);
+
+    #[derive(Clone)]
+    struct Fake {
+        /// Path below `/api/v1` -> (status, body).
+        answers: Arc<HashMap<String, (u16, String)>>,
+        seen: Arc<Mutex<Vec<Seen>>>,
+    }
+
+    /// The key a path needs, as the real API demands: `None` means "no key at all".
+    fn required_auth(path: &str) -> Option<&'static str> {
+        match path {
+            "/key" => Some(INFERENCE),
+            "/credits" | "/activity" | "/byok" => Some(MANAGEMENT),
+            _ => None,
+        }
+    }
+
+    async fn fake_handler(
+        State(fake): State<Fake>,
+        uri: Uri,
+        headers: HeaderMap,
+    ) -> axum::response::Response {
+        let auth = headers
+            .get(header::AUTHORIZATION)
+            .map(|v| v.to_str().unwrap().to_owned());
+        fake.seen
+            .lock()
+            .unwrap()
+            .push((uri.to_string(), auth.clone()));
+        let path = uri.path().strip_prefix("/api/v1").unwrap();
+        // Like the real API, the account paths reject any key but their own, and the catalog
+        // rejects a request that sends a key it has no use for.
+        let allowed = match required_auth(path) {
+            Some(key) => auth.as_deref() == Some(&format!("Bearer {key}")),
+            None if path == "/models" => auth.is_none(),
+            None => true,
+        };
+        if !allowed {
+            return (
+                StatusCode::UNAUTHORIZED,
+                json!({"error": {"code": 401, "message": "wrong key for this call"}}).to_string(),
+            )
+                .into_response();
+        }
+        match fake.answers.get(path) {
+            Some((status, body)) => (
+                StatusCode::from_u16(*status).unwrap(),
+                [(header::CONTENT_TYPE, "application/json")],
+                body.clone(),
+            )
+                .into_response(),
+            None => (
+                StatusCode::NOT_FOUND,
+                json!({"error": {"code": 404, "message": "no such thing"}}).to_string(),
+            )
+                .into_response(),
+        }
+    }
+
+    /// Serves `answers` on a loopback port until the test ends.
+    async fn fake_openrouter(answers: &[(&str, u16, &str)]) -> (Url, Arc<Mutex<Vec<Seen>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let fake = Fake {
+            answers: Arc::new(
+                answers
+                    .iter()
+                    .map(|(path, status, body)| ((*path).to_owned(), (*status, (*body).to_owned())))
+                    .collect(),
+            ),
+            seen: seen.clone(),
+        };
+        let app = Router::new().fallback(fake_handler).with_state(fake);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base =
+            Url::parse(&format!("http://{}/api/v1", listener.local_addr().unwrap())).unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (base, seen)
+    }
+
+    fn client(base: Url, inference: bool, management: bool) -> OpenRouter {
+        OpenRouter::new(
+            base,
+            inference.then(|| Secret::for_test(INFERENCE)),
+            management.then(|| Secret::for_test(MANAGEMENT)),
+        )
+        .unwrap()
+    }
+
+    fn all_answers() -> Vec<(&'static str, u16, &'static str)> {
+        vec![
+            ("/key", 200, KEY_JSON),
+            ("/credits", 200, CREDITS_JSON),
+            ("/activity", 200, ACTIVITY_JSON),
+            ("/byok", 200, BYOK_JSON),
+            ("/models", 200, MODELS_JSON),
+            (
+                "/models/anthropic/claude-sonnet-4.5/endpoints",
+                200,
+                ENDPOINTS_JSON,
+            ),
+        ]
+    }
+
+    fn json_of<T: Serialize>(value: &T) -> Value {
+        serde_json::to_value(value).unwrap()
+    }
+
+    // --- client: field mapping ------------------------------------------------------------
+
+    #[tokio::test]
+    async fn key_status_maps_every_field() {
+        let (base, _) = fake_openrouter(&all_answers()).await;
+        let status = client(base, true, false).key_status().await.unwrap();
+        let budget = |scope: &str,
+                      limit: i64,
+                      spent: i64,
+                      remaining: i64,
+                      reset: Value,
+                      at: Value,
+                      byok: bool| {
+            json!({"scope": scope, "limit": limit, "spent": spent, "remaining": remaining,
+                   "reset": reset, "resets_at": at, "includes_byok": byok})
+        };
+        let weekly = budget(
+            "member",
+            50_000_000_000,
+            32_500_000_000,
+            17_500_000_000,
+            json!("weekly"),
+            json!("2026-12-14T00:00:00.000Z"),
+            false,
+        );
+        assert_eq!(
+            json_of(&status),
+            json!({
+                "label": "sk-or-v1-abc...xyz",
+                "is_free_tier": false,
+                "spend": {"today": 1_250_000_000, "this_week": 7_125_000_000i64,
+                          "this_month": 25_500_000_000i64, "all_time": 25_500_000_000i64},
+                "byok_spend": {"today": 0, "this_week": 2_500_000_000i64,
+                               "this_month": 17_380_000_000i64, "all_time": 17_380_000_000i64},
+                "limit": {"limit": 100_000_000_000i64, "remaining": 74_500_000_000i64,
+                          "reset": "monthly", "includes_byok": false},
+                "budgets": [weekly.clone(),
+                            budget("key", 100_000_000_000, 25_500_000_000, 74_500_000_000,
+                                   Value::Null, Value::Null, true)],
+                "effective_budget": weekly,
+                "free_model_requests_today": {"used": 12, "limit": 50},
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_key_without_a_limit_has_none() {
+        let mut key: Value = serde_json::from_str(KEY_JSON).unwrap();
+        key["data"]["limit"] = Value::Null;
+        key["data"]["limit_remaining"] = Value::Null;
+        key["data"]["limit_reset"] = Value::Null;
+        key["data"]["budgets"] = json!([]);
+        key["data"]["effective_budget"] = Value::Null;
+        let body = key.to_string();
+        let (base, _) = fake_openrouter(&[("/key", 200, &body)]).await;
+        let status = json_of(&client(base, true, false).key_status().await.unwrap());
+        assert_eq!(status["limit"], Value::Null);
+        assert_eq!(status["budgets"], json!([]));
+        assert_eq!(status["effective_budget"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn balance_is_purchased_minus_used() {
+        let (base, _) = fake_openrouter(&all_answers()).await;
+        let balance = client(base, false, true).balance().await.unwrap();
+        assert_eq!(
+            json_of(&balance),
+            json!({"purchased": 100_000_000_000i64, "used": 25_750_000_000i64, "remaining": 74_250_000_000i64})
+        );
+    }
+
+    #[tokio::test]
+    async fn activity_is_summed_per_model_through_the_client() {
+        let (base, _) = fake_openrouter(&all_answers()).await;
+        let summary = client(base, false, true).activity().await.unwrap();
+        let summary = json_of(&summary);
+        assert_eq!(summary["first_day"], "2026-11-09");
+        assert_eq!(summary["last_day"], "2026-11-11");
+        assert_eq!(
+            summary["by_model"],
+            json!([
+                {"model": "anthropic/claude-sonnet-4.5", "spend": 2_500_000_000i64, "byok_spend": 0,
+                 "requests": 40, "byok_requests": 0, "prompt_tokens": 300_000,
+                 "completion_tokens": 20_000, "reasoning_tokens": 5_000},
+                {"model": "openai/gpt-4.1", "spend": 115_000_000, "byok_spend": 12_000_000,
+                 "requests": 8, "byok_requests": 2, "prompt_tokens": 1_050,
+                 "completion_tokens": 325, "reasoning_tokens": 25},
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn byok_keys_map_and_ask_for_one_hundred() {
+        let (base, seen) = fake_openrouter(&all_answers()).await;
+        let keys = client(base, false, true).byok_keys().await.unwrap();
+        assert_eq!(
+            json_of(&keys),
+            json!({"total": 2, "keys": [
+                {"provider": "openai", "name": "Production OpenAI Key", "label": "sk-...AbCd",
+                 "disabled": false, "created_at": "2025-08-24T10:30:00Z"},
+                {"provider": "anthropic", "name": null, "label": "sk-ant...WxYz",
+                 "disabled": true, "created_at": "2026-01-02T03:04:05Z"},
+            ]})
+        );
+        assert_eq!(seen.lock().unwrap()[0].0, "/api/v1/byok?limit=100");
+    }
+
+    #[tokio::test]
+    async fn catalog_maps_prices_and_flags() {
+        let (base, _) = fake_openrouter(&all_answers()).await;
+        let catalog = client(base, false, false).models().await.unwrap();
+        assert!(catalog.skipped.is_empty(), "{:?}", catalog.skipped);
+        let models = json_of(&catalog.models);
+        let by_id = |id: &str| {
+            models
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["id"] == id)
+                .unwrap_or_else(|| panic!("{id} missing"))
+                .clone()
+        };
+        assert_eq!(
+            by_id("openrouter/auto")["prices"],
+            json!({"prompt": {"kind": "Variable"}, "completion": {"kind": "Variable"},
+                   "cache_read": null, "cache_write": null, "higher_above_prompt_tokens": null})
+        );
+        let gemini = by_id("google/gemini-4-hydrogen");
+        assert_eq!(gemini["context_length"], 1_048_576);
+        assert_eq!(
+            gemini["input_modalities"],
+            json!(["audio", "file", "image", "text", "video"])
+        );
+        assert_eq!(
+            gemini["prices"],
+            json!({"prompt": {"kind": "PerMillionTokens", "usd_nanos": 1_500_000_000i64},
+                   "completion": {"kind": "PerMillionTokens", "usd_nanos": 7_500_000_000i64},
+                   "cache_read": {"kind": "PerMillionTokens", "usd_nanos": 75_000_000},
+                   "cache_write": {"kind": "PerMillionTokens", "usd_nanos": 83_333_333},
+                   "higher_above_prompt_tokens": null})
+        );
+        let tiered = by_id("openai/gpt-6.1-terra-pro");
+        assert_eq!(tiered["prices"]["higher_above_prompt_tokens"], 272_000);
+        let free = by_id("baidu/ernie-5.5-flash-preview:free");
+        assert_eq!(
+            free["prices"]["prompt"],
+            json!({"kind": "PerMillionTokens", "usd_nanos": 0})
+        );
+        by_id("~deepseek/deepseek-pro-latest");
+        assert_eq!(catalog.models.len(), 5);
+    }
+
+    #[tokio::test]
+    async fn one_malformed_model_is_skipped_and_the_rest_are_returned() {
+        let mut body: Value = serde_json::from_str(MODELS_JSON).unwrap();
+        let data = body["data"].as_array_mut().unwrap();
+        let template = data[1].clone();
+        let broken = |edit: &dyn Fn(&mut Value)| {
+            let mut model = template.clone();
+            edit(&mut model);
+            model
+        };
+        data.push(broken(&|m| {
+            m["id"] = json!("bad/price");
+            m["pricing"]["prompt"] = json!("abc");
+        }));
+        data.push(broken(&|m| m["id"] = json!("bad id/with spaces")));
+        data.push(broken(&|m| {
+            m["id"] = json!("bad/no-context");
+            m["context_length"] = Value::Null;
+        }));
+        data.push(json!({"no": "id"}));
+        let body = body.to_string();
+        let (base, _) = fake_openrouter(&[("/models", 200, &body)]).await;
+        let catalog = client(base, false, false).models().await.unwrap();
+
+        assert_eq!(catalog.models.len(), 5);
+        let skipped: Vec<(&str, &str)> = catalog
+            .skipped
+            .iter()
+            .map(|s| (s.id.as_str(), s.reason.split(':').next().unwrap()))
+            .collect();
+        assert_eq!(
+            skipped,
+            [
+                ("bad/price", "prompt"),
+                (
+                    "bad id/with spaces",
+                    "invalid model ID \"bad id/with spaces\""
+                ),
+                ("bad/no-context", "invalid type"),
+                ("(no id)", "missing field `id`"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn endpoints_map_prices_uptime_latency_and_throughput() {
+        let (base, seen) = fake_openrouter(&all_answers()).await;
+        let model = ModelId::parse("anthropic/claude-sonnet-4.5").unwrap();
+        let endpoints = client(base, true, false).endpoints(&model).await.unwrap();
+        assert_eq!(endpoints.len(), 3);
+        let first = json_of(&endpoints[0]);
+        assert_eq!(first["provider"], "Claude Platform on AWS");
+        assert_eq!(first["tag"], "claude-on-aws");
+        assert_eq!(first["quantization"], "unknown");
+        assert_eq!(first["context_length"], 1_000_000);
+        assert_eq!(first["max_completion_tokens"], 64_000);
+        assert_eq!(first["status"], 0);
+        assert_eq!(first["uptime_30m"], 99.5);
+        assert_eq!(first["uptime_1d"], 99.8);
+        assert_eq!(first["latency_ms_p50"], 857.0);
+        assert_eq!(first["throughput_tps_p50"], 44.0);
+        assert_eq!(first["prices"]["prompt"]["usd_nanos"], 3_000_000_000i64);
+        assert_eq!(
+            first["prices"]["completion"]["usd_nanos"],
+            15_000_000_000i64
+        );
+        assert_eq!(first["prices"]["higher_above_prompt_tokens"], 200_000);
+        let second = json_of(&endpoints[1]);
+        assert_eq!(second["latency_ms_p50"], Value::Null);
+        assert_eq!(second["uptime_30m"], Value::Null);
+        // The inference key is sent when there is one.
+        assert_eq!(
+            seen.lock().unwrap()[0].1.as_deref(),
+            Some("Bearer test-inference-key")
+        );
+    }
+
+    // --- client: which key goes where -----------------------------------------------------
+
+    #[tokio::test]
+    async fn each_call_sends_only_the_key_it_needs() {
+        let (base, seen) = fake_openrouter(&all_answers()).await;
+        let client = client(base, true, true);
+        let model = ModelId::parse("anthropic/claude-sonnet-4.5").unwrap();
+        client.key_status().await.unwrap();
+        client.balance().await.unwrap();
+        client.activity().await.unwrap();
+        client.byok_keys().await.unwrap();
+        client.models().await.unwrap();
+        client.endpoints(&model).await.unwrap();
+        let seen: Vec<(String, Option<String>)> = seen.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            [
+                ("/api/v1/key", Some("Bearer test-inference-key")),
+                ("/api/v1/credits", Some("Bearer test-management-key")),
+                ("/api/v1/activity", Some("Bearer test-management-key")),
+                ("/api/v1/byok?limit=100", Some("Bearer test-management-key")),
+                ("/api/v1/models", None),
+                (
+                    "/api/v1/models/anthropic/claude-sonnet-4.5/endpoints",
+                    Some("Bearer test-inference-key")
+                ),
+            ]
+            .map(|(path, auth)| (path.to_owned(), auth.map(str::to_owned)))
+        );
+    }
+
+    #[tokio::test]
+    async fn endpoints_work_without_any_key() {
+        let (base, seen) = fake_openrouter(&all_answers()).await;
+        let model = ModelId::parse("anthropic/claude-sonnet-4.5").unwrap();
+        let endpoints = client(base, false, false).endpoints(&model).await.unwrap();
+        assert_eq!(endpoints.len(), 3);
+        assert_eq!(seen.lock().unwrap()[0].1, None);
+    }
+
+    #[tokio::test]
+    async fn a_call_without_its_key_is_not_configured_and_sends_nothing() {
+        let (base, seen) = fake_openrouter(&all_answers()).await;
+        // The inference key alone doesn't serve account calls, and vice versa.
+        let only_inference = client(base.clone(), true, false);
+        for result in [
+            only_inference.balance().await.err(),
+            only_inference.activity().await.err(),
+            only_inference.byok_keys().await.err(),
+        ] {
+            assert!(
+                matches!(
+                    result,
+                    Some(OpenRouterError::NotConfigured {
+                        env_var: "OPENROUTER_MANAGEMENT_KEY"
+                    })
+                ),
+                "{result:?}"
+            );
+        }
+        let only_management = client(base, false, true);
+        let err = only_management.key_status().await.unwrap_err();
+        assert!(matches!(
+            err,
+            OpenRouterError::NotConfigured {
+                env_var: "OPENROUTER_API_KEY"
+            }
+        ));
+        assert!(err.to_string().contains("OPENROUTER_API_KEY"));
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    // --- client: failures -----------------------------------------------------------------
+
+    #[tokio::test]
+    async fn upstream_statuses_map_to_distinct_errors() {
+        let (base, _) = fake_openrouter(&[
+            ("/credits", 403, r#"{"error":{"code":403,"message":"Only management keys can perform this operation"}}"#),
+            ("/key", 401, "not json at all"),
+            ("/byok", 500, r#"{"error":{"message":"boom"}}"#),
+            ("/activity", 429, ""),
+            ("/models/a/b/endpoints", 404, "{}"),
+        ])
+        .await;
+        let client = client(base, true, true);
+
+        match client.balance().await.unwrap_err() {
+            OpenRouterError::Rejected { env_var, message } => {
+                assert_eq!(env_var, "OPENROUTER_MANAGEMENT_KEY");
+                assert_eq!(message, "Only management keys can perform this operation");
+            }
+            other => panic!("{other:?}"),
+        }
+        match client.key_status().await.unwrap_err() {
+            OpenRouterError::Rejected { env_var, message } => {
+                assert_eq!(env_var, "OPENROUTER_API_KEY");
+                assert_eq!(message, "not json at all");
+            }
+            other => panic!("{other:?}"),
+        }
+        let err = client.byok_keys().await.unwrap_err();
+        assert!(
+            matches!(&err, OpenRouterError::Unavailable(m) if m == "HTTP 500: boom"),
+            "{err:?}"
+        );
+        let err = client.activity().await.unwrap_err();
+        assert!(
+            matches!(&err, OpenRouterError::Unavailable(m) if m.starts_with("HTTP 429")),
+            "{err:?}"
+        );
+        let err = client
+            .endpoints(&ModelId::parse("a/b").unwrap())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, OpenRouterError::NotFound), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn an_echoed_key_and_a_long_message_are_cut_from_the_error() {
+        let long = format!(
+            r#"{{"error":{{"message":"key {INFERENCE} {}"}}}}"#,
+            "x".repeat(1000)
+        );
+        let (base, _) = fake_openrouter(&[("/key", 401, &long)]).await;
+        let OpenRouterError::Rejected { message, .. } =
+            client(base, true, false).key_status().await.unwrap_err()
+        else {
+            panic!("expected Rejected")
+        };
+        assert_eq!(message.chars().count(), 300);
+        assert!(message.starts_with("key [redacted] xxx"), "{message}");
+        assert!(!message.contains(INFERENCE));
+    }
+
+    #[tokio::test]
+    async fn an_unauthenticated_401_is_unavailable_not_a_rejected_key() {
+        let (base, _) = fake_openrouter(&[("/models/a/b/endpoints", 401, "{}")]).await;
+        let err = client(base, false, false)
+            .endpoints(&ModelId::parse("a/b").unwrap())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, OpenRouterError::Unavailable(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn an_oversized_body_is_a_bad_response() {
+        let (base, _) = fake_openrouter(&all_answers()).await;
+        let mut client = client(base, false, false);
+        let size = MODELS_JSON.len();
+        client.max_body_bytes = size - 1;
+        let err = client.models().await.unwrap_err();
+        assert!(matches!(err, OpenRouterError::BadResponse(_)), "{err:?}");
+        // Exactly at the cap is accepted.
+        client.max_body_bytes = size;
+        assert!(client.models().await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_body_that_isnt_the_expected_json_is_a_bad_response() {
+        let (base, _) = fake_openrouter(&[
+            ("/credits", 200, r#"{"data":{"total_credits":"lots"}}"#),
+            ("/models", 200, "<html>"),
+        ])
+        .await;
+        let client = client(base, false, true);
+        assert!(matches!(
+            client.balance().await,
+            Err(OpenRouterError::BadResponse(_))
+        ));
+        assert!(matches!(
+            client.models().await,
+            Err(OpenRouterError::BadResponse(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_dead_server_is_unavailable() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base =
+            Url::parse(&format!("http://{}/api/v1", listener.local_addr().unwrap())).unwrap();
+        drop(listener);
+        let err = client(base, false, false).models().await.unwrap_err();
+        assert!(matches!(err, OpenRouterError::Unavailable(_)), "{err:?}");
+    }
+
+    // --- routes ---------------------------------------------------------------------------
+
+    async fn get_route(openrouter: OpenRouter, uri: &str) -> (StatusCode, Value) {
+        let app = Router::new().nest("/api", routes().with_state(Arc::new(openrouter)));
+        let res = app
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[tokio::test]
+    async fn routes_serve_each_section_independently() {
+        let (base, _) = fake_openrouter(&all_answers()).await;
+        // Only the management key is set: the key section fails, the others work.
+        let openrouter = || client(base.clone(), false, true);
+        let (status, body) = get_route(openrouter(), "/api/openrouter/key").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap()
+                .contains("OPENROUTER_API_KEY")
+        );
+        for (uri, field) in [
+            ("/api/openrouter/balance", "remaining"),
+            ("/api/openrouter/activity", "by_model"),
+            ("/api/openrouter/byok", "keys"),
+            ("/api/openrouter/models", "models"),
+        ] {
+            let (status, body) = get_route(openrouter(), uri).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+            assert!(body.get(field).is_some(), "{uri}");
+        }
+        let (status, body) = get_route(
+            openrouter(),
+            "/api/openrouter/models/anthropic/claude-sonnet-4.5/endpoints",
+        )
+        .await;
+        assert_eq!(
+            (status, body.as_array().map(Vec::len)),
+            (StatusCode::OK, Some(3))
+        );
+    }
+
+    #[tokio::test]
+    async fn an_upstream_401_is_a_502_naming_the_variable() {
+        let (base, _) = fake_openrouter(&[("/key", 401, "{}")]).await;
+        let (status, body) = get_route(client(base, true, false), "/api/openrouter/key").await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap()
+                .contains("OPENROUTER_API_KEY")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_bad_model_id_is_a_400_and_never_reaches_openrouter() {
+        let (base, seen) = fake_openrouter(&all_answers()).await;
+        for uri in [
+            "/api/openrouter/models/a/..%2Fb/endpoints",
+            "/api/openrouter/models/a/b%20c/endpoints",
+            "/api/openrouter/models/../x/endpoints",
+            "/api/openrouter/models/a%2Fb/c/endpoints",
+        ] {
+            let (status, body) = get_route(client(base.clone(), true, true), uri).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+            assert!(
+                body["error"].as_str().unwrap().contains("model ID"),
+                "{uri}"
+            );
+        }
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unknown_model_is_a_404() {
+        let (base, _) = fake_openrouter(&all_answers()).await;
+        let (status, _) = get_route(
+            client(base, false, false),
+            "/api/openrouter/models/no/such-model/endpoints",
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+}

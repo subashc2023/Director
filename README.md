@@ -54,6 +54,11 @@ Daemon settings are environment variables:
 | `DIRECTOR_DATA_DIR` | `data`                  | Directory for `director.db`.                           |
 | `DIRECTOR_WEB_DIR`  | `apps/web/build/client` | Built UI to serve; when unset and absent, API only.    |
 | `RUST_LOG`          | `info`                  | Log filter, e.g. `info,tower_http=debug` for requests. |
+| `OPENROUTER_API_KEY` | unset                  | OpenRouter inference key; the Supply page's key section needs it. |
+| `OPENROUTER_MANAGEMENT_KEY` | unset           | OpenRouter management key (read-only use): balance, 30-day activity, BYOK keys. |
+
+An unset OpenRouter key makes its sections answer 503 and name the variable; a key that is set but
+empty stops startup. The model catalog needs no key.
 
 ## Check
 
