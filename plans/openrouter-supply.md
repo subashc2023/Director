@@ -316,3 +316,14 @@ Every step below is read-only. No request spends money.
 
 - 2026-11-12: approved. Base commits `b54f6df` (AppState) and `f692570` (dependencies). The
   daemon and UI work is delegated to an agent in its own worktree.
+- 2026-11-13: steps 2 and 3 done in that worktree (daemon, then UI). Step 4's
+  `docs/ARCHITECTURE.md` update is left for after the merge. Deviations from the text above,
+  all found by checking against the live API:
+  - `ByokKey.name` is `Option<String>`: OpenRouter has keys with no name.
+  - Activity `date` arrives as `2026-10-13 00:00:00`; the daemon normalises it to `YYYY-MM-DD`.
+  - Some models carry time-of-day price `overrides` (`utc_start`, `utc_end`) instead of
+    prompt-size tiers. They are ignored: the base price shows, and `higher_above_prompt_tokens`
+    comes only from `min_prompt_tokens` tiers. Off-peak pricing is not shown anywhere yet.
+  - Latency is already in milliseconds in OpenRouter's response, matching the field name.
+  - The UI loads each Supply section through its own promise, so the page renders at once and
+    each section fills in (or shows its error with Retry) independently.
