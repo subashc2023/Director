@@ -12,8 +12,9 @@ end to end. They support four features:
 - **Chat with the Director:** many sessions, each with its own provider (OpenRouter, Anthropic,
   OpenAI or a local Ollama), model (any the provider lists), thinking level (whichever levels the
   model has), reply length (up to the model's own limit), tool settings (allow, ask or deny per tool), context and spend. Each one is an agent loop with tools, a persisted transcript, and the
-  cost of every call. Any message can be copied (a reply's answer, or with its thinking too);
-  editing or retrying a message keeps the earlier versions, with arrows to switch between them.
+  cost of every call. Replies stream in, thinking first. Any message can be copied (a reply's
+  answer, or with its thinking too); editing or retrying a message keeps the earlier versions,
+  with arrows to switch between them.
 - **Usage:** read-only OpenRouter balance, spend, usage, BYOK keys, prices and providers.
 - **Projects.**
 
@@ -74,7 +75,8 @@ Daemon settings are environment variables:
 | `RUST_LOG`                  | `info`                       | Log filter, e.g. `info,tower_http=debug` for requests.                                  |
 | `OPENROUTER_API_KEY`        | unset                        | OpenRouter inference key: model calls and the Usage page's key section. Or Settings.    |
 | `OPENROUTER_MANAGEMENT_KEY` | unset                        | OpenRouter management key, read-only: balance, 30-day activity, BYOK keys. Or Settings. |
-| `ANTHROPIC_API_KEY`         | unset                        | Anthropic key for sessions on Anthropic. It must be scoped to a workspace. Or Settings. |
+| `ANTHROPIC_API_KEY`         | unset                        | Anthropic key for sessions on Anthropic. Or Settings.                                   |
+| `ANTHROPIC_WORKSPACE_ID`    | unset                        | The workspace (`wrkspc_…`) Anthropic calls run in; needed with a key not scoped to one. |
 | `OPENAI_API_KEY`            | unset                        | OpenAI key for sessions on OpenAI. Or Settings.                                         |
 | `DIRECTOR_OLLAMA_URL`       | `http://127.0.0.1:11434/v1`  | Ollama's OpenAI-compatible API, for sessions on Ollama. Needs no key.                   |
 | `DIRECTOR_MODEL`            | `anthropic/claude-haiku-5.5` | The model new OpenRouter sessions start with. A `:free` model costs nothing.            |

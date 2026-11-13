@@ -1,0 +1,192 @@
+# Streaming replies, thinking on OpenRouter, prompt caching
+
+Status: built, branch `direct-providers` (2026-11-13), unmerged. The user asked for this list before
+leaving for the day and will review afterwards; they also asked for the latest docs to be checked
+for "parity with each provider". Built here without a separate approval round, on an unmerged
+branch, each part in its own commits.
+
+Already done in the same batch: the calculator tool (ff64873) and the Anthropic workspace ID
+(83c5acb). Model visibility, a larger settings dialog, price notes and the tool group outline are
+built in a worktree in parallel (`plans/model-visibility.md`).
+
+## Requests
+
+- "It's also not streaming responses, but rather just waiting and posting once the entire
+  response is through."
+- "I don't think openrouter is getting thinking tokens, I tried with a few models."
+- "idk if we're explicitly caching for those that don't, like Anthropic (Openrouter lets you
+  cache for their anthropic provider implementation as well)… max it out feature wise to have all
+  the parity with each provider."
+- Copy, edit and retry as icons (two squares, a pen, a circle arrow).
+
+## What the docs say (checked 2026-11-13 by four research agents, then spot-checked live)
+
+OpenRouter (`/chat/completions`):
+- Stream: `stream: true`. SSE `data:` lines, `: OPENROUTER PROCESSING` comments, `data: [DONE]`.
+- Deltas carry `delta.content`, `delta.reasoning` and `delta.reasoning_details` (append in order,
+  by `index`), and `delta.tool_calls` fragments by `index` (`id` and `name` arrive first, then
+  `arguments` fragments).
+- Usage and cost are always in the last chunk before `[DONE]`, no flag needed.
+- A mid-stream error is a chunk with a top-level `error` and `finish_reason: "error"`.
+- Reasoning is per model in the catalog: `reasoning.{supported_efforts, default_effort,
+  default_enabled, mandatory}`. Without a `reasoning` field, models with `default_enabled` false
+  or absent don't think.
+  - Live check, free models: Gemma 4 sends no reasoning without the field, and does with it.
+    Nemotron 3 Ultra (`default_enabled: true`) reasons either way.
+  - Claude Haiku 5.5's entry has `default_effort: "medium"` and no `default_enabled`. Our picker
+    said "Default (medium)" while sending nothing, so it didn't think.
+- `reasoning_details` types: `reasoning.text` (text), `reasoning.summary` (summary),
+  `reasoning.encrypted` (data, never shown). `message.reasoning` isn't guaranteed to be filled
+  when details are.
+- Caching:
+  - Automatic for OpenAI, DeepSeek, Gemini 2.5+, Grok, Moonshot, Groq.
+  - Anthropic needs `cache_control`: a top-level `cache_control: {"type":"ephemeral"}` moves the
+    breakpoint to the last block, as on Anthropic's own API. Qwen needs it too.
+  - `session_id` (body, ≤256 characters) keeps a conversation on one provider, so it hits its
+    cache.
+
+Anthropic (`/v1/messages`):
+- Stream events:
+  - `message_start` carries input usage, with cache reads and writes.
+  - Then per block: `content_block_start`, then `content_block_delta` (`text_delta`,
+    `thinking_delta`, `signature_delta`, `input_json_delta`), then `content_block_stop`.
+  - Then `message_delta`, with `stop_reason` and cumulative usage, which overwrites; then
+    `message_stop`.
+  - `ping` events can come anywhere. Mid-stream errors are an `error` event.
+  - `redacted_thinking` blocks arrive whole in their `content_block_start`.
+  - Tool input is the concatenated `partial_json`, parsed at the block's stop; `""` means `{}`.
+- Already caching: requests carry top-level automatic `cache_control` (since 262683c).
+- Workspace: `anthropic-workspace-id: wrkspc_…` on every request for a key not scoped to a
+  workspace. Live: with no header the API refuses ("not scoped to a workspace"); a made-up ID
+  gets 404. The user's ID got 503 "credential validation failed" (Anthropic side or access;
+  unresolved).
+- Claude 5.5 models think by default but omit the thinking text unless `thinking: {type:
+  "adaptive", display: "summarized"}` is sent. Which models take that is in the model list's
+  `capabilities.thinking.types.adaptive.supported`. Not done: it can't be checked live while the
+  workspace answers 503 (follow-up).
+
+OpenAI (`/v1/responses`):
+- Stream: `stream: true`; SSE with `event:` and `data:`, dispatch on `data.type`.
+  - Display events: `response.output_text.delta`, `response.reasoning_summary_text.delta`,
+    `response.function_call_arguments.delta`.
+  - The terminal events `response.completed`, `response.incomplete` and `response.failed` carry
+    the whole `response` object: the same `output` and `usage` as a non-streaming reply, so
+    replay is unchanged.
+  - `error` events can come mid-stream. Closing the connection cancels a synchronous response.
+- Caching is automatic from 1,024 tokens. `prompt_cache_key` is a routing hint for models before
+  GPT-5.6, and harmless after.
+
+Ollama (`/v1/chat/completions`):
+- OpenAI-compatible chunks: `delta.reasoning`, `delta.tool_calls` delivered whole with `index`,
+  then a finish chunk.
+- With `stream_options: {include_usage: true}`, a usage chunk with `choices: []` comes last.
+- The KV cache is reused automatically for a shared prefix; nothing to send.
+
+## Decisions
+
+1. **Each wire streams, and the reply is rebuilt into the response it would have been.**
+   - Chat completions rebuild `{choices:[{message, finish_reason}], usage, model}`; Anthropic
+     rebuilds the message `{content, stop_reason, usage, model}`; OpenAI takes the terminal
+     event's `response`.
+   - The existing parsers then run unchanged, so validation, replay and costs stay in one place,
+     and every existing parser test still holds.
+   - A 200 that comes back as `application/json` is parsed as before. Errors are JSON, and some
+     tests' fakes answer that way.
+   - Rejected: separate streaming parsers, which would duplicate every check.
+2. **Text appears as it arrives through a long-poll**, not SSE: `GET
+   /api/sessions/:id/live?call=&thinking=&text=`.
+   - The turn keeps the call in flight in a `tokio::sync::watch` (`Live { call, thinking, text,
+     entry }`).
+   - The route waits until there is more than the client has, the call changes, or the turn ends
+     (or 25 s), then answers with what's new. The client echoes back the offsets it was given.
+   - Durable entries still come from the existing poll; when a call's entry is stored, `entry`
+     names it and the client polls at once and drops the live text.
+   - Why not SSE: axum's SSE needs a `Stream`, which would mean a new dependency. A long-poll is
+     a dozen lines on each side, goes through the existing `api()` helper, and on loopback is as
+     immediate.
+3. **The call timeout stays** (120 s per 8,192 tokens, at most 30 minutes, covering the whole
+   stream). No idle timeout: OpenAI can be silent for minutes while it reasons.
+4. **OpenRouter thinks by default where the model can.**
+   - A session that picks no level sends `reasoning: {"enabled": true}` for a model whose catalog
+     entry has a `reasoning` object, so "Default (medium)" is what happens.
+   - A model that can think but lists no levels and isn't `mandatory` gets "Off" (`none`) as its
+     one level, so it can be turned off.
+   - Thinking text is read from `reasoning_details` (text and summary) when `reasoning` is empty.
+5. **Caching**:
+   - OpenRouter requests for `anthropic/…` models carry top-level `cache_control`. Qwen's explicit
+     caching takes breakpoints on content parts, not the top-level field, so it isn't done.
+   - Every OpenRouter request carries `session_id: "director-session-<id>"`.
+   - OpenAI requests carry `prompt_cache_key` with the same value.
+   - The session id travels in `CallOptions::conversation`.
+6. **Stop still waits for the call in flight.** Cancelling mid-stream would leave a partial reply
+   with no usage and possibly half a tool call; it needs its own design (follow-up).
+
+## Interfaces
+
+- `chat_completions::Delta<'a> { Thinking(&'a str), Text(&'a str) }`; each wire's `complete`
+  takes `on_delta: &(dyn Fn(Delta<'_>) + Send + Sync)`.
+- `chat_completions::sse::Lines`: a byte-chunk → SSE event parser (`event`, `data`), shared by the
+  three wires.
+- `CallOptions { effort, max_output_tokens, conversation: Option<i64> }` (still `Copy`).
+- `GET /api/sessions/:id/live?call=<u64>&thinking=<byte offset>&text=<byte offset>` →
+  `LiveUpdate { running, call, reset, thinking, text, thinking_end, text_end, entry }` (ts-rs).
+
+## Tests
+
+- Per wire, a streamed reply split into odd byte chunks rebuilds the same `Completion` as its
+  JSON twin. Text and thinking deltas arrive in order; a mid-stream error is an error; a stream
+  that ends without its terminal event is `BadResponse`; tool arguments in fragments join.
+- SSE parser: CRLF and LF, comments, multi-line data, an event split across chunks, UTF-8 split
+  across chunks.
+- Chat: while a call streams, `/live` returns its text so far; then `entry` names the stored
+  reply; a stale offset resets; another account's session is 404.
+- Request shapes: `stream: true` on every wire; OpenRouter `reasoning.enabled`, `session_id` and
+  `cache_control` (anthropic models only); OpenAI `prompt_cache_key`; Ollama `stream_options`.
+
+## Results (2026-11-13)
+
+Checked live without spending, on a QA daemon (port 7787, database copy):
+- Gemma 4 (free, OpenRouter) streamed its thinking then its answer. The streamed text and
+  thinking equal the stored reply exactly.
+- At the default level it thought, which it didn't before.
+- A turn with a tool call streamed the call in fragments; `calculate` ran, and the next call (with
+  the reasoning details replayed) answered from its result.
+- In the browser: the reply grew in about 40 updates, thinking open until the answer started,
+  then the streamed copy gave way to the stored reply. The thinking picker for Gemma offers
+  Default and Off.
+
+Not checked live: Anthropic (the user's workspace answers 503 "credential validation failed")
+and OpenAI streams (each needs a paid call), and Ollama (not running).
+
+## Parity: what each provider offers that isn't used yet
+
+Built: streaming, thinking on OpenRouter by default, Claude caching on OpenRouter, conversation
+keys (OpenRouter `session_id`, OpenAI `prompt_cache_key`), the Anthropic workspace header.
+
+Left, roughly by value:
+- **Claude's thinking text on Anthropic's own API.** 5.5 models omit it unless sent `thinking:
+  {type: "adaptive", display: "summarized"}`, which only models whose list entry has
+  `capabilities.thinking.types.adaptive.supported` take. Needs the model list's capabilities at
+  call time, and a live check.
+- **Stop that cancels the call in flight.** Closing the stream cancels on OpenAI and on
+  OpenRouter's supported providers. It needs a decision on what a cut reply stores (text without
+  usage, never half a tool call).
+- **Tool choice and parallel calls** (`tool_choice`, OpenAI `parallel_tool_calls`, Anthropic
+  `disable_parallel_tool_use`). Not needed while every tool is cheap.
+- **Server-side tools**: web search and fetch on Anthropic, OpenAI and OpenRouter. Each is a new
+  tool kind with its own result blocks to replay.
+- **Context management**: Anthropic's tool-result clearing and compaction, OpenAI's `truncation`
+  and compaction. These compete with the daemon's own history window.
+- **Cache lifetimes**: Anthropic's 1-hour TTL, and OpenAI's `prompt_cache_options.ttl` (GPT-5.6+).
+  The defaults suit a chat.
+- **Ollama's context length**: the compatible API can't set `num_ctx` (default 4,096); the native
+  `/api/chat` can.
+- **OpenRouter `provider.require_parameters`**, to avoid upstreams that silently drop `tools` or
+  `reasoning`.
+
+## Risks and rollback
+
+- Streams parse differently from JSON in small ways (e.g. Ollama's usage chunk). Unit tests use
+  the documented shapes; live checks are free on Ollama and OpenRouter's free models, while
+  Anthropic and OpenAI need a paid call (not done without approval).
+- Revert the streaming commits to go back to whole replies; nothing is stored differently.

@@ -41,6 +41,18 @@ features:
       (OpenRouter's reasoning details, OpenAI's whole output with its encrypted reasoning,
       Claude's whole content with its thinking) is stored with the reply and sent back only to
       the same kind of API.
+    - **Streaming.** Every call streams (`sse.rs` reads the events). Each wire puts the events
+      back together into the response a call without streaming returns and parses that, so
+      validation, replay and costs have one path; thinking and text go to the turn as they
+      arrive. A stream that ends before its reply does is an error, not a short reply. The call
+      timeout still covers the whole stream; there is no limit on silence between chunks.
+    - **Prompt caching.** Claude caches the conversation up to its last block: a top-level
+      `cache_control`, on Anthropic's API and on OpenRouter's `anthropic/` models. The others
+      cache on their own. Each call names its session (`director-session-<id>`): OpenRouter's
+      `session_id` keeps a conversation on one upstream provider and so on its cache, OpenAI's
+      `prompt_cache_key` routes it to where its prefix is cached.
+    - **Anthropic workspace.** A key that isn't scoped to one workspace needs every request to
+      name one; `ANTHROPIC_WORKSPACE_ID` (or Settings) goes in `anthropic-workspace-id`.
     - `GET /api/providers/:id/models` lists every model the provider has: OpenRouter's public
       catalog, or the provider's own list priced from that catalog.
     - **Cost.** OpenRouter reports it. Anthropic and OpenAI calls are estimated from OpenRouter's
@@ -60,11 +72,14 @@ features:
       OpenAI, the catalog entry it is priced as), and the UI offers only those. The daemon checks
       only the name; a provider that can't take a level refuses the call with its own message.
       OpenAI calls use the Responses API because its chat completions refuse tools with any
-      level but `none` on current reasoning models (`plans/openai-responses.md`).
+      level but `none` on current reasoning models (`plans/openai-responses.md`). Unset on
+      OpenRouter still asks the model to think (`reasoning.enabled`), at its own default level:
+      many of its models, Claude among them, don't think unless asked. A model that thinks with
+      no levels to pick is offered off (`none`).
     - **Reply length** (`max_output_tokens`) is the session's, or unset for 8,192; thinking counts
       toward it. Like levels, each listed model carries its own limit where the provider says,
-      and the UI offers limits up to it; the daemon checks only that it is at least 1. Replies
-      aren't streamed, so a call's timeout grows with its limit (`plans/reply-length.md`).
+      and the UI offers limits up to it; the daemon checks only that it is at least 1. A call's
+      timeout grows with its limit (`plans/reply-length.md`).
   - **Tools come in toolsets:**
     - `projects`: `list_projects` and `create_project`;
     - `usage`: `get_budget`, which reads Usage;
@@ -78,6 +93,10 @@ features:
       that call. Deny answers it and ends the turn. A new message instead answers it "not run".
   - **Turns.** A turn runs as a background task that appends every step to `chat_entries` as it
     happens, and the UI polls for new entries. One turn runs per session, at most four at once.
+    The call in flight is held in memory as it streams in, and `GET /api/sessions/:id/live` is a
+    long poll on it: it answers once there is more than the client's offsets say it has, the
+    call changes, or the turn ends (or after 8 s), and names the reply's entry once stored so
+    the client swaps the streamed copy for it (`plans/streaming-and-parity.md`).
   - **Versions and branches.** A session's entries form a tree (`parent_id`). Editing or retrying
     a user message stores a new version of it (`version_of`), which follows the same entry, and
     the turn continues from there. The session's `head_id` is the newest entry of the branch on
