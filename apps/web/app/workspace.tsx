@@ -12,6 +12,7 @@ import type { ModelCatalog } from "./bindings/ModelCatalog";
 import type { ModelSummary } from "./bindings/ModelSummary";
 import type { Session } from "./bindings/Session";
 import type { SessionContext } from "./bindings/SessionContext";
+import type { SessionDefaults } from "./bindings/SessionDefaults";
 import type { ToolInfo } from "./bindings/ToolInfo";
 import { errorText } from "./load";
 import { usePrefs } from "./prefs";
@@ -58,7 +59,10 @@ function useLoad<T>(path: string | null, key = ""): [Loadable<T>, () => void] {
  */
 export interface ChatView {
   session: Session | null;
-  /** The session's model; on a draft, the one picked so far, or null for the daemon's default. */
+  /**
+   * The session's model; on a draft, the one picked so far, else the daemon's default (null
+   * until that has loaded).
+   */
   model: string | null;
   disabledTools: string[];
   running: boolean;
@@ -74,6 +78,8 @@ interface Workspace {
   setView: (view: ChatView | null) => void;
   sessions: Loadable<Session[]>;
   refreshSessions: () => void;
+  /** What a draft's first message creates the session with unless the draft says otherwise. */
+  defaults: Loadable<SessionDefaults>;
   models: Loadable<ModelSummary[]>;
   reloadModels: () => void;
   tools: Loadable<ToolInfo[]>;
@@ -99,6 +105,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const [view, setView] = useState<ChatView | null>(null);
   const [bottomSlot, setBottomSlot] = useState<HTMLElement | null>(null);
   const [sessions, refreshSessions] = useLoad<Session[]>("/sessions");
+  const [defaults] = useLoad<SessionDefaults>("/sessions/defaults");
   const [catalog, reloadModels] = useLoad<ModelCatalog>("/openrouter/models");
   const [tools, reloadTools] = useLoad<ToolInfo[]>("/tools");
 
@@ -121,6 +128,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       setView,
       sessions,
       refreshSessions,
+      defaults,
       models,
       reloadModels,
       tools,
@@ -129,7 +137,18 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       bottomSlot,
       setBottomSlot,
     }),
-    [view, sessions, refreshSessions, models, reloadModels, tools, reloadTools, context, bottomSlot],
+    [
+      view,
+      sessions,
+      refreshSessions,
+      defaults,
+      models,
+      reloadModels,
+      tools,
+      reloadTools,
+      context,
+      bottomSlot,
+    ],
   );
   return <WorkspaceContext value={value}>{children}</WorkspaceContext>;
 }

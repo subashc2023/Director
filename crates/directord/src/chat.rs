@@ -37,7 +37,8 @@ use crate::http::{ApiError, ApiErrorBody};
 use crate::money::UsdNanos;
 use crate::openrouter::{ModelId, OpenRouter};
 use crate::sessions::{
-    self, NewSession, NewSessionReply, Session, SessionContext, SessionState, SessionUpdate,
+    self, NewSession, NewSessionReply, Session, SessionContext, SessionDefaults, SessionState,
+    SessionUpdate,
 };
 use crate::tools::{self, Outcome, Tool, ToolInfo};
 
@@ -715,6 +716,7 @@ async fn notice(db: &Db, session: i64, text: impl Into<String>) -> rusqlite::Res
 pub fn routes() -> Router<Arc<Chat>> {
     Router::new()
         .route("/sessions", get(list).post(create))
+        .route("/sessions/defaults", get(defaults))
         .route("/sessions/{id}", get(show).patch(update))
         .route("/sessions/{id}/messages", post(send))
         .route("/sessions/{id}/stop", post(stop))
@@ -796,6 +798,13 @@ async fn context(
     Path(id): Path<i64>,
 ) -> Result<Json<SessionContext>, SessionError> {
     Ok(Json(chat.context(user, id).await?))
+}
+
+/// What a draft shows before its first message creates the session.
+async fn defaults(State(chat): State<Arc<Chat>>) -> Json<SessionDefaults> {
+    Json(SessionDefaults {
+        model: chat.completions.default_model().to_owned(),
+    })
 }
 
 async fn list_tools() -> Json<Vec<ToolInfo>> {
@@ -2234,6 +2243,16 @@ mod tests {
         for tool in tools::infos() {
             assert!(!prompt.contains(&tool.name), "{prompt}");
         }
+    }
+
+    #[tokio::test]
+    async fn the_defaults_route_names_the_model_a_new_session_gets() {
+        let h = harness(vec![]).await;
+        let (status, body) = call(&app(&h), Method::GET, "/sessions/defaults", None).await;
+        assert_eq!(
+            (status, body),
+            (StatusCode::OK, json!({ "model": "vendor/model" }))
+        );
     }
 
     #[tokio::test]

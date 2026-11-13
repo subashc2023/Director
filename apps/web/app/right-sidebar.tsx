@@ -121,9 +121,6 @@ function ConfigTab({ view }: { view: ChatView }) {
         </p>
       )}
       <Pending what="the model list" state={models} retry={reloadModels} />
-      {view.model === null && (
-        <p className="muted">No model picked: the first message uses the Director's default.</p>
-      )}
       {current && <ModelFacts model={current} />}
       <h2>Session</h2>
       {view.session === null ? (

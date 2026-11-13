@@ -54,6 +54,14 @@ pub struct NewSession {
     pub disabled_tools: Vec<String>,
 }
 
+/// What a new session starts with when `NewSession` leaves a field out.
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct SessionDefaults {
+    /// The daemon's `DIRECTOR_MODEL`.
+    pub model: String,
+}
+
 #[derive(Debug, Serialize, TS)]
 #[ts(export)]
 pub struct NewSessionReply {

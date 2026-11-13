@@ -45,7 +45,7 @@ function groupTurns(entries: ChatEntry[]): Turn[] {
  */
 export function Conversation({ initial }: { initial: SessionState | null }) {
   const navigate = useNavigate();
-  const { setView, refreshSessions } = useWorkspace();
+  const { setView, refreshSessions, defaults } = useWorkspace();
   const [session, setSession] = useState<Session | null>(initial?.session ?? null);
   const [entries, setEntries] = useState(initial?.entries ?? []);
   const [running, setRunning] = useState(initial?.session.running ?? false);
@@ -129,7 +129,8 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
     [setConfig],
   );
 
-  const model = session === null ? draftModel : session.model;
+  const defaultModel = defaults.status === "ready" ? defaults.data.model : null;
+  const model = session === null ? (draftModel ?? defaultModel) : session.model;
   const disabledTools = session === null ? draftDisabled : session.disabled_tools;
   const view = useMemo<ChatView>(
     () => ({ session, model, disabledTools, running, configError, setModel, setDisabledTools }),

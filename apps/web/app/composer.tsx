@@ -105,7 +105,7 @@ function ConfigLine({
     <div className="config-line">
       <button type="button" className="chip" onClick={() => openRight("config")} title="Model">
         <SlidersHorizontal size={14} aria-hidden="true" />
-        <span className="chip-text">{view.model ?? "Default model"}</span>
+        <span className="chip-text">{view.model ?? "Model"}</span>
       </button>
       <button type="button" className="chip" onClick={() => openRight("tools")} title="Tools">
         <Wrench size={14} aria-hidden="true" />
