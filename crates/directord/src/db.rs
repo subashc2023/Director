@@ -16,6 +16,49 @@ const MIGRATIONS: &[&str] = &[
         name       TEXT NOT NULL,
         created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
     ) STRICT;",
+    // 2: the Director's transcript. The CHECK ties each kind to the columns it may use, so a row
+    // that breaks the shape is rejected here, not discovered later when it is read back.
+    // `tool_calls` and `reasoning_details` hold JSON arrays (assistant rows only).
+    "CREATE TABLE chat_entries (
+        id                INTEGER PRIMARY KEY,
+        kind              TEXT NOT NULL,
+        text              TEXT,
+        tool_calls        TEXT,
+        reasoning_details TEXT,
+        tool_call_id      TEXT,
+        tool_name         TEXT,
+        is_error          INTEGER,
+        model             TEXT,
+        cost_nanos        INTEGER,
+        prompt_tokens     INTEGER,
+        completion_tokens INTEGER,
+        created_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        CHECK (CASE kind
+            WHEN 'user' THEN text IS NOT NULL
+                AND tool_calls IS NULL AND reasoning_details IS NULL AND tool_call_id IS NULL
+                AND tool_name IS NULL AND is_error IS NULL AND model IS NULL
+                AND cost_nanos IS NULL AND prompt_tokens IS NULL AND completion_tokens IS NULL
+            WHEN 'notice' THEN text IS NOT NULL
+                AND tool_calls IS NULL AND reasoning_details IS NULL AND tool_call_id IS NULL
+                AND tool_name IS NULL AND is_error IS NULL AND model IS NULL
+                AND cost_nanos IS NULL AND prompt_tokens IS NULL AND completion_tokens IS NULL
+            WHEN 'assistant' THEN model IS NOT NULL
+                AND tool_calls IS NOT NULL AND json_valid(tool_calls)
+                AND json_type(tool_calls) = 'array'
+                AND (reasoning_details IS NULL
+                     OR (json_valid(reasoning_details) AND json_type(reasoning_details) = 'array'))
+                AND tool_call_id IS NULL AND tool_name IS NULL AND is_error IS NULL
+                AND (cost_nanos IS NULL OR cost_nanos >= 0)
+                AND (prompt_tokens IS NULL OR prompt_tokens >= 0)
+                AND (completion_tokens IS NULL OR completion_tokens >= 0)
+            WHEN 'tool_result' THEN text IS NOT NULL
+                AND tool_call_id IS NOT NULL AND tool_name IS NOT NULL
+                AND is_error IS NOT NULL AND is_error IN (0, 1)
+                AND tool_calls IS NULL AND reasoning_details IS NULL AND model IS NULL
+                AND cost_nanos IS NULL AND prompt_tokens IS NULL AND completion_tokens IS NULL
+            ELSE 0
+        END)
+    ) STRICT;",
 ];
 
 /// The schema version this build writes: the number of migrations.

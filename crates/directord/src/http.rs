@@ -1,6 +1,7 @@
 //! HTTP surface: the JSON API under `/api`, plus the built web UI when one is available.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use axum::extract::Request;
 use axum::http::{HeaderValue, Method, StatusCode, header};
@@ -14,12 +15,14 @@ use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 use ts_rs::TS;
 
+use crate::chat::{self, Chat};
 use crate::db::Db;
 use crate::projects;
 
 /// The long-lived services the routes use. Each feature's routes get only the part they need.
 pub struct AppState {
     pub db: Db,
+    pub chat: Arc<Chat>,
 }
 
 /// Builds the whole HTTP app. With `web_dir`, also serves that directory (a built SPA) for
@@ -28,6 +31,7 @@ pub fn router(state: AppState, web_dir: Option<&Path>) -> Router {
     let api = Router::new()
         .route("/health", get(health))
         .merge(projects::routes().with_state(state.db))
+        .merge(chat::routes().with_state(state.chat))
         // Without this, unknown /api paths would fall through to the web UI's index.html.
         .fallback(|| async { ApiError::new(StatusCode::NOT_FOUND, "no such API route") });
 
@@ -152,6 +156,7 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
+    use crate::chat_completions::ChatCompletions;
 
     const HOST: &str = "127.0.0.1:7777";
 
@@ -180,8 +185,16 @@ mod tests {
     }
 
     fn test_state() -> AppState {
+        let db = Db::open_in_memory().unwrap();
+        // No key and an address nothing listens on: these tests never reach the model.
+        let completions = ChatCompletions::new(
+            "http://127.0.0.1:9".parse().unwrap(),
+            None,
+            "test/model".to_owned(),
+        );
         AppState {
-            db: Db::open_in_memory().unwrap(),
+            chat: Arc::new(Chat::new(db.clone(), Arc::new(completions))),
+            db,
         }
     }
 

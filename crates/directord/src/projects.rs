@@ -37,14 +37,15 @@ pub fn routes() -> Router<Db> {
 
 /// All projects, oldest first. Unpaginated: a business has tens of projects, not thousands.
 async fn list(State(db): State<Db>) -> Result<Json<Vec<Project>>, ApiError> {
-    let projects = db
-        .call(|conn| {
-            conn.prepare_cached("SELECT id, name, created_at FROM projects ORDER BY id")?
-                .query_map([], project_from_row)?
-                .collect()
-        })
-        .await?;
-    Ok(Json(projects))
+    Ok(Json(db.call(|conn| all(conn)).await?))
+}
+
+/// All projects, oldest first. Takes a connection so a caller can read inside its own
+/// transaction.
+pub fn all(conn: &Connection) -> rusqlite::Result<Vec<Project>> {
+    conn.prepare_cached("SELECT id, name, created_at FROM projects ORDER BY id")?
+        .query_map([], project_from_row)?
+        .collect()
 }
 
 async fn create(
