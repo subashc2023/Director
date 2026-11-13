@@ -365,6 +365,9 @@ pub struct Endpoint<'a> {
     /// The API root, e.g. `https://api.openai.com/v1`.
     pub base: &'a Url,
     pub key: Option<ApiKey>,
+    /// Other slots' values every request carries, each in its header (`providers::KeyDef::header`):
+    /// Anthropic's workspace ID.
+    pub headers: Vec<(&'static str, ApiKey)>,
 }
 
 impl Endpoint<'_> {
@@ -376,8 +379,20 @@ impl Endpoint<'_> {
         self.key.as_ref().map(|key| key.slot)
     }
 
-    /// `request` with the key as a bearer token, if there is one.
+    /// `request` with `headers`.
+    pub(crate) fn with_slot_headers(
+        &self,
+        mut request: RequestBuilder,
+    ) -> Result<RequestBuilder, ChatError> {
+        for (name, value) in &self.headers {
+            request = request.header(*name, value.header(value.secret.expose().to_owned())?);
+        }
+        Ok(request)
+    }
+
+    /// `request` with `headers` and the key as a bearer token, if there is one.
     pub(crate) fn bearer(&self, request: RequestBuilder) -> Result<RequestBuilder, ChatError> {
+        let request = self.with_slot_headers(request)?;
         Ok(match &self.key {
             Some(key) => request.header(
                 header::AUTHORIZATION,
@@ -902,6 +917,7 @@ mod tests {
                     slot: INFERENCE_KEY_VAR,
                     secret: Secret::for_test(key),
                 }),
+                headers: Vec::new(),
             }
         }
 

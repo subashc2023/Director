@@ -28,6 +28,11 @@ use crate::chat_completions::{
 pub const BASE_URL: &str = "https://api.anthropic.com/v1";
 /// The key slot (see `keys`), named by its environment variable.
 pub const KEY_VAR: &str = "ANTHROPIC_API_KEY";
+/// The slot of the workspace calls run in, which a key not scoped to one workspace (an
+/// organization's "all workspaces" key) must name on every request, or Anthropic refuses it.
+pub const WORKSPACE_VAR: &str = "ANTHROPIC_WORKSPACE_ID";
+/// The header `WORKSPACE_VAR`'s value goes in.
+pub const WORKSPACE_HEADER: &str = "anthropic-workspace-id";
 /// The API version every request names.
 const VERSION: &str = "2026-10-21";
 /// Models per page of the model list, the API's maximum.
@@ -148,7 +153,7 @@ fn with_headers(
     request: reqwest::RequestBuilder,
     endpoint: &Endpoint<'_>,
 ) -> Result<reqwest::RequestBuilder, ChatError> {
-    let request = request.header("anthropic-version", VERSION);
+    let request = endpoint.with_slot_headers(request.header("anthropic-version", VERSION))?;
     Ok(match &endpoint.key {
         Some(key) => request.header("x-api-key", key.header(key.secret.expose().to_owned())?),
         None => request,
@@ -435,6 +440,7 @@ mod tests {
                 slot: KEY_VAR,
                 secret: Secret::for_test("sk-ant-test"),
             }),
+            headers: Vec::new(),
         }
     }
 

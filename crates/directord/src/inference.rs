@@ -236,8 +236,8 @@ impl Inference {
         })
     }
 
-    /// Where `provider`'s requests go, with its key. `NotConfigured` when the key it needs is
-    /// missing.
+    /// Where `provider`'s requests go, with its key and any header slots that are set.
+    /// `NotConfigured` when the key it needs is missing.
     fn endpoint(&self, provider: &ProviderDef) -> Result<Endpoint<'_>, ChatError> {
         let key = match provider.inference_key {
             Some(slot) => Some(ApiKey {
@@ -246,9 +246,24 @@ impl Inference {
             }),
             None => None,
         };
+        let headers = provider
+            .keys
+            .iter()
+            .filter_map(|def| {
+                let secret = self.keys.get(def.name)?;
+                Some((
+                    def.header?,
+                    ApiKey {
+                        slot: def.name,
+                        secret,
+                    },
+                ))
+            })
+            .collect();
         Ok(Endpoint {
             base: self.base_url(provider),
             key,
+            headers,
         })
     }
 }
@@ -453,6 +468,64 @@ mod tests {
         );
         assert_eq!(seen[3].body["store"], false);
         assert_eq!(seen[4].body["max_tokens"], 8192);
+        // No workspace is set, so none is named.
+        assert!(
+            seen.iter()
+                .all(|s| !s.headers.contains_key("anthropic-workspace-id"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_set_workspace_goes_with_every_anthropic_request_and_nowhere_else() {
+        let fake = FakeEndpoint::start(vec![
+            claude_reply(),
+            catalog_reply(),
+            Reply::json(200, json!({ "data": [], "has_more": false })),
+            chat_reply("vendor/model", json!({ "cost": 0.0001 })),
+        ])
+        .await;
+        let keys = Keys::detached(&[
+            (INFERENCE_KEY_VAR, "sk-or"),
+            (anthropic::KEY_VAR, "sk-ant-all-workspaces"),
+            (anthropic::WORKSPACE_VAR, "wrkspc_01Test"),
+        ]);
+        let inference = inference(&fake, keys);
+        let options = CallOptions::default();
+        let anthropic = provider("anthropic");
+        inference
+            .complete(anthropic, "claude-haiku-5-5", options, &user(), &[])
+            .await
+            .unwrap();
+        inference.models(anthropic).await.unwrap();
+        inference
+            .complete(
+                provider("openrouter"),
+                "vendor/model",
+                options,
+                &user(),
+                &[],
+            )
+            .await
+            .unwrap();
+
+        let seen = fake.seen();
+        let workspaces: Vec<(&str, Option<&str>)> = seen
+            .iter()
+            .map(|seen| {
+                let workspace = seen.headers.get("anthropic-workspace-id");
+                (seen.path.as_str(), workspace.map(|v| v.to_str().unwrap()))
+            })
+            .collect();
+        assert_eq!(
+            workspaces,
+            [
+                ("/messages", Some("wrkspc_01Test")),
+                // OpenRouter's catalog, for the price.
+                ("/models", None),
+                ("/models?limit=1000", Some("wrkspc_01Test")),
+                ("/chat/completions", None),
+            ]
+        );
     }
 
     #[tokio::test]

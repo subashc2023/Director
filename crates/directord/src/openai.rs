@@ -377,6 +377,7 @@ mod tests {
                 slot: KEY_VAR,
                 secret: Secret::for_test("sk-oai-test"),
             }),
+            headers: Vec::new(),
         }
     }
 

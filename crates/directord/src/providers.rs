@@ -47,6 +47,10 @@ pub struct KeyDef {
     pub name: &'static str,
     pub label: &'static str,
     pub used_for: &'static str,
+    /// The request header this slot's value goes in on every call to the provider, when it is
+    /// set. `None` for the inference key (each wire sends it its own way) and for keys that model
+    /// calls don't use.
+    pub header: Option<&'static str>,
 }
 
 /// The API a provider's model calls use.
@@ -95,11 +99,13 @@ const REGISTRY: &[ProviderDef] = &[
                 name: openrouter::INFERENCE_KEY_VAR,
                 label: "API key",
                 used_for: "Model calls, and this key's own spend and limits.",
+                header: None,
             },
             KeyDef {
                 name: openrouter::MANAGEMENT_KEY_VAR,
                 label: "Management key",
                 used_for: "Balance, activity and provider keys on the Usage page. Read-only.",
+                header: None,
             },
         ],
         inference_key: Some(openrouter::INFERENCE_KEY_VAR),
@@ -111,11 +117,21 @@ const REGISTRY: &[ProviderDef] = &[
         label: "Anthropic",
         base_url: anthropic::BASE_URL,
         base_url_var: None,
-        keys: &[KeyDef {
-            name: anthropic::KEY_VAR,
-            label: "API key",
-            used_for: "Model calls to Claude.",
-        }],
+        keys: &[
+            KeyDef {
+                name: anthropic::KEY_VAR,
+                label: "API key",
+                used_for: "Model calls to Claude.",
+                header: None,
+            },
+            KeyDef {
+                name: anthropic::WORKSPACE_VAR,
+                label: "Workspace ID",
+                used_for: "The workspace calls run in. Needed with a key that isn't scoped to one \
+                           workspace; starts with wrkspc_.",
+                header: Some(anthropic::WORKSPACE_HEADER),
+            },
+        ],
         inference_key: Some(anthropic::KEY_VAR),
         wire: Wire::AnthropicMessages,
         pricing: Pricing::Catalog {
@@ -132,6 +148,7 @@ const REGISTRY: &[ProviderDef] = &[
             name: OPENAI_KEY_VAR,
             label: "API key",
             used_for: "Model calls to OpenAI's models.",
+            header: None,
         }],
         inference_key: Some(OPENAI_KEY_VAR),
         wire: Wire::OpenAiResponses,
