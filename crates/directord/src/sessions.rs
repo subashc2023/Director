@@ -16,6 +16,7 @@ use crate::auth::UserId;
 use crate::chat_completions::MAX_COMPLETION_TOKENS;
 use crate::chat_store::{self, ChatEntry, HISTORY_CHAR_BUDGET};
 use crate::money::UsdNanos;
+use crate::providers::Route;
 use crate::tools::{Policy, ToolSettings};
 
 /// Longest session title before the ellipsis, in characters.
@@ -38,6 +39,12 @@ pub struct Session {
     /// set, send `POST /api/sessions/:id/decision`. It is set when the turn ends, so a client
     /// that sees `running: false` also sees it.
     pub awaiting_approval: Option<String>,
+    /// A `providers` id: where the session's model calls go and whose key pays. A change
+    /// applies from the session's next model call.
+    pub provider: String,
+    /// Which upstream serves the model, for a provider that routes (`auto` for one that
+    /// doesn't). A change applies from the next call.
+    pub route: Route,
     /// Whether a turn is running in this session.
     pub running: bool,
     /// UTC, RFC 3339 with milliseconds, like every timestamp in the API.
@@ -66,6 +73,10 @@ pub struct NewSession {
     pub hidden_toolsets: Vec<String>,
     /// The policies to set; tools left out are allowed. Known tools only.
     pub tool_policies: BTreeMap<String, Policy>,
+    /// Defaults to `providers::DEFAULT_PROVIDER`.
+    pub provider: Option<String>,
+    /// Defaults to `auto`. Anything else needs a provider that routes.
+    pub route: Option<Route>,
 }
 
 /// What a new session starts with when `NewSession` leaves a field out.
@@ -74,6 +85,8 @@ pub struct NewSession {
 pub struct SessionDefaults {
     /// The daemon's `DIRECTOR_MODEL`.
     pub model: String,
+    /// A `providers` id.
+    pub provider: String,
 }
 
 #[derive(Debug, Serialize, TS)]
@@ -94,6 +107,9 @@ pub struct SessionUpdate {
     pub hidden_toolsets: Option<Vec<String>>,
     /// Merged into the session's policies: tools left out keep theirs.
     pub tool_policies: Option<BTreeMap<String, Policy>>,
+    pub provider: Option<String>,
+    /// A model change doesn't reset the route; the client does that when it should.
+    pub route: Option<Route>,
 }
 
 #[derive(Debug, Serialize, TS)]
@@ -168,13 +184,16 @@ pub struct SessionSpend {
 pub struct Settings {
     pub model: String,
     pub tools: ToolSettings,
+    pub provider: String,
+    pub route: Route,
 }
 
-const COLUMNS: &str =
-    "id, title, model, hidden_toolsets, tool_policies, awaiting_call_id, created_at, updated_at";
+const COLUMNS: &str = "id, title, model, hidden_toolsets, tool_policies, awaiting_call_id, \
+                       provider, route, created_at, updated_at";
 
 fn session_from_row(row: &rusqlite::Row) -> rusqlite::Result<Session> {
     let tools = tool_settings_from_row(row)?;
+    let route: String = row.get("route")?;
     Ok(Session {
         id: row.get("id")?,
         title: row.get("title")?,
@@ -182,6 +201,8 @@ fn session_from_row(row: &rusqlite::Row) -> rusqlite::Result<Session> {
         tool_policies: tools.all_policies(),
         hidden_toolsets: tools.hidden_toolsets,
         awaiting_approval: row.get("awaiting_call_id")?,
+        provider: row.get("provider")?,
+        route: parse_route(&route)?,
         running: false,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
@@ -231,6 +252,22 @@ fn policies_patch(policies: &BTreeMap<String, Policy>) -> String {
     serde_json::to_string(&patch).expect("strings always serialize")
 }
 
+/// A stored route this build can't read is a bug or a hand-edited database, like a bad tool
+/// setting (`tool_settings_from_row`).
+fn parse_route(json: &str) -> rusqlite::Result<Route> {
+    serde_json::from_str(json).map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Text,
+            format!("chat_sessions.route: {err}").into(),
+        )
+    })
+}
+
+fn route_json(route: &Route) -> String {
+    serde_json::to_string(route).expect("a route always serializes")
+}
+
 /// The title of a session that starts with `text`: its first non-blank line, trimmed, cut to
 /// 80 characters with "…" after the cut. (`text` isn't blank: the daemon refuses blank messages.)
 pub fn title_from(text: &str) -> String {
@@ -246,25 +283,31 @@ pub fn title_from(text: &str) -> String {
 }
 
 /// Creates `user`'s session. `tools` must come from `tools::parse_hidden` and
-/// `tools::check_policies`. Call it in the transaction that stores the first message.
+/// `tools::check_policies`, and `provider` and `route` must have passed
+/// `providers::check_session`. Call it in the transaction that stores the first message.
 pub fn create(
     conn: &Connection,
     user: UserId,
     title: &str,
     model: &str,
     tools: &ToolSettings,
+    provider: &str,
+    route: &Route,
 ) -> rusqlite::Result<Session> {
     conn.query_row(
         &format!(
-            "INSERT INTO chat_sessions (user_id, title, model, hidden_toolsets, tool_policies)
-             VALUES (?1, ?2, ?3, ?4, ?5) RETURNING {COLUMNS}"
+            "INSERT INTO chat_sessions
+                 (user_id, title, model, hidden_toolsets, tool_policies, provider, route)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) RETURNING {COLUMNS}"
         ),
         params![
             user.0,
             title,
             model,
             hidden_json(&tools.hidden_toolsets),
-            policies_json(&tools.tool_policies)
+            policies_json(&tools.tool_policies),
+            provider,
+            route_json(route)
         ],
         session_from_row,
     )
@@ -290,17 +333,26 @@ pub fn list(conn: &Connection, user: UserId) -> rusqlite::Result<Vec<Session>> {
     .collect()
 }
 
-/// Changes the fields given, and `updated_at`, of `user`'s session `id`. `None` if it doesn't
-/// exist or is someone else's. `hidden_toolsets` replaces the stored list and `tool_policies` is
-/// merged into the stored policies; they must come from `tools::parse_hidden` and
-/// `tools::check_policies`.
+/// What `update` changes; a field left `None` keeps its stored value.
+#[derive(Default)]
+pub struct Changes<'a> {
+    pub model: Option<&'a str>,
+    /// Replaces the stored list. From `tools::parse_hidden`.
+    pub hidden_toolsets: Option<&'a [String]>,
+    /// Merged into the stored policies. Checked by `tools::check_policies`.
+    pub tool_policies: Option<&'a BTreeMap<String, Policy>>,
+    pub provider: Option<&'a str>,
+    pub route: Option<&'a Route>,
+}
+
+/// Makes `changes`, and moves `updated_at`, in `user`'s session `id`. `None` if it doesn't exist
+/// or is someone else's. The provider and route that result must have passed
+/// `providers::check_session`.
 pub fn update(
     conn: &Connection,
     user: UserId,
     id: i64,
-    model: Option<&str>,
-    hidden_toolsets: Option<&[String]>,
-    tool_policies: Option<&BTreeMap<String, Policy>>,
+    changes: &Changes,
 ) -> rusqlite::Result<Option<Session>> {
     conn.query_row(
         &format!(
@@ -309,15 +361,19 @@ pub fn update(
                  hidden_toolsets = COALESCE(?4, hidden_toolsets),
                  tool_policies = CASE WHEN ?5 IS NULL THEN tool_policies
                                       ELSE json_patch(tool_policies, ?5) END,
+                 provider = COALESCE(?6, provider),
+                 route = COALESCE(?7, route),
                  updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
              WHERE id = ?1 AND user_id = ?2 RETURNING {COLUMNS}"
         ),
         params![
             id,
             user.0,
-            model,
-            hidden_toolsets.map(hidden_json),
-            tool_policies.map(policies_patch)
+            changes.model,
+            changes.hidden_toolsets.map(hidden_json),
+            changes.tool_policies.map(policies_patch),
+            changes.provider,
+            changes.route.map(route_json)
         ],
         session_from_row,
     )
@@ -357,12 +413,16 @@ pub fn touch(conn: &Connection, id: i64) -> rusqlite::Result<()> {
 /// model call, which is how a change applies from the next call.
 pub fn settings(conn: &Connection, id: i64) -> rusqlite::Result<Settings> {
     conn.query_row(
-        "SELECT model, hidden_toolsets, tool_policies FROM chat_sessions WHERE id = ?1",
+        "SELECT model, hidden_toolsets, tool_policies, provider, route
+         FROM chat_sessions WHERE id = ?1",
         [id],
         |row| {
+            let route: String = row.get("route")?;
             Ok(Settings {
                 model: row.get("model")?,
                 tools: tool_settings_from_row(row)?,
+                provider: row.get("provider")?,
+                route: parse_route(&route)?,
             })
         },
     )
@@ -543,7 +603,7 @@ pub mod tests {
                     ("get_budget", Policy::Allow),
                 ]),
             };
-            let session = create(conn, ann, "t", "a/b", &tools)?;
+            let session = create(conn, ann, "t", "a/b", &tools, "openrouter", &Route::Auto)?;
             let stored = |conn: &Connection| -> rusqlite::Result<String> {
                 conn.query_row("SELECT tool_policies FROM chat_sessions", [], |r| r.get(0))
             };
@@ -559,13 +619,17 @@ pub mod tests {
             );
 
             // A merge changes the tools it names and leaves the others; allow removes an entry.
+            fn merge(policies: &BTreeMap<String, Policy>) -> Changes<'_> {
+                Changes {
+                    tool_policies: Some(policies),
+                    ..Default::default()
+                }
+            }
             let merged = update(
                 conn,
                 ann,
                 session.id,
-                None,
-                None,
-                Some(&policies(&[
+                &merge(&policies(&[
                     ("get_budget", Policy::Deny),
                     ("create_project", Policy::Allow),
                 ])),
@@ -578,9 +642,7 @@ pub mod tests {
                 conn,
                 ann,
                 session.id,
-                None,
-                None,
-                Some(&policies(&[("list_projects", Policy::Ask)])),
+                &merge(&policies(&[("list_projects", Policy::Ask)])),
             )?
             .unwrap();
             assert_eq!(
@@ -590,8 +652,12 @@ pub mod tests {
             );
             assert_eq!(also.tool_policies["list_projects"], Policy::Ask);
             // An empty merge and a missing one change nothing.
-            update(conn, ann, session.id, None, None, Some(&BTreeMap::new()))?;
-            update(conn, ann, session.id, Some("c/d"), None, None)?;
+            update(conn, ann, session.id, &merge(&BTreeMap::new()))?;
+            let model = Changes {
+                model: Some("c/d"),
+                ..Default::default()
+            };
+            update(conn, ann, session.id, &model)?;
             assert_eq!(settings(conn, session.id)?.tools.tool_policies.len(), 2);
             Ok(())
         })
@@ -604,7 +670,16 @@ pub mod tests {
         let db = Db::open_in_memory().unwrap();
         db.call(|conn| {
             let ann = insert_user(conn, "ann@example.com");
-            let id = create(conn, ann, "t", "a/b", &Default::default())?.id;
+            let id = create(
+                conn,
+                ann,
+                "t",
+                "a/b",
+                &Default::default(),
+                "openrouter",
+                &Route::Auto,
+            )?
+            .id;
             set_awaiting(conn, id, "call-1")?;
             assert_eq!(
                 get(conn, ann, id)?.unwrap().awaiting_approval.as_deref(),
@@ -659,9 +734,34 @@ pub mod tests {
         db.call(|conn| {
             let ann = insert_user(conn, "ann@example.com");
             let bob = insert_user(conn, "bob@example.com");
-            let first = create(conn, ann, "first", "a/b", &Default::default())?;
-            let second = create(conn, ann, "second", "a/b", &hide_usage())?;
-            let theirs = create(conn, bob, "bobs", "a/b", &Default::default())?;
+            let auto = &Route::Auto;
+            let first = create(
+                conn,
+                ann,
+                "first",
+                "a/b",
+                &Default::default(),
+                "openrouter",
+                auto,
+            )?;
+            let second = create(
+                conn,
+                ann,
+                "second",
+                "a/b",
+                &hide_usage(),
+                "openrouter",
+                auto,
+            )?;
+            let theirs = create(
+                conn,
+                bob,
+                "bobs",
+                "a/b",
+                &Default::default(),
+                "openrouter",
+                auto,
+            )?;
             assert_eq!(second.hidden_toolsets, ["usage"]);
             assert!(!first.running);
             assert_eq!(first.awaiting_approval, None);
@@ -685,7 +785,11 @@ pub mod tests {
             assert_eq!(titles, ["first", "second"]);
 
             // Bob can't update Ann's session.
-            assert!(update(conn, bob, first.id, Some("x/y"), None, None)?.is_none());
+            let to_xy = Changes {
+                model: Some("x/y"),
+                ..Default::default()
+            };
+            assert!(update(conn, bob, first.id, &to_xy)?.is_none());
             assert_eq!(get(conn, ann, first.id)?.unwrap().model, "a/b");
             Ok(())
         })
@@ -698,17 +802,43 @@ pub mod tests {
         let db = Db::open_in_memory().unwrap();
         db.call(|conn| {
             let ann = insert_user(conn, "ann@example.com");
-            let session = create(conn, ann, "t", "a/b", &hide_usage())?;
+            let session = create(
+                conn,
+                ann,
+                "t",
+                "a/b",
+                &hide_usage(),
+                "openrouter",
+                &Route::Auto,
+            )?;
             let old = "2020-01-01T00:00:00.000Z";
             conn.execute("UPDATE chat_sessions SET updated_at = ?1", [old])?;
 
-            let only_model = update(conn, ann, session.id, Some("c/d"), None, None)?.unwrap();
+            let only_model = update(
+                conn,
+                ann,
+                session.id,
+                &Changes {
+                    model: Some("c/d"),
+                    ..Default::default()
+                },
+            )?
+            .unwrap();
             assert_eq!(only_model.model, "c/d");
             assert_eq!(only_model.hidden_toolsets, ["usage"]);
             assert!(only_model.updated_at.as_str() > old);
             assert_eq!(only_model.created_at, session.created_at);
 
-            let only_hidden = update(conn, ann, session.id, None, Some(&[]), None)?.unwrap();
+            let only_hidden = update(
+                conn,
+                ann,
+                session.id,
+                &Changes {
+                    hidden_toolsets: Some(&[]),
+                    ..Default::default()
+                },
+            )?
+            .unwrap();
             assert_eq!(only_hidden.model, "c/d");
             assert!(only_hidden.hidden_toolsets.is_empty());
 
@@ -733,7 +863,15 @@ pub mod tests {
                     [title],
                 )?;
             }
-            let bobs = create(conn, bob, "bobs", "a/b", &Default::default())?;
+            let bobs = create(
+                conn,
+                bob,
+                "bobs",
+                "a/b",
+                &Default::default(),
+                "openrouter",
+                &Route::Auto,
+            )?;
 
             assert_eq!(adopt_orphan_sessions(conn, ann)?, 2);
             let mut titles: Vec<String> = list(conn, ann)?.into_iter().map(|s| s.title).collect();
@@ -770,8 +908,26 @@ pub mod tests {
         let db = Db::open_in_memory().unwrap();
         db.call(|conn| {
             let ann = insert_user(conn, "ann@example.com");
-            let a = create(conn, ann, "a", "x/y", &Default::default())?.id;
-            let b = create(conn, ann, "b", "x/y", &Default::default())?.id;
+            let a = create(
+                conn,
+                ann,
+                "a",
+                "x/y",
+                &Default::default(),
+                "openrouter",
+                &Route::Auto,
+            )?
+            .id;
+            let b = create(
+                conn,
+                ann,
+                "b",
+                "x/y",
+                &Default::default(),
+                "openrouter",
+                &Route::Auto,
+            )?
+            .id;
             insert_call(conn, a, Some(1_000), Some((100, 10)))?;
             insert_call(conn, a, Some(250), Some((200, 20)))?;
             insert_call(conn, a, None, None)?; // no cost, no tokens reported
@@ -789,7 +945,16 @@ pub mod tests {
                     cached_tokens: 0,
                 }
             );
-            let empty = create(conn, ann, "c", "x/y", &Default::default())?.id;
+            let empty = create(
+                conn,
+                ann,
+                "c",
+                "x/y",
+                &Default::default(),
+                "openrouter",
+                &Route::Auto,
+            )?
+            .id;
             assert_eq!(
                 spend(conn, empty)?,
                 SessionSpend {
@@ -812,7 +977,16 @@ pub mod tests {
         let db = Db::open_in_memory().unwrap();
         db.call(|conn| {
             let ann = insert_user(conn, "ann@example.com");
-            let a = create(conn, ann, "a", "x/y", &Default::default())?.id;
+            let a = create(
+                conn,
+                ann,
+                "a",
+                "x/y",
+                &Default::default(),
+                "openrouter",
+                &Route::Auto,
+            )?
+            .id;
             insert_call(conn, a, None, None)?;
             insert_call(conn, a, None, None)?;
             insert_call(conn, a, None, None)?;
@@ -832,8 +1006,26 @@ pub mod tests {
         let db = Db::open_in_memory().unwrap();
         db.call(|conn| {
             let ann = insert_user(conn, "ann@example.com");
-            let a = create(conn, ann, "a", "x/y", &Default::default())?.id;
-            let b = create(conn, ann, "b", "x/y", &Default::default())?.id;
+            let a = create(
+                conn,
+                ann,
+                "a",
+                "x/y",
+                &Default::default(),
+                "openrouter",
+                &Route::Auto,
+            )?
+            .id;
+            let b = create(
+                conn,
+                ann,
+                "b",
+                "x/y",
+                &Default::default(),
+                "openrouter",
+                &Route::Auto,
+            )?
+            .id;
             let total = MAX_LISTED_CALLS + 5;
             for _ in 0..total {
                 insert_call(conn, a, Some(1), Some((1, 1)))?;
@@ -861,7 +1053,16 @@ pub mod tests {
         let db = Db::open_in_memory().unwrap();
         db.call(|conn| {
             let ann = insert_user(conn, "ann@example.com");
-            let id = create(conn, ann, "t", "x/y", &Default::default())?.id;
+            let id = create(
+                conn,
+                ann,
+                "t",
+                "x/y",
+                &Default::default(),
+                "openrouter",
+                &Route::Auto,
+            )?
+            .id;
             // 12 characters of user text and a 6-character notice that is never sent.
             chat_store::insert_user(conn, id, "twelve chars")?;
             chat_store::insert_notice(conn, id, "ignore")?;

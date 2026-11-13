@@ -40,7 +40,8 @@ use crate::chat_store::{self, ChatEntry, HISTORY_CHAR_BUDGET};
 use crate::db::Db;
 use crate::http::{ApiError, ApiErrorBody};
 use crate::money::UsdNanos;
-use crate::openrouter::{ModelId, OpenRouter};
+use crate::openrouter::{INFERENCE_KEY_VAR, ModelId, OpenRouter};
+use crate::providers::{self, Route};
 use crate::sessions::{
     self, NewSession, NewSessionReply, Session, SessionContext, SessionDefaults, SessionState,
     SessionUpdate,
@@ -201,8 +202,7 @@ impl IntoResponse for SessionError {
             SessionError::Invalid(message) => (StatusCode::BAD_REQUEST, message),
             SessionError::NotConfigured => (
                 StatusCode::SERVICE_UNAVAILABLE,
-                "OPENROUTER_API_KEY is not set, so the Director can't think. Set it and restart directord."
-                    .to_owned(),
+                providers::missing_key_message(INFERENCE_KEY_VAR),
             ),
             SessionError::Busy => (
                 StatusCode::CONFLICT,
@@ -214,9 +214,7 @@ impl IntoResponse for SessionError {
             ),
             SessionError::TooManyTurns => (
                 StatusCode::TOO_MANY_REQUESTS,
-                format!(
-                    "{MAX_RUNNING_TURNS} turns are already running; wait for one to finish"
-                ),
+                format!("{MAX_RUNNING_TURNS} turns are already running; wait for one to finish"),
             ),
             SessionError::Db(err) => return ApiError::from(err).into_response(),
         };
@@ -311,6 +309,11 @@ impl Chat {
             tool_policies: input.tool_policies,
         };
         tools::check_policies(&tools.tool_policies).map_err(SessionError::Invalid)?;
+        let provider = input
+            .provider
+            .unwrap_or_else(|| providers::DEFAULT_PROVIDER.to_owned());
+        let route = input.route.unwrap_or(Route::Auto);
+        providers::check_session(&provider, &route).map_err(SessionError::Invalid)?;
         if !self.completions.has_key() {
             return Err(SessionError::NotConfigured);
         }
@@ -322,7 +325,8 @@ impl Chat {
             .db
             .call(move |conn| {
                 let tx = conn.transaction()?;
-                let session = sessions::create(&tx, user, &title, &model, &tools)?;
+                let session =
+                    sessions::create(&tx, user, &title, &model, &tools, &provider, &route)?;
                 let entry = chat_store::insert_user(&tx, session.id, &text)?;
                 tx.commit()?;
                 Ok((session, entry))
@@ -351,17 +355,29 @@ impl Chat {
             tools::check_policies(policies).map_err(SessionError::Invalid)?;
         }
         let tool_policies = update.tool_policies;
+        let (provider, route) = (update.provider, update.route);
+        if provider.is_some() || route.is_some() {
+            // The pair that results must be valid: a route needs a provider that routes. Read
+            // and checked before the write, so two PATCHes racing on one session could still
+            // leave an invalid pair. Not reachable while OpenRouter is the only provider.
+            let current = self.owned(user, id).await?;
+            providers::check_session(
+                provider.as_deref().unwrap_or(&current.provider),
+                route.as_ref().unwrap_or(&current.route),
+            )
+            .map_err(SessionError::Invalid)?;
+        }
         let mut session = self
             .db
             .call(move |conn| {
-                sessions::update(
-                    conn,
-                    user,
-                    id,
-                    model.as_deref(),
-                    hidden_toolsets.as_deref(),
-                    tool_policies.as_ref(),
-                )
+                let changes = sessions::Changes {
+                    model: model.as_deref(),
+                    hidden_toolsets: hidden_toolsets.as_deref(),
+                    tool_policies: tool_policies.as_ref(),
+                    provider: provider.as_deref(),
+                    route: route.as_ref(),
+                };
+                sessions::update(conn, user, id, &changes)
             })
             .await?
             .ok_or(SessionError::NotFound)?;
@@ -719,11 +735,20 @@ async fn drive_turn(
                 Ok((date, history, sessions::settings(conn, session)?))
             })
             .await?;
+        // Only a hand-edited database, or a provider a later build dropped, gets here: the
+        // API refuses providers that aren't in the registry.
+        if providers::find(&settings.provider).is_none() {
+            let why = format!(
+                "This session's provider ({}) is no longer available.",
+                settings.provider
+            );
+            return notice(db, session, why).await;
+        }
         let specs = tools::offered_specs(&settings.tools.hidden_toolsets);
         let mut messages = vec![Message::System(system_prompt(&date, &specs))];
         messages.extend(history);
         let reply = match completions
-            .complete(&settings.model, &messages, &specs)
+            .complete(&settings.model, &settings.route, &messages, &specs)
             .await
         {
             Ok(reply) => reply,
@@ -1020,6 +1045,7 @@ async fn context(
 async fn defaults(State(chat): State<Arc<Chat>>) -> Json<SessionDefaults> {
     Json(SessionDefaults {
         model: chat.completions.default_model().to_owned(),
+        provider: providers::DEFAULT_PROVIDER.to_owned(),
     })
 }
 
@@ -1038,8 +1064,8 @@ mod tests {
 
     use super::*;
     use crate::chat_completions::fake::{FakeEndpoint, Reply};
+    use crate::keys::Keys;
     use crate::projects;
-    use crate::secret::Secret;
     use crate::sessions::tests::insert_user;
 
     /// The id of the session `harness` creates for its user.
@@ -1057,7 +1083,7 @@ mod tests {
         let fake = FakeEndpoint::start(script).await;
         let completions = ChatCompletions::new(
             fake.base.clone(),
-            Some(Secret::for_test("sk-test")),
+            Keys::detached(&[(INFERENCE_KEY_VAR, "sk-test")]),
             "vendor/model".into(),
         );
         let db = Db::open_in_memory().unwrap();
@@ -1069,8 +1095,15 @@ mod tests {
         let user = db
             .call(|conn| {
                 let user = insert_user(conn, "ann@example.com");
-                let session =
-                    sessions::create(conn, user, "test", "vendor/model", &Default::default())?;
+                let session = sessions::create(
+                    conn,
+                    user,
+                    "test",
+                    "vendor/model",
+                    &Default::default(),
+                    "openrouter",
+                    &Route::Auto,
+                )?;
                 assert_eq!(session.id, SESSION);
                 Ok(user)
             })
@@ -1087,7 +1120,13 @@ mod tests {
     /// An OpenRouter client with no keys: its account calls fail with `NotConfigured` before
     /// touching the network.
     fn keyless_openrouter() -> Arc<OpenRouter> {
-        Arc::new(OpenRouter::new("http://127.0.0.1:9/api/v1".parse().unwrap(), None, None).unwrap())
+        Arc::new(
+            OpenRouter::new(
+                "http://127.0.0.1:9/api/v1".parse().unwrap(),
+                Keys::detached(&[]),
+            )
+            .unwrap(),
+        )
     }
 
     impl Harness {
@@ -1096,7 +1135,15 @@ mod tests {
             let user = self.user;
             self.db
                 .call(move |conn| {
-                    sessions::create(conn, user, "another", model, &Default::default())
+                    sessions::create(
+                        conn,
+                        user,
+                        "another",
+                        model,
+                        &Default::default(),
+                        "openrouter",
+                        &Route::Auto,
+                    )
                 })
                 .await
                 .unwrap()
@@ -1892,13 +1939,25 @@ mod tests {
         let db = Db::open_in_memory().unwrap();
         let chat = Arc::new(Chat::new(
             db.clone(),
-            Arc::new(ChatCompletions::new(fake.base.clone(), None, "m".into())),
+            Arc::new(ChatCompletions::new(
+                fake.base.clone(),
+                Keys::detached(&[]),
+                "m".into(),
+            )),
             keyless_openrouter(),
         ));
         let user = db
             .call(|conn| {
                 let user = insert_user(conn, "ann@example.com");
-                sessions::create(conn, user, "t", "a/b", &Default::default())?;
+                sessions::create(
+                    conn,
+                    user,
+                    "t",
+                    "a/b",
+                    &Default::default(),
+                    "openrouter",
+                    &Route::Auto,
+                )?;
                 Ok(user)
             })
             .await
@@ -1913,12 +1972,10 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-        assert!(
-            body["error"]
-                .as_str()
-                .unwrap()
-                .contains("OPENROUTER_API_KEY")
-        );
+        // The message names both ways to set the key.
+        let message = body["error"].as_str().unwrap();
+        assert!(message.contains("OPENROUTER_API_KEY"), "{message}");
+        assert!(message.contains("Settings → Providers"), "{message}");
         let (status, _) = call(
             &app,
             Method::POST,
@@ -2444,6 +2501,189 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_new_session_takes_a_provider_and_route_and_its_calls_carry_the_route() {
+        let h = harness(vec![text_reply("a"), text_reply("b")]).await;
+        let app = app(&h);
+
+        let (_, defaults) = call(&app, Method::GET, "/sessions/defaults", None).await;
+        assert_eq!(defaults["provider"], "openrouter");
+
+        let (status, reply) = call(
+            &app,
+            Method::POST,
+            "/sessions",
+            Some(json!({
+                "text": "pinned",
+                "provider": "openrouter",
+                "route": { "kind": "provider", "tag": "deepinfra/fp8" },
+                "hidden_toolsets": [], "tool_policies": {},
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+        assert_eq!(reply["session"]["provider"], "openrouter");
+        assert_eq!(
+            reply["session"]["route"],
+            json!({ "kind": "provider", "tag": "deepinfra/fp8" })
+        );
+        h.chat.wait_for_turn(2).await;
+
+        // Left out: OpenRouter and auto, which sends no `provider` field.
+        let (_, reply) = call(
+            &app,
+            Method::POST,
+            "/sessions",
+            Some(json!({ "text": "plain", "hidden_toolsets": [], "tool_policies": {} })),
+        )
+        .await;
+        assert_eq!(reply["session"]["provider"], "openrouter");
+        assert_eq!(reply["session"]["route"], json!({ "kind": "auto" }));
+        h.chat.wait_idle().await;
+
+        {
+            let seen = h.fake.seen();
+            assert_eq!(
+                seen[0].body["provider"],
+                json!({ "order": ["deepinfra/fp8"], "allow_fallbacks": false })
+            );
+            assert!(seen[1].body.get("provider").is_none());
+        }
+        // The listing carries the route too.
+        let (_, listed) = call(&app, Method::GET, "/sessions", None).await;
+        let pinned = json!({ "kind": "provider", "tag": "deepinfra/fp8" });
+        assert_eq!(
+            listed
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|session| session["route"] == pinned)
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_bad_provider_or_route_is_refused_on_create_and_patch_and_changes_nothing() {
+        let h = harness(vec![]).await;
+        let app = app(&h);
+        let bad_fields = [
+            json!({ "provider": "nope" }),
+            json!({ "route": { "kind": "provider", "tag": "has space" } }),
+            json!({ "route": { "kind": "provider", "tag": "" } }),
+            json!({ "route": { "kind": "provider", "tag": "../x" } }),
+        ];
+        for fields in &bad_fields {
+            let mut body = json!({ "text": "hi", "hidden_toolsets": [], "tool_policies": {} });
+            body.as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            let (status, reply) = call(&app, Method::POST, "/sessions", Some(body)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{fields}");
+            assert!(reply["error"].is_string());
+
+            let (status, reply) = call(
+                &app,
+                Method::PATCH,
+                &format!("/sessions/{SESSION}"),
+                Some(fields.clone()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{fields}");
+            assert!(reply["error"].is_string());
+        }
+        // An unknown kind or sort isn't a route at all.
+        for route in [
+            json!({ "kind": "fastest" }),
+            json!({ "kind": "sort", "by": "vibes" }),
+        ] {
+            let (status, _) = call(
+                &app,
+                Method::PATCH,
+                &format!("/sessions/{SESSION}"),
+                Some(json!({ "route": route })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{route}");
+        }
+        let (status, _) = call(
+            &app,
+            Method::PATCH,
+            "/sessions/99",
+            Some(json!({ "provider": "openrouter" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (_, state) = call(&app, Method::GET, &format!("/sessions/{SESSION}"), None).await;
+        assert_eq!(state["session"]["provider"], "openrouter");
+        assert_eq!(state["session"]["route"], json!({ "kind": "auto" }));
+        let (_, listed) = call(&app, Method::GET, "/sessions", None).await;
+        assert_eq!(
+            listed.as_array().unwrap().len(),
+            1,
+            "no session was created"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_whose_provider_left_the_registry_says_so_and_sends_nothing() {
+        let h = harness(vec![text_reply("never sent")]).await;
+        h.db.call(|conn| conn.execute("UPDATE chat_sessions SET provider = 'gone'", []))
+            .await
+            .unwrap();
+        let entries = h.say("hello").await;
+        assert_eq!(kinds(&entries), ["user", "notice"]);
+        let ChatEntry::Notice { text, .. } = &entries[1] else {
+            panic!("expected a notice");
+        };
+        assert!(
+            text.contains("gone") && text.contains("no longer available"),
+            "{text}"
+        );
+        assert!(h.fake.seen().is_empty());
+    }
+
+    #[tokio::test]
+    async fn patching_the_route_applies_from_the_next_call_and_a_model_change_keeps_it() {
+        let h = harness(vec![text_reply("a"), text_reply("b"), text_reply("c")]).await;
+        let app = app(&h);
+        let uri = format!("/sessions/{SESSION}");
+
+        let (status, body) = call(
+            &app,
+            Method::PATCH,
+            &uri,
+            Some(json!({ "route": { "kind": "sort", "by": "throughput" } })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["route"], json!({ "kind": "sort", "by": "throughput" }));
+        assert_eq!(body["provider"], "openrouter");
+        h.say("one").await;
+
+        // A model change leaves the route alone.
+        let (_, body) = call(&app, Method::PATCH, &uri, Some(json!({ "model": "x/y" }))).await;
+        assert_eq!(body["route"], json!({ "kind": "sort", "by": "throughput" }));
+        h.say("two").await;
+
+        let (_, body) = call(
+            &app,
+            Method::PATCH,
+            &uri,
+            Some(json!({ "provider": "openrouter", "route": { "kind": "auto" } })),
+        )
+        .await;
+        assert_eq!(body["route"], json!({ "kind": "auto" }));
+        h.say("three").await;
+
+        let seen = h.fake.seen();
+        assert_eq!(seen[0].body["provider"], json!({ "sort": "throughput" }));
+        assert_eq!(seen[1].body["provider"], json!({ "sort": "throughput" }));
+        assert_eq!(seen[1].body["model"], "x/y");
+        assert!(seen[2].body.get("provider").is_none());
+    }
+
+    #[tokio::test]
     async fn a_hidden_toolset_is_not_offered_not_listed_and_not_run_if_called_anyway() {
         let h = harness(vec![
             calls_reply(&[("c1", "create_project", r#"{"name":"Sneaky"}"#)]),
@@ -2535,12 +2775,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_defaults_route_names_the_model_a_new_session_gets() {
+    async fn the_defaults_route_names_the_model_and_provider_a_new_session_gets() {
         let h = harness(vec![]).await;
         let (status, body) = call(&app(&h), Method::GET, "/sessions/defaults", None).await;
         assert_eq!(
             (status, body),
-            (StatusCode::OK, json!({ "model": "vendor/model" }))
+            (
+                StatusCode::OK,
+                json!({ "model": "vendor/model", "provider": "openrouter" })
+            )
         );
     }
 
@@ -3361,13 +3604,25 @@ mod tests {
         let db = Db::open_in_memory().unwrap();
         let chat = Arc::new(Chat::new(
             db.clone(),
-            Arc::new(ChatCompletions::new(fake.base.clone(), None, "m".into())),
+            Arc::new(ChatCompletions::new(
+                fake.base.clone(),
+                Keys::detached(&[]),
+                "m".into(),
+            )),
             keyless_openrouter(),
         ));
         let user = db
             .call(|conn| {
                 let user = insert_user(conn, "ann@example.com");
-                sessions::create(conn, user, "t", "a/b", &Default::default())?;
+                sessions::create(
+                    conn,
+                    user,
+                    "t",
+                    "a/b",
+                    &Default::default(),
+                    "openrouter",
+                    &Route::Auto,
+                )?;
                 chat_store::insert_user(conn, 1, "go")?;
                 conn.execute(
                     "INSERT INTO chat_entries (session_id, kind, model, tool_calls)

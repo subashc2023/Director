@@ -5,6 +5,7 @@
 //! reasoning blocks that must be passed back unchanged.
 
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::{Client, Response, Url, header, redirect};
@@ -12,8 +13,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use ts_rs::TS;
 
+use crate::keys::Keys;
 use crate::money::UsdNanos;
-use crate::secret::Secret;
+use crate::openrouter::INFERENCE_KEY_VAR;
+use crate::providers::{self, Route};
 
 /// Upper bound on the tokens one call may generate.
 pub const MAX_COMPLETION_TOKENS: u32 = 8_192;
@@ -165,7 +168,9 @@ pub enum ChatError {
 impl fmt::Display for ChatError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ChatError::NotConfigured => f.write_str("OPENROUTER_API_KEY is not set"),
+            ChatError::NotConfigured => {
+                f.write_str(&providers::missing_key_message(INFERENCE_KEY_VAR))
+            }
             ChatError::Rejected(message) => {
                 write!(f, "OpenRouter rejected OPENROUTER_API_KEY: {message}")
             }
@@ -211,16 +216,17 @@ pub fn tools_json(tools: &[ToolSpec]) -> Vec<Value> {
 pub struct ChatCompletions {
     http: Client,
     url: String,
-    key: Option<Secret>,
+    /// The key is read from here on every call, so one saved in Settings applies at once.
+    keys: Arc<Keys>,
     default_model: String,
 }
 
 impl ChatCompletions {
-    /// A client for `{base}/chat/completions` (`base` is e.g. `https://openrouter.ai/api/v1`).
-    /// Without a key, `complete` fails with `NotConfigured` before touching the network.
-    /// Panics if the TLS stack can't initialize, which is a broken installation, not a runtime
-    /// condition.
-    pub fn new(base: Url, key: Option<Secret>, default_model: String) -> Self {
+    /// A client for `{base}/chat/completions` (`base` is e.g. `https://openrouter.ai/api/v1`),
+    /// authenticated with the `OPENROUTER_API_KEY` slot of `keys`. Without a key, `complete`
+    /// fails with `NotConfigured` before touching the network. Panics if the TLS stack can't
+    /// initialize, which is a broken installation, not a runtime condition.
+    pub fn new(base: Url, keys: Arc<Keys>, default_model: String) -> Self {
         let http = Client::builder()
             .timeout(CALL_TIMEOUT)
             .connect_timeout(CONNECT_TIMEOUT)
@@ -232,7 +238,7 @@ impl ChatCompletions {
         Self {
             http,
             url,
-            key,
+            keys,
             default_model,
         }
     }
@@ -243,19 +249,23 @@ impl ChatCompletions {
     }
 
     pub fn has_key(&self) -> bool {
-        self.key.is_some()
+        self.keys.get(INFERENCE_KEY_VAR).is_some()
     }
 
     /// Sends the conversation to `model` and returns its reply. One attempt, no retries: a retry
     /// could be billed twice, and the caller decides what a failure means. No `tools` field is
-    /// sent when `tools` is empty.
+    /// sent when `tools` is empty, and no `provider` field when `route` is auto.
     pub async fn complete(
         &self,
         model: &str,
+        route: &Route,
         messages: &[Message],
         tools: &[ToolSpec],
     ) -> Result<Completion, ChatError> {
-        let key = self.key.as_ref().ok_or(ChatError::NotConfigured)?;
+        let key = self
+            .keys
+            .get(INFERENCE_KEY_VAR)
+            .ok_or(ChatError::NotConfigured)?;
         let mut body = json!({
             "model": model,
             "messages": messages.iter().map(Message::to_json).collect::<Vec<_>>(),
@@ -263,6 +273,9 @@ impl ChatCompletions {
         });
         if !tools.is_empty() {
             body["tools"] = tools_json(tools).into();
+        }
+        if let Some(preferences) = route.openrouter_preferences() {
+            body["provider"] = preferences;
         }
 
         let mut auth =
@@ -653,11 +666,12 @@ pub mod fake {
 mod tests {
     use super::fake::{FakeEndpoint, Reply};
     use super::*;
+    use crate::providers::RouteSort;
 
     fn client(fake: &FakeEndpoint) -> ChatCompletions {
         ChatCompletions::new(
             fake.base.clone(),
-            Some(Secret::for_test("sk-test")),
+            Keys::detached(&[(INFERENCE_KEY_VAR, "sk-test")]),
             "vendor/model".into(),
         )
     }
@@ -707,7 +721,7 @@ mod tests {
             parameters: json!({ "type": "object", "properties": {} }),
         }];
         client(&fake)
-            .complete("vendor/model", &history, &tools)
+            .complete("vendor/model", &Route::Auto, &history, &tools)
             .await
             .unwrap();
 
@@ -753,8 +767,14 @@ mod tests {
         ])
         .await;
         let client = client(&fake);
-        client.complete("a/one", &user("x"), &[]).await.unwrap();
-        client.complete("b/two", &user("x"), &[]).await.unwrap();
+        client
+            .complete("a/one", &Route::Auto, &user("x"), &[])
+            .await
+            .unwrap();
+        client
+            .complete("b/two", &Route::Auto, &user("x"), &[])
+            .await
+            .unwrap();
 
         let models: Vec<String> = fake
             .seen()
@@ -793,7 +813,7 @@ mod tests {
         )])
         .await;
         let got = client(&fake)
-            .complete("vendor/model", &user("hi"), &[])
+            .complete("vendor/model", &Route::Auto, &user("hi"), &[])
             .await
             .unwrap();
         assert_eq!(got.text.as_deref(), Some("Hello"));
@@ -823,7 +843,7 @@ mod tests {
         }))])
         .await;
         let got = client(&fake)
-            .complete("vendor/model", &user("hi"), &[])
+            .complete("vendor/model", &Route::Auto, &user("hi"), &[])
             .await
             .unwrap();
         assert_eq!(got.text, None);
@@ -853,7 +873,7 @@ mod tests {
         ])
         .await;
         let first = client(&fake)
-            .complete("vendor/model", &user("x"), &[])
+            .complete("vendor/model", &Route::Auto, &user("x"), &[])
             .await
             .unwrap();
         // No `model` in the reply: the requested one stands in.
@@ -862,7 +882,7 @@ mod tests {
             (None, None, "vendor/model")
         );
         let second = client(&fake)
-            .complete("vendor/model", &user("x"), &[])
+            .complete("vendor/model", &Route::Auto, &user("x"), &[])
             .await
             .unwrap();
         assert_eq!(second.cost, None);
@@ -894,7 +914,7 @@ mod tests {
         let mut got = Vec::new();
         for _ in 0..4 {
             let c = client(&fake)
-                .complete("vendor/model", &user("x"), &[])
+                .complete("vendor/model", &Route::Auto, &user("x"), &[])
                 .await
                 .unwrap();
             got.push((c.cached_tokens, c.cache_write_tokens));
@@ -942,7 +962,7 @@ mod tests {
         for _ in 0..3 {
             costs.push(
                 client
-                    .complete("vendor/model", &user("x"), &[])
+                    .complete("vendor/model", &Route::Auto, &user("x"), &[])
                     .await
                     .unwrap()
                     .cost,
@@ -975,7 +995,7 @@ mod tests {
         for _ in 0..6 {
             errors.push(
                 client
-                    .complete("vendor/model", &user("x"), &[])
+                    .complete("vendor/model", &Route::Auto, &user("x"), &[])
                     .await
                     .unwrap_err(),
             );
@@ -1016,7 +1036,7 @@ mod tests {
         )])
         .await;
         let ChatError::PaymentRequired(message) = client(&fake)
-            .complete("vendor/model", &user("x"), &[])
+            .complete("vendor/model", &Route::Auto, &user("x"), &[])
             .await
             .unwrap_err()
         else {
@@ -1046,14 +1066,14 @@ mod tests {
         let client = client(&fake);
         assert_eq!(
             client
-                .complete("vendor/model", &user("x"), &[])
+                .complete("vendor/model", &Route::Auto, &user("x"), &[])
                 .await
                 .unwrap_err(),
             ChatError::PaymentRequired("Out of credits".into())
         );
         assert_eq!(
             client
-                .complete("vendor/model", &user("x"), &[])
+                .complete("vendor/model", &Route::Auto, &user("x"), &[])
                 .await
                 .unwrap_err(),
             ChatError::Unavailable("Provider disconnected".into())
@@ -1079,7 +1099,7 @@ mod tests {
         let client = client(&fake);
         for _ in 0..4 {
             let err = client
-                .complete("vendor/model", &user("x"), &[])
+                .complete("vendor/model", &Route::Auto, &user("x"), &[])
                 .await
                 .unwrap_err();
             assert!(matches!(err, ChatError::BadResponse(_)), "{err:?}");
@@ -1090,7 +1110,7 @@ mod tests {
     async fn an_oversized_body_is_a_bad_response() {
         let fake = FakeEndpoint::start(vec![Reply::raw(200, vec![b' '; MAX_BODY_BYTES + 1])]).await;
         let err = client(&fake)
-            .complete("vendor/model", &user("x"), &[])
+            .complete("vendor/model", &Route::Auto, &user("x"), &[])
             .await
             .unwrap_err();
         assert!(matches!(err, ChatError::BadResponse(_)), "{err:?}");
@@ -1099,15 +1119,102 @@ mod tests {
     #[tokio::test]
     async fn no_key_means_not_configured_and_nothing_is_sent() {
         let fake = FakeEndpoint::start(vec![]).await;
-        let client = ChatCompletions::new(fake.base.clone(), None, "m".into());
+        let client = ChatCompletions::new(fake.base.clone(), Keys::detached(&[]), "m".into());
         assert_eq!(
             client
-                .complete("vendor/model", &user("x"), &[])
+                .complete("vendor/model", &Route::Auto, &user("x"), &[])
                 .await
                 .unwrap_err(),
             ChatError::NotConfigured
         );
         assert!(fake.seen().is_empty());
+        // The message names both ways to fix it.
+        let message = ChatError::NotConfigured.to_string();
+        assert!(message.contains("Settings → Providers"), "{message}");
+        assert!(message.contains("OPENROUTER_API_KEY"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_key_saved_after_startup_is_used_by_the_next_call() {
+        let fake = FakeEndpoint::start(vec![
+            answer(json!({ "role": "assistant", "content": "a" })),
+            answer(json!({ "role": "assistant", "content": "b" })),
+        ])
+        .await;
+        let keys = Keys::detached(&[]);
+        let client = ChatCompletions::new(fake.base.clone(), Arc::clone(&keys), "m".into());
+        assert!(!client.has_key());
+        assert_eq!(
+            client
+                .complete("vendor/model", &Route::Auto, &user("x"), &[])
+                .await
+                .unwrap_err(),
+            ChatError::NotConfigured
+        );
+
+        keys.save(INFERENCE_KEY_VAR, "sk-saved-later")
+            .await
+            .unwrap();
+        assert!(client.has_key());
+        client
+            .complete("vendor/model", &Route::Auto, &user("x"), &[])
+            .await
+            .unwrap();
+        // Removing it takes effect at once too.
+        keys.remove(INFERENCE_KEY_VAR).await.unwrap();
+        assert!(!client.has_key());
+
+        let seen = fake.seen();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(
+            seen[0].authorization.as_deref(),
+            Some("Bearer sk-saved-later")
+        );
+    }
+
+    #[tokio::test]
+    async fn each_route_sets_the_provider_object_and_auto_sets_none() {
+        let replies = (0..5)
+            .map(|_| answer(json!({ "role": "assistant", "content": "ok" })))
+            .collect();
+        let fake = FakeEndpoint::start(replies).await;
+        let client = client(&fake);
+        let routes = [
+            Route::Auto,
+            Route::Sort {
+                by: RouteSort::Price,
+            },
+            Route::Sort {
+                by: RouteSort::Throughput,
+            },
+            Route::Sort {
+                by: RouteSort::Latency,
+            },
+            Route::Provider {
+                tag: "deepinfra/fp8".into(),
+            },
+        ];
+        for route in &routes {
+            client
+                .complete("vendor/model", route, &user("x"), &[])
+                .await
+                .unwrap();
+        }
+        let sent: Vec<Option<Value>> = fake
+            .seen()
+            .iter()
+            .map(|seen| seen.body.get("provider").cloned())
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                None,
+                Some(json!({ "sort": "price" })),
+                Some(json!({ "sort": "throughput" })),
+                Some(json!({ "sort": "latency" })),
+                Some(json!({ "order": ["deepinfra/fp8"], "allow_fallbacks": false })),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -1115,9 +1222,13 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
         drop(listener);
-        let client = ChatCompletions::new(base, Some(Secret::for_test("k")), "m".into());
+        let client = ChatCompletions::new(
+            base,
+            Keys::detached(&[(INFERENCE_KEY_VAR, "k")]),
+            "m".into(),
+        );
         let err = client
-            .complete("vendor/model", &user("x"), &[])
+            .complete("vendor/model", &Route::Auto, &user("x"), &[])
             .await
             .unwrap_err();
         assert!(matches!(err, ChatError::Unavailable(_)), "{err:?}");

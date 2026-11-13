@@ -26,6 +26,11 @@ impl Secret {
         }
     }
 
+    /// Wraps a key the caller has already checked (`providers::check_key`) or opened.
+    pub fn new(value: String) -> Self {
+        Self(value)
+    }
+
     /// The key itself, for an `Authorization` header. Never log, store or return it.
     pub fn expose(&self) -> &str {
         &self.0

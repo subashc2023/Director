@@ -3,9 +3,10 @@
 //! no retries (the UI has a Retry button), and every answer is parsed into the types below once,
 //! here.
 //!
-//! Keys come from the environment (`OPENROUTER_API_KEY` for inference, and
-//! `OPENROUTER_MANAGEMENT_KEY` for account calls). Each call sends only the key it needs, and
-//! only to the fixed base URL. Nothing is cached: every call reads OpenRouter live.
+//! Keys come from the key store (`keys`): `OPENROUTER_API_KEY` for inference, and
+//! `OPENROUTER_MANAGEMENT_KEY` for account calls, each saved in the app or set in the
+//! environment. Each call sends only the key it needs, and only to the fixed base URL. Nothing is
+//! cached: every call reads OpenRouter live.
 
 use std::cmp::Reverse;
 use std::collections::HashMap;
@@ -21,13 +22,16 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use ts_rs::TS;
 
 use crate::http::ApiError;
+use crate::keys::Keys;
 use crate::money::UsdNanos;
+use crate::providers::missing_key_message;
 use crate::secret::Secret;
 
 /// OpenRouter's API root. The chat's model calls go to `{BASE_URL}/chat/completions`.
 pub const BASE_URL: &str = "https://openrouter.ai/api/v1";
-const INFERENCE_KEY_VAR: &str = "OPENROUTER_API_KEY";
-const MANAGEMENT_KEY_VAR: &str = "OPENROUTER_MANAGEMENT_KEY";
+/// The key slots (see `keys`), named by their environment variables.
+pub const INFERENCE_KEY_VAR: &str = "OPENROUTER_API_KEY";
+pub const MANAGEMENT_KEY_VAR: &str = "OPENROUTER_MANAGEMENT_KEY";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const TOTAL_TIMEOUT: Duration = Duration::from_secs(20);
 /// The catalog is under 1 MiB today.
@@ -292,9 +296,7 @@ pub enum OpenRouterError {
 impl fmt::Display for OpenRouterError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotConfigured { env_var } => {
-                write!(f, "{env_var} is not set; set it and restart directord")
-            }
+            Self::NotConfigured { env_var } => f.write_str(&missing_key_message(env_var)),
             Self::Rejected { env_var, message } => {
                 write!(f, "OpenRouter rejected {env_var}: {message}")
             }
@@ -317,51 +319,28 @@ fn bad_response(what: &str, err: impl fmt::Display) -> OpenRouterError {
 // ---------------------------------------------------------------------------------------------
 
 /// A key and the variable it came from, for one call.
-struct Auth<'a> {
-    secret: &'a Secret,
+struct Auth {
+    secret: Secret,
     env_var: &'static str,
 }
 
 pub struct OpenRouter {
     http: Client,
     base: Url,
-    inference_key: Option<Secret>,
-    management_key: Option<Secret>,
+    /// The keys are read from here on every call, so one saved in Settings applies at once.
+    keys: Arc<Keys>,
     max_body_bytes: usize,
 }
 
 impl OpenRouter {
-    /// Reads `OPENROUTER_API_KEY` and `OPENROUTER_MANAGEMENT_KEY`. A key that is unset is fine
-    /// (its calls answer `NotConfigured`); one that is set but blank is an error. Logs which
-    /// keys are set, never their values.
-    pub fn from_env() -> Result<Self, String> {
-        let inference = Secret::from_env(INFERENCE_KEY_VAR)?;
-        let management = Secret::from_env(MANAGEMENT_KEY_VAR)?;
-        tracing::info!(
-            inference_key = inference.is_some(),
-            management_key = management.is_some(),
-            "OpenRouter keys"
-        );
-        let base = Url::parse(BASE_URL).expect("BASE_URL is a valid URL");
-        Self::new(base, inference, management)
-    }
-
-    /// A client for the API at `base`; tests point it at a fake server.
-    pub(crate) fn new(
-        base: Url,
-        inference_key: Option<Secret>,
-        management_key: Option<Secret>,
-    ) -> Result<Self, String> {
-        Self::with_timeout(base, inference_key, management_key, TOTAL_TIMEOUT)
+    /// A client for the API at `base` (`BASE_URL`; tests point it at a fake server). A call whose
+    /// key slot in `keys` is empty answers `NotConfigured` without sending anything.
+    pub(crate) fn new(base: Url, keys: Arc<Keys>) -> Result<Self, String> {
+        Self::with_timeout(base, keys, TOTAL_TIMEOUT)
     }
 
     /// `new` with a shorter total timeout, so a test needn't wait 20 s to see one.
-    fn with_timeout(
-        base: Url,
-        inference_key: Option<Secret>,
-        management_key: Option<Secret>,
-        total_timeout: Duration,
-    ) -> Result<Self, String> {
+    fn with_timeout(base: Url, keys: Arc<Keys>, total_timeout: Duration) -> Result<Self, String> {
         let http = Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(total_timeout)
@@ -373,22 +352,21 @@ impl OpenRouter {
         Ok(Self {
             http,
             base,
-            inference_key,
-            management_key,
+            keys,
             max_body_bytes: MAX_BODY_BYTES,
         })
     }
 
     /// This key's spend, limits and budgets. Needs `OPENROUTER_API_KEY`.
     pub async fn key_status(&self) -> Result<KeyStatus, OpenRouterError> {
-        let auth = Self::require(&self.inference_key, INFERENCE_KEY_VAR)?;
+        let auth = self.require(INFERENCE_KEY_VAR)?;
         let raw: Envelope<RawKey> = self.get_json(self.url(&["key"]), Some(auth)).await?;
         key_status(raw.data)
     }
 
     /// Credits purchased and used. Needs `OPENROUTER_MANAGEMENT_KEY`.
     pub async fn balance(&self) -> Result<Balance, OpenRouterError> {
-        let auth = Self::require(&self.management_key, MANAGEMENT_KEY_VAR)?;
+        let auth = self.require(MANAGEMENT_KEY_VAR)?;
         let raw: Envelope<RawCredits> = self.get_json(self.url(&["credits"]), Some(auth)).await?;
         let purchased = money(raw.data.total_credits, "total_credits")?;
         let used = money(raw.data.total_usage, "total_usage")?;
@@ -405,7 +383,7 @@ impl OpenRouter {
     /// Spend and tokens per model over OpenRouter's last 30 completed UTC days. Needs
     /// `OPENROUTER_MANAGEMENT_KEY`.
     pub async fn activity(&self) -> Result<ActivitySummary, OpenRouterError> {
-        let auth = Self::require(&self.management_key, MANAGEMENT_KEY_VAR)?;
+        let auth = self.require(MANAGEMENT_KEY_VAR)?;
         let raw: Envelope<Vec<RawActivityRow>> =
             self.get_json(self.url(&["activity"]), Some(auth)).await?;
         let rows = raw
@@ -419,7 +397,7 @@ impl OpenRouter {
     /// The provider keys attached to the account (the first 100). Needs
     /// `OPENROUTER_MANAGEMENT_KEY`.
     pub async fn byok_keys(&self) -> Result<ByokKeys, OpenRouterError> {
-        let auth = Self::require(&self.management_key, MANAGEMENT_KEY_VAR)?;
+        let auth = self.require(MANAGEMENT_KEY_VAR)?;
         let mut url = self.url(&["byok"]);
         url.query_pairs_mut()
             .append_pair("limit", &BYOK_PAGE_LIMIT.to_string());
@@ -452,7 +430,7 @@ impl OpenRouter {
     /// latency and throughput. Needs no key, but sends the inference key when one is set,
     /// because OpenRouter reports latency and throughput only to callers with a key.
     pub async fn endpoints(&self, model: &ModelId) -> Result<Vec<ModelEndpoint>, OpenRouterError> {
-        let auth = self.inference_key.as_ref().map(|secret| Auth {
+        let auth = self.keys.get(INFERENCE_KEY_VAR).map(|secret| Auth {
             secret,
             env_var: INFERENCE_KEY_VAR,
         });
@@ -466,11 +444,9 @@ impl OpenRouter {
             .map_err(|why| bad_response("endpoints", why))
     }
 
-    fn require<'a>(
-        key: &'a Option<Secret>,
-        env_var: &'static str,
-    ) -> Result<Auth<'a>, OpenRouterError> {
-        key.as_ref()
+    fn require(&self, env_var: &'static str) -> Result<Auth, OpenRouterError> {
+        self.keys
+            .get(env_var)
             .map(|secret| Auth { secret, env_var })
             .ok_or(OpenRouterError::NotConfigured { env_var })
     }
@@ -489,7 +465,7 @@ impl OpenRouter {
     async fn get_json<T: DeserializeOwned>(
         &self,
         url: Url,
-        auth: Option<Auth<'_>>,
+        auth: Option<Auth>,
     ) -> Result<T, OpenRouterError> {
         let started = Instant::now();
         let result = match self.fetch(&url, auth, started).await {
@@ -511,7 +487,7 @@ impl OpenRouter {
     async fn fetch(
         &self,
         url: &Url,
-        auth: Option<Auth<'_>>,
+        auth: Option<Auth>,
         started: Instant,
     ) -> Result<Vec<u8>, OpenRouterError> {
         let mut request = self.http.get(url.clone());
@@ -530,7 +506,7 @@ impl OpenRouter {
         if status.is_success() {
             return Ok(body);
         }
-        let message = upstream_message(&body, auth.as_ref().map(|a| a.secret));
+        let message = upstream_message(&body, auth.as_ref().map(|a| &a.secret));
         match (status.as_u16(), auth) {
             (401 | 403, Some(auth)) => Err(OpenRouterError::Rejected {
                 env_var: auth.env_var,
@@ -1233,7 +1209,8 @@ mod tests {
 
     #[test]
     fn a_model_id_cannot_change_the_request_path() {
-        let client = OpenRouter::new(Url::parse("http://h/api/v1").unwrap(), None, None).unwrap();
+        let client =
+            OpenRouter::new(Url::parse("http://h/api/v1").unwrap(), Keys::detached(&[])).unwrap();
         let id = ModelId::parse("~a/b:c").unwrap();
         let url = client.url(&["models", id.author(), id.slug(), "endpoints"]);
         assert_eq!(url.path(), "/api/v1/models/~a/b:c/endpoints");
@@ -1424,12 +1401,14 @@ mod tests {
     }
 
     fn client(base: Url, inference: bool, management: bool) -> OpenRouter {
-        OpenRouter::new(
-            base,
-            inference.then(|| Secret::for_test(INFERENCE)),
-            management.then(|| Secret::for_test(MANAGEMENT)),
-        )
-        .unwrap()
+        let mut environment = Vec::new();
+        if inference {
+            environment.push((INFERENCE_KEY_VAR, INFERENCE));
+        }
+        if management {
+            environment.push((MANAGEMENT_KEY_VAR, MANAGEMENT));
+        }
+        OpenRouter::new(base, Keys::detached(&environment)).unwrap()
     }
 
     fn all_answers() -> Vec<(&'static str, u16, &'static str)> {
@@ -1797,8 +1776,41 @@ mod tests {
                 env_var: "OPENROUTER_API_KEY"
             }
         ));
-        assert!(err.to_string().contains("OPENROUTER_API_KEY"));
+        // The message names both fixes.
+        let message = err.to_string();
+        assert!(message.contains("Settings → Providers"), "{message}");
+        assert!(message.contains("OPENROUTER_API_KEY"), "{message}");
         assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_key_saved_in_the_app_is_sent_from_the_next_call_and_beats_the_environment() {
+        let (base, seen) = fake_openrouter(&all_answers()).await;
+        let keys = Keys::detached(&[(MANAGEMENT_KEY_VAR, MANAGEMENT)]);
+        let client = OpenRouter::new(base, Arc::clone(&keys)).unwrap();
+        client.balance().await.unwrap();
+
+        // The fake accepts only the right management key, so a saved key it doesn't know is a
+        // 502 (rejected), which proves the saved key was the one sent.
+        keys.save(MANAGEMENT_KEY_VAR, "saved-management-key")
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.balance().await.unwrap_err(),
+            OpenRouterError::Rejected { .. }
+        ));
+        keys.remove(MANAGEMENT_KEY_VAR).await.unwrap();
+        client.balance().await.unwrap();
+
+        let sent: Vec<Option<String>> = seen.lock().unwrap().iter().map(|s| s.1.clone()).collect();
+        assert_eq!(
+            sent,
+            [
+                Some("Bearer test-management-key".to_owned()),
+                Some("Bearer saved-management-key".to_owned()),
+                Some("Bearer test-management-key".to_owned()),
+            ]
+        );
     }
 
     // --- client: failures -----------------------------------------------------------------
@@ -1938,7 +1950,8 @@ mod tests {
             drop(held);
         });
         let client =
-            OpenRouter::with_timeout(base, None, None, Duration::from_millis(300)).unwrap();
+            OpenRouter::with_timeout(base, Keys::detached(&[]), Duration::from_millis(300))
+                .unwrap();
         let err = client.models().await.unwrap_err();
         assert!(matches!(err, OpenRouterError::Timeout), "{err:?}");
     }

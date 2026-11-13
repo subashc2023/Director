@@ -21,8 +21,10 @@ use ts_rs::TS;
 use crate::auth::{self, Auth, Caller, UserId};
 use crate::chat::{self, Chat};
 use crate::db::Db;
+use crate::keys::Keys;
 use crate::openrouter::{self, OpenRouter, OpenRouterError};
 use crate::projects;
+use crate::providers;
 
 /// The long-lived services the routes use. Each feature's routes get only the part they need.
 pub struct AppState {
@@ -30,6 +32,7 @@ pub struct AppState {
     pub auth: Arc<Auth>,
     pub openrouter: Arc<OpenRouter>,
     pub chat: Arc<Chat>,
+    pub keys: Arc<Keys>,
 }
 
 /// Builds the whole HTTP app. With `web_dir`, also serves that directory (a built SPA) for
@@ -49,6 +52,7 @@ pub fn router(state: AppState, web_dir: Option<&Path>) -> io::Result<Router> {
         .merge(projects::routes().with_state(state.db))
         .merge(openrouter::routes().with_state(state.openrouter))
         .merge(chat::routes().with_state(state.chat))
+        .merge(providers::routes().with_state(state.keys))
         // Without this, unknown /api paths would fall through to the web UI's index.html.
         .fallback(|| async { ApiError::new(StatusCode::NOT_FOUND, "no such API route") });
 
@@ -387,16 +391,27 @@ mod tests {
     }
 
     fn test_state() -> AppState {
+        test_state_with_env(&[])
+    }
+
+    /// `test_state` with these key slots set in the environment.
+    fn test_state_with_env(environment: &[(&str, &str)]) -> AppState {
         let db = Db::open_in_memory().unwrap();
-        // No key and an address nothing listens on: these tests never reach the model.
+        // No keys and an address nothing listens on: these tests never reach the model or
+        // OpenRouter. The key store shares the app's database, so saved keys persist like real
+        // ones.
+        let keys = Arc::new(Keys::for_test(db.clone(), environment));
         let completions = ChatCompletions::new(
             "http://127.0.0.1:9".parse().unwrap(),
-            None,
+            Arc::clone(&keys),
             "test/model".to_owned(),
         );
-        // No keys, and a base URL nothing listens on: tests here never reach OpenRouter.
         let openrouter = Arc::new(
-            OpenRouter::new("http://127.0.0.1:9/api/v1".parse().unwrap(), None, None).unwrap(),
+            OpenRouter::new(
+                "http://127.0.0.1:9/api/v1".parse().unwrap(),
+                Arc::clone(&keys),
+            )
+            .unwrap(),
         );
         AppState {
             chat: Arc::new(Chat::new(
@@ -407,6 +422,7 @@ mod tests {
             auth: Arc::new(Auth::new(db.clone())),
             db,
             openrouter,
+            keys,
         }
     }
 
@@ -457,7 +473,11 @@ mod tests {
 
     /// The API with an owner already signed up; every request carries their login cookie.
     async fn signed_in() -> Router {
-        let app = api_only();
+        signed_in_over(api_only()).await
+    }
+
+    /// `app` with an owner signed up; every request carries their login cookie.
+    async fn signed_in_over(app: Router) -> Router {
         let cookie = sign_up_as(&app, EMAIL).await;
         app.layer(middleware::from_fn(move |mut req: Request, next: Next| {
             let cookie = cookie.clone();
@@ -1284,6 +1304,180 @@ mod tests {
                 !is_api,
                 "{uri} {host}"
             );
+        }
+    }
+
+    // --- provider keys ---------------------------------------------------------------------
+
+    const API_KEY_SLOT: &str = "/api/providers/keys/OPENROUTER_API_KEY";
+
+    fn api_key_info(listing: &Value) -> &Value {
+        &listing[0]["keys"][0]
+    }
+
+    #[tokio::test]
+    async fn providers_list_each_key_with_its_source_and_never_the_key() {
+        let app = signed_in_over(
+            router(
+                test_state_with_env(&[("OPENROUTER_API_KEY", "sk-env-secret-1234")]),
+                None,
+            )
+            .unwrap(),
+        )
+        .await;
+        let (status, body) = send(&app, Method::GET, "/api/providers", HOST, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(!body.contains("secret"), "{body}");
+        let listing = json_of(&body);
+        assert_eq!(listing[0]["id"], "openrouter");
+        assert_eq!(listing[0]["label"], "OpenRouter");
+        assert_eq!(listing[0]["routes"], true);
+        let api = api_key_info(&listing);
+        assert_eq!(api["name"], "OPENROUTER_API_KEY");
+        assert_eq!(api["source"], "environment");
+        assert_eq!(api["last4"], "1234");
+        assert_eq!(api["in_environment"], true);
+        let management = &listing[0]["keys"][1];
+        assert_eq!(management["name"], "OPENROUTER_MANAGEMENT_KEY");
+        assert_eq!(management["source"], "missing");
+        assert_eq!(management["last4"], Value::Null);
+        assert_eq!(management["in_environment"], false);
+        assert!(api["used_for"].as_str().unwrap().len() > 5);
+    }
+
+    #[tokio::test]
+    async fn saving_a_key_overrides_the_environment_and_removing_it_falls_back() {
+        let app = signed_in_over(
+            router(
+                test_state_with_env(&[("OPENROUTER_API_KEY", "sk-env-secret-1234")]),
+                None,
+            )
+            .unwrap(),
+        )
+        .await;
+        let key = "  sk-saved-secret-9876\n";
+        let (status, body) = send(
+            &app,
+            Method::PUT,
+            API_KEY_SLOT,
+            HOST,
+            Some(json!({ "key": key })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(!body.contains("secret"), "{body}");
+        let saved = json_of(&body);
+        assert_eq!(saved["name"], "OPENROUTER_API_KEY");
+        assert_eq!(saved["source"], "saved");
+        assert_eq!(saved["last4"], "9876");
+        assert_eq!(saved["in_environment"], true);
+
+        let (_, body) = send(&app, Method::GET, "/api/providers", HOST, None).await;
+        assert!(!body.contains("secret"), "{body}");
+        assert_eq!(api_key_info(&json_of(&body))["source"], "saved");
+
+        let (status, body) = send(&app, Method::DELETE, API_KEY_SLOT, HOST, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(!body.contains("secret"), "{body}");
+        let removed = json_of(&body);
+        assert_eq!(removed["source"], "environment");
+        assert_eq!(removed["last4"], "1234");
+        // Removing again is fine: nothing is saved, the environment still applies.
+        let (status, _) = send(&app, Method::DELETE, API_KEY_SLOT, HOST, None).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_saved_key_is_stored_sealed_not_as_written() {
+        let state = test_state();
+        let db = state.db.clone();
+        let app = signed_in_over(router(state, None).unwrap()).await;
+        let (status, _) = send(
+            &app,
+            Method::PUT,
+            API_KEY_SLOT,
+            HOST,
+            Some(json!({ "key": "sk-saved-plain-text-9876" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let sealed: Vec<u8> = db
+            .call(|conn| conn.query_row("SELECT sealed FROM provider_keys", [], |row| row.get(0)))
+            .await
+            .unwrap();
+        assert!(
+            !sealed
+                .windows(b"plain-text".len())
+                .any(|window| window == b"plain-text")
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_key_requests_are_refused_cleanly_and_never_echo_the_key() {
+        let app = signed_in().await;
+        // Unknown slots are 404, for both methods.
+        for (method, body) in [
+            (Method::PUT, Some(json!({ "key": "sk-whatever-secret" }))),
+            (Method::DELETE, None),
+        ] {
+            let (status, reply) =
+                send(&app, method, "/api/providers/keys/NOPE_KEY", HOST, body).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{reply}");
+            assert!(!reply.contains("secret"), "{reply}");
+        }
+        let too_long = "k".repeat(1_001);
+        for key in [
+            "",
+            "   ",
+            "has a space-secret",
+            "tab\tsecret",
+            "nul\u{0}secret",
+            too_long.as_str(),
+        ] {
+            let (status, reply) = send(
+                &app,
+                Method::PUT,
+                API_KEY_SLOT,
+                HOST,
+                Some(json!({ "key": key })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{key:?}");
+            assert!(json_of(&reply)["error"].is_string());
+            assert!(!reply.contains("secret"), "{reply}");
+        }
+        // A misspelled field is refused, not ignored.
+        let (status, _) = send(
+            &app,
+            Method::PUT,
+            API_KEY_SLOT,
+            HOST,
+            Some(json!({ "key": "sk-ok-12345678", "extra": 1 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        // Nothing was saved by any of it.
+        let (_, body) = send(&app, Method::GET, "/api/providers", HOST, None).await;
+        assert_eq!(api_key_info(&json_of(&body))["source"], "missing");
+    }
+
+    #[tokio::test]
+    async fn provider_routes_need_a_login() {
+        let app = api_only();
+        for (method, uri) in [
+            (Method::GET, "/api/providers"),
+            (Method::PUT, API_KEY_SLOT),
+            (Method::DELETE, API_KEY_SLOT),
+        ] {
+            let (status, _) = send(
+                &app,
+                method,
+                uri,
+                HOST,
+                Some(json!({ "key": "sk-x-12345678" })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}");
         }
     }
 
