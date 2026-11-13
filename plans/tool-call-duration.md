@@ -1,8 +1,24 @@
 # How long each tool call took
 
-Status: **proposed 2026-11-13**, waiting for approval. The user asked for a tool call's second
-line to show "the response and how long the response took". The two-line rows shipped without
-it (3056916) because nothing records it.
+Status: **built 2026-11-13** as proposed (approved the same day; both open questions taken as
+picked). The user asked for a tool call's second line to show "the response and how long the
+response took". The two-line rows shipped without it (3056916) because nothing records it.
+
+## Progress
+
+- Step 1, 2bcf12e: migration 14 and `ChatEntry::ToolResult::duration_ms`.
+- Step 2, bed3c86: `run_tool` measures; everything that doesn't run stores `None`. Twelve
+  deliberate breakages (no time stored or read, a time on each kind of call that didn't run,
+  microseconds, no saturation, time since the previous entry) each fail a test.
+- Step 3, eeafbe4: the time at the end of the result line (`formatDuration` in `format.ts`).
+- Step 4, end-to-end on the QA daemon (a copy of the database, fake Ollama): the copy migrated
+  13 → 14 and its 40 older results show no time; a new turn with `calculate` on ask, each call
+  allowed after 3 s or more, shows "<1 ms" on all four results, the `1 / 0` error included; the
+  times survive a reload, stay on the first line of an opened row, and fit at 375 px.
+- Seen in passing: the fake model restarts its call ids at 1, so in an old QA session its new
+  calls took the results of earlier calls with the same ids. The page matches results to calls
+  by id across the whole transcript. Anthropic, OpenAI and OpenRouter send unique ids; an
+  endpoint that reuses them would show the same mismatch. Not part of this change.
 
 ## Goal
 
