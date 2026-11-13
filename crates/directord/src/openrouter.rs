@@ -24,7 +24,8 @@ use crate::http::ApiError;
 use crate::money::UsdNanos;
 use crate::secret::Secret;
 
-const BASE_URL: &str = "https://openrouter.ai/api/v1";
+/// OpenRouter's API root. The chat's model calls go to `{BASE_URL}/chat/completions`.
+pub const BASE_URL: &str = "https://openrouter.ai/api/v1";
 const INFERENCE_KEY_VAR: &str = "OPENROUTER_API_KEY";
 const MANAGEMENT_KEY_VAR: &str = "OPENROUTER_MANAGEMENT_KEY";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);

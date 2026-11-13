@@ -212,13 +212,18 @@ mod tests {
             None,
             "test/model".to_owned(),
         );
+        // No keys, and a base URL nothing listens on: tests here never reach OpenRouter.
+        let openrouter = Arc::new(
+            OpenRouter::new("http://127.0.0.1:9/api/v1".parse().unwrap(), None, None).unwrap(),
+        );
         AppState {
-            chat: Arc::new(Chat::new(db.clone(), Arc::new(completions))),
+            chat: Arc::new(Chat::new(
+                db.clone(),
+                Arc::new(completions),
+                Arc::clone(&openrouter),
+            )),
             db,
-            // No keys, and a base URL nothing listens on: tests here never reach OpenRouter.
-            openrouter: Arc::new(
-                OpenRouter::new("http://127.0.0.1:9/api/v1".parse().unwrap(), None, None).unwrap(),
-            ),
+            openrouter,
         }
     }
 

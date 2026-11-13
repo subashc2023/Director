@@ -138,7 +138,9 @@ export default function Chat({ loaderData }: Route.ComponentProps) {
         The Director thinks with <code>{loaderData.model}</code>.
       </p>
       <div className="transcript" role="log" aria-live="polite" aria-label="Conversation">
-        {turns.length === 0 && <p>Say hello. The Director can list and create projects.</p>}
+        {turns.length === 0 && (
+          <p>Say hello. The Director can list and create projects and check OpenRouter spend.</p>
+        )}
         {turns.map((turn, index) => (
           <section key={turn[0].id} className="turn">
             {turn.map((entry) => (

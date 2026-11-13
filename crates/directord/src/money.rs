@@ -55,6 +55,18 @@ impl UsdNanos {
     }
 }
 
+/// Exact dollars, without a unit, with at least two decimals: `12.50`, `0.000042`, `-3.25`.
+impl fmt::Display for UsdNanos {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let sign = if self.0 < 0 { "-" } else { "" };
+        let nanos = self.0.unsigned_abs();
+        let per_usd = NANOS_PER_USD.unsigned_abs();
+        let fraction = format!("{:09}", nanos % per_usd);
+        let fraction = fraction.trim_end_matches('0');
+        write!(f, "{sign}{}.{fraction:0<2}", nanos / per_usd)
+    }
+}
+
 /// An amount `UsdNanos` can't hold: not a number, infinite, or beyond `±MAX_ABS_USD`.
 #[derive(Debug, PartialEq)]
 pub struct MoneyError(String);
@@ -133,6 +145,18 @@ mod tests {
                 .checked_sub(one),
             None
         );
+    }
+
+    #[test]
+    fn displays_exact_dollars_with_at_least_two_decimals() {
+        let shown = |usd: f64| UsdNanos::from_usd(usd).unwrap().to_string();
+        assert_eq!(shown(0.0), "0.00");
+        assert_eq!(shown(1.5), "1.50");
+        assert_eq!(shown(12.345), "12.345");
+        assert_eq!(shown(0.000_042), "0.000042");
+        assert_eq!(shown(-3.25), "-3.25");
+        assert_eq!(shown(-0.000_000_001), "-0.000000001");
+        assert_eq!(shown(9_000_000.0), "9000000.00");
     }
 
     #[test]

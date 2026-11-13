@@ -25,6 +25,7 @@ use crate::chat_store::{self, ChatEntry, HISTORY_CHAR_BUDGET};
 use crate::db::Db;
 use crate::http::{ApiError, ApiErrorBody};
 use crate::money::UsdNanos;
+use crate::openrouter::OpenRouter;
 use crate::tools::{self, Outcome, Tool};
 
 /// Model calls in one turn, however the turn goes.
@@ -44,6 +45,7 @@ business's owner and act through your tools.
 Your tools:
 - list_projects: lists all projects.
 - create_project: creates a project with a name.
+- get_budget: reads the OpenRouter credit balance and this key's spend, limit and budget.
 
 Rules:
 - Never say you did something unless a tool result in this conversation shows it. If a tool \
@@ -77,6 +79,8 @@ pub struct NewChatMessage {
 pub struct Chat {
     db: Db,
     completions: Arc<ChatCompletions>,
+    /// For the `get_budget` tool.
+    openrouter: Arc<OpenRouter>,
     turn: Mutex<TurnState>,
 }
 
@@ -141,10 +145,11 @@ impl IntoResponse for SendError {
 }
 
 impl Chat {
-    pub fn new(db: Db, completions: Arc<ChatCompletions>) -> Self {
+    pub fn new(db: Db, completions: Arc<ChatCompletions>, openrouter: Arc<OpenRouter>) -> Self {
         Self {
             db,
             completions,
+            openrouter,
             turn: Mutex::new(TurnState::Idle),
         }
     }
@@ -209,6 +214,7 @@ impl Chat {
         let task = tokio::spawn(run_turn(
             self.db.clone(),
             Arc::clone(&self.completions),
+            Arc::clone(&self.openrouter),
             Arc::clone(&stop),
         ));
         *turn = TurnState::Running { task, stop };
@@ -277,13 +283,18 @@ struct TurnStats {
 
 /// The turn task. Its outcome is in the transcript; the only thing left to do with a database
 /// failure is to log it.
-async fn run_turn(db: Db, completions: Arc<ChatCompletions>, stop: Arc<AtomicBool>) {
+async fn run_turn(
+    db: Db,
+    completions: Arc<ChatCompletions>,
+    openrouter: Arc<OpenRouter>,
+    stop: Arc<AtomicBool>,
+) {
     let mut stats = TurnStats {
         model_calls: 0,
         cost: UsdNanos::ZERO,
         unpriced_calls: 0,
     };
-    if let Err(err) = drive_turn(&db, &completions, &stop, &mut stats).await {
+    if let Err(err) = drive_turn(&db, &completions, &openrouter, &stop, &mut stats).await {
         tracing::error!(error = %err, "chat turn aborted by a database error");
         if let Err(err) = notice(&db, "The turn stopped because of a database error.").await {
             tracing::error!(error = %err, "couldn't record the database error either");
@@ -300,6 +311,7 @@ async fn run_turn(db: Db, completions: Arc<ChatCompletions>, stop: Arc<AtomicBoo
 async fn drive_turn(
     db: &Db,
     completions: &ChatCompletions,
+    openrouter: &OpenRouter,
     stop: &AtomicBool,
     stats: &mut TurnStats,
 ) -> rusqlite::Result<()> {
@@ -363,7 +375,7 @@ async fn drive_turn(
                     format!("not run: at most {MAX_TOOL_CALLS_PER_REPLY} tool calls per reply");
                 skip(db, call, &why).await?;
             } else {
-                run_tool(db, call).await?;
+                run_tool(db, openrouter, call).await?;
             }
         }
     }
@@ -374,16 +386,22 @@ async fn drive_turn(
     .await
 }
 
-/// Runs one tool call and stores its result. The tool's effects and the result row commit in
-/// one transaction: after a crash a call either has its result or never ran.
-async fn run_tool(db: &Db, call: &ToolCall) -> rusqlite::Result<()> {
+/// Runs one tool call and stores its result. A database tool's effects and its result row
+/// commit in one transaction: after a crash such a call either has its result or never ran.
+/// `get_budget` only reads OpenRouter, so it runs first and its result is stored after.
+async fn run_tool(db: &Db, openrouter: &OpenRouter, call: &ToolCall) -> rusqlite::Result<()> {
+    let tool = match Tool::parse(&call.name, &call.arguments) {
+        Ok(Tool::Db(tool)) => tool,
+        Ok(Tool::GetBudget) => {
+            let outcome = tools::get_budget(openrouter).await;
+            return store_result(db, call, outcome).await;
+        }
+        Err(message) => return store_result(db, call, Outcome::error(message)).await,
+    };
     let call = call.clone();
     db.call(move |conn| {
         let tx = conn.transaction()?;
-        let outcome = match Tool::parse(&call.name, &call.arguments) {
-            Ok(tool) => tool.run(&tx)?,
-            Err(message) => Outcome::error(message),
-        };
+        let outcome = tool.run(&tx)?;
         chat_store::insert_tool_result(&tx, &call, &outcome)?;
         tx.commit()
     })
@@ -392,8 +410,11 @@ async fn run_tool(db: &Db, call: &ToolCall) -> rusqlite::Result<()> {
 
 /// Gives `call` an error result without running it.
 async fn skip(db: &Db, call: &ToolCall, reason: &str) -> rusqlite::Result<()> {
+    store_result(db, call, Outcome::error(reason)).await
+}
+
+async fn store_result(db: &Db, call: &ToolCall, outcome: Outcome) -> rusqlite::Result<()> {
     let call = call.clone();
-    let outcome = Outcome::error(reason);
     db.call(move |conn| chat_store::insert_tool_result(conn, &call, &outcome))
         .await
 }
@@ -472,8 +493,18 @@ mod tests {
             "vendor/model".into(),
         );
         let db = Db::open_in_memory().unwrap();
-        let chat = Arc::new(Chat::new(db.clone(), Arc::new(completions)));
+        let chat = Arc::new(Chat::new(
+            db.clone(),
+            Arc::new(completions),
+            keyless_openrouter(),
+        ));
         Harness { chat, db, fake }
+    }
+
+    /// An OpenRouter client with no keys: its account calls fail with `NotConfigured` before
+    /// touching the network.
+    fn keyless_openrouter() -> Arc<OpenRouter> {
+        Arc::new(OpenRouter::new("http://127.0.0.1:9/api/v1".parse().unwrap(), None, None).unwrap())
     }
 
     impl Harness {
@@ -571,6 +602,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn get_budget_reads_openrouter_and_its_result_reaches_the_model() {
+        let h = harness(vec![
+            calls_reply(&[("b1", "get_budget", "{}")]),
+            text_reply("No OpenRouter keys are set."),
+        ])
+        .await;
+        let entries = h.say("what have we spent?").await;
+
+        assert_eq!(
+            kinds(&entries),
+            ["user", "assistant", "tool_result", "assistant"]
+        );
+        let ChatEntry::ToolResult {
+            tool_name,
+            output,
+            is_error,
+            ..
+        } = &entries[2]
+        else {
+            panic!("expected a tool result, got {:?}", entries[2]);
+        };
+        assert_eq!(tool_name, "get_budget");
+        // Both sections failed, each naming the variable to set, so the call is an error.
+        assert!(is_error);
+        assert!(output.contains("OPENROUTER_MANAGEMENT_KEY"), "{output}");
+        assert!(output.contains("OPENROUTER_API_KEY"), "{output}");
+        let sent = h.request_messages(1);
+        assert_eq!(sent.last().unwrap()["role"], "tool");
+        assert_eq!(sent.last().unwrap()["content"], output.as_str());
+    }
+
+    #[tokio::test]
     async fn a_plain_answer_is_stored_with_model_cost_and_tokens() {
         let h = harness(vec![text_reply("Hello!")]).await;
         let entries = h.say("hi").await;
@@ -608,7 +671,10 @@ mod tests {
             .iter()
             .map(|t| t["function"]["name"].as_str().unwrap())
             .collect();
-        assert_eq!(tool_names, ["list_projects", "create_project"]);
+        assert_eq!(
+            tool_names,
+            ["list_projects", "create_project", "get_budget"]
+        );
     }
 
     #[tokio::test]
@@ -1018,6 +1084,7 @@ mod tests {
         let chat = Arc::new(Chat::new(
             db.clone(),
             Arc::new(ChatCompletions::new(fake.base.clone(), None, "m".into())),
+            keyless_openrouter(),
         ));
         let app = routes().with_state(chat);
         let (status, body) = call(&app, Method::POST, "/chat", Some(json!({ "text": "hi" }))).await;

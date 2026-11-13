@@ -2,13 +2,16 @@
 //! untrusted, so a call is parsed into a typed `Tool` once (`Tool::parse`); a bad call becomes
 //! an error result the model can read and correct, never a failed turn.
 //!
-//! To add a tool: a `Tool` variant, an entry in `specs`, an arm in `parse` and one in `run`.
+//! To add a tool: a variant, an entry in `specs`, an arm in `Tool::parse`, and an arm in
+//! `DbTool::run` (database tools) or a function the chat calls (tools that only read elsewhere).
 
 use rusqlite::Connection;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::chat_completions::ToolSpec;
+use crate::money::UsdNanos;
+use crate::openrouter::{Balance, Budget, KeyStatus, OpenRouter, OpenRouterError, PeriodSpend};
 use crate::projects;
 
 /// Longest tool output kept, in characters; the rest is cut with a note.
@@ -44,9 +47,19 @@ impl Outcome {
     }
 }
 
-/// A validated tool call.
+/// A validated tool call, grouped by how it runs.
 #[derive(Debug, PartialEq)]
 pub enum Tool {
+    /// Runs inside the transaction that stores its result (see `DbTool::run`).
+    Db(DbTool),
+    /// Reads the OpenRouter balance and this key's spend and limits (see `get_budget`). It only
+    /// reads, so it runs outside any transaction: if the daemon dies before its result is stored,
+    /// running it again is harmless.
+    GetBudget,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum DbTool {
     ListProjects,
     CreateProject { name: String },
 }
@@ -84,6 +97,14 @@ pub fn specs() -> Vec<ToolSpec> {
                 "additionalProperties": false,
             }),
         },
+        ToolSpec {
+            name: "get_budget",
+            description: "Read OpenRouter spending: the account's credit balance; this API key's \
+                spend today, this week, this month and all time, in OpenRouter credits and, \
+                separately, what providers charged the business's own keys (BYOK); the key's \
+                limit; and the budget that blocks requests first. Amounts are exact US dollars.",
+            parameters: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+        },
     ]
 }
 
@@ -100,13 +121,17 @@ impl Tool {
         match name {
             "list_projects" => {
                 serde_json::from_str::<NoArguments>(arguments).map_err(invalid)?;
-                Ok(Tool::ListProjects)
+                Ok(Tool::Db(DbTool::ListProjects))
             }
             "create_project" => {
                 let args: CreateProjectArguments =
                     serde_json::from_str(arguments).map_err(invalid)?;
                 let name = projects::parse_name(&args.name)?;
-                Ok(Tool::CreateProject { name })
+                Ok(Tool::Db(DbTool::CreateProject { name }))
+            }
+            "get_budget" => {
+                serde_json::from_str::<NoArguments>(arguments).map_err(invalid)?;
+                Ok(Tool::GetBudget)
             }
             _ => {
                 let shown: String = name.chars().take(MAX_ECHOED_NAME_CHARS).collect();
@@ -118,16 +143,18 @@ impl Tool {
             }
         }
     }
+}
 
+impl DbTool {
     /// Runs the tool. Call it inside the transaction that stores the call's result, so a call
     /// either has both its effect and its result or neither.
     pub fn run(&self, tx: &Connection) -> rusqlite::Result<Outcome> {
         match self {
-            Tool::ListProjects => {
+            DbTool::ListProjects => {
                 let projects = projects::all(tx)?;
                 Ok(Outcome::ok(to_json(&projects)))
             }
-            Tool::CreateProject { name } => {
+            DbTool::CreateProject { name } => {
                 let project = projects::insert(tx, name)?;
                 tracing::info!(project_id = project.id, "project created by the Director");
                 Ok(Outcome::ok(to_json(&project)))
@@ -136,25 +163,198 @@ impl Tool {
     }
 }
 
+/// The `get_budget` tool: reads the balance and this key's status from OpenRouter, both at once.
+/// Each call has OpenRouter's own 20 s timeout.
+pub async fn get_budget(openrouter: &OpenRouter) -> Outcome {
+    let (balance, key) = tokio::join!(openrouter.balance(), openrouter.key_status());
+    budget_report(balance, key)
+}
+
+/// One section per OpenRouter call, each with its figures or the reason it failed (for example
+/// which key to set). An error only when both failed: half the picture is still an answer.
+fn budget_report(
+    balance: Result<Balance, OpenRouterError>,
+    key: Result<KeyStatus, OpenRouterError>,
+) -> Outcome {
+    let both_failed = balance.is_err() && key.is_err();
+    let credits = match balance {
+        Ok(balance) => json!({
+            "purchased": usd(balance.purchased),
+            "used": usd(balance.used),
+            "remaining": usd(balance.remaining),
+        }),
+        Err(err) => json!({ "error": err.to_string() }),
+    };
+    let this_key = match key {
+        Ok(key) => json!({
+            "spend_in_openrouter_credits": period(&key.spend),
+            "spend_charged_to_own_provider_keys": period(&key.byok_spend),
+            "limit": key.limit.map(|limit| json!({
+                "limit": usd(limit.limit),
+                "remaining": usd(limit.remaining),
+                "resets": limit.reset,
+                "includes_own_provider_keys": limit.includes_byok,
+            })),
+            "budget_that_blocks_first": key.effective_budget.as_ref().map(budget),
+            "free_model_requests_today": {
+                "used": key.free_model_requests_today.used,
+                "limit": key.free_model_requests_today.limit,
+            },
+        }),
+        Err(err) => json!({ "error": err.to_string() }),
+    };
+    let report = to_json(&json!({
+        "amounts": "US dollars, exact",
+        "openrouter_credits": credits,
+        "this_key": this_key,
+    }));
+    if both_failed {
+        Outcome::error(report)
+    } else {
+        Outcome::ok(report)
+    }
+}
+
+fn usd(amount: UsdNanos) -> String {
+    amount.to_string()
+}
+
+fn period(spend: &PeriodSpend) -> Value {
+    json!({
+        "today": usd(spend.today),
+        "this_week": usd(spend.this_week),
+        "this_month": usd(spend.this_month),
+        "all_time": usd(spend.all_time),
+    })
+}
+
+fn budget(budget: &Budget) -> Value {
+    json!({
+        "scope": budget.scope,
+        "limit": usd(budget.limit),
+        "spent": usd(budget.spent),
+        "remaining": usd(budget.remaining),
+        "resets": budget.reset,
+        "next_reset": budget.resets_at,
+        "includes_own_provider_keys": budget.includes_byok,
+    })
+}
+
 fn to_json(value: &impl serde::Serialize) -> String {
-    serde_json::to_string(value).expect("projects serialize to JSON")
+    serde_json::to_string(value).expect("tool results serialize to JSON")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    use crate::openrouter::{FreeModelRequests, KeyLimit};
+
     #[test]
     fn parses_valid_calls() {
-        assert_eq!(Tool::parse("list_projects", "{}"), Ok(Tool::ListProjects));
-        assert_eq!(Tool::parse("list_projects", ""), Ok(Tool::ListProjects));
-        assert_eq!(Tool::parse("list_projects", " \n"), Ok(Tool::ListProjects));
+        let list = Ok(Tool::Db(DbTool::ListProjects));
+        assert_eq!(Tool::parse("list_projects", "{}"), list);
+        assert_eq!(Tool::parse("list_projects", ""), list);
+        assert_eq!(Tool::parse("list_projects", " \n"), list);
         assert_eq!(
             Tool::parse("create_project", r#"{"name": "  Acme "}"#),
-            Ok(Tool::CreateProject {
+            Ok(Tool::Db(DbTool::CreateProject {
                 name: "Acme".into()
-            })
+            }))
         );
+        assert_eq!(Tool::parse("get_budget", "{}"), Ok(Tool::GetBudget));
+    }
+
+    fn dollars(usd: f64) -> UsdNanos {
+        UsdNanos::from_usd(usd).unwrap()
+    }
+
+    fn spend(today: f64) -> PeriodSpend {
+        PeriodSpend {
+            today: dollars(today),
+            this_week: dollars(today * 2.0),
+            this_month: dollars(today * 3.0),
+            all_time: dollars(today * 4.0),
+        }
+    }
+
+    fn key_status() -> KeyStatus {
+        let weekly = Budget {
+            scope: "key".into(),
+            limit: dollars(10.0),
+            spent: dollars(2.5),
+            remaining: dollars(7.5),
+            reset: Some("weekly".into()),
+            resets_at: Some("2026-11-16T00:00:00Z".into()),
+            includes_byok: false,
+        };
+        KeyStatus {
+            label: "sk-or-v1-abc...xyz".into(),
+            is_free_tier: false,
+            spend: spend(0.000_042),
+            byok_spend: spend(1.25),
+            limit: Some(KeyLimit {
+                limit: dollars(10.0),
+                remaining: dollars(7.5),
+                reset: Some("weekly".into()),
+                includes_byok: false,
+            }),
+            budgets: vec![],
+            effective_budget: Some(weekly),
+            free_model_requests_today: FreeModelRequests {
+                used: 3,
+                limit: 1000,
+            },
+        }
+    }
+
+    #[test]
+    fn the_budget_report_shows_exact_dollars_for_both_sections() {
+        let balance = Balance {
+            purchased: dollars(20.0),
+            used: dollars(12.345),
+            remaining: dollars(7.655),
+        };
+        let outcome = budget_report(Ok(balance), Ok(key_status()));
+        assert!(!outcome.is_error);
+        let report: Value = serde_json::from_str(&outcome.output).unwrap();
+        assert_eq!(
+            report["openrouter_credits"],
+            json!({ "purchased": "20.00", "used": "12.345", "remaining": "7.655" })
+        );
+        let key = &report["this_key"];
+        assert_eq!(
+            key["spend_in_openrouter_credits"],
+            json!({ "today": "0.000042", "this_week": "0.000084", "this_month": "0.000126", "all_time": "0.000168" })
+        );
+        assert_eq!(key["spend_charged_to_own_provider_keys"]["today"], "1.25");
+        assert_eq!(key["limit"]["remaining"], "7.50");
+        assert_eq!(key["budget_that_blocks_first"]["spent"], "2.50");
+        assert_eq!(key["budget_that_blocks_first"]["resets"], "weekly");
+        assert_eq!(
+            key["free_model_requests_today"],
+            json!({ "used": 3, "limit": 1000 })
+        );
+        // The masked key label stays out: the model has no use for it.
+        assert!(!outcome.output.contains("sk-or-v1"));
+    }
+
+    #[test]
+    fn a_failed_section_says_why_and_only_two_failures_make_an_error() {
+        let unset = || OpenRouterError::NotConfigured {
+            env_var: "OPENROUTER_MANAGEMENT_KEY",
+        };
+        let half = budget_report(Err(unset()), Ok(key_status()));
+        assert!(!half.is_error);
+        let report: Value = serde_json::from_str(&half.output).unwrap();
+        let why = report["openrouter_credits"]["error"].as_str().unwrap();
+        assert!(why.contains("OPENROUTER_MANAGEMENT_KEY"), "{why}");
+        assert_eq!(report["this_key"]["limit"]["limit"], "10.00");
+
+        let none = budget_report(Err(unset()), Err(OpenRouterError::Timeout));
+        assert!(none.is_error);
+        let report: Value = serde_json::from_str(&none.output).unwrap();
+        assert!(report["this_key"]["error"].is_string());
     }
 
     #[test]
@@ -181,7 +381,12 @@ mod tests {
             assert!(err.contains(expected), "{name} {arguments}: {err}");
         }
         let err = Tool::parse("delete_everything", "{}").unwrap_err();
-        assert!(err.contains("list_projects, create_project"), "{err}");
+        assert!(
+            err.contains("list_projects, create_project, get_budget"),
+            "{err}"
+        );
+        let err = Tool::parse("get_budget", r#"{"x":1}"#).unwrap_err();
+        assert!(err.contains("unknown field"), "{err}");
     }
 
     #[test]
