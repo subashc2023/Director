@@ -2,10 +2,10 @@ import { Link, Outlet, redirect, useMatches } from "react-router";
 import { api } from "../api";
 import type { AuthState } from "../bindings/AuthState";
 import type { Project } from "../bindings/Project";
-import { LeftSidebar, UserCorner } from "../left-sidebar";
+import { LeftSidebar, LeftToggle, UserCorner } from "../left-sidebar";
 import { settle } from "../load";
 import { usePrefs } from "../prefs";
-import { RightSidebar, RightTitle } from "../right-sidebar";
+import { RightCorner, RightSidebar } from "../right-sidebar";
 import { SettingsDialog } from "../settings-dialog";
 import { useWorkspace, WorkspaceProvider } from "../workspace";
 import type { Route } from "./+types/shell";
@@ -81,8 +81,11 @@ function Grid({ user, projects }: Pick<Route.ComponentProps["loaderData"], "user
           )}
         </Link>
       </div>
+      <LeftToggle />
       <h1 className="topbar">{title}</h1>
-      <div className="corner tr">{rightOpen && <RightTitle />}</div>
+      <div className="corner tr">
+        <RightCorner />
+      </div>
 
       <aside id="left-sidebar" className="side left" aria-label="Navigation">
         <LeftSidebar projects={projects} />

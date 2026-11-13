@@ -33,9 +33,30 @@ function tabForPath(pathname: string): LeftTab {
 }
 
 /**
- * The left sidebar: a strip of square tabs (a column when collapsed, a row under the top bar
- * when expanded) led by the toggle, so the toggle stays under the pointer either way. Expanded,
- * the current tab's list fills the rest.
+ * The left sidebar's expand/collapse toggle, in the top row: at the right end of the logo's corner
+ * while the sidebar is expanded, and just outside the logo's square, in the top bar, while it is
+ * collapsed. app.css places it; it is one element in both places, so it keeps the focus.
+ */
+export function LeftToggle() {
+  const { leftOpen } = usePrefs();
+  return (
+    <button
+      type="button"
+      className="square left-toggle"
+      aria-label={leftOpen ? "Collapse the navigation" : "Expand the navigation"}
+      title={leftOpen ? "Collapse" : "Expand"}
+      aria-expanded={leftOpen}
+      aria-controls="left-sidebar"
+      onClick={() => setPrefs({ leftOpen: !leftOpen, ...(isNarrow() && !leftOpen ? { rightOpen: false } : {}) })}
+    >
+      {leftOpen ? <PanelLeftClose size={22} aria-hidden="true" /> : <PanelLeftOpen size={22} aria-hidden="true" />}
+    </button>
+  );
+}
+
+/**
+ * The left sidebar: a strip of square tabs, a column when collapsed and a row under the top bar
+ * when expanded. Expanded, the current tab's list fills the rest.
  */
 export function LeftSidebar({ projects }: { projects: Settled<Project[]> }) {
   const { leftOpen } = usePrefs();
@@ -44,19 +65,6 @@ export function LeftSidebar({ projects }: { projects: Settled<Project[]> }) {
   return (
     <>
       <nav className="strip" aria-label="Sections">
-        <button
-          type="button"
-          className="square"
-          aria-label={leftOpen ? "Collapse the navigation" : "Expand the navigation"}
-          title={leftOpen ? "Collapse" : "Expand"}
-          aria-expanded={leftOpen}
-          aria-controls="left-sidebar"
-          onClick={() =>
-            setPrefs({ leftOpen: !leftOpen, ...(isNarrow() && !leftOpen ? { rightOpen: false } : {}) })
-          }
-        >
-          {leftOpen ? <PanelLeftClose size={22} aria-hidden="true" /> : <PanelLeftOpen size={22} aria-hidden="true" />}
-        </button>
         {TABS.map((item) => {
           const Icon = item.icon;
           return (

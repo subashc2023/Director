@@ -334,6 +334,31 @@ label:has(> input:is(:not([type]), [type="text"], [type="email"], [type="passwor
   text-overflow: ellipsis;
 }
 
+/*
+ * The sidebar toggles sit in the top row against their sidebar's edge. The right one is the last
+ * thing in its corner. The left one moves between the logo's corner (expanded) and the top bar
+ * (collapsed), so it is a grid item of its own, one element wherever it shows. A square is the
+ * bar's height less the border under it, and the corner's right border stays clear.
+ */
+.right-toggle {
+  margin-left: auto;
+}
+
+.left-toggle {
+  grid-row: 1;
+  grid-column: 1;
+  justify-self: end;
+  align-self: start;
+  z-index: 1;
+  margin-right: 1px;
+}
+
+.workspace[data-left="closed"] .left-toggle {
+  grid-column: 2;
+  justify-self: start;
+  margin-right: 0;
+}
+
 .topbar {
   grid-area: top;
   display: flex;
@@ -346,6 +371,11 @@ label:has(> input:is(:not([type]), [type="text"], [type="email"], [type="passwor
   white-space: nowrap;
   text-overflow: ellipsis;
   border-bottom: 1px solid var(--line);
+}
+
+/* The title clears the left sidebar's toggle. */
+.workspace[data-left="closed"] .topbar {
+  padding-left: var(--bar);
 }
 
 .bottombar {
@@ -426,10 +456,6 @@ main[data-fill] {
   width: auto;
 }
 
-.strip-gap {
-  flex: 1;
-}
-
 .square {
   display: grid;
   flex: none;
@@ -487,6 +513,17 @@ main[data-fill] {
     width: min(18rem, calc(100vw - var(--bar)));
     justify-self: start;
     z-index: 5;
+  }
+
+  /*
+   * The corner is wider than its column here (the width above), so its toggle is placed from the
+   * window's left edge.
+   */
+  .workspace[data-left="open"] .left-toggle {
+    grid-column: 1 / -1;
+    justify-self: start;
+    z-index: 6;
+    margin-left: calc(min(18rem, calc(100vw - var(--bar))) - var(--bar));
   }
 
   .workspace[data-right="open"] :is(.tr, .side.right, .br) {

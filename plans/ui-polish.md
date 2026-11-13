@@ -43,6 +43,11 @@ The expand/collapse toggle is the first square of each sidebar's tab strip:
 So the toggle never moves under the pointer. When the right sidebar is collapsed its top-right
 corner is empty, and the bottom-right corner is always empty. The corners stay part of the frame.
 
+Superseded later on 2026-11-13, at the user's request: the toggles moved to the top row. The left
+one sits at the right end of the logo's corner when expanded, and in the top bar just outside the
+logo's square when collapsed. The right one is the right end of the top-right corner, filling its
+square when collapsed. The strips hold only the tabs.
+
 ### 2. The settings modal is component state, not a route
 
 A route would replace the page behind it, and keeping the page needs "background location"

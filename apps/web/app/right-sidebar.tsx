@@ -28,63 +28,55 @@ const TABS: { id: RightTab; label: string; icon: typeof Gauge }[] = [
   { id: "tools", label: "Tools", icon: Wrench },
 ];
 
-/** The top-right corner while the sidebar is open: the active tab's name. */
-export function RightTitle() {
-  const { rightTab } = usePrefs();
-  return <span className="corner-title">{TABS.find((tab) => tab.id === rightTab)?.label}</span>;
+/**
+ * The top-right corner: the active tab's name while the sidebar is open, and the expand/collapse
+ * toggle at the window's right edge, which fills the corner's square while the sidebar is collapsed.
+ */
+export function RightCorner() {
+  const { rightOpen, rightTab } = usePrefs();
+  return (
+    <>
+      {rightOpen && <span className="corner-title">{TABS.find((tab) => tab.id === rightTab)?.label}</span>}
+      <button
+        type="button"
+        className="square right-toggle"
+        aria-label={rightOpen ? "Collapse the session panel" : "Expand the session panel"}
+        title={rightOpen ? "Collapse" : "Expand"}
+        aria-expanded={rightOpen}
+        aria-controls="right-sidebar"
+        onClick={() => (rightOpen ? setPrefs({ rightOpen: false }) : openRight(rightTab))}
+      >
+        {rightOpen ? <PanelRightClose size={22} aria-hidden="true" /> : <PanelRightOpen size={22} aria-hidden="true" />}
+      </button>
+    </>
+  );
 }
 
 /**
- * The right sidebar: a strip of square tabs and the toggle, then the active tab. Collapsed, the
- * strip is a column topped by the toggle; expanded, a row under the top bar ending in it. Either
- * way the toggle is the square at the window's right edge, just under the corner.
+ * The right sidebar: a strip of square tabs, then the active tab. Collapsed, the strip is a
+ * column; expanded, a row under the top bar.
  */
 export function RightSidebar() {
   const { rightOpen, rightTab } = usePrefs();
-  const toggle = (
-    <button
-      type="button"
-      className="square"
-      aria-label={rightOpen ? "Collapse the session panel" : "Expand the session panel"}
-      title={rightOpen ? "Collapse" : "Expand"}
-      aria-expanded={rightOpen}
-      aria-controls="right-sidebar"
-      onClick={() => (rightOpen ? setPrefs({ rightOpen: false }) : openRight(rightTab))}
-    >
-      {rightOpen ? <PanelRightClose size={22} aria-hidden="true" /> : <PanelRightOpen size={22} aria-hidden="true" />}
-    </button>
-  );
-  const tabs = TABS.map((tab) => {
-    const Icon = tab.icon;
-    return (
-      <button
-        key={tab.id}
-        type="button"
-        className="square"
-        aria-label={tab.label}
-        aria-current={rightOpen && tab.id === rightTab ? "true" : undefined}
-        title={tab.label}
-        onClick={() => openRight(tab.id)}
-      >
-        <Icon size={22} aria-hidden="true" />
-      </button>
-    );
-  });
   return (
     <>
       <div className="strip" role="toolbar" aria-label="Session panel">
-        {rightOpen ? (
-          <>
-            {tabs}
-            <span className="strip-gap" />
-            {toggle}
-          </>
-        ) : (
-          <>
-            {toggle}
-            {tabs}
-          </>
-        )}
+        {TABS.map((tab) => {
+          const Icon = tab.icon;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              className="square"
+              aria-label={tab.label}
+              aria-current={rightOpen && tab.id === rightTab ? "true" : undefined}
+              title={tab.label}
+              onClick={() => openRight(tab.id)}
+            >
+              <Icon size={22} aria-hidden="true" />
+            </button>
+          );
+        })}
       </div>
       {rightOpen && <RightPanel tab={rightTab} />}
     </>
