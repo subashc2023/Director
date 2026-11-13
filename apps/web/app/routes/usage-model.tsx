@@ -1,14 +1,11 @@
 import { Link } from "react-router";
 import { api } from "../api";
 import type { ModelEndpoint } from "../bindings/ModelEndpoint";
-import {
-  formatPercent,
-  formatTokens,
-  PriceCell,
-  priceNote,
-  RouteError,
-} from "../usage";
+import { RouteError } from "../load";
+import { formatPercent, formatTokens, PriceCell, priceNote } from "../usage";
 import type { Route } from "./+types/usage-model";
+
+export const handle = { title: "Usage · Model" };
 
 export async function clientLoader({ params }: Route.ClientLoaderArgs) {
   const id = `${params.author}/${params.slug}`;
@@ -21,7 +18,7 @@ export default function UsageModel({ loaderData }: Route.ComponentProps) {
   const hasPerformance = endpoints.some((e) => e.latency_ms_p50 !== null || e.throughput_tps_p50 !== null);
   return (
     <div className="wide">
-      <h1>{id}</h1>
+      <h2>{id}</h2>
       <p className="muted">
         Providers serving this model. Prices are US dollars per million tokens.{" "}
         <Link to="/usage/models">Back to models</Link>

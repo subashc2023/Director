@@ -1,0 +1,135 @@
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+  type ReactNode,
+} from "react";
+import { api } from "./api";
+import type { ModelCatalog } from "./bindings/ModelCatalog";
+import type { ModelSummary } from "./bindings/ModelSummary";
+import type { Session } from "./bindings/Session";
+import type { SessionContext } from "./bindings/SessionContext";
+import type { ToolInfo } from "./bindings/ToolInfo";
+import { errorText } from "./load";
+import { usePrefs } from "./prefs";
+
+/** A call made for the shell: in flight, answered, or failed with a message to show. */
+export type Loadable<T> =
+  | { status: "loading" }
+  | { status: "ready"; data: T }
+  | { status: "error"; message: string };
+
+const LOADING = { status: "loading" } as const;
+
+/**
+ * GET `path` when the component mounts, when `path` or `key` change, and when the returned
+ * function is called. Each answer replaces the last; a reload keeps showing the old one until
+ * the new one arrives, so a refresh doesn't flash. `path` null makes no call.
+ */
+function useLoad<T>(path: string | null, key = ""): [Loadable<T>, () => void] {
+  const [result, setResult] = useState<{ path: string; value: Loadable<T> } | null>(null);
+  const [tick, setTick] = useState(0);
+  useEffect(() => {
+    if (path === null) return;
+    let cancelled = false;
+    api<T>(path).then(
+      (data) => {
+        if (!cancelled) setResult({ path, value: { status: "ready", data } });
+      },
+      (cause: unknown) => {
+        if (!cancelled) setResult({ path, value: { status: "error", message: errorText(cause) } });
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [path, key, tick]);
+  const reload = useCallback(() => setTick((n) => n + 1), []);
+  return [result !== null && result.path === path ? result.value : LOADING, reload];
+}
+
+/**
+ * The open chat as the shell's right sidebar and the composer's chips see it. The chat page
+ * owns the state and publishes this; on a draft (`session` null) nothing exists on the daemon
+ * yet and the config is what the first message will create the session with.
+ */
+export interface ChatView {
+  session: Session | null;
+  /** The session's model; on a draft, the one picked so far, or null for the daemon's default. */
+  model: string | null;
+  disabledTools: string[];
+  running: boolean;
+  /** Why the last config change was refused, if it was. */
+  configError: string | null;
+  setModel: (id: string) => void;
+  setDisabledTools: (names: string[]) => void;
+}
+
+interface Workspace {
+  view: ChatView | null;
+  /** Called by the chat page when it mounts (with its view), changes it, and unmounts (null). */
+  setView: (view: ChatView | null) => void;
+  sessions: Loadable<Session[]>;
+  refreshSessions: () => void;
+  models: Loadable<ModelSummary[]>;
+  reloadModels: () => void;
+  tools: Loadable<ToolInfo[]>;
+  reloadTools: () => void;
+  /** The open session's context numbers; loading on a draft. */
+  context: Loadable<SessionContext>;
+  /** The bottom bar's middle, where a docked composer puts its config line. */
+  bottomSlot: HTMLElement | null;
+  setBottomSlot: (element: HTMLElement | null) => void;
+}
+
+const WorkspaceContext = createContext<Workspace | null>(null);
+
+export function useWorkspace(): Workspace {
+  const workspace = useContext(WorkspaceContext);
+  if (workspace === null) throw new Error("useWorkspace outside <WorkspaceProvider>");
+  return workspace;
+}
+
+/** What the signed-in shell shares: the chat list, the catalogs, and the open chat's state. */
+export function WorkspaceProvider({ children }: { children: ReactNode }) {
+  const prefs = usePrefs();
+  const [view, setView] = useState<ChatView | null>(null);
+  const [bottomSlot, setBottomSlot] = useState<HTMLElement | null>(null);
+  const [sessions, refreshSessions] = useLoad<Session[]>("/sessions");
+  const [catalog, reloadModels] = useLoad<ModelCatalog>("/openrouter/models");
+  const [tools, reloadTools] = useLoad<ToolInfo[]>("/tools");
+
+  // Refetched when the chat changes, when a turn starts or ends, and when the tab is opened.
+  const sessionId = view?.session?.id ?? null;
+  const watching = prefs.rightOpen && prefs.rightTab === "context";
+  const [context] = useLoad<SessionContext>(
+    sessionId === null ? null : `/sessions/${sessionId}/context`,
+    `${view?.running ?? false}:${watching}`,
+  );
+
+  const models = useMemo<Loadable<ModelSummary[]>>(
+    () => (catalog.status === "ready" ? { status: "ready", data: catalog.data.models } : catalog),
+    [catalog],
+  );
+
+  const value = useMemo<Workspace>(
+    () => ({
+      view,
+      setView,
+      sessions,
+      refreshSessions,
+      models,
+      reloadModels,
+      tools,
+      reloadTools,
+      context,
+      bottomSlot,
+      setBottomSlot,
+    }),
+    [view, sessions, refreshSessions, models, reloadModels, tools, reloadTools, context, bottomSlot],
+  );
+  return <WorkspaceContext value={value}>{children}</WorkspaceContext>;
+}

@@ -3,7 +3,10 @@ import { useFetcher } from "react-router";
 import { api, ApiError } from "../api";
 import type { NewProject } from "../bindings/NewProject";
 import type { Project } from "../bindings/Project";
+import { RouteError } from "../load";
 import type { Route } from "./+types/projects";
+
+export const handle = { title: "Projects" };
 
 export function clientLoader(): Promise<Project[]> {
   return api<Project[]>("/projects");
@@ -36,7 +39,6 @@ export default function Projects({ loaderData }: Route.ComponentProps) {
 
   return (
     <>
-      <h1>Projects</h1>
       <fetcher.Form method="post" ref={form} className="row">
         {/* maxLength mirrors NAME_MAX_CHARS in crates/directord/src/projects.rs */}
         <input name="name" aria-label="Project name" placeholder="New project" required maxLength={200} />
@@ -65,4 +67,8 @@ export default function Projects({ loaderData }: Route.ComponentProps) {
       )}
     </>
   );
+}
+
+export function ErrorBoundary({ error }: Route.ErrorBoundaryProps) {
+  return <RouteError title="Projects" error={error} />;
 }

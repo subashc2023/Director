@@ -2,8 +2,11 @@ import { useState } from "react";
 import { Link } from "react-router";
 import { api } from "../api";
 import type { ModelCatalog } from "../bindings/ModelCatalog";
-import { formatTokens, modelPath, PriceCell, priceNote, RouteError } from "../usage";
+import { RouteError } from "../load";
+import { formatTokens, modelPath, PriceCell, priceNote } from "../usage";
 import type { Route } from "./+types/usage-models";
+
+export const handle = { title: "Usage · Models" };
 
 export function clientLoader(): Promise<ModelCatalog> {
   return api<ModelCatalog>("/openrouter/models");
@@ -18,7 +21,6 @@ export default function UsageModels({ loaderData }: Route.ComponentProps) {
 
   return (
     <div className="wide">
-      <h1>Models</h1>
       <p className="muted">
         Prices are US dollars per million tokens. <Link to="/usage">Back to Usage</Link>
       </p>
