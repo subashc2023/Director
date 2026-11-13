@@ -59,6 +59,26 @@ const MIGRATIONS: &[&str] = &[
             ELSE 0
         END)
     ) STRICT;",
+    // 3: accounts and their logins (signed-in browsers). `email` is trimmed and lowercased by the
+    // daemon; `password_hash` is an Argon2id PHC string. A login's cookie token is never stored,
+    // only its hex SHA-256, so a copy of this file can't be replayed as cookies.
+    "CREATE TABLE users (
+        id            INTEGER PRIMARY KEY,
+        email         TEXT NOT NULL UNIQUE,
+        name          TEXT NOT NULL,
+        password_hash TEXT NOT NULL,
+        created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    ) STRICT;
+    CREATE TABLE logins (
+        id           INTEGER PRIMARY KEY,
+        user_id      INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        token_hash   TEXT NOT NULL UNIQUE,
+        user_agent   TEXT,
+        created_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        last_seen_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        expires_at   TEXT NOT NULL
+    ) STRICT;
+    CREATE INDEX logins_by_user ON logins(user_id);",
 ];
 
 /// The schema version this build writes: the number of migrations.
