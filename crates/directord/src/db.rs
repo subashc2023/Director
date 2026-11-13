@@ -161,6 +161,24 @@ const MIGRATIONS: &[&str] = &[
     // extended (SQLite can't alter it), `chat_store` is the only writer.
     "ALTER TABLE chat_entries ADD COLUMN cached_tokens INTEGER;
     ALTER TABLE chat_entries ADD COLUMN cache_write_tokens INTEGER;",
+    // 6: tool settings, model routing, and API keys saved in the app.
+    // - `hidden_toolsets`: JSON array of toolset ids the model isn't offered.
+    // - `tool_policies`: JSON object, tool name -> "allow" | "ask" | "deny"; unset is allow.
+    // - `awaiting_call_id`: the tool call a stopped turn waits on for the user's decision.
+    // - `provider` and `route`: where model calls go (a provider id) and, for a provider that
+    //   routes, which upstream serves them (JSON, a tagged route).
+    // - `provider_keys`: keys saved in the app, sealed with AES-256-GCM; `name` is the key's
+    //   environment variable.
+    "ALTER TABLE chat_sessions ADD COLUMN hidden_toolsets TEXT NOT NULL DEFAULT '[]';
+    ALTER TABLE chat_sessions ADD COLUMN tool_policies TEXT NOT NULL DEFAULT '{}';
+    ALTER TABLE chat_sessions ADD COLUMN awaiting_call_id TEXT;
+    ALTER TABLE chat_sessions ADD COLUMN provider TEXT NOT NULL DEFAULT 'openrouter';
+    ALTER TABLE chat_sessions ADD COLUMN route TEXT NOT NULL DEFAULT '{\"kind\":\"auto\"}';
+    CREATE TABLE provider_keys (
+        name       TEXT PRIMARY KEY,
+        sealed     BLOB NOT NULL,
+        updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    ) STRICT;",
 ];
 
 /// The schema version this build writes: the number of migrations.
@@ -421,6 +439,36 @@ mod tests {
                 [],
             )
             .unwrap();
+    }
+
+    #[test]
+    fn migration_6_gives_version_5_sessions_default_tool_settings_and_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("director.db");
+        let conn = Connection::open(&path).unwrap();
+        for sql in &MIGRATIONS[..5] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 5).unwrap();
+        conn.execute(
+            "INSERT INTO chat_sessions (title, model) VALUES ('t', 'a/b')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let db = Db::open(&path).unwrap();
+
+        assert_eq!(
+            query::<String>(
+                &db,
+                "SELECT hidden_toolsets || '|' || tool_policies || '|'
+                        || ifnull(awaiting_call_id, 'null') || '|' || provider || '|' || route
+                 FROM chat_sessions"
+            ),
+            [r#"[]|{}|null|openrouter|{"kind":"auto"}"#]
+        );
+        assert!(query::<String>(&db, "SELECT name FROM provider_keys").is_empty());
     }
 
     #[test]
