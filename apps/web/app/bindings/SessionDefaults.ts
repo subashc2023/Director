@@ -7,4 +7,8 @@ export type SessionDefaults = {
 /**
  * The daemon's `DIRECTOR_MODEL`.
  */
-model: string, };
+model: string, 
+/**
+ * A `providers` id.
+ */
+provider: string, };

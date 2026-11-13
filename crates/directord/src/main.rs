@@ -7,9 +7,11 @@ mod chat_completions;
 mod chat_store;
 mod db;
 mod http;
+mod keys;
 mod money;
 mod openrouter;
 mod projects;
+mod providers;
 mod secret;
 mod sessions;
 mod tools;
@@ -17,7 +19,7 @@ mod tools;
 use std::env::{self, VarError};
 use std::error::Error;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -26,6 +28,8 @@ use tracing_subscriber::EnvFilter;
 
 type BoxError = Box<dyn Error + Send + Sync>;
 
+/// Read from the working directory only; parent directories are not searched.
+const DOTENV_PATH: &str = ".env";
 const DEFAULT_ADDR: &str = "127.0.0.1:7777";
 const DEFAULT_DATA_DIR: &str = "data";
 /// Where `pnpm --filter @director/web build` writes the UI, relative to the repo root.
@@ -45,6 +49,8 @@ async fn main() -> ExitCode {
 }
 
 async fn run() -> Result<(), BoxError> {
+    // First, so that every setting below can come from `.env`.
+    load_dotenv(Path::new(DOTENV_PATH))?;
     let filter = EnvFilter::try_new(env_or("RUST_LOG", "info")?)?;
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
@@ -67,15 +73,33 @@ async fn run() -> Result<(), BoxError> {
     let db =
         db::Db::open(&db_path).map_err(|err| format!("opening {}: {err}", db_path.display()))?;
 
-    let openrouter = Arc::new(openrouter::OpenRouter::from_env()?);
-    let model = env_or("DIRECTOR_MODEL", DEFAULT_MODEL)?;
-    let key = secret::Secret::from_env("OPENROUTER_API_KEY")?;
-    tracing::info!(%model, openrouter_key_set = key.is_some(), "the Director's model");
-    let completions = chat_completions::ChatCompletions::new(
-        Url::parse(openrouter::BASE_URL).expect("a constant URL"),
-        key,
-        model,
+    let master_key_path = data_dir.join("secret.key");
+    let master = keys::MasterKey::load_or_create(&master_key_path)?;
+    let keys = Arc::new(
+        keys::Keys::load(db.clone(), master, keys::Keys::read_environment()?)
+            .await
+            .map_err(|err| format!("reading the saved API keys: {err}"))?,
     );
+    for provider in providers::all() {
+        for key in provider.keys {
+            // Names and where they come from; never the keys.
+            tracing::info!(
+                key = key.name,
+                source = ?keys.state(key.name).source,
+                "API key"
+            );
+        }
+    }
+
+    let provider = providers::find(providers::DEFAULT_PROVIDER).expect("the default provider");
+    let base = Url::parse(provider.base_url).expect("a constant URL");
+    let openrouter = Arc::new(openrouter::OpenRouter::new(
+        base.clone(),
+        Arc::clone(&keys),
+    )?);
+    let model = env_or("DIRECTOR_MODEL", DEFAULT_MODEL)?;
+    tracing::info!(%model, "the Director's model");
+    let completions = chat_completions::ChatCompletions::new(base, Arc::clone(&keys), model);
     let chat = Arc::new(chat::Chat::new(
         db.clone(),
         Arc::new(completions),
@@ -89,6 +113,7 @@ async fn run() -> Result<(), BoxError> {
             db,
             openrouter,
             chat: Arc::clone(&chat),
+            keys,
         },
         web_dir.as_deref(),
     )
@@ -107,6 +132,23 @@ async fn run() -> Result<(), BoxError> {
         .await?;
     chat.shutdown().await;
     Ok(())
+}
+
+/// Loads `path` into the environment without overriding variables that are already set, so a
+/// real environment variable always beats the file. A missing file is fine. A malformed one is an
+/// error that says where, never what: dotenvy's own message quotes the offending line, which may
+/// hold a key.
+fn load_dotenv(path: &Path) -> Result<(), BoxError> {
+    match dotenvy::from_path(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.not_found() => Ok(()),
+        Err(dotenvy::Error::LineParse(_, at)) => Err(format!(
+            "{} is malformed: a line can't be parsed (at character {at} of it); fix or remove it",
+            path.display()
+        )
+        .into()),
+        Err(err) => Err(format!("reading {}: {err}", path.display()).into()),
+    }
 }
 
 /// The built web UI to serve: `DIRECTOR_WEB_DIR` if set (it must contain index.html), else
@@ -136,5 +178,49 @@ fn env_or(name: &str, default: &str) -> Result<String, BoxError> {
         Ok(value) => Ok(value),
         Err(VarError::NotPresent) => Ok(default.to_owned()),
         Err(err) => Err(format!("{name}: {err}").into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The tests share the process environment, so each uses a variable name no other does.
+    #[test]
+    fn dotenv_fills_unset_variables_and_never_overrides_set_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(".env");
+        // PATH is set in every environment the tests run in.
+        let before = env::var("PATH").unwrap();
+        std::fs::write(
+            &file,
+            "PATH=from-the-file\nDIRECTORD_TEST_DOTENV_NEW=\"quoted value\"\n",
+        )
+        .unwrap();
+        load_dotenv(&file).unwrap();
+        assert_eq!(env::var("PATH").unwrap(), before);
+        assert_eq!(
+            env::var("DIRECTORD_TEST_DOTENV_NEW").unwrap(),
+            "quoted value"
+        );
+    }
+
+    #[test]
+    fn a_missing_dotenv_is_fine() {
+        let dir = tempfile::tempdir().unwrap();
+        load_dotenv(&dir.path().join(".env")).unwrap();
+    }
+
+    #[test]
+    fn a_malformed_dotenv_is_an_error_that_does_not_quote_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(".env");
+        std::fs::write(&file, "BAD KEY=sk-or-v1-leaked-value\n").unwrap();
+        let err = load_dotenv(&file).unwrap_err().to_string();
+        assert!(err.contains("malformed"), "{err}");
+        assert!(
+            !err.contains("leaked-value") && !err.contains("BAD KEY"),
+            "{err}"
+        );
     }
 }

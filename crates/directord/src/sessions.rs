@@ -13,6 +13,7 @@ use crate::auth::UserId;
 use crate::chat_completions::MAX_COMPLETION_TOKENS;
 use crate::chat_store::{self, ChatEntry, HISTORY_CHAR_BUDGET};
 use crate::money::UsdNanos;
+use crate::providers::Route;
 
 /// Longest session title before the ellipsis, in characters.
 const TITLE_MAX_CHARS: usize = 80;
@@ -27,6 +28,12 @@ pub struct Session {
     pub model: String,
     /// Names of tools the model isn't offered in this session. Known tools only, sorted, unique.
     pub disabled_tools: Vec<String>,
+    /// A `providers` id: where the session's model calls go and whose key pays. A change
+    /// applies from the session's next model call.
+    pub provider: String,
+    /// Which upstream serves the model, for a provider that routes (`auto` for one that
+    /// doesn't). A change applies from the next call.
+    pub route: Route,
     /// Whether a turn is running in this session.
     pub running: bool,
     /// UTC, RFC 3339 with milliseconds, like every timestamp in the API.
@@ -52,6 +59,10 @@ pub struct NewSession {
     /// Defaults to the daemon's `DIRECTOR_MODEL`.
     pub model: Option<String>,
     pub disabled_tools: Vec<String>,
+    /// Defaults to `providers::DEFAULT_PROVIDER`.
+    pub provider: Option<String>,
+    /// Defaults to `auto`. Anything else needs a provider that routes.
+    pub route: Option<Route>,
 }
 
 /// What a new session starts with when `NewSession` leaves a field out.
@@ -60,6 +71,8 @@ pub struct NewSession {
 pub struct SessionDefaults {
     /// The daemon's `DIRECTOR_MODEL`.
     pub model: String,
+    /// A `providers` id.
+    pub provider: String,
 }
 
 #[derive(Debug, Serialize, TS)]
@@ -77,6 +90,9 @@ pub struct NewSessionReply {
 pub struct SessionUpdate {
     pub model: Option<String>,
     pub disabled_tools: Option<Vec<String>>,
+    pub provider: Option<String>,
+    /// A model change doesn't reset the route; the client does that when it should.
+    pub route: Option<Route>,
 }
 
 #[derive(Debug, Serialize, TS)]
@@ -151,17 +167,22 @@ pub struct SessionSpend {
 pub struct Settings {
     pub model: String,
     pub disabled_tools: Vec<String>,
+    pub provider: String,
+    pub route: Route,
 }
 
-const COLUMNS: &str = "id, title, model, disabled_tools, created_at, updated_at";
+const COLUMNS: &str = "id, title, model, disabled_tools, provider, route, created_at, updated_at";
 
 fn session_from_row(row: &rusqlite::Row) -> rusqlite::Result<Session> {
     let disabled_tools: String = row.get("disabled_tools")?;
+    let route: String = row.get("route")?;
     Ok(Session {
         id: row.get("id")?,
         title: row.get("title")?,
         model: row.get("model")?,
         disabled_tools: parse_disabled_tools(&disabled_tools)?,
+        provider: row.get("provider")?,
+        route: parse_route(&route)?,
         running: false,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
@@ -183,6 +204,22 @@ fn disabled_tools_json(names: &[String]) -> String {
     serde_json::to_string(names).expect("strings always serialize")
 }
 
+/// Like `parse_disabled_tools`: a stored route this build can't read is a bug or a hand-edited
+/// database.
+fn parse_route(json: &str) -> rusqlite::Result<Route> {
+    serde_json::from_str(json).map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Text,
+            format!("chat_sessions.route: {err}").into(),
+        )
+    })
+}
+
+fn route_json(route: &Route) -> String {
+    serde_json::to_string(route).expect("a route always serializes")
+}
+
 /// The title of a session that starts with `text`: its first non-blank line, trimmed, cut to
 /// 80 characters with "…" after the cut. (`text` isn't blank: the daemon refuses blank messages.)
 pub fn title_from(text: &str) -> String {
@@ -197,21 +234,31 @@ pub fn title_from(text: &str) -> String {
     }
 }
 
-/// Creates `user`'s session. `disabled_tools` must come from `tools::parse_disabled`. Call it in
-/// the transaction that stores the first message.
+/// Creates `user`'s session. `disabled_tools` must come from `tools::parse_disabled`, and
+/// `provider` and `route` must have passed `providers::check_session`. Call it in the
+/// transaction that stores the first message.
 pub fn create(
     conn: &Connection,
     user: UserId,
     title: &str,
     model: &str,
     disabled_tools: &[String],
+    provider: &str,
+    route: &Route,
 ) -> rusqlite::Result<Session> {
     conn.query_row(
         &format!(
-            "INSERT INTO chat_sessions (user_id, title, model, disabled_tools)
-             VALUES (?1, ?2, ?3, ?4) RETURNING {COLUMNS}"
+            "INSERT INTO chat_sessions (user_id, title, model, disabled_tools, provider, route)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6) RETURNING {COLUMNS}"
         ),
-        params![user.0, title, model, disabled_tools_json(disabled_tools)],
+        params![
+            user.0,
+            title,
+            model,
+            disabled_tools_json(disabled_tools),
+            provider,
+            route_json(route)
+        ],
         session_from_row,
     )
 }
@@ -237,23 +284,35 @@ pub fn list(conn: &Connection, user: UserId) -> rusqlite::Result<Vec<Session>> {
 }
 
 /// Changes the fields given, and `updated_at`, of `user`'s session `id`. `None` if it doesn't
-/// exist or is someone else's. `disabled_tools` must come from `tools::parse_disabled`.
+/// exist or is someone else's. `disabled_tools` must come from `tools::parse_disabled`, and the
+/// provider and route that result must have passed `providers::check_session`.
 pub fn update(
     conn: &Connection,
     user: UserId,
     id: i64,
     model: Option<&str>,
     disabled_tools: Option<&[String]>,
+    provider: Option<&str>,
+    route: Option<&Route>,
 ) -> rusqlite::Result<Option<Session>> {
     conn.query_row(
         &format!(
             "UPDATE chat_sessions
              SET model = COALESCE(?3, model),
                  disabled_tools = COALESCE(?4, disabled_tools),
+                 provider = COALESCE(?5, provider),
+                 route = COALESCE(?6, route),
                  updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
              WHERE id = ?1 AND user_id = ?2 RETURNING {COLUMNS}"
         ),
-        params![id, user.0, model, disabled_tools.map(disabled_tools_json)],
+        params![
+            id,
+            user.0,
+            model,
+            disabled_tools.map(disabled_tools_json),
+            provider,
+            route.map(route_json)
+        ],
         session_from_row,
     )
     .optional()
@@ -273,13 +332,16 @@ pub fn touch(conn: &Connection, id: i64) -> rusqlite::Result<()> {
 /// model call, which is how a change applies from the next call.
 pub fn settings(conn: &Connection, id: i64) -> rusqlite::Result<Settings> {
     conn.query_row(
-        "SELECT model, disabled_tools FROM chat_sessions WHERE id = ?1",
+        "SELECT model, disabled_tools, provider, route FROM chat_sessions WHERE id = ?1",
         [id],
         |row| {
             let disabled_tools: String = row.get("disabled_tools")?;
+            let route: String = row.get("route")?;
             Ok(Settings {
                 model: row.get("model")?,
                 disabled_tools: parse_disabled_tools(&disabled_tools)?,
+                provider: row.get("provider")?,
+                route: parse_route(&route)?,
             })
         },
     )
@@ -470,9 +532,17 @@ pub mod tests {
         db.call(|conn| {
             let ann = insert_user(conn, "ann@example.com");
             let bob = insert_user(conn, "bob@example.com");
-            let first = create(conn, ann, "first", "a/b", &[])?;
-            let second = create(conn, ann, "second", "a/b", &["get_budget".to_owned()])?;
-            let theirs = create(conn, bob, "bobs", "a/b", &[])?;
+            let first = create(conn, ann, "first", "a/b", &[], "openrouter", &Route::Auto)?;
+            let second = create(
+                conn,
+                ann,
+                "second",
+                "a/b",
+                &["get_budget".to_owned()],
+                "openrouter",
+                &Route::Auto,
+            )?;
+            let theirs = create(conn, bob, "bobs", "a/b", &[], "openrouter", &Route::Auto)?;
             assert_eq!(second.disabled_tools, ["get_budget"]);
             assert!(!first.running);
 
@@ -495,7 +565,7 @@ pub mod tests {
             assert_eq!(titles, ["first", "second"]);
 
             // Bob can't update Ann's session.
-            assert!(update(conn, bob, first.id, Some("x/y"), None)?.is_none());
+            assert!(update(conn, bob, first.id, Some("x/y"), None, None, None)?.is_none());
             assert_eq!(get(conn, ann, first.id)?.unwrap().model, "a/b");
             Ok(())
         })
@@ -508,17 +578,25 @@ pub mod tests {
         let db = Db::open_in_memory().unwrap();
         db.call(|conn| {
             let ann = insert_user(conn, "ann@example.com");
-            let session = create(conn, ann, "t", "a/b", &["get_budget".to_owned()])?;
+            let session = create(
+                conn,
+                ann,
+                "t",
+                "a/b",
+                &["get_budget".to_owned()],
+                "openrouter",
+                &Route::Auto,
+            )?;
             let old = "2020-01-01T00:00:00.000Z";
             conn.execute("UPDATE chat_sessions SET updated_at = ?1", [old])?;
 
-            let only_model = update(conn, ann, session.id, Some("c/d"), None)?.unwrap();
+            let only_model = update(conn, ann, session.id, Some("c/d"), None, None, None)?.unwrap();
             assert_eq!(only_model.model, "c/d");
             assert_eq!(only_model.disabled_tools, ["get_budget"]);
             assert!(only_model.updated_at.as_str() > old);
             assert_eq!(only_model.created_at, session.created_at);
 
-            let only_tools = update(conn, ann, session.id, None, Some(&[]))?.unwrap();
+            let only_tools = update(conn, ann, session.id, None, Some(&[]), None, None)?.unwrap();
             assert_eq!(only_tools.model, "c/d");
             assert!(only_tools.disabled_tools.is_empty());
 
@@ -543,7 +621,7 @@ pub mod tests {
                     [title],
                 )?;
             }
-            let bobs = create(conn, bob, "bobs", "a/b", &[])?;
+            let bobs = create(conn, bob, "bobs", "a/b", &[], "openrouter", &Route::Auto)?;
 
             assert_eq!(adopt_orphan_sessions(conn, ann)?, 2);
             let mut titles: Vec<String> = list(conn, ann)?.into_iter().map(|s| s.title).collect();
@@ -580,8 +658,8 @@ pub mod tests {
         let db = Db::open_in_memory().unwrap();
         db.call(|conn| {
             let ann = insert_user(conn, "ann@example.com");
-            let a = create(conn, ann, "a", "x/y", &[])?.id;
-            let b = create(conn, ann, "b", "x/y", &[])?.id;
+            let a = create(conn, ann, "a", "x/y", &[], "openrouter", &Route::Auto)?.id;
+            let b = create(conn, ann, "b", "x/y", &[], "openrouter", &Route::Auto)?.id;
             insert_call(conn, a, Some(1_000), Some((100, 10)))?;
             insert_call(conn, a, Some(250), Some((200, 20)))?;
             insert_call(conn, a, None, None)?; // no cost, no tokens reported
@@ -599,7 +677,7 @@ pub mod tests {
                     cached_tokens: 0,
                 }
             );
-            let empty = create(conn, ann, "c", "x/y", &[])?.id;
+            let empty = create(conn, ann, "c", "x/y", &[], "openrouter", &Route::Auto)?.id;
             assert_eq!(
                 spend(conn, empty)?,
                 SessionSpend {
@@ -622,7 +700,7 @@ pub mod tests {
         let db = Db::open_in_memory().unwrap();
         db.call(|conn| {
             let ann = insert_user(conn, "ann@example.com");
-            let a = create(conn, ann, "a", "x/y", &[])?.id;
+            let a = create(conn, ann, "a", "x/y", &[], "openrouter", &Route::Auto)?.id;
             insert_call(conn, a, None, None)?;
             insert_call(conn, a, None, None)?;
             insert_call(conn, a, None, None)?;
@@ -642,8 +720,8 @@ pub mod tests {
         let db = Db::open_in_memory().unwrap();
         db.call(|conn| {
             let ann = insert_user(conn, "ann@example.com");
-            let a = create(conn, ann, "a", "x/y", &[])?.id;
-            let b = create(conn, ann, "b", "x/y", &[])?.id;
+            let a = create(conn, ann, "a", "x/y", &[], "openrouter", &Route::Auto)?.id;
+            let b = create(conn, ann, "b", "x/y", &[], "openrouter", &Route::Auto)?.id;
             let total = MAX_LISTED_CALLS + 5;
             for _ in 0..total {
                 insert_call(conn, a, Some(1), Some((1, 1)))?;
@@ -671,7 +749,7 @@ pub mod tests {
         let db = Db::open_in_memory().unwrap();
         db.call(|conn| {
             let ann = insert_user(conn, "ann@example.com");
-            let id = create(conn, ann, "t", "x/y", &[])?.id;
+            let id = create(conn, ann, "t", "x/y", &[], "openrouter", &Route::Auto)?.id;
             // 12 characters of user text and a 6-character notice that is never sent.
             chat_store::insert_user(conn, id, "twelve chars")?;
             chat_store::insert_notice(conn, id, "ignore")?;
