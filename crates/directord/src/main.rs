@@ -7,6 +7,7 @@ mod chat;
 mod chat_completions;
 mod chat_store;
 mod db;
+mod families;
 mod http;
 mod inference;
 mod keys;
@@ -20,6 +21,7 @@ mod secret;
 mod sessions;
 mod sse;
 mod tools;
+mod visibility;
 
 use std::collections::HashMap;
 use std::env::{self, VarError};

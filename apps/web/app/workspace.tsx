@@ -4,11 +4,13 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
-import { api } from "./api";
+import { api, json } from "./api";
 import type { Effort } from "./bindings/Effort";
+import type { ModelVisibility } from "./bindings/ModelVisibility";
 import type { Policy } from "./bindings/Policy";
 import type { ProviderInfo } from "./bindings/ProviderInfo";
 import type { ProviderModels } from "./bindings/ProviderModels";
@@ -16,6 +18,7 @@ import type { Session } from "./bindings/Session";
 import type { SessionContext } from "./bindings/SessionContext";
 import type { SessionDefaults } from "./bindings/SessionDefaults";
 import type { ToolsetInfo } from "./bindings/ToolsetInfo";
+import type { VisibilityRule } from "./bindings/VisibilityRule";
 import { errorText } from "./load";
 import { usePrefs } from "./prefs";
 import type { SettingsTab } from "./settings-dialog";
@@ -98,6 +101,48 @@ export interface ConfigPatch {
   toolPolicies?: ToolPolicies;
 }
 
+/** The account's model visibility rules (`model-visibility.ts` applies them). */
+export interface Visibility {
+  /** The rules in force; saved ones show at once, before the daemon has answered. */
+  rules: Loadable<VisibilityRule[]>;
+  /** Replaces the whole list. Saves go out in order. */
+  save: (rules: VisibilityRule[]) => void;
+  /** Why the last save was refused, if it was; the rules are then the daemon's. */
+  error: string | null;
+}
+
+function useVisibility(): Visibility {
+  const [loaded, reload] = useLoad<ModelVisibility>("/models/visibility");
+  const [saved, setSaved] = useState<VisibilityRule[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const queue = useRef(Promise.resolve());
+  const save = useCallback(
+    (rules: VisibilityRule[]) => {
+      setSaved(rules);
+      setError(null);
+      queue.current = queue.current.then(async () => {
+        try {
+          await api<ModelVisibility>("/models/visibility", json("PUT", { rules }));
+        } catch (cause) {
+          setError(errorText(cause));
+          setSaved(null);
+          reload();
+        }
+      });
+    },
+    [reload],
+  );
+  return useMemo(() => {
+    const rules: Loadable<VisibilityRule[]> =
+      saved !== null
+        ? { status: "ready", data: saved }
+        : loaded.status === "ready"
+          ? { status: "ready", data: loaded.data.rules }
+          : loaded;
+    return { rules, save, error };
+  }, [saved, loaded, save, error]);
+}
+
 /** A provider is ready when it needs no key or the key it calls with is saved or in the environment. */
 export function providerReady(provider: ProviderInfo): boolean {
   if (provider.inference_key === null) return true;
@@ -126,6 +171,8 @@ interface Workspace {
   /** The providers and where each of their keys comes from. */
   providers: Loadable<ProviderInfo[]>;
   reloadProviders: () => void;
+  /** Which models the picker lists. */
+  visibility: Visibility;
   /** The open session's context numbers; loading on a draft. */
   context: Loadable<SessionContext>;
   /** The open settings tab, null while the dialog is closed. */
@@ -154,6 +201,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const [defaults] = useLoad<SessionDefaults>("/sessions/defaults");
   const [tools, reloadTools] = useLoad<ToolsetInfo[]>("/tools");
   const [providers, reloadProviders] = useLoad<ProviderInfo[]>("/providers");
+  const visibility = useVisibility();
 
   const providerId = view?.provider ?? null;
   const providerInfo = providers.status === "ready" ? providers.data.find((p) => p.id === providerId) : undefined;
@@ -184,6 +232,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       reloadTools,
       providers,
       reloadProviders,
+      visibility,
       context,
       settings,
       setSettings,
@@ -201,6 +250,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       reloadTools,
       providers,
       reloadProviders,
+      visibility,
       context,
       settings,
       bottomSlot,

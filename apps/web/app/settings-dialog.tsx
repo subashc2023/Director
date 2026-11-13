@@ -1,4 +1,4 @@
-import { KeyRound, Palette as PaletteIcon, UserRound, X } from "lucide-react";
+import { KeyRound, ListChecks, Palette as PaletteIcon, UserRound, X } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useNavigate, useRevalidator } from "react-router";
 import { api, json } from "./api";
@@ -6,20 +6,21 @@ import { PASSWORD } from "./auth";
 import type { ChangePassword } from "./bindings/ChangePassword";
 import type { KeyInfo } from "./bindings/KeyInfo";
 import type { Login } from "./bindings/Login";
-import type { ProviderPricing } from "./bindings/ProviderPricing";
 import type { UpdateProfile } from "./bindings/UpdateProfile";
 import type { User } from "./bindings/User";
 import { errorText } from "./load";
+import { ModelSettings } from "./model-settings";
 import { CHAT_WIDTH, setPrefs, shownMode, usePrefs, type Theme } from "./prefs";
 import { ACCENTS, PALETTES, type Palette, type ThemeMode } from "./themes";
 import { formatDateTime } from "./usage";
 import { useLoad, useWorkspace } from "./workspace";
 
-export type SettingsTab = "account" | "providers" | "appearance";
+export type SettingsTab = "account" | "providers" | "models" | "appearance";
 
 const TABS: { id: SettingsTab; label: string; icon: typeof UserRound }[] = [
   { id: "account", label: "Account", icon: UserRound },
   { id: "providers", label: "Providers", icon: KeyRound },
+  { id: "models", label: "Models", icon: ListChecks },
   { id: "appearance", label: "Appearance", icon: PaletteIcon },
 ];
 
@@ -91,6 +92,7 @@ export function SettingsDialog({
           <div className="settings-panel" key={tab}>
             {tab === "account" && <AccountSettings user={user} />}
             {tab === "providers" && <ProviderSettings />}
+            {tab === "models" && <ModelSettings />}
             {tab === "appearance" && <AppearanceSettings />}
           </div>
         </div>
@@ -128,12 +130,6 @@ function value(form: HTMLFormElement, name: string): string {
   return field instanceof HTMLInputElement ? field.value : "";
 }
 
-const PRICING_NOTE: { [pricing in ProviderPricing]: string } = {
-  reported: "Costs as OpenRouter reports them.",
-  estimated: "Costs are estimated from OpenRouter's price list.",
-  free: "Runs locally; calls cost nothing.",
-};
-
 /** Each provider's keys: where the one in use comes from, and a form to save or remove one. */
 function ProviderSettings() {
   const { providers, reloadProviders } = useWorkspace();
@@ -155,7 +151,6 @@ function ProviderSettings() {
       {providers.data.map((provider) => (
         <section key={provider.id}>
           <h3>{provider.label}</h3>
-          <p className="muted small">{PRICING_NOTE[provider.pricing]}</p>
           {provider.keys.length === 0 && (
             <p className="muted small">No key needed. Calls go to {provider.base_url}.</p>
           )}

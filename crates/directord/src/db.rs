@@ -254,6 +254,13 @@ const MIGRATIONS: &[&str] = &[
     // the daemon's default. The upper bound is a `u32`'s.
     "ALTER TABLE chat_sessions ADD COLUMN max_output_tokens INTEGER
         CHECK (max_output_tokens BETWEEN 1 AND 4294967295);",
+    // 13: which models an account's model picker shows (`visibility`). `rules` is the account's
+    // whole list as a JSON array, replaced as one; no row means no rules.
+    "CREATE TABLE model_visibility (
+        user_id    INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        rules      TEXT NOT NULL CHECK (json_valid(rules) AND json_type(rules) = 'array'),
+        updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    ) STRICT;",
 ];
 
 /// The schema version this build writes: the number of migrations.
@@ -813,6 +820,54 @@ mod tests {
         assert!(set(64_000).is_ok());
         assert!(set(0).is_err());
         assert!(set(4_294_967_296).is_err());
+    }
+
+    #[test]
+    fn migration_13_adds_per_account_model_visibility_that_follows_the_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("director.db");
+        let conn = Connection::open(&path).unwrap();
+        for sql in &MIGRATIONS[..12] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 12).unwrap();
+        conn.execute_batch(
+            "INSERT INTO users (id, email, name, password_hash) VALUES (1, 'a@x', 'A', 'x');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let db = Db::open(&path).unwrap();
+
+        assert_eq!(
+            query::<i64>(&db, "SELECT user_version FROM pragma_user_version"),
+            [SCHEMA_VERSION]
+        );
+        assert!(query::<i64>(&db, "SELECT user_id FROM model_visibility").is_empty());
+        let conn = db.0.lock().unwrap();
+        let save = |user: i64, rules: &str| {
+            conn.execute(
+                "INSERT INTO model_visibility (user_id, rules) VALUES (?1, ?2)",
+                rusqlite::params![user, rules],
+            )
+        };
+        assert!(save(1, "[]").is_ok());
+        // One row per account, a list and not anything else, and only for an account.
+        assert!(save(1, "[]").is_err());
+        assert!(
+            conn.execute("UPDATE model_visibility SET rules = '{}'", [])
+                .is_err()
+        );
+        assert!(
+            conn.execute("UPDATE model_visibility SET rules = 'nope'", [])
+                .is_err()
+        );
+        assert!(save(2, "[]").is_err());
+        conn.execute("DELETE FROM users", []).unwrap();
+        let left: i64 = conn
+            .query_row("SELECT count(*) FROM model_visibility", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0);
     }
 
     #[test]
