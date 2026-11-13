@@ -672,6 +672,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn two_simultaneous_signups_make_one_owner() {
+        let app = api_only();
+        let signup = |email: &'static str| {
+            send_with(
+                &app,
+                Method::POST,
+                "/api/auth/signup",
+                HOST,
+                &[],
+                Some(json!({ "name": "N", "email": email, "password": PASSWORD })),
+            )
+        };
+        let (a, b) = tokio::join!(signup("a@example.com"), signup("b@example.com"));
+        let mut statuses = [a.0, b.0];
+        statuses.sort();
+        assert_eq!(statuses, [StatusCode::CREATED, StatusCode::CONFLICT]);
+    }
+
+    #[tokio::test]
     async fn signup_rejects_invalid_fields() {
         let app = api_only();
         let good = json!({ "name": "Ada", "email": EMAIL, "password": PASSWORD });
