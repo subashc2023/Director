@@ -1,6 +1,6 @@
 # Slice: Director chat (agent loop, tool calling, chat page)
 
-Status: **in progress**. The user asked on 2026-11-12 to build this in parallel with
+Status: **built, awaiting review**. The user asked on 2026-11-12 to build this in parallel with
 `plans/openrouter-supply.md`, so it was started without a separate approval round.
 Branch: `director-chat`, off `f692570`, merged with `openrouter-supply` at the end.
 
@@ -298,6 +298,17 @@ Free model only: `DIRECTOR_MODEL=nvidia/nemotron-3.5-lightning:free`.
     Stop leaving a "not run" result and a "Stopped." notice with the next message working, and the 503
     message inline without a key. The desktop app (end-to-end step 6) was not run.
   - The default model `anthropic/claude-haiku-5.5` was never called.
+- 2026-11-13: merged with `openrouter-supply` (`97a925e`); the `expect(dead_code)` on `mod money`
+  is gone. Step 5 done:
+  - `775bf5e`: a BYOK call's cost is OpenRouter's fee plus `cost_details.upstream_inference_cost`
+    (what the provider billed the user's own key). `usage.cost` alone would have understated the
+    default model's spend, which runs on this user's Anthropic BYOK key.
+  - `7f98062`: the `get_budget` tool. It reads OpenRouter and stores its result after, outside a
+    transaction, because it only reads; `Tool` is now `Db(DbTool) | GetBudget`.
+  - Live check on the merged build, free model: one turn called `get_budget`, `create_project` and
+    `list_projects`; all 12 `get_budget` figures matched `/api/openrouter/balance` and `/key` to the
+    nanodollar; the transcript survived a restart. Stop and the no-key 503 were checked before the
+    merge only. The desktop app was not run.
 
 ### Deviations from the plan
 

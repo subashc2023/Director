@@ -3,14 +3,37 @@
 ## Today
 
 ```
- browser (LAN/Tailscale later) ─┐
- desktop app (Tauri) ───────────┼── HTTP /api ── directord ── SQLite (data/director.db)
- later: TUI, Discord, SMS, ... ─┘                    └─ serves the built web UI
+ browser (LAN/Tailscale later) ─┐                   ┌─ SQLite (data/director.db)
+ desktop app (Tauri) ───────────┼── HTTP /api ── directord ─┼─ OpenRouter: account and catalog API
+ later: TUI, Discord, SMS, ... ─┘        │          └─ OpenRouter: chat completions (the Director's model)
+                                         └─ serves the built web UI
 ```
 
-`directord` is one Rust process. Everything else is a client of its HTTP API. The skeleton has
-one feature, projects (create and list), carried through every layer: SQLite migration, API
-route, generated TypeScript type, React Router route, desktop window.
+`directord` is one Rust process. Everything else is a client of its HTTP API. It has three
+features:
+
+- **Projects.** Create and list.
+- **Supply** (`openrouter.rs`, `/supply` pages). Read-only views of OpenRouter:
+  - the credit balance;
+  - this key's spend, limit and budgets;
+  - 30-day usage by model;
+  - attached BYOK keys;
+  - the model catalog with prices;
+  - each model's providers with uptime, latency and throughput.
+
+  Every view is read live, with nothing stored. Each is its own route, so one failure doesn't
+  blank the others.
+- **The Director chat** (`chat.rs`, `chat_store.rs`, `tools.rs`, `chat_completions.rs`, `/chat`).
+  One persistent conversation with the Director, an LLM with tools:
+  - `list_projects`;
+  - `create_project`;
+  - `get_budget`, which reads Supply.
+
+  A turn runs as a background task that appends every step to `chat_entries` as it happens. The
+  UI polls for new entries.
+
+Keys come from environment variables (`OPENROUTER_API_KEY`, `OPENROUTER_MANAGEMENT_KEY`) and are
+held in a `Secret` type that never prints.
 
 ## Decisions
 
@@ -47,6 +70,35 @@ permissions because nothing uses them yet.
 *Rejected:* a Go backend and a Python agent runtime. The agent runtimes we drive (Claude Code,
 Codex) are separate CLIs we talk to over stdio, so we don't need their SDK language.
 
+**7. Money is integer nanodollars (`UsdNanos`).**
+
+- Amounts that arrive as JSON doubles are rounded once, at the edge.
+- Price strings, up to 22 decimal places, are parsed digit by digit.
+- Every value stays within ±$9M, so it is exact as a JavaScript number too.
+- A model call's cost includes what a BYOK provider billed the business's own key, not just
+  OpenRouter's fee.
+
+*Rejected:* f64, which breaks at the first subtraction, and a decimal crate, which means one more
+dependency plus a string type in the UI.
+
+**8. An agent turn is a durable log, not a request.**
+
+- **Steps.** `POST /api/chat` starts the turn and returns at once. Each model reply and tool
+  result is committed as it happens.
+- **Exactly once.** A tool that writes commits its effect and its result in one transaction, so
+  after a crash a call either finished or never ran. The next turn's repair step marks unfinished
+  calls "not run".
+- **No automatic resume.** That would spend money with nobody watching.
+- **Hard limits:**
+  - 10 model calls and 16 tool calls per reply;
+  - 8,192 output tokens and 120 s per call;
+  - a bounded history window.
+- **Untrusted output.** Model output, including tool names and arguments, is parsed into typed
+  values before anything runs.
+
+*Rejected:* a blocking request per turn. Closing the tab would cancel a turn mid-step, and turns
+outlast HTTP timeouts.
+
 ## Where the rest goes (planned, not built)
 
 Each item below becomes a module in `directord` (or its own crate once a second binary needs
@@ -68,9 +120,11 @@ it), with its tables in `db.rs` migrations and its types in `bindings/`.
   - *Local models* (Ollama, llama.cpp, vLLM) are limited by capacity rather than cost.
 
   The budget shows each kind separately rather than folding them into one dollar figure.
-- **Runtime adapters, one module each:** Claude Code over its stream-json stdio protocol, Codex
-  over `codex app-server` JSON-RPC, and plain models over OpenAI-compatible chat completions
-  (which OpenRouter, Ollama and most providers speak).
+- **Runtime adapters, one module each:**
+  - Claude Code over its stream-json stdio protocol.
+  - Codex over `codex app-server` JSON-RPC.
+  - Plain models over OpenAI-compatible chat completions, which OpenRouter, Ollama and most
+    providers speak. This one exists as `chat_completions.rs`, pointed at OpenRouter.
 - **Durable runs.** Every agent run appends its events in the same SQLite transaction as the
   state changes they cause. After a crash or reboot, the daemon resumes runs from that log
   instead of redoing paid work.

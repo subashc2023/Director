@@ -1,6 +1,6 @@
 # Slice: OpenRouter supply (read-only)
 
-Status: **approved 2026-11-12, in progress**. Branch `openrouter-supply` (from `scaffold` at bda63fd).
+Status: **approved 2026-11-12, built, awaiting review**. Branch `openrouter-supply` (from `scaffold` at bda63fd).
 
 ## Amendments since approval
 
@@ -327,3 +327,6 @@ Every step below is read-only. No request spends money.
   - Latency is already in milliseconds in OpenRouter's response, matching the field name.
   - The UI loads each Supply section through its own promise, so the page renders at once and
     each section fills in (or shows its error with Retry) independently.
+- 2026-11-13: merged into `director-chat`, whose `get_budget` tool reads balance and key status
+  through this client. Re-checked on the merged build in the browser pane: `/supply` with real
+  keys, the models filter, and a model's providers page. `docs/ARCHITECTURE.md` updated.

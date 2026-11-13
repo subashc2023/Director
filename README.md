@@ -5,9 +5,16 @@ token source the business has (API keys, OpenRouter, subscriptions such as Claud
 local models), and a single Director agent, the only one the human talks to, starts projects,
 staffs them with manager and worker agents, and keeps spending inside budget.
 
-This repository is the skeleton: the daemon, the web UI and the desktop shell, wired together
-end to end around one feature (projects). [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) has the
-decisions behind it and where the rest of the product goes.
+This repository is the start of that: the daemon, the web UI and the desktop shell, wired together
+end to end. They support three features:
+
+- **Projects.**
+- **Supply:** read-only OpenRouter balance, spend, usage, BYOK keys, prices and providers.
+- **The Director chat:** an agent loop with tools, a persisted transcript, and the cost of every
+  call.
+
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) has the decisions behind it and where the rest of the
+product goes.
 
 ## Layout
 
