@@ -348,9 +348,19 @@ impl OpenRouter {
         inference_key: Option<Secret>,
         management_key: Option<Secret>,
     ) -> Result<Self, String> {
+        Self::with_timeout(base, inference_key, management_key, TOTAL_TIMEOUT)
+    }
+
+    /// `new` with a shorter total timeout, so a test needn't wait 20 s to see one.
+    fn with_timeout(
+        base: Url,
+        inference_key: Option<Secret>,
+        management_key: Option<Secret>,
+        total_timeout: Duration,
+    ) -> Result<Self, String> {
         let http = Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(TOTAL_TIMEOUT)
+            .timeout(total_timeout)
             // A redirect could carry the key to another host.
             .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("directord/", env!("CARGO_PKG_VERSION")))
@@ -1882,6 +1892,43 @@ mod tests {
         );
         client.max_body_bytes = 11;
         assert_eq!(client.models().await.unwrap().models.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_never_answers_is_a_timeout() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base =
+            Url::parse(&format!("http://{}/api/v1", listener.local_addr().unwrap())).unwrap();
+        std::thread::spawn(move || {
+            // Accept and hold every connection open without replying.
+            let held: Vec<_> = listener.incoming().collect();
+            drop(held);
+        });
+        let client =
+            OpenRouter::with_timeout(base, None, None, Duration::from_millis(300)).unwrap();
+        let err = client.models().await.unwrap_err();
+        assert!(matches!(err, OpenRouterError::Timeout), "{err:?}");
+    }
+
+    #[test]
+    fn price_tiers_use_the_lowest_prompt_size_threshold_and_ignore_time_of_day() {
+        let pricing = |overrides: Value| {
+            token_prices(
+                serde_json::from_value(json!({"prompt": "0.000001", "completion": "0.000002",
+                                              "overrides": overrides}))
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        let tiers = json!([
+            {"min_prompt_tokens": 272000, "prompt": "0.000002"},
+            {"utc_start": 100, "utc_end": 1500, "prompt": "0.0000005"},
+            {"min_prompt_tokens": 128000, "prompt": "0.0000015"},
+        ]);
+        assert_eq!(pricing(tiers).higher_above_prompt_tokens, Some(128_000));
+        let off_peak_only = json!([{"utc_start": 100, "utc_end": 1500, "prompt": "0.0000005"}]);
+        assert_eq!(pricing(off_peak_only).higher_above_prompt_tokens, None);
+        assert_eq!(pricing(json!([])).higher_above_prompt_tokens, None);
     }
 
     #[tokio::test]
