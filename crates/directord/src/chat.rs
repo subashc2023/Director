@@ -120,28 +120,23 @@ impl From<rusqlite::Error> for SendError {
 impl IntoResponse for SendError {
     fn into_response(self) -> Response {
         let (status, message) = match self {
-            SendError::Blank => (StatusCode::BAD_REQUEST, "text must not be blank"),
+            SendError::Blank => (StatusCode::BAD_REQUEST, "text must not be blank".to_owned()),
             SendError::TooLong => (
                 StatusCode::BAD_REQUEST,
-                "text must be at most 20000 characters",
+                format!("text must be at most {MAX_USER_CHARS} characters"),
             ),
             SendError::NotConfigured => (
                 StatusCode::SERVICE_UNAVAILABLE,
-                "OPENROUTER_API_KEY is not set, so the Director can't think. Set it and restart directord.",
+                "OPENROUTER_API_KEY is not set, so the Director can't think. Set it and restart directord."
+                    .to_owned(),
             ),
             SendError::Busy => (
                 StatusCode::CONFLICT,
-                "the Director is still working on the previous message",
+                "the Director is still working on the previous message".to_owned(),
             ),
             SendError::Db(err) => return ApiError::from(err).into_response(),
         };
-        (
-            status,
-            Json(ApiErrorBody {
-                error: message.to_owned(),
-            }),
-        )
-            .into_response()
+        (status, Json(ApiErrorBody { error: message })).into_response()
     }
 }
 
@@ -321,7 +316,10 @@ async fn drive_turn(
         messages.extend(history);
         let reply = match completions.complete(&messages, &specs).await {
             Ok(reply) => reply,
-            Err(err) => return notice(db, format!("The model call failed: {err}")).await,
+            Err(err) => {
+                tracing::warn!(error = %err, "model call failed");
+                return notice(db, format!("The model call failed: {err}")).await;
+            }
         };
 
         stats.model_calls += 1;

@@ -68,10 +68,22 @@ impl Message {
                     message["tool_calls"] = tool_calls
                         .iter()
                         .map(|call| {
+                            // The model may have written something that isn't a JSON object
+                            // (the daemon answered that call with an error). Some providers
+                            // refuse a history that contains such arguments, which would wedge
+                            // the conversation, so they are echoed as `{}`. The stored call is
+                            // left as written.
+                            let arguments = match serde_json::from_str::<
+                                serde_json::Map<String, Value>,
+                            >(&call.arguments)
+                            {
+                                Ok(_) => call.arguments.as_str(),
+                                Err(_) => "{}",
+                            };
                             json!({
                                 "id": call.id,
                                 "type": "function",
-                                "function": { "name": call.name, "arguments": call.arguments },
+                                "function": { "name": call.name, "arguments": arguments },
                             })
                         })
                         .collect();
@@ -675,6 +687,27 @@ mod tests {
                 }],
             })
         );
+    }
+
+    #[test]
+    fn tool_call_arguments_that_are_not_a_json_object_are_echoed_as_an_empty_object() {
+        let echoed = |arguments: &str| {
+            Message::Assistant {
+                text: None,
+                tool_calls: vec![ToolCall {
+                    id: "c".into(),
+                    name: "n".into(),
+                    arguments: arguments.into(),
+                }],
+                reasoning_details: None,
+            }
+            .to_json()["tool_calls"][0]["function"]["arguments"]
+                .clone()
+        };
+        assert_eq!(echoed(r#"{"name":"x"}"#), r#"{"name":"x"}"#);
+        for bad in ["{", "", "[1]", "null", "\"s\""] {
+            assert_eq!(echoed(bad), "{}", "{bad:?}");
+        }
     }
 
     #[tokio::test]
