@@ -48,14 +48,18 @@ Then pick a client:
 
 Daemon settings are environment variables:
 
-| Variable            | Default                 | Meaning                                                |
-| ------------------- | ----------------------- | ------------------------------------------------------ |
-| `DIRECTOR_ADDR`     | `127.0.0.1:7777`        | Listen address. Must be loopback until auth exists.    |
-| `DIRECTOR_DATA_DIR` | `data`                  | Directory for `director.db`.                           |
-| `DIRECTOR_WEB_DIR`  | `apps/web/build/client` | Built UI to serve; when unset and absent, API only.    |
-| `RUST_LOG`          | `info`                  | Log filter, e.g. `info,tower_http=debug` for requests. |
-| `OPENROUTER_API_KEY` | unset                  | Key for the Director's model calls; without it, `/chat` can't send. |
-| `DIRECTOR_MODEL`    | `anthropic/claude-haiku-5.5` | The Director's OpenRouter model. A `:free` model costs nothing. |
+| Variable                    | Default                      | Meaning                                                                                 |
+| --------------------------- | ---------------------------- | --------------------------------------------------------------------------------------- |
+| `DIRECTOR_ADDR`             | `127.0.0.1:7777`             | Listen address. Must be loopback until auth exists.                                     |
+| `DIRECTOR_DATA_DIR`         | `data`                       | Directory for `director.db`.                                                            |
+| `DIRECTOR_WEB_DIR`          | `apps/web/build/client`      | Built UI to serve; when unset and absent, API only.                                     |
+| `RUST_LOG`                  | `info`                       | Log filter, e.g. `info,tower_http=debug` for requests.                                  |
+| `OPENROUTER_API_KEY`        | unset                        | OpenRouter inference key: the Director's model calls and the Supply page's key section. |
+| `OPENROUTER_MANAGEMENT_KEY` | unset                        | OpenRouter management key, used read-only: balance, 30-day activity, BYOK keys.         |
+| `DIRECTOR_MODEL`            | `anthropic/claude-haiku-5.5` | The Director's OpenRouter model. A `:free` model costs nothing.                         |
+
+An unset OpenRouter key makes the features that need it answer 503 and name the variable; a key
+that is set but empty stops startup. The model catalog needs no key.
 
 ## Check
 

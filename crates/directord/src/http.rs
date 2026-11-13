@@ -17,11 +17,13 @@ use ts_rs::TS;
 
 use crate::chat::{self, Chat};
 use crate::db::Db;
+use crate::openrouter::{self, OpenRouter, OpenRouterError};
 use crate::projects;
 
 /// The long-lived services the routes use. Each feature's routes get only the part they need.
 pub struct AppState {
     pub db: Db,
+    pub openrouter: Arc<OpenRouter>,
     pub chat: Arc<Chat>,
 }
 
@@ -31,6 +33,7 @@ pub fn router(state: AppState, web_dir: Option<&Path>) -> Router {
     let api = Router::new()
         .route("/health", get(health))
         .merge(projects::routes().with_state(state.db))
+        .merge(openrouter::routes().with_state(state.openrouter))
         .merge(chat::routes().with_state(state.chat))
         // Without this, unknown /api paths would fall through to the web UI's index.html.
         .fallback(|| async { ApiError::new(StatusCode::NOT_FOUND, "no such API route") });
@@ -103,6 +106,23 @@ impl From<rusqlite::Error> for ApiError {
     fn from(err: rusqlite::Error) -> Self {
         tracing::error!(error = %err, "database query failed");
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+    }
+}
+
+/// Where OpenRouter's answer goes: 503 when the key isn't set, 504 on a timeout, 404 for an
+/// unknown model, and 502 for everything else that went wrong upstream. The message is safe to
+/// show: it names the variable to fix, never a key.
+impl From<OpenRouterError> for ApiError {
+    fn from(err: OpenRouterError) -> Self {
+        let status = match err {
+            OpenRouterError::NotConfigured { .. } => StatusCode::SERVICE_UNAVAILABLE,
+            OpenRouterError::NotFound => StatusCode::NOT_FOUND,
+            OpenRouterError::Timeout => StatusCode::GATEWAY_TIMEOUT,
+            OpenRouterError::Rejected { .. }
+            | OpenRouterError::Unavailable(_)
+            | OpenRouterError::BadResponse(_) => StatusCode::BAD_GATEWAY,
+        };
+        Self::new(status, err.to_string())
     }
 }
 
@@ -195,6 +215,10 @@ mod tests {
         AppState {
             chat: Arc::new(Chat::new(db.clone(), Arc::new(completions))),
             db,
+            // No keys, and a base URL nothing listens on: tests here never reach OpenRouter.
+            openrouter: Arc::new(
+                OpenRouter::new("http://127.0.0.1:9/api/v1".parse().unwrap(), None, None).unwrap(),
+            ),
         }
     }
 
@@ -276,6 +300,55 @@ mod tests {
         }
         let (status, _) = send(&app, Method::GET, "/api/health", "localhost:7777", None).await;
         assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn an_unset_openrouter_key_is_a_503_naming_the_variable() {
+        let (status, body) = send(
+            &api_only(),
+            Method::GET,
+            "/api/openrouter/balance",
+            HOST,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap()
+                .contains("OPENROUTER_MANAGEMENT_KEY")
+        );
+    }
+
+    #[test]
+    fn openrouter_errors_map_to_distinct_statuses() {
+        let status = |err: OpenRouterError| ApiError::from(err).status;
+        assert_eq!(
+            status(OpenRouterError::NotConfigured { env_var: "K" }),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            status(OpenRouterError::Rejected {
+                env_var: "K",
+                message: "m".into()
+            }),
+            StatusCode::BAD_GATEWAY
+        );
+        assert_eq!(status(OpenRouterError::NotFound), StatusCode::NOT_FOUND);
+        assert_eq!(
+            status(OpenRouterError::Timeout),
+            StatusCode::GATEWAY_TIMEOUT
+        );
+        assert_eq!(
+            status(OpenRouterError::Unavailable("x".into())),
+            StatusCode::BAD_GATEWAY
+        );
+        assert_eq!(
+            status(OpenRouterError::BadResponse("x".into())),
+            StatusCode::BAD_GATEWAY
+        );
     }
 
     #[test]

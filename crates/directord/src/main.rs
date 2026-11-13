@@ -6,16 +6,8 @@ mod chat_completions;
 mod chat_store;
 mod db;
 mod http;
-// Copied verbatim from the shared source so the OpenRouter supply slice merges cleanly; that
-// slice uses `checked_sub`. Remove this attribute when the two merge (the compiler will say so).
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "checked_sub is used by the OpenRouter supply slice"
-    )
-)]
 mod money;
+mod openrouter;
 mod projects;
 mod secret;
 mod tools;
@@ -84,9 +76,11 @@ async fn run() -> Result<(), BoxError> {
     let chat = Arc::new(chat::Chat::new(db.clone(), Arc::new(completions)));
 
     let web_dir = web_dir()?;
+    let openrouter = Arc::new(openrouter::OpenRouter::from_env()?);
     let app = http::router(
         http::AppState {
             db,
+            openrouter,
             chat: Arc::clone(&chat),
         },
         web_dir.as_deref(),

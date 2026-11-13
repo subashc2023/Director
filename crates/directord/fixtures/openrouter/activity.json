@@ -1,0 +1,49 @@
+{
+  "data": [
+    {
+      "date": "2026-11-09",
+      "model": "openai/gpt-4.1",
+      "model_permaslug": "openai/gpt-4.1-2025-04-14",
+      "provider_name": "OpenAI",
+      "endpoint_id": "aaaaaaaa-0000-0000-0000-000000000001",
+      "usage": 0.015,
+      "byok_usage_inference": 0.012,
+      "requests": 5,
+      "byok_requests": 2,
+      "prompt_tokens": 50,
+      "completion_tokens": 125,
+      "reasoning_tokens": 25,
+      "cached_tokens": 10
+    },
+    {
+      "date": "2026-11-10 00:00:00",
+      "model": "openai/gpt-4.1",
+      "model_permaslug": "openai/gpt-4.1-2025-04-14",
+      "provider_name": "Azure",
+      "endpoint_id": "aaaaaaaa-0000-0000-0000-000000000002",
+      "usage": 0.1,
+      "byok_usage_inference": 0,
+      "requests": 3,
+      "byok_requests": 0,
+      "prompt_tokens": 1000,
+      "completion_tokens": 200,
+      "reasoning_tokens": 0,
+      "cached_tokens": 0
+    },
+    {
+      "date": "2026-11-11",
+      "model": "anthropic/claude-sonnet-4.5",
+      "model_permaslug": "anthropic/claude-4.5-sonnet-20250929",
+      "provider_name": "Anthropic",
+      "endpoint_id": "aaaaaaaa-0000-0000-0000-000000000003",
+      "usage": 2.5,
+      "byok_usage_inference": 0,
+      "requests": 40,
+      "byok_requests": 0,
+      "prompt_tokens": 300000,
+      "completion_tokens": 20000,
+      "reasoning_tokens": 5000,
+      "cached_tokens": 100000
+    }
+  ]
+}
