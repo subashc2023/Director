@@ -24,6 +24,7 @@ use ts_rs::TS;
 
 use crate::db::Db;
 use crate::http::ApiError;
+use crate::sessions;
 
 const COOKIE_NAME: &str = "director_login";
 const COOKIE_MAX_AGE_SECS: u32 = 30 * 24 * 60 * 60;
@@ -353,9 +354,9 @@ async fn sign_up(
                 (&email, &name, &password_hash),
                 user_from_row,
             )?;
-            // Chat sessions that predate accounts have no owner; a later change adopts them for
-            // this first user here, inside the same transaction, so a crash can't leave a user
-            // with half of them.
+            // The chat session that predates accounts has no owner; the first user adopts it in
+            // this same transaction, so a crash can't leave an account without it.
+            sessions::adopt_orphan_sessions(&tx, UserId(user.id))?;
             insert_login(&tx, user.id, &token_hash, user_agent.as_deref())?;
             tx.commit()?;
             Ok(Some(user))

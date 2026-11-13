@@ -1,0 +1,587 @@
+//! Chat sessions: the API types and the SQL behind them. A session is one conversation with the
+//! Director, owned by one user, with its own model and tool switches. Its transcript is the
+//! `chat_entries` rows that carry its id (`chat_store`); running turns are `chat`'s business.
+//!
+//! Every function that takes a `UserId` only sees that user's sessions: another user's session
+//! is the same as a missing one.
+
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+use crate::auth::UserId;
+use crate::chat_completions::MAX_COMPLETION_TOKENS;
+use crate::chat_store::{self, ChatEntry, HISTORY_CHAR_BUDGET};
+use crate::money::UsdNanos;
+
+/// Longest session title before the ellipsis, in characters.
+const TITLE_MAX_CHARS: usize = 80;
+
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct Session {
+    pub id: i64,
+    /// The first line of the first message, cut to 80 characters (then "…").
+    pub title: String,
+    /// A valid `openrouter::ModelId`. A change applies from the session's next model call.
+    pub model: String,
+    /// Names of tools the model isn't offered in this session. Known tools only, sorted, unique.
+    pub disabled_tools: Vec<String>,
+    /// Whether a turn is running in this session.
+    pub running: bool,
+    /// UTC, RFC 3339 with milliseconds, like every timestamp in the API.
+    pub created_at: String,
+    /// When the newest message arrived or the settings last changed.
+    pub updated_at: String,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct SessionState {
+    pub session: Session,
+    /// Entries after the requested id, oldest first (see `GET /api/sessions/:id`).
+    pub entries: Vec<ChatEntry>,
+}
+
+#[derive(Deserialize, TS)]
+#[ts(export)]
+#[serde(deny_unknown_fields)]
+pub struct NewSession {
+    /// The first message: 1 to 20,000 characters, not blank.
+    pub text: String,
+    /// Defaults to the daemon's `DIRECTOR_MODEL`.
+    pub model: Option<String>,
+    pub disabled_tools: Vec<String>,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct NewSessionReply {
+    pub session: Session,
+    /// The stored first message; its turn is running.
+    pub entry: ChatEntry,
+}
+
+/// Fields left out stay as they are.
+#[derive(Deserialize, TS)]
+#[ts(export)]
+#[serde(deny_unknown_fields)]
+pub struct SessionUpdate {
+    pub model: Option<String>,
+    pub disabled_tools: Option<Vec<String>>,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct SessionContext {
+    pub model: String,
+    /// Estimates (characters / 4) of what the next model call sends.
+    pub system_prompt_tokens: u32,
+    pub tool_tokens: u32,
+    /// The conversation inside the history window. After a model call: that call's reported
+    /// prompt + completion tokens minus the two estimates above (never below 0). Before one: an
+    /// estimate.
+    pub message_tokens: u32,
+    /// Most conversation the history window keeps (its character budget / 4).
+    pub message_budget_tokens: u32,
+    /// Output tokens each call may use (`max_completion_tokens`).
+    pub output_reserve_tokens: u32,
+    /// The newest model call's reported tokens, if it reported them.
+    pub last_call: Option<CallTokens>,
+    pub spend: SessionSpend,
+}
+
+#[derive(Debug, PartialEq, Serialize, TS)]
+#[ts(export)]
+pub struct CallTokens {
+    pub prompt_tokens: u32,
+    pub completion_tokens: u32,
+}
+
+#[derive(Debug, PartialEq, Serialize, TS)]
+#[ts(export)]
+pub struct SessionSpend {
+    /// Sum of the calls that reported a cost, BYOK charges included.
+    pub total: UsdNanos,
+    pub model_calls: u32,
+    pub unpriced_calls: u32,
+    pub prompt_tokens: u32,
+    pub completion_tokens: u32,
+}
+
+/// What a turn needs to know about its session before each model call.
+pub struct Settings {
+    pub model: String,
+    pub disabled_tools: Vec<String>,
+}
+
+const COLUMNS: &str = "id, title, model, disabled_tools, created_at, updated_at";
+
+fn session_from_row(row: &rusqlite::Row) -> rusqlite::Result<Session> {
+    let disabled_tools: String = row.get("disabled_tools")?;
+    Ok(Session {
+        id: row.get("id")?,
+        title: row.get("title")?,
+        model: row.get("model")?,
+        disabled_tools: parse_disabled_tools(&disabled_tools)?,
+        running: false,
+        created_at: row.get("created_at")?,
+        updated_at: row.get("updated_at")?,
+    })
+}
+
+/// A stored value that can't be what this build wrote: a bug or a hand-edited database.
+fn parse_disabled_tools(json: &str) -> rusqlite::Result<Vec<String>> {
+    serde_json::from_str(json).map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Text,
+            format!("chat_sessions.disabled_tools: {err}").into(),
+        )
+    })
+}
+
+fn disabled_tools_json(names: &[String]) -> String {
+    serde_json::to_string(names).expect("strings always serialize")
+}
+
+/// The title of a session that starts with `text`: its first non-blank line, trimmed, cut to
+/// 80 characters with "…" after the cut. (`text` isn't blank: the daemon refuses blank messages.)
+pub fn title_from(text: &str) -> String {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    match line.char_indices().nth(TITLE_MAX_CHARS) {
+        Some((end, _)) => format!("{}…", line[..end].trim_end()),
+        None => line.to_owned(),
+    }
+}
+
+/// Creates `user`'s session. `disabled_tools` must come from `tools::parse_disabled`. Call it in
+/// the transaction that stores the first message.
+pub fn create(
+    conn: &Connection,
+    user: UserId,
+    title: &str,
+    model: &str,
+    disabled_tools: &[String],
+) -> rusqlite::Result<Session> {
+    conn.query_row(
+        &format!(
+            "INSERT INTO chat_sessions (user_id, title, model, disabled_tools)
+             VALUES (?1, ?2, ?3, ?4) RETURNING {COLUMNS}"
+        ),
+        params![user.0, title, model, disabled_tools_json(disabled_tools)],
+        session_from_row,
+    )
+}
+
+/// `user`'s session `id`, or `None` if it doesn't exist or is someone else's.
+pub fn get(conn: &Connection, user: UserId, id: i64) -> rusqlite::Result<Option<Session>> {
+    conn.query_row(
+        &format!("SELECT {COLUMNS} FROM chat_sessions WHERE id = ?1 AND user_id = ?2"),
+        params![id, user.0],
+        session_from_row,
+    )
+    .optional()
+}
+
+/// All of `user`'s sessions, most recently updated first. Unpaginated, like projects: one
+/// person's conversations, not a feed.
+pub fn list(conn: &Connection, user: UserId) -> rusqlite::Result<Vec<Session>> {
+    conn.prepare_cached(&format!(
+        "SELECT {COLUMNS} FROM chat_sessions WHERE user_id = ?1 ORDER BY updated_at DESC, id DESC"
+    ))?
+    .query_map([user.0], session_from_row)?
+    .collect()
+}
+
+/// Changes the fields given, and `updated_at`, of `user`'s session `id`. `None` if it doesn't
+/// exist or is someone else's. `disabled_tools` must come from `tools::parse_disabled`.
+pub fn update(
+    conn: &Connection,
+    user: UserId,
+    id: i64,
+    model: Option<&str>,
+    disabled_tools: Option<&[String]>,
+) -> rusqlite::Result<Option<Session>> {
+    conn.query_row(
+        &format!(
+            "UPDATE chat_sessions
+             SET model = COALESCE(?3, model),
+                 disabled_tools = COALESCE(?4, disabled_tools),
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+             WHERE id = ?1 AND user_id = ?2 RETURNING {COLUMNS}"
+        ),
+        params![id, user.0, model, disabled_tools.map(disabled_tools_json)],
+        session_from_row,
+    )
+    .optional()
+}
+
+/// Moves a session's `updated_at` to now: a message arrived.
+pub fn touch(conn: &Connection, id: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE chat_sessions SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+         WHERE id = ?1",
+        [id],
+    )?;
+    Ok(())
+}
+
+/// The session's model and tool switches as they are now. A running turn reads them before each
+/// model call, which is how a change applies from the next call.
+pub fn settings(conn: &Connection, id: i64) -> rusqlite::Result<Settings> {
+    conn.query_row(
+        "SELECT model, disabled_tools FROM chat_sessions WHERE id = ?1",
+        [id],
+        |row| {
+            let disabled_tools: String = row.get("disabled_tools")?;
+            Ok(Settings {
+                model: row.get("model")?,
+                disabled_tools: parse_disabled_tools(&disabled_tools)?,
+            })
+        },
+    )
+}
+
+/// Gives every session that has no owner (the one made from the pre-accounts transcript) to
+/// `user`; returns how many. The first account's sign-up transaction calls it.
+pub fn adopt_orphan_sessions(conn: &Connection, user: UserId) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE chat_sessions SET user_id = ?1 WHERE user_id IS NULL",
+        [user.0],
+    )
+}
+
+/// Tokens in `chars` characters, as an estimate: four characters a token, rounded up.
+fn estimate_tokens(chars: usize) -> u32 {
+    u32::try_from(chars.div_ceil(4)).unwrap_or(u32::MAX)
+}
+
+/// The context the session's next model call would use. `system_prompt_chars` and `tool_chars`
+/// are the sizes of the system prompt and the `tools` array that call would send.
+pub fn context(
+    conn: &Connection,
+    id: i64,
+    model: String,
+    system_prompt_chars: usize,
+    tool_chars: usize,
+) -> rusqlite::Result<SessionContext> {
+    let system_prompt_tokens = estimate_tokens(system_prompt_chars);
+    let tool_tokens = estimate_tokens(tool_chars);
+    let last_call = last_call(conn, id)?;
+    let message_tokens = match &last_call {
+        Some(call) => call
+            .prompt_tokens
+            .saturating_add(call.completion_tokens)
+            .saturating_sub(system_prompt_tokens)
+            .saturating_sub(tool_tokens),
+        None => estimate_tokens(chat_store::window_chars(conn, id, HISTORY_CHAR_BUDGET)?),
+    };
+    Ok(SessionContext {
+        model,
+        system_prompt_tokens,
+        tool_tokens,
+        message_tokens,
+        message_budget_tokens: estimate_tokens(HISTORY_CHAR_BUDGET),
+        output_reserve_tokens: MAX_COMPLETION_TOKENS,
+        last_call,
+        spend: spend(conn, id)?,
+    })
+}
+
+/// The newest assistant entry that reported both token counts.
+fn last_call(conn: &Connection, id: i64) -> rusqlite::Result<Option<CallTokens>> {
+    conn.query_row(
+        "SELECT prompt_tokens, completion_tokens FROM chat_entries
+         WHERE session_id = ?1 AND kind = 'assistant'
+           AND prompt_tokens IS NOT NULL AND completion_tokens IS NOT NULL
+         ORDER BY id DESC LIMIT 1",
+        [id],
+        |row| {
+            Ok(CallTokens {
+                prompt_tokens: row.get(0)?,
+                completion_tokens: row.get(1)?,
+            })
+        },
+    )
+    .optional()
+}
+
+/// What the session's model calls reported. Each assistant entry is one call.
+fn spend(conn: &Connection, id: i64) -> rusqlite::Result<SessionSpend> {
+    let (total, calls, unpriced, prompt, completion): (i64, i64, i64, i64, i64) = conn.query_row(
+        "SELECT COALESCE(SUM(cost_nanos), 0), COUNT(*), COALESCE(SUM(cost_nanos IS NULL), 0),
+                    COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0)
+             FROM chat_entries WHERE session_id = ?1 AND kind = 'assistant'",
+        [id],
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        },
+    )?;
+    // Token and call counts past u32 are far beyond any real session; they stop at the maximum.
+    let count = |n: i64| u32::try_from(n).unwrap_or(u32::MAX);
+    Ok(SessionSpend {
+        total: UsdNanos::from_nanos(total).map_err(|err| {
+            rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Integer, err.into())
+        })?,
+        model_calls: count(calls),
+        unpriced_calls: count(unpriced),
+        prompt_tokens: count(prompt),
+        completion_tokens: count(completion),
+    })
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use crate::db::Db;
+
+    /// Inserts a user and returns its id. (The real sign-up lives in the accounts module.)
+    pub fn insert_user(conn: &Connection, email: &str) -> UserId {
+        conn.execute(
+            "INSERT INTO users (email, name, password_hash) VALUES (?1, 'Test', 'not a hash')",
+            [email],
+        )
+        .unwrap();
+        UserId(conn.last_insert_rowid())
+    }
+
+    #[test]
+    fn titles_are_the_first_line_trimmed_and_cut_on_a_character_boundary() {
+        assert_eq!(title_from("  Hello there \nsecond line"), "Hello there");
+        assert_eq!(title_from("\n\r\n  \n  Start here\r\nmore"), "Start here");
+        assert_eq!(title_from("one line"), "one line");
+        // Exactly 80 characters: kept whole. 81: cut, with an ellipsis after the 80th.
+        let exact = "é".repeat(TITLE_MAX_CHARS);
+        assert_eq!(title_from(&exact), exact);
+        assert_eq!(title_from(&format!("{exact}é")), format!("{exact}…"));
+        // Four-byte characters: the cut lands between characters, never inside one.
+        let crabs = "🦀".repeat(100);
+        assert_eq!(title_from(&crabs), format!("{}…", "🦀".repeat(80)));
+        // A space at the cut is not left dangling before the ellipsis.
+        let spaced = format!("{} tail", "a".repeat(TITLE_MAX_CHARS - 1));
+        assert_eq!(
+            title_from(&spaced),
+            format!("{}…", "a".repeat(TITLE_MAX_CHARS - 1))
+        );
+    }
+
+    #[test]
+    fn token_estimates_round_up_and_saturate() {
+        assert_eq!(estimate_tokens(0), 0);
+        assert_eq!(estimate_tokens(1), 1);
+        assert_eq!(estimate_tokens(4), 1);
+        assert_eq!(estimate_tokens(5), 2);
+        assert_eq!(estimate_tokens(usize::MAX), u32::MAX);
+    }
+
+    #[tokio::test]
+    async fn a_user_only_sees_and_changes_their_own_sessions() {
+        let db = Db::open_in_memory().unwrap();
+        db.call(|conn| {
+            let ann = insert_user(conn, "ann@example.com");
+            let bob = insert_user(conn, "bob@example.com");
+            let first = create(conn, ann, "first", "a/b", &[])?;
+            let second = create(conn, ann, "second", "a/b", &["get_budget".to_owned()])?;
+            let theirs = create(conn, bob, "bobs", "a/b", &[])?;
+            assert_eq!(second.disabled_tools, ["get_budget"]);
+            assert!(!first.running);
+
+            assert!(get(conn, ann, first.id)?.is_some());
+            assert!(get(conn, ann, theirs.id)?.is_none());
+            assert!(get(conn, ann, 999)?.is_none());
+            // Ordered by last update, newest first.
+            conn.execute(
+                "UPDATE chat_sessions SET updated_at = '2020-01-01T00:00:00.000Z' WHERE id = ?1",
+                [first.id],
+            )?;
+            conn.execute(
+                "UPDATE chat_sessions SET updated_at = '2021-01-01T00:00:00.000Z' WHERE id = ?1",
+                [second.id],
+            )?;
+            let titles: Vec<String> = list(conn, ann)?.into_iter().map(|s| s.title).collect();
+            assert_eq!(titles, ["second", "first"]);
+            touch(conn, first.id)?;
+            let titles: Vec<String> = list(conn, ann)?.into_iter().map(|s| s.title).collect();
+            assert_eq!(titles, ["first", "second"]);
+
+            // Bob can't update Ann's session.
+            assert!(update(conn, bob, first.id, Some("x/y"), None)?.is_none());
+            assert_eq!(get(conn, ann, first.id)?.unwrap().model, "a/b");
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_update_changes_only_the_fields_given_and_moves_updated_at() {
+        let db = Db::open_in_memory().unwrap();
+        db.call(|conn| {
+            let ann = insert_user(conn, "ann@example.com");
+            let session = create(conn, ann, "t", "a/b", &["get_budget".to_owned()])?;
+            let old = "2020-01-01T00:00:00.000Z";
+            conn.execute("UPDATE chat_sessions SET updated_at = ?1", [old])?;
+
+            let only_model = update(conn, ann, session.id, Some("c/d"), None)?.unwrap();
+            assert_eq!(only_model.model, "c/d");
+            assert_eq!(only_model.disabled_tools, ["get_budget"]);
+            assert!(only_model.updated_at.as_str() > old);
+            assert_eq!(only_model.created_at, session.created_at);
+
+            let only_tools = update(conn, ann, session.id, None, Some(&[]))?.unwrap();
+            assert_eq!(only_tools.model, "c/d");
+            assert!(only_tools.disabled_tools.is_empty());
+
+            let settings = settings(conn, session.id)?;
+            assert_eq!(settings.model, "c/d");
+            assert!(settings.disabled_tools.is_empty());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn adoption_gives_ownerless_sessions_to_the_user_and_leaves_owned_ones() {
+        let db = Db::open_in_memory().unwrap();
+        db.call(|conn| {
+            let ann = insert_user(conn, "ann@example.com");
+            let bob = insert_user(conn, "bob@example.com");
+            for title in ["old one", "old two"] {
+                conn.execute(
+                    "INSERT INTO chat_sessions (title, model) VALUES (?1, 'a/b')",
+                    [title],
+                )?;
+            }
+            let bobs = create(conn, bob, "bobs", "a/b", &[])?;
+
+            assert_eq!(adopt_orphan_sessions(conn, ann)?, 2);
+            let mut titles: Vec<String> = list(conn, ann)?.into_iter().map(|s| s.title).collect();
+            titles.sort();
+            assert_eq!(titles, ["old one", "old two"]);
+            assert_eq!(get(conn, bob, bobs.id)?.unwrap().title, "bobs");
+            assert_eq!(list(conn, bob)?.len(), 1);
+            // Nothing is left to adopt.
+            assert_eq!(adopt_orphan_sessions(conn, bob)?, 0);
+            assert_eq!(list(conn, ann)?.len(), 2);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    fn insert_call(
+        conn: &Connection,
+        session: i64,
+        cost: Option<i64>,
+        tokens: Option<(u32, u32)>,
+    ) -> rusqlite::Result<()> {
+        conn.execute(
+            "INSERT INTO chat_entries
+                 (session_id, kind, model, tool_calls, cost_nanos, prompt_tokens, completion_tokens)
+             VALUES (?1, 'assistant', 'm', '[]', ?2, ?3, ?4)",
+            params![session, cost, tokens.map(|t| t.0), tokens.map(|t| t.1)],
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn spend_sums_one_sessions_calls_and_counts_the_unpriced() {
+        let db = Db::open_in_memory().unwrap();
+        db.call(|conn| {
+            let ann = insert_user(conn, "ann@example.com");
+            let a = create(conn, ann, "a", "x/y", &[])?.id;
+            let b = create(conn, ann, "b", "x/y", &[])?.id;
+            insert_call(conn, a, Some(1_000), Some((100, 10)))?;
+            insert_call(conn, a, Some(250), Some((200, 20)))?;
+            insert_call(conn, a, None, None)?; // no cost, no tokens reported
+            insert_call(conn, b, Some(9_999), Some((5, 5)))?;
+            chat_store::insert_user(conn, a, "a user entry is not a call")?;
+
+            assert_eq!(
+                spend(conn, a)?,
+                SessionSpend {
+                    total: UsdNanos::from_nanos(1_250).unwrap(),
+                    model_calls: 3,
+                    unpriced_calls: 1,
+                    prompt_tokens: 300,
+                    completion_tokens: 30,
+                }
+            );
+            let empty = create(conn, ann, "c", "x/y", &[])?.id;
+            assert_eq!(
+                spend(conn, empty)?,
+                SessionSpend {
+                    total: UsdNanos::ZERO,
+                    model_calls: 0,
+                    unpriced_calls: 0,
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                }
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn context_is_estimated_before_a_call_and_reported_after_it() {
+        let db = Db::open_in_memory().unwrap();
+        db.call(|conn| {
+            let ann = insert_user(conn, "ann@example.com");
+            let id = create(conn, ann, "t", "x/y", &[])?.id;
+            // 12 characters of user text and a 6-character notice that is never sent.
+            chat_store::insert_user(conn, id, "twelve chars")?;
+            chat_store::insert_notice(conn, id, "ignore")?;
+
+            // 41 characters of system prompt is 11 tokens; 8 of tools is 2.
+            let before = context(conn, id, "x/y".into(), 41, 8)?;
+            assert_eq!(before.system_prompt_tokens, 11);
+            assert_eq!(before.tool_tokens, 2);
+            assert_eq!(before.message_tokens, 3);
+            assert_eq!(before.last_call, None);
+            assert_eq!(before.message_budget_tokens, 50_000);
+            assert_eq!(before.output_reserve_tokens, 8_192);
+            assert_eq!(before.model, "x/y");
+
+            // A reply that reported 100 + 20 tokens: messages are the total minus the estimates.
+            insert_call(conn, id, Some(5), Some((100, 20)))?;
+            let after = context(conn, id, "x/y".into(), 41, 8)?;
+            assert_eq!(
+                after.last_call,
+                Some(CallTokens {
+                    prompt_tokens: 100,
+                    completion_tokens: 20
+                })
+            );
+            assert_eq!(after.message_tokens, 120 - 11 - 2);
+            assert_eq!(after.spend.model_calls, 1);
+
+            // The newest call that reported tokens is the one used; one that didn't is skipped.
+            insert_call(conn, id, Some(5), Some((300, 40)))?;
+            insert_call(conn, id, None, None)?;
+            let newest = context(conn, id, "x/y".into(), 41, 8)?;
+            assert_eq!(newest.last_call.unwrap().prompt_tokens, 300);
+            assert_eq!(newest.spend.unpriced_calls, 1);
+
+            // Estimates larger than the reported total leave 0, not an underflow.
+            let tiny = context(conn, id, "x/y".into(), 4_000, 4_000)?;
+            assert_eq!(tiny.message_tokens, 0);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+}

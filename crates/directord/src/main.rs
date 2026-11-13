@@ -11,6 +11,7 @@ mod money;
 mod openrouter;
 mod projects;
 mod secret;
+mod sessions;
 mod tools;
 
 use std::env::{self, VarError};

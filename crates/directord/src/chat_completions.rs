@@ -184,12 +184,31 @@ impl fmt::Display for ChatError {
 
 impl std::error::Error for ChatError {}
 
-/// A chat-completions endpoint with its credentials and model. Cheap to share by reference.
+/// The `tools` array of a request: what the model is told it may call. Also what the context
+/// estimate measures, so the estimate counts what is really sent.
+pub fn tools_json(tools: &[ToolSpec]) -> Vec<Value> {
+    tools
+        .iter()
+        .map(|tool| {
+            json!({
+                "type": "function",
+                "function": {
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": tool.parameters,
+                },
+            })
+        })
+        .collect()
+}
+
+/// A chat-completions endpoint with its credentials. Each call names its model. Cheap to share
+/// by reference.
 pub struct ChatCompletions {
     http: Client,
     url: String,
     key: Option<Secret>,
-    model: String,
+    default_model: String,
 }
 
 impl ChatCompletions {
@@ -197,7 +216,7 @@ impl ChatCompletions {
     /// Without a key, `complete` fails with `NotConfigured` before touching the network.
     /// Panics if the TLS stack can't initialize, which is a broken installation, not a runtime
     /// condition.
-    pub fn new(base: Url, key: Option<Secret>, model: String) -> Self {
+    pub fn new(base: Url, key: Option<Secret>, default_model: String) -> Self {
         let http = Client::builder()
             .timeout(CALL_TIMEOUT)
             .connect_timeout(CONNECT_TIMEOUT)
@@ -210,45 +229,36 @@ impl ChatCompletions {
             http,
             url,
             key,
-            model,
+            default_model,
         }
     }
 
-    pub fn model(&self) -> &str {
-        &self.model
+    /// The model a new chat session starts on (`DIRECTOR_MODEL`).
+    pub fn default_model(&self) -> &str {
+        &self.default_model
     }
 
     pub fn has_key(&self) -> bool {
         self.key.is_some()
     }
 
-    /// Sends the conversation and returns the model's reply. One attempt, no retries: a retry
-    /// could be billed twice, and the caller decides what a failure means.
+    /// Sends the conversation to `model` and returns its reply. One attempt, no retries: a retry
+    /// could be billed twice, and the caller decides what a failure means. No `tools` field is
+    /// sent when `tools` is empty.
     pub async fn complete(
         &self,
+        model: &str,
         messages: &[Message],
         tools: &[ToolSpec],
     ) -> Result<Completion, ChatError> {
         let key = self.key.as_ref().ok_or(ChatError::NotConfigured)?;
         let mut body = json!({
-            "model": self.model,
+            "model": model,
             "messages": messages.iter().map(Message::to_json).collect::<Vec<_>>(),
             "max_completion_tokens": MAX_COMPLETION_TOKENS,
         });
         if !tools.is_empty() {
-            body["tools"] = tools
-                .iter()
-                .map(|tool| {
-                    json!({
-                        "type": "function",
-                        "function": {
-                            "name": tool.name,
-                            "description": tool.description,
-                            "parameters": tool.parameters,
-                        },
-                    })
-                })
-                .collect();
+            body["tools"] = tools_json(tools).into();
         }
 
         let mut auth =
@@ -268,7 +278,7 @@ impl ChatCompletions {
         let status = response.status();
         let bytes = read_capped(response).await?;
         if status.is_success() {
-            parse_completion(&bytes, &self.model)
+            parse_completion(&bytes, model)
         } else {
             Err(error_for_status(status.as_u16(), error_message(&bytes)))
         }
@@ -676,7 +686,10 @@ mod tests {
             description: "Lists projects.",
             parameters: json!({ "type": "object", "properties": {} }),
         }];
-        client(&fake).complete(&history, &tools).await.unwrap();
+        client(&fake)
+            .complete("vendor/model", &history, &tools)
+            .await
+            .unwrap();
 
         let seen = fake.seen();
         assert_eq!(seen[0].authorization.as_deref(), Some("Bearer sk-test"));
@@ -712,6 +725,26 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn each_call_names_its_own_model_and_the_client_only_keeps_a_default() {
+        let fake = FakeEndpoint::start(vec![
+            answer(json!({ "role": "assistant", "content": "a" })),
+            answer(json!({ "role": "assistant", "content": "b" })),
+        ])
+        .await;
+        let client = client(&fake);
+        client.complete("a/one", &user("x"), &[]).await.unwrap();
+        client.complete("b/two", &user("x"), &[]).await.unwrap();
+
+        let models: Vec<String> = fake
+            .seen()
+            .iter()
+            .map(|seen| seen.body["model"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(models, ["a/one", "b/two"]);
+        assert_eq!(client.default_model(), "vendor/model");
+    }
+
     #[test]
     fn tool_call_arguments_that_are_not_a_json_object_are_echoed_as_an_empty_object() {
         let echoed = |arguments: &str| {
@@ -739,7 +772,10 @@ mod tests {
             json!({ "role": "assistant", "content": "Hello" }),
         )])
         .await;
-        let got = client(&fake).complete(&user("hi"), &[]).await.unwrap();
+        let got = client(&fake)
+            .complete("vendor/model", &user("hi"), &[])
+            .await
+            .unwrap();
         assert_eq!(got.text.as_deref(), Some("Hello"));
         assert!(got.tool_calls.is_empty());
         assert_eq!(got.model, "vendor/model-2026");
@@ -766,7 +802,10 @@ mod tests {
             ],
         }))])
         .await;
-        let got = client(&fake).complete(&user("hi"), &[]).await.unwrap();
+        let got = client(&fake)
+            .complete("vendor/model", &user("hi"), &[])
+            .await
+            .unwrap();
         assert_eq!(got.text, None);
         assert_eq!(got.tool_calls.len(), 2);
         assert_eq!(got.tool_calls[1].name, "create_project");
@@ -793,13 +832,19 @@ mod tests {
             ),
         ])
         .await;
-        let first = client(&fake).complete(&user("x"), &[]).await.unwrap();
+        let first = client(&fake)
+            .complete("vendor/model", &user("x"), &[])
+            .await
+            .unwrap();
         // No `model` in the reply: the requested one stands in.
         assert_eq!(
             (first.cost, first.prompt_tokens, first.model.as_str()),
             (None, None, "vendor/model")
         );
-        let second = client(&fake).complete(&user("x"), &[]).await.unwrap();
+        let second = client(&fake)
+            .complete("vendor/model", &user("x"), &[])
+            .await
+            .unwrap();
         assert_eq!(second.cost, None);
     }
 
@@ -833,7 +878,13 @@ mod tests {
         let client = client(&fake);
         let mut costs = Vec::new();
         for _ in 0..3 {
-            costs.push(client.complete(&user("x"), &[]).await.unwrap().cost);
+            costs.push(
+                client
+                    .complete("vendor/model", &user("x"), &[])
+                    .await
+                    .unwrap()
+                    .cost,
+            );
         }
         assert_eq!(
             costs,
@@ -860,7 +911,12 @@ mod tests {
         let client = client(&fake);
         let mut errors = Vec::new();
         for _ in 0..6 {
-            errors.push(client.complete(&user("x"), &[]).await.unwrap_err());
+            errors.push(
+                client
+                    .complete("vendor/model", &user("x"), &[])
+                    .await
+                    .unwrap_err(),
+            );
         }
         assert_eq!(
             errors[0],
@@ -897,8 +953,10 @@ mod tests {
             json!({ "error": { "message": long } }),
         )])
         .await;
-        let ChatError::PaymentRequired(message) =
-            client(&fake).complete(&user("x"), &[]).await.unwrap_err()
+        let ChatError::PaymentRequired(message) = client(&fake)
+            .complete("vendor/model", &user("x"), &[])
+            .await
+            .unwrap_err()
         else {
             panic!("expected PaymentRequired");
         };
@@ -925,11 +983,17 @@ mod tests {
         .await;
         let client = client(&fake);
         assert_eq!(
-            client.complete(&user("x"), &[]).await.unwrap_err(),
+            client
+                .complete("vendor/model", &user("x"), &[])
+                .await
+                .unwrap_err(),
             ChatError::PaymentRequired("Out of credits".into())
         );
         assert_eq!(
-            client.complete(&user("x"), &[]).await.unwrap_err(),
+            client
+                .complete("vendor/model", &user("x"), &[])
+                .await
+                .unwrap_err(),
             ChatError::Unavailable("Provider disconnected".into())
         );
     }
@@ -952,7 +1016,10 @@ mod tests {
         .await;
         let client = client(&fake);
         for _ in 0..4 {
-            let err = client.complete(&user("x"), &[]).await.unwrap_err();
+            let err = client
+                .complete("vendor/model", &user("x"), &[])
+                .await
+                .unwrap_err();
             assert!(matches!(err, ChatError::BadResponse(_)), "{err:?}");
         }
     }
@@ -960,7 +1027,10 @@ mod tests {
     #[tokio::test]
     async fn an_oversized_body_is_a_bad_response() {
         let fake = FakeEndpoint::start(vec![Reply::raw(200, vec![b' '; MAX_BODY_BYTES + 1])]).await;
-        let err = client(&fake).complete(&user("x"), &[]).await.unwrap_err();
+        let err = client(&fake)
+            .complete("vendor/model", &user("x"), &[])
+            .await
+            .unwrap_err();
         assert!(matches!(err, ChatError::BadResponse(_)), "{err:?}");
     }
 
@@ -969,7 +1039,10 @@ mod tests {
         let fake = FakeEndpoint::start(vec![]).await;
         let client = ChatCompletions::new(fake.base.clone(), None, "m".into());
         assert_eq!(
-            client.complete(&user("x"), &[]).await.unwrap_err(),
+            client
+                .complete("vendor/model", &user("x"), &[])
+                .await
+                .unwrap_err(),
             ChatError::NotConfigured
         );
         assert!(fake.seen().is_empty());
@@ -981,7 +1054,10 @@ mod tests {
         let base = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
         drop(listener);
         let client = ChatCompletions::new(base, Some(Secret::for_test("k")), "m".into());
-        let err = client.complete(&user("x"), &[]).await.unwrap_err();
+        let err = client
+            .complete("vendor/model", &user("x"), &[])
+            .await
+            .unwrap_err();
         assert!(matches!(err, ChatError::Unavailable(_)), "{err:?}");
     }
 }

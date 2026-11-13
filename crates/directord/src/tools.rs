@@ -6,8 +6,9 @@
 //! `DbTool::run` (database tools) or a function the chat calls (tools that only read elsewhere).
 
 use rusqlite::Connection;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use ts_rs::TS;
 
 use crate::chat_completions::ToolSpec;
 use crate::money::UsdNanos;
@@ -106,6 +107,57 @@ pub fn specs() -> Vec<ToolSpec> {
             parameters: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
         },
     ]
+}
+
+/// The tools that change state when they run. Every other tool only reads.
+const WRITING_TOOLS: [&str; 1] = ["create_project"];
+
+/// What a client shows about a tool, in the order the model is offered them.
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct ToolInfo {
+    pub name: String,
+    pub description: String,
+    /// Changes state when it runs.
+    pub writes: bool,
+}
+
+pub fn infos() -> Vec<ToolInfo> {
+    specs()
+        .into_iter()
+        .map(|spec| ToolInfo {
+            name: spec.name.to_owned(),
+            description: spec.description.to_owned(),
+            writes: WRITING_TOOLS.contains(&spec.name),
+        })
+        .collect()
+}
+
+/// The tools offered to a session that has turned off `disabled`.
+pub fn enabled_specs(disabled: &[String]) -> Vec<ToolSpec> {
+    specs()
+        .into_iter()
+        .filter(|spec| !disabled.iter().any(|name| name == spec.name))
+        .collect()
+}
+
+/// A session's switch list as stored: every name must be a known tool; the result is sorted and
+/// has no duplicates. The error is a message for the client.
+pub fn parse_disabled(names: &[String]) -> Result<Vec<String>, String> {
+    let known: Vec<&str> = specs().iter().map(|spec| spec.name).collect();
+    for name in names {
+        if !known.contains(&name.as_str()) {
+            let shown: String = name.chars().take(MAX_ECHOED_NAME_CHARS).collect();
+            return Err(format!(
+                "unknown tool {shown:?}; the tools are {}",
+                known.join(", ")
+            ));
+        }
+    }
+    let mut names = names.to_vec();
+    names.sort();
+    names.dedup();
+    Ok(names)
 }
 
 impl Tool {
@@ -403,6 +455,55 @@ mod tests {
         assert!(cut.starts_with(&exact));
         assert!(cut.ends_with("[output truncated at 20000 characters]"));
         assert!(!cut.starts_with(&format!("{exact}é")));
+    }
+
+    #[test]
+    fn infos_follow_the_specs_and_only_create_project_writes() {
+        let infos = infos();
+        let names: Vec<&str> = infos.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["list_projects", "create_project", "get_budget"]);
+        let writes: Vec<bool> = infos.iter().map(|i| i.writes).collect();
+        assert_eq!(writes, [false, true, false]);
+        assert!(infos.iter().all(|i| !i.description.is_empty()));
+        // The writing list can't name a tool that doesn't exist.
+        for name in WRITING_TOOLS {
+            assert!(names.contains(&name), "{name}");
+        }
+    }
+
+    #[test]
+    fn disabled_tools_are_left_out_of_the_offer() {
+        let offered = |disabled: &[&str]| -> Vec<&'static str> {
+            let disabled: Vec<String> = disabled.iter().map(|s| (*s).to_owned()).collect();
+            enabled_specs(&disabled).iter().map(|s| s.name).collect()
+        };
+        assert_eq!(
+            offered(&[]),
+            ["list_projects", "create_project", "get_budget"]
+        );
+        assert_eq!(
+            offered(&["create_project"]),
+            ["list_projects", "get_budget"]
+        );
+        assert!(offered(&["get_budget", "list_projects", "create_project"]).is_empty());
+    }
+
+    #[test]
+    fn a_switch_list_is_validated_deduplicated_and_sorted() {
+        let names =
+            |list: &[&str]| -> Vec<String> { list.iter().map(|s| (*s).to_owned()).collect() };
+        assert_eq!(
+            parse_disabled(&names(&["get_budget", "create_project", "get_budget"])).unwrap(),
+            names(&["create_project", "get_budget"])
+        );
+        assert_eq!(parse_disabled(&[]).unwrap(), Vec::<String>::new());
+        let err = parse_disabled(&names(&["create_project", "frobnicate"])).unwrap_err();
+        assert!(
+            err.contains("frobnicate") && err.contains("get_budget"),
+            "{err}"
+        );
+        let huge = parse_disabled(&["n".repeat(10_000)]).unwrap_err();
+        assert!(huge.len() < 300);
     }
 
     #[test]

@@ -125,25 +125,33 @@ fn parse_tool_calls(json: &str) -> rusqlite::Result<Vec<ToolCall>> {
     serde_json::from_str(json).map_err(|err| corrupt("tool_calls", err))
 }
 
-pub fn insert_user(conn: &Connection, text: &str) -> rusqlite::Result<ChatEntry> {
+// Every function below works on one session's entries: `session` is a `chat_sessions.id` that
+// the caller has already checked belongs to the signed-in user.
+
+pub fn insert_user(conn: &Connection, session: i64, text: &str) -> rusqlite::Result<ChatEntry> {
     conn.query_row(
         &format!(
-            "INSERT INTO chat_entries (kind, text) VALUES ('user', ?1) RETURNING {ENTRY_COLUMNS}"
+            "INSERT INTO chat_entries (session_id, kind, text) VALUES (?1, 'user', ?2)
+             RETURNING {ENTRY_COLUMNS}"
         ),
-        [text],
+        params![session, text],
         entry_from_row,
     )
 }
 
-pub fn insert_notice(conn: &Connection, text: &str) -> rusqlite::Result<()> {
+pub fn insert_notice(conn: &Connection, session: i64, text: &str) -> rusqlite::Result<()> {
     conn.execute(
-        "INSERT INTO chat_entries (kind, text) VALUES ('notice', ?1)",
-        [text],
+        "INSERT INTO chat_entries (session_id, kind, text) VALUES (?1, 'notice', ?2)",
+        params![session, text],
     )?;
     Ok(())
 }
 
-pub fn insert_assistant(conn: &Connection, completion: &Completion) -> rusqlite::Result<()> {
+pub fn insert_assistant(
+    conn: &Connection,
+    session: i64,
+    completion: &Completion,
+) -> rusqlite::Result<()> {
     let tool_calls = serde_json::to_string(&completion.tool_calls)
         .expect("tool calls are plain strings and always serialize");
     let reasoning = completion
@@ -152,9 +160,11 @@ pub fn insert_assistant(conn: &Connection, completion: &Completion) -> rusqlite:
         .map(|details| serde_json::to_string(details).expect("JSON values always serialize"));
     conn.execute(
         "INSERT INTO chat_entries
-             (kind, text, tool_calls, reasoning_details, model, cost_nanos, prompt_tokens, completion_tokens)
-         VALUES ('assistant', ?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+             (session_id, kind, text, tool_calls, reasoning_details, model, cost_nanos,
+              prompt_tokens, completion_tokens)
+         VALUES (?1, 'assistant', ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
+            session,
             completion.text,
             tool_calls,
             reasoning,
@@ -169,51 +179,66 @@ pub fn insert_assistant(conn: &Connection, completion: &Completion) -> rusqlite:
 
 pub fn insert_tool_result(
     conn: &Connection,
+    session: i64,
     call: &ToolCall,
     outcome: &Outcome,
 ) -> rusqlite::Result<()> {
     conn.execute(
-        "INSERT INTO chat_entries (kind, text, tool_call_id, tool_name, is_error)
-         VALUES ('tool_result', ?1, ?2, ?3, ?4)",
-        params![outcome.output, call.id, call.name, outcome.is_error],
+        "INSERT INTO chat_entries (session_id, kind, text, tool_call_id, tool_name, is_error)
+         VALUES (?1, 'tool_result', ?2, ?3, ?4, ?5)",
+        params![
+            session,
+            outcome.output,
+            call.id,
+            call.name,
+            outcome.is_error
+        ],
     )?;
     Ok(())
 }
 
 /// Entries with `id > after`, oldest first, at most `PAGE_LIMIT`. Without `after`, the newest
 /// `PAGE_LIMIT`, still oldest first.
-pub fn entries(conn: &Connection, after: Option<i64>) -> rusqlite::Result<Vec<ChatEntry>> {
+pub fn entries(
+    conn: &Connection,
+    session: i64,
+    after: Option<i64>,
+) -> rusqlite::Result<Vec<ChatEntry>> {
     let limit = PAGE_LIMIT as i64;
     match after {
         Some(after) => conn
             .prepare_cached(&format!(
-                "SELECT {ENTRY_COLUMNS} FROM chat_entries WHERE id > ?1 ORDER BY id LIMIT ?2"
+                "SELECT {ENTRY_COLUMNS} FROM chat_entries
+                 WHERE session_id = ?1 AND id > ?2 ORDER BY id LIMIT ?3"
             ))?
-            .query_map(params![after, limit], entry_from_row)?
+            .query_map(params![session, after, limit], entry_from_row)?
             .collect(),
         None => conn
             .prepare_cached(&format!(
-                "SELECT * FROM (SELECT {ENTRY_COLUMNS} FROM chat_entries ORDER BY id DESC LIMIT ?1)
+                "SELECT * FROM (SELECT {ENTRY_COLUMNS} FROM chat_entries
+                                WHERE session_id = ?1 ORDER BY id DESC LIMIT ?2)
                  ORDER BY id"
             ))?
-            .query_map([limit], entry_from_row)?
+            .query_map(params![session, limit], entry_from_row)?
             .collect(),
     }
 }
 
-/// Makes the transcript valid again after a turn that didn't finish (a crash, a shutdown, a
-/// panic), and says so. Call it before storing a new user message, inside that transaction.
+/// Makes the session's transcript valid again after a turn that didn't finish (a crash, a
+/// shutdown, a panic), and says so. Call it before storing a new user message, inside that
+/// transaction.
 ///
 /// The model API requires a result for every tool call. Each turn is repaired before the next
 /// starts, so only the newest assistant entry that has tool calls can be missing results; it
 /// gets "not run" results (errors) for them. If the transcript ends in a user message or a tool
 /// result, or anything was repaired, a notice records the interruption.
-pub fn repair(conn: &Connection) -> rusqlite::Result<()> {
+pub fn repair(conn: &Connection, session: i64) -> rusqlite::Result<()> {
     let newest_with_calls: Option<(i64, String)> = conn
         .query_row(
             "SELECT id, tool_calls FROM chat_entries
-             WHERE kind = 'assistant' AND tool_calls <> '[]' ORDER BY id DESC LIMIT 1",
-            [],
+             WHERE session_id = ?1 AND kind = 'assistant' AND tool_calls <> '[]'
+             ORDER BY id DESC LIMIT 1",
+            [session],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
@@ -222,14 +247,15 @@ pub fn repair(conn: &Connection) -> rusqlite::Result<()> {
     if let Some((assistant_id, calls_json)) = newest_with_calls {
         let answered: Vec<String> = conn
             .prepare_cached(
-                "SELECT tool_call_id FROM chat_entries WHERE kind = 'tool_result' AND id > ?1",
+                "SELECT tool_call_id FROM chat_entries
+                 WHERE session_id = ?1 AND kind = 'tool_result' AND id > ?2",
             )?
-            .query_map([assistant_id], |row| row.get(0))?
+            .query_map(params![session, assistant_id], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         for call in parse_tool_calls(&calls_json)? {
             if !answered.contains(&call.id) {
                 let outcome = Outcome::error("not run: the Director stopped before this ran");
-                insert_tool_result(conn, &call, &outcome)?;
+                insert_tool_result(conn, session, &call, &outcome)?;
                 repaired = true;
             }
         }
@@ -237,8 +263,8 @@ pub fn repair(conn: &Connection) -> rusqlite::Result<()> {
 
     let newest_kind: Option<String> = conn
         .query_row(
-            "SELECT kind FROM chat_entries ORDER BY id DESC LIMIT 1",
-            [],
+            "SELECT kind FROM chat_entries WHERE session_id = ?1 ORDER BY id DESC LIMIT 1",
+            [session],
             |row| row.get(0),
         )
         .optional()?;
@@ -247,6 +273,7 @@ pub fn repair(conn: &Connection) -> rusqlite::Result<()> {
     if repaired || cut_short {
         insert_notice(
             conn,
+            session,
             "The previous turn was interrupted before it finished.",
         )?;
     }
@@ -288,38 +315,70 @@ pub fn window_start<E>(
     Ok(start)
 }
 
-/// The conversation as the model should see it, and today's UTC date for the system prompt.
-/// Notices are left out, and so are replies that said nothing and called nothing.
-pub fn history(conn: &Connection, budget: usize) -> rusqlite::Result<(String, Vec<Message>)> {
-    let date: String =
-        conn.query_row("SELECT strftime('%Y-%m-%d', 'now')", [], |row| row.get(0))?;
+/// Characters an entry adds to the request, as SQL. What the history window is measured in.
+const ENTRY_CHARS: &str = "length(COALESCE(text, '')) + length(COALESCE(tool_calls, ''))
+                           + length(COALESCE(reasoning_details, ''))";
 
-    let start = {
-        let mut sizes = conn.prepare_cached(
-            "SELECT id, kind = 'user',
-                    length(COALESCE(text, '')) + length(COALESCE(tool_calls, ''))
-                        + length(COALESCE(reasoning_details, ''))
-             FROM chat_entries WHERE kind <> 'notice' ORDER BY id DESC",
-        )?;
-        let items = sizes.query_map([], |row| {
-            Ok(WindowItem {
-                id: row.get(0)?,
-                is_user: row.get(1)?,
-                chars: usize::try_from(row.get::<_, i64>(2)?).unwrap_or(usize::MAX),
-            })
-        })?;
-        window_start(items, budget)?
+/// Today's UTC date, `YYYY-MM-DD`, for the system prompt.
+pub fn today(conn: &Connection) -> rusqlite::Result<String> {
+    conn.query_row("SELECT strftime('%Y-%m-%d', 'now')", [], |row| row.get(0))
+}
+
+/// The id of the first entry of the session's history window (see `window_start`).
+fn window_start_id(
+    conn: &Connection,
+    session: i64,
+    budget: usize,
+) -> rusqlite::Result<Option<i64>> {
+    let mut sizes = conn.prepare_cached(&format!(
+        "SELECT id, kind = 'user', {ENTRY_CHARS}
+         FROM chat_entries WHERE session_id = ?1 AND kind <> 'notice' ORDER BY id DESC"
+    ))?;
+    let items = sizes.query_map([session], |row| {
+        Ok(WindowItem {
+            id: row.get(0)?,
+            is_user: row.get(1)?,
+            chars: usize::try_from(row.get::<_, i64>(2)?).unwrap_or(usize::MAX),
+        })
+    })?;
+    window_start(items, budget)
+}
+
+/// Characters in the session's history window: what the next model call sends of the
+/// conversation, in the unit `budget` is measured in.
+pub fn window_chars(conn: &Connection, session: i64, budget: usize) -> rusqlite::Result<usize> {
+    let Some(start) = window_start_id(conn, session, budget)? else {
+        return Ok(0);
     };
-    let Some(start) = start else {
+    let chars: i64 = conn.query_row(
+        &format!(
+            "SELECT COALESCE(SUM({ENTRY_CHARS}), 0) FROM chat_entries
+             WHERE session_id = ?1 AND id >= ?2 AND kind <> 'notice'"
+        ),
+        params![session, start],
+        |row| row.get(0),
+    )?;
+    Ok(usize::try_from(chars).unwrap_or(usize::MAX))
+}
+
+/// The session's conversation as the model should see it, and today's UTC date for the system
+/// prompt. Notices are left out, and so are replies that said nothing and called nothing.
+pub fn history(
+    conn: &Connection,
+    session: i64,
+    budget: usize,
+) -> rusqlite::Result<(String, Vec<Message>)> {
+    let date = today(conn)?;
+    let Some(start) = window_start_id(conn, session, budget)? else {
         return Ok((date, Vec::new()));
     };
 
     let mut rows = conn.prepare_cached(
         "SELECT kind, text, tool_calls, reasoning_details, tool_call_id
-         FROM chat_entries WHERE id >= ?1 AND kind <> 'notice' ORDER BY id",
+         FROM chat_entries WHERE session_id = ?1 AND id >= ?2 AND kind <> 'notice' ORDER BY id",
     )?;
     let mut messages = Vec::new();
-    for message in rows.query_map([start], message_from_row)? {
+    for message in rows.query_map(params![session, start], message_from_row)? {
         messages.extend(message?);
     }
     Ok((date, messages))
@@ -435,8 +494,20 @@ mod tests {
         assert_eq!(window_start(items.into_iter(), 100), Err("disk"));
     }
 
-    fn open() -> Db {
-        Db::open_in_memory().unwrap()
+    /// The id of the session `open` creates, and the one these tests work in.
+    const S: i64 = 1;
+
+    async fn open() -> Db {
+        let db = Db::open_in_memory().unwrap();
+        db.call(|conn| {
+            conn.execute(
+                "INSERT INTO chat_sessions (title, model) VALUES ('test', 'm')",
+                [],
+            )
+        })
+        .await
+        .unwrap();
+        db
     }
 
     fn call(id: &str) -> ToolCall {
@@ -474,14 +545,14 @@ mod tests {
 
     #[tokio::test]
     async fn assistant_cost_and_tokens_round_trip_as_nanodollars() {
-        let db = open();
+        let db = open().await;
         db.call(|conn| {
-            insert_user(conn, "hi")?;
-            insert_assistant(conn, &reply(Some("hello"), vec![]))
+            insert_user(conn, S, "hi")?;
+            insert_assistant(conn, S, &reply(Some("hello"), vec![]))
         })
         .await
         .unwrap();
-        let entries = db.call(|conn| entries(conn, None)).await.unwrap();
+        let entries = db.call(|conn| entries(conn, S, None)).await.unwrap();
         let ChatEntry::Assistant {
             cost,
             prompt_tokens,
@@ -506,16 +577,16 @@ mod tests {
 
     #[tokio::test]
     async fn paging_returns_the_newest_page_then_only_what_is_after() {
-        let db = open();
+        let db = open().await;
         db.call(|conn| {
             for i in 0..PAGE_LIMIT + 5 {
-                insert_notice(conn, &format!("n{i}"))?;
+                insert_notice(conn, S, &format!("n{i}"))?;
             }
             Ok(())
         })
         .await
         .unwrap();
-        let newest = db.call(|conn| entries(conn, None)).await.unwrap();
+        let newest = db.call(|conn| entries(conn, S, None)).await.unwrap();
         assert_eq!(newest.len(), PAGE_LIMIT);
         let ChatEntry::Notice { id, text, .. } = &newest[0] else {
             panic!()
@@ -523,11 +594,11 @@ mod tests {
         assert_eq!((*id, text.as_str()), (6, "n5"));
         let last_id = PAGE_LIMIT as i64 + 5;
         let after = db
-            .call(move |conn| entries(conn, Some(last_id - 2)))
+            .call(move |conn| entries(conn, S, Some(last_id - 2)))
             .await
             .unwrap();
         assert_eq!(after.len(), 2);
-        let all_after_zero = db.call(|conn| entries(conn, Some(0))).await.unwrap();
+        let all_after_zero = db.call(|conn| entries(conn, S, Some(0))).await.unwrap();
         assert_eq!(all_after_zero.len(), PAGE_LIMIT);
         let ChatEntry::Notice { id, .. } = &all_after_zero[0] else {
             panic!()
@@ -537,18 +608,18 @@ mod tests {
 
     #[tokio::test]
     async fn history_skips_notices_and_empty_replies_and_keeps_reasoning() {
-        let db = open();
+        let db = open().await;
         db.call(|conn| {
-            insert_user(conn, "hi")?;
-            insert_notice(conn, "boo")?;
-            insert_assistant(conn, &reply(None, vec![]))?; // said nothing, called nothing
-            insert_assistant(conn, &reply(None, vec![call("c1")]))?;
-            insert_tool_result(conn, &call("c1"), &Outcome::ok("[]".into()))?;
-            insert_assistant(conn, &reply(Some("done"), vec![]))
+            insert_user(conn, S, "hi")?;
+            insert_notice(conn, S, "boo")?;
+            insert_assistant(conn, S, &reply(None, vec![]))?; // said nothing, called nothing
+            insert_assistant(conn, S, &reply(None, vec![call("c1")]))?;
+            insert_tool_result(conn, S, &call("c1"), &Outcome::ok("[]".into()))?;
+            insert_assistant(conn, S, &reply(Some("done"), vec![]))
         })
         .await
         .unwrap();
-        let (date, messages) = db.call(|conn| history(conn, 1_000_000)).await.unwrap();
+        let (date, messages) = db.call(|conn| history(conn, S, 1_000_000)).await.unwrap();
         assert_eq!(date.len(), 10);
         assert_eq!(messages.len(), 4);
         assert_eq!(messages[0], Message::User("hi".into()));
@@ -576,36 +647,36 @@ mod tests {
 
     #[tokio::test]
     async fn history_window_drops_old_turns_but_never_the_newest() {
-        let db = open();
+        let db = open().await;
         db.call(|conn| {
             for turn in 0..3 {
-                insert_user(conn, &format!("question {turn} {}", "x".repeat(50)))?;
+                insert_user(conn, S, &format!("question {turn} {}", "x".repeat(50)))?;
                 let answer = "y".repeat(50);
-                insert_assistant(conn, &reply(Some(&answer), vec![]))?;
+                insert_assistant(conn, S, &reply(Some(&answer), vec![]))?;
             }
             Ok(())
         })
         .await
         .unwrap();
         // Each turn counts about 150 characters (user 61, reply 50 + calls 2 + reasoning 38).
-        let (_, messages) = db.call(|conn| history(conn, 350)).await.unwrap();
+        let (_, messages) = db.call(|conn| history(conn, S, 350)).await.unwrap();
         assert_eq!(messages.len(), 4);
-        let (_, messages) = db.call(|conn| history(conn, 1)).await.unwrap();
+        let (_, messages) = db.call(|conn| history(conn, S, 1)).await.unwrap();
         assert_eq!(messages.len(), 2);
     }
 
     #[tokio::test]
     async fn repair_answers_dangling_tool_calls_and_says_so() {
-        let db = open();
+        let db = open().await;
         db.call(|conn| {
-            insert_user(conn, "go")?;
-            insert_assistant(conn, &reply(None, vec![call("a"), call("b"), call("c")]))?;
-            insert_tool_result(conn, &call("a"), &Outcome::ok("ok".into()))
+            insert_user(conn, S, "go")?;
+            insert_assistant(conn, S, &reply(None, vec![call("a"), call("b"), call("c")]))?;
+            insert_tool_result(conn, S, &call("a"), &Outcome::ok("ok".into()))
         })
         .await
         .unwrap();
-        db.call(|conn| repair(conn)).await.unwrap();
-        let entries = db.call(|conn| entries(conn, None)).await.unwrap();
+        db.call(|conn| repair(conn, S)).await.unwrap();
+        let entries = db.call(|conn| entries(conn, S, None)).await.unwrap();
         assert_eq!(
             kinds(&entries),
             [
@@ -632,9 +703,9 @@ mod tests {
             assert!(is_error);
         }
         // Idempotent: a repaired transcript needs nothing more.
-        db.call(|conn| repair(conn)).await.unwrap();
+        db.call(|conn| repair(conn, S)).await.unwrap();
         assert_eq!(
-            db.call(|conn| super::entries(conn, None))
+            db.call(|conn| super::entries(conn, S, None))
                 .await
                 .unwrap()
                 .len(),
@@ -644,33 +715,107 @@ mod tests {
 
     #[tokio::test]
     async fn repair_flags_a_turn_cut_off_before_any_reply_and_leaves_finished_ones_alone() {
-        let db = open();
+        let db = open().await;
         // A finished turn, ending in a notice or an answer: nothing to repair.
         db.call(|conn| {
-            insert_user(conn, "q")?;
-            insert_assistant(conn, &reply(Some("a"), vec![]))?;
-            repair(conn)?;
-            insert_user(conn, "q2")?;
-            insert_notice(conn, "stopped")?;
-            repair(conn)
+            insert_user(conn, S, "q")?;
+            insert_assistant(conn, S, &reply(Some("a"), vec![]))?;
+            repair(conn, S)?;
+            insert_user(conn, S, "q2")?;
+            insert_notice(conn, S, "stopped")?;
+            repair(conn, S)
         })
         .await
         .unwrap();
-        assert_eq!(db.call(|conn| entries(conn, None)).await.unwrap().len(), 4);
+        assert_eq!(
+            db.call(|conn| entries(conn, S, None)).await.unwrap().len(),
+            4
+        );
         // A user message nobody answered.
         db.call(|conn| {
-            insert_user(conn, "q3")?;
-            repair(conn)
+            insert_user(conn, S, "q3")?;
+            repair(conn, S)
         })
         .await
         .unwrap();
-        let entries = db.call(|conn| entries(conn, None)).await.unwrap();
+        let entries = db.call(|conn| entries(conn, S, None)).await.unwrap();
         assert_eq!(kinds(&entries)[4..], ["user", "notice"]);
     }
 
     #[tokio::test]
+    async fn sessions_never_see_each_others_entries_history_or_repairs() {
+        let db = open().await;
+        db.call(|conn| {
+            conn.execute(
+                "INSERT INTO chat_sessions (title, model) VALUES ('other', 'm')",
+                [],
+            )?;
+            insert_user(conn, S, "mine")?;
+            insert_assistant(conn, S, &reply(None, vec![call("dangling")]))?;
+            insert_user(conn, 2, "theirs")?;
+            insert_assistant(conn, 2, &reply(Some("their answer"), vec![]))
+        })
+        .await
+        .unwrap();
+
+        db.call(|conn| {
+            // Entries and paging.
+            assert_eq!(kinds(&entries(conn, S, None)?), ["user", "assistant"]);
+            assert_eq!(kinds(&entries(conn, 2, None)?), ["user", "assistant"]);
+            let all_after_zero = entries(conn, 2, Some(0))?;
+            assert!(all_after_zero.iter().all(|e| match e {
+                ChatEntry::User { text, .. } => text == "theirs",
+                ChatEntry::Assistant { text, .. } => text.as_deref() == Some("their answer"),
+                _ => false,
+            }));
+
+            // History: each window holds only its own session, even a huge budget.
+            let (_, mine) = history(conn, S, usize::MAX)?;
+            assert_eq!(mine[0], Message::User("mine".into()));
+            assert_eq!(mine.len(), 2);
+            let (_, theirs) = history(conn, 2, usize::MAX)?;
+            assert_eq!(theirs[0], Message::User("theirs".into()));
+            assert_eq!(theirs.len(), 2);
+            // The window's size counts only the session's own entries.
+            let chars = window_chars(conn, S, usize::MAX)?;
+            let theirs_chars = window_chars(conn, 2, usize::MAX)?;
+            assert!(chars > 4 && theirs_chars > "theirs".len());
+            assert_ne!(chars, theirs_chars);
+
+            // Repair answers session 1's dangling call and leaves session 2 alone.
+            repair(conn, S)?;
+            assert_eq!(
+                kinds(&entries(conn, S, None)?),
+                ["user", "assistant", "tool_result", "notice"]
+            );
+            assert_eq!(kinds(&entries(conn, 2, None)?), ["user", "assistant"]);
+
+            // A finished session needs no repair even when the newest entry anywhere is another
+            // session's unanswered message.
+            conn.execute(
+                "INSERT INTO chat_sessions (title, model) VALUES ('finished', 'm')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO chat_sessions (title, model) VALUES ('interrupted', 'm')",
+                [],
+            )?;
+            insert_user(conn, 3, "q")?;
+            insert_assistant(conn, 3, &reply(Some("a"), vec![]))?;
+            insert_user(conn, 4, "unanswered")?;
+            repair(conn, 3)?;
+            assert_eq!(kinds(&entries(conn, 3, None)?), ["user", "assistant"]);
+            repair(conn, 4)?;
+            assert_eq!(kinds(&entries(conn, 4, None)?), ["user", "notice"]);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn table_constraints_reject_rows_that_break_a_kinds_shape() {
-        let db = open();
+        let db = open().await;
         let bad = [
             // user without text
             "INSERT INTO chat_entries (kind) VALUES ('user')",
@@ -703,13 +848,28 @@ mod tests {
             "INSERT INTO chat_entries (kind, model, tool_calls) VALUES ('assistant', 'm', '[]')",
             "INSERT INTO chat_entries (kind, text, model, tool_calls, reasoning_details, cost_nanos) VALUES ('assistant', 't', 'm', '[]', '[]', 0)",
         ];
+        // Every statement above names its kind first; these put them in session 1, so that the
+        // `bad` ones are refused by the CHECK and not for lacking a session.
+        let in_session = |sql: &str| {
+            sql.replacen("(kind", "(session_id, kind", 1)
+                .replacen("VALUES (", "VALUES (1, ", 1)
+        };
         db.call(move |conn| {
             for sql in bad {
-                assert!(conn.execute(sql, []).is_err(), "accepted: {sql}");
+                let sql = in_session(sql);
+                assert!(conn.execute(&sql, []).is_err(), "accepted: {sql}");
             }
             for sql in good {
-                conn.execute(sql, [])
+                let sql = in_session(sql);
+                conn.execute(&sql, [])
                     .unwrap_or_else(|err| panic!("{sql}: {err}"));
+            }
+            // A row needs a session that exists.
+            for sql in [
+                "INSERT INTO chat_entries (kind, text) VALUES ('user', 't')",
+                "INSERT INTO chat_entries (session_id, kind, text) VALUES (2, 'user', 't')",
+            ] {
+                assert!(conn.execute(sql, []).is_err(), "accepted: {sql}");
             }
             Ok(())
         })

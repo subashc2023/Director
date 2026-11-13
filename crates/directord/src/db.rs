@@ -79,6 +79,83 @@ const MIGRATIONS: &[&str] = &[
         expires_at   TEXT NOT NULL
     ) STRICT;
     CREATE INDEX logins_by_user ON logins(user_id);",
+    // 4: chat sessions. `chat_sessions.user_id` is NULL for the session made from the transcript
+    // that predates accounts; the first account adopts it (`sessions::adopt_orphan_sessions`).
+    // `disabled_tools` is a JSON array of tool names. `chat_entries` is rebuilt (copy, drop,
+    // rename: SQLite can't add a NOT NULL column without a default) with the same columns and the
+    // same CHECK as migration 2, plus `session_id`. Nothing references `chat_entries`, so the drop
+    // is safe with foreign keys on. Existing entries become one session, "Earlier conversation",
+    // on the model of the newest assistant entry (else the daemon's old default). With no
+    // entries, no session is made.
+    "CREATE TABLE chat_sessions (
+        id             INTEGER PRIMARY KEY,
+        user_id        INTEGER REFERENCES users(id) ON DELETE CASCADE,
+        title          TEXT NOT NULL,
+        model          TEXT NOT NULL,
+        disabled_tools TEXT NOT NULL DEFAULT '[]'
+            CHECK (json_valid(disabled_tools) AND json_type(disabled_tools) = 'array'),
+        created_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        updated_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    ) STRICT;
+    CREATE INDEX chat_sessions_by_user ON chat_sessions(user_id, updated_at);
+    INSERT INTO chat_sessions (title, model, created_at, updated_at)
+        SELECT 'Earlier conversation',
+               COALESCE((SELECT model FROM chat_entries WHERE kind = 'assistant'
+                         ORDER BY id DESC LIMIT 1), 'anthropic/claude-haiku-5.5'),
+               (SELECT created_at FROM chat_entries ORDER BY id LIMIT 1),
+               (SELECT created_at FROM chat_entries ORDER BY id DESC LIMIT 1)
+        WHERE EXISTS (SELECT 1 FROM chat_entries);
+    CREATE TABLE chat_entries_new (
+        id                INTEGER PRIMARY KEY,
+        session_id        INTEGER NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE,
+        kind              TEXT NOT NULL,
+        text              TEXT,
+        tool_calls        TEXT,
+        reasoning_details TEXT,
+        tool_call_id      TEXT,
+        tool_name         TEXT,
+        is_error          INTEGER,
+        model             TEXT,
+        cost_nanos        INTEGER,
+        prompt_tokens     INTEGER,
+        completion_tokens INTEGER,
+        created_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        CHECK (CASE kind
+            WHEN 'user' THEN text IS NOT NULL
+                AND tool_calls IS NULL AND reasoning_details IS NULL AND tool_call_id IS NULL
+                AND tool_name IS NULL AND is_error IS NULL AND model IS NULL
+                AND cost_nanos IS NULL AND prompt_tokens IS NULL AND completion_tokens IS NULL
+            WHEN 'notice' THEN text IS NOT NULL
+                AND tool_calls IS NULL AND reasoning_details IS NULL AND tool_call_id IS NULL
+                AND tool_name IS NULL AND is_error IS NULL AND model IS NULL
+                AND cost_nanos IS NULL AND prompt_tokens IS NULL AND completion_tokens IS NULL
+            WHEN 'assistant' THEN model IS NOT NULL
+                AND tool_calls IS NOT NULL AND json_valid(tool_calls)
+                AND json_type(tool_calls) = 'array'
+                AND (reasoning_details IS NULL
+                     OR (json_valid(reasoning_details) AND json_type(reasoning_details) = 'array'))
+                AND tool_call_id IS NULL AND tool_name IS NULL AND is_error IS NULL
+                AND (cost_nanos IS NULL OR cost_nanos >= 0)
+                AND (prompt_tokens IS NULL OR prompt_tokens >= 0)
+                AND (completion_tokens IS NULL OR completion_tokens >= 0)
+            WHEN 'tool_result' THEN text IS NOT NULL
+                AND tool_call_id IS NOT NULL AND tool_name IS NOT NULL
+                AND is_error IS NOT NULL AND is_error IN (0, 1)
+                AND tool_calls IS NULL AND reasoning_details IS NULL AND model IS NULL
+                AND cost_nanos IS NULL AND prompt_tokens IS NULL AND completion_tokens IS NULL
+            ELSE 0
+        END)
+    ) STRICT;
+    INSERT INTO chat_entries_new
+            (id, session_id, kind, text, tool_calls, reasoning_details, tool_call_id, tool_name,
+             is_error, model, cost_nanos, prompt_tokens, completion_tokens, created_at)
+        SELECT id, (SELECT id FROM chat_sessions), kind, text, tool_calls, reasoning_details,
+               tool_call_id, tool_name, is_error, model, cost_nanos, prompt_tokens,
+               completion_tokens, created_at
+        FROM chat_entries;
+    DROP TABLE chat_entries;
+    ALTER TABLE chat_entries_new RENAME TO chat_entries;
+    CREATE INDEX chat_entries_by_session ON chat_entries(session_id, id);",
 ];
 
 /// The schema version this build writes: the number of migrations.
@@ -188,6 +265,116 @@ mod tests {
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION);
+    }
+
+    /// A database as version 3 left it, with `inserts` run against its `chat_entries`.
+    fn version_3_database(path: &Path, inserts: &[&str]) {
+        let conn = Connection::open(path).unwrap();
+        for sql in &MIGRATIONS[..3] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 3).unwrap();
+        for sql in inserts {
+            conn.execute(sql, []).unwrap();
+        }
+    }
+
+    fn query<T: rusqlite::types::FromSql>(db: &Db, sql: &str) -> Vec<T> {
+        let conn = db.0.lock().unwrap();
+        conn.prepare(sql)
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn migration_4_moves_version_3_entries_into_one_unowned_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("director.db");
+        version_3_database(
+            &path,
+            &[
+                "INSERT INTO chat_entries (id, kind, text, created_at)
+                 VALUES (3, 'user', 'first', '2026-11-01T10:00:00.000Z')",
+                "INSERT INTO chat_entries (id, kind, model, tool_calls, cost_nanos, prompt_tokens, completion_tokens, created_at)
+                 VALUES (4, 'assistant', 'vendor/older', '[]', 7, 10, 2, '2026-11-01T10:00:01.000Z')",
+                "INSERT INTO chat_entries (id, kind, text, created_at)
+                 VALUES (9, 'notice', 'boo', '2026-11-02T08:00:00.000Z')",
+                "INSERT INTO chat_entries (id, kind, model, tool_calls, text, created_at)
+                 VALUES (12, 'assistant', 'vendor/newest', '[]', 'hi', '2026-11-03T09:30:00.000Z')",
+            ],
+        );
+
+        let db = Db::open(&path).unwrap();
+
+        assert_eq!(
+            query::<String>(
+                &db,
+                "SELECT title || '|' || model || '|' || ifnull(user_id, 'none') || '|'
+                        || created_at || '|' || updated_at || '|' || disabled_tools
+                 FROM chat_sessions"
+            ),
+            [
+                "Earlier conversation|vendor/newest|none|2026-11-01T10:00:00.000Z|2026-11-03T09:30:00.000Z|[]"
+            ]
+        );
+        // Every entry, with its id and content, is in that one session.
+        assert_eq!(
+            query::<String>(
+                &db,
+                "SELECT id || ':' || kind || ':' || session_id || ':' || ifnull(text, '') || ':'
+                        || ifnull(cost_nanos, '') FROM chat_entries ORDER BY id"
+            ),
+            [
+                "3:user:1:first:",
+                "4:assistant:1::7",
+                "9:notice:1:boo:",
+                "12:assistant:1:hi:"
+            ]
+        );
+        assert_eq!(
+            query::<i64>(&db, "SELECT user_version FROM pragma_user_version"),
+            [SCHEMA_VERSION]
+        );
+        assert!(query::<String>(&db, "SELECT \"table\" FROM pragma_foreign_key_check").is_empty());
+
+        // The new table enforces the session link, and deleting a session deletes its entries.
+        let conn = db.0.lock().unwrap();
+        assert!(
+            conn.execute(
+                "INSERT INTO chat_entries (session_id, kind, text) VALUES (99, 'user', 't')",
+                []
+            )
+            .is_err()
+        );
+        conn.execute("DELETE FROM chat_sessions", []).unwrap();
+        let left: i64 = conn
+            .query_row("SELECT count(*) FROM chat_entries", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn migration_4_picks_the_default_model_without_assistant_entries_and_makes_no_session_without_entries()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let only_user = dir.path().join("a.db");
+        version_3_database(
+            &only_user,
+            &["INSERT INTO chat_entries (kind, text) VALUES ('user', 'hello')"],
+        );
+        let db = Db::open(&only_user).unwrap();
+        assert_eq!(
+            query::<String>(&db, "SELECT model FROM chat_sessions"),
+            ["anthropic/claude-haiku-5.5"]
+        );
+
+        let empty = dir.path().join("b.db");
+        version_3_database(&empty, &[]);
+        let db = Db::open(&empty).unwrap();
+        assert!(query::<i64>(&db, "SELECT id FROM chat_sessions").is_empty());
     }
 
     #[test]

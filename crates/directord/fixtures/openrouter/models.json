@@ -50,7 +50,13 @@
         "internal_reasoning": "0.0000075",
         "input_cache_read": "0.000000075",
         "input_cache_write": "0.0000000833333333333333"
-      }
+      },
+      "supported_parameters": [
+        "max_tokens",
+        "temperature",
+        "tool_choice",
+        "tools"
+      ]
     },
     {
       "id": "openai/gpt-6.1-terra-pro",
@@ -82,7 +88,10 @@
             "input_cache_write": "0.0000025"
           }
         ]
-      }
+      },
+      "supported_parameters": [
+        "tools"
+      ]
     },
     {
       "id": "baidu/ernie-5.5-flash-preview:free",
@@ -100,7 +109,11 @@
       "pricing": {
         "prompt": "0",
         "completion": "0"
-      }
+      },
+      "supported_parameters": [
+        "max_tokens",
+        "temperature"
+      ]
     },
     {
       "id": "~deepseek/deepseek-pro-latest",
@@ -119,7 +132,8 @@
         "prompt": "0.0000000999",
         "completion": "0.000008",
         "input_cache_read": "0.0000000999"
-      }
+      },
+      "supported_parameters": null
     },
     {
       "id": "tencent/hy3",

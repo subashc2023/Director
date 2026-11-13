@@ -470,6 +470,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_first_account_adopts_the_conversation_from_before_accounts() {
+        let state = test_state();
+        state
+            .db
+            .call(|conn| {
+                conn.execute(
+                    "INSERT INTO chat_sessions (user_id, title, model)
+                     VALUES (NULL, 'Earlier conversation', 'test/model')",
+                    [],
+                )
+            })
+            .await
+            .unwrap();
+        let app = router(state, None).unwrap();
+        let cookie = sign_up_as(&app, EMAIL).await;
+
+        let (status, _, body) = send_with(
+            &app,
+            Method::GET,
+            "/api/sessions",
+            HOST,
+            &[("cookie", &cookie)],
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let sessions: Vec<Value> = serde_json::from_str(&body).unwrap();
+        let titles: Vec<&str> = sessions
+            .iter()
+            .map(|s| s["title"].as_str().unwrap())
+            .collect();
+        assert_eq!(titles, ["Earlier conversation"]);
+    }
+
+    #[tokio::test]
     async fn created_projects_are_listed_in_order() {
         let app = signed_in().await;
         let (status, body) = send(&app, Method::GET, "/api/projects", HOST, None).await;
