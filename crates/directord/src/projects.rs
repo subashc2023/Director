@@ -4,7 +4,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::get;
 use axum::{Json, Router};
-use rusqlite::Row;
+use rusqlite::{Connection, Row};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -51,31 +51,34 @@ async fn create(
     State(db): State<Db>,
     Json(input): Json<NewProject>,
 ) -> Result<(StatusCode, Json<Project>), ApiError> {
-    let name = parse_name(&input.name)?;
-    let project = db
-        .call(move |conn| {
-            conn.query_row(
-                "INSERT INTO projects (name) VALUES (?1) RETURNING id, name, created_at",
-                [name],
-                project_from_row,
-            )
-        })
-        .await?;
+    let name = parse_name(&input.name).map_err(ApiError::bad_request)?;
+    let project = db.call(move |conn| insert(conn, &name)).await?;
     tracing::info!(project_id = project.id, "project created");
     Ok((StatusCode::CREATED, Json(project)))
 }
 
-fn parse_name(raw: &str) -> Result<String, ApiError> {
+/// The name a project is created with: `raw` trimmed, 1 to 200 characters. The error is the
+/// reason, ready to show to whoever supplied the name. Shared by the route and the Director's
+/// `create_project` tool.
+pub fn parse_name(raw: &str) -> Result<String, String> {
     let name = raw.trim();
     if name.is_empty() {
-        return Err(ApiError::bad_request("name must not be empty"));
+        return Err("name must not be empty".to_owned());
     }
     if name.chars().count() > NAME_MAX_CHARS {
-        return Err(ApiError::bad_request(format!(
-            "name must be at most {NAME_MAX_CHARS} characters"
-        )));
+        return Err(format!("name must be at most {NAME_MAX_CHARS} characters"));
     }
     Ok(name.to_owned())
+}
+
+/// Inserts a project named `name`, which must come from `parse_name`. Takes a connection, so a
+/// caller can run it inside its own transaction.
+pub fn insert(conn: &Connection, name: &str) -> rusqlite::Result<Project> {
+    conn.query_row(
+        "INSERT INTO projects (name) VALUES (?1) RETURNING id, name, created_at",
+        [name],
+        project_from_row,
+    )
 }
 
 fn project_from_row(row: &Row) -> rusqlite::Result<Project> {
