@@ -156,10 +156,34 @@ Checked live without spending, on a QA daemon (port 7787, database copy):
   then the streamed copy gave way to the stored reply. The thinking picker for Gemma offers
   Default and Off.
 
-Not checked live: Anthropic and OpenAI streams (each needs a paid call), Claude's streamed
-`reasoning_details` replayed across a tool call on OpenRouter (Claude now thinks by default
-there; paid), and Ollama (not running). Anthropic's workspace header was checked on the free
-model list.
+Paid check, approved by the user (2026-11-13, "about a cent"): 8 calls, $0.0018 in all, on the
+QA daemon.
+- Each route ran one tool turn with only the calculator offered. Each first message was about
+  1,900 tokens, over Haiku 5.5's 512-token cache minimum.
+- Every route called `calculate`, got 10292 (the right sum), and answered from it. The answer's
+  streamed text equals the stored reply on every route.
+  - **Claude Haiku 5.5 on OpenRouter**, thinking at Default ($0.00059).
+    - Call 1 thought: 228 characters stored, 1,774 characters of `reasoning_details` kept.
+    - Call 2 was accepted with those details replayed.
+    - Caching works: call 1 wrote 1,918 tokens to the cache, and call 2 read 1,918.
+  - **Claude Haiku 5.5 on Anthropic's API**, with the workspace header ($0.00057).
+    - The thinking block (no text, signature only) was replayed across the tool call and
+      accepted.
+    - Caching works: call 1 wrote 1,918 tokens to the cache, and call 2 read 1,918.
+  - **gpt-6-luna on OpenAI at high** ($0.00026). No reasoning summary this time. Caching works:
+    call 1 wrote 1,056 tokens to the cache, and call 2 read 1,056.
+- One call each with no tools, on a question that needs thought:
+  - Claude on OpenRouter streamed 370 characters of thinking, equal to what was stored, in 5
+    `/live` updates ($0.00028).
+  - gpt-6-luna streamed a 441-character summary, equal to what was stored, in 44 updates
+    ($0.00013).
+  - Both answered 400 and 200003, which is correct.
+- Finding: OpenRouter sends Claude's thinking in one or two bursts, not a steady stream. In the
+  tool turn, call 1's thinking and tool call came in one burst and the next call started within
+  the 40 ms batch, so `/live` went straight from call 1 (empty) to call 2. The stored entry shows
+  that thinking as soon as it is stored. Nothing is lost, it just isn't shown live.
+
+Not checked live: Ollama (not running).
 
 ## Parity: what each provider offers that isn't used yet
 
@@ -190,6 +214,6 @@ Left, roughly by value:
 ## Risks and rollback
 
 - Streams parse differently from JSON in small ways (e.g. Ollama's usage chunk). Unit tests use
-  the documented shapes; live checks are free on Ollama and OpenRouter's free models, while
-  Anthropic and OpenAI need a paid call (not done without approval).
+  the documented shapes. OpenRouter, Anthropic and OpenAI streams were checked live (see
+  Results); Ollama's wasn't.
 - Revert the streaming commits to go back to whole replies; nothing is stored differently.
