@@ -1,11 +1,14 @@
 //! Chat sessions: the API types and the SQL behind them. A session is one conversation with the
-//! Director, owned by one user, with its own model and tool switches. Its transcript is the
+//! Director, owned by one user, with its own model and tool settings. Its transcript is the
 //! `chat_entries` rows that carry its id (`chat_store`); running turns are `chat`'s business.
 //!
 //! Every function that takes a `UserId` only sees that user's sessions: another user's session
 //! is the same as a missing one.
 
+use std::collections::BTreeMap;
+
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -13,6 +16,7 @@ use crate::auth::UserId;
 use crate::chat_completions::MAX_COMPLETION_TOKENS;
 use crate::chat_store::{self, ChatEntry, HISTORY_CHAR_BUDGET};
 use crate::money::UsdNanos;
+use crate::tools::{Policy, ToolSettings};
 
 /// Longest session title before the ellipsis, in characters.
 const TITLE_MAX_CHARS: usize = 80;
@@ -25,8 +29,15 @@ pub struct Session {
     pub title: String,
     /// A valid `openrouter::ModelId`. A change applies from the session's next model call.
     pub model: String,
-    /// Names of tools the model isn't offered in this session. Known tools only, sorted, unique.
-    pub disabled_tools: Vec<String>,
+    /// Ids of the toolsets the model isn't offered in this session. Known toolsets only, sorted,
+    /// unique.
+    pub hidden_toolsets: Vec<String>,
+    /// What each tool does when the model calls it: every known tool, unset ones as allow.
+    pub tool_policies: BTreeMap<String, Policy>,
+    /// The id of the tool call a stopped turn waits on for the user's allow or deny. While it is
+    /// set, send `POST /api/sessions/:id/decision`. It is set when the turn ends, so a client
+    /// that sees `running: false` also sees it.
+    pub awaiting_approval: Option<String>,
     /// Whether a turn is running in this session.
     pub running: bool,
     /// UTC, RFC 3339 with milliseconds, like every timestamp in the API.
@@ -51,7 +62,10 @@ pub struct NewSession {
     pub text: String,
     /// Defaults to the daemon's `DIRECTOR_MODEL`.
     pub model: Option<String>,
-    pub disabled_tools: Vec<String>,
+    /// Toolsets to hide from the model; known ids only.
+    pub hidden_toolsets: Vec<String>,
+    /// The policies to set; tools left out are allowed. Known tools only.
+    pub tool_policies: BTreeMap<String, Policy>,
 }
 
 /// What a new session starts with when `NewSession` leaves a field out.
@@ -76,7 +90,10 @@ pub struct NewSessionReply {
 #[serde(deny_unknown_fields)]
 pub struct SessionUpdate {
     pub model: Option<String>,
-    pub disabled_tools: Option<Vec<String>>,
+    /// Replaces the list of hidden toolsets.
+    pub hidden_toolsets: Option<Vec<String>>,
+    /// Merged into the session's policies: tools left out keep theirs.
+    pub tool_policies: Option<BTreeMap<String, Policy>>,
 }
 
 #[derive(Debug, Serialize, TS)]
@@ -150,37 +167,68 @@ pub struct SessionSpend {
 /// What a turn needs to know about its session before each model call.
 pub struct Settings {
     pub model: String,
-    pub disabled_tools: Vec<String>,
+    pub tools: ToolSettings,
 }
 
-const COLUMNS: &str = "id, title, model, disabled_tools, created_at, updated_at";
+const COLUMNS: &str =
+    "id, title, model, hidden_toolsets, tool_policies, awaiting_call_id, created_at, updated_at";
 
 fn session_from_row(row: &rusqlite::Row) -> rusqlite::Result<Session> {
-    let disabled_tools: String = row.get("disabled_tools")?;
+    let tools = tool_settings_from_row(row)?;
     Ok(Session {
         id: row.get("id")?,
         title: row.get("title")?,
         model: row.get("model")?,
-        disabled_tools: parse_disabled_tools(&disabled_tools)?,
+        tool_policies: tools.all_policies(),
+        hidden_toolsets: tools.hidden_toolsets,
+        awaiting_approval: row.get("awaiting_call_id")?,
         running: false,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
     })
 }
 
+fn tool_settings_from_row(row: &rusqlite::Row) -> rusqlite::Result<ToolSettings> {
+    let hidden: String = row.get("hidden_toolsets")?;
+    let policies: String = row.get("tool_policies")?;
+    Ok(ToolSettings {
+        hidden_toolsets: parse_json("hidden_toolsets", &hidden)?,
+        tool_policies: parse_json("tool_policies", &policies)?,
+    })
+}
+
 /// A stored value that can't be what this build wrote: a bug or a hand-edited database.
-fn parse_disabled_tools(json: &str) -> rusqlite::Result<Vec<String>> {
+fn parse_json<T: DeserializeOwned>(column: &str, json: &str) -> rusqlite::Result<T> {
     serde_json::from_str(json).map_err(|err| {
         rusqlite::Error::FromSqlConversionFailure(
             0,
             rusqlite::types::Type::Text,
-            format!("chat_sessions.disabled_tools: {err}").into(),
+            format!("chat_sessions.{column}: {err}").into(),
         )
     })
 }
 
-fn disabled_tools_json(names: &[String]) -> String {
-    serde_json::to_string(names).expect("strings always serialize")
+fn hidden_json(ids: &[String]) -> String {
+    serde_json::to_string(ids).expect("strings always serialize")
+}
+
+/// The policies as stored: only the ones that aren't allow.
+fn policies_json(policies: &BTreeMap<String, Policy>) -> String {
+    let set: BTreeMap<&String, Policy> = policies
+        .iter()
+        .filter(|(_, policy)| **policy != Policy::Allow)
+        .map(|(name, policy)| (name, *policy))
+        .collect();
+    serde_json::to_string(&set).expect("strings always serialize")
+}
+
+/// `policies` as a JSON merge patch (RFC 7396) for the stored object: allow removes the entry.
+fn policies_patch(policies: &BTreeMap<String, Policy>) -> String {
+    let patch: BTreeMap<&String, Option<Policy>> = policies
+        .iter()
+        .map(|(name, policy)| (name, (*policy != Policy::Allow).then_some(*policy)))
+        .collect();
+    serde_json::to_string(&patch).expect("strings always serialize")
 }
 
 /// The title of a session that starts with `text`: its first non-blank line, trimmed, cut to
@@ -197,21 +245,27 @@ pub fn title_from(text: &str) -> String {
     }
 }
 
-/// Creates `user`'s session. `disabled_tools` must come from `tools::parse_disabled`. Call it in
-/// the transaction that stores the first message.
+/// Creates `user`'s session. `tools` must come from `tools::parse_hidden` and
+/// `tools::check_policies`. Call it in the transaction that stores the first message.
 pub fn create(
     conn: &Connection,
     user: UserId,
     title: &str,
     model: &str,
-    disabled_tools: &[String],
+    tools: &ToolSettings,
 ) -> rusqlite::Result<Session> {
     conn.query_row(
         &format!(
-            "INSERT INTO chat_sessions (user_id, title, model, disabled_tools)
-             VALUES (?1, ?2, ?3, ?4) RETURNING {COLUMNS}"
+            "INSERT INTO chat_sessions (user_id, title, model, hidden_toolsets, tool_policies)
+             VALUES (?1, ?2, ?3, ?4, ?5) RETURNING {COLUMNS}"
         ),
-        params![user.0, title, model, disabled_tools_json(disabled_tools)],
+        params![
+            user.0,
+            title,
+            model,
+            hidden_json(&tools.hidden_toolsets),
+            policies_json(&tools.tool_policies)
+        ],
         session_from_row,
     )
 }
@@ -237,26 +291,56 @@ pub fn list(conn: &Connection, user: UserId) -> rusqlite::Result<Vec<Session>> {
 }
 
 /// Changes the fields given, and `updated_at`, of `user`'s session `id`. `None` if it doesn't
-/// exist or is someone else's. `disabled_tools` must come from `tools::parse_disabled`.
+/// exist or is someone else's. `hidden_toolsets` replaces the stored list and `tool_policies` is
+/// merged into the stored policies; they must come from `tools::parse_hidden` and
+/// `tools::check_policies`.
 pub fn update(
     conn: &Connection,
     user: UserId,
     id: i64,
     model: Option<&str>,
-    disabled_tools: Option<&[String]>,
+    hidden_toolsets: Option<&[String]>,
+    tool_policies: Option<&BTreeMap<String, Policy>>,
 ) -> rusqlite::Result<Option<Session>> {
     conn.query_row(
         &format!(
             "UPDATE chat_sessions
              SET model = COALESCE(?3, model),
-                 disabled_tools = COALESCE(?4, disabled_tools),
+                 hidden_toolsets = COALESCE(?4, hidden_toolsets),
+                 tool_policies = CASE WHEN ?5 IS NULL THEN tool_policies
+                                      ELSE json_patch(tool_policies, ?5) END,
                  updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
              WHERE id = ?1 AND user_id = ?2 RETURNING {COLUMNS}"
         ),
-        params![id, user.0, model, disabled_tools.map(disabled_tools_json)],
+        params![
+            id,
+            user.0,
+            model,
+            hidden_toolsets.map(hidden_json),
+            tool_policies.map(policies_patch)
+        ],
         session_from_row,
     )
     .optional()
+}
+
+/// Records that the session's stopped turn waits for the user to decide on call `call_id`.
+pub fn set_awaiting(conn: &Connection, id: i64, call_id: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE chat_sessions SET awaiting_call_id = ?2 WHERE id = ?1",
+        params![id, call_id],
+    )?;
+    Ok(())
+}
+
+/// Clears the wait if the session is waiting on `call_id`; whether it was.
+pub fn clear_awaiting(conn: &Connection, id: i64, call_id: &str) -> rusqlite::Result<bool> {
+    let changed = conn.execute(
+        "UPDATE chat_sessions SET awaiting_call_id = NULL
+         WHERE id = ?1 AND awaiting_call_id = ?2",
+        params![id, call_id],
+    )?;
+    Ok(changed > 0)
 }
 
 /// Moves a session's `updated_at` to now: a message arrived.
@@ -273,13 +357,12 @@ pub fn touch(conn: &Connection, id: i64) -> rusqlite::Result<()> {
 /// model call, which is how a change applies from the next call.
 pub fn settings(conn: &Connection, id: i64) -> rusqlite::Result<Settings> {
     conn.query_row(
-        "SELECT model, disabled_tools FROM chat_sessions WHERE id = ?1",
+        "SELECT model, hidden_toolsets, tool_policies FROM chat_sessions WHERE id = ?1",
         [id],
         |row| {
-            let disabled_tools: String = row.get("disabled_tools")?;
             Ok(Settings {
                 model: row.get("model")?,
-                disabled_tools: parse_disabled_tools(&disabled_tools)?,
+                tools: tool_settings_from_row(row)?,
             })
         },
     )
@@ -435,6 +518,112 @@ pub mod tests {
         UserId(conn.last_insert_rowid())
     }
 
+    fn hide_usage() -> ToolSettings {
+        ToolSettings {
+            hidden_toolsets: vec!["usage".to_owned()],
+            tool_policies: BTreeMap::new(),
+        }
+    }
+
+    fn policies(list: &[(&str, Policy)]) -> BTreeMap<String, Policy> {
+        list.iter()
+            .map(|(name, p)| ((*name).to_owned(), *p))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn policies_are_stored_without_allow_merged_on_update_and_shown_for_every_tool() {
+        let db = Db::open_in_memory().unwrap();
+        db.call(|conn| {
+            let ann = insert_user(conn, "ann@example.com");
+            let tools = ToolSettings {
+                hidden_toolsets: vec![],
+                tool_policies: policies(&[
+                    ("create_project", Policy::Ask),
+                    ("get_budget", Policy::Allow),
+                ]),
+            };
+            let session = create(conn, ann, "t", "a/b", &tools)?;
+            let stored = |conn: &Connection| -> rusqlite::Result<String> {
+                conn.query_row("SELECT tool_policies FROM chat_sessions", [], |r| r.get(0))
+            };
+            // An allow entry isn't stored, but every tool shows up in the session.
+            assert_eq!(stored(conn)?, r#"{"create_project":"ask"}"#);
+            assert_eq!(
+                session.tool_policies,
+                policies(&[
+                    ("list_projects", Policy::Allow),
+                    ("create_project", Policy::Ask),
+                    ("get_budget", Policy::Allow),
+                ])
+            );
+
+            // A merge changes the tools it names and leaves the others; allow removes an entry.
+            let merged = update(
+                conn,
+                ann,
+                session.id,
+                None,
+                None,
+                Some(&policies(&[
+                    ("get_budget", Policy::Deny),
+                    ("create_project", Policy::Allow),
+                ])),
+            )?
+            .unwrap();
+            assert_eq!(stored(conn)?, r#"{"get_budget":"deny"}"#);
+            assert_eq!(merged.tool_policies["get_budget"], Policy::Deny);
+            assert_eq!(merged.tool_policies["create_project"], Policy::Allow);
+            let also = update(
+                conn,
+                ann,
+                session.id,
+                None,
+                None,
+                Some(&policies(&[("list_projects", Policy::Ask)])),
+            )?
+            .unwrap();
+            assert_eq!(
+                also.tool_policies["get_budget"],
+                Policy::Deny,
+                "still denied"
+            );
+            assert_eq!(also.tool_policies["list_projects"], Policy::Ask);
+            // An empty merge and a missing one change nothing.
+            update(conn, ann, session.id, None, None, Some(&BTreeMap::new()))?;
+            update(conn, ann, session.id, Some("c/d"), None, None)?;
+            assert_eq!(settings(conn, session.id)?.tools.tool_policies.len(), 2);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_awaited_call_is_set_and_cleared_only_for_that_call() {
+        let db = Db::open_in_memory().unwrap();
+        db.call(|conn| {
+            let ann = insert_user(conn, "ann@example.com");
+            let id = create(conn, ann, "t", "a/b", &Default::default())?.id;
+            set_awaiting(conn, id, "call-1")?;
+            assert_eq!(
+                get(conn, ann, id)?.unwrap().awaiting_approval.as_deref(),
+                Some("call-1")
+            );
+            assert!(!clear_awaiting(conn, id, "call-2")?);
+            assert_eq!(
+                get(conn, ann, id)?.unwrap().awaiting_approval.as_deref(),
+                Some("call-1")
+            );
+            assert!(clear_awaiting(conn, id, "call-1")?);
+            assert!(!clear_awaiting(conn, id, "call-1")?);
+            assert_eq!(get(conn, ann, id)?.unwrap().awaiting_approval, None);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
     #[test]
     fn titles_are_the_first_line_trimmed_and_cut_on_a_character_boundary() {
         assert_eq!(title_from("  Hello there \nsecond line"), "Hello there");
@@ -470,11 +659,12 @@ pub mod tests {
         db.call(|conn| {
             let ann = insert_user(conn, "ann@example.com");
             let bob = insert_user(conn, "bob@example.com");
-            let first = create(conn, ann, "first", "a/b", &[])?;
-            let second = create(conn, ann, "second", "a/b", &["get_budget".to_owned()])?;
-            let theirs = create(conn, bob, "bobs", "a/b", &[])?;
-            assert_eq!(second.disabled_tools, ["get_budget"]);
+            let first = create(conn, ann, "first", "a/b", &Default::default())?;
+            let second = create(conn, ann, "second", "a/b", &hide_usage())?;
+            let theirs = create(conn, bob, "bobs", "a/b", &Default::default())?;
+            assert_eq!(second.hidden_toolsets, ["usage"]);
             assert!(!first.running);
+            assert_eq!(first.awaiting_approval, None);
 
             assert!(get(conn, ann, first.id)?.is_some());
             assert!(get(conn, ann, theirs.id)?.is_none());
@@ -495,7 +685,7 @@ pub mod tests {
             assert_eq!(titles, ["first", "second"]);
 
             // Bob can't update Ann's session.
-            assert!(update(conn, bob, first.id, Some("x/y"), None)?.is_none());
+            assert!(update(conn, bob, first.id, Some("x/y"), None, None)?.is_none());
             assert_eq!(get(conn, ann, first.id)?.unwrap().model, "a/b");
             Ok(())
         })
@@ -508,23 +698,23 @@ pub mod tests {
         let db = Db::open_in_memory().unwrap();
         db.call(|conn| {
             let ann = insert_user(conn, "ann@example.com");
-            let session = create(conn, ann, "t", "a/b", &["get_budget".to_owned()])?;
+            let session = create(conn, ann, "t", "a/b", &hide_usage())?;
             let old = "2020-01-01T00:00:00.000Z";
             conn.execute("UPDATE chat_sessions SET updated_at = ?1", [old])?;
 
-            let only_model = update(conn, ann, session.id, Some("c/d"), None)?.unwrap();
+            let only_model = update(conn, ann, session.id, Some("c/d"), None, None)?.unwrap();
             assert_eq!(only_model.model, "c/d");
-            assert_eq!(only_model.disabled_tools, ["get_budget"]);
+            assert_eq!(only_model.hidden_toolsets, ["usage"]);
             assert!(only_model.updated_at.as_str() > old);
             assert_eq!(only_model.created_at, session.created_at);
 
-            let only_tools = update(conn, ann, session.id, None, Some(&[]))?.unwrap();
-            assert_eq!(only_tools.model, "c/d");
-            assert!(only_tools.disabled_tools.is_empty());
+            let only_hidden = update(conn, ann, session.id, None, Some(&[]), None)?.unwrap();
+            assert_eq!(only_hidden.model, "c/d");
+            assert!(only_hidden.hidden_toolsets.is_empty());
 
             let settings = settings(conn, session.id)?;
             assert_eq!(settings.model, "c/d");
-            assert!(settings.disabled_tools.is_empty());
+            assert_eq!(settings.tools, ToolSettings::default());
             Ok(())
         })
         .await
@@ -543,7 +733,7 @@ pub mod tests {
                     [title],
                 )?;
             }
-            let bobs = create(conn, bob, "bobs", "a/b", &[])?;
+            let bobs = create(conn, bob, "bobs", "a/b", &Default::default())?;
 
             assert_eq!(adopt_orphan_sessions(conn, ann)?, 2);
             let mut titles: Vec<String> = list(conn, ann)?.into_iter().map(|s| s.title).collect();
@@ -580,8 +770,8 @@ pub mod tests {
         let db = Db::open_in_memory().unwrap();
         db.call(|conn| {
             let ann = insert_user(conn, "ann@example.com");
-            let a = create(conn, ann, "a", "x/y", &[])?.id;
-            let b = create(conn, ann, "b", "x/y", &[])?.id;
+            let a = create(conn, ann, "a", "x/y", &Default::default())?.id;
+            let b = create(conn, ann, "b", "x/y", &Default::default())?.id;
             insert_call(conn, a, Some(1_000), Some((100, 10)))?;
             insert_call(conn, a, Some(250), Some((200, 20)))?;
             insert_call(conn, a, None, None)?; // no cost, no tokens reported
@@ -599,7 +789,7 @@ pub mod tests {
                     cached_tokens: 0,
                 }
             );
-            let empty = create(conn, ann, "c", "x/y", &[])?.id;
+            let empty = create(conn, ann, "c", "x/y", &Default::default())?.id;
             assert_eq!(
                 spend(conn, empty)?,
                 SessionSpend {
@@ -622,7 +812,7 @@ pub mod tests {
         let db = Db::open_in_memory().unwrap();
         db.call(|conn| {
             let ann = insert_user(conn, "ann@example.com");
-            let a = create(conn, ann, "a", "x/y", &[])?.id;
+            let a = create(conn, ann, "a", "x/y", &Default::default())?.id;
             insert_call(conn, a, None, None)?;
             insert_call(conn, a, None, None)?;
             insert_call(conn, a, None, None)?;
@@ -642,8 +832,8 @@ pub mod tests {
         let db = Db::open_in_memory().unwrap();
         db.call(|conn| {
             let ann = insert_user(conn, "ann@example.com");
-            let a = create(conn, ann, "a", "x/y", &[])?.id;
-            let b = create(conn, ann, "b", "x/y", &[])?.id;
+            let a = create(conn, ann, "a", "x/y", &Default::default())?.id;
+            let b = create(conn, ann, "b", "x/y", &Default::default())?.id;
             let total = MAX_LISTED_CALLS + 5;
             for _ in 0..total {
                 insert_call(conn, a, Some(1), Some((1, 1)))?;
@@ -671,7 +861,7 @@ pub mod tests {
         let db = Db::open_in_memory().unwrap();
         db.call(|conn| {
             let ann = insert_user(conn, "ann@example.com");
-            let id = create(conn, ann, "t", "x/y", &[])?.id;
+            let id = create(conn, ann, "t", "x/y", &Default::default())?.id;
             // 12 characters of user text and a 6-character notice that is never sent.
             chat_store::insert_user(conn, id, "twelve chars")?;
             chat_store::insert_notice(conn, id, "ignore")?;

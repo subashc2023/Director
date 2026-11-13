@@ -179,6 +179,30 @@ const MIGRATIONS: &[&str] = &[
         sealed     BLOB NOT NULL,
         updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
     ) STRICT;",
+    // 7: `disabled_tools` becomes the migration-6 tool settings, then goes. A toolset whose tools
+    // are all disabled is hidden; every other disabled tool is denied (still offered, but each
+    // call gets an error). The toolsets are the ones of this build: projects (list_projects,
+    // create_project) and usage (get_budget). The drop works because the column's only CHECK is
+    // the one on the column itself.
+    "UPDATE chat_sessions SET hidden_toolsets = json_insert(hidden_toolsets, '$[#]', 'projects')
+        WHERE EXISTS (SELECT 1 FROM json_each(chat_sessions.disabled_tools) AS d
+                      WHERE d.value = 'list_projects')
+          AND EXISTS (SELECT 1 FROM json_each(chat_sessions.disabled_tools) AS d
+                      WHERE d.value = 'create_project');
+    UPDATE chat_sessions SET hidden_toolsets = json_insert(hidden_toolsets, '$[#]', 'usage')
+        WHERE EXISTS (SELECT 1 FROM json_each(chat_sessions.disabled_tools) AS d
+                      WHERE d.value = 'get_budget');
+    UPDATE chat_sessions SET tool_policies = (
+        SELECT json_group_object(d.value, 'deny')
+        FROM json_each(chat_sessions.disabled_tools) AS d
+        WHERE NOT (d.value IN ('list_projects', 'create_project')
+                   AND EXISTS (SELECT 1 FROM json_each(chat_sessions.hidden_toolsets) AS h
+                               WHERE h.value = 'projects'))
+          AND NOT (d.value = 'get_budget'
+                   AND EXISTS (SELECT 1 FROM json_each(chat_sessions.hidden_toolsets) AS h
+                               WHERE h.value = 'usage'))
+    );
+    ALTER TABLE chat_sessions DROP COLUMN disabled_tools;",
 ];
 
 /// The schema version this build writes: the number of migrations.
@@ -336,7 +360,7 @@ mod tests {
             query::<String>(
                 &db,
                 "SELECT title || '|' || model || '|' || ifnull(user_id, 'none') || '|'
-                        || created_at || '|' || updated_at || '|' || disabled_tools
+                        || created_at || '|' || updated_at || '|' || hidden_toolsets
                  FROM chat_sessions"
             ),
             [
@@ -469,6 +493,81 @@ mod tests {
             [r#"[]|{}|null|openrouter|{"kind":"auto"}"#]
         );
         assert!(query::<String>(&db, "SELECT name FROM provider_keys").is_empty());
+    }
+
+    #[test]
+    fn migration_7_folds_disabled_tools_into_hidden_toolsets_and_deny_policies() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("director.db");
+        let conn = Connection::open(&path).unwrap();
+        for sql in &MIGRATIONS[..6] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 6).unwrap();
+        // Each session's `disabled_tools`, as the daemon wrote it (sorted).
+        for (title, disabled) in [
+            ("none", "[]"),
+            ("one of the projects tools", r#"["create_project"]"#),
+            (
+                "the whole projects toolset",
+                r#"["create_project","list_projects"]"#,
+            ),
+            ("usage", r#"["get_budget"]"#),
+            (
+                "everything",
+                r#"["create_project","get_budget","list_projects"]"#,
+            ),
+            ("mixed", r#"["get_budget","list_projects"]"#),
+        ] {
+            conn.execute(
+                "INSERT INTO chat_sessions (title, model, disabled_tools, awaiting_call_id)
+                 VALUES (?1, 'a/b', ?2, 'keep')",
+                [title, disabled],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let db = Db::open(&path).unwrap();
+
+        assert_eq!(
+            query::<String>(
+                &db,
+                "SELECT title || '|' || hidden_toolsets || '|' || tool_policies
+                 FROM chat_sessions ORDER BY id"
+            ),
+            [
+                "none|[]|{}",
+                r#"one of the projects tools|[]|{"create_project":"deny"}"#,
+                r#"the whole projects toolset|["projects"]|{}"#,
+                r#"usage|["usage"]|{}"#,
+                r#"everything|["projects","usage"]|{}"#,
+                r#"mixed|["usage"]|{"list_projects":"deny"}"#,
+            ]
+        );
+        assert_eq!(
+            query::<i64>(&db, "SELECT user_version FROM pragma_user_version"),
+            [SCHEMA_VERSION]
+        );
+        // The column is gone and the table's other data survived the drop.
+        assert!(
+            query::<String>(
+                &db,
+                "SELECT name FROM pragma_table_info('chat_sessions') WHERE name = 'disabled_tools'"
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            query::<String>(&db, "SELECT DISTINCT awaiting_call_id FROM chat_sessions"),
+            ["keep"]
+        );
+        db.0.lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO chat_sessions (title, model) VALUES ('new', 'a/b')",
+                [],
+            )
+            .unwrap();
     }
 
     #[test]
