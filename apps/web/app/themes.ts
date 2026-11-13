@@ -1,0 +1,199 @@
+/*
+ * Theme data. No runtime imports: this file is loaded by Vite and by Node's native type
+ * stripping (scripts/check-themes.mjs), so it only uses erasable TypeScript.
+ *
+ * Palette ids are unique within a mode, not overall: light and dark may both have "zinc".
+ * Look a palette up by (mode, id). `theme-check.ts` guards every palette x accent pair.
+ */
+
+export type ThemeMode = "light" | "dark";
+
+export type TokenName =
+  | "bg"
+  | "surface"
+  | "surface-2"
+  | "raised"
+  | "control"
+  | "fg"
+  | "fg-muted"
+  | "danger"
+  | "line"
+  | "line-strong"
+  | "accent"
+  | "on-accent"
+  | "seg-system"
+  | "seg-tools"
+  | "seg-messages"
+  | "seg-reserve"
+  | "shadow"
+  | "backdrop";
+
+export interface Palette {
+  id: string;
+  label: string;
+  mode: ThemeMode;
+  colors: Record<Exclude<TokenName, "accent" | "on-accent">, string>;
+}
+
+/** The accent fill on light palettes and on dark palettes. */
+export interface Accent {
+  id: string;
+  label: string;
+  light: string;
+  dark: string;
+}
+
+export const DEFAULT_LIGHT = "zinc";
+export const DEFAULT_DARK = "zinc";
+export const DEFAULT_ACCENT = "amber";
+
+export const PALETTES: readonly Palette[] = [
+  {
+    id: "zinc",
+    label: "Zinc",
+    mode: "light",
+    colors: {
+      bg: "#f4f4f5",
+      surface: "#ffffff",
+      "surface-2": "#e8e8eb",
+      raised: "#ffffff",
+      control: "#ffffff",
+      fg: "#09090b",
+      "fg-muted": "#52525b",
+      danger: "#b91c1c",
+      line: "#d4d4d8",
+      "line-strong": "#85858f",
+      "seg-system": "#3b6fb6",
+      "seg-tools": "#8a56c4",
+      "seg-messages": "#2f855a",
+      "seg-reserve": "#7c7c86",
+      shadow: "0 8px 30px rgb(9 9 11 / 12%)",
+      backdrop: "rgb(9 9 11 / 45%)",
+    },
+  },
+  {
+    id: "stone",
+    label: "Stone",
+    mode: "light",
+    colors: {
+      bg: "#f5f5f4",
+      surface: "#ffffff",
+      "surface-2": "#e7e5e4",
+      raised: "#ffffff",
+      control: "#ffffff",
+      fg: "#0c0a09",
+      "fg-muted": "#57534e",
+      danger: "#b91c1c",
+      line: "#d6d3d1",
+      "line-strong": "#87827d",
+      "seg-system": "#3b6fb6",
+      "seg-tools": "#8a56c4",
+      "seg-messages": "#2f855a",
+      "seg-reserve": "#7d7873",
+      shadow: "0 8px 30px rgb(12 10 9 / 12%)",
+      backdrop: "rgb(12 10 9 / 45%)",
+    },
+  },
+  {
+    id: "zinc",
+    label: "Zinc",
+    mode: "dark",
+    colors: {
+      bg: "#18181b",
+      surface: "#202024",
+      "surface-2": "#2c2c31",
+      raised: "#28282d",
+      control: "#2c2c31",
+      fg: "#fafafa",
+      "fg-muted": "#a1a1aa",
+      danger: "#f87171",
+      line: "#34343a",
+      "line-strong": "#75757e",
+      "seg-system": "#6fa8e0",
+      "seg-tools": "#bb96e0",
+      "seg-messages": "#6cc3a0",
+      "seg-reserve": "#7a7a84",
+      shadow: "0 8px 30px rgb(0 0 0 / 45%)",
+      backdrop: "rgb(0 0 0 / 60%)",
+    },
+  },
+  {
+    id: "obsidian",
+    label: "Obsidian",
+    mode: "dark",
+    colors: {
+      bg: "#000000",
+      surface: "#0a0a0b",
+      "surface-2": "#1c1c1f",
+      raised: "#141416",
+      control: "#1c1c1f",
+      fg: "#f4f4f5",
+      "fg-muted": "#9a9aa3",
+      danger: "#ff7a7a",
+      line: "#28282b",
+      "line-strong": "#6a6a72",
+      "seg-system": "#6fa8e0",
+      "seg-tools": "#bb96e0",
+      "seg-messages": "#6cc3a0",
+      "seg-reserve": "#7a7a84",
+      shadow: "0 8px 30px rgb(0 0 0 / 70%)",
+      backdrop: "rgb(0 0 0 / 70%)",
+    },
+  },
+  {
+    id: "navy",
+    label: "Navy",
+    mode: "dark",
+    colors: {
+      bg: "#11161f",
+      surface: "#18202c",
+      "surface-2": "#232d3c",
+      raised: "#1e2736",
+      control: "#232d3c",
+      fg: "#e8edf5",
+      "fg-muted": "#9aa4b2",
+      danger: "#ff8a80",
+      line: "#2a3442",
+      "line-strong": "#6b7b92",
+      "seg-system": "#6fa8e0",
+      "seg-tools": "#bb96e0",
+      "seg-messages": "#5dc09c",
+      "seg-reserve": "#6b7686",
+      shadow: "0 8px 30px rgb(0 0 0 / 45%)",
+      backdrop: "rgb(0 0 0 / 60%)",
+    },
+  },
+];
+
+export const ACCENTS: readonly Accent[] = [
+  { id: "amber", label: "Amber", light: "#a8680a", dark: "#f5b942" },
+  { id: "blue", label: "Blue", light: "#2563eb", dark: "#60a5fa" },
+  { id: "green", label: "Green", light: "#15803d", dark: "#4ade80" },
+  { id: "violet", label: "Violet", light: "#7c3aed", dark: "#a78bfa" },
+  { id: "mono", label: "Mono", light: "#18181b", dark: "#e4e4e7" },
+];
+
+const INK = "#09090b";
+const PAPER = "#ffffff";
+
+function channel(hex: string, at: number): number {
+  const v = parseInt(hex.slice(at, at + 2), 16) / 255;
+  return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+}
+
+function luminance(hex: string): number {
+  return 0.2126 * channel(hex, 1) + 0.7152 * channel(hex, 3) + 0.0722 * channel(hex, 5);
+}
+
+function onAccent(accent: string): string {
+  const l = luminance(accent);
+  // WCAG ratio against each candidate; the larger wins.
+  const ink = (l + 0.05) / (luminance(INK) + 0.05);
+  const paper = 1.05 / (l + 0.05);
+  return ink >= paper ? INK : PAPER;
+}
+
+export function themeTokens(palette: Palette, accent: Accent): Record<TokenName, string> {
+  const fill = palette.mode === "light" ? accent.light : accent.dark;
+  return { ...palette.colors, accent: fill, "on-accent": onAccent(fill) };
+}

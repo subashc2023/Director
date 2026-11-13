@@ -5,7 +5,8 @@
   "scripts": {
     "dev": "react-router dev",
     "build": "react-router build",
-    "typecheck": "react-router typegen && tsc"
+    "typecheck": "react-router typegen && tsc",
+    "check:themes": "node scripts/check-themes.mjs"
   },
   "dependencies": {
     "isbot": "5.2.3",
