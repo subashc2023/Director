@@ -1,4 +1,4 @@
-import { KeyRound, Palette as PaletteIcon, UserRound, X } from "lucide-react";
+import { KeyRound, ListChecks, Palette as PaletteIcon, UserRound, X } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useNavigate, useRevalidator } from "react-router";
 import { api, json } from "./api";
@@ -10,16 +10,18 @@ import type { ProviderPricing } from "./bindings/ProviderPricing";
 import type { UpdateProfile } from "./bindings/UpdateProfile";
 import type { User } from "./bindings/User";
 import { errorText } from "./load";
+import { ModelSettings } from "./model-settings";
 import { CHAT_WIDTH, setPrefs, shownMode, usePrefs, type Theme } from "./prefs";
 import { ACCENTS, PALETTES, type Palette, type ThemeMode } from "./themes";
 import { formatDateTime } from "./usage";
 import { useLoad, useWorkspace } from "./workspace";
 
-export type SettingsTab = "account" | "providers" | "appearance";
+export type SettingsTab = "account" | "providers" | "models" | "appearance";
 
 const TABS: { id: SettingsTab; label: string; icon: typeof UserRound }[] = [
   { id: "account", label: "Account", icon: UserRound },
   { id: "providers", label: "Providers", icon: KeyRound },
+  { id: "models", label: "Models", icon: ListChecks },
   { id: "appearance", label: "Appearance", icon: PaletteIcon },
 ];
 
@@ -91,6 +93,7 @@ export function SettingsDialog({
           <div className="settings-panel" key={tab}>
             {tab === "account" && <AccountSettings user={user} />}
             {tab === "providers" && <ProviderSettings />}
+            {tab === "models" && <ModelSettings />}
             {tab === "appearance" && <AppearanceSettings />}
           </div>
         </div>

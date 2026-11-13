@@ -8,6 +8,7 @@ import type { ProviderModels } from "./bindings/ProviderModels";
 import type { SessionContext } from "./bindings/SessionContext";
 import { contextUsage, usageLabel } from "./context-usage";
 import { compactTokens } from "./format";
+import { pickable } from "./model-visibility";
 import { formatCost } from "./money";
 import { openRight, setPrefs, usePrefs, type RightTab } from "./prefs";
 import { formatDateTime, formatPrice, formatTokens } from "./usage";
@@ -121,7 +122,7 @@ function Pending({ what, state, retry }: { what: string; state: Loadable<unknown
 
 
 function ConfigTab({ view }: { view: ChatView }) {
-  const { models, reloadModels, providers, reloadProviders, setSettings } = useWorkspace();
+  const { models, reloadModels, providers, reloadProviders, setSettings, visibility } = useWorkspace();
   // The provider whose models are listed. Choosing one doesn't change the session: model ids differ
   // per provider, so the session switches when a model is picked.
   const chat = `${view.session?.id ?? "draft"}:${view.provider ?? ""}`;
@@ -186,7 +187,12 @@ function ConfigTab({ view }: { view: ChatView }) {
       <h2>Model</h2>
       {browsedProvider && (
         <ModelSelect
-          models={listed?.models ?? []}
+          models={pickable(
+            listed?.models ?? [],
+            browsedProvider.id,
+            visibility.rules.status === "ready" ? visibility.rules.data : [],
+            switching ? null : view.model,
+          )}
           grouped={browsedProvider.id === "openrouter"}
           selected={switching ? null : view.model}
           disabled={listed === null}

@@ -1046,6 +1046,57 @@ dialog.settings::backdrop {
   margin: 0;
 }
 
+/* The Models tab's tree: a checkbox, a name and a count per node, nested under its parent. */
+.tree-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 4px 0;
+}
+
+.tree-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tree-count {
+  flex: none;
+  margin-left: auto;
+  white-space: nowrap;
+}
+
+.tree-model {
+  cursor: pointer;
+}
+
+.tree-children {
+  margin-left: 8px;
+  padding-left: 12px;
+  border-left: 1px solid var(--line);
+}
+
+.tree-node > summary {
+  cursor: pointer;
+}
+
+/* The disclosure arrow: a corner of a box, pointing right and turning down when open. */
+.tree-node > summary::before {
+  content: "";
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-right: 2px solid var(--fg-muted);
+  border-bottom: 2px solid var(--fg-muted);
+  transform: rotate(-45deg);
+}
+
+.tree-node[open] > summary::before {
+  transform: rotate(45deg);
+}
+
 @media (max-width: 719.98px) {
   .settings-frame {
     grid-template-columns: minmax(0, 1fr);

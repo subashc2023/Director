@@ -6,6 +6,6 @@
     "daemon": "cargo run -p directord",
     "web": "pnpm --filter @director/web dev",
     "desktop": "pnpm --filter @director/desktop tauri dev",
-    "check": "cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace && pnpm --filter @director/web typecheck && pnpm --filter @director/web check:themes && pnpm --filter @director/web build"
+    "check": "cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace && pnpm --filter @director/web typecheck && pnpm --filter @director/web check:themes && pnpm --filter @director/web check:visibility && pnpm --filter @director/web build"
   }
 }
