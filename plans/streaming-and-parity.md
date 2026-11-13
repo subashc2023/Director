@@ -230,7 +230,7 @@ Claude's thinking text on Anthropic's own API (below).
 Left, roughly by value:
 - **Stop that cancels the call in flight.** Closing the stream cancels on OpenAI and on
   OpenRouter's supported providers. It needs a decision on what a cut reply stores (text without
-  usage, never half a tool call).
+  usage, never half a tool call). Proposed in `plans/stop-cancels-the-call.md`.
 - **Tool choice and parallel calls** (`tool_choice`, OpenAI `parallel_tool_calls`, Anthropic
   `disable_parallel_tool_use`). Not needed while every tool is cheap.
 - **Server-side tools**: web search and fetch on Anthropic, OpenAI and OpenRouter. Each is a new
