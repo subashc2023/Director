@@ -677,9 +677,11 @@ struct RawPricing {
     overrides: Vec<RawPriceOverride>,
 }
 
+/// Either a prompt-size tier (`min_prompt_tokens`) or a time-of-day price (`utc_start` and
+/// `utc_end`, for off-peak discounts). Only the first kind is modelled.
 #[derive(Deserialize)]
 struct RawPriceOverride {
-    min_prompt_tokens: u32,
+    min_prompt_tokens: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -921,7 +923,11 @@ fn token_prices(raw: RawPricing) -> Result<TokenPrices, String> {
         completion: parse_price(&raw.completion).map_err(|err| format!("completion: {err}"))?,
         cache_read: optional(raw.input_cache_read, "input_cache_read")?,
         cache_write: optional(raw.input_cache_write, "input_cache_write")?,
-        higher_above_prompt_tokens: raw.overrides.iter().map(|o| o.min_prompt_tokens).min(),
+        higher_above_prompt_tokens: raw
+            .overrides
+            .iter()
+            .filter_map(|o| o.min_prompt_tokens)
+            .min(),
     })
 }
 
@@ -1552,7 +1558,15 @@ mod tests {
             json!({"kind": "PerMillionTokens", "usd_nanos": 0})
         );
         by_id("~deepseek/deepseek-pro-latest");
-        assert_eq!(catalog.models.len(), 5);
+        // Off-peak (time-of-day) overrides aren't prompt-size tiers: the base price stands, and
+        // the model must not be skipped for lacking `min_prompt_tokens`.
+        let off_peak = by_id("tencent/hy3");
+        assert_eq!(
+            off_peak["prices"]["higher_above_prompt_tokens"],
+            Value::Null
+        );
+        assert_eq!(off_peak["prices"]["prompt"]["usd_nanos"], 132_000_000);
+        assert_eq!(catalog.models.len(), 6);
     }
 
     #[tokio::test]
@@ -1579,7 +1593,7 @@ mod tests {
         let (base, _) = fake_openrouter(&[("/models", 200, &body)]).await;
         let catalog = client(base, false, false).models().await.unwrap();
 
-        assert_eq!(catalog.models.len(), 5);
+        assert_eq!(catalog.models.len(), 6);
         let skipped: Vec<(&str, &str)> = catalog
             .skipped
             .iter()
