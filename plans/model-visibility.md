@@ -30,9 +30,13 @@ derivation is unit-tested in Rust. `inference::ProviderModel` gains:
 
 The name is the first token's letters; the version is the first run of numbers of at most two
 digits after it (`claude-haiku-5-5` is 5.5), ended by a date or a word. `4o` and `v4` count as
-written. The function's comment lists the known misses (`gpt-oss-120b` is "GPT",
-`text-embedding-3-small` is "Text 3"): a miss only puts a model in a broader or odder family, and
-the model is still listed and still has its own checkbox.
+written. Words before the version stay in the label (`gpt-image-1.5` is "GPT image 1.5"), so
+OpenAI's image, audio and chat models don't share "GPT 1.5"; Claude's tiers are the exception, so
+a version's tiers share a family. This was checked against OpenAI's and OpenRouter's real lists
+(the first version skipped every word and lumped `gpt-realtime-2.1` with chat models). The
+function's comment lists the known misses (a tier word other than Claude's makes its own family,
+as `gemini-flash-1.5` does): a miss only puts a model in a narrower or odder family, and the model
+is still listed and still has its own checkbox.
 
 *Rejected:* deriving them in the web app (two implementations to keep in step, untestable from
 Rust), and a hand-kept table of families (rots with every release).

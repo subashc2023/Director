@@ -754,7 +754,8 @@ mod tests {
             placed(&openrouter.models[0]),
             (Some("anthropic".to_owned()), "Claude 5.5".to_owned())
         );
-        assert_eq!(placed(gpt), (None, "GPT".to_owned()));
+        // "x" is a product word before the date, like "image" in gpt-image-1.5.
+        assert_eq!(placed(gpt), (None, "GPT x".to_owned()));
         assert_eq!(
             placed(&anthropic.models[0]),
             (None, "Claude 5.5".to_owned())

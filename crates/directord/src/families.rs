@@ -5,6 +5,9 @@
 /// Brands whose name isn't just the id's first word capitalized.
 const BRANDS: &[(&str, &str)] = &[("gpt", "GPT"), ("glm", "GLM"), ("deepseek", "DeepSeek")];
 
+/// Claude's tiers, which a family spans: its models differ by tier, not by family.
+const TIERS: &[&str] = &["haiku", "sonnet", "opus"];
+
 /// The author of an OpenRouter-style id `author/slug`; `None` for a bare id.
 pub fn author(id: &str) -> Option<String> {
     id.split_once('/')
@@ -13,20 +16,22 @@ pub fn author(id: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// The family of the model `id`, as shown in the lists: the name and the version it starts with
-/// (`gpt-6.1-terra` is "GPT 6.1"), or just the name when the id has no version.
+/// The family of the model `id`, as shown in the lists: its name, any product words before the
+/// version, and the version (`gpt-6.1-terra` is "GPT 6.1", `gpt-image-1.5` is "GPT image 1.5").
 ///
 /// - The `author/` prefix and a `:tag` suffix are dropped, and the rest split on `-` and `.`.
 /// - The name is the first token's leading letters (`llama3` is "Llama"); a token of one letter
 ///   and digits (`o3`, `r1`) is the name whole.
-/// - The version is the first run of numbers of at most two digits, words before it skipped
-///   (`claude-haiku-5-5` is 5.5), joined with ".". A longer number is a date and ends it
-///   (`claude-haiku-4-5-20251001` is 4.5), as does a word after it. Digits glued to the first
-///   token start it (`qwen3-235b` is 3). `4o` and `v4` count as written.
+/// - Words before the version are kept (`gpt-realtime-2` is "GPT realtime 2"), except Claude's
+///   tiers and "latest": `claude-haiku-5-5` is "Claude 5.5", so a version's tiers share a family.
+/// - The version is the first run of numbers of at most two digits, joined with ".". Digits glued
+///   to the first token start it (`qwen3-235b` is 3); `4o` and `v4` count as written. A word after
+///   it ends it, and so does a longer number (a date: `claude-haiku-4-5-20251001` is 4.5) or any
+///   other token starting with a digit (a size: `gpt-oss-20b` is "GPT oss", with no version).
 ///
-/// Known misses, which only put a model in a broader or odder family: a name that isn't the first
-/// word (`gpt-oss-120b` is "GPT", `text-embedding-3-small` is "Text 3"); a size before the
-/// version (`mistral-small-24b-2501` has none); a version of more than two digits.
+/// Known misses, which only put a model in a narrower or odder family: a product word that is
+/// really a tier (`gemini-flash-1.5` is apart from `gemini-2.5-flash`; only Claude's are known);
+/// a version of more than two digits; a name that isn't the first word.
 pub fn family(id: &str) -> String {
     let slug = id.rsplit('/').next().unwrap_or(id);
     let slug = slug.split(':').next().unwrap_or(slug).to_ascii_lowercase();
@@ -43,18 +48,19 @@ pub fn family(id: &str) -> String {
         return first.to_owned();
     }
 
+    let mut words: Vec<&str> = Vec::new();
     let mut version: Vec<&str> = Vec::new();
     let glued_first = (!glued.is_empty()).then_some(glued);
     for (i, token) in glued_first.into_iter().chain(tokens).enumerate() {
-        let counts = if version.is_empty() {
-            is_number(token) || is_written_version(token)
-        } else {
-            is_number(token)
-        };
-        if counts {
+        if is_number(token) || (version.is_empty() && is_written_version(token)) {
             version.push(token);
-        } else if !version.is_empty() || (i == 0 && glued_first.is_some()) || is_date(token) {
+        } else if !version.is_empty()
+            || (i == 0 && glued_first.is_some())
+            || !token.starts_with(|c: char| c.is_ascii_lowercase())
+        {
             break;
+        } else if !TIERS.contains(&token) && token != "latest" {
+            words.push(token);
         }
     }
 
@@ -62,11 +68,12 @@ pub fn family(id: &str) -> String {
         Some((_, shown)) => (*shown).to_owned(),
         None => capitalized(name),
     };
-    if version.is_empty() {
-        name
-    } else {
-        format!("{name} {}", version.join("."))
-    }
+    let version = version.join(".");
+    std::iter::once(name.as_str())
+        .chain(words)
+        .chain((!version.is_empty()).then_some(version.as_str()))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// One or two digits, and not a zero-padded date part like `08`.
@@ -74,11 +81,6 @@ fn is_number(token: &str) -> bool {
     (1..=2).contains(&token.len())
         && token.bytes().all(|b| b.is_ascii_digit())
         && !(token.len() == 2 && token.starts_with('0'))
-}
-
-/// A longer run of digits: a date or build number.
-fn is_date(token: &str) -> bool {
-    token.len() > 2 && token.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// `4o`, `4v` or `v4`. Other letters after digits are sizes (`70b`).
@@ -131,11 +133,16 @@ mod tests {
             ("qwen/qwen3-235b-a22b", "Qwen 3"),
             ("qwen/qwen-2.5-72b-instruct", "Qwen 2.5"),
             ("x-ai/grok-4", "Grok 4"),
-            ("deepseek/deepseek-chat-v3.1", "DeepSeek v3.1"),
-            ("deepseek/deepseek-r1", "DeepSeek"),
-            ("openai/gpt-oss-120b:free", "GPT"),
-            ("mistralai/mistral-large-2411", "Mistral"),
-            ("cohere/command-r-plus-08-2024", "Command"),
+            ("deepseek/deepseek-chat-v3.1", "DeepSeek chat v3.1"),
+            ("deepseek/deepseek-r1-0528", "DeepSeek r1"),
+            ("openai/gpt-oss-120b:free", "GPT oss"),
+            ("mistralai/mistral-large-2411", "Mistral large"),
+            ("mistralai/mistral-7b-instruct-v0.3", "Mistral"),
+            ("mistralai/mixtral-8x7b-instruct", "Mixtral"),
+            ("cohere/command-r-plus-08-2024", "Command r plus"),
+            ("meta-llama/llama-guard-3-8b", "Llama guard 3"),
+            ("x-ai/grok-code-fast-1", "Grok code fast 1"),
+            ("~anthropic/claude-haiku-latest", "Claude"),
             // Direct providers' ids.
             ("claude-haiku-5-5", "Claude 5.5"),
             ("claude-haiku-4-5-20251001", "Claude 4.5"),
@@ -144,9 +151,14 @@ mod tests {
             ("gpt-5.4-nano-2026-03-17", "GPT 5.4"),
             ("gpt-6.1-terra", "GPT 6.1"),
             ("llama3.2:3b", "Llama 3.2"),
-            ("gpt-oss:20b", "GPT"),
+            ("gpt-oss:20b", "GPT oss"),
+            ("gpt-realtime-2.1", "GPT realtime 2.1"),
+            ("gpt-image-1.5", "GPT image 1.5"),
+            ("gpt-realtime-2025-08-28", "GPT realtime"),
+            ("gpt-4o-mini-transcribe-2025-03-20", "GPT 4o"),
+            ("chat-latest", "Chat"),
             ("hf.co/org/qwen3-8b:Q4_K_M", "Qwen 3"),
-            ("text-embedding-3-small", "Text 3"),
+            ("text-embedding-3-small", "Text embedding 3"),
         ] {
             assert_eq!(family(id), family_of_id, "{id}");
         }
