@@ -7,7 +7,12 @@
 //! poll and a restart loses nothing but the call in flight. A turn is never resumed after a
 //! crash: that would spend money with nobody watching.
 //!
-//! Sessions are independent: each has its own transcript, model and tool switches, and at most
+//! A tool whose policy is `ask` ends the turn instead: the session stores the call's id
+//! (`awaiting_call_id`) and nothing waits in memory. `POST /api/sessions/:id/decision` then
+//! resumes the turn at that call (allow) or answers it with an error and ends it (deny); a new
+//! message instead answers the waiting calls with "not run" (`chat_store::repair`).
+//!
+//! Sessions are independent: each has its own transcript, model and tool settings, and at most
 //! one running turn. Across all sessions at most `MAX_RUNNING_TURNS` turns run at once, which
 //! bounds what many open tabs can spend. Ownership is checked here, once per request: a session
 //! that is someone else's is `NotFound`, the same as a missing one.
@@ -40,12 +45,14 @@ use crate::sessions::{
     self, NewSession, NewSessionReply, Session, SessionContext, SessionDefaults, SessionState,
     SessionUpdate,
 };
-use crate::tools::{self, Outcome, Tool, ToolInfo};
+use crate::tools::{self, Outcome, Policy, Tool, ToolSettings, ToolsetInfo};
 
 /// Model calls in one turn, however the turn goes.
 const MAX_MODEL_CALLS: usize = 10;
 /// Tool calls run from one model reply; the rest get a "not run" result.
 const MAX_TOOL_CALLS_PER_REPLY: usize = 16;
+/// The result of a call the user denied.
+const DENIED_BY_USER: &str = "Denied by the user.";
 /// Turns running at once across all sessions; a start beyond it is refused.
 const MAX_RUNNING_TURNS: usize = 4;
 /// Longest user message, in characters. The web UI's textarea `maxLength` mirrors it.
@@ -97,6 +104,17 @@ fn tool_chars(tools: &[ToolSpec]) -> usize {
 pub struct NewChatMessage {
     /// 1 to 20,000 characters, not blank. Stored as written.
     pub text: String,
+}
+
+/// The user's answer to a tool call that waits for approval.
+#[derive(Deserialize, TS)]
+#[ts(export)]
+#[serde(deny_unknown_fields)]
+pub struct Decision {
+    /// The session's `awaiting_approval`.
+    pub call_id: String,
+    /// Run the call and carry on (true), or answer it with an error and end the turn (false).
+    pub allow: bool,
 }
 
 /// The sessions' turns. One lock guards all turn state, so "is this session busy and are fewer
@@ -152,12 +170,14 @@ pub enum SessionError {
     NotFound,
     Blank,
     TooLong,
-    /// The request names a model or tool that doesn't exist; the message says which.
+    /// The request names a model, tool or toolset that doesn't exist; the message says which.
     Invalid(String),
     /// The model endpoint has no API key.
     NotConfigured,
     /// This session's turn is already running.
     Busy,
+    /// The session isn't waiting for a decision on that tool call.
+    NotWaiting,
     /// `MAX_RUNNING_TURNS` turns are already running.
     TooManyTurns,
     Db(rusqlite::Error),
@@ -187,6 +207,10 @@ impl IntoResponse for SessionError {
             SessionError::Busy => (
                 StatusCode::CONFLICT,
                 "the Director is still working on the previous message".to_owned(),
+            ),
+            SessionError::NotWaiting => (
+                StatusCode::CONFLICT,
+                "the session isn't waiting for a decision on that tool call".to_owned(),
             ),
             SessionError::TooManyTurns => (
                 StatusCode::TOO_MANY_REQUESTS,
@@ -258,9 +282,11 @@ impl Chat {
         id: i64,
         after: Option<i64>,
     ) -> Result<SessionState, SessionError> {
+        // Read before the session and the entries: `running: false` then means the entries are
+        // complete and `awaiting_approval`, which a turn sets just before it ends, is final.
+        let running = self.lock().is_busy(id);
         let mut session = self.owned(user, id).await?;
-        // Read before the entries, so `running: false` means the entries are complete.
-        session.running = self.lock().is_busy(id);
+        session.running = running;
         let entries = self
             .db
             .call(move |conn| chat_store::entries(conn, id, after))
@@ -279,8 +305,12 @@ impl Chat {
             Some(model) => parse_model(model)?,
             None => self.completions.default_model().to_owned(),
         };
-        let disabled_tools =
-            tools::parse_disabled(&input.disabled_tools).map_err(SessionError::Invalid)?;
+        let tools = ToolSettings {
+            hidden_toolsets: tools::parse_hidden(&input.hidden_toolsets)
+                .map_err(SessionError::Invalid)?,
+            tool_policies: input.tool_policies,
+        };
+        tools::check_policies(&tools.tool_policies).map_err(SessionError::Invalid)?;
         if !self.completions.has_key() {
             return Err(SessionError::NotConfigured);
         }
@@ -292,19 +322,19 @@ impl Chat {
             .db
             .call(move |conn| {
                 let tx = conn.transaction()?;
-                let session = sessions::create(&tx, user, &title, &model, &disabled_tools)?;
+                let session = sessions::create(&tx, user, &title, &model, &tools)?;
                 let entry = chat_store::insert_user(&tx, session.id, &text)?;
                 tx.commit()?;
                 Ok((session, entry))
             })
             .await?;
         reservation.bind(session.id);
-        self.launch(reservation, session.id);
+        self.launch(reservation, session.id, None);
         session.running = true;
         Ok(NewSessionReply { session, entry })
     }
 
-    /// Changes the session's model and/or tool switches; applies from its next model call.
+    /// Changes the session's model and/or tool settings; applies from its next model call.
     pub async fn update(
         &self,
         user: UserId,
@@ -312,15 +342,26 @@ impl Chat {
         update: SessionUpdate,
     ) -> Result<Session, SessionError> {
         let model = update.model.map(parse_model).transpose()?;
-        let disabled_tools = update
-            .disabled_tools
-            .map(|names| tools::parse_disabled(&names))
+        let hidden_toolsets = update
+            .hidden_toolsets
+            .map(|ids| tools::parse_hidden(&ids))
             .transpose()
             .map_err(SessionError::Invalid)?;
+        if let Some(policies) = &update.tool_policies {
+            tools::check_policies(policies).map_err(SessionError::Invalid)?;
+        }
+        let tool_policies = update.tool_policies;
         let mut session = self
             .db
             .call(move |conn| {
-                sessions::update(conn, user, id, model.as_deref(), disabled_tools.as_deref())
+                sessions::update(
+                    conn,
+                    user,
+                    id,
+                    model.as_deref(),
+                    hidden_toolsets.as_deref(),
+                    tool_policies.as_ref(),
+                )
             })
             .await?
             .ok_or(SessionError::NotFound)?;
@@ -354,8 +395,78 @@ impl Chat {
                 Ok(entry)
             })
             .await?;
-        self.launch(reservation, id);
+        self.launch(reservation, id, None);
         Ok(entry)
+    }
+
+    /// The user's answer to the tool call the session's stopped turn waits on.
+    ///
+    /// Allow reserves a turn slot like `send` and starts a turn that runs the call first, then
+    /// the reply's later calls, then goes on with the model. Deny stores the error results and
+    /// ends it: no model call. Either way the wait ends in one transaction, so of two answers to
+    /// the same call only one counts.
+    pub async fn decide(
+        &self,
+        user: UserId,
+        id: i64,
+        decision: Decision,
+    ) -> Result<(), SessionError> {
+        let session = self.owned(user, id).await?;
+        let call_id = decision.call_id;
+        if session.awaiting_approval.as_deref() != Some(call_id.as_str()) {
+            return Err(SessionError::NotWaiting);
+        }
+
+        if !decision.allow {
+            // A turn sets the wait just before it ends; until it has ended, the answer must wait.
+            if self.lock().is_busy(id) {
+                return Err(SessionError::Busy);
+            }
+            let waiting = call_id.clone();
+            let denied = self
+                .db
+                .call(move |conn| {
+                    let tx = conn.transaction()?;
+                    if !sessions::clear_awaiting(&tx, id, &waiting)? {
+                        return Ok(false);
+                    }
+                    for (_, call) in chat_store::unanswered_calls(&tx, id)? {
+                        let why = if call.id == waiting {
+                            DENIED_BY_USER
+                        } else {
+                            "not run: an earlier call was denied"
+                        };
+                        chat_store::insert_tool_result(&tx, id, &call, &Outcome::error(why))?;
+                    }
+                    // Like "Stopped.": a transcript that ends in a tool result looks like an
+                    // interrupted turn, and the next message would say so.
+                    chat_store::insert_notice(&tx, id, "Stopped: a tool call was denied.")?;
+                    sessions::touch(&tx, id)?;
+                    tx.commit()?;
+                    Ok(true)
+                })
+                .await?;
+            return if denied {
+                Ok(())
+            } else {
+                Err(SessionError::NotWaiting)
+            };
+        }
+
+        if !self.completions.has_key() {
+            return Err(SessionError::NotConfigured);
+        }
+        let reservation = self.reserve(Some(id))?;
+        let waiting = call_id.clone();
+        let cleared = self
+            .db
+            .call(move |conn| sessions::clear_awaiting(conn, id, &waiting))
+            .await?;
+        if !cleared {
+            return Err(SessionError::NotWaiting);
+        }
+        self.launch(reservation, id, Some(call_id));
+        Ok(())
     }
 
     /// Asks the session's running turn to stop at its next checkpoint: before its next model
@@ -382,7 +493,7 @@ impl Chat {
             .db
             .call(move |conn| {
                 let settings = sessions::settings(conn, id)?;
-                let specs = tools::enabled_specs(&settings.disabled_tools);
+                let specs = tools::offered_specs(&settings.tools.hidden_toolsets);
                 let prompt = system_prompt(&chat_store::today(conn)?, &specs);
                 sessions::context(
                     conn,
@@ -424,8 +535,9 @@ impl Chat {
         })
     }
 
-    /// Spawns the turn in the session `reservation` holds a slot for.
-    fn launch(&self, mut reservation: Reservation<'_>, id: i64) {
+    /// Spawns the turn in the session `reservation` holds a slot for. `approved` is a call the
+    /// user has just allowed: the turn runs it without asking again.
+    fn launch(&self, mut reservation: Reservation<'_>, id: i64, approved: Option<String>) {
         // Spawning and recording the task happen under one lock hold, with no await between.
         let mut turns = self.lock();
         let stop = Arc::new(AtomicBool::new(false));
@@ -435,6 +547,7 @@ impl Chat {
             Arc::clone(&self.openrouter),
             id,
             Arc::clone(&stop),
+            approved,
         ));
         turns.sessions.insert(id, TurnState::Running { task, stop });
         reservation.held = None;
@@ -540,6 +653,7 @@ async fn run_turn(
     openrouter: Arc<OpenRouter>,
     session: i64,
     stop: Arc<AtomicBool>,
+    approved: Option<String>,
 ) {
     let mut stats = TurnStats {
         session,
@@ -547,7 +661,16 @@ async fn run_turn(
         cost: UsdNanos::ZERO,
         unpriced_calls: 0,
     };
-    if let Err(err) = drive_turn(&db, &completions, &openrouter, &stop, &mut stats).await {
+    let driven = drive_turn(
+        &db,
+        &completions,
+        &openrouter,
+        &stop,
+        approved.as_deref(),
+        &mut stats,
+    )
+    .await;
+    if let Err(err) = driven {
         tracing::error!(session, error = %err, "chat turn aborted by a database error");
         if let Err(err) = notice(
             &db,
@@ -568,20 +691,27 @@ async fn run_turn(
     );
 }
 
+/// Runs a turn. `approved` is a call the user has just allowed (see `Chat::decide`): the turn
+/// starts by answering the newest reply's calls that have no result yet, which includes it, and
+/// only then calls the model.
 async fn drive_turn(
     db: &Db,
     completions: &ChatCompletions,
     openrouter: &OpenRouter,
     stop: &AtomicBool,
+    approved: Option<&str>,
     stats: &mut TurnStats,
 ) -> rusqlite::Result<()> {
     let session = stats.session;
+    if approved.is_some() && !answer_pending(db, openrouter, session, stop, approved).await? {
+        return Ok(());
+    }
     for _ in 0..MAX_MODEL_CALLS {
         if stop.load(Ordering::SeqCst) {
             return notice(db, session, "Stopped.").await;
         }
 
-        // The session's model and tool switches are read before every call, so a change made
+        // The session's model and tool settings are read before every call, so a change made
         // during a turn applies from the next call.
         let (date, history, settings) = db
             .call(move |conn| {
@@ -589,7 +719,7 @@ async fn drive_turn(
                 Ok((date, history, sessions::settings(conn, session)?))
             })
             .await?;
-        let specs = tools::enabled_specs(&settings.disabled_tools);
+        let specs = tools::offered_specs(&settings.tools.hidden_toolsets);
         let mut messages = vec![Message::System(system_prompt(&date, &specs))];
         messages.extend(history);
         let reply = match completions
@@ -638,16 +768,8 @@ async fn drive_turn(
             return Ok(());
         }
 
-        for (index, call) in reply.tool_calls.iter().enumerate() {
-            if stop.load(Ordering::SeqCst) {
-                skip(db, session, call, "not run: stopped by the user").await?;
-            } else if index >= MAX_TOOL_CALLS_PER_REPLY {
-                let why =
-                    format!("not run: at most {MAX_TOOL_CALLS_PER_REPLY} tool calls per reply");
-                skip(db, session, call, &why).await?;
-            } else {
-                run_tool(db, openrouter, session, &settings.disabled_tools, call).await?;
-            }
+        if !answer_pending(db, openrouter, session, stop, None).await? {
+            return Ok(());
         }
     }
     notice(
@@ -658,37 +780,113 @@ async fn drive_turn(
     .await
 }
 
-/// Runs one tool call and stores its result. A tool the session has turned off isn't run, even
-/// if the model calls it anyway. A database tool's effects and its result row commit in one
-/// transaction: after a crash such a call either has its result or never ran. `get_budget` only
-/// reads OpenRouter, so it runs first and its result is stored after.
+/// Answers the newest reply's tool calls that have no result yet, in order, each by the rules in
+/// `run_tool`. `approved` is the call the user has allowed. Returns false when a call needs the
+/// user's approval: the session now waits on it (`awaiting_call_id`), the calls after it stay
+/// unanswered, and the turn must end.
+async fn answer_pending(
+    db: &Db,
+    openrouter: &OpenRouter,
+    session: i64,
+    stop: &AtomicBool,
+    approved: Option<&str>,
+) -> rusqlite::Result<bool> {
+    // The settings are read once per reply, so each call sees them as the model call left them.
+    let (pending, settings) = db
+        .call(move |conn| {
+            Ok((
+                chat_store::unanswered_calls(conn, session)?,
+                sessions::settings(conn, session)?,
+            ))
+        })
+        .await?;
+    for (index, call) in &pending {
+        if stop.load(Ordering::SeqCst) {
+            skip(db, session, call, "not run: stopped by the user").await?;
+        } else if *index >= MAX_TOOL_CALLS_PER_REPLY {
+            let why = format!("not run: at most {MAX_TOOL_CALLS_PER_REPLY} tool calls per reply");
+            skip(db, session, call, &why).await?;
+        } else {
+            let is_approved = approved == Some(call.id.as_str());
+            if let CallStep::Waiting =
+                run_tool(db, openrouter, session, &settings.tools, call, is_approved).await?
+            {
+                let call_id = call.id.clone();
+                db.call(move |conn| sessions::set_awaiting(conn, session, &call_id))
+                    .await?;
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// What `run_tool` did with a call.
+enum CallStep {
+    /// The call has a result.
+    Answered,
+    /// The call's policy is ask and the user hasn't allowed it.
+    Waiting,
+}
+
+/// Handles one tool call, in this order: a tool that doesn't exist, or whose toolset the session
+/// hides, gets an error result and doesn't run, even though the model called it anyway; then a
+/// denied tool; then invalid arguments; then, unless the user already `approved` this call, an
+/// ask stops here; otherwise the tool runs. An approved call skips only the deny and ask checks.
+/// A database tool's effects and its result row commit in one transaction: after a crash such a
+/// call either has its result or never ran. `get_budget` only reads OpenRouter, so it runs first
+/// and its result is stored after.
 async fn run_tool(
     db: &Db,
     openrouter: &OpenRouter,
     session: i64,
-    disabled: &[String],
+    settings: &ToolSettings,
     call: &ToolCall,
-) -> rusqlite::Result<()> {
-    if disabled.contains(&call.name) {
-        let why = format!("{} is turned off in this session", call.name);
-        return skip(db, session, call, &why).await;
+    approved: bool,
+) -> rusqlite::Result<CallStep> {
+    let Some(toolset) = tools::toolset_of(&call.name) else {
+        let outcome = Outcome::error(tools::unknown_tool(&call.name));
+        store_result(db, session, call, outcome).await?;
+        return Ok(CallStep::Answered);
+    };
+    let policy = settings.policy(&call.name);
+    if settings.is_hidden(toolset) {
+        let why = format!("{} isn't offered in this session", call.name);
+        skip(db, session, call, &why).await?;
+        return Ok(CallStep::Answered);
+    }
+    if policy == Policy::Deny && !approved {
+        let why = format!("{} is denied in this session's tool settings", call.name);
+        skip(db, session, call, &why).await?;
+        return Ok(CallStep::Answered);
     }
     let tool = match Tool::parse(&call.name, &call.arguments) {
-        Ok(Tool::Db(tool)) => tool,
-        Ok(Tool::GetBudget) => {
-            let outcome = tools::get_budget(openrouter).await;
-            return store_result(db, session, call, outcome).await;
+        Ok(tool) => tool,
+        Err(message) => {
+            store_result(db, session, call, Outcome::error(message)).await?;
+            return Ok(CallStep::Answered);
         }
-        Err(message) => return store_result(db, session, call, Outcome::error(message)).await,
     };
-    let call = call.clone();
-    db.call(move |conn| {
-        let tx = conn.transaction()?;
-        let outcome = tool.run(&tx)?;
-        chat_store::insert_tool_result(&tx, session, &call, &outcome)?;
-        tx.commit()
-    })
-    .await
+    if policy == Policy::Ask && !approved {
+        return Ok(CallStep::Waiting);
+    }
+    match tool {
+        Tool::GetBudget => {
+            let outcome = tools::get_budget(openrouter).await;
+            store_result(db, session, call, outcome).await?;
+        }
+        Tool::Db(tool) => {
+            let call = call.clone();
+            db.call(move |conn| {
+                let tx = conn.transaction()?;
+                let outcome = tool.run(&tx)?;
+                chat_store::insert_tool_result(&tx, session, &call, &outcome)?;
+                tx.commit()
+            })
+            .await?;
+        }
+    }
+    Ok(CallStep::Answered)
 }
 
 /// Gives `call` an error result without running it.
@@ -719,6 +917,7 @@ pub fn routes() -> Router<Arc<Chat>> {
         .route("/sessions/defaults", get(defaults))
         .route("/sessions/{id}", get(show).patch(update))
         .route("/sessions/{id}/messages", post(send))
+        .route("/sessions/{id}/decision", post(decide))
         .route("/sessions/{id}/stop", post(stop))
         .route("/sessions/{id}/context", get(context))
         .route("/tools", get(list_tools))
@@ -778,6 +977,23 @@ async fn send(
     Ok((StatusCode::ACCEPTED, Json(entry)))
 }
 
+/// 202 when the call was allowed and the turn runs on, 204 when it was denied. JSON only, like
+/// `send`: an allow spends money.
+async fn decide(
+    State(chat): State<Arc<Chat>>,
+    Extension(user): Extension<UserId>,
+    Path(id): Path<i64>,
+    Json(input): Json<Decision>,
+) -> Result<StatusCode, SessionError> {
+    let allow = input.allow;
+    chat.decide(user, id, input).await?;
+    Ok(if allow {
+        StatusCode::ACCEPTED
+    } else {
+        StatusCode::NO_CONTENT
+    })
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StopRequest {}
@@ -807,8 +1023,8 @@ async fn defaults(State(chat): State<Arc<Chat>>) -> Json<SessionDefaults> {
     })
 }
 
-async fn list_tools() -> Json<Vec<ToolInfo>> {
-    Json(tools::infos())
+async fn list_tools() -> Json<Vec<ToolsetInfo>> {
+    Json(tools::toolsets())
 }
 
 #[cfg(test)]
@@ -853,7 +1069,8 @@ mod tests {
         let user = db
             .call(|conn| {
                 let user = insert_user(conn, "ann@example.com");
-                let session = sessions::create(conn, user, "test", "vendor/model", &[])?;
+                let session =
+                    sessions::create(conn, user, "test", "vendor/model", &Default::default())?;
                 assert_eq!(session.id, SESSION);
                 Ok(user)
             })
@@ -878,7 +1095,9 @@ mod tests {
         async fn new_session(&self, model: &'static str) -> i64 {
             let user = self.user;
             self.db
-                .call(move |conn| sessions::create(conn, user, "another", model, &[]))
+                .call(move |conn| {
+                    sessions::create(conn, user, "another", model, &Default::default())
+                })
                 .await
                 .unwrap()
                 .id
@@ -1679,7 +1898,7 @@ mod tests {
         let user = db
             .call(|conn| {
                 let user = insert_user(conn, "ann@example.com");
-                sessions::create(conn, user, "t", "a/b", &[])?;
+                sessions::create(conn, user, "t", "a/b", &Default::default())?;
                 Ok(user)
             })
             .await
@@ -1704,7 +1923,9 @@ mod tests {
             &app,
             Method::POST,
             "/sessions",
-            Some(json!({ "text": "hi", "model": null, "disabled_tools": [] })),
+            Some(
+                json!({ "text": "hi", "model": null, "hidden_toolsets": [], "tool_policies": {} }),
+            ),
         )
         .await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
@@ -1886,7 +2107,7 @@ mod tests {
                 &app,
                 Method::POST,
                 "/sessions",
-                Some(json!({ "text": format!("go {n}"), "model": null, "disabled_tools": [] })),
+                Some(json!({ "text": format!("go {n}"), "model": null, "hidden_toolsets": [], "tool_policies": {} })),
             )
             .await;
             assert_eq!(status, StatusCode::ACCEPTED);
@@ -1902,7 +2123,7 @@ mod tests {
             &app,
             Method::POST,
             "/sessions",
-            Some(json!({ "text": "fifth", "model": null, "disabled_tools": [] })),
+            Some(json!({ "text": "fifth", "model": null, "hidden_toolsets": [], "tool_policies": {} })),
         )
         .await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
@@ -1969,7 +2190,8 @@ mod tests {
             Some(json!({
                 "text": long,
                 "model": "other/model",
-                "disabled_tools": ["get_budget", "create_project", "get_budget"],
+                "hidden_toolsets": ["usage", "usage"],
+                "tool_policies": { "create_project": "ask", "list_projects": "allow" },
             })),
         )
         .await;
@@ -1979,18 +2201,23 @@ mod tests {
         assert_eq!(session["id"], 2);
         assert_eq!(session["title"], format!("{}…", "é".repeat(80)));
         assert_eq!(session["model"], "other/model");
+        assert_eq!(session["hidden_toolsets"], json!(["usage"]));
         assert_eq!(
-            session["disabled_tools"],
-            json!(["create_project", "get_budget"])
+            session["tool_policies"],
+            json!({ "create_project": "ask", "get_budget": "allow", "list_projects": "allow" })
         );
+        assert_eq!(session["awaiting_approval"], Value::Null);
         assert_eq!(session["running"], true);
         assert_eq!(reply["entry"]["kind"], "user");
         assert_eq!(reply["entry"]["text"], long.as_str());
 
         h.chat.wait_for_turn(2).await;
-        // The turn ran on the session's model with only the tool left on.
+        // The turn ran on the session's model with only the shown toolset on.
         assert_eq!(h.fake.seen()[0].body["model"], "other/model");
-        assert_eq!(h.request_tools(0).unwrap(), ["list_projects"]);
+        assert_eq!(
+            h.request_tools(0).unwrap(),
+            ["list_projects", "create_project"]
+        );
         assert_eq!(kinds(&h.transcript_of(2).await), ["user", "assistant"]);
         assert!(h.transcript().await.is_empty());
 
@@ -1999,7 +2226,7 @@ mod tests {
             &app,
             Method::POST,
             "/sessions",
-            Some(json!({ "text": "short", "model": null, "disabled_tools": [] })),
+            Some(json!({ "text": "short", "model": null, "hidden_toolsets": [], "tool_policies": {} })),
         )
         .await;
         assert_eq!(reply["session"]["model"], "vendor/model");
@@ -2012,26 +2239,36 @@ mod tests {
         let h = harness(vec![]).await;
         let app = app(&h);
         let bad = [
-            json!({ "text": "  ", "model": null, "disabled_tools": [] }),
-            json!({ "text": "x".repeat(MAX_USER_CHARS + 1), "model": null, "disabled_tools": [] }),
-            json!({ "text": "hi", "model": "not a model", "disabled_tools": [] }),
-            json!({ "text": "hi", "model": null, "disabled_tools": ["frobnicate"] }),
+            json!({ "text": "  ", "model": null, "hidden_toolsets": [], "tool_policies": {} }),
+            json!({ "text": "x".repeat(MAX_USER_CHARS + 1), "model": null, "hidden_toolsets": [], "tool_policies": {} }),
+            json!({ "text": "hi", "model": "not a model", "hidden_toolsets": [], "tool_policies": {} }),
+            json!({ "text": "hi", "model": null, "hidden_toolsets": ["frobnicate"], "tool_policies": {} }),
+            // A tool's name is not a toolset's, and a toolset's is not a tool's.
+            json!({ "text": "hi", "model": null, "hidden_toolsets": ["get_budget"], "tool_policies": {} }),
+            json!({ "text": "hi", "model": null, "hidden_toolsets": [], "tool_policies": { "usage": "deny" } }),
         ];
         for body in bad {
             let (status, reply) = call(&app, Method::POST, "/sessions", Some(body.clone())).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
             assert!(reply["error"].is_string());
         }
-        // A misspelled field is refused, not ignored (a typo in `disabled_tools` would leave a
-        // tool on).
-        let (status, _) = call(
+        let (_, reply) = call(
             &app,
             Method::POST,
             "/sessions",
-            Some(json!({ "text": "hi", "model": null, "disabled_tools": [], "disabledTools": [] })),
+            Some(json!({ "text": "hi", "model": null, "hidden_toolsets": [], "tool_policies": { "frobnicate": "deny" } })),
         )
         .await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(reply["error"].as_str().unwrap().contains("frobnicate"));
+        // A misspelled field, or a policy that isn't allow, ask or deny, is refused, not
+        // ignored (a typo would leave a tool on).
+        for body in [
+            json!({ "text": "hi", "model": null, "hidden_toolsets": [], "tool_policies": {}, "hiddenToolsets": [] }),
+            json!({ "text": "hi", "model": null, "hidden_toolsets": [], "tool_policies": { "get_budget": "never" } }),
+        ] {
+            let (status, _) = call(&app, Method::POST, "/sessions", Some(body.clone())).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        }
 
         let (_, listed) = call(&app, Method::GET, "/sessions", None).await;
         assert_eq!(listed.as_array().unwrap().len(), 1);
@@ -2053,14 +2290,11 @@ mod tests {
             &app,
             Method::PATCH,
             &uri,
-            Some(json!({ "disabled_tools": ["get_budget", "list_projects", "get_budget"] })),
+            Some(json!({ "hidden_toolsets": ["usage", "projects", "usage"] })),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            body["disabled_tools"],
-            json!(["get_budget", "list_projects"])
-        );
+        assert_eq!(body["hidden_toolsets"], json!(["projects", "usage"]));
         assert_eq!(body["model"], "vendor/model", "the model stays");
         assert!(body["updated_at"].as_str().unwrap() > long_ago);
 
@@ -2074,25 +2308,26 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["model"], "~anthropic/claude-sonnet-latest");
         assert_eq!(
-            body["disabled_tools"],
-            json!(["get_budget", "list_projects"]),
-            "the switches stay"
+            body["hidden_toolsets"],
+            json!(["projects", "usage"]),
+            "the hidden toolsets stay"
         );
         let (_, body) = call(
             &app,
             Method::PATCH,
             &uri,
-            Some(json!({ "disabled_tools": [] })),
+            Some(json!({ "hidden_toolsets": [] })),
         )
         .await;
-        assert_eq!(body["disabled_tools"], json!([]));
+        assert_eq!(body["hidden_toolsets"], json!([]));
 
         // Refusals change nothing.
         for bad in [
             json!({ "model": "no slash" }),
             json!({ "model": "a/b/c" }),
             json!({ "model": "" }),
-            json!({ "disabled_tools": ["create_project", "frobnicate"] }),
+            json!({ "hidden_toolsets": ["projects", "frobnicate"] }),
+            json!({ "tool_policies": { "get_budget": "ask", "frobnicate": "deny" } }),
         ] {
             let (status, reply) = call(&app, Method::PATCH, &uri, Some(bad.clone())).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
@@ -2102,13 +2337,62 @@ mod tests {
             &app,
             Method::PATCH,
             &uri,
-            Some(json!({ "disabledTools": [] })),
+            Some(json!({ "hiddenToolsets": [] })),
         )
         .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         let (_, state) = call(&app, Method::GET, &uri, None).await;
         assert_eq!(state["session"]["model"], "~anthropic/claude-sonnet-latest");
-        assert_eq!(state["session"]["disabled_tools"], json!([]));
+        assert_eq!(state["session"]["hidden_toolsets"], json!([]));
+        assert_eq!(
+            state["session"]["tool_policies"]["get_budget"], "allow",
+            "a refused PATCH applied none of its policies"
+        );
+    }
+
+    #[tokio::test]
+    async fn patching_tool_policies_merges_them_into_the_stored_ones() {
+        let h = harness(vec![]).await;
+        let app = app(&h);
+        let uri = format!("/sessions/{SESSION}");
+        let patch = |body: Value| {
+            let app = app.clone();
+            let uri = uri.clone();
+            async move {
+                let (status, session) = call(&app, Method::PATCH, &uri, Some(body)).await;
+                assert_eq!(status, StatusCode::OK);
+                session["tool_policies"].clone()
+            }
+        };
+        assert_eq!(
+            patch(json!({})).await,
+            json!({ "create_project": "allow", "get_budget": "allow", "list_projects": "allow" }),
+            "every tool shows, allow by default"
+        );
+        assert_eq!(
+            patch(json!({ "tool_policies": { "create_project": "ask" } })).await,
+            json!({ "create_project": "ask", "get_budget": "allow", "list_projects": "allow" })
+        );
+        // The next PATCH names other tools: create_project keeps its policy.
+        assert_eq!(
+            patch(json!({ "tool_policies": { "get_budget": "deny", "list_projects": "ask" } }))
+                .await,
+            json!({ "create_project": "ask", "get_budget": "deny", "list_projects": "ask" })
+        );
+        // Naming a tool sets it, allow included, and the others stay.
+        assert_eq!(
+            patch(json!({ "tool_policies": { "create_project": "allow" } })).await,
+            json!({ "create_project": "allow", "get_budget": "deny", "list_projects": "ask" })
+        );
+        // Other fields, and an empty map, leave them be.
+        assert_eq!(
+            patch(json!({ "model": "a/b", "hidden_toolsets": ["usage"] })).await,
+            json!({ "create_project": "allow", "get_budget": "deny", "list_projects": "ask" })
+        );
+        assert_eq!(
+            patch(json!({ "tool_policies": {} })).await,
+            json!({ "create_project": "allow", "get_budget": "deny", "list_projects": "ask" })
+        );
     }
 
     #[tokio::test]
@@ -2160,7 +2444,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_disabled_tool_is_not_offered_not_listed_and_not_run_if_called_anyway() {
+    async fn a_hidden_toolset_is_not_offered_not_listed_and_not_run_if_called_anyway() {
         let h = harness(vec![
             calls_reply(&[("c1", "create_project", r#"{"name":"Sneaky"}"#)]),
             text_reply("I couldn't."),
@@ -2170,19 +2454,22 @@ mod tests {
             &app(&h),
             Method::PATCH,
             &format!("/sessions/{SESSION}"),
-            Some(json!({ "disabled_tools": ["create_project"] })),
+            Some(json!({ "hidden_toolsets": ["projects"] })),
         )
         .await;
         let entries = h.say("make a project").await;
 
-        // The request left the tool out of `tools` and out of the prompt's list.
-        assert_eq!(h.request_tools(0).unwrap(), ["list_projects", "get_budget"]);
+        // The request left the toolset's tools out of `tools` and out of the prompt's list.
+        assert_eq!(h.request_tools(0).unwrap(), ["get_budget"]);
         let prompt = h.request_messages(0)[0]["content"]
             .as_str()
             .unwrap()
             .to_owned();
-        assert!(prompt.contains("- list_projects:") && prompt.contains("- get_budget:"));
-        assert!(!prompt.contains("create_project"), "{prompt}");
+        assert!(prompt.contains("- get_budget:"));
+        assert!(
+            !prompt.contains("create_project") && !prompt.contains("list_projects"),
+            "{prompt}"
+        );
         // The model called it anyway: an error result, and no project.
         assert_eq!(
             kinds(&entries),
@@ -2195,24 +2482,24 @@ mod tests {
             panic!()
         };
         assert!(*is_error);
-        assert_eq!(output, "create_project is turned off in this session");
+        assert_eq!(output, "create_project isn't offered in this session");
         assert!(h.project_names().await.is_empty());
         // ...and the model was shown that error.
         assert_eq!(
             h.request_messages(1).last().unwrap()["content"],
-            "create_project is turned off in this session"
+            "create_project isn't offered in this session"
         );
     }
 
     #[tokio::test]
-    async fn another_sessions_switches_do_not_apply() {
+    async fn another_sessions_tool_settings_do_not_apply() {
         let h = harness(vec![text_reply("a"), text_reply("b")]).await;
         let other = h.new_session("vendor/model").await;
         call(
             &app(&h),
             Method::PATCH,
             &format!("/sessions/{other}"),
-            Some(json!({ "disabled_tools": ["get_budget"] })),
+            Some(json!({ "hidden_toolsets": ["usage"], "tool_policies": { "create_project": "deny" } })),
         )
         .await;
         h.say("one").await;
@@ -2225,13 +2512,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn with_every_tool_off_the_request_has_no_tools_field() {
+    async fn with_every_toolset_hidden_the_request_has_no_tools_field() {
         let h = harness(vec![text_reply("just talking")]).await;
         call(
             &app(&h),
             Method::PATCH,
             &format!("/sessions/{SESSION}"),
-            Some(json!({ "disabled_tools": ["list_projects", "create_project", "get_budget"] })),
+            Some(json!({ "hidden_toolsets": ["projects", "usage"] })),
         )
         .await;
         h.say("hi").await;
@@ -2258,11 +2545,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_tools_route_lists_each_tool_and_whether_it_writes() {
+    async fn the_tools_route_lists_each_toolset_with_its_tools_and_whether_they_write() {
         let h = harness(vec![]).await;
         let (status, body) = call(&app(&h), Method::GET, "/tools", None).await;
         assert_eq!(status, StatusCode::OK);
-        let tools = body.as_array().unwrap();
+        let sets: Vec<(&str, &str)> = body
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| (s["id"].as_str().unwrap(), s["label"].as_str().unwrap()))
+            .collect();
+        assert_eq!(sets, [("projects", "Projects"), ("usage", "Usage")]);
+        let tools: Vec<&Value> = body
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|s| s["tools"].as_array().unwrap())
+            .collect();
         let summary: Vec<(&str, bool)> = tools
             .iter()
             .map(|t| (t["name"].as_str().unwrap(), t["writes"].as_bool().unwrap()))
@@ -2275,6 +2574,7 @@ mod tests {
                 ("get_budget", false)
             ]
         );
+        assert_eq!(body[0]["tools"].as_array().unwrap().len(), 2);
         assert!(
             tools
                 .iter()
@@ -2376,12 +2676,22 @@ mod tests {
             })
         );
 
-        // Turning a tool off shrinks the tool estimate; turning all off zeroes it.
+        // Denying a tool keeps it offered, so the estimate stays; hiding a toolset shrinks it;
+        // hiding all of them zeroes it.
         call(
             &app,
             Method::PATCH,
             &format!("/sessions/{SESSION}"),
-            Some(json!({ "disabled_tools": ["get_budget"] })),
+            Some(json!({ "tool_policies": { "get_budget": "deny" } })),
+        )
+        .await;
+        let (_, denied) = call(&app, Method::GET, &uri, None).await;
+        assert_eq!(denied["tool_tokens"], after["tool_tokens"]);
+        call(
+            &app,
+            Method::PATCH,
+            &format!("/sessions/{SESSION}"),
+            Some(json!({ "hidden_toolsets": ["usage"] })),
         )
         .await;
         let (_, fewer) = call(&app, Method::GET, &uri, None).await;
@@ -2390,7 +2700,7 @@ mod tests {
             &app,
             Method::PATCH,
             &format!("/sessions/{SESSION}"),
-            Some(json!({ "disabled_tools": ["get_budget", "create_project", "list_projects"] })),
+            Some(json!({ "hidden_toolsets": ["usage", "projects"] })),
         )
         .await;
         let (_, none) = call(&app, Method::GET, &uri, None).await;
@@ -2516,5 +2826,671 @@ mod tests {
                 "prompt_tokens": 7, "completion_tokens": 3, "cached_tokens": 0,
             })
         );
+    }
+
+    // Tool policies and approvals.
+
+    /// Sets tool settings of `session` through the API.
+    async fn patch_tools(h: &Harness, session: i64, body: Value) {
+        let (status, _) = call(
+            &app(h),
+            Method::PATCH,
+            &format!("/sessions/{session}"),
+            Some(body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    /// The tool results of a transcript as (call id, output, is_error), in order.
+    fn results(entries: &[ChatEntry]) -> Vec<(String, String, bool)> {
+        entries
+            .iter()
+            .filter_map(|entry| match entry {
+                ChatEntry::ToolResult {
+                    tool_call_id,
+                    output,
+                    is_error,
+                    ..
+                } => Some((tool_call_id.clone(), output.clone(), *is_error)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    async fn awaiting(h: &Harness) -> Option<String> {
+        let user = h.user;
+        h.db.call(move |conn| sessions::get(conn, user, SESSION))
+            .await
+            .unwrap()
+            .unwrap()
+            .awaiting_approval
+    }
+
+    async fn decide_call(h: &Harness, call_id: &str, allow: bool) {
+        let decision = Decision {
+            call_id: call_id.into(),
+            allow,
+        };
+        h.chat
+            .decide(h.user, SESSION, decision)
+            .await
+            .expect("decision accepted");
+        h.chat.wait_for_turn(SESSION).await;
+    }
+
+    #[tokio::test]
+    async fn a_hidden_tool_is_refused_before_its_policy_and_a_denied_one_before_its_arguments() {
+        let h = harness(vec![
+            calls_reply(&[
+                ("c1", "get_budget", "{}"),
+                ("c2", "create_project", "{"),
+                ("c3", "frobnicate", "{}"),
+            ]),
+            text_reply("Sorry."),
+        ])
+        .await;
+        patch_tools(
+            &h,
+            SESSION,
+            json!({ "hidden_toolsets": ["usage"],
+                    "tool_policies": { "get_budget": "deny", "create_project": "deny" } }),
+        )
+        .await;
+        let entries = h.say("go").await;
+
+        let got = results(&entries);
+        assert_eq!(got.len(), 3);
+        // Hidden beats deny.
+        assert_eq!(got[0].1, "get_budget isn't offered in this session");
+        // Deny comes before the arguments are looked at (they are not valid JSON).
+        assert_eq!(
+            got[1].1,
+            "create_project is denied in this session's tool settings"
+        );
+        assert!(
+            got[2].1.starts_with("unknown tool \"frobnicate\""),
+            "{}",
+            got[2].1
+        );
+        assert!(got.iter().all(|(_, _, is_error)| *is_error));
+        // A denied tool stays offered; a hidden one doesn't.
+        assert_eq!(
+            h.request_tools(0).unwrap(),
+            ["list_projects", "create_project"]
+        );
+        assert_valid(&entries);
+        assert_eq!(
+            h.fake.seen().len(),
+            2,
+            "the model saw the errors and answered"
+        );
+        assert!(h.project_names().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn invalid_arguments_are_refused_before_asking_and_the_first_valid_ask_stops_the_turn() {
+        let h = harness(vec![calls_reply(&[
+            ("a", "create_project", "{"),
+            ("b", "get_budget", r#"{"x":1}"#),
+            ("c", "list_projects", "{}"),
+            ("d", "create_project", r#"{"name":"Later"}"#),
+        ])])
+        .await;
+        patch_tools(
+            &h,
+            SESSION,
+            json!({ "tool_policies": { "create_project": "ask", "get_budget": "ask",
+                                       "list_projects": "ask" } }),
+        )
+        .await;
+        let entries = h.say("go").await;
+
+        // a and b are bad calls: errors, not questions. c is the first to ask; d waits behind it.
+        assert_eq!(
+            kinds(&entries),
+            ["user", "assistant", "tool_result", "tool_result"]
+        );
+        let got = results(&entries);
+        assert!(got[0].1.contains("invalid arguments"), "{}", got[0].1);
+        assert!(got[1].1.contains("unknown field"), "{}", got[1].1);
+        assert_eq!(awaiting(&h).await.as_deref(), Some("c"));
+        assert_eq!(h.chat.running_turns(), 0, "nothing runs while it waits");
+        assert_eq!(h.fake.seen().len(), 1, "and the model isn't called again");
+        assert!(h.project_names().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn calls_past_the_cap_are_not_run_even_if_they_would_ask() {
+        let mut calls: Vec<(String, &str, &str)> = (0..MAX_TOOL_CALLS_PER_REPLY)
+            .map(|i| (format!("c{i}"), "frobnicate", "{}"))
+            .collect();
+        calls.push(("last".into(), "list_projects", "{}"));
+        let refs: Vec<(&str, &str, &str)> = calls
+            .iter()
+            .map(|(id, n, a)| (id.as_str(), *n, *a))
+            .collect();
+        let h = harness(vec![calls_reply(&refs), text_reply("ok")]).await;
+        patch_tools(
+            &h,
+            SESSION,
+            json!({ "tool_policies": { "list_projects": "ask" } }),
+        )
+        .await;
+        let entries = h.say("many").await;
+
+        assert_eq!(awaiting(&h).await, None);
+        let last = results(&entries).pop().unwrap();
+        assert_eq!(last.0, "last");
+        assert!(last.1.starts_with("not run: at most 16"), "{}", last.1);
+        assert_valid(&entries);
+    }
+
+    #[tokio::test]
+    async fn allowing_a_waiting_call_runs_it_and_the_rest_and_a_second_ask_stops_again() {
+        let h = harness(vec![
+            calls_reply(&[
+                ("a", "create_project", r#"{"name":"One"}"#),
+                ("b", "list_projects", "{}"),
+                ("c", "create_project", r#"{"name":"Two"}"#),
+            ]),
+            text_reply("Both are made."),
+        ])
+        .await;
+        patch_tools(
+            &h,
+            SESSION,
+            json!({ "tool_policies": { "create_project": "ask" } }),
+        )
+        .await;
+
+        // The first ask stops the turn before anything ran.
+        let entries = h.say("make two").await;
+        assert_eq!(kinds(&entries), ["user", "assistant"]);
+        assert_eq!(awaiting(&h).await.as_deref(), Some("a"));
+        assert!(h.project_names().await.is_empty());
+
+        // Allowing `a` runs it, then `b` (allowed by its policy), then `c` asks.
+        decide_call(&h, "a", true).await;
+        let entries = h.transcript().await;
+        assert_eq!(
+            kinds(&entries),
+            ["user", "assistant", "tool_result", "tool_result"]
+        );
+        let got = results(&entries);
+        assert_eq!((got[0].0.as_str(), got[0].2), ("a", false));
+        assert!(got[0].1.contains("One"));
+        assert_eq!((got[1].0.as_str(), got[1].2), ("b", false));
+        assert!(got[1].1.contains("One"), "b ran after a: {}", got[1].1);
+        assert_eq!(awaiting(&h).await.as_deref(), Some("c"));
+        assert_eq!(h.project_names().await, ["One"]);
+        assert_eq!(h.fake.seen().len(), 1, "still no second model call");
+
+        // Allowing `c` runs it and the model goes on, seeing all three results in order.
+        decide_call(&h, "c", true).await;
+        let entries = h.transcript().await;
+        assert_eq!(
+            kinds(&entries),
+            [
+                "user",
+                "assistant",
+                "tool_result",
+                "tool_result",
+                "tool_result",
+                "assistant"
+            ]
+        );
+        assert_valid(&entries);
+        assert_eq!(awaiting(&h).await, None);
+        assert_eq!(h.project_names().await, ["One", "Two"]);
+        let second = h.request_messages(1);
+        let tool_ids: Vec<&str> = second
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .map(|m| m["tool_call_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(tool_ids, ["a", "b", "c"]);
+        assert_eq!(second.last().unwrap()["role"], "tool");
+        assert_eq!(h.fake.seen().len(), 2);
+
+        // An answered decision can't be given again.
+        let again = Decision {
+            call_id: "c".into(),
+            allow: true,
+        };
+        assert!(matches!(
+            h.chat.decide(h.user, SESSION, again).await,
+            Err(SessionError::NotWaiting)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_resumed_turn_gets_a_fresh_model_call_budget() {
+        let mut script = vec![calls_reply(&[("ask", "create_project", r#"{"name":"p"}"#)])];
+        script.extend(
+            (0..MAX_MODEL_CALLS + 1)
+                .map(|i| calls_reply(&[(&format!("g{i}"), "get_budget", "{}")])),
+        );
+        let h = harness(script).await;
+        patch_tools(
+            &h,
+            SESSION,
+            json!({ "tool_policies": { "create_project": "ask" } }),
+        )
+        .await;
+        h.say("go").await;
+        assert_eq!(h.fake.seen().len(), 1);
+
+        decide_call(&h, "ask", true).await;
+        // The resumed turn made its own ten model calls before it gave up.
+        assert_eq!(h.fake.seen().len(), 1 + MAX_MODEL_CALLS);
+        let entries = h.transcript().await;
+        assert!(notice_text(entries.last().unwrap()).contains("10 model calls"));
+        assert_valid(&entries);
+    }
+
+    #[tokio::test]
+    async fn an_approved_call_is_still_refused_if_its_toolset_was_hidden_meanwhile() {
+        let h = harness(vec![
+            calls_reply(&[("a", "create_project", r#"{"name":"Late"}"#)]),
+            text_reply("Couldn't."),
+        ])
+        .await;
+        patch_tools(
+            &h,
+            SESSION,
+            json!({ "tool_policies": { "create_project": "ask" } }),
+        )
+        .await;
+        h.say("go").await;
+        patch_tools(&h, SESSION, json!({ "hidden_toolsets": ["projects"] })).await;
+        decide_call(&h, "a", true).await;
+
+        let entries = h.transcript().await;
+        assert_eq!(
+            results(&entries)[0].1,
+            "create_project isn't offered in this session"
+        );
+        assert!(h.project_names().await.is_empty());
+        assert_valid(&entries);
+    }
+
+    #[tokio::test]
+    async fn denying_a_waiting_call_answers_it_and_the_rest_without_a_model_call() {
+        let h = harness(vec![
+            calls_reply(&[
+                ("a", "create_project", r#"{"name":"One"}"#),
+                ("b", "list_projects", "{}"),
+            ]),
+            text_reply("Understood."),
+        ])
+        .await;
+        patch_tools(
+            &h,
+            SESSION,
+            json!({ "tool_policies": { "create_project": "ask" } }),
+        )
+        .await;
+        h.say("make one").await;
+
+        let status = call(
+            &app(&h),
+            Method::POST,
+            &format!("/sessions/{SESSION}/decision"),
+            Some(json!({ "call_id": "a", "allow": false })),
+        )
+        .await
+        .0;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        let entries = h.transcript().await;
+        assert_eq!(
+            kinds(&entries),
+            ["user", "assistant", "tool_result", "tool_result", "notice"]
+        );
+        assert_eq!(notice_text(&entries[4]), "Stopped: a tool call was denied.");
+        let got = results(&entries);
+        assert_eq!(got[0], ("a".into(), "Denied by the user.".into(), true));
+        assert_eq!(
+            got[1],
+            (
+                "b".into(),
+                "not run: an earlier call was denied".into(),
+                true
+            )
+        );
+        assert_valid(&entries);
+        assert_eq!(awaiting(&h).await, None);
+        assert_eq!(h.chat.running_turns(), 0);
+        assert_eq!(h.fake.seen().len(), 1, "a denial makes no model call");
+        assert!(h.project_names().await.is_empty());
+
+        // The user's next message goes on from there, and the model sees the denial. The denial
+        // is a clean end, so the message doesn't add an "interrupted" notice.
+        let entries = h.say("do something else").await;
+        assert_eq!(
+            kinds(&entries),
+            [
+                "user",
+                "assistant",
+                "tool_result",
+                "tool_result",
+                "notice",
+                "user",
+                "assistant"
+            ]
+        );
+        let sent = h.request_messages(1);
+        let tool_messages: Vec<&str> = sent
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .map(|m| m["content"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            tool_messages,
+            ["Denied by the user.", "not run: an earlier call was denied"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_message_while_waiting_answers_the_waiting_calls_as_not_approved() {
+        let h = harness(vec![
+            calls_reply(&[
+                ("a", "list_projects", "{}"),
+                ("b", "create_project", r#"{"name":"One"}"#),
+                ("c", "list_projects", "{}"),
+            ]),
+            text_reply("Sure, something else."),
+        ])
+        .await;
+        patch_tools(
+            &h,
+            SESSION,
+            json!({ "tool_policies": { "create_project": "ask" } }),
+        )
+        .await;
+        h.say("make one").await;
+        assert_eq!(awaiting(&h).await.as_deref(), Some("b"));
+
+        let entries = h.say("never mind").await;
+        // `a` ran before the ask; `b` and `c` are "not approved"; no "interrupted" notice.
+        assert_eq!(
+            kinds(&entries),
+            [
+                "user",
+                "assistant",
+                "tool_result",
+                "tool_result",
+                "tool_result",
+                "user",
+                "assistant"
+            ]
+        );
+        let got = results(&entries);
+        assert!(!got[0].2);
+        for (_, output, is_error) in &got[1..] {
+            assert!(*is_error);
+            assert_eq!(
+                output,
+                "not run: the user sent a message instead of approving it"
+            );
+        }
+        assert_valid(&entries);
+        assert_eq!(awaiting(&h).await, None);
+        assert!(h.project_names().await.is_empty());
+        let roles: Vec<String> = h
+            .request_messages(1)
+            .iter()
+            .map(|m| m["role"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            roles,
+            [
+                "system",
+                "user",
+                "assistant",
+                "tool",
+                "tool",
+                "tool",
+                "user"
+            ]
+        );
+    }
+
+    fn decision_uri(session: i64) -> String {
+        format!("/sessions/{session}/decision")
+    }
+
+    fn decision(call_id: &str, allow: bool) -> Option<Value> {
+        Some(json!({ "call_id": call_id, "allow": allow }))
+    }
+
+    async fn wait_on(h: &Harness, session: i64, call_id: &'static str) {
+        h.db.call(move |conn| sessions::set_awaiting(conn, session, call_id))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_decision_on_a_missing_or_foreign_session_is_404() {
+        let h = harness(vec![]).await;
+        wait_on(&h, SESSION, "a").await;
+        let bob =
+            h.db.call(|conn| Ok(insert_user(conn, "bob@example.com")))
+                .await
+                .unwrap();
+        for (app, session) in [(app_as(&h, bob), SESSION), (app(&h), 999)] {
+            for allow in [true, false] {
+                let (status, body) = call(
+                    &app,
+                    Method::POST,
+                    &decision_uri(session),
+                    decision("a", allow),
+                )
+                .await;
+                assert_eq!(status, StatusCode::NOT_FOUND);
+                assert_eq!(body["error"], "no such session");
+            }
+        }
+        assert_eq!(awaiting(&h).await.as_deref(), Some("a"), "nothing changed");
+        assert!(h.fake.seen().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_decision_for_another_call_or_a_session_that_isnt_waiting_is_409_and_changes_nothing()
+    {
+        let h = harness(vec![]).await;
+        let app = app(&h);
+        // Not waiting at all.
+        for allow in [true, false] {
+            let (status, _) = call(
+                &app,
+                Method::POST,
+                &decision_uri(SESSION),
+                decision("a", allow),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT);
+        }
+        // Waiting on `a`, answered for `b`.
+        wait_on(&h, SESSION, "a").await;
+        for allow in [true, false] {
+            let (status, body) = call(
+                &app,
+                Method::POST,
+                &decision_uri(SESSION),
+                decision("b", allow),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert!(body["error"].as_str().unwrap().contains("isn't waiting"));
+        }
+        assert_eq!(awaiting(&h).await.as_deref(), Some("a"));
+        assert!(h.transcript().await.is_empty());
+        assert_eq!(h.chat.running_turns(), 0);
+        assert!(h.fake.seen().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_decision_while_a_turn_runs_is_409_and_leaves_the_wait_alone() {
+        let g = gated(vec![text_reply("done")]);
+        let h = harness(g.replies).await;
+        let app = app(&h);
+        h.chat.send(h.user, SESSION, "go".into()).await.unwrap();
+        g.arrived[0].notified().await;
+        // A turn sets the wait just before it ends; an answer in that gap must wait its turn.
+        wait_on(&h, SESSION, "a").await;
+        for allow in [true, false] {
+            let (status, _) = call(
+                &app,
+                Method::POST,
+                &decision_uri(SESSION),
+                decision("a", allow),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT);
+        }
+        assert_eq!(awaiting(&h).await.as_deref(), Some("a"));
+        g.gates[0].notify_one();
+        h.chat.wait_idle().await;
+    }
+
+    #[tokio::test]
+    async fn allowing_without_a_key_is_503_but_denying_needs_none() {
+        let fake = FakeEndpoint::start(vec![]).await;
+        let db = Db::open_in_memory().unwrap();
+        let chat = Arc::new(Chat::new(
+            db.clone(),
+            Arc::new(ChatCompletions::new(fake.base.clone(), None, "m".into())),
+            keyless_openrouter(),
+        ));
+        let user = db
+            .call(|conn| {
+                let user = insert_user(conn, "ann@example.com");
+                sessions::create(conn, user, "t", "a/b", &Default::default())?;
+                chat_store::insert_user(conn, 1, "go")?;
+                conn.execute(
+                    "INSERT INTO chat_entries (session_id, kind, model, tool_calls)
+                     VALUES (1, 'assistant', 'm',
+                             '[{\"id\":\"a\",\"name\":\"list_projects\",\"arguments\":\"{}\"}]')",
+                    [],
+                )?;
+                sessions::set_awaiting(conn, 1, "a")?;
+                Ok(user)
+            })
+            .await
+            .unwrap();
+        let app = routes().layer(Extension(user)).with_state(chat);
+
+        let (status, body) = call(&app, Method::POST, &decision_uri(1), decision("a", true)).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap()
+                .contains("OPENROUTER_API_KEY")
+        );
+        let waiting: Option<String> = db
+            .call(|conn| {
+                conn.query_row("SELECT awaiting_call_id FROM chat_sessions", [], |r| {
+                    r.get(0)
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(waiting.as_deref(), Some("a"), "the refusal kept the wait");
+
+        let (status, _) = call(&app, Method::POST, &decision_uri(1), decision("a", false)).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(fake.seen().is_empty());
+    }
+
+    #[tokio::test]
+    async fn allowing_at_the_turn_cap_is_429_and_keeps_the_wait_while_denying_still_works() {
+        let g = gated((0..4).map(|n| text_reply(&format!("t{n}"))).collect());
+        let h = harness(g.replies).await;
+        let app = app(&h);
+        for n in 0..4 {
+            let (status, _) = call(
+                &app,
+                Method::POST,
+                "/sessions",
+                Some(json!({ "text": format!("go {n}"), "model": null,
+                             "hidden_toolsets": [], "tool_policies": {} })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED);
+        }
+        for arrived in &g.arrived {
+            arrived.notified().await;
+        }
+        h.db.call(|conn| {
+            chat_store::insert_user(conn, SESSION, "go")?;
+            conn.execute(
+                "INSERT INTO chat_entries (session_id, kind, model, tool_calls)
+                 VALUES (1, 'assistant', 'm',
+                         '[{\"id\":\"a\",\"name\":\"list_projects\",\"arguments\":\"{}\"}]')",
+                [],
+            )
+        })
+        .await
+        .unwrap();
+        wait_on(&h, SESSION, "a").await;
+
+        let (status, body) = call(
+            &app,
+            Method::POST,
+            &decision_uri(SESSION),
+            decision("a", true),
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(body["error"].as_str().unwrap().contains('4'));
+        assert_eq!(awaiting(&h).await.as_deref(), Some("a"));
+
+        let (status, _) = call(
+            &app,
+            Method::POST,
+            &decision_uri(SESSION),
+            decision("a", false),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(awaiting(&h).await, None);
+        for gate in &g.gates {
+            gate.notify_one();
+        }
+        h.chat.wait_idle().await;
+    }
+
+    #[tokio::test]
+    async fn a_decision_takes_only_json_with_exactly_its_fields() {
+        let h = harness(vec![]).await;
+        wait_on(&h, SESSION, "a").await;
+        let app = app(&h);
+        for body in [
+            json!({ "call_id": "a" }),
+            json!({ "allow": true }),
+            json!({ "call_id": "a", "allow": true, "extra": 1 }),
+            json!({ "call_id": "a", "allow": "yes" }),
+        ] {
+            let (status, _) = call(
+                &app,
+                Method::POST,
+                &decision_uri(SESSION),
+                Some(body.clone()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        }
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(decision_uri(SESSION))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from("call_id=a&allow=true"))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert_eq!(awaiting(&h).await.as_deref(), Some("a"));
     }
 }

@@ -234,15 +234,13 @@ pub fn entries(
     }
 }
 
-/// Makes the session's transcript valid again after a turn that didn't finish (a crash, a
-/// shutdown, a panic), and says so. Call it before storing a new user message, inside that
-/// transaction.
-///
-/// The model API requires a result for every tool call. Each turn is repaired before the next
-/// starts, so only the newest assistant entry that has tool calls can be missing results; it
-/// gets "not run" results (errors) for them. If the transcript ends in a user message or a tool
-/// result, or anything was repaired, a notice records the interruption.
-pub fn repair(conn: &Connection, session: i64) -> rusqlite::Result<()> {
+/// The tool calls of the session's newest assistant entry that has any, and that have no result
+/// yet, oldest first, each with its position in that reply. Each turn answers its calls before
+/// the next starts, so no older entry can be missing results.
+pub fn unanswered_calls(
+    conn: &Connection,
+    session: i64,
+) -> rusqlite::Result<Vec<(usize, ToolCall)>> {
     let newest_with_calls: Option<(i64, String)> = conn
         .query_row(
             "SELECT id, tool_calls FROM chat_entries
@@ -252,23 +250,48 @@ pub fn repair(conn: &Connection, session: i64) -> rusqlite::Result<()> {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
+    let Some((assistant_id, calls_json)) = newest_with_calls else {
+        return Ok(Vec::new());
+    };
+    let answered: Vec<String> = conn
+        .prepare_cached(
+            "SELECT tool_call_id FROM chat_entries
+             WHERE session_id = ?1 AND kind = 'tool_result' AND id > ?2",
+        )?
+        .query_map(params![session, assistant_id], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(parse_tool_calls(&calls_json)?
+        .into_iter()
+        .enumerate()
+        .filter(|(_, call)| !answered.contains(&call.id))
+        .collect())
+}
 
+/// Makes the session's transcript valid again after a turn that didn't finish (a crash, a
+/// shutdown, a panic) or that stopped to ask the user, and says so. Call it before storing a new
+/// user message, inside that transaction.
+///
+/// The model API requires a result for every tool call. Only the newest assistant entry that has
+/// tool calls can be missing results (`unanswered_calls`); it gets "not run" results (errors) for
+/// them. If the session was waiting for the user to approve a call (`awaiting_call_id`), the wait
+/// ends, the results say the user didn't approve, and no notice is written: the new message is
+/// the answer. Otherwise, if the transcript ends in a user message or a tool result, or anything
+/// was repaired, a notice records the interruption.
+pub fn repair(conn: &Connection, session: i64) -> rusqlite::Result<()> {
+    let was_waiting = conn.execute(
+        "UPDATE chat_sessions SET awaiting_call_id = NULL
+             WHERE id = ?1 AND awaiting_call_id IS NOT NULL",
+        [session],
+    )? > 0;
+    let reason = if was_waiting {
+        "not run: the user sent a message instead of approving it"
+    } else {
+        "not run: the Director stopped before this ran"
+    };
     let mut repaired = false;
-    if let Some((assistant_id, calls_json)) = newest_with_calls {
-        let answered: Vec<String> = conn
-            .prepare_cached(
-                "SELECT tool_call_id FROM chat_entries
-                 WHERE session_id = ?1 AND kind = 'tool_result' AND id > ?2",
-            )?
-            .query_map(params![session, assistant_id], |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        for call in parse_tool_calls(&calls_json)? {
-            if !answered.contains(&call.id) {
-                let outcome = Outcome::error("not run: the Director stopped before this ran");
-                insert_tool_result(conn, session, &call, &outcome)?;
-                repaired = true;
-            }
-        }
+    for (_, call) in unanswered_calls(conn, session)? {
+        insert_tool_result(conn, session, &call, &Outcome::error(reason))?;
+        repaired = true;
     }
 
     let newest_kind: Option<String> = conn
@@ -280,7 +303,7 @@ pub fn repair(conn: &Connection, session: i64) -> rusqlite::Result<()> {
         .optional()?;
     // After repairs the newest entry is a tool result, so `repaired` alone covers that case.
     let cut_short = matches!(newest_kind.as_deref(), Some("user" | "tool_result"));
-    if repaired || cut_short {
+    if !was_waiting && (repaired || cut_short) {
         insert_notice(
             conn,
             session,
@@ -723,6 +746,72 @@ mod tests {
                 .len(),
             6
         );
+    }
+
+    #[tokio::test]
+    async fn unanswered_calls_are_the_newest_replys_calls_without_a_result_with_their_positions() {
+        let db = open().await;
+        db.call(|conn| {
+            assert!(unanswered_calls(conn, S)?.is_empty());
+            insert_user(conn, S, "go")?;
+            insert_assistant(conn, S, &reply(None, vec![call("old")]))?;
+            insert_tool_result(conn, S, &call("old"), &Outcome::ok("ok".into()))?;
+            insert_assistant(conn, S, &reply(None, vec![call("a"), call("b"), call("c")]))?;
+            insert_tool_result(conn, S, &call("a"), &Outcome::ok("ok".into()))?;
+            let ids = |conn: &Connection| -> rusqlite::Result<Vec<(usize, String)>> {
+                Ok(unanswered_calls(conn, S)?
+                    .into_iter()
+                    .map(|(index, call)| (index, call.id))
+                    .collect())
+            };
+            assert_eq!(ids(conn)?, [(1, "b".to_owned()), (2, "c".to_owned())]);
+            insert_tool_result(conn, S, &call("b"), &Outcome::ok("ok".into()))?;
+            insert_tool_result(conn, S, &call("c"), &Outcome::ok("ok".into()))?;
+            assert!(ids(conn)?.is_empty());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn repair_of_a_waiting_session_says_the_user_didnt_approve_and_ends_the_wait() {
+        let db = open().await;
+        db.call(|conn| {
+            insert_user(conn, S, "go")?;
+            insert_assistant(conn, S, &reply(None, vec![call("a"), call("b")]))?;
+            insert_tool_result(conn, S, &call("a"), &Outcome::ok("ok".into()))?;
+            conn.execute("UPDATE chat_sessions SET awaiting_call_id = 'b'", [])?;
+            repair(conn, S)
+        })
+        .await
+        .unwrap();
+        let entries = db.call(|conn| entries(conn, S, None)).await.unwrap();
+        // No "interrupted" notice: nothing was interrupted.
+        assert_eq!(
+            kinds(&entries),
+            ["user", "assistant", "tool_result", "tool_result"]
+        );
+        let ChatEntry::ToolResult {
+            output, is_error, ..
+        } = &entries[3]
+        else {
+            panic!()
+        };
+        assert!(*is_error);
+        assert_eq!(
+            output,
+            "not run: the user sent a message instead of approving it"
+        );
+        let waiting: Option<String> = db
+            .call(|conn| {
+                conn.query_row("SELECT awaiting_call_id FROM chat_sessions", [], |r| {
+                    r.get(0)
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(waiting, None);
     }
 
     #[tokio::test]

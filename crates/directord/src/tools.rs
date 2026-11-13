@@ -5,6 +5,8 @@
 //! To add a tool: a variant, an entry in `specs`, an arm in `Tool::parse`, and an arm in
 //! `DbTool::run` (database tools) or a function the chat calls (tools that only read elsewhere).
 
+use std::collections::BTreeMap;
+
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -75,6 +77,69 @@ struct CreateProjectArguments {
     name: String,
 }
 
+/// What a session does when the model calls a tool. A new session allows every tool.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum Policy {
+    /// Run the call.
+    #[default]
+    Allow,
+    /// Stop the turn until the user allows or denies the call.
+    Ask,
+    /// Give the call an error result. The tool stays offered to the model.
+    Deny,
+}
+
+/// A group of tools a session shows to the model or hides as one. Every tool is in exactly one.
+struct Toolset {
+    id: &'static str,
+    label: &'static str,
+    tools: &'static [&'static str],
+}
+
+/// In offer order: `specs` lists the tools in the same order.
+const TOOLSETS: &[Toolset] = &[
+    Toolset {
+        id: "projects",
+        label: "Projects",
+        tools: &["list_projects", "create_project"],
+    },
+    Toolset {
+        id: "usage",
+        label: "Usage",
+        tools: &["get_budget"],
+    },
+];
+
+/// A session's tool settings as stored: toolsets hidden from the model, and the policy of each
+/// tool that isn't allowed.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ToolSettings {
+    /// Known toolset ids, sorted, unique.
+    pub hidden_toolsets: Vec<String>,
+    /// Only tools whose policy isn't `Allow`; a tool that isn't here is allowed.
+    pub tool_policies: BTreeMap<String, Policy>,
+}
+
+impl ToolSettings {
+    pub fn is_hidden(&self, toolset: &str) -> bool {
+        self.hidden_toolsets.iter().any(|id| id == toolset)
+    }
+
+    pub fn policy(&self, tool: &str) -> Policy {
+        self.tool_policies.get(tool).copied().unwrap_or_default()
+    }
+
+    /// The policy of every known tool, unset ones as `Allow`.
+    pub fn all_policies(&self) -> BTreeMap<String, Policy> {
+        specs()
+            .iter()
+            .map(|spec| (spec.name.to_owned(), self.policy(spec.name)))
+            .collect()
+    }
+}
+
 /// The tools the model is offered.
 pub fn specs() -> Vec<ToolSpec> {
     vec![
@@ -130,31 +195,88 @@ pub fn infos() -> Vec<ToolInfo> {
         .collect()
 }
 
-/// The tools offered to a session that has turned off `disabled`.
-pub fn enabled_specs(disabled: &[String]) -> Vec<ToolSpec> {
-    specs()
-        .into_iter()
-        .filter(|spec| !disabled.iter().any(|name| name == spec.name))
+/// A toolset and its tools, for a client.
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct ToolsetInfo {
+    pub id: String,
+    pub label: String,
+    pub tools: Vec<ToolInfo>,
+}
+
+/// Every toolset with its tools, in offer order.
+pub fn toolsets() -> Vec<ToolsetInfo> {
+    TOOLSETS
+        .iter()
+        .map(|set| ToolsetInfo {
+            id: set.id.to_owned(),
+            label: set.label.to_owned(),
+            tools: infos()
+                .into_iter()
+                .filter(|info| set.tools.contains(&info.name.as_str()))
+                .collect(),
+        })
         .collect()
 }
 
-/// A session's switch list as stored: every name must be a known tool; the result is sorted and
-/// has no duplicates. The error is a message for the client.
-pub fn parse_disabled(names: &[String]) -> Result<Vec<String>, String> {
+/// The id of the toolset `tool` is in, or `None` if there is no such tool.
+pub fn toolset_of(tool: &str) -> Option<&'static str> {
+    TOOLSETS
+        .iter()
+        .find(|set| set.tools.contains(&tool))
+        .map(|set| set.id)
+}
+
+/// The tools offered to a session that has hidden the toolsets `hidden`.
+pub fn offered_specs(hidden: &[String]) -> Vec<ToolSpec> {
+    specs()
+        .into_iter()
+        .filter(|spec| {
+            toolset_of(spec.name).is_some_and(|id| !hidden.iter().any(|hidden| hidden == id))
+        })
+        .collect()
+}
+
+/// A name from the client, cut short for a message.
+fn shown(name: &str) -> String {
+    name.chars().take(MAX_ECHOED_NAME_CHARS).collect()
+}
+
+/// The message for a name that isn't a tool.
+pub fn unknown_tool(name: &str) -> String {
     let known: Vec<&str> = specs().iter().map(|spec| spec.name).collect();
-    for name in names {
-        if !known.contains(&name.as_str()) {
-            let shown: String = name.chars().take(MAX_ECHOED_NAME_CHARS).collect();
+    format!(
+        "unknown tool {:?}; the tools are {}",
+        shown(name),
+        known.join(", ")
+    )
+}
+
+/// A session's hidden toolsets as stored: every id must be a known toolset; the result is sorted
+/// and has no duplicates. The error is a message for the client.
+pub fn parse_hidden(ids: &[String]) -> Result<Vec<String>, String> {
+    for id in ids {
+        if !TOOLSETS.iter().any(|set| set.id == id) {
+            let known: Vec<&str> = TOOLSETS.iter().map(|set| set.id).collect();
             return Err(format!(
-                "unknown tool {shown:?}; the tools are {}",
+                "unknown toolset {:?}; the toolsets are {}",
+                shown(id),
                 known.join(", ")
             ));
         }
     }
-    let mut names = names.to_vec();
-    names.sort();
-    names.dedup();
-    Ok(names)
+    let mut ids = ids.to_vec();
+    ids.sort();
+    ids.dedup();
+    Ok(ids)
+}
+
+/// Checks that every name in `policies` is a known tool. The error is a message for the client.
+pub fn check_policies(policies: &BTreeMap<String, Policy>) -> Result<(), String> {
+    match policies.keys().find(|name| toolset_of(name).is_none()) {
+        Some(name) => Err(unknown_tool(name)),
+        None => Ok(()),
+    }
 }
 
 impl Tool {
@@ -182,14 +304,7 @@ impl Tool {
                 serde_json::from_str::<NoArguments>(arguments).map_err(invalid)?;
                 Ok(Tool::GetBudget)
             }
-            _ => {
-                let shown: String = name.chars().take(MAX_ECHOED_NAME_CHARS).collect();
-                let available: Vec<_> = specs().iter().map(|spec| spec.name).collect();
-                Err(format!(
-                    "unknown tool {shown:?}; the tools are {}",
-                    available.join(", ")
-                ))
-            }
+            _ => Err(unknown_tool(name)),
         }
     }
 }
@@ -470,39 +585,90 @@ mod tests {
         }
     }
 
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| (*s).to_owned()).collect()
+    }
+
     #[test]
-    fn disabled_tools_are_left_out_of_the_offer() {
-        let offered = |disabled: &[&str]| -> Vec<&'static str> {
-            let disabled: Vec<String> = disabled.iter().map(|s| (*s).to_owned()).collect();
-            enabled_specs(&disabled).iter().map(|s| s.name).collect()
+    fn hidden_toolsets_are_left_out_of_the_offer() {
+        let offered = |hidden: &[&str]| -> Vec<&'static str> {
+            offered_specs(&names(hidden))
+                .iter()
+                .map(|s| s.name)
+                .collect()
         };
         assert_eq!(
             offered(&[]),
             ["list_projects", "create_project", "get_budget"]
         );
-        assert_eq!(
-            offered(&["create_project"]),
-            ["list_projects", "get_budget"]
-        );
-        assert!(offered(&["get_budget", "list_projects", "create_project"]).is_empty());
+        assert_eq!(offered(&["projects"]), ["get_budget"]);
+        assert_eq!(offered(&["usage"]), ["list_projects", "create_project"]);
+        assert!(offered(&["usage", "projects"]).is_empty());
     }
 
     #[test]
-    fn a_switch_list_is_validated_deduplicated_and_sorted() {
-        let names =
-            |list: &[&str]| -> Vec<String> { list.iter().map(|s| (*s).to_owned()).collect() };
+    fn every_tool_is_in_exactly_one_toolset_in_offer_order() {
+        for spec in specs() {
+            let owners = TOOLSETS
+                .iter()
+                .filter(|set| set.tools.contains(&spec.name))
+                .count();
+            assert_eq!(owners, 1, "{}", spec.name);
+        }
+        for set in TOOLSETS {
+            for tool in set.tools {
+                assert!(specs().iter().any(|spec| spec.name == *tool), "{tool}");
+            }
+        }
+        let listed: Vec<String> = toolsets()
+            .into_iter()
+            .flat_map(|set| set.tools.into_iter().map(|tool| tool.name))
+            .collect();
+        let offered: Vec<&str> = specs().iter().map(|spec| spec.name).collect();
+        assert_eq!(listed, offered);
+        assert_eq!(toolset_of("get_budget"), Some("usage"));
+        assert_eq!(toolset_of("frobnicate"), None);
+    }
+
+    #[test]
+    fn hidden_toolsets_are_validated_deduplicated_and_sorted() {
         assert_eq!(
-            parse_disabled(&names(&["get_budget", "create_project", "get_budget"])).unwrap(),
-            names(&["create_project", "get_budget"])
+            parse_hidden(&names(&["usage", "projects", "usage"])).unwrap(),
+            names(&["projects", "usage"])
         );
-        assert_eq!(parse_disabled(&[]).unwrap(), Vec::<String>::new());
-        let err = parse_disabled(&names(&["create_project", "frobnicate"])).unwrap_err();
+        assert_eq!(parse_hidden(&[]).unwrap(), Vec::<String>::new());
+        let err = parse_hidden(&names(&["projects", "frobnicate"])).unwrap_err();
+        assert!(err.contains("frobnicate") && err.contains("usage"), "{err}");
+        // A tool's name is not a toolset's.
+        assert!(parse_hidden(&names(&["get_budget"])).is_err());
+        assert!(parse_hidden(&["n".repeat(10_000)]).unwrap_err().len() < 300);
+    }
+
+    #[test]
+    fn policy_names_are_checked_and_unset_tools_are_allowed() {
+        let ask = BTreeMap::from([("create_project".to_owned(), Policy::Ask)]);
+        assert_eq!(check_policies(&ask), Ok(()));
+        let bad = BTreeMap::from([("frobnicate".to_owned(), Policy::Deny)]);
+        let err = check_policies(&bad).unwrap_err();
         assert!(
             err.contains("frobnicate") && err.contains("get_budget"),
             "{err}"
         );
-        let huge = parse_disabled(&["n".repeat(10_000)]).unwrap_err();
-        assert!(huge.len() < 300);
+
+        let settings = ToolSettings {
+            hidden_toolsets: vec![],
+            tool_policies: BTreeMap::from([("get_budget".to_owned(), Policy::Deny)]),
+        };
+        assert_eq!(settings.policy("get_budget"), Policy::Deny);
+        assert_eq!(settings.policy("list_projects"), Policy::Allow);
+        assert_eq!(
+            settings.all_policies(),
+            BTreeMap::from([
+                ("list_projects".to_owned(), Policy::Allow),
+                ("create_project".to_owned(), Policy::Allow),
+                ("get_budget".to_owned(), Policy::Deny),
+            ])
+        );
     }
 
     #[test]
