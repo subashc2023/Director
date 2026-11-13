@@ -132,3 +132,105 @@ button:disabled {
 .status {
   padding: 24px 32px;
 }
+
+/* Chat */
+
+.muted {
+  color: var(--muted);
+}
+
+.transcript {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  margin-bottom: 16px;
+}
+
+.turn {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.msg {
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.msg.user {
+  align-self: flex-end;
+  max-width: 85%;
+  border-color: var(--accent);
+}
+
+.msg .meta,
+.total {
+  color: var(--muted);
+  font-size: 0.85rem;
+  white-space: normal;
+}
+
+.notice {
+  padding: 6px 12px;
+  border-left: 3px solid var(--accent);
+  color: var(--muted);
+  font-style: italic;
+}
+
+.call {
+  margin-top: 8px;
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+  white-space: normal;
+}
+
+.call.failed {
+  border-color: var(--error);
+}
+
+.call summary {
+  cursor: pointer;
+}
+
+.call .label {
+  margin-top: 6px;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+.call pre {
+  margin: 2px 0 4px;
+  overflow-x: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.composer {
+  position: sticky;
+  bottom: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 0;
+  background: var(--bg);
+}
+
+textarea {
+  font: inherit;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  color: inherit;
+  background: var(--panel);
+  resize: vertical;
+}
+
+.composer .row {
+  align-items: center;
+}

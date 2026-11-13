@@ -42,6 +42,8 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
     throw new Error(`Can't reach directord at ${where}: ${why}`, { cause });
   }
   if (!res.ok) throw new ApiError(res.status, await errorMessage(res));
+  // A 204 has no body; call it as api<void>(...).
+  if (res.status === 204) return undefined as T;
   // Unchecked: T comes from bindings/, generated from the daemon's own Rust types.
   return (await res.json()) as T;
 }

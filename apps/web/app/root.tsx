@@ -35,6 +35,7 @@ export default function App() {
     <div className="shell">
       <nav>
         <strong>Director</strong>
+        <NavLink to="/chat">Chat</NavLink>
         <NavLink to="/" end>
           Overview
         </NavLink>
