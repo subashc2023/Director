@@ -35,7 +35,7 @@ offered tools. Today every such call to a current OpenAI reasoning model is refu
   `content_filter`), or `failed` (`error`). Usage: `input_tokens` (all of them),
   `input_tokens_details.cached_tokens`, `output_tokens` (reasoning included).
 - **Summaries** (`reasoning.summary: "auto"`) give readable reasoning, but "may require
-  organization verification".
+  organization verification". Without asking, none come.
 
 ## Decisions (options considered, pick last)
 
@@ -57,8 +57,15 @@ offered tools. Today every such call to a current OpenAI reasoning model is refu
    object go back as `{}`.
 4. **Strict tools.** Send `strict: false`: strict mode would make the model send `null` for
    optional parameters, which the tools refuse. Same behaviour as chat completions.
-5. **Summaries.** Not requested (they may need a verified organization, and a refusal would fail
-   every call); any that come are read as the reply's thinking. A follow-up.
+5. **Summaries** (added after the first commit, at the user's request: "Yes, add them"). Every
+   call asks for `reasoning.summary: "auto"`, and the summaries are the reply's thinking. OpenAI
+   refuses that with a 400 naming `param: "reasoning.summary"` when the organization isn't
+   verified (reported, e.g. LiteLLM #16032); models that don't reason were reported to refuse
+   reasoning settings, but `gpt-4o-mini` accepted it live. (a) Ask only for models known to
+   reason: needs the catalog before every
+   call, which can be down. (b) A setting: one more thing to configure. (c) **Ask always; on that
+   refusal, which comes before the model runs and isn't billed, send the call once more without
+   summaries.** Picked (c). An unverified organization then pays a round trip per call.
 6. **`include`.** Not sent: encrypted reasoning comes by default with `store: false`.
 
 ## Interfaces
@@ -91,7 +98,8 @@ Request: `POST {base}/responses`, bearer key.
              /* another provider's reply */
              {"role": "assistant", "content": "text"},
              {"type": "function_call", "call_id": "toolu_1", "name": "…", "arguments": "{}"} ],
-  "reasoning": {"effort": "low"},          // only with a level
+  "reasoning": {"summary": "auto", "effort": "low"},   // effort only with a level; summary
+                                                       // left out on the second try
   "tools": [{"type": "function", "name": "…", "description": "…", "parameters": {…}, "strict": false}] }
 ```
 
@@ -103,7 +111,9 @@ OpenAI rows hold NULL, since chat completions returned nothing to keep).
 - `openai.rs`: request shape (instructions, store, limit, level, flat non-strict tools, bearer
   key, path); replay (OpenAI output verbatim across turns, other providers rebuilt, bad
   arguments as `{}`); parsing (text across messages, refusal text, function calls with
-  `call_id`, summaries as thinking, usage, the whole output kept); status → finish reason;
+  `call_id`, summaries as thinking, usage, the whole output kept); summaries asked for, and a
+  refusal naming `reasoning.summary` sent again once without them (no other refusal is); status →
+  finish reason;
   errors (HTTP statuses, `failed` with an error); malformed replies.
 - `inference.rs`: OpenAI calls go to `/responses` with its key and are priced from the catalog.
 - `chat_store.rs`: OpenAI rows' native content comes back as `Native::OpenAi`.
@@ -129,7 +139,17 @@ Six paid calls on `gpt-6-luna`, approved by the user (4, then 2 more), with ever
   item with 2,360 characters of `encrypted_content`, then the message). A second turn's call sent
   that reasoning item back as stored and was accepted ("Approval", correct). 3 calls, estimated
   $0.000182.
-- No summaries come without asking, so OpenAI replies show no thinking.
+- No summaries come without asking, so OpenAI replies showed no thinking.
+
+With summaries (3 more paid calls, approved; estimated $0.000198):
+
+- `gpt-6-luna` at `high`: the reply after the tool call came with a 408-character summary, shown
+  as its thinking, and stored in its reasoning item next to the encrypted content. Nothing was
+  refused, so this organization is verified; the second try is checked by tests only.
+- The same session moved to `gpt-4o-mini` (doesn't reason): its call carried the earlier
+  reasoning item and `reasoning.summary` and was accepted ("Approval."). So a non-reasoning model
+  neither refuses the summary request nor the replayed reasoning (a 2025 report said it refused
+  reasoning items; not so now).
 
 ## Risks and rollback
 

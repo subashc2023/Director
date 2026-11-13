@@ -51,7 +51,9 @@ features:
       window moved, a tool was switched), the call is sent once more without thinking.
     - **OpenAI's reasoning** is replayed verbatim in every turn (`store: false`, so it comes back
       encrypted): newer models use earlier turns' reasoning, and the API drops what it can no
-      longer use (another model family, a changed history) instead of refusing it.
+      longer use (another model family, a changed history) instead of refusing it. What a reply
+      shows as its thinking is the reasoning summary each call asks for; if OpenAI refuses
+      summaries (an unverified organization), the call is sent once more without.
     - **Thinking level** (`effort`: none, minimal, low, medium, high, xhigh, max) is the
       session's, or unset for the model's default. Levels belong to models, not providers: each
       listed model carries the ones it takes (OpenRouter's catalog; Anthropic's model list; for

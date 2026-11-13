@@ -11,6 +11,11 @@
 //! longer use (from another model family, or after the history before it changed) is dropped by
 //! the API, not refused. Replies from other providers are rebuilt as an assistant message and
 //! `function_call` items.
+//!
+//! Summaries. The reasoning itself stays encrypted; what a reply shows as its thinking is the
+//! reasoning summary every call asks for (a model that doesn't reason accepts the request and
+//! gives none). OpenAI refuses it when the organization isn't verified; that refusal comes before
+//! the model runs, so the call is sent once more without asking for summaries.
 
 use reqwest::{Client, header};
 use serde::Deserialize;
@@ -21,9 +26,10 @@ use crate::chat_completions::{
     Native, ToolCall, ToolSpec, arguments_object, error_for_status, error_message, tokens,
 };
 
-/// Sends `model` the conversation and returns its reply. One attempt, no retries: a retry could
-/// be billed twice, and the caller decides what a failure means. No `tools` field is sent when
-/// `tools` is empty, and no thinking level without `effort` (the model's default applies).
+/// Sends `model` the conversation and returns its reply. One attempt, plus one more without
+/// summaries if OpenAI refused to give them (see the module comment); that refusal comes before
+/// any output, so nothing is billed twice. No `tools` field is sent when `tools` is empty, and no
+/// thinking level without `effort` (the model's default applies).
 pub async fn complete(
     http: &Client,
     endpoint: &Endpoint<'_>,
@@ -32,11 +38,15 @@ pub async fn complete(
     messages: &[Message],
     tools: &[ToolSpec],
 ) -> Result<Completion, ChatError> {
-    let request = http
-        .post(endpoint.url("responses"))
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(request_body(model, effort, messages, tools).to_string());
-    let (status, bytes) = chat_completions::send(endpoint.bearer(request)?).await?;
+    let body = |summaries| request_body(model, effort, messages, tools, summaries);
+    let (mut status, mut bytes) = post(http, endpoint, &body(true)).await?;
+    if refuses_summaries(status, &bytes) {
+        tracing::warn!(
+            refusal = %error_message(&bytes),
+            "OpenAI refused reasoning summaries; sending the call without them"
+        );
+        (status, bytes) = post(http, endpoint, &body(false)).await?;
+    }
     if (200..300).contains(&status) {
         parse_response(&bytes, model)
     } else {
@@ -48,11 +58,41 @@ pub async fn complete(
     }
 }
 
+async fn post(
+    http: &Client,
+    endpoint: &Endpoint<'_>,
+    body: &Value,
+) -> Result<(u16, Vec<u8>), ChatError> {
+    let request = http
+        .post(endpoint.url("responses"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(body.to_string());
+    chat_completions::send(endpoint.bearer(request)?).await
+}
+
+/// Whether OpenAI refused the request's `reasoning.summary`: a 400 that names it as the
+/// parameter at fault.
+fn refuses_summaries(status: u16, body: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct Body {
+        error: Error,
+    }
+    #[derive(Deserialize)]
+    struct Error {
+        param: Option<String>,
+    }
+    status == 400
+        && serde_json::from_slice::<Body>(body)
+            .is_ok_and(|body| body.error.param.as_deref() == Some("reasoning.summary"))
+}
+
+/// The request body. `summaries` asks for reasoning summaries (see the module comment).
 fn request_body(
     model: &str,
     effort: Option<Effort>,
     messages: &[Message],
     tools: &[ToolSpec],
+    summaries: bool,
 ) -> Value {
     let mut instructions: Vec<&str> = Vec::new();
     let mut input: Vec<Value> = Vec::new();
@@ -100,8 +140,12 @@ fn request_body(
     if !instructions.is_empty() {
         body["instructions"] = instructions.join("\n\n").into();
     }
+    if summaries {
+        // The most detailed summary the model has.
+        body["reasoning"] = json!({ "summary": "auto" });
+    }
     if let Some(effort) = effort {
-        body["reasoning"] = json!({ "effort": effort });
+        body["reasoning"]["effort"] = json!(effort);
     }
     if !tools.is_empty() {
         body["tools"] = tools
@@ -194,7 +238,7 @@ enum WireItem {
         name: String,
         arguments: String,
     },
-    /// Its summary is empty unless one was asked for, which this client doesn't do.
+    /// Its summary is empty when none was given (see the module comment).
     Reasoning {
         #[serde(default)]
         summary: Vec<WireSummary>,
@@ -469,7 +513,7 @@ mod tests {
                 "store": false,
                 "max_output_tokens": 8192,
                 "instructions": "be brief",
-                "reasoning": { "effort": "low" },
+                "reasoning": { "summary": "auto", "effort": "low" },
                 "input": [
                     { "role": "user", "content": "hi" },
                     reasoning("rs_1"),
@@ -491,13 +535,70 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn without_a_level_tools_or_system_prompt_none_is_sent() {
+    async fn without_a_level_tools_or_system_prompt_only_summaries_are_asked_for() {
         let fake = FakeEndpoint::start(vec![done()]).await;
         call(&fake, &[user("hi")]).await.unwrap();
         let body = &fake.seen()[0].body;
-        for field in ["reasoning", "tools", "instructions"] {
+        assert_eq!(body["reasoning"], json!({ "summary": "auto" }));
+        for field in ["tools", "instructions"] {
             assert_eq!(body.get(field), None, "{field}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_refused_summary_is_asked_for_once_and_the_call_sent_again_without_it() {
+        let refused = |param: &str, message: &str| {
+            Reply::json(
+                400,
+                json!({ "error": {
+                    "message": message, "type": "invalid_request_error",
+                    "param": param, "code": "unsupported_value",
+                } }),
+            )
+        };
+        let unverified = || {
+            refused(
+                "reasoning.summary",
+                "Your organization must be verified to generate reasoning summaries.",
+            )
+        };
+        let fake = FakeEndpoint::start(vec![
+            unverified(),
+            done(),
+            unverified(),
+            unverified(),
+            refused("reasoning.effort", "Unsupported value: 'reasoning.effort'."),
+        ])
+        .await;
+        let hi = [user("hi")];
+        let got = call_with(&fake, Some(Effort::High), &hi, &[])
+            .await
+            .unwrap();
+        assert_eq!(got.text.as_deref(), Some("ok"));
+        // Only once: a second refusal is the call's error.
+        assert_eq!(
+            call(&fake, &hi).await.unwrap_err(),
+            ChatError::Refused {
+                status: 400,
+                message: "Your organization must be verified to generate reasoning summaries."
+                    .into()
+            }
+        );
+        // Another parameter's refusal is not about summaries: not sent again.
+        assert!(matches!(
+            call_with(&fake, Some(Effort::Max), &hi, &[]).await,
+            Err(ChatError::Refused { status: 400, .. })
+        ));
+
+        let seen = fake.seen();
+        assert_eq!(seen.len(), 5);
+        assert_eq!(
+            seen[0].body["reasoning"],
+            json!({ "summary": "auto", "effort": "high" })
+        );
+        // The second try keeps the level and drops only the summary.
+        assert_eq!(seen[1].body["reasoning"], json!({ "effort": "high" }));
+        assert_eq!(seen[3].body.get("reasoning"), None);
     }
 
     #[tokio::test]
