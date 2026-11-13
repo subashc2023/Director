@@ -1,6 +1,6 @@
 # Slice: the workspace (accounts, chat sessions, the new UI shell)
 
-Status: **in progress**. On 2026-11-13 the user specified the layout and asked to build it, plus
+Status: **built, awaiting review**. On 2026-11-13 the user specified the layout and asked to build it, plus
 sign-up, sign-in and security, "using subagents as needed". As with `plans/director-chat.md`, the
 work started without a separate approval round. Nothing merges without the user.
 Branch: `workspace`, off `director-chat` (`76bb7cb`).
@@ -212,6 +212,7 @@ login.
 | `GET /api/me/logins` | none | `Login[]`, newest first. |
 | `DELETE /api/me/logins/:id` | none | 204, or 404 if the login isn't yours. Deleting the current login signs out. |
 | `GET /api/sessions` | none | `Session[]`, yours, most recently updated first. |
+| `GET /api/sessions/defaults` | none | `SessionDefaults { model }`: what a draft's first message creates the session with. Added after the live check. |
 | `POST /api/sessions` | `NewSession` | 202 `NewSessionReply`. Creates the session and starts its first turn. 400, 429, 503 as for messages. |
 | `GET /api/sessions/:id?after=N` | none | `SessionState`. Entries are paged exactly like today's `GET /api/chat`. 404 if not yours. |
 | `PATCH /api/sessions/:id` | `SessionUpdate` | `Session`. 400 for an invalid model id or an unknown tool name. |
@@ -497,4 +498,58 @@ Free model only: `DIRECTOR_MODEL=nvidia/nemotron-3.5-lightning:free`.
 
 ## Progress
 
-- 2026-11-13: plan written.
+- 2026-11-13: plan written; base commit `79fbf9f` (this plan and migration 3).
+- 2026-11-13: three worktree agents built the parts in parallel. They were merged in this order:
+  - accounts (`0d8f07f`, `b471eda`, `eaf2d99`);
+  - sessions (`a3302f5`, `7c14acf`);
+  - UI (`c4de3e3`, `c959a2f`, `68269c6`).
+- **Merge wiring.**
+  - The first account's sign-up transaction calls `sessions::adopt_orphan_sessions`. A test fails
+    without that call (checked by removing it).
+  - `auth.rs` from the accounts branch replaced the sessions branch's stand-in.
+  - The bindings were regenerated, and the UI typechecked against them unchanged.
+- **Live check** on a copy of `data/director.db` in a scratch data dir, with the free model:
+  - First-run setup.
+  - Migration 4 and adoption: the earlier conversation, with its real costs, belonged to the new
+    account.
+  - The draft composer floated, then docked after the first message.
+  - A disabled `create_project` was refused by the model.
+  - Re-enabling it took effect, and so did a model change, by the next reply.
+  - Context totals matched the reported tokens and the turn costs.
+  - Theme and chat width survived a reload.
+  - Both sidebars expanded and collapsed, at desktop and phone widths.
+  - Sign-out, a wrong password (the generic error), then sign-in.
+  - A 401 without a cookie, a 403 for a cross-origin POST, and the CSP header. No CSP violations
+    in the console.
+  - Sign-in through Vite's proxy, which is what `pnpm desktop` uses.
+- **Fixes from the live check:**
+  - `c40ae52`: the shell reloads on every navigation, so the project list stays current.
+  - `d0cd2a0`: Send stays visible on a narrow bottom bar.
+  - `5e85487`: `GET /api/sessions/defaults`, so a new chat names its model.
+- **Not run:**
+  - the packaged desktop app's hand-off from the connecting page (no installer was built);
+  - the desktop dev window itself;
+  - any paid model.
+
+### Deviations from the plan
+
+- **Accounts.**
+  - A `Caller` extension carries the current login to public handlers.
+  - Unknown `/api` paths answer 401 when signed out, because the auth check covers everything that
+    isn't explicitly public.
+  - The cookie is re-issued whenever a login's expiry is extended.
+  - A semaphore caps concurrent Argon2 hashes at 4.
+  - The password throttle also covers "current password" on a password change.
+  - `router()` returns `io::Result`, because a missing `index.html` is now an error.
+  - Argon2 and blake2 build at `opt-level = 3` in dev, since an unoptimized hash takes seconds.
+- **Sessions.**
+  - The session code lives in a new `sessions.rs`.
+  - The system prompt's tool list is built from the enabled tools' full descriptions.
+  - Request bodies reject unknown fields (422).
+  - An empty database gets no "Earlier conversation".
+  - A title cut at 80 characters gets "…", so it can be 81 characters long.
+- **UI.**
+  - The top bar is the page's `<h1>`.
+  - Each sidebar's collapse button sits at the outer screen edge.
+  - The left sidebar is open by default on desktop; the right is closed.
+  - Sign-up has a confirm-password field.

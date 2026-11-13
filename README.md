@@ -6,12 +6,13 @@ local models), and a single Director agent, the only one the human talks to, sta
 staffs them with manager and worker agents, and keeps spending inside budget.
 
 This repository is the start of that: the daemon, the web UI and the desktop shell, wired together
-end to end. They support three features:
+end to end. They support four features:
 
+- **Accounts.** The first visit creates the owner account; after that you sign in.
+- **Chat with the Director:** many sessions, each with its own model, tool switches, context and
+  spend. Each one is an agent loop with tools, a persisted transcript, and the cost of every call.
+- **Usage:** read-only OpenRouter balance, spend, usage, BYOK keys, prices and providers.
 - **Projects.**
-- **Supply:** read-only OpenRouter balance, spend, usage, BYOK keys, prices and providers.
-- **The Director chat:** an agent loop with tools, a persisted transcript, and the cost of every
-  call.
 
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) has the decisions behind it and where the rest of the
 product goes.
@@ -48,25 +49,34 @@ Then pick a client:
 - **Web UI with hot reload:** `pnpm web`, then open http://localhost:7778 (Vite proxies `/api`).
 - **Web UI as deployed:** `pnpm --filter @director/web build`, restart the daemon, and open
   http://127.0.0.1:7777. The daemon serves `apps/web/build/client` when it exists.
-- **Desktop app:** `pnpm desktop` (Tauri dev mode, hot reload).
+- **Desktop app:** `pnpm desktop` (Tauri dev mode, hot reload, through Vite).
 - **Desktop app, packaged:** `pnpm --filter @director/desktop tauri build`. Installers land in
-  `target/release/bundle/`. The packaged app calls the daemon at `http://127.0.0.1:7777`, set in
-  `apps/web/app/api.ts` and allowed by the CSP in `tauri.conf.json`.
+  `target/release/bundle/`.
+  - The packaged app bundles only a "connecting" page (`apps/desktop/connecting/`). When the
+    daemon at `http://127.0.0.1:7777` answers, the page opens the UI the daemon serves.
+  - So build the web UI for the daemon, as above.
+  - The login cookie works because the UI and the API share one origin.
+
+The first time you open the UI it asks you to create the owner account, with a password of 15 to
+256 characters. There is no password reset yet. If you lose the password, stop the daemon and
+delete the `users` row in `data/director.db`; the next visit offers sign-up again.
 
 Daemon settings are environment variables:
 
 | Variable                    | Default                      | Meaning                                                                                 |
 | --------------------------- | ---------------------------- | --------------------------------------------------------------------------------------- |
-| `DIRECTOR_ADDR`             | `127.0.0.1:7777`             | Listen address. Must be loopback until auth exists.                                     |
+| `DIRECTOR_ADDR`             | `127.0.0.1:7777`             | Listen address. Must be loopback: the daemon serves plain HTTP.                         |
 | `DIRECTOR_DATA_DIR`         | `data`                       | Directory for `director.db`.                                                            |
 | `DIRECTOR_WEB_DIR`          | `apps/web/build/client`      | Built UI to serve; when unset and absent, API only.                                     |
 | `RUST_LOG`                  | `info`                       | Log filter, e.g. `info,tower_http=debug` for requests.                                  |
 | `OPENROUTER_API_KEY`        | unset                        | OpenRouter inference key: the Director's model calls and the Supply page's key section. |
 | `OPENROUTER_MANAGEMENT_KEY` | unset                        | OpenRouter management key, used read-only: balance, 30-day activity, BYOK keys.         |
-| `DIRECTOR_MODEL`            | `anthropic/claude-haiku-5.5` | The Director's OpenRouter model. A `:free` model costs nothing.                         |
+| `DIRECTOR_MODEL`            | `anthropic/claude-haiku-5.5` | The model new chat sessions start with. A `:free` model costs nothing.                  |
 
 An unset OpenRouter key makes the features that need it answer 503 and name the variable; a key
-that is set but empty stops startup. The model catalog needs no key.
+that is set but empty stops startup. The model catalog needs no key. The daemon computes the UI's
+Content-Security-Policy from the `index.html` it finds at startup, so restart it after rebuilding
+the UI.
 
 ## Check
 

@@ -9,11 +9,16 @@
                                          └─ serves the built web UI
 ```
 
-`directord` is one Rust process. Everything else is a client of its HTTP API. It has three
+`directord` is one Rust process. Everything else is a client of its HTTP API. It has four
 features:
 
+- **Accounts** (`auth.rs`, `/setup`, `/signin`, `/account`).
+  - The first account is created at first-run sign-up; there are no invites yet.
+  - Every API route except health, the auth state, sign-up, sign-in and sign-out needs a login.
+  - A login is an HttpOnly cookie, and the database keeps only the token's SHA-256.
 - **Projects.** Create and list.
-- **Supply** (`openrouter.rs`, `/supply` pages). Read-only views of OpenRouter:
+- **Usage** (`openrouter.rs`, `/usage` pages; the code still calls it supply). Read-only views of
+  OpenRouter:
   - the credit balance;
   - this key's spend, limit and budgets;
   - 30-day usage by model;
@@ -23,14 +28,19 @@ features:
 
   Every view is read live, with nothing stored. Each is its own route, so one failure doesn't
   blank the others.
-- **The Director chat** (`chat.rs`, `chat_store.rs`, `tools.rs`, `chat_completions.rs`, `/chat`).
-  One persistent conversation with the Director, an LLM with tools:
-  - `list_projects`;
-  - `create_project`;
-  - `get_budget`, which reads Supply.
-
-  A turn runs as a background task that appends every step to `chat_entries` as it happens. The
-  UI polls for new entries.
+- **The Director chat** (`chat.rs`, `sessions.rs`, `chat_store.rs`, `tools.rs`,
+  `chat_completions.rs`, `/chat`).
+  - Each user has many sessions with the Director, an LLM with tools.
+  - Each session has its own model and tool switches.
+  - The tools:
+    - `list_projects`;
+    - `create_project`;
+    - `get_budget`, which reads Usage.
+  - **Turns.** A turn runs as a background task that appends every step to `chat_entries` as it
+    happens, and the UI polls for new entries. One turn runs per session, at most four at once.
+  - **Context.** `GET /api/sessions/:id/context` splits the context window into system prompt,
+    tool definitions and messages. The total is what the provider reported for the last call; the
+    split is estimated at characters ÷ 4.
 
 Keys come from environment variables (`OPENROUTER_API_KEY`, `OPENROUTER_MANAGEMENT_KEY`) and are
 held in a `Secret` type that never prints.
@@ -55,16 +65,45 @@ writes them to `apps/web/app/bindings`, and `pnpm check` typechecks the UI again
 client/daemon drift is a compile error. *Rejected for now:* OpenAPI (utoipa). Worth it once
 third parties consume the API.
 
-**4. Local-only until there is authentication.** The permission model today is "can reach the
-loopback socket". `directord` refuses to bind a non-loopback address, and it rejects requests
-whose `Host` isn't a loopback name, which blocks DNS rebinding from web pages. Remote access
-comes with real auth, likely `tailscale serve` in front of the loopback daemon, trusting
-Tailscale's identity headers.
+**4. Accounts, on loopback only for now.** Every request passes these layers, in order:
 
-**5. The desktop app bundles the UI and calls the daemon by URL.** It works offline (it shows
-"can't reach directord" rather than a blank window), at the cost of possible version skew with
-the daemon. The daemon allows CORS from the two Tauri origins only. The window has no Tauri IPC
-permissions because nothing uses them yet.
+1. **The `Host` check.** A request whose `Host` isn't a loopback name is rejected, which blocks DNS
+   rebinding.
+2. **The `Origin` check.** A non-GET request whose `Origin` isn't a loopback origin is rejected.
+3. **The login check.** A route that isn't public needs a login: a random token in an HttpOnly,
+   `SameSite=Strict` cookie. Only the token's SHA-256 is stored, so a copy of the database can't
+   be replayed as cookies.
+
+How accounts work:
+
+- **Passwords** are hashed with Argon2id and are 15 to 256 characters.
+- **Failed sign-ins** are throttled per email, five per 15 minutes.
+- **A login** expires 30 days after it was last used.
+- **The served UI** gets a strict Content-Security-Policy. The hashes of React Router's inline
+  scripts are computed from `index.html` at startup.
+
+`directord` still binds only loopback addresses, because it serves plain HTTP. Remote access comes
+later, likely `tailscale serve` in front of the loopback daemon, adding TLS and Tailscale's
+identity.
+
+*Rejected:*
+
+- **A bearer token in `localStorage`.** Script can read it, so an XSS bug could steal it.
+- **JWTs.** They can't be revoked before they expire.
+
+**5. The desktop app shows the daemon's own UI.**
+
+- **How it starts.** The packaged app bundles only a "connecting" page. It polls
+  `http://127.0.0.1:7777/api/health`, then navigates the window to the daemon's origin.
+- **Why.** The login cookie needs the UI and the API on one origin.
+- **Version skew is gone.**
+- **Offline.** It shows "connecting…" until the daemon answers. If the daemon stops while the app
+  is open, the UI says it can't reach directord and offers Retry.
+- **No CORS.** The daemon sends no CORS headers.
+- **No IPC.** The window has no Tauri IPC permissions because nothing uses them.
+
+*Rejected:* bundling the UI and calling the daemon cross-origin. That worked before accounts.
+With them, the cookie would have to be third-party, and webviews block or partition those.
 
 **6. Rust daemon, TypeScript UI, nothing else.** Two languages, one per side of the API.
 *Rejected:* a Go backend and a Python agent runtime. The agent runtimes we drive (Claude Code,
@@ -83,7 +122,7 @@ dependency plus a string type in the UI.
 
 **8. An agent turn is a durable log, not a request.**
 
-- **Steps.** `POST /api/chat` starts the turn and returns at once. Each model reply and tool
+- **Steps.** `POST /api/sessions/:id/messages` starts the turn and returns at once. Each model reply and tool
   result is committed as it happens.
 - **Exactly once.** A tool that writes commits its effect and its result in one transaction, so
   after a crash a call either finished or never ran. The next turn's repair step marks unfinished
