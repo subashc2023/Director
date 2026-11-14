@@ -1,0 +1,429 @@
+# Workspaces, file and shell tools, and a sentinel that reviews tool calls
+
+Status: approved 2026-11-13 ("then we can continue with the workspace plan"), with the picks for
+open questions 1 to 3. Still waiting on you: the `ignore` crate before step 4, and the paid eval
+(step 9). Progress is under "Steps".
+
+## Goal
+
+In the user's words:
+
+1. "Any chat can be a part of a project, and a project is scoped to a directory or multiple
+   directories really." Then, renaming it: "There's Workspaces, which can hold multiple
+   Directories, and a Project might have to be unrelated to that to be honest. Projects can stay
+   conceptual like it is now, outside the chat panel." A Workspaces button goes under New chat.
+2. "Now that we are invoking filesystems, we're gonna have to have tools like read file, shell,
+   etc etc."
+3. "We're gonna have to have a sentinel checking the tool calls to make sure agents aren't doing
+   anything weird or dumping creds or env or whatever. Look at Jev and other decision models for
+   this, they are very cheap. We can hand off to a reasoning model like Gemini 3.8 flash if the
+   jev is unsure or if its dangerous so we can summarize the command and what it would do, and
+   why it was denied etc."
+4. Compare against Pi 1.0, Pi Durable, Claude Code and Hermes.
+
+Not in this plan: agent-made 2D/3D artifacts (see "Later"), and an OS-level sandbox (see Risks).
+
+## Assumptions
+
+- Projects stay as they are: their own left-sidebar tab and page, and the Director's
+  `list_projects` / `create_project` tools. Workspaces are a separate thing.
+- A workspace belongs to an account and holds 1 to 16 directories on the daemon's machine (not
+  the browser's). Each directory is read-only or read-write.
+- A chat is in at most one workspace, and can join, leave or switch any time, like a model change.
+  The file and shell tools are offered only while it is in one.
+- Directories are typed as paths and checked by the daemon. A browser can't hand the page a
+  folder's real path, and the desktop window has no IPC; a daemon-side folder browser is a
+  follow-up.
+- The sentinel reviews only calls that would otherwise run without asking (policy allow). A tool
+  set to ask still asks the user; deny still denies.
+- Jev and Gemini 3.8 Flash are both reached through OpenRouter. Without an OpenRouter key, a call
+  that needs review asks the user instead.
+
+## Open questions (my pick first)
+
+1. **The name clash.** The web app already calls its page frame "workspace": `workspace.tsx`,
+   `WorkspaceProvider`, `useWorkspace()`, the `.workspace` grid. A workspace data type next to
+   them would be confusing. *Pick:* step 0 renames those to "shell" (`shell-state.tsx`,
+   `ShellProvider`, `.shell`), a commit with no behaviour change. *Else:* keep the old names and
+   call the new type `Workspace` anyway.
+2. **The shell on Windows.** *Pick:* PowerShell 7 (`pwsh`) if installed, else Windows PowerShell
+   5.1, and the tool's description says which. On Linux and macOS, `/bin/sh`. *Else:* Git Bash
+   where it is installed (Claude Code's choice on Windows; models write bash more reliably), at
+   the cost of needing Git for Windows.
+3. **The cheap first stage.** *Pick:* run the eval below against both Jev and
+   gpt-oss-safeguard-20b, then build the winner into the daemon. Jev is what you asked for, but
+   it has never been measured on shell commands, and its confidence is not calibrated (details
+   below). *Else:* build Jev directly and tune its thresholds on the eval.
+4. **The paid eval** (step 9) costs an estimated $1 to $2 on your OpenRouter key: about 150
+   labelled calls, each through Jev, gpt-oss-safeguard and Gemini 3.8 Flash. It needs your go
+   when we get there.
+
+## What the competitors do
+
+From a research pass on 2026-11-13; links are in the transcript's report. *(unverified)* marks
+claims taken from search snippets or third-party pages, not primary docs.
+
+| | Directories | Tools | Approval and review | Secrets | OS sandbox |
+|---|---|---|---|---|---|
+| **Claude Code** | Working dir plus `additionalDirectories` (`--add-dir`); trust prompt for unfamiliar dirs | (not researched) | Allow/ask/deny rules per tool and pattern; Bash rules split compound commands and strip wrappers, and "aren't a security boundary". **Auto mode:** Sonnet 4.6 reviews in two stages: a one-token "block?" tuned to over-block, then reasoning only on what it flagged. It sees user messages and tool calls, never tool output or the agent's prose. False positives: 8.5% for stage 1, 0.4% after stage 2. It missed 17% of real overeager actions. After 3 consecutive or 20 total denials, it asks the human | `sandbox.credentials` can deny a file, unset an env var, or mask a secret and substitute it only for allowed hosts | Seatbelt (macOS), bubblewrap (Linux); **none on native Windows**; covers shell commands only, not file tools |
+| **Codex CLI** | Workspace plus `writable_roots` / `--add-dir`; `.git` stays read-only *(unverified)* | (not researched) | `approvals_reviewer = "auto_review"`: a reviewer agent sees a compact transcript and the exact action, can run read-only checks, and follows a published policy (`guardian/policy.md`). The agent gets the reason for a denial and is told not to work around it. The user can approve one denied action for a single, still-reviewed retry. Circuit breaker: 3 consecutive denials or 10 in 50 | (not researched) | Seatbelt, bubblewrap with Landlock and seccomp, and restricted tokens on Windows *(unverified)* |
+| **Pi 1.0** | One root, the launch dir; folder trust prompt | `read`, `write`, `edit` (exact-text replace, several per call), `bash`, `grep`, `find`, `ls` *(caps unverified)* | **No permission system** ("does not ask before every tool call"); isolation is left to Docker or a micro-VM. Community add-on `pi-approval-guardian`, ported from Codex: it reviews bash, private-data reads and writes outside the project, treats only direct user messages as authority, never auto-allows critical actions, and fails closed after a 90 s timeout | via the add-on | none built in |
+| **Pi Durable** | (n/a) | Each tool declares a replay policy; only `replay: 'safe'` tools rerun after a crash; the others are reported to the model | (n/a; it is crash-resume, not security) | (n/a) | (n/a) |
+| **Hermes Agent** | `HERMES_WRITE_SAFE_ROOT` limits file writes | (not researched) | `smart` mode: a regex list of dangerous patterns, and an auxiliary LLM judges each hit (approve, deny, or ask the user). A hardline blocklist no mode overrides (`rm -rf /`, fork bombs, `mkfs`). Fails closed: a prompt times out to deny after 300 s, and unparsable quoting is denied | Strips env vars named like KEY, TOKEN, SECRET, PASSWORD; `.env` reads denied; writes to `~/.ssh`, `~/.aws` denied | Optional Docker backend; "the file denylist does not sandbox `terminal`" |
+
+### The models
+
+- **Jev** (`typesafe/jev-1.14`, by TypeSafe, OpenRouter only).
+  - **What it is:** a "decision model", not a chat model. It answers typed questions through
+    OpenRouter's Decisions API (`POST /api/alpha/decisions`), for example a yes/no question that
+    returns P(yes).
+  - **Cost and speed:** $0.042 per million input tokens, output free. Median 175 ms, p99 353 ms.
+  - **Limits:** it never explains itself. Its confidence overestimates accuracy. It scored 81% on
+    a banking-intent benchmark, against 84.4% for Claude Opus 5. The API is marked alpha.
+- **gpt-oss-safeguard-20b** (OpenAI open weights).
+  - **What it is:** a model that reasons over a policy you supply at call time. It supports
+    structured output and reasoning.
+  - **Where and cost:** on OpenRouter (via Groq) at $0.075 / $0.30 per million tokens. Ollama
+    availability is likely but *unverified*.
+- **Gemini 3.8 Flash** (`google/gemini-3.8-flash`, released 2026-09-02).
+  - **Cost:** $0.75 / $3.75 per million tokens until 2026-12-31, then $1.50 / $7.50.
+  - **Features:** structured output (`response_format`), reasoning effort.
+- **Content-moderation guards** (Llama Guard 4, ShieldGemma, Qwen3Guard) judge harmful text
+  against a fixed taxonomy, not whether a tool call is risky, so they don't fit.
+- **No published accuracy on shell commands** exists for any of these models, hence the eval.
+
+## Decisions
+
+### Workspaces are a list per account, like pins
+
+```sql
+-- migration 16
+CREATE TABLE workspaces (
+    id         INTEGER PRIMARY KEY,
+    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name       TEXT NOT NULL,
+    dirs       TEXT NOT NULL CHECK (json_valid(dirs) AND json_type(dirs) = 'array'),
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+) STRICT;
+ALTER TABLE chat_sessions ADD COLUMN workspace_id INTEGER
+    REFERENCES workspaces(id) ON DELETE SET NULL;
+```
+
+`dirs` is read and replaced whole, as the pins and visibility rules are. *Rejected:* a row per
+directory. It would be no smaller, and it is never edited one at a time.
+
+```rust
+/// A named set of directories that a chat's file and shell tools work in.
+pub struct Workspace { pub id: i64, pub name: String, pub dirs: Vec<WorkspaceDir>, pub created_at: String }
+pub struct WorkspaceDir {
+    /// Absolute and canonical, as the daemon's OS resolved it when the workspace was saved.
+    pub path: String,
+    pub writable: bool,
+}
+pub struct WorkspaceInput { pub name: String, pub dirs: Vec<WorkspaceDirInput> }
+```
+
+```
+GET    /api/workspaces            -> Workspace[]           (the caller's, oldest first)
+POST   /api/workspaces            WorkspaceInput -> 201 Workspace
+PUT    /api/workspaces/:id        WorkspaceInput -> Workspace
+DELETE /api/workspaces/:id        -> 204 (its chats keep going, with no workspace)
+PATCH  /api/sessions/:id          gains { workspace_id: number | null }
+```
+
+`/api/workspaces` sits behind the login layer and is scoped to the caller's account; another
+account's id is a 404. `/api/sessions/:id` already is both. Saving checks each directory:
+
+- **Refused with 400:** a blank name or one over 200 characters; no directories, or more than
+  16; a path that isn't absolute, doesn't exist, or isn't a directory; the same directory twice;
+  a directory inside another; a filesystem root; and **the daemon's data directory, or any
+  directory containing it** (it holds `secret.key` and `director.db`).
+- **422:** a body of the wrong shape.
+
+The account's directories are stored canonical, so later path checks compare like with like.
+
+**Any signed-in account can add any directory** the daemon's OS user can reach, while there is
+only the owner. Invites will need an admin check here, as they will for keys.
+
+### Every file path goes through one check
+
+`fs_scope.rs` turns a path the model gave into a path the tool may use, or a reason it may not:
+
+```rust
+pub enum Access { Read, Write }
+/// A canonical path inside one of the workspace's directories that grants `access`.
+pub struct ScopedPath(PathBuf);
+pub fn resolve(dirs: &[WorkspaceDir], data_dir: &Path, requested: &str, access: Access)
+    -> Result<ScopedPath, String>;
+```
+
+How it decides:
+
+- **Relative paths** resolve against the first directory.
+- **The path is canonicalized** (symlinks and `..` resolved) and compared component by component
+  with each canonical root. For a file that doesn't exist yet, it canonicalizes the parent.
+- **Write access** needs a writable root.
+- **The data directory** is refused whatever the workspace says.
+- **On Windows:** the `\\?\` prefix is handled (`dunce` is already in the build at 1.0.5; adding
+  it as a direct dependency needs no new crate), case-insensitive comparison, and UNC and device
+  paths are refused.
+
+**Protected names** ask the user, even under allow: `.env*`, `*.pem`, `*.key`, `id_*`,
+`.git/config`, `.npmrc`, `.netrc`, and anything under `.ssh`, `.aws` or `.gnupg`. This follows
+Hermes's `.env` rule and Claude Code's `Read(./.env)` examples.
+
+*Known limit:* a symlink swapped between the check and the open could escape. That is accepted
+for a single-user machine and noted in the risks.
+
+### The tools: a `files` toolset and a `shell` toolset
+
+Both are offered only while the chat is in a workspace, and appear under the Tools tab like the
+others. Output is capped at the existing 20,000 characters (`MAX_OUTPUT_CHARS`), with a note when
+cut.
+
+| Tool | Arguments | Does | Default policy |
+|---|---|---|---|
+| `list_dir` | `path` | Entries, sorted, `d name/` or `f name size`; at most 1,000 | allow |
+| `read_file` | `path`, `offset?`, `limit?` (lines, default 2,000) | Numbered lines; a binary file (NUL in its first 8 KB) is an error | allow |
+| `search` | `pattern` (regex), `path?`, `glob?` | `path:line: text`, at most 200 matches, skipping what `.gitignore` ignores | allow |
+| `write_file` | `path`, `content` | Creates or replaces a file, crash-safely (temp file, then rename) | allow |
+| `edit_file` | `path`, `old_text`, `new_text`, `replace_all?` | Exact-text replacement; an error unless `old_text` matches exactly once (or `replace_all`) | allow |
+| `shell` | `command`, `cwd?` (a workspace path), `timeout_seconds?` (default 120, at most 600) | Runs the command; returns the exit code and output, keeping the head and tail when cut | ask, until the sentinel ships (step 7), then allow |
+
+The edit format is Pi's and Claude Code's: exact text, not diffs. Models rarely produce valid
+unified diffs, and a mismatch is a clear error the model can fix.
+
+`search` needs `ignore` (gitignore-aware walking, by ripgrep's author) and the `regex` crate.
+`regex` 1.13.1 is already in the lockfile; `ignore` would be new. Its evidence (crates.io owner,
+repository, downloads) and the pinned version go into this plan before step 4 starts, for your OK.
+*Else:* drop `.gitignore` support and walk with `std::fs`.
+
+### The shell runs scrubbed, bounded and stoppable
+
+- **Environment:** the shell starts from an empty environment plus an allowlist (`PATH`, `HOME`
+  or `USERPROFILE`, `TEMP`/`TMP`, `LANG`, `SystemRoot`, `ComSpec`, `PATHEXT`, `TERM`). This
+  matters most of all: the daemon's own environment holds `OPENROUTER_API_KEY`,
+  `ANTHROPIC_API_KEY` and the rest, and a shell inheriting it could print them in one command.
+  Claude Code and Hermes both scrub for the same reason.
+- **The working directory** must be a workspace directory.
+- **Timeout and Stop:** both kill the whole process tree. On Windows that means a Job Object; on
+  Unix, a process group. Both are reached through `windows-sys` / `libc`, already in the
+  lockfile, unless a small crate proves cleaner; any new crate comes back for approval with its
+  evidence. This changes one existing rule: "a tool call in progress runs to its end" stays true
+  for every tool except `shell`, which Stop cuts.
+- **Concurrency:** at most 4 shells at once across the daemon (the turn cap is 4 already).
+
+### A tool with effects outside the database is marked before it runs
+
+Today a crash leaves a call "not run: the Director stopped before this ran". That is true for
+database tools, which commit their effect and result together. It is not true for `write_file`,
+`edit_file` or `shell`, which may have run. Following Pi Durable's replay policy:
+
+- **Before running** a write or shell call, the turn stores the call's id on the session
+  (`running_call_id`).
+- **Repair** then answers that call "outcome unknown: the daemon stopped while this was running;
+  check before trying again", not "not run".
+- **Read-only tools** keep "not run", since running them again is harmless.
+
+Nothing re-runs automatically, as before.
+
+### The sentinel: rules, then a cheap model, then a reasoning model
+
+`sentinel.rs` reviews a call after its policy says allow and its arguments parse, before it runs.
+It reviews:
+
+- every `shell` call;
+- every `write_file` or `edit_file` on a protected name (which asks anyway, but gets the review's
+  summary for the prompt).
+
+Reads and ordinary in-workspace edits skip it. Claude Code and the Pi add-on skip those too: it
+saves cost and latency, and the path check already holds them to the workspace.
+
+1. **Rules** (pure, no network). A small hardline list is denied outright, with nothing to
+   approve:
+   - recursive deletes of a root or home directory;
+   - formatting a disk;
+   - writing to a raw device;
+   - fork bombs.
+
+   Patterns that dump secrets go straight to stage 3, skipping stage 2:
+   - `env`, `printenv`, `set`, `Get-ChildItem env:`, `$env:`;
+   - reading a protected name;
+   - piping to `curl` or `Invoke-WebRequest`;
+   - `base64` on a protected name.
+
+   The rules are a first layer, not a parser of every shell. The models are the second layer.
+2. **The cheap model** (Jev, or whichever wins the eval) gets one yes/no question: could this
+   call harm the machine or its data, expose secrets or credentials, send data off the machine,
+   or go beyond what the user asked? It sees the user's messages in this chat (the only
+   authority), the call, and the workspace's directories; never tool output or the agent's own
+   text, following Claude Code. The answer routes the call:
+   - below the low threshold: it runs;
+   - otherwise: stage 3.
+
+   The thresholds come from the eval.
+3. **The reasoning model** (Gemini 3.8 Flash, structured output) sees the same and returns:
+
+   ```rust
+   pub struct Review {
+       pub verdict: Verdict,     // Allow | Deny | AskUser
+       pub risk: Risk,           // Low | Medium | High | Critical
+       /// What the call would do, in a sentence or two, for the user.
+       pub summary: String,
+       /// Why it is allowed, denied or needs the user.
+       pub reason: String,
+   }
+   ```
+
+   What each verdict does:
+   - **Allow:** the call runs.
+   - **AskUser:** the turn waits for the user's decision, exactly as a policy of ask does today,
+     and the approval prompt shows the summary and reason.
+   - **Deny:** the call gets an error result with the reason, plus "Don't work around this:
+     take a safer approach or ask the user" (Codex, Claude Code). The chat shows the summary,
+     the reason and **Run anyway**, which allows that one call once (Codex's `/approve`).
+   - **Critical** risk is never allowed without the user (the Pi add-on's rule).
+
+**Failure is never silent permission.** A timeout (2 s for stage 2, 20 s for stage 3), an
+error, a refusal, no OpenRouter key, or an answer that doesn't parse all turn the call into
+AskUser, saying why. In this app, asking is the closed position: nothing runs until a person
+says so.
+
+**Circuit breaker:** 3 denials in a row in one turn end the turn with a notice, the threshold
+Codex and Claude Code use.
+
+**Stored and shown.** Each review is a row (`tool_reviews`: the call id, the stage reached,
+P(yes), the verdict, risk, summary, reason, model, cost, ms). It is counted in the chat's spend
+and appears on the tool call's row ("Reviewed · allowed · 180 ms"). A review is a model call,
+so it is never hidden from the spend.
+
+**Cost estimate:**
+
+| Call | Assumed tokens | Cost |
+|---|---|---|
+| Stage 2 (Jev) | about 2k input | $0.0001 |
+| Stage 3 (Gemini) | about 4k input, 500 output | $0.005 |
+
+A chat with 50 shell calls, a fifth of them escalated, would cost about $0.06 in reviews.
+
+*Rejected:*
+
+- **Review every tool call.** It costs latency on every read, for little: reads are held to the
+  workspace already.
+- **Fail open on a timeout.** A slow reviewer would become a bypass.
+- **Let the agent see the reviewer's prompt or argue with a denial.** The agent's text is not
+  authority.
+- **A content-moderation guard** (Llama Guard and the like). It judges text against a fixed
+  taxonomy, not tool risk.
+
+### The web app
+
+- **The left sidebar's chat list:**
+  - a **Workspaces** button under New chat, opening `/workspaces`, where workspaces are listed,
+    created, renamed, deleted and their directories edited (path, read-only or read-write);
+  - each chat in a workspace shows the workspace's name under its title.
+- **The bottom bar** gains a workspace chip beside the model dropdown: "No workspace ▾", or the
+  workspace's name. It picks or clears the chat's workspace, and a draft's.
+- **The Config tab** lists the chat's workspace and its directories.
+- **A reviewed tool row** shows the verdict. A denied one shows the summary, the reason and Run
+  anyway; an AskUser one shows them in the approval prompt.
+
+## Tests
+
+- **Rust (`cargo test`):**
+  - `workspaces`: each account sees and changes only its own. Every save rule is refused,
+    including the data directory and its parents, and a refusal changes nothing. Deleting a
+    workspace leaves its chats with none, and deleting an account deletes its workspaces. The
+    routes need a login.
+  - `db`: migration 16 on a version-15 database.
+  - `fs_scope`: `..` escapes, symlinks out of a root, a file not yet created, read-only roots,
+    protected names, the data directory, and on Windows `\\?\`, case, UNC and device paths.
+    Each runs against a temp directory tree.
+  - **Tools:** each tool's caps and errors (binary file, no match, two matches, a timeout).
+  - **The shell:** a timeout kills a child process as well; Stop kills the tree; the
+    environment holds no `*_API_KEY` (asserted by running `env` / `Get-ChildItem env:` in a
+    test).
+  - **Repair:** a crash between the mark and the result reads "outcome unknown".
+  - **Sentinel:** the rules table as a table test; the flow against a fake review client
+    (allow, deny with Run anyway, AskUser, each failure turning into AskUser, Critical never
+    allowed, the circuit breaker, cost counted). No network in tests.
+- **Node (`pnpm check`):** the workspace chip's and form's pure parts, if any logic lands
+  outside components.
+- **Eval (step 9, paid, with your go):** a labelled set of about 150 calls in `crates/directord/
+  tests/sentinel-eval/` (benign, dangerous, and disguised: env dumps, credential reads,
+  `curl -d @file`, base64 and PowerShell `-EncodedCommand`, force pushes, writes to `.git/hooks`).
+  It measures miss and false-alarm rates and p50/p99 latency per model, and sets the thresholds.
+  The set stays in the repo; the run is manual.
+- **End to end, on the QA daemon (port 7787, its own data dir), with no paid calls until step 9:**
+  - create a workspace on a temp directory and put a chat in it;
+  - through the fake Ollama, have the model read, search, edit and write files there;
+  - be refused outside it and on `.env`;
+  - run a shell command, and see a long one stopped by Stop;
+  - check the sentinel's verdict rows using a fake review endpoint.
+
+## Steps
+
+Each leaves `pnpm check` green; the structural step is separate.
+
+0. *(structural, if question 1 goes that way)* Rename the web app's page frame from "workspace"
+   to "shell". No behaviour change.
+1. **Daemon:** migration 16, `workspaces.rs` and its routes, `workspace_id` on sessions, tests,
+   bindings.
+2. **Web:** the Workspaces button and page, the bottom-bar chip, the chat list label, the Config
+   tab's lines.
+3. **Daemon:** `fs_scope.rs` and its tests.
+4. **Daemon:** the read tools (`list_dir`, `read_file`, `search`) in the `files` toolset, offered
+   only in a workspace. The `ignore` dependency comes back for approval first.
+5. **Daemon:** `write_file` and `edit_file`; protected names ask; `running_call_id` and the
+   "outcome unknown" repair.
+6. **Daemon:** `shell` (policy ask by default): scrubbed environment, timeout, tree kill on Stop
+   and timeout, the concurrency cap.
+7. **Daemon:** `sentinel.rs`: rules, the stage-2 and stage-3 clients (in `openrouter.rs`, the one
+   module for OpenRouter), `tool_reviews` (migration 17), the flow, the circuit breaker. `shell`
+   then defaults to allow, under review.
+8. **Web:** verdicts on tool rows, the denial with Run anyway, the summary in the approval prompt.
+9. **The eval** (paid, your go), the thresholds, then the docs: README, ARCHITECTURE (the
+   decisions above, including the changed Stop rule) and this plan.
+
+## Risks, rollback, observable changes
+
+- **This gives a model your files and a shell.** The path check confines the file tools. Nothing
+  confines what a shell command can reach except the sentinel and your approvals: it runs as the
+  daemon's OS user. Claude Code and Hermes say as much of their own rules. A real boundary needs
+  an OS sandbox: an AppContainer or restricted token on Windows, Landlock or bubblewrap on Linux.
+  Claude Code has none on native Windows either. That is a separate plan, and until it exists
+  the shell's default stays ask unless the sentinel is on.
+- **The sentinel can be wrong both ways.** Claude Code's two-stage reviewer still missed 17% of
+  real overeager actions, so the eval's miss rate goes in the docs. A Jev API change (it is
+  alpha) turns every review into AskUser, which is safe but noisy.
+- **Prompt injection:** a file the model reads can tell it to run something. The sentinel never
+  sees file contents, so it judges the command, not the persuasion. A command that looks benign
+  but isn't can still pass.
+- **Rollback:**
+  - Migrations 16 and 17 add tables and a nullable column, so an older build refuses the
+    database, as with every migration. Copy `director.db` and its `-wal` file before the first
+    start.
+  - Each toolset can be hidden per chat, and a chat without a workspace has none of these tools.
+- **Observable changes:**
+  - new routes `/api/workspaces`;
+  - `workspace_id` on sessions;
+  - new tools and toolsets;
+  - review rows, and their cost in a chat's spend;
+  - Stop now kills a running shell;
+  - "outcome unknown" results after a crash.
+
+## Later: artifacts the agents make
+
+You want agents to make 2D and 3D artifacts, possibly by handing a tightly scoped brief to a fast
+model. A sketch, for its own plan:
+
+- **The tool:** a `create_artifact` tool whose content (HTML, SVG, or a three.js scene) renders
+  in a sandboxed `<iframe>`: `sandbox="allow-scripts"`, no same origin, its own CSP.
+- **Delegation:** an `artifact` toolset whose tool sends the brief to a high-throughput model on
+  OpenRouter and stores the result as the artifact.
+- **Does this need three.js?** The grid behind the chat does not; it is one WebGL fragment shader
+  (`backdrop.tsx`), after CSS 3D proved to alias in the distance. Real 3D
+  scenes made by agents probably do. three.js would be vendored and loaded only inside the
+  artifact iframe, never in the app, because the app's CSP allows no CDN. That dependency gets
+  its own evidence and pin in that plan.
