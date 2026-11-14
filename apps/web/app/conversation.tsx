@@ -24,6 +24,7 @@ import type { ShowBranch } from "./bindings/ShowBranch";
 import { Composer } from "./composer";
 import { formatDuration } from "./format";
 import { errorText } from "./load";
+import { MessageRail } from "./message-rail";
 import { useShell, type ChatView, type ConfigPatch, type ToolPolicies } from "./shell-state";
 
 /** How often a running turn is polled for new entries. */
@@ -316,6 +317,8 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
   );
   useEffect(() => setView(view), [view, setView]);
   useEffect(() => () => setView(null), [setView]);
+  // Kept stable between polls that bring nothing, so the rail doesn't re-measure for no reason.
+  const userMessages = useMemo(() => entries.filter((entry): entry is UserEntry => entry.kind === "user"), [entries]);
 
   /** Answers the call the turn stopped at; allowing it resumes the turn. */
   async function decide(callId: string, allow: boolean) {
@@ -489,50 +492,58 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
 
   return (
     <div className="chat">
-      <div ref={scroller} className="chat-scroll">
-        <div className="chat-column transcript" role="log" aria-live="polite" aria-label="Conversation">
-          {turns.map((turn, index) => {
-            const answering = running && index === turns.length - 1;
-            const first = turn[0];
-            const id = first.id;
-            // Only a turn's first entry can be a user message (groupTurns starts a turn at each).
-            const reply = turn.filter((entry): entry is Exclude<ChatEntry, UserEntry> => entry.kind !== "user");
-            const streamed = answering ? streaming : null;
-            return (
-              <section key={id} className="turn">
-                {first.kind === "user" && <UserMessage entry={first} actions={actions} />}
-                {/* Every model call of the turn in one column, its actions under the last. */}
-                {(reply.length > 0 || streamed !== null) && (
-                  <div className="reply">
-                    <div className="reply-body">
-                      {reply.map((entry) => (
-                        <EntryView
-                          key={entry.id}
-                          entry={entry}
-                          results={results}
-                          called={called}
-                          thinkingOpen={entry.id === openThinking}
-                          running={answering}
-                          approval={approval}
-                          onHold={answering ? null : () => setReplySheet(id)}
+      <div className="chat-main">
+        <MessageRail messages={userMessages} scroller={scroller} />
+        <div ref={scroller} className="chat-scroll">
+          <div className="chat-column transcript" role="log" aria-live="polite" aria-label="Conversation">
+            {turns.map((turn, index) => {
+              const answering = running && index === turns.length - 1;
+              const first = turn[0];
+              const id = first.id;
+              // Only a turn's first entry can be a user message (groupTurns starts a turn at each).
+              const reply = turn.filter((entry): entry is Exclude<ChatEntry, UserEntry> => entry.kind !== "user");
+              const streamed = answering ? streaming : null;
+              return (
+                // data-turn: the rail finds a user message's turn by the message's id.
+                <section key={id} className="turn" data-turn={id}>
+                  {first.kind === "user" && <UserMessage entry={first} actions={actions} />}
+                  {/* Every model call of the turn in one column, its actions under the last. */}
+                  {(reply.length > 0 || streamed !== null) && (
+                    <div className="reply">
+                      <div className="reply-body">
+                        {reply.map((entry) => (
+                          <EntryView
+                            key={entry.id}
+                            entry={entry}
+                            results={results}
+                            called={called}
+                            thinkingOpen={entry.id === openThinking}
+                            running={answering}
+                            approval={approval}
+                            onHold={answering ? null : () => setReplySheet(id)}
+                          />
+                        ))}
+                        {streamed !== null && <LiveReply live={streamed} />}
+                      </div>
+                      {!answering && (
+                        <ReplyActions
+                          turn={turn}
+                          sheet={replySheet === id}
+                          onSheetClose={() => setReplySheet(null)}
                         />
-                      ))}
-                      {streamed !== null && <LiveReply live={streamed} />}
+                      )}
                     </div>
-                    {!answering && (
-                      <ReplyActions turn={turn} sheet={replySheet === id} onSheetClose={() => setReplySheet(null)} />
-                    )}
-                  </div>
-                )}
-              </section>
-            );
-          })}
-          {pollError && (
-            <p role="alert" className="error">
-              Lost touch with directord, retrying: {pollError}
-            </p>
-          )}
-          <div ref={end} />
+                  )}
+                </section>
+              );
+            })}
+            {pollError && (
+              <p role="alert" className="error">
+                Lost touch with directord, retrying: {pollError}
+              </p>
+            )}
+            <div ref={end} />
+          </div>
         </div>
       </div>
       {composer}

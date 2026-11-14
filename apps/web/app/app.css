@@ -1576,10 +1576,114 @@ tbody th {
   opacity: 0.9;
 }
 
+/* The transcript's scroll area, with the rail over its left side. */
+.chat-main {
+  position: relative;
+  container-type: inline-size;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
 .chat-scroll {
   flex: 1;
   min-height: 0;
   overflow: auto;
+}
+
+/*
+ * The rail (message-rail.tsx): a short line per user message, stacked around the middle of the
+ * transcript, 8px left of the chat's column. Where that doesn't fit (51rem is the column and 24px
+ * either side), the rail sits at the left edge and the transcript's left padding makes room for
+ * it. With more lines than fit it scrolls, without a scrollbar. The message being read has the
+ * long accent line.
+ */
+.rail {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: max(4px, calc((100% - var(--chat-width)) / 2 - 24px));
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  width: 16px;
+  pointer-events: none;
+}
+
+.rail nav {
+  position: relative;
+  max-height: calc(100% - 32px);
+  overflow-y: auto;
+  scrollbar-width: none;
+  pointer-events: auto;
+}
+
+.rail-line {
+  display: block;
+  width: 100%;
+  height: 10px;
+  padding: 0 0 0 3px;
+  background: none;
+  border: 0;
+  cursor: pointer;
+}
+
+.rail-line::before {
+  content: "";
+  display: block;
+  width: 6px;
+  height: 2px;
+  background: var(--line-strong);
+}
+
+.rail-line:hover::before {
+  width: 10px;
+  background: var(--fg);
+}
+
+.rail-line[aria-current]::before {
+  width: 10px;
+  background: var(--accent);
+}
+
+/* Inside the line, which the rail's scrolling would otherwise cut off. */
+.rail-line:focus-visible {
+  outline-offset: -2px;
+}
+
+/* A line's preview, beside it: the first words of its message. */
+.rail-peek {
+  position: absolute;
+  left: calc(100% + 8px);
+  z-index: 1;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+  width: max-content;
+  max-width: min(20rem, calc(100vw - 64px));
+  padding: 4px 8px;
+  font-size: 0.85rem;
+  color: var(--fg);
+  background: var(--raised);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow);
+  transform: translateY(-50%);
+  pointer-events: none;
+}
+
+@container (width < 51rem) {
+  .chat-main .chat-column {
+    padding-left: 32px;
+  }
+}
+
+/* A touch screen (TOUCH_SCREEN in conversation.tsx): lines a finger can hit. */
+@media (hover: none) and (pointer: coarse) {
+  .rail-line {
+    height: 20px;
+  }
 }
 
 .chat-column {
@@ -1602,6 +1706,8 @@ tbody th {
   display: flex;
   flex-direction: column;
   gap: 16px;
+  /* Where the rail's jump leaves it: the column's padding above it, as at the top. */
+  scroll-margin-top: 16px;
 }
 
 .msg {
