@@ -635,7 +635,12 @@ mod tests {
                 std::thread::spawn(move || run(&call(long, 60), &dir, &shells, &format!("c{i}")))
             })
             .collect();
+        let deadline = Instant::now() + Duration::from_secs(10);
         while shells.lock().running.len() < MAX_RUNNING {
+            assert!(
+                Instant::now() < deadline,
+                "the commands didn't all start within 10 s"
+            );
             std::thread::sleep(Duration::from_millis(10));
         }
         let fifth = run(&call(long, 60), dir.path(), &shells, "c9");

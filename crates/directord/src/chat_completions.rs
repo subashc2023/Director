@@ -2331,7 +2331,9 @@ mod tests {
             _ = client.streamed("vendor/model", &messages, &[], &on_delta) => {
                 panic!("the reply can't end while its stream waits");
             }
-            () = first_text.notified() => {}
+            arrived = tokio::time::timeout(Duration::from_secs(10), first_text.notified()) => {
+                arrived.expect("the first text arrives within 10 s");
+            }
         }
         tokio::time::timeout(Duration::from_secs(5), async {
             while fake.abandoned() == 0 {

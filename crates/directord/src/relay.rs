@@ -253,24 +253,36 @@ mod tests {
         assert_eq!(polled.map(|r| r.len()), Some(0));
     }
 
+    /// How many times the waits below let spawned tasks run before failing the test. A time
+    /// limit would never fire: yielding keeps the paused clock from moving.
+    const TURNS: usize = 10_000;
+
     /// Lets spawned calls run until `n` requests wait for `machine` to take them.
     async fn until_queued(relay: &Relay, machine: i64, n: usize) {
-        while relay
-            .lock()
-            .lines
-            .get(&machine)
-            .map_or(0, |line| line.queued.len())
-            < n
-        {
+        for _ in 0..TURNS {
+            if relay
+                .lock()
+                .lines
+                .get(&machine)
+                .map_or(0, |line| line.queued.len())
+                >= n
+            {
+                return;
+            }
             tokio::task::yield_now().await;
         }
+        panic!("{n} requests weren't queued for machine {machine} within {TURNS} turns");
     }
 
     /// Lets a spawned poll run until it has started waiting on `machine`'s line.
     async fn until_polling(relay: &Relay, machine: i64) {
-        while !relay.lock().lines.contains_key(&machine) {
+        for _ in 0..TURNS {
+            if relay.lock().lines.contains_key(&machine) {
+                return;
+            }
             tokio::task::yield_now().await;
         }
+        panic!("machine {machine}'s poll didn't start within {TURNS} turns");
     }
 
     #[tokio::test(start_paused = true)]

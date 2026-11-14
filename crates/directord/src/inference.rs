@@ -753,7 +753,9 @@ mod tests {
                 stop_now.notified()
             ),
             async {
-                release_now.notified().await;
+                tokio::time::timeout(Duration::from_secs(10), release_now.notified())
+                    .await
+                    .expect("the catalog is asked for within 10 s");
                 release.notify_one();
             },
         );
