@@ -10,7 +10,7 @@ import {
 } from "react";
 import { api, json } from "./api";
 import type { Effort } from "./bindings/Effort";
-import type { Machine } from "./bindings/Machine";
+import type { MachineList } from "./bindings/MachineList";
 import type { ModelPin } from "./bindings/ModelPin";
 import type { ModelPins } from "./bindings/ModelPins";
 import type { ModelVisibility } from "./bindings/ModelVisibility";
@@ -306,8 +306,11 @@ interface ShellState {
    */
   providers: Loadable<ProviderInfo[]>;
   reloadProviders: () => void;
-  /** The account's machines, with whether each is online as of the last load. */
-  machines: Loadable<Machine[]>;
+  /**
+   * Where the account's chats can have folders: whether This computer is offered, and its
+   * machines, with whether each is online as of the last load.
+   */
+  machines: Loadable<MachineList>;
   reloadMachines: () => void;
   /** The orgs the account is in, its personal one first, with their members and teams. */
   orgs: Loadable<Org[]>;
@@ -343,7 +346,7 @@ export function ShellProvider({ user, children }: { user: User; children: ReactN
   const [sessions, refreshSessions] = useLoad<Session[]>("/sessions");
   const [defaults] = useLoad<SessionDefaults>("/sessions/defaults");
   const [tools, reloadTools] = useLoad<ToolsetInfo[]>("/tools");
-  const [machines, reloadMachines] = useLoad<Machine[]>("/machines");
+  const [machines, reloadMachines] = useLoad<MachineList>("/machines");
   const [orgs, reloadOrgs] = useLoad<Org[]>("/orgs");
   const teams = useMemo<Loadable<UsableTeam[]>>(
     () => (orgs.status === "ready" ? { status: "ready", data: usableTeams(orgs.data, user.id) } : orgs),

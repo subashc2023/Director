@@ -76,6 +76,17 @@ pub struct Machine {
     pub created_at: String,
 }
 
+/// `GET /api/machines`: where the caller's chats can have folders.
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct MachineList {
+    /// Whether "This computer", the daemon's own disk, is one of the places
+    /// (`Machines::this_computer_refusal`).
+    pub this_computer: bool,
+    /// The caller's machines, by name.
+    pub machines: Vec<Machine>,
+}
+
 #[derive(Debug, Serialize, TS)]
 #[ts(export)]
 pub struct JoinCode {
@@ -338,11 +349,12 @@ async fn list_folder(
     }
 }
 
-/// `GET /api/machines`: the caller's machines, by name.
+/// `GET /api/machines`: whether the caller may use this computer, and their machines.
 async fn list(
     State(machines): State<Arc<Machines>>,
     Extension(user): Extension<UserId>,
-) -> Result<Json<Vec<Machine>>, ApiError> {
+) -> Result<Json<MachineList>, ApiError> {
+    let this_computer = machines.this_computer_refusal(user).await?.is_none();
     let rows = machines
         .db
         .call(move |conn| {
@@ -370,7 +382,10 @@ async fn list(
             ..machine
         })
         .collect();
-    Ok(Json(listed))
+    Ok(Json(MachineList {
+        this_computer,
+        machines: listed,
+    }))
 }
 
 /// `POST /api/machines/join-codes`: a code that joins one machine to the caller's account, for

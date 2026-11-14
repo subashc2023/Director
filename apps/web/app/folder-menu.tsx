@@ -22,7 +22,9 @@ type Listed = { status: "loading" } | { status: "ready"; data: FolderListing } |
 /**
  * The bottom bar's folder button: the folders the chat's file tools work in, on this computer or
  * one of the account's machines. Its menu starts with the machine, once there is one to choose;
- * changing it leaves the chat no folders. Then it lists recent folders on that machine (the
+ * changing it leaves the chat no folders. This computer is offered only to the account it serves
+ * (`MachineList.this_computer`); for anyone else, a chat on no machine has no folders to pick
+ * until a machine is picked. Then it lists recent folders on that machine (the
  * chat's own, then other chats', newest first) and, once the search box holds an absolute path,
  * that folder's subfolders as the name is typed (`GET /api/folders`, or
  * `/api/machines/:id/folders`). Choosing a folder adds or removes it and leaves the menu open for
@@ -31,7 +33,7 @@ type Listed = { status: "loading" } | { status: "ready"; data: FolderListing } |
  * share it, its first shared folder). Enter adds the typed path.
  */
 export function FolderMenu({ view }: { view: ChatView }) {
-  const { sessions, machines, reloadMachines } = useShell();
+  const { sessions, machines, reloadMachines, setSettings } = useShell();
   const id = useId();
   const button = useRef<HTMLButtonElement>(null);
   const menu = useRef<HTMLDivElement>(null);
@@ -82,7 +84,12 @@ export function FolderMenu({ view }: { view: ChatView }) {
   }, [open]);
 
   const machineId = view.machineId;
-  const machineList = machines.status === "ready" ? machines.data : [];
+  const places = machines.status === "ready" ? machines.data : null;
+  const machineList = places?.machines ?? [];
+  /** Whether This computer is offered; not until the list says so. */
+  const thisComputer = places?.this_computer ?? false;
+  /** No machine is picked and This computer isn't offered: there is nowhere to list folders. */
+  const nowhere = machineId === null && !thisComputer;
   const machine = machineId === null ? null : (machineList.find((m) => m.id === machineId) ?? null);
   const machineName = machineId === null ? null : (machine?.name ?? `Machine ${machineId}`);
   /** Where folders are listed: this computer, or the chat's machine. */
@@ -194,27 +201,29 @@ export function FolderMenu({ view }: { view: ChatView }) {
     );
   };
 
+  const noFolder = (
+    <button
+      type="button"
+      className="menu-row"
+      data-row
+      aria-pressed={chosen.length === 0}
+      onClick={() => {
+        view.setConfig({ folders: [] });
+        close();
+      }}
+    >
+      <span className="row-name">No folder</span>
+      <Check className="tick" size={16} aria-hidden="true" />
+    </button>
+  );
+
   /** The rows for the search box's text when it isn't a path: it filters the recent folders. */
   const recentRows = () => {
     const needle = query.trim().toLowerCase();
     const shown = recents.filter((path) => needle === "" || path.toLowerCase().includes(needle));
     return (
       <>
-        {needle === "" && (
-          <button
-            type="button"
-            className="menu-row"
-            data-row
-            aria-pressed={chosen.length === 0}
-            onClick={() => {
-              view.setConfig({ folders: [] });
-              close();
-            }}
-          >
-            <span className="row-name">No folder</span>
-            <Check className="tick" size={16} aria-hidden="true" />
-          </button>
-        )}
+        {needle === "" && noFolder}
         <h3 className="menu-heading">Recent</h3>
         {shown.map((path) => row(path, true))}
         {shown.length === 0 && (
@@ -300,7 +309,9 @@ export function FolderMenu({ view }: { view: ChatView }) {
                     view.setConfig({ machineId: event.target.value === "" ? null : Number(event.target.value) })
                   }
                 >
-                  <option value="">This computer</option>
+                  <option value="" disabled={!thisComputer}>
+                    {thisComputer ? "This computer" : "Pick a machine"}
+                  </option>
                   {machineId !== null && machine === null && <option value={machineId}>{machineName}</option>}
                   {machineList.map((m) => (
                     <option key={m.id} value={m.id}>
@@ -315,26 +326,60 @@ export function FolderMenu({ view }: { view: ChatView }) {
                 {machine.name} is offline: start <code>director-machine run</code> there.
               </p>
             )}
-            <input
-              ref={search}
-              type="search"
-              className="menu-search"
-              data-row
-              aria-label="Search folders, or type a folder's full path"
-              placeholder="Search folders or type a path"
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
-            />
-            <div className="menu-scroll">{typed === null ? recentRows() : pathRows(typed.dir, typed.prefix)}</div>
-            <hr />
-            <button type="button" className="menu-row" data-row onClick={() => void openFolder()}>
-              <FolderOpen size={14} aria-hidden="true" />
-              <span className="row-name">Open folder…</span>
-            </button>
-            {homeError !== null && (
-              <p className="menu-note error">
-                Couldn't open {machineName === null ? "your home folder" : `a folder on ${machineName}`}: {homeError}
-              </p>
+            {nowhere ? (
+              <>
+                {/* Folders it kept from where it no longer may be, to clear. */}
+                {chosen.length > 0 && noFolder}
+                {machines.status === "loading" && <p className="menu-note muted small">Loading…</p>}
+                {machines.status === "error" && (
+                  <p className="menu-note error">Couldn't load your machines: {machines.message}</p>
+                )}
+                {machines.status === "ready" && (
+                  <p className="menu-note muted small">
+                    {machineList.length > 0 ? (
+                      "Pick the machine its folders are on."
+                    ) : (
+                      <>
+                        Folders are on your own computers:{" "}
+                        <button
+                          type="button"
+                          className="link"
+                          onClick={() => {
+                            close();
+                            setSettings("machines");
+                          }}
+                        >
+                          add one in Settings → Machines
+                        </button>
+                      </>
+                    )}
+                  </p>
+                )}
+              </>
+            ) : (
+              <>
+                <input
+                  ref={search}
+                  type="search"
+                  className="menu-search"
+                  data-row
+                  aria-label="Search folders, or type a folder's full path"
+                  placeholder="Search folders or type a path"
+                  value={query}
+                  onChange={(event) => setQuery(event.target.value)}
+                />
+                <div className="menu-scroll">{typed === null ? recentRows() : pathRows(typed.dir, typed.prefix)}</div>
+                <hr />
+                <button type="button" className="menu-row" data-row onClick={() => void openFolder()}>
+                  <FolderOpen size={14} aria-hidden="true" />
+                  <span className="row-name">Open folder…</span>
+                </button>
+                {homeError !== null && (
+                  <p className="menu-note error">
+                    Couldn't open {machineName === null ? "your home folder" : `a folder on ${machineName}`}: {homeError}
+                  </p>
+                )}
+              </>
             )}
             {view.configError !== null && (
               <p role="alert" className="menu-note error">

@@ -27,8 +27,10 @@ export function MachineSettings() {
       <section>
         <h3>Your machines</h3>
         <p className="muted small">
-          Chats work in folders on this computer, or on another one running <code>director-machine</code>. That
-          program connects out to this server, and serves only the folders shared on it.
+          Chats work in folders on{" "}
+          {machines.status === "ready" && !machines.data.this_computer ? "a computer" : "this computer, or on another one"}{" "}
+          running <code>director-machine</code>. That program connects out to this server, and serves only the folders
+          shared on it.
         </p>
         {machines.status === "loading" && <p className="muted">Loading…</p>}
         {machines.status === "error" && (
@@ -41,10 +43,10 @@ export function MachineSettings() {
             </button>
           </div>
         )}
-        {machines.status === "ready" && machines.data.length === 0 && (
+        {machines.status === "ready" && machines.data.machines.length === 0 && (
           <p className="muted">None yet. Add one below.</p>
         )}
-        {machines.status === "ready" && machines.data.length > 0 && (
+        {machines.status === "ready" && machines.data.machines.length > 0 && (
           <div className="table-scroll">
             <table>
               <thead>
@@ -57,7 +59,7 @@ export function MachineSettings() {
                 </tr>
               </thead>
               <tbody>
-                {machines.data.map((machine) => (
+                {machines.data.machines.map((machine) => (
                   <MachineRow key={machine.id} machine={machine} onChange={reloadMachines} />
                 ))}
               </tbody>

@@ -563,8 +563,9 @@ Each leaves `pnpm check` green; the structural ones change no behavior.
    - **"This computer" is off** on a server with a public URL, the operator included.
      `Machines` holds it as an `Option`, and anything asked of it without one is refused, so
      listing, storing folders and running a tool all stop in that one place. The folder menu
-     still offers it and shows the refusal; hiding it there is a follow-up, as is the same
-     menu for a non-operator.
+     offers it only where it is allowed (`GET /api/machines` says so in `this_computer`);
+     elsewhere a chat on no machine shows "Pick a machine", or a link to Settings → Machines
+     when there is none. That was a follow-up commit, which covers non-operators too.
    - **Open sign-up** makes an account with its personal org alone, never the operator. Every
      sign-up now checks the email first (a 409). `AuthState.sign_up_open` tells the sign-in page
      to link to `/setup`, which makes either the owner's account or, where open, anyone's.

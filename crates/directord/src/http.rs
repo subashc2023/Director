@@ -1266,7 +1266,10 @@ mod tests {
             }
         };
 
-        // Ada is the operator, and still gets no folders here: not listed, not stored.
+        // Ada is the operator, and still gets no folders here: not offered, listed or stored.
+        let (status, _, body) = as_ada(Method::GET, "/api/machines", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_of(&body)["this_computer"], false);
         let (status, _, body) = as_ada(Method::GET, "/api/folders", None).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert_eq!(json_of(&body)["error"], machines::NO_THIS_COMPUTER);
@@ -1883,7 +1886,7 @@ mod tests {
         async fn listed(app: &Router, cookie: &str) -> Value {
             let (status, body) = as_owner(app, cookie, Method::GET, "/api/machines", None).await;
             assert_eq!(status, StatusCode::OK, "{body}");
-            json_of(&body)
+            json_of(&body)["machines"].clone()
         }
 
         // A join code works once, with no login, and gives the machine a token the server
@@ -2186,11 +2189,17 @@ mod tests {
             let (status, reply) = as_user(&app, &other, method.clone(), &uri, body).await;
             assert_eq!(status, StatusCode::NOT_FOUND, "{method} {uri}: {reply}");
         }
-        // Its lists hold none of the operator's things.
-        for uri in ["/api/sessions", "/api/projects", "/api/machines"] {
+        // Its lists hold none of the operator's things, and This computer isn't offered to it.
+        for uri in ["/api/sessions", "/api/projects"] {
             let (status, reply) = as_user(&app, &other, Method::GET, uri, None).await;
             assert_eq!((status, reply.as_str()), (StatusCode::OK, "[]"), "{uri}");
         }
+        let (status, reply) = as_user(&app, &other, Method::GET, "/api/machines", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            json_of(&reply),
+            json!({ "this_computer": false, "machines": [] })
+        );
         // Its keys are its own: the operator's saved key and the deployment's keys don't show,
         // not even as being in the environment.
         let (_, reply) = as_user(&app, &other, Method::GET, "/api/providers", None).await;
@@ -2306,7 +2315,11 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(json_of(&reply)["session"]["model"], "test/model");
         let (_, reply) = as_user(&app, &operator, Method::GET, "/api/machines", None).await;
-        assert_eq!(json_of(&reply)[0]["name"], "Studio");
+        let listed = json_of(&reply);
+        assert_eq!(
+            (&listed["this_computer"], &listed["machines"][0]["name"]),
+            (&json!(true), &json!("Studio"))
+        );
     }
 
     /// A request as the account whose login `cookie` is, and the reply as JSON (`Null` when empty).
