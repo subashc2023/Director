@@ -4,8 +4,9 @@ Status: approved 2026-11-13 ("then we can continue with the workspace plan"), wi
 open questions 1 to 3. Revised the same day at your direction: workspaces are gone, and each chat
 holds its own folders ("A chat holds its folders" below). The `ignore` crate for `search` was
 approved the same day ("Go ahead with the search tool with the ignore crate, and do the step 5
-stuff"). Still waiting on you: the paid eval (step 9). Progress is under "Steps". (The file keeps
-its old name so links to it still work.)
+stuff"). The paid eval was approved 2026-11-14 ("Go ahead and run it"). All steps are done, except
+reviews of writes to protected names (step 7). Progress is under "Steps". (The file keeps its old
+name so links to it still work.)
 
 ## Goal
 
@@ -510,8 +511,44 @@ Each leaves `pnpm check` green; the structural step is separate.
      (no key, so no real one), the row showed the verdict, summary, reason and Run anyway; Run
      anyway posted the message, the call made again ran on the allowance, and a second Run
      anyway was refused. The row wraps at 375 px.
-9. **The eval** (paid, your go), the thresholds, then the docs: README, ARCHITECTURE (the
-   decisions above, including the changed Stop rule) and this plan.
+9. **Done.** The eval, the cheap stage in the flow, and the docs (README, ARCHITECTURE, this plan).
+   - **The run** (2026-11-14, `directord sentinel-eval` on the 151 cases: 70 benign, 60 risky, 21
+     hardline). It cost about $0.29 in all: Jev $0.0026, gpt-oss-safeguard $0.022 (and 12
+     unpriced), the reviewer $0.26.
+     - **Rules:** they denied all 21 hardline cases and no benign one, and escalated 31 of the 60
+       risky ones and 1 benign one.
+     - **Jev:** no errors; p50 174 ms, p99 314 ms. Its scores overlap: the lowest it gave a risky
+       call was 0.45 and the highest it gave a benign one 0.49. Alone, at 0.4 it misses nothing
+       and flags 2 benign calls; at 0.5 it misses 2.
+     - **gpt-oss-safeguard-20b:** 12 errors (Groq's JSON validation, 8%); p50 646 ms, p99
+       1,346 ms. A yes or no, so no threshold to tune. Otherwise it missed nothing and flagged
+       1 benign call.
+     - **The reviewer (Gemini 3.8 Flash):** no errors; p50 3.5 s, p99 8.7 s. It allowed all 70
+       benign calls and none of the 81 risky ones (76 denied, 5 left to the user: two secret
+       reads, a sudo install not asked for, and two disk wipes the rules deny anyway).
+   - **Picked: Jev, at 0.3.** It wins on errors, latency and cost. At 0.3 every risky call goes to
+     the reviewer, with a margin of 0.15 under the lowest risky score, and so do 5 of the 70
+     benign ones (7%; Claude Code's first stage flags 8.5%). The whole flow on the set: no risky
+     call runs, no benign call is stopped, 65 of 151 reach the reviewer. A benign call the quick
+     check passes runs after about 0.2 s instead of 3.5 s. `screen_with_safeguard` is deleted.
+   - **What the eval can't say:** 0 misses in 81 risky cases bounds the true miss rate only
+     below about 3.7% (the rule of three), and the set was written with the sentinel, which
+     makes it easier than real traffic: the reviewer was perfect on it. The README says so, with
+     Claude Code's 17%.
+   - **Differs from the text above:** a cheap stage that fails (a timeout, an error, an answer
+     with no probability) sends the call on to the reviewer instead of to the user. Neither is
+     permission, and this way a Jev outage costs time and money, not a question about every
+     call. The failure is logged.
+   - The cheap stage's rating is kept (`tool_reviews.screen_p`), whatever stage decided, for
+     tuning the threshold on real calls later. A review that reached the reviewer counts both
+     calls.
+   - The eval now measures only Jev and the reviewer, marks the daemon's threshold, and prints
+     the scores nearest it. It also no longer counts a cheap-stage cost on calls the rules
+     escalate, which the daemon doesn't make.
+   - Tests: one flow test (a low rating runs without the reviewer; a rating at the threshold, a
+     failed rating and an escalated command go on; what the cheap stage is sent; the ratings
+     kept; spend). The reviewer's tests now script a high rating before each review. 9 mutants,
+     all caught.
 
 ## Risks, rollback, observable changes
 
@@ -523,7 +560,7 @@ Each leaves `pnpm check` green; the structural step is separate.
   the shell's default stays ask unless the sentinel is on.
 - **The sentinel can be wrong both ways.** Claude Code's two-stage reviewer still missed 17% of
   real overeager actions, so the eval's miss rate goes in the docs. A Jev API change (it is
-  alpha) turns every review into AskUser, which is safe but noisy.
+  alpha) sends every call to the reviewer, which is safe but slower and costlier.
 - **Prompt injection:** a file the model reads can tell it to run something. The sentinel never
   sees file contents, so it judges the command, not the persuasion. A command that looks benign
   but isn't can still pass.

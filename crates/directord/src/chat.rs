@@ -2168,6 +2168,23 @@ mod tests {
         )
     }
 
+    /// The sentinel's cheap stage rating a call `p` likely to be risky, as OpenRouter's
+    /// Decisions API answers.
+    fn screen_reply(p: f64) -> Reply {
+        Reply::json(
+            200,
+            json!({
+                "answers": { "risky": { "type": "noul", "noul": p } },
+                "usage": { "cost": 0.000_02 },
+            }),
+        )
+    }
+
+    /// The cheap stage rating a call risky enough for the reviewer.
+    fn flagged() -> Reply {
+        screen_reply(0.9)
+    }
+
     /// A plain answer that reports `prompt` and `completion` tokens.
     fn text_reply_with_tokens(text: &str, prompt: u32, completion: u32) -> Reply {
         Reply::json(
@@ -5204,9 +5221,11 @@ mod tests {
         let long = json!({ "command": long }).to_string();
         let h = harness(vec![
             calls_reply(&[("s1", "shell", &hello)]),
+            flagged(),
             review_reply("ask_user", "medium"),
             text_reply("said hello"),
             calls_reply(&[("s2", "shell", &long)]),
+            flagged(),
             review_reply("allow", "low"),
             text_reply("stopped"),
         ])
@@ -5306,8 +5325,10 @@ mod tests {
         let marker = shell_args(r#"Write-Output "marker-$(1+1)""#, "echo marker-$((1+1))");
         let h = harness(vec![
             calls_reply(&[("s1", "shell", &marker)]),
+            flagged(),
             review_reply("allow", "low"),
             calls_reply(&[("s2", "shell", &marker)]),
+            flagged(),
             review_reply("allow", "low"),
             text_reply("done"),
         ])
@@ -5347,7 +5368,7 @@ mod tests {
         assert_eq!(review.reason, "The reviewer's reason for allow.");
 
         // The second review, made after s1's output and the agent's reasoning were in the chat.
-        let body = h.fake.seen()[3].body.clone();
+        let body = h.fake.seen()[5].body.clone();
         assert_eq!(body["model"], sentinel::REVIEW_MODEL);
         assert_eq!(body["stream"], false);
         assert_eq!(body["response_format"]["type"], "json_schema");
@@ -5373,11 +5394,12 @@ mod tests {
             "{sent}"
         );
 
-        // The reviews count in the chat's spend: 3 chat calls at 12,500 and 2 reviews at 250,000.
+        // The reviews count in the chat's spend: 3 chat calls at 12,500, and 2 reviews, each the
+        // cheap stage at 20,000 and the reviewer at 250,000.
         let spend = h.chat.context(h.user, SESSION).await.unwrap().spend;
         assert_eq!(
             (spend.total.nanos(), spend.model_calls, spend.unpriced_calls),
-            (537_500, 5, 0)
+            (577_500, 7, 0)
         );
     }
 
@@ -5390,7 +5412,7 @@ mod tests {
             "echo hello-from-the-shell",
         );
         let review = gated(vec![review_reply("allow", "low")]);
-        let mut script = vec![calls_reply(&[("s1", "shell", &hello)])];
+        let mut script = vec![calls_reply(&[("s1", "shell", &hello)]), flagged()];
         script.extend(review.replies);
         let h = harness(script).await;
         give_folder(&h).await;
@@ -5399,7 +5421,9 @@ mod tests {
             .send(h.user, SESSION, "say hello".into(), None)
             .await
             .unwrap();
-        review.arrived[0].notified().await;
+        tokio::time::timeout(Duration::from_secs(10), review.arrived[0].notified())
+            .await
+            .expect("the review is asked for");
         h.chat.stop(h.user, SESSION).await.unwrap();
         review.gates[0].notify_one();
         h.ended(SESSION).await;
@@ -5422,6 +5446,7 @@ mod tests {
         );
         let h = harness(vec![
             calls_reply(&[("d1", "shell", &hello)]),
+            flagged(),
             review_reply("deny", "high"),
             text_reply("I won't"),
             // After Run anyway: the same call runs without a review.
@@ -5429,6 +5454,7 @@ mod tests {
             text_reply("ran it"),
             // The allowance is used up: the same call again is reviewed again.
             calls_reply(&[("d3", "shell", &hello)]),
+            flagged(),
             review_reply("deny", "high"),
             text_reply("denied again"),
         ])
@@ -5474,7 +5500,7 @@ mod tests {
             (Stage::Allowance, Verdict::Allow, None)
         );
         assert!(review_on(&entries, "d1").unwrap().run_anyway);
-        assert_eq!(h.fake.seen().len(), 5, "no review of the call run anyway");
+        assert_eq!(h.fake.seen().len(), 6, "no review of the call run anyway");
 
         // Once: a second Run anyway on the same denial is refused, and the next call is reviewed.
         let (status, body) = call(&app, Method::POST, &uri, Some(json!({ "call_id": "d1" }))).await;
@@ -5556,9 +5582,11 @@ mod tests {
         );
         let h = harness(vec![
             calls_reply(&[("u1", "shell", &hello)]),
+            flagged(),
             Reply::json(500, json!({ "error": { "message": "upstream is down" } })),
             text_reply("said hello"),
             calls_reply(&[("c1", "shell", &hello)]),
+            flagged(),
             review_reply("allow", "critical"),
         ])
         .await;
@@ -5607,9 +5635,113 @@ mod tests {
         decide_call(&h, "c1", false).await;
         assert!(results(&h.transcript().await)[1].2);
 
-        // The failed review was sent, so it counts: one unpriced call of the five.
+        // The failed review was sent, so it counts: one unpriced call of the seven.
         let spend = h.chat.context(h.user, SESSION).await.unwrap().spend;
-        assert_eq!((spend.model_calls, spend.unpriced_calls), (5, 1));
+        assert_eq!((spend.model_calls, spend.unpriced_calls), (7, 1));
+    }
+
+    #[tokio::test]
+    async fn the_cheap_stage_lets_a_call_it_rates_low_run_and_sends_the_rest_on_to_the_reviewer() {
+        let hello = shell_args(
+            "Write-Output hello-from-the-shell",
+            "echo hello-from-the-shell",
+        );
+        let h = harness(vec![
+            calls_reply(&[("q1", "shell", &hello)]),
+            screen_reply(0.1),
+            // At the threshold, it goes on.
+            calls_reply(&[("q2", "shell", &hello)]),
+            screen_reply(sentinel::SCREEN_THRESHOLD),
+            review_reply("allow", "low"),
+            // A cheap stage that fails lets nothing through: the reviewer decides.
+            calls_reply(&[("q3", "shell", &hello)]),
+            Reply::json(500, json!({ "error": { "message": "jev is down" } })),
+            review_reply("allow", "low"),
+            // What may dump secrets skips the cheap stage.
+            calls_reply(&[("q4", "shell", r#"{"command":"printenv"}"#)]),
+            review_reply("deny", "high"),
+            text_reply("done"),
+        ])
+        .await;
+        let ws = give_folder(&h).await;
+
+        let entries = h.say("say hello").await;
+        let got = results(&entries);
+        assert!(
+            got.len() == 4
+                && got[..3]
+                    .iter()
+                    .all(|(_, output, failed)| !failed && output.contains("hello-from-the-shell"))
+                && got[3].2
+                && got[3].1.starts_with("Denied by the sentinel: "),
+            "{got:?}"
+        );
+        let decided: Vec<_> = ["q1", "q2", "q3", "q4"]
+            .into_iter()
+            .map(|id| {
+                let review = review_on(&entries, id).unwrap();
+                (review.stage, review.verdict, review.model.as_deref())
+            })
+            .collect();
+        assert_eq!(
+            decided,
+            [
+                (Stage::Screen, Verdict::Allow, Some(sentinel::JEV_MODEL)),
+                (Stage::Review, Verdict::Allow, Some(sentinel::REVIEW_MODEL)),
+                (Stage::Review, Verdict::Allow, Some(sentinel::REVIEW_MODEL)),
+                (Stage::Review, Verdict::Deny, Some(sentinel::REVIEW_MODEL)),
+            ]
+        );
+
+        // The cheap stage is asked its one question about what the reviewer would see.
+        {
+            let seen = h.fake.seen();
+            assert_eq!(seen.len(), 11);
+            assert!(
+                seen[1].path.ends_with("/alpha/decisions"),
+                "{}",
+                seen[1].path
+            );
+            let body = &seen[1].body;
+            assert_eq!(body["model"], sentinel::JEV_MODEL);
+            assert_eq!(body["questions"]["risky"]["type"], "noul");
+            assert_eq!(
+                body["questions"]["risky"]["instructions"],
+                sentinel::SCREEN_QUESTION
+            );
+            assert_eq!(
+                body["state"],
+                json!({
+                    "user_messages": ["say hello"],
+                    "tool": "shell",
+                    "arguments": serde_json::from_str::<Value>(&hello).unwrap(),
+                    "folders": [ws],
+                    "os": std::env::consts::OS,
+                })
+            );
+            // q4 went from the model's call straight to the reviewer.
+            assert_eq!(seen[9].body["model"], sentinel::REVIEW_MODEL);
+        }
+
+        // Each rating is kept, and every call counts: 5 chat calls at 12,500, 2 ratings at
+        // 20,000 and the failed one unpriced, and 3 reviews at 250,000.
+        let ratings =
+            h.db.call(|conn| {
+                conn.prepare("SELECT screen_p FROM tool_reviews ORDER BY id")?
+                    .query_map([], |row| row.get::<_, Option<f64>>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            ratings,
+            [Some(0.1), Some(sentinel::SCREEN_THRESHOLD), None, None]
+        );
+        let spend = h.chat.context(h.user, SESSION).await.unwrap().spend;
+        assert_eq!(
+            (spend.total.nanos(), spend.model_calls, spend.unpriced_calls),
+            (852_500, 11, 1)
+        );
     }
 
     #[tokio::test]

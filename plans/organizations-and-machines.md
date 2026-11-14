@@ -592,8 +592,8 @@ Each leaves `pnpm check` green; the structural ones change no behavior.
        made an account and opened the chat, and the page's manifest loaded with no console
        errors.
 10. **The sentinel**, verdicts in the web app, and the paid eval (folders plan steps 7 to 9).
-    **Steps 7 and 8 done** (see the folders plan): the sentinel runs on the server, as above,
-    with the chat team's OpenRouter key. **The eval (9) waits for your go.**
+    **Done** (see the folders plan, steps 7 to 9): the sentinel runs on the server, as above,
+    with the chat team's OpenRouter key. The eval picked Jev as the cheap first stage, at 0.3.
 
 ## Risks, rollback, observable changes
 

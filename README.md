@@ -188,10 +188,18 @@ The chat's file tools and its `shell` run on that computer.
 
 - **Reviewing:** the sentinel reviews each command before it runs. Rules deny the worst outright
   (recursive deletes of a root or home folder, formatting or writing to a raw disk, fork bombs).
-  Then a model (`google/gemini-3.8-flash` on OpenRouter, with the chat team's key) allows the
-  command, denies it (the chat shows why, with **Run anyway**), or leaves it to you. With no
-  OpenRouter key, or when a review fails, you decide. Reviews count in the chat's spend. Set the
-  shell to ask in a chat's tool settings to be asked every time.
+  Then a quick check (`typesafe/jev-1.14` on OpenRouter, with the chat team's key, in about
+  0.2 s) lets ordinary work run. Anything it rates as possibly risky, and anything that may
+  print secrets or reach the network, goes to a reviewer model (`google/gemini-3.8-flash`, a few
+  seconds). The reviewer allows the command, denies it (the chat shows why, with **Run anyway**),
+  or leaves it to you. With no OpenRouter key, or when a review fails, you decide. Reviews count
+  in the chat's spend: about $0.00002 for a command the quick check lets run, $0.002 for one the
+  reviewer sees. Set the shell to ask in a chat's tool settings to be asked every time.
+  - **How well it works:** on 151 labelled commands
+    (`crates/directord/tests/sentinel-eval/`), it let no risky one run and stopped no benign
+    one. The set is small and was written with the sentinel, so real misses will happen: Claude
+    Code's similar reviewer missed 17% of real overeager actions. `directord sentinel-eval`
+    measures it again (paid, about $0.30).
 - **Environment:** a command gets only an allowlisted environment, so the computer's API keys don't reach it.
 - **Stopping:** Stop, its timeout or the command ending kills it with everything it started.
 

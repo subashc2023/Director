@@ -258,12 +258,15 @@ dependency plus a string type in the UI.
   with everything it started. Shutdown stops turns the same way
   (`plans/stop-cancels-the-call.md`).
 - **A shell call is reviewed before it runs** (`sentinel.rs`). Hardline rules deny the worst
-  outright. Otherwise a reviewer model on OpenRouter, shown only the user's messages, the call,
-  the chat's folders and the OS (never tool output or the agent's text), allows it, denies it
-  (the model gets the reason; the user can Run anyway, once), or leaves it to the user. No key, a
-  failed review and a critical risk all leave it to the user, and three denials in a row end the
-  turn. Each review is a row (`tool_reviews`) counted in the spend
-  (`plans/workspaces-and-tools.md`).
+  outright. Two models on OpenRouter follow, each shown only the user's messages, the call, the
+  chat's folders and the OS (never tool output or the agent's text). First a cheap stage (Jev, on
+  the Decisions API) rates the call; below 0.3 it runs. A call rated at or above that, one the
+  rules mark as possibly dumping secrets or reaching the network, and one the cheap stage
+  failed on go to the reviewer. The reviewer allows the call, denies it (the model gets the
+  reason; the user can Run anyway, once), or leaves it to the user. No key, a failed review and a
+  critical risk all leave it to the user, and three denials in a row end the turn. Each review
+  is a row (`tool_reviews`) counted in the spend. `directord sentinel-eval` measures both models
+  on a labelled set (`plans/workspaces-and-tools.md`, step 9).
 - **Hard limits:**
   - 10 model calls and 16 tool calls per reply;
   - per call, the session's reply length (8,192 output tokens unless it sets one) and 120 s per
