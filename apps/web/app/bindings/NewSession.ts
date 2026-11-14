@@ -32,6 +32,6 @@ effort?: Effort | null,
  */
 max_output_tokens?: number | null, 
 /**
- * One of the account's workspaces; `null` or left out: none.
+ * The folders to work in, as for `SessionUpdate::folders`; left out: none.
  */
-workspace_id?: number | null, };
+folders?: Array<string>, };

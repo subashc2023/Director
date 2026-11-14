@@ -39,6 +39,7 @@ use crate::chat_completions::{
 };
 use crate::chat_store::{self, ChatEntry, HISTORY_CHAR_BUDGET};
 use crate::db::Db;
+use crate::folders;
 use crate::fs_scope::{self, ScopedPath};
 use crate::http::{ApiError, ApiErrorBody};
 use crate::inference::{Ended, Inference};
@@ -50,7 +51,6 @@ use crate::sessions::{
     SessionUpdate,
 };
 use crate::tools::{self, Outcome, Policy, Tool, ToolSettings, ToolsetInfo};
-use crate::workspaces;
 
 /// Model calls in one turn, however the turn goes.
 const MAX_MODEL_CALLS: usize = 10;
@@ -351,23 +351,8 @@ fn check_text(text: &str) -> Result<(), SessionError> {
     Ok(())
 }
 
-/// Whether a session of `user`'s can be put in `workspace_id`: `None`, or one of `user`'s. The
-/// error is the message for the client; read it in the transaction that stores the session.
-fn check_workspace(
-    conn: &rusqlite::Connection,
-    user: UserId,
-    workspace_id: Option<i64>,
-) -> rusqlite::Result<Result<(), String>> {
-    Ok(match workspace_id {
-        Some(id) if workspaces::get(conn, user, id)?.is_none() => {
-            Err(format!("no such workspace: {id}"))
-        }
-        _ => Ok(()),
-    })
-}
-
 impl Chat {
-    /// `data_dir` must be resolved (`dunce::canonicalize`), like the workspaces' directories.
+    /// `data_dir` must be resolved (`dunce::canonicalize`), like the chats' folders.
     pub fn new(
         db: Db,
         inference: Arc<Inference>,
@@ -395,6 +380,15 @@ impl Chat {
                 .map_err(SessionError::NotConfigured),
             None => Ok(()),
         }
+    }
+
+    /// `folders::check` on a blocking thread, since it reads the filesystem.
+    async fn check_folders(&self, raw: Vec<String>) -> Result<Vec<String>, SessionError> {
+        let data_dir = Arc::clone(&self.env.data_dir);
+        tokio::task::spawn_blocking(move || folders::check(&raw, &data_dir))
+            .await
+            .expect("the folder check panicked")
+            .map_err(SessionError::Invalid)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Turns> {
@@ -481,6 +475,10 @@ impl Chat {
         self.inference
             .ready(provider)
             .map_err(SessionError::NotConfigured)?;
+        let folders = match input.folders {
+            Some(raw) => self.check_folders(raw).await?,
+            None => Vec::new(),
+        };
 
         let mut reservation = self.reserve(None)?;
         let title = sessions::title_from(&input.text);
@@ -490,19 +488,15 @@ impl Chat {
             max_output_tokens: input.max_output_tokens,
             conversation: None,
         };
-        let workspace_id = input.workspace_id;
         let (mut session, entry) = self
             .db
             .call(move |conn| {
                 let tx = conn.transaction()?;
-                if let Err(why) = check_workspace(&tx, user, workspace_id)? {
-                    return Ok(Err(why));
-                }
                 let mut session =
                     sessions::create(&tx, user, &title, &model, &tools, provider.id, options)?;
-                if workspace_id.is_some() {
+                if !folders.is_empty() {
                     let changes = sessions::Changes {
-                        workspace_id: Some(workspace_id),
+                        folders: Some(&folders),
                         ..Default::default()
                     };
                     session = sessions::update(&tx, user, session.id, &changes)?
@@ -510,18 +504,17 @@ impl Chat {
                 }
                 let entry = chat_store::insert_user(&tx, session.id, &text, None)?;
                 tx.commit()?;
-                Ok(Ok((session, entry)))
+                Ok((session, entry))
             })
-            .await?
-            .map_err(SessionError::Invalid)?;
+            .await?;
         reservation.bind(session.id);
         self.launch(reservation, session.id, None);
         session.running = true;
         Ok(NewSessionReply { session, entry })
     }
 
-    /// Changes the session's provider, model, thinking level, reply limit and/or tool settings;
-    /// applies from its next model call. A new provider or model is checked against the other as
+    /// Changes the session's provider, model, thinking level, reply limit, folders and/or tool
+    /// settings; applies from its next model call. A new provider or model is checked against the other as
     /// they will be after the change: an OpenRouter session can't take `claude-haiku-5-5`, nor
     /// move to OpenRouter while it keeps that model.
     pub async fn update(
@@ -543,13 +536,16 @@ impl Chat {
         let provider = update.provider;
         let effort = update.effort;
         let max_output_tokens = update.max_output_tokens;
-        let workspace_id = update.workspace_id;
         if let Some(provider) = &provider {
             providers::check_provider(provider).map_err(SessionError::Invalid)?;
         }
         if let Some(Some(tokens)) = max_output_tokens {
             sessions::check_max_output_tokens(tokens).map_err(SessionError::Invalid)?;
         }
+        let folders = match update.folders {
+            Some(raw) => Some(self.check_folders(raw).await?),
+            None => None,
+        };
         let updated = self
             .db
             .call(move |conn| {
@@ -571,9 +567,6 @@ impl Chat {
                         return Ok(Err(why));
                     }
                 }
-                if let Err(why) = check_workspace(&tx, user, workspace_id.flatten())? {
-                    return Ok(Err(why));
-                }
                 let changes = sessions::Changes {
                     model: model.as_deref(),
                     hidden_toolsets: hidden_toolsets.as_deref(),
@@ -581,7 +574,7 @@ impl Chat {
                     provider: provider.as_deref(),
                     effort,
                     max_output_tokens,
-                    workspace_id,
+                    folders: folders.as_deref(),
                 };
                 let session = sessions::update(&tx, user, id, &changes)?;
                 tx.commit()?;
@@ -799,7 +792,7 @@ impl Chat {
                 let settings = sessions::settings(conn, id)?;
                 let specs = tools::offered_specs(
                     &settings.tools.hidden_toolsets,
-                    settings.workspace_dirs.is_some(),
+                    !settings.folders.is_empty(),
                 );
                 let prompt = system_prompt(&chat_store::today(conn)?, &specs);
                 sessions::context(
@@ -1061,7 +1054,7 @@ async fn drive_turn(
         };
         let specs = tools::offered_specs(
             &settings.tools.hidden_toolsets,
-            settings.workspace_dirs.is_some(),
+            !settings.folders.is_empty(),
         );
         let mut messages = vec![Message::System(system_prompt(&date, &specs))];
         messages.extend(history);
@@ -1228,7 +1221,7 @@ enum CallStep {
 }
 
 /// Handles one tool call, in this order: a tool that doesn't exist, whose toolset the session
-/// hides, or that needs a workspace the session isn't in, gets an error result and doesn't run,
+/// hides, or that needs a folder the session doesn't hold, gets an error result and doesn't run,
 /// even though the model called it anyway; then a denied tool; then invalid arguments; then a file
 /// tool's path, which `fs_scope` must allow; then, unless the user already `approved` this call,
 /// an ask stops here, and so does a file tool on a protected name whatever its policy; otherwise
@@ -1251,15 +1244,14 @@ async fn run_tool(
         store_result(db, session, call, outcome, None).await?;
         return Ok(CallStep::Answered);
     };
-    let dirs = settings.workspace_dirs.as_deref();
     let policy = settings.tools.policy(&call.name);
     if settings.tools.is_hidden(toolset) {
         let why = format!("{} isn't offered in this session", call.name);
         skip(db, session, call, &why).await?;
         return Ok(CallStep::Answered);
     }
-    if tools::needs_workspace(toolset) && dirs.is_none() {
-        let why = format!("{} needs the chat to be in a workspace", call.name);
+    if tools::needs_folder(toolset) && settings.folders.is_empty() {
+        let why = format!("{} needs a folder, and the chat has none", call.name);
         skip(db, session, call, &why).await?;
         return Ok(CallStep::Answered);
     }
@@ -1278,10 +1270,10 @@ async fn run_tool(
     let scoped = match &tool {
         Tool::File(file) => {
             let file = file.clone();
-            let dirs = dirs.map(<[_]>::to_vec).unwrap_or_default();
+            let folders = settings.folders.clone();
             let data_dir = Arc::clone(&env.data_dir);
             let resolved = tokio::task::spawn_blocking(move || {
-                fs_scope::resolve(&dirs, &data_dir, file.path(), file.access())
+                fs_scope::resolve(&folders, &data_dir, file.path())
             })
             .await
             .expect("the path check panicked");
@@ -1543,7 +1535,7 @@ mod tests {
         fake: FakeEndpoint,
         /// Owns `SESSION`, whose model is `vendor/model`, the daemon's default.
         user: UserId,
-        /// `data/` is the daemon's data directory, and `ws/` a directory for workspaces.
+        /// `data/` is the daemon's data directory, and `ws/` a folder for chats.
         files: tempfile::TempDir,
     }
 
@@ -1892,7 +1884,7 @@ mod tests {
         assert_eq!(messages[0]["role"], "system");
         let prompt = messages[0]["content"].as_str().unwrap();
         assert!(prompt.contains("Today's date (UTC) is 20"));
-        // With every tool on that a chat in no workspace has, the prompt lists each one, from the
+        // With every tool on that a chat with no folders has, the prompt lists each one, from the
         // same descriptions the model's `tools` field carries.
         for tool in tools::offered_specs(&[], false) {
             assert!(
@@ -3257,57 +3249,51 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_session_is_put_in_only_its_own_accounts_workspaces() {
+    /// Every refusal is in `folders`' own tests; this checks both routes go through the check.
+    async fn a_chats_folders_are_checked_and_stored_resolved() {
         let h = harness(vec![text_reply("Hello!")]).await;
         let app = app(&h);
         let uri = format!("/sessions/{SESSION}");
-        let user = h.user;
-        let (anns, bobs) =
-            h.db.call(move |conn| {
-                let bob = insert_user(conn, "bob@example.com");
-                let add = |owner: UserId| -> rusqlite::Result<i64> {
-                    conn.execute(
-                        "INSERT INTO workspaces (user_id, name, dirs) VALUES (?1, 'W', '[]')",
-                        [owner.0],
-                    )?;
-                    Ok(conn.last_insert_rowid())
-                };
-                Ok((add(user)?, add(bob)?))
-            })
-            .await
-            .unwrap();
-        let workspace_of = |body: &Value| body["workspace_id"].as_i64();
+        let ws = h.files.path().join("ws");
+        for dir in ["a", "b"] {
+            std::fs::create_dir(ws.join(dir)).unwrap();
+        }
+        let given = |rel: &str| ws.join(rel).to_str().unwrap().to_owned();
+        let stored = |rel: &str| {
+            let path = dunce::canonicalize(ws.join(rel)).unwrap();
+            path.to_str().unwrap().to_owned()
+        };
 
         let (_, body) = call(&app, Method::GET, &uri, None).await;
-        assert_eq!(workspace_of(&body["session"]), None);
-        let (status, body) = call(
-            &app,
-            Method::PATCH,
-            &uri,
-            Some(json!({ "workspace_id": anns })),
-        )
-        .await;
-        assert_eq!((status, workspace_of(&body)), (StatusCode::OK, Some(anns)));
+        assert_eq!(body["session"]["folders"], json!([]));
+        // A path with `..` in it is stored resolved, in the order given.
+        let roundabout = format!("{}/../a", given("b"));
+        let folders = json!({ "folders": [given("b"), roundabout] });
+        let (status, body) = call(&app, Method::PATCH, &uri, Some(folders)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let both = json!([stored("b"), stored("a")]);
+        assert_eq!(body["folders"], both);
         let (_, body) = call(&app, Method::PATCH, &uri, Some(json!({ "model": "a/b" }))).await;
-        assert_eq!(workspace_of(&body), Some(anns), "left out: unchanged");
+        assert_eq!(body["folders"], both, "left out: unchanged");
 
-        // Another account's workspace is the same as a missing one, and changes nothing.
-        for id in [bobs, 999] {
-            let (status, reply) = call(
-                &app,
-                Method::PATCH,
-                &uri,
-                Some(json!({ "workspace_id": id })),
-            )
-            .await;
-            assert_eq!(status, StatusCode::BAD_REQUEST, "{id}");
-            assert_eq!(reply["error"], format!("no such workspace: {id}"));
-            let body = json!({ "text": "hi", "model": null, "hidden_toolsets": [], "tool_policies": {}, "workspace_id": id });
+        // A refusal says why and changes nothing, and no session is created from one.
+        let data = h.files.path().join("data").to_str().unwrap().to_owned();
+        for (folders, says) in [
+            (json!([given("nope")]), "does not exist"),
+            (json!([data]), "data directory"),
+            (json!([given("a"), given("a")]), "chosen twice"),
+        ] {
+            let patch = json!({ "folders": folders });
+            let (status, reply) = call(&app, Method::PATCH, &uri, Some(patch)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{folders}");
+            let error = reply["error"].as_str().unwrap();
+            assert!(error.contains(says), "{folders}: {error}");
+            let body = json!({ "text": "hi", "model": null, "hidden_toolsets": [], "tool_policies": {}, "folders": folders });
             let (status, _) = call(&app, Method::POST, "/sessions", Some(body)).await;
-            assert_eq!(status, StatusCode::BAD_REQUEST, "{id}");
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{folders}");
         }
         let (_, body) = call(&app, Method::GET, &uri, None).await;
-        assert_eq!(workspace_of(&body["session"]), Some(anns));
+        assert_eq!(body["session"]["folders"], both);
         let (_, listed) = call(&app, Method::GET, "/sessions", None).await;
         assert_eq!(
             listed.as_array().unwrap().len(),
@@ -3315,26 +3301,15 @@ mod tests {
             "no session was created"
         );
 
-        let (_, body) = call(
-            &app,
-            Method::PATCH,
-            &uri,
-            Some(json!({ "workspace_id": null })),
-        )
-        .await;
-        assert_eq!(workspace_of(&body), None);
+        let (_, body) = call(&app, Method::PATCH, &uri, Some(json!({ "folders": [] }))).await;
+        assert_eq!(body["folders"], json!([]));
 
-        // A new session can start in one, and deleting the workspace takes its sessions out.
-        let body = json!({ "text": "hi", "model": null, "hidden_toolsets": [], "tool_policies": {}, "workspace_id": anns });
+        // A new session can start with folders.
+        let body = json!({ "text": "hi", "model": null, "hidden_toolsets": [], "tool_policies": {}, "folders": [given("a")] });
         let (status, reply) = call(&app, Method::POST, "/sessions", Some(body)).await;
-        assert_eq!(status, StatusCode::ACCEPTED);
-        assert_eq!(workspace_of(&reply["session"]), Some(anns));
+        assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+        assert_eq!(reply["session"]["folders"], json!([stored("a")]));
         h.chat.wait_for_turn(2).await;
-        h.db.call(move |conn| conn.execute("DELETE FROM workspaces WHERE id = ?1", [anns]))
-            .await
-            .unwrap();
-        let (_, body) = call(&app, Method::GET, "/sessions/2", None).await;
-        assert_eq!(workspace_of(&body["session"]), None);
     }
 
     #[tokio::test]
@@ -4169,13 +4144,13 @@ mod tests {
                 ("files", "Files")
             ]
         );
-        let needs_workspace: Vec<bool> = body
+        let needs_folder: Vec<bool> = body
             .as_array()
             .unwrap()
             .iter()
-            .map(|s| s["needs_workspace"].as_bool().unwrap())
+            .map(|s| s["needs_folder"].as_bool().unwrap())
             .collect();
-        assert_eq!(needs_workspace, [false, false, false, true]);
+        assert_eq!(needs_folder, [false, false, false, true]);
         let tools: Vec<&Value> = body
             .as_array()
             .unwrap()
@@ -4482,10 +4457,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_file_tools_work_only_in_the_chats_workspace_and_protected_names_ask() {
+    async fn the_file_tools_work_only_in_the_chats_folders_and_protected_names_ask() {
         let h = harness(vec![
             calls_reply(&[("c1", "read_file", r#"{"path":"notes.md"}"#)]),
-            text_reply("no workspace"),
+            text_reply("no folders"),
             calls_reply(&[
                 ("c2", "list_dir", r#"{"path":"."}"#),
                 ("c3", "read_file", r#"{"path":"notes.md","offset":2}"#),
@@ -4500,7 +4475,7 @@ mod tests {
         std::fs::write(ws.join(".env"), "TOKEN=x").unwrap();
         std::fs::write(h.files.path().join("data/secret.key"), "k").unwrap();
 
-        // In no workspace: the file tools aren't offered, and a call anyway doesn't run.
+        // With no folders: the file tools aren't offered, and a call anyway doesn't run.
         let entries = h.say("read my notes").await;
         assert!(
             !h.request_tools(0)
@@ -4511,28 +4486,22 @@ mod tests {
             results(&entries),
             [(
                 "c1".to_owned(),
-                "read_file needs the chat to be in a workspace".to_owned(),
+                "read_file needs a folder, and the chat has none".to_owned(),
                 true
             )]
         );
 
-        let dirs = json!([{ "path": dunce::canonicalize(&ws).unwrap(), "writable": false }]);
-        let user = h.user;
+        let folders = json!([dunce::canonicalize(&ws).unwrap()]).to_string();
         h.db.call(move |conn| {
             conn.execute(
-                "INSERT INTO workspaces (user_id, name, dirs) VALUES (?1, 'W', ?2)",
-                rusqlite::params![user.0, dirs.to_string()],
-            )?;
-            let id = conn.last_insert_rowid();
-            conn.execute(
-                "UPDATE chat_sessions SET workspace_id = ?1 WHERE id = ?2",
-                [id, SESSION],
+                "UPDATE chat_sessions SET folders = ?1 WHERE id = ?2",
+                rusqlite::params![folders, SESSION],
             )
         })
         .await
         .unwrap();
 
-        // In one: they're offered and read inside it; the data directory is refused, and a
+        // With one: they're offered and read inside it; the data directory is refused, and a
         // protected name waits for the user although read_file is allowed.
         let entries = h.say("now?").await;
         let offered = h.request_tools(2).unwrap();

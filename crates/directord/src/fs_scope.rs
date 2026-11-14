@@ -2,30 +2,20 @@
 //! model's path into a `ScopedPath` here, or tells the model why it can't have it.
 //!
 //! A path is allowed when, as the OS resolves it (links and `..` followed), it lies inside one of
-//! the workspace's directories, which are stored resolved the same way, so the two compare
-//! component by component. The comparison is exact: on a case-insensitive disk the OS gives both
-//! sides the case on disk, and on a case-sensitive one exactness is right. A root renamed since
-//! it was saved therefore refuses everything until the workspace is saved again.
+//! the chat's folders, which are stored resolved the same way (`folders::check`), so the two
+//! compare component by component. The comparison is exact: on a case-insensitive disk the OS
+//! gives both sides the case on disk, and on a case-sensitive one exactness is right. A folder
+//! renamed since it was chosen therefore refuses everything until it is chosen again.
 //!
 //! Known limit: a link swapped in between this check and the tool's open could escape. Accepted
 //! for a single-user machine; an OS sandbox is the real fix.
 
-use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 
-use crate::workspaces::{WorkspaceDir, is_local};
+use crate::folders::is_local;
 
-/// What the tool will do with the path.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Access {
-    /// It must exist.
-    Read,
-    /// It may not exist yet, nor may its parent directories, which the tool then creates. Needs
-    /// a writable directory.
-    Write,
-}
-
-/// A path inside one of the workspace's directories that allows the access asked for.
+/// An existing path inside one of the chat's folders. (Only reading tools exist yet; a path for
+/// writing, which may not exist, comes with them: see plans/workspaces-and-tools.md, step 5.)
 #[derive(Debug, PartialEq, Eq)]
 pub struct ScopedPath {
     path: PathBuf,
@@ -33,7 +23,7 @@ pub struct ScopedPath {
 }
 
 impl ScopedPath {
-    /// Resolved: absolute, links and `..` followed (a part that doesn't exist yet is as given).
+    /// Resolved: absolute, links and `..` followed.
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -60,18 +50,13 @@ const PROTECTED_NAMES: &[&str] = &[
 /// Directories whose every file is protected, by lowercased name.
 const PROTECTED_DIRS: &[&str] = &[".ssh", ".aws", ".gnupg"];
 
-/// Where `requested` (absolute, or relative to the first directory) leads, if the workspace's
-/// `dirs` allow `access` to it; otherwise why not, as a message for the model. `data_dir`, as
-/// the OS resolves it, is refused whatever the workspace says, as is anything holding it. Reads
-/// the filesystem.
-pub fn resolve(
-    dirs: &[WorkspaceDir],
-    data_dir: &Path,
-    requested: &str,
-    access: Access,
-) -> Result<ScopedPath, String> {
-    let Some(first) = dirs.first() else {
-        return Err("this chat is in no workspace, so it has no files".to_owned());
+/// Where `requested` (absolute, or relative to the first folder) leads, if it exists and is
+/// inside one of the chat's `folders` (as stored, resolved); otherwise why not, as a message for
+/// the model. `data_dir`, as the OS resolves it, is refused whatever the folders say, as is
+/// anything holding it. Reads the filesystem.
+pub fn resolve(folders: &[String], data_dir: &Path, requested: &str) -> Result<ScopedPath, String> {
+    let Some(first) = folders.first() else {
+        return Err("this chat has no folders, so it has no files".to_owned());
     };
     if requested.trim().is_empty() {
         return Err("the path is empty".to_owned());
@@ -83,9 +68,9 @@ pub fn resolve(
     let joined = if given.is_absolute() {
         given.to_path_buf()
     } else {
-        Path::new(&first.path).join(given)
+        Path::new(first).join(given)
     };
-    let path = resolve_path(&joined, access).map_err(|why| format!("{requested} {why}"))?;
+    let path = resolve_path(&joined).map_err(|why| format!("{requested} {why}"))?;
     if !is_local(&path) {
         return Err(format!(
             "{requested} leads to a network share or device path"
@@ -96,63 +81,32 @@ pub fn resolve(
             "{requested} is or holds the daemon's data directory, which no tool may touch"
         ));
     }
-    let Some((root, dir)) = dirs
+    let Some(root) = folders
         .iter()
-        .map(|dir| (Path::new(&dir.path), dir))
-        .find(|(root, _)| path.starts_with(root))
+        .map(Path::new)
+        .find(|root| path.starts_with(root))
     else {
-        let roots: Vec<&str> = dirs.iter().map(|dir| dir.path.as_str()).collect();
         return Err(format!(
-            "{requested} is outside the workspace's directories ({})",
-            roots.join(", ")
+            "{requested} is outside the chat's folders ({})",
+            folders.join(", ")
         ));
     };
-    if access == Access::Write && !dir.writable {
-        return Err(format!(
-            "{requested} is in {}, which is read-only",
-            dir.path
-        ));
-    }
     let inside = path.strip_prefix(root).expect("starts_with checked it");
     let protected = is_protected(inside);
     Ok(ScopedPath { path, protected })
 }
 
-/// `path` (absolute) as the OS resolves it. For `Access::Write`, the parts past the deepest one
-/// that exists are appended as given, so they must be plain names. The error completes a
-/// sentence that starts with the path.
-fn resolve_path(path: &Path, access: Access) -> Result<PathBuf, String> {
-    let mut existing = path;
-    let mut missing: Vec<&OsStr> = Vec::new();
-    loop {
-        // Without following links: a link that leads nowhere exists, and must not be written
-        // through (its target could be anywhere).
-        if existing.symlink_metadata().is_ok() {
-            let resolved = dunce::canonicalize(existing).map_err(|err| match err.kind() {
-                std::io::ErrorKind::NotFound => "goes through a link that leads nowhere".to_owned(),
-                _ => format!("can't be resolved: {err}"),
-            })?;
-            if !missing.is_empty() && access == Access::Read {
-                return Err("does not exist".to_owned());
-            }
-            let mut full = resolved;
-            for name in missing.iter().rev() {
-                full.push(name);
-            }
-            return Ok(full);
-        }
-        match existing.components().next_back() {
-            Some(Component::Normal(name)) => missing.push(name),
-            _ => return Err("does not exist".to_owned()),
-        }
-        if access == Access::Read {
-            return Err("does not exist".to_owned());
-        }
-        existing = match existing.parent() {
-            Some(parent) => parent,
-            None => return Err("does not exist".to_owned()),
-        };
+/// `path` (absolute) as the OS resolves it; it must exist. The error completes a sentence that
+/// starts with the path.
+fn resolve_path(path: &Path) -> Result<PathBuf, String> {
+    // Without following links: a link that leads nowhere exists itself.
+    if path.symlink_metadata().is_err() {
+        return Err("does not exist".to_owned());
     }
+    dunce::canonicalize(path).map_err(|err| match err.kind() {
+        std::io::ErrorKind::NotFound => "goes through a link that leads nowhere".to_owned(),
+        _ => format!("can't be resolved: {err}"),
+    })
 }
 
 /// Whether `inside` (relative to its root) names a protected file or anything under a
@@ -192,45 +146,42 @@ mod tests {
 
     use super::*;
 
-    /// `root/rw` (writable) and `root/ro` (read-only) are the workspace, `root/out` is outside
-    /// it, and `root/data` stands in for the daemon's data directory (also outside).
+    /// `root/one` and `root/two` are the chat's folders, `root/out` is outside them, and
+    /// `root/data` stands in for the daemon's data directory (also outside).
     struct Tree {
         root: tempfile::TempDir,
-        dirs: Vec<WorkspaceDir>,
+        folders: Vec<String>,
         data: PathBuf,
     }
 
     impl Tree {
         fn new() -> Self {
             let root = tempfile::tempdir().unwrap();
-            for dir in ["rw/src", "ro", "out", "data"] {
+            for dir in ["one/src", "two", "out", "data"] {
                 fs::create_dir_all(root.path().join(dir)).unwrap();
             }
             for file in [
-                "rw/src/main.rs",
-                "ro/notes.md",
+                "one/src/main.rs",
+                "two/notes.md",
                 "out/secret.txt",
                 "data/secret.key",
             ] {
                 fs::write(root.path().join(file), "x").unwrap();
             }
             let resolved = |rel: &str| dunce::canonicalize(root.path().join(rel)).unwrap();
-            let dirs = vec![
-                WorkspaceDir {
-                    path: resolved("rw").to_str().unwrap().to_owned(),
-                    writable: true,
-                },
-                WorkspaceDir {
-                    path: resolved("ro").to_str().unwrap().to_owned(),
-                    writable: false,
-                },
-            ];
+            let folders = ["one", "two"]
+                .map(|rel| resolved(rel).to_str().unwrap().to_owned())
+                .to_vec();
             let data = resolved("data");
-            Self { root, dirs, data }
+            Self {
+                root,
+                folders,
+                data,
+            }
         }
 
-        fn resolve(&self, requested: &str, access: Access) -> Result<ScopedPath, String> {
-            resolve(&self.dirs, &self.data, requested, access)
+        fn resolve(&self, requested: &str) -> Result<ScopedPath, String> {
+            resolve(&self.folders, &self.data, requested)
         }
 
         /// `rel` under the tree, as given.
@@ -267,33 +218,28 @@ mod tests {
     }
 
     #[test]
-    fn a_path_inside_a_directory_resolves_relative_to_the_first() {
+    fn a_path_inside_a_folder_resolves_relative_to_the_first() {
         let tree = Tree::new();
-        let main = tree.resolved("rw/src/main.rs");
+        let main = tree.resolved("one/src/main.rs");
         for requested in [
             "src/main.rs",
             "./src/../src/main.rs",
-            &tree.given("rw/src/main.rs"),
+            &tree.given("one/src/main.rs"),
         ] {
-            let scoped = tree.resolve(requested, Access::Read).unwrap();
+            let scoped = tree.resolve(requested).unwrap();
             assert_eq!(scoped.path(), main, "{requested}");
             assert!(!scoped.is_protected());
         }
-        // The second directory, by absolute path; a directory itself is a path too.
+        // The second folder, by absolute path; a folder itself is a path too.
         assert_eq!(
-            tree.resolve(&tree.given("ro/notes.md"), Access::Read)
-                .unwrap()
-                .path(),
-            tree.resolved("ro/notes.md")
+            tree.resolve(&tree.given("two/notes.md")).unwrap().path(),
+            tree.resolved("two/notes.md")
         );
-        assert_eq!(
-            tree.resolve(".", Access::Read).unwrap().path(),
-            tree.resolved("rw")
-        );
+        assert_eq!(tree.resolve(".").unwrap().path(), tree.resolved("one"));
     }
 
     #[test]
-    fn a_path_outside_every_directory_is_refused() {
+    fn a_path_outside_every_folder_is_refused() {
         let tree = Tree::new();
         for requested in [
             "../out/secret.txt".to_owned(),
@@ -302,93 +248,72 @@ mod tests {
             tree.given("out"),
             "../out".to_owned(),
         ] {
-            let why = tree.resolve(&requested, Access::Read).unwrap_err();
-            assert!(why.contains("outside the workspace"), "{requested}: {why}");
+            let why = tree.resolve(&requested).unwrap_err();
+            assert!(
+                why.contains("outside the chat's folders"),
+                "{requested}: {why}"
+            );
         }
+        assert!(tree.resolve("").unwrap_err().contains("empty"));
         assert!(
-            tree.resolve("", Access::Read)
+            resolve(&[], &tree.data, "x")
                 .unwrap_err()
-                .contains("empty")
-        );
-        assert!(
-            resolve(&[], &tree.data, "x", Access::Read)
-                .unwrap_err()
-                .contains("no workspace")
+                .contains("no folders")
         );
     }
 
     #[test]
-    fn a_link_out_of_a_directory_is_followed_and_refused() {
+    fn a_link_out_of_a_folder_is_followed_and_refused() {
         let tree = Tree::new();
-        tree.link_dir("rw/escape", &tree.resolved("out"));
-        for access in [Access::Read, Access::Write] {
-            let why = tree.resolve("escape/secret.txt", access).unwrap_err();
-            assert!(why.contains("outside the workspace"), "{why}");
+        tree.link_dir("one/escape", &tree.resolved("out"));
+        for requested in ["escape/secret.txt", "escape"] {
+            let why = tree.resolve(requested).unwrap_err();
+            assert!(
+                why.contains("outside the chat's folders"),
+                "{requested}: {why}"
+            );
         }
-        let why = tree.resolve("escape/new.txt", Access::Write).unwrap_err();
-        assert!(why.contains("outside the workspace"), "{why}");
-        // A link to nowhere can't be written through, wherever it would lead.
-        tree.link_dir("rw/nowhere", &tree.root.path().join("gone"));
-        let why = tree.resolve("nowhere/new.txt", Access::Write).unwrap_err();
+        tree.link_dir("one/nowhere", &tree.root.path().join("gone"));
+        let why = tree.resolve("nowhere").unwrap_err();
         assert!(why.contains("link that leads nowhere"), "{why}");
     }
 
     #[test]
-    fn writing_needs_a_writable_directory_and_may_name_new_paths() {
+    fn a_path_must_exist() {
         let tree = Tree::new();
-        let new = tree
-            .resolve("src/new/deeper/file.rs", Access::Write)
-            .unwrap();
-        assert_eq!(
-            new.path(),
-            tree.resolved("rw/src").join("new/deeper/file.rs")
-        );
-        assert!(
-            tree.resolve("src/main.rs", Access::Write).is_ok(),
-            "an existing file"
-        );
-        let why = tree
-            .resolve(&tree.given("ro/notes.md"), Access::Write)
-            .unwrap_err();
-        assert!(why.contains("read-only"), "{why}");
-        let why = tree
-            .resolve(&tree.given("ro/new.md"), Access::Write)
-            .unwrap_err();
-        assert!(why.contains("read-only"), "{why}");
-        // Reading needs it to exist, and a new part can't climb back out. (Windows resolves `..`
-        // before it looks at the disk, so there the path is outside; elsewhere a `..` after a
-        // missing part goes nowhere.)
-        let why = tree.resolve("src/new.rs", Access::Read).unwrap_err();
+        let why = tree.resolve("src/new.rs").unwrap_err();
         assert!(why.contains("does not exist"), "{why}");
-        let why = tree
-            .resolve("src/new/../../../out/x", Access::Write)
-            .unwrap_err();
+        // A missing part can't climb back out. (Windows resolves `..` before it looks at the
+        // disk, so there the path is outside; elsewhere a `..` after a missing part goes nowhere.)
+        let why = tree.resolve("src/new/../../../out/secret.txt").unwrap_err();
         assert!(
-            why.contains("does not exist") || why.contains("outside the workspace"),
+            why.contains("does not exist") || why.contains("outside the chat's folders"),
             "{why}"
         );
     }
 
     #[test]
-    fn the_data_directory_is_refused_even_inside_a_workspace() {
+    fn the_data_directory_is_refused_even_inside_a_folder() {
         let tree = Tree::new();
-        // As if the data directory had moved into the writable directory after it was saved.
-        fs::create_dir(tree.root.path().join("rw/data")).unwrap();
-        let data = tree.resolved("rw/data");
-        for (requested, access) in [
-            ("data", Access::Read),
-            ("data/secret.key", Access::Write),
-            (".", Access::Read),
-        ] {
-            let why = resolve(&tree.dirs, &data, requested, access).unwrap_err();
+        // As if the data directory had moved into the first folder after it was chosen.
+        fs::create_dir(tree.root.path().join("one/data")).unwrap();
+        fs::write(tree.root.path().join("one/data/secret.key"), "k").unwrap();
+        let data = tree.resolved("one/data");
+        for requested in ["data", "data/secret.key", "."] {
+            let why = resolve(&tree.folders, &data, requested).unwrap_err();
             assert!(why.contains("data directory"), "{requested}: {why}");
         }
-        assert!(resolve(&tree.dirs, &data, "src/main.rs", Access::Read).is_ok());
+        assert!(resolve(&tree.folders, &data, "src/main.rs").is_ok());
     }
 
     #[test]
     fn names_that_usually_hold_secrets_are_protected() {
         let tree = Tree::new();
+        let make = |name: &str| {
+            let file = tree.root.path().join("one").join(name);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "x").unwrap();
+        };
         for name in [
             ".env",
             "config/.env.local",
@@ -405,7 +330,8 @@ mod tests {
             ".pypirc",
             ".git-credentials",
         ] {
-            let scoped = tree.resolve(name, Access::Write).unwrap();
+            make(name);
+            let scoped = tree.resolve(name).unwrap();
             assert!(scoped.is_protected(), "{name}");
         }
         for name in [
@@ -416,7 +342,8 @@ mod tests {
             ".git/HEAD",
             "config/app.toml",
         ] {
-            let scoped = tree.resolve(name, Access::Write).unwrap();
+            make(name);
+            let scoped = tree.resolve(name).unwrap();
             assert!(!scoped.is_protected(), "{name}");
         }
     }
@@ -431,21 +358,21 @@ mod tests {
             r"\\?\UNC\server\share\x",
             "NUL",
         ] {
-            let why = tree.resolve(requested, Access::Read).unwrap_err();
+            let why = tree.resolve(requested).unwrap_err();
             assert!(
                 why.contains("network share or device path") || why.contains("does not exist"),
                 "{requested}: {why}"
             );
         }
         // `\\?\` before a drive letter is the same path, and case follows the disk.
-        let verbatim = format!(r"\\?\{}", tree.resolved("rw/src/main.rs").display());
+        let verbatim = format!(r"\\?\{}", tree.resolved("one/src/main.rs").display());
         assert_eq!(
-            tree.resolve(&verbatim, Access::Read).unwrap().path(),
-            tree.resolved("rw/src/main.rs")
+            tree.resolve(&verbatim).unwrap().path(),
+            tree.resolved("one/src/main.rs")
         );
         assert_eq!(
-            tree.resolve(r"SRC\MAIN.RS", Access::Read).unwrap().path(),
-            tree.resolved("rw/src/main.rs")
+            tree.resolve(r"SRC\MAIN.RS").unwrap().path(),
+            tree.resolved("one/src/main.rs")
         );
     }
 }

@@ -27,6 +27,9 @@ effort?: Effort | null,
  */
 max_output_tokens?: number | null, 
 /**
- * Left out: unchanged. `null`: no workspace. Otherwise one of the account's workspaces.
+ * Replaces the session's folders; `[]` removes them all. At most 16 existing local folders,
+ * each stored as the OS resolves it. Refused: a relative path, a network share or device
+ * path, a filesystem root, the same folder twice, one inside another, and the daemon's data
+ * directory, anything inside it or anything holding it.
  */
-workspace_id?: number | null, };
+folders?: Array<string>, };

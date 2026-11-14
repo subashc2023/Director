@@ -14,7 +14,7 @@ use ts_rs::TS;
 
 use crate::chat_completions::ToolSpec;
 use crate::file_tools;
-use crate::fs_scope::{Access, ScopedPath};
+use crate::fs_scope::ScopedPath;
 use crate::money::UsdNanos;
 use crate::openrouter::{Balance, Budget, KeyStatus, OpenRouter, OpenRouterError, PeriodSpend};
 use crate::projects;
@@ -63,7 +63,7 @@ pub enum Tool {
     GetBudget,
     /// Evaluates arithmetic (see `calculate`). Reads and changes nothing.
     Calculate { expression: String },
-    /// Works on a file or directory in the session's workspace (`file_tools`), after `fs_scope`
+    /// Works on a file or directory in the session's folders (`file_tools`), after `fs_scope`
     /// allows its path.
     File(FileTool),
 }
@@ -89,13 +89,7 @@ impl FileTool {
         }
     }
 
-    pub fn access(&self) -> Access {
-        match self {
-            FileTool::ListDir { .. } | FileTool::ReadFile { .. } => Access::Read,
-        }
-    }
-
-    /// Runs the tool on `path`, which `fs_scope::resolve` allowed for `self.access()`. Blocks.
+    /// Runs the tool on `path`, which `fs_scope::resolve` allowed. Blocks.
     pub fn run(&self, path: &ScopedPath) -> Outcome {
         match self {
             FileTool::ListDir { .. } => file_tools::list_dir(path.path()),
@@ -161,8 +155,8 @@ struct Toolset {
     id: &'static str,
     label: &'static str,
     tools: &'static [&'static str],
-    /// Offered only while the session is in a workspace.
-    needs_workspace: bool,
+    /// Offered only while the session holds a folder.
+    needs_folder: bool,
 }
 
 /// In offer order: `specs` lists the tools in the same order.
@@ -171,25 +165,25 @@ const TOOLSETS: &[Toolset] = &[
         id: "projects",
         label: "Projects",
         tools: &["list_projects", "create_project"],
-        needs_workspace: false,
+        needs_folder: false,
     },
     Toolset {
         id: "usage",
         label: "Usage",
         tools: &["get_budget"],
-        needs_workspace: false,
+        needs_folder: false,
     },
     Toolset {
         id: "calculator",
         label: "Calculator",
         tools: &["calculate"],
-        needs_workspace: false,
+        needs_folder: false,
     },
     Toolset {
         id: "files",
         label: "Files",
         tools: &["list_dir", "read_file"],
-        needs_workspace: true,
+        needs_folder: true,
     },
 ];
 
@@ -266,13 +260,13 @@ pub fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "list_dir",
-            description: "List a directory in the chat's workspace: one entry a line, sorted, as `d name/`, `f name size` (bytes) or `l name` (a link); at most 1,000.",
+            description: "List a directory in the chat's folders: one entry a line, sorted, as `d name/`, `f name size` (bytes) or `l name` (a link); at most 1,000.",
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "path": {
                         "type": "string",
-                        "description": "Absolute, or relative to the workspace's first directory. \".\" is that directory."
+                        "description": "Absolute, or relative to the chat's first folder. \".\" is that folder."
                     }
                 },
                 "required": ["path"],
@@ -281,13 +275,13 @@ pub fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "read_file",
-            description: "Read a text file in the chat's workspace as numbered lines. Long output stops early and says which offset to read from next.",
+            description: "Read a text file in the chat's folders as numbered lines. Long output stops early and says which offset to read from next.",
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "path": {
                         "type": "string",
-                        "description": "Absolute, or relative to the workspace's first directory."
+                        "description": "Absolute, or relative to the chat's first folder."
                     },
                     "offset": {
                         "type": "integer",
@@ -339,8 +333,8 @@ pub struct ToolsetInfo {
     pub id: String,
     pub label: String,
     pub tools: Vec<ToolInfo>,
-    /// Offered only while the session is in a workspace.
-    pub needs_workspace: bool,
+    /// Offered only while the session holds a folder.
+    pub needs_folder: bool,
 }
 
 /// Every toolset with its tools, in offer order.
@@ -350,7 +344,7 @@ pub fn toolsets() -> Vec<ToolsetInfo> {
         .map(|set| ToolsetInfo {
             id: set.id.to_owned(),
             label: set.label.to_owned(),
-            needs_workspace: set.needs_workspace,
+            needs_folder: set.needs_folder,
             tools: infos()
                 .into_iter()
                 .filter(|info| set.tools.contains(&info.name.as_str()))
@@ -367,21 +361,19 @@ pub fn toolset_of(tool: &str) -> Option<&'static str> {
         .map(|set| set.id)
 }
 
-/// Whether toolset `id` needs the session to be in a workspace.
-pub fn needs_workspace(id: &str) -> bool {
-    TOOLSETS
-        .iter()
-        .any(|set| set.id == id && set.needs_workspace)
+/// Whether toolset `id` needs the session to hold a folder.
+pub fn needs_folder(id: &str) -> bool {
+    TOOLSETS.iter().any(|set| set.id == id && set.needs_folder)
 }
 
-/// The tools offered to a session that has hidden the toolsets `hidden`, and is or isn't
-/// `in_workspace`.
-pub fn offered_specs(hidden: &[String], in_workspace: bool) -> Vec<ToolSpec> {
+/// The tools offered to a session that has hidden the toolsets `hidden`, and does or doesn't
+/// hold a folder (`has_folders`).
+pub fn offered_specs(hidden: &[String], has_folders: bool) -> Vec<ToolSpec> {
     specs()
         .into_iter()
         .filter(|spec| {
             toolset_of(spec.name).is_some_and(|id| {
-                !hidden.iter().any(|hidden| hidden == id) && (in_workspace || !needs_workspace(id))
+                !hidden.iter().any(|hidden| hidden == id) && (has_folders || !needs_folder(id))
             })
         })
         .collect()
@@ -1032,9 +1024,9 @@ mod tests {
     }
 
     #[test]
-    fn the_file_tools_are_offered_only_in_a_workspace() {
-        let offered = |hidden: &[&str], in_workspace: bool| -> Vec<&'static str> {
-            offered_specs(&names(hidden), in_workspace)
+    fn the_file_tools_are_offered_only_with_a_folder() {
+        let offered = |hidden: &[&str], has_folders: bool| -> Vec<&'static str> {
+            offered_specs(&names(hidden), has_folders)
                 .iter()
                 .map(|s| s.name)
                 .collect()
@@ -1043,7 +1035,7 @@ mod tests {
         assert!(offered(&all, false).is_empty());
         assert_eq!(offered(&all, true), ["list_dir", "read_file"]);
         assert!(offered(&["projects", "usage", "calculator", "files"], true).is_empty());
-        assert!(needs_workspace("files") && !needs_workspace("projects"));
+        assert!(needs_folder("files") && !needs_folder("projects"));
     }
 
     #[test]

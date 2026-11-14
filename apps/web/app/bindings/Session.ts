@@ -43,10 +43,11 @@ effort: Effort | null,
  */
 max_output_tokens: number | null, 
 /**
- * The account's workspace the session is in (`GET /api/workspaces`); `null`: none. A change
- * applies from the session's next model call.
+ * The folders on the daemon's machine its file tools work in, as the OS resolved them when
+ * they were set; the first is where relative paths start. Empty: none, and no file tools. A
+ * change applies from the session's next model call.
  */
-workspace_id: number | null, 
+folders: Array<string>, 
 /**
  * Whether a turn is running in this session.
  */

@@ -6,6 +6,6 @@ import type { ToolInfo } from "./ToolInfo";
  */
 export type ToolsetInfo = { id: string, label: string, tools: Array<ToolInfo>, 
 /**
- * Offered only while the session is in a workspace.
+ * Offered only while the session holds a folder.
  */
-needs_workspace: boolean, };
+needs_folder: boolean, };

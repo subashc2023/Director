@@ -9,6 +9,7 @@ mod chat_store;
 mod db;
 mod families;
 mod file_tools;
+mod folders;
 mod fs_scope;
 mod http;
 mod inference;
@@ -25,7 +26,6 @@ mod sessions;
 mod sse;
 mod tools;
 mod visibility;
-mod workspaces;
 
 use std::collections::HashMap;
 use std::env::{self, VarError};
@@ -81,7 +81,7 @@ async fn run() -> Result<(), BoxError> {
         PathBuf::from(env::var_os("DIRECTOR_DATA_DIR").unwrap_or(DEFAULT_DATA_DIR.into()));
     std::fs::create_dir_all(&data_dir)
         .map_err(|err| format!("creating data dir {}: {err}", data_dir.display()))?;
-    // As the OS resolves it, the form the workspaces' directories are compared in.
+    // As the OS resolves it, the form the chats' folders are compared in.
     let data_dir: Arc<Path> = dunce::canonicalize(&data_dir)
         .map_err(|err| format!("resolving data dir {}: {err}", data_dir.display()))?
         .into();
@@ -131,12 +131,9 @@ async fn run() -> Result<(), BoxError> {
     ));
 
     let web_dir = web_dir()?;
-    let workspaces = workspaces::Workspaces::new(db.clone(), &data_dir)
-        .map_err(|err| format!("resolving data dir {}: {err}", data_dir.display()))?;
     let app = http::router(
         http::AppState {
             auth: Arc::new(auth::Auth::new(db.clone())),
-            workspaces,
             db,
             openrouter,
             chat: Arc::clone(&chat),

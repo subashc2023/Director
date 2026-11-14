@@ -17,7 +17,6 @@ use crate::chat_completions::{CallOptions, Effort};
 use crate::chat_store::{self, ChatEntry, HISTORY_CHAR_BUDGET};
 use crate::money::UsdNanos;
 use crate::tools::{Policy, ToolSettings};
-use crate::workspaces::WorkspaceDir;
 
 /// Longest session title before the ellipsis, in characters.
 const TITLE_MAX_CHARS: usize = 80;
@@ -49,9 +48,10 @@ pub struct Session {
     /// Most tokens each of its replies may use, thinking included; `null`: 8,192. A reply that
     /// reaches it is cut off. A change applies from the session's next model call.
     pub max_output_tokens: Option<u32>,
-    /// The account's workspace the session is in (`GET /api/workspaces`); `null`: none. A change
-    /// applies from the session's next model call.
-    pub workspace_id: Option<i64>,
+    /// The folders on the daemon's machine its file tools work in, as the OS resolved them when
+    /// they were set; the first is where relative paths start. Empty: none, and no file tools. A
+    /// change applies from the session's next model call.
+    pub folders: Vec<String>,
     /// Whether a turn is running in this session.
     pub running: bool,
     /// UTC, RFC 3339 with milliseconds, like every timestamp in the API.
@@ -88,9 +88,9 @@ pub struct NewSession {
     /// At least 1; `null` or left out: the default (8,192).
     #[ts(optional = nullable)]
     pub max_output_tokens: Option<u32>,
-    /// One of the account's workspaces; `null` or left out: none.
-    #[ts(optional = nullable)]
-    pub workspace_id: Option<i64>,
+    /// The folders to work in, as for `SessionUpdate::folders`; left out: none.
+    #[ts(optional)]
+    pub folders: Option<Vec<String>>,
 }
 
 /// What a new session starts with when `NewSession` leaves a field out.
@@ -134,10 +134,12 @@ pub struct SessionUpdate {
     #[serde(default, with = "present")]
     #[ts(optional, as = "Option<Option<u32>>")]
     pub max_output_tokens: Option<Option<u32>>,
-    /// Left out: unchanged. `null`: no workspace. Otherwise one of the account's workspaces.
-    #[serde(default, with = "present")]
-    #[ts(optional, as = "Option<Option<i64>>")]
-    pub workspace_id: Option<Option<i64>>,
+    /// Replaces the session's folders; `[]` removes them all. At most 16 existing local folders,
+    /// each stored as the OS resolves it. Refused: a relative path, a network share or device
+    /// path, a filesystem root, the same folder twice, one inside another, and the daemon's data
+    /// directory, anything inside it or anything holding it.
+    #[ts(optional)]
+    pub folders: Option<Vec<String>>,
 }
 
 /// A field whose `null` isn't the same as leaving it out: `Some(None)` for `null`, `None` (by
@@ -231,12 +233,12 @@ pub struct Settings {
     pub tools: ToolSettings,
     pub provider: String,
     pub options: CallOptions,
-    /// The directories of the workspace the session is in; `None` when it is in none.
-    pub workspace_dirs: Option<Vec<WorkspaceDir>>,
+    /// The session's folders, as stored; empty when it has none.
+    pub folders: Vec<String>,
 }
 
 const COLUMNS: &str = "id, title, model, hidden_toolsets, tool_policies, awaiting_call_id, \
-                       provider, effort, max_output_tokens, workspace_id, created_at, updated_at";
+                       provider, effort, max_output_tokens, folders, created_at, updated_at";
 
 fn session_from_row(row: &rusqlite::Row) -> rusqlite::Result<Session> {
     let tools = tool_settings_from_row(row)?;
@@ -250,7 +252,7 @@ fn session_from_row(row: &rusqlite::Row) -> rusqlite::Result<Session> {
         provider: row.get("provider")?,
         effort: effort_from_row(row)?,
         max_output_tokens: row.get("max_output_tokens")?,
-        workspace_id: row.get("workspace_id")?,
+        folders: folders_from_row(row)?,
         running: false,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
@@ -281,6 +283,11 @@ fn tool_settings_from_row(row: &rusqlite::Row) -> rusqlite::Result<ToolSettings>
     })
 }
 
+fn folders_from_row(row: &rusqlite::Row) -> rusqlite::Result<Vec<String>> {
+    let folders: String = row.get("folders")?;
+    parse_json("folders", &folders)
+}
+
 /// A stored value that can't be what this build wrote: a bug or a hand-edited database.
 fn parse_json<T: DeserializeOwned>(column: &str, json: &str) -> rusqlite::Result<T> {
     serde_json::from_str(json).map_err(|err| {
@@ -292,8 +299,9 @@ fn parse_json<T: DeserializeOwned>(column: &str, json: &str) -> rusqlite::Result
     })
 }
 
-fn hidden_json(ids: &[String]) -> String {
-    serde_json::to_string(ids).expect("strings always serialize")
+/// A list column's value: the hidden toolsets, or the folders.
+fn list_json(items: &[String]) -> String {
+    serde_json::to_string(items).expect("strings always serialize")
 }
 
 /// The policies as stored: only the ones that aren't allow.
@@ -329,7 +337,7 @@ pub fn title_from(text: &str) -> String {
     }
 }
 
-/// Creates `user`'s session, in no workspace (`update` puts it in one). `tools` must come from
+/// Creates `user`'s session, with no folders (`update` sets them). `tools` must come from
 /// `tools::parse_hidden` and `tools::check_policies`, `provider` must have passed
 /// `providers::check_provider`, and a reply limit `check_max_output_tokens`. Call it in the
 /// transaction that stores the first message.
@@ -352,7 +360,7 @@ pub fn create(
             user.0,
             title,
             model,
-            hidden_json(&tools.hidden_toolsets),
+            list_json(&tools.hidden_toolsets),
             policies_json(&tools.tool_policies),
             provider,
             options.effort.map(Effort::as_str),
@@ -403,9 +411,8 @@ pub struct Changes<'a> {
     pub effort: Option<Option<Effort>>,
     /// `Some(None)` sets the default; a limit must have passed `check_max_output_tokens`.
     pub max_output_tokens: Option<Option<u32>>,
-    /// `Some(None)` takes the session out of its workspace. A workspace must be the session's
-    /// account's (`workspaces::get`).
-    pub workspace_id: Option<Option<i64>>,
+    /// Replaces the stored list. From `folders::check`.
+    pub folders: Option<&'a [String]>,
 }
 
 /// Makes `changes`, and moves `updated_at`, in `user`'s session `id`. `None` if it doesn't exist
@@ -426,7 +433,7 @@ pub fn update(
                  provider = COALESCE(?6, provider),
                  effort = CASE WHEN ?7 THEN ?8 ELSE effort END,
                  max_output_tokens = CASE WHEN ?9 THEN ?10 ELSE max_output_tokens END,
-                 workspace_id = CASE WHEN ?11 THEN ?12 ELSE workspace_id END,
+                 folders = COALESCE(?11, folders),
                  updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
              WHERE id = ?1 AND user_id = ?2 RETURNING {COLUMNS}"
         ),
@@ -434,15 +441,14 @@ pub fn update(
             id,
             user.0,
             changes.model,
-            changes.hidden_toolsets.map(hidden_json),
+            changes.hidden_toolsets.map(list_json),
             changes.tool_policies.map(policies_patch),
             changes.provider,
             changes.effort.is_some(),
             changes.effort.flatten().map(Effort::as_str),
             changes.max_output_tokens.is_some(),
             changes.max_output_tokens.flatten(),
-            changes.workspace_id.is_some(),
-            changes.workspace_id.flatten()
+            changes.folders.map(list_json)
         ],
         session_from_row,
     )
@@ -482,13 +488,10 @@ pub fn touch(conn: &Connection, id: i64) -> rusqlite::Result<()> {
 /// model call, which is how a change applies from the next call.
 pub fn settings(conn: &Connection, id: i64) -> rusqlite::Result<Settings> {
     conn.query_row(
-        "SELECT s.model, s.hidden_toolsets, s.tool_policies, s.provider, s.effort,
-                s.max_output_tokens, w.dirs AS workspace_dirs
-         FROM chat_sessions s LEFT JOIN workspaces w ON w.id = s.workspace_id
-         WHERE s.id = ?1",
+        "SELECT model, hidden_toolsets, tool_policies, provider, effort, max_output_tokens, folders
+         FROM chat_sessions WHERE id = ?1",
         [id],
         |row| {
-            let dirs: Option<String> = row.get("workspace_dirs")?;
             Ok(Settings {
                 model: row.get("model")?,
                 tools: tool_settings_from_row(row)?,
@@ -498,17 +501,7 @@ pub fn settings(conn: &Connection, id: i64) -> rusqlite::Result<Settings> {
                     max_output_tokens: row.get("max_output_tokens")?,
                     conversation: None,
                 },
-                workspace_dirs: dirs
-                    .map(|json| {
-                        serde_json::from_str(&json).map_err(|err| {
-                            rusqlite::Error::FromSqlConversionFailure(
-                                0,
-                                rusqlite::types::Type::Text,
-                                format!("workspaces.dirs: {err}").into(),
-                            )
-                        })
-                    })
-                    .transpose()?,
+                folders: folders_from_row(row)?,
             })
         },
     )
