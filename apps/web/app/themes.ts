@@ -34,7 +34,6 @@ export type TokenName =
   | "seg-system"
   | "seg-tools"
   | "seg-messages"
-  | "seg-reserve"
   | "shadow"
   | "backdrop";
 
@@ -86,7 +85,6 @@ export const PALETTES: readonly Palette[] = [
       "seg-system": "#3b6fb6",
       "seg-tools": "#8a56c4",
       "seg-messages": "#2f855a",
-      "seg-reserve": "#7c7c86",
       shadow: "0 8px 30px rgb(9 9 11 / 12%)",
       backdrop: "rgb(9 9 11 / 45%)",
     },
@@ -116,7 +114,6 @@ export const PALETTES: readonly Palette[] = [
       "seg-system": "#3b6fb6",
       "seg-tools": "#8a56c4",
       "seg-messages": "#2f855a",
-      "seg-reserve": "#7d7873",
       shadow: "0 8px 30px rgb(12 10 9 / 12%)",
       backdrop: "rgb(12 10 9 / 45%)",
     },
@@ -146,7 +143,6 @@ export const PALETTES: readonly Palette[] = [
       "seg-system": "#6fa8e0",
       "seg-tools": "#bb96e0",
       "seg-messages": "#6cc3a0",
-      "seg-reserve": "#7a7a84",
       shadow: "0 8px 30px rgb(0 0 0 / 45%)",
       backdrop: "rgb(0 0 0 / 60%)",
     },
@@ -176,7 +172,6 @@ export const PALETTES: readonly Palette[] = [
       "seg-system": "#6fa8e0",
       "seg-tools": "#bb96e0",
       "seg-messages": "#6cc3a0",
-      "seg-reserve": "#7a7a84",
       shadow: "0 8px 30px rgb(0 0 0 / 70%)",
       backdrop: "rgb(0 0 0 / 70%)",
     },
@@ -206,7 +201,6 @@ export const PALETTES: readonly Palette[] = [
       "seg-system": "#6fa8e0",
       "seg-tools": "#bb96e0",
       "seg-messages": "#5dc09c",
-      "seg-reserve": "#6b7686",
       shadow: "0 8px 30px rgb(0 0 0 / 45%)",
       backdrop: "rgb(0 0 0 / 60%)",
     },

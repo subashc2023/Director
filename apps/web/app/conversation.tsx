@@ -80,7 +80,7 @@ function groupTurns(entries: ChatEntry[]): Turn[] {
  */
 export function Conversation({ initial }: { initial: SessionState | null }) {
   const navigate = useNavigate();
-  const { setView, refreshSessions, defaults } = useWorkspace();
+  const { setView, refreshSessions, defaults, models } = useWorkspace();
   const [session, setSession] = useState<Session | null>(initial?.session ?? null);
   const [entries, setEntries] = useState(initial?.entries ?? []);
   const [running, setRunning] = useState(initial?.session.running ?? false);
@@ -285,7 +285,6 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
   const model = session?.model ?? draft.model ?? shown?.model ?? null;
   // A session's null is a choice (the model's default), not a gap to fill from the draft.
   const effort = session !== null ? session.effort : (draft.effort ?? null);
-  const maxOutputTokens = session !== null ? session.max_output_tokens : (draft.maxOutputTokens ?? null);
   const hiddenToolsets = session?.hidden_toolsets ?? draft.hiddenToolsets ?? NONE;
   const toolPolicies = session?.tool_policies ?? draft.toolPolicies ?? NO_POLICIES;
   const lastEntryId = entries.at(-1)?.id ?? 0;
@@ -295,7 +294,6 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
       provider,
       model,
       effort,
-      maxOutputTokens,
       hiddenToolsets,
       toolPolicies,
       running,
@@ -308,7 +306,6 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
       provider,
       model,
       effort,
-      maxOutputTokens,
       hiddenToolsets,
       toolPolicies,
       running,
@@ -351,12 +348,15 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
     setError(null);
     try {
       if (session === null) {
+        // A model picked on the draft brought its limit; the default model's comes from its
+        // provider's list (the open chat's, so loaded by now unless it failed).
+        const listed = models.status === "ready" ? models.data.models.find((m) => m.id === model) : undefined;
         const input: NewSession = {
           text,
           provider: draft.provider ?? null,
           model: draft.model ?? null,
           effort: draft.effort ?? null,
-          max_output_tokens: draft.maxOutputTokens ?? null,
+          max_output_tokens: draft.maxOutputTokens ?? listed?.max_output_tokens ?? null,
           hidden_toolsets: draft.hiddenToolsets ?? [],
           tool_policies: draft.toolPolicies ?? {},
         };

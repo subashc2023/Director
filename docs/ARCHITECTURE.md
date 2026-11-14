@@ -60,6 +60,11 @@ features:
       show models in the picker, by provider, group, family or model, the most specific rule
       winning and no rule meaning shown. `GET` and `PUT /api/models/visibility` read and replace
       the list; clients apply it, and the model list stays complete.
+    - **Model pins** (`pins.rs`, migration 15). Each account keeps a short list of models
+      (provider and model id), in the order pinned, that the web app's model dropdown lists first;
+      its More models lists the rest, filtered by the visibility rules. `GET` and `PUT
+      /api/models/pins` read and replace the list. The daemon checks each id's shape, not that
+      the provider still lists it.
     - **Cost.** OpenRouter reports it. Anthropic and OpenAI calls are estimated from OpenRouter's
       price list (`pricing.rs`, read at most hourly), cache and long-prompt prices included; a
       model it doesn't list is unpriced. Ollama calls cost nothing.
@@ -88,9 +93,11 @@ features:
       the same through adaptive thinking (above). A model that thinks with no levels to pick is
       offered off (`none`).
     - **Reply length** (`max_output_tokens`) is the session's, or unset for 8,192; thinking counts
-      toward it. Like levels, each listed model carries its own limit where the provider says,
-      and the UI offers limits up to it; the daemon checks only that it is at least 1. A call's
-      timeout grows with its limit (`plans/reply-length.md`).
+      toward it. Like levels, each listed model carries its own limit where the provider says.
+      The web app has no setting for it: choosing a model, and a new chat's first message, set
+      the session's limit to the model's own, or unset where the provider doesn't say (Ollama).
+      A chat keeps the limit it has until a model is chosen. The daemon checks only that
+      it is at least 1. A call's timeout grows with its limit (`plans/reply-length.md`).
   - **Tools come in toolsets:**
     - `projects`: `list_projects` and `create_project`;
     - `usage`: `get_budget`, which reads Usage;

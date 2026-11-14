@@ -9,7 +9,7 @@ export interface ContextUsage {
   length: number | null;
   /** `used` as a share of `length`, 0 to 100 and over. */
   percent: number | null;
-  /** What the window has left once the output reserve is set aside; never below 0. */
+  /** What the window has left; never below 0. */
   free: number | null;
 }
 
@@ -20,7 +20,7 @@ export function contextUsage(context: SessionContext, models: ProviderModel[] | 
     used,
     length,
     percent: length === null || length === 0 ? null : (used / length) * 100,
-    free: length === null ? null : Math.max(0, length - used - context.output_reserve_tokens),
+    free: length === null ? null : Math.max(0, length - used),
   };
 }
 
@@ -29,4 +29,33 @@ export function usageLabel(usage: ContextUsage): string {
   return usage.percent === null
     ? `≈${compactTokens(usage.used)} tokens`
     : `≈${usage.percent < 1 ? "<1" : Math.round(usage.percent)}%`;
+}
+
+/**
+ * At most this many tokens per meter row, so a short chat still shows on a 1M window. 256Ki
+ * splits the common windows (200k, 400k, 1M, 1Mi, 2M) into 1, 2, 4, 4 and 8 equal rows.
+ */
+const ROW_TOKENS = 262_144;
+
+/**
+ * The context meter as rows: a window of `length` tokens (more than 0) split into equal rows of
+ * at most `ROW_TOKENS`, and for each row how much of it (0 to 100) each part fills, the parts
+ * laid end to end in order. Tokens past the window are left out.
+ */
+export function meterRows<T extends { tokens: number }>(
+  length: number,
+  parts: readonly T[],
+): { part: T; width: number }[][] {
+  const count = Math.ceil(length / ROW_TOKENS);
+  const size = length / count;
+  return Array.from({ length: count }, (_, row) => {
+    const start = row * size;
+    const end = start + size;
+    let at = 0;
+    return parts.map((part) => {
+      const from = at;
+      at += part.tokens;
+      return { part, width: (Math.max(0, Math.min(at, end) - Math.max(from, start)) / size) * 100 };
+    });
+  });
 }

@@ -201,14 +201,6 @@ textarea {
   resize: vertical;
 }
 
-kbd {
-  padding: 0 4px;
-  font: inherit;
-  font-size: 0.75rem;
-  border: 1px solid var(--line-strong);
-  background: var(--control);
-}
-
 .row {
   display: flex;
   align-items: center;
@@ -392,18 +384,35 @@ label:has(> input:is(:not([type]), [type="text"], [type="email"], [type="passwor
   margin-right: 0;
 }
 
+/*
+ * The page's title, then an open chat's creation time, which wraps under the title when the two
+ * don't fit side by side: the title keeps the room.
+ */
 .topbar {
   grid-area: top;
   display: flex;
-  align-items: center;
-  margin: 0;
+  flex-wrap: wrap;
+  align-content: center;
+  align-items: baseline;
+  column-gap: 16px;
   padding: 0 20px;
+  overflow: hidden;
+  white-space: nowrap;
+  border-bottom: 1px solid var(--line);
+}
+
+.topbar h1 {
+  min-width: 0;
+  margin: 0;
   overflow: hidden;
   font-size: 1rem;
   font-weight: 600;
-  white-space: nowrap;
   text-overflow: ellipsis;
-  border-bottom: 1px solid var(--line);
+}
+
+.topbar time {
+  font-size: 0.8rem;
+  color: var(--fg-muted);
 }
 
 /* The title clears the left sidebar's toggle. */
@@ -571,11 +580,6 @@ main[data-fill] {
   main {
     padding: 16px;
   }
-
-  .working,
-  .keys {
-    display: none;
-  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -608,7 +612,12 @@ main[data-fill] {
   background: var(--surface-2);
 }
 
+/*
+ * Positioned, so visually hidden text inside it (the calls table's "Step" header) can't stretch
+ * the page's scroll area once the panel scrolls.
+ */
 .panel {
+  position: relative;
   flex: 1;
   min-height: 0;
   margin: 0;
@@ -803,12 +812,24 @@ main[data-fill] {
   margin: 8px 0;
 }
 
+/* The context meter: one row per 256k tokens of the window or less (context-usage.ts). */
 .meter {
   display: flex;
-  height: 10px;
+  flex-direction: column;
+  gap: 4px;
   margin: 8px 0;
+}
+
+.meter-row {
+  display: flex;
+  height: 10px;
   overflow: hidden;
   background: var(--surface-2);
+}
+
+/* A row the context hasn't reached yet. */
+.meter-row.empty {
+  height: 2px;
 }
 
 .seg {
@@ -826,10 +847,6 @@ main[data-fill] {
 
 .seg-messages {
   background: var(--seg-messages);
-}
-
-.seg-reserve {
-  background: repeating-linear-gradient(45deg, var(--seg-reserve) 0 3px, transparent 3px 6px);
 }
 
 .swatch {
@@ -1951,76 +1968,6 @@ dialog.sheet::backdrop {
   align-items: center;
   gap: 8px;
   min-width: 0;
-  container-type: inline-size;
-}
-
-/* The key hint is the first thing to go when the line is short, before the chips' text. */
-@container (max-width: 44rem) {
-  .keys {
-    display: none;
-  }
-}
-
-/* On a narrow bar the chips' text gives way, down to their icons; Send always shows. */
-.chip {
-  display: inline-flex;
-  flex: 0 1 auto;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  max-width: 14rem;
-  padding: 2px 10px;
-  overflow: hidden;
-  font-size: 0.8rem;
-  color: var(--fg-muted);
-  white-space: nowrap;
-  background: var(--surface-2);
-  border: 1px solid transparent;
-}
-
-.chip:hover {
-  color: var(--fg);
-  border-color: var(--line-strong);
-}
-
-.chip svg {
-  flex: none;
-}
-
-.chip-text {
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.working,
-.keys {
-  margin-left: auto;
-  font-size: 0.8rem;
-  white-space: nowrap;
-}
-
-/* Two lines, right-aligned against Send. `.keys` itself keeps its display, which the
-   narrow-screen rules set to none. */
-.keys {
-  font-size: 0.75rem;
-  line-height: 1.3;
-  text-align: right;
-}
-
-.keys > span {
-  display: block;
-}
-
-/* Inline-block, so each key's border box counts toward its line's height and the two lines
-   can't overlap. */
-.keys kbd {
-  display: inline-block;
-  font-size: 0.7rem;
-  line-height: 1.3;
-}
-
-.keys > span + span {
-  margin-top: 3px;
 }
 
 .send {
@@ -2032,6 +1979,166 @@ dialog.sheet::backdrop {
   white-space: nowrap;
 }
 
-:is(.working, .keys) + .send {
-  margin-left: 0;
+/*
+ * The model dropdown (model-menu.tsx). Its button shows the model and thinking level; the popover
+ * is see-through and holds the list and, beside it, a side menu, each a menu panel. Where the two
+ * don't fit side by side, the side menu takes the list's place (the list is hidden). The widths
+ * here are in SIDE_BY_SIDE_PX.
+ */
+.model-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 4px 8px;
+  white-space: nowrap;
+  background: none;
+  border-color: transparent;
+}
+
+.model-button .model-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.model-menu {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  padding: 0;
+  overflow: visible;
+  color: var(--fg);
+  background: none;
+  border: 0;
+}
+
+.model-menu:popover-open {
+  display: flex;
+  align-items: flex-end;
+  gap: 4px;
+}
+
+/*
+ * model-menu.tsx caps each panel: no taller than the room above the button (and 70dvh, 32rem), no
+ * wider than the room right of it (and 26rem).
+ */
+.menu-panel {
+  display: flex;
+  flex-direction: column;
+  width: max-content;
+  min-width: 16rem;
+  padding: 4px;
+  overflow: auto;
+  font-size: 0.9rem;
+  background: var(--raised);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow);
+}
+
+.menu-panel[hidden] {
+  display: none;
+}
+
+/* The search stays put; the models under it scroll. */
+.menu-panel.more {
+  width: 23rem;
+  overflow: hidden;
+}
+
+.menu-panel hr {
+  width: 100%;
+  margin: 4px 0;
+  border: 0;
+  border-top: 1px solid var(--line);
+}
+
+.menu-row {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 10px;
+  text-align: left;
+  background: none;
+  border: 0;
+}
+
+.menu-row:is(:hover, [aria-expanded="true"]) {
+  background: var(--surface-2);
+}
+
+.menu-row:focus-visible {
+  outline-offset: -2px;
+}
+
+.menu-row[aria-disabled="true"] {
+  color: var(--fg-muted);
+  cursor: default;
+}
+
+.menu-row .row-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.menu-row .tick {
+  flex: none;
+  color: var(--accent);
+  visibility: hidden;
+}
+
+.menu-row[aria-current="true"] .tick {
+  visibility: visible;
+}
+
+.menu-search {
+  flex: none;
+  margin: 4px;
+}
+
+.menu-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
+.menu-heading {
+  margin: 10px 10px 2px;
+  font-size: 0.75rem;
+  color: var(--fg-muted);
+}
+
+.menu-note {
+  margin: 4px 10px;
+}
+
+.more-row {
+  display: flex;
+  align-items: center;
+}
+
+.more-row .menu-row {
+  flex: 1;
+  min-width: 0;
+}
+
+.pin-toggle {
+  display: inline-flex;
+  flex: none;
+  padding: 6px 8px;
+  color: var(--fg-muted);
+  background: none;
+  border: 0;
+}
+
+.pin-toggle:hover {
+  color: var(--fg);
+}
+
+.pin-toggle[aria-pressed="true"] {
+  color: var(--accent);
 }

@@ -1,8 +1,6 @@
-import { ArrowUp, Gauge, SlidersHorizontal, Square, Wrench } from "lucide-react";
+import { ArrowUp, Square } from "lucide-react";
 import { createPortal } from "react-dom";
-import { contextUsage, usageLabel } from "./context-usage";
-import { formatCost } from "./money";
-import { openRight } from "./prefs";
+import { ModelMenu } from "./model-menu";
 import { useWorkspace, type ChatView } from "./workspace";
 
 const FORM_ID = "composer-form";
@@ -54,7 +52,8 @@ export function Composer({
           }}
         >
           {/* maxLength mirrors MAX_USER_CHARS in crates/directord/src/chat.rs. rows only applies
-              where field-sizing doesn't: app.css sizes the box to its text. */}
+              where field-sizing doesn't: app.css sizes the box to its text. The keys are told
+              to screen readers only; the bar doesn't show them. */}
           <textarea
             aria-label="Message to the Director"
             aria-describedby={KEYS_ID}
@@ -70,10 +69,19 @@ export function Composer({
               }
             }}
           />
+          <span id={KEYS_ID} className="visually-hidden">
+            Enter sends; Shift+Enter starts a new line.
+          </span>
         </form>
         {error && (
           <p role="alert" className="error">
             {error}
+          </p>
+        )}
+        {/* A refused model or level change: the bar is where they are made. */}
+        {view.configError && (
+          <p role="alert" className="error">
+            {view.configError}
           </p>
         )}
         {!docked && line}
@@ -83,6 +91,7 @@ export function Composer({
   );
 }
 
+/** The line under the message box: the model dropdown, then Send, or Stop while a turn runs. */
 function ConfigLine({
   view,
   canSend,
@@ -94,51 +103,9 @@ function ConfigLine({
   stopping: boolean;
   onStop: () => void;
 }) {
-  const { models, tools, context } = useWorkspace();
-  // Tools the model is offered: those in toolsets that aren't hidden.
-  const enabled =
-    tools.status === "ready"
-      ? tools.data
-          .filter((toolset) => !view.hiddenToolsets.includes(toolset.id))
-          .reduce((count, toolset) => count + toolset.tools.length, 0)
-      : null;
-  const awaiting = !view.running && view.session?.awaiting_approval != null;
-  const usage =
-    context.status === "ready"
-      ? contextUsage(context.data, models.status === "ready" ? models.data.models : null)
-      : null;
   return (
     <div className="config-line">
-      <button type="button" className="chip" onClick={() => openRight("config")} title="Model">
-        <SlidersHorizontal size={14} aria-hidden="true" />
-        <span className="chip-text">{view.model ?? "Model"}</span>
-      </button>
-      <button type="button" className="chip" onClick={() => openRight("tools")} title="Tools">
-        <Wrench size={14} aria-hidden="true" />
-        <span className="chip-text">
-          {enabled === null ? "Tools" : `${enabled} ${enabled === 1 ? "tool" : "tools"}`}
-        </span>
-      </button>
-      <button type="button" className="chip" onClick={() => openRight("context")} title="Context and spend">
-        <Gauge size={14} aria-hidden="true" />
-        <span className="chip-text">
-          {context.status === "ready" && usage !== null
-            ? `${usageLabel(usage)} · ${formatCost(context.data.spend.total)}`
-            : "Context"}
-        </span>
-      </button>
-      {view.running || awaiting ? (
-        <span className="muted working">{awaiting ? "Needs approval" : "Working…"}</span>
-      ) : (
-        <span id={KEYS_ID} className="muted keys">
-          <span>
-            <kbd>Enter</kbd> send
-          </span>
-          <span>
-            <kbd>Shift</kbd>+<kbd>Enter</kbd> new line
-          </span>
-        </span>
-      )}
+      <ModelMenu view={view} />
       {view.running ? (
         <button type="button" className="send" onClick={onStop} disabled={stopping}>
           <Square size={14} aria-hidden="true" />

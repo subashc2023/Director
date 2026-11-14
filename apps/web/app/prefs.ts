@@ -18,7 +18,8 @@ import {
 
 /** Light, dark, or whichever the device prefers. */
 export type Theme = "system" | ThemeMode;
-export const RIGHT_TABS = ["config", "context", "tools"] as const;
+/** A stored tab that is gone (the Context tab, now part of Config) falls back to the default. */
+export const RIGHT_TABS = ["config", "tools"] as const;
 export type RightTab = (typeof RIGHT_TABS)[number];
 /** How a finished tool call shows whether it worked: a green or red block, or only its border. */
 export const TOOL_STYLES = ["fill", "outline"] as const;

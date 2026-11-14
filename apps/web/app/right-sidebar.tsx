@@ -1,30 +1,19 @@
-import { Gauge, PanelRightClose, PanelRightOpen, SlidersHorizontal, Wrench } from "lucide-react";
-import { useState, type ReactNode } from "react";
-import type { Effort } from "./bindings/Effort";
+import { PanelRightClose, PanelRightOpen, SlidersHorizontal, Wrench } from "lucide-react";
+import type { ReactNode } from "react";
 import type { ModelCall } from "./bindings/ModelCall";
 import type { Policy } from "./bindings/Policy";
 import type { ProviderModel } from "./bindings/ProviderModel";
-import type { ProviderModels } from "./bindings/ProviderModels";
 import type { SessionContext } from "./bindings/SessionContext";
-import { contextUsage, usageLabel } from "./context-usage";
+import { contextUsage, meterRows, usageLabel } from "./context-usage";
 import { ESTIMATE_NOTE, EstimateInfo } from "./estimate-info";
 import { compactTokens } from "./format";
-import { pickable } from "./model-visibility";
 import { formatCost } from "./money";
 import { openRight, setPrefs, usePrefs, type RightTab } from "./prefs";
 import { formatDateTime, formatPrice, formatTokens } from "./usage";
-import {
-  policyOf,
-  providerReady,
-  useLoad,
-  useWorkspace,
-  type ChatView,
-  type Loadable,
-} from "./workspace";
+import { policyOf, useWorkspace, type ChatView, type Loadable } from "./workspace";
 
-const TABS: { id: RightTab; label: string; icon: typeof Gauge }[] = [
+const TABS: { id: RightTab; label: string; icon: typeof Wrench }[] = [
   { id: "config", label: "Config", icon: SlidersHorizontal },
-  { id: "context", label: "Context", icon: Gauge },
   { id: "tools", label: "Tools", icon: Wrench },
 ];
 
@@ -89,7 +78,6 @@ function RightPanel({ tab }: { tab: RightTab }) {
   return (
     <div className="panel" role="region" aria-label={TABS.find((t) => t.id === tab)?.label}>
       {tab === "config" && <ConfigTab view={view} />}
-      {tab === "context" && <ContextTab view={view} />}
       {tab === "tools" && <ToolsTab view={view} />}
     </div>
   );
@@ -113,291 +101,43 @@ function Pending({ what, state, retry }: { what: string; state: Loadable<unknown
   );
 }
 
-
+/**
+ * The chat's model, then its context window and calls. The model and thinking level are changed
+ * in the bottom bar's model dropdown (model-menu.tsx); the session's title and creation time are
+ * in the top bar.
+ */
 function ConfigTab({ view }: { view: ChatView }) {
-  const { models, reloadModels, providers, reloadProviders, setSettings, visibility } = useWorkspace();
-  // The provider whose models are listed. Choosing one doesn't change the session: model ids differ
-  // per provider, so the session switches when a model is picked.
-  const chat = `${view.session?.id ?? "draft"}:${view.provider ?? ""}`;
-  const [browsed, setBrowsed] = useState({ chat, id: view.provider });
-  if (browsed.chat !== chat) setBrowsed({ chat, id: view.provider });
-  const browsedId = browsed.id;
-  const browsedProvider = providers.status === "ready" ? providers.data.find((p) => p.id === browsedId) : undefined;
-  const ready = browsedProvider !== undefined && providerReady(browsedProvider);
-  const switching = browsedId !== view.provider;
-  // The session provider's list is the workspace's; another provider's is loaded here.
-  const [other, reloadOther] = useLoad<ProviderModels>(
-    switching && browsedId !== null && ready ? `/providers/${encodeURIComponent(browsedId)}/models` : null,
-    String(ready),
-  );
-  const list = switching ? other : models;
-  const reloadList = switching ? reloadOther : reloadModels;
-  const listed = ready && list.status === "ready" ? list.data : null;
-  const current =
-    switching || view.model === null ? undefined : listed?.models.find((m) => m.id === view.model);
-  const pick = (id: string) => {
-    if (browsedId === null) return;
-    const picked = listed?.models.find((m) => m.id === id);
-    // The thinking level and reply limit carry over when the new model takes them; otherwise
-    // they are the defaults.
-    const efforts = picked?.efforts ?? [];
-    const effort = view.effort !== null && efforts.includes(view.effort) ? view.effort : null;
-    const most = picked?.max_output_tokens ?? null;
-    const limit = view.maxOutputTokens;
-    const maxOutputTokens = limit !== null && (most === null || limit <= most) ? limit : null;
-    const config = { model: id, effort, maxOutputTokens };
-    view.setConfig(switching ? { provider: browsedId, ...config } : config);
-  };
+  const { models, reloadModels, providers } = useWorkspace();
+  const provider = providers.status === "ready" ? providers.data.find((p) => p.id === view.provider) : undefined;
+  const providerLabel = provider?.label ?? view.provider ?? "";
+  const listed = models.status === "ready" ? models.data : null;
+  const current = listed?.models.find((m) => m.id === view.model);
   return (
     <>
-      <h2>Provider</h2>
-      {providers.status === "ready" ? (
-        <select
-          className="wide-input"
-          aria-label="Provider"
-          value={browsedId ?? ""}
-          onChange={(event) => setBrowsed({ chat, id: event.target.value })}
-        >
-          {providers.data.map((p) => (
-            <option key={p.id} value={p.id}>
-              {p.label}
-              {providerReady(p) ? "" : " (no key)"}
-            </option>
-          ))}
-        </select>
-      ) : (
-        <Pending what="the providers" state={providers} retry={reloadProviders} />
-      )}
-      {browsedProvider && !ready && (
-        <p className="muted small">
-          No {browsedProvider.label} key:{" "}
-          <button type="button" className="link" onClick={() => setSettings("providers")}>
-            add one in Settings → Providers
-          </button>
-          .
-        </p>
-      )}
       <h2>Model</h2>
-      {browsedProvider && (
-        <ModelSelect
-          models={pickable(
-            listed?.models ?? [],
-            browsedProvider.id,
-            visibility.rules.status === "ready" ? visibility.rules.data : [],
-            switching ? null : view.model,
-          )}
-          grouped={browsedProvider.id === "openrouter"}
-          selected={switching ? null : view.model}
-          disabled={listed === null}
-          onPick={pick}
-        />
-      )}
-      {switching && browsedProvider && ready && (
-        <p className="muted small">Pick a model to switch this chat to {browsedProvider.label}.</p>
-      )}
-      {ready && <Pending what="the model list" state={list} retry={reloadList} />}
-      {current && (current.efforts.length > 0 || view.effort !== null) && (
-        <>
-          <h2>Thinking</h2>
-          <EffortSelect model={current} value={view.effort} onPick={(effort) => view.setConfig({ effort })} />
-        </>
-      )}
-      {!switching && view.model !== null && (
-        <>
-          <h2>Reply length</h2>
-          <ReplyLimitSelect
-            most={current?.max_output_tokens ?? null}
-            value={view.maxOutputTokens}
-            onPick={(maxOutputTokens) => view.setConfig({ maxOutputTokens })}
-          />
-          <p className="muted small">The most a reply may use, thinking included. A reply that reaches it is cut off.</p>
-        </>
-      )}
-      {view.configError && (
-        <p role="alert" className="error">
-          {view.configError}
+      {current ? (
+        <ModelFacts model={current} provider={providerLabel} estimated={provider?.pricing === "estimated"} />
+      ) : listed !== null && view.model !== null ? (
+        <p className="muted">
+          {view.model} isn't in {providerLabel}'s model list.
         </p>
+      ) : (
+        <Pending what="the model list" state={models} retry={reloadModels} />
       )}
       {listed?.prices_error != null && <p className="muted small">Prices unavailable: {listed.prices_error}</p>}
-      {current && <ModelFacts model={current} estimated={browsedProvider?.pricing === "estimated"} />}
-      <p className="muted small">Applies from the next call.</p>
-      {view.session !== null && (
-        <>
-          <h2>Session</h2>
-          <dl className="facts stacked">
-            <div>
-              <dt>Title</dt>
-              <dd>{view.session.title}</dd>
-            </div>
-            <div>
-              <dt>Created</dt>
-              <dd>{formatDateTime(view.session.created_at)}</dd>
-            </div>
-          </dl>
-        </>
-      )}
+      <ContextSections view={view} />
     </>
   );
 }
 
-function modelLabel(model: ProviderModel): string {
-  return model.supports_tools === false ? `${model.name} (no tools)` : model.name;
-}
-
-const byName = (a: ProviderModel, b: ProviderModel) => a.name.localeCompare(b.name);
-
-/**
- * Every model of a provider in a native select, like the provider's. `selected` null: none is
- * picked yet (the browsed provider isn't the session's), so a disabled placeholder shows. A
- * selected id the list lacks gets an option of its own, so the select never shows another model.
- * `grouped` (OpenRouter): one group per author, the part of the id before the first "/".
- */
-function ModelSelect({
-  models,
-  grouped,
-  selected,
-  disabled,
-  onPick,
-}: {
-  models: ProviderModel[];
-  grouped: boolean;
-  selected: string | null;
-  disabled: boolean;
-  onPick: (id: string) => void;
-}) {
-  const option = (model: ProviderModel) => (
-    <option key={model.id} value={model.id}>
-      {modelLabel(model)}
-    </option>
-  );
-  const sorted = [...models].sort(byName);
-  const authors = new Map<string, ProviderModel[]>();
-  if (grouped) {
-    for (const model of sorted) {
-      const slash = model.id.indexOf("/");
-      const author = slash > 0 ? model.id.slice(0, slash) : "other";
-      authors.set(author, [...(authors.get(author) ?? []), model]);
-    }
-  }
-  const unlisted = selected !== null && !models.some((m) => m.id === selected);
-  return (
-    <select
-      className="wide-input"
-      aria-label="Model"
-      value={selected ?? ""}
-      disabled={disabled}
-      onChange={(event) => onPick(event.target.value)}
-    >
-      {selected === null && (
-        <option value="" disabled>
-          Choose a model
-        </option>
-      )}
-      {unlisted && <option value={selected}>{selected}</option>}
-      {grouped
-        ? [...authors.keys()].sort().map((author) => (
-            <optgroup key={author} label={author}>
-              {authors.get(author)?.map(option)}
-            </optgroup>
-          ))
-        : sorted.map(option)}
-    </select>
-  );
-}
-
-const EFFORT_LABELS: Record<Effort, string> = {
-  none: "Off",
-  minimal: "Minimal",
-  low: "Low",
-  medium: "Medium",
-  high: "High",
-  xhigh: "Extra high",
-  max: "Max",
-};
-
-/**
- * The model's thinking levels, strongest first, after its default (named when the provider says
- * which it is). A level the model doesn't list, set before a model change or through the API,
- * gets an option of its own, so the select never shows another level.
- */
-function EffortSelect({
-  model,
-  value,
-  onPick,
-}: {
-  model: ProviderModel;
-  value: Effort | null;
-  onPick: (effort: Effort | null) => void;
-}) {
-  const levels = value !== null && !model.efforts.includes(value) ? [value, ...model.efforts] : model.efforts;
-  const fallback = model.default_effort;
-  return (
-    <select
-      className="wide-input"
-      aria-label="Thinking"
-      value={value ?? ""}
-      onChange={(event) => onPick(levels.find((level) => level === event.target.value) ?? null)}
-    >
-      <option value="">
-        {fallback === null ? "Default" : `Default (${EFFORT_LABELS[fallback].toLowerCase()})`}
-      </option>
-      {levels.map((level) => (
-        <option key={level} value={level}>
-          {EFFORT_LABELS[level]}
-        </option>
-      ))}
-    </select>
-  );
-}
-
-/** Mirrors DEFAULT_MAX_OUTPUT_TOKENS in crates/directord/src/chat_completions.rs. */
-const DEFAULT_REPLY_LIMIT = 8_192;
-/** The limits offered, those below the model's own most (all of them when it doesn't say). */
-const REPLY_LIMITS = [4_096, 16_384, 32_768, 65_536, 131_072];
-
-const tokenCount = (tokens: number) => `${tokens.toLocaleString("en-US")} tokens`;
-
-/**
- * The reply limit: the default, then limits up to `most`, the model's own (null when the provider
- * doesn't say). A limit the list lacks, set before a model change or through the API, gets an
- * option of its own, so the select never shows another.
- */
-function ReplyLimitSelect({
-  most,
-  value,
-  onPick,
-}: {
-  most: number | null;
-  value: number | null;
-  onPick: (tokens: number | null) => void;
-}) {
-  const limits = new Set(REPLY_LIMITS.filter((tokens) => most === null || tokens < most));
-  if (most !== null) limits.add(most);
-  if (value !== null) limits.add(value);
-  return (
-    <select
-      className="wide-input"
-      aria-label="Reply length"
-      value={value ?? ""}
-      onChange={(event) => onPick(event.target.value === "" ? null : Number(event.target.value))}
-    >
-      <option value="">Default ({tokenCount(DEFAULT_REPLY_LIMIT)})</option>
-      {[...limits]
-        .sort((a, b) => a - b)
-        .map((tokens) => (
-          <option key={tokens} value={tokens}>
-            {tokenCount(tokens)}
-            {tokens === most ? " (most)" : ""}
-          </option>
-        ))}
-    </select>
-  );
-}
-
 /** `estimated`: the provider's prices are OpenRouter's, so the ones shown are an estimate. */
-function ModelFacts({ model, estimated }: { model: ProviderModel; estimated: boolean }) {
+function ModelFacts({ model, provider, estimated }: { model: ProviderModel; provider: string; estimated: boolean }) {
   return (
     <dl className="facts stacked">
+      <div>
+        <dt>Provider</dt>
+        <dd>{provider}</dd>
+      </div>
       <div>
         <dt>Name</dt>
         <dd>{model.name}</dd>
@@ -425,9 +165,17 @@ function ModelFacts({ model, estimated }: { model: ProviderModel; estimated: boo
   );
 }
 
-function ContextTab({ view }: { view: ChatView }) {
+/** The context window the next call would use, and the session's model calls. */
+function ContextSections({ view }: { view: ChatView }) {
   const { context, models } = useWorkspace();
-  if (view.session === null) return <p className="muted">Starts with the first message.</p>;
+  if (view.session === null) {
+    return (
+      <>
+        <h2>Context window</h2>
+        <p className="muted">Starts with the first message.</p>
+      </>
+    );
+  }
   if (context.status !== "ready") return <Pending what="the context" state={context} />;
   return (
     <>
@@ -449,13 +197,16 @@ function callTokens(count: number | null): string {
   return count < 100_000 ? count.toLocaleString("en-US") : compactTokens(count);
 }
 
+/**
+ * What the next call sends, as a meter of one row per 256k tokens of the window or less
+ * (`meterRows`) and a table. A row the context hasn't reached is drawn as a thin line.
+ */
 function Window({ context, models }: { context: SessionContext; models: ProviderModel[] | null }) {
   const usage = contextUsage(context, models);
   const rows: { key: string; label: string; tokens: number }[] = [
     { key: "system", label: "System prompt", tokens: context.system_prompt_tokens },
     { key: "tools", label: "Tool definitions", tokens: context.tool_tokens },
     { key: "messages", label: "Messages", tokens: context.message_tokens },
-    { key: "reserve", label: "Output reserve", tokens: context.output_reserve_tokens },
   ];
   return (
     <>
@@ -469,18 +220,18 @@ function Window({ context, models }: { context: SessionContext; models: Provider
           </span>
         )}
       </p>
-      {usage.length !== null && (
+      {usage.length !== null && usage.length > 0 && (
         <div
           className="meter"
           role="img"
           aria-label={`${usageLabel(usage)} of the ${compactTokens(usage.length)} token window used`}
         >
-          {rows.map((row) => (
-            <span
-              key={row.key}
-              className={`seg seg-${row.key}`}
-              style={{ width: `${Math.min(100, (row.tokens / (usage.length ?? 1)) * 100)}%` }}
-            />
+          {meterRows(usage.length, rows).map((segments, i) => (
+            <div key={i} className={segments.some((s) => s.width > 0) ? "meter-row" : "meter-row empty"}>
+              {segments.map(({ part, width }) => (
+                <span key={part.key} className={`seg seg-${part.key}`} style={{ width: `${width}%` }} />
+              ))}
+            </div>
           ))}
         </div>
       )}

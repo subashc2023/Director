@@ -7,7 +7,7 @@ import type { Accent, Palette, TokenName } from "./themes";
 type Tokens = Record<TokenName, string>;
 
 const SURFACES: readonly TokenName[] = ["bg", "surface", "surface-2", "raised", "control"];
-const SEGMENTS: readonly TokenName[] = ["seg-system", "seg-tools", "seg-messages", "seg-reserve"];
+const SEGMENTS: readonly TokenName[] = ["seg-system", "seg-tools", "seg-messages"];
 /** A finished tool call's background when it is filled; its text and controls sit on it. */
 const TINTS: readonly TokenName[] = ["success-tint", "danger-tint"];
 /** The stops of the gradient that "Thinking" is written in: each one is text. */
@@ -43,7 +43,7 @@ const CONTRAST_RULES: readonly ContrastRule[] = [
 ];
 
 // OKLab Euclidean distance (about 1 from black to white; 0.02 is a just-noticeable difference).
-// Segments sit side by side in a bar, so 0.1 (clearly different hues or lightness) keeps four
+// Segments sit side by side in a bar, so 0.1 (clearly different hues or lightness) keeps three
 // neighbours readable. Accent vs danger is stricter, 0.12, because mixing up "primary action"
 // with "error" costs more than mixing up two meter segments.
 const MIN_SEGMENT_DISTANCE = 0.1;

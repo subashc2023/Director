@@ -7,7 +7,8 @@
     "build": "react-router build",
     "typecheck": "react-router typegen && tsc",
     "check:themes": "node scripts/check-themes.mjs",
-    "check:visibility": "node scripts/check-model-visibility.mjs"
+    "check:visibility": "node scripts/check-model-visibility.mjs",
+    "check:picker": "node scripts/check-model-picker.mjs"
   },
   "dependencies": {
     "isbot": "5.2.3",

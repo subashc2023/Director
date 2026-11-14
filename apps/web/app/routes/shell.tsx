@@ -7,6 +7,7 @@ import { settle } from "../load";
 import { usePrefs } from "../prefs";
 import { RightCorner, RightSidebar } from "../right-sidebar";
 import { SettingsDialog } from "../settings-dialog";
+import { formatDateTime } from "../usage";
 import { useWorkspace, WorkspaceProvider } from "../workspace";
 import type { Route } from "./+types/shell";
 
@@ -82,7 +83,12 @@ function Grid({ user, projects }: Pick<Route.ComponentProps["loaderData"], "user
         </Link>
       </div>
       <LeftToggle />
-      <h1 className="topbar">{title}</h1>
+      <div className="topbar">
+        <h1>{title}</h1>
+        {view?.session && (
+          <time dateTime={view.session.created_at}>Created {formatDateTime(view.session.created_at)}</time>
+        )}
+      </div>
       <div className="corner tr">
         <RightCorner />
       </div>

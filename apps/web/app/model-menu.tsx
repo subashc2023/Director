@@ -1,0 +1,413 @@
+import { Check, ChevronLeft, ChevronRight, ChevronUp, Pin } from "lucide-react";
+import { useEffect, useId, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
+import type { Effort } from "./bindings/Effort";
+import type { ModelPin } from "./bindings/ModelPin";
+import type { ProviderInfo } from "./bindings/ProviderInfo";
+import type { ProviderModel } from "./bindings/ProviderModel";
+import {
+  EFFORT_LABELS,
+  levelChoices,
+  levelLabel,
+  moreRows,
+  pickConfig,
+  pinnedList,
+  samePin,
+  togglePin,
+} from "./model-picker";
+import { pickable } from "./model-visibility";
+import { providerReady, useWorkspace, type ChatView } from "./workspace";
+
+/**
+ * Room the list and a side menu need side by side, right of the button, in pixels: .menu-panel's
+ * widest 26rem and .menu-panel.more's 23rem at the 15px root size, the gap and a margin
+ * (app.css). With less, a side menu takes the list's place.
+ */
+const SIDE_BY_SIDE_PX = 760;
+/** How long a side menu opened by hovering stays while the mouse is on another row: it may be crossing to it. */
+const CLOSE_DELAY_MS = 300;
+
+type Side = "thinking" | "more";
+
+/**
+ * The bottom bar's model dropdown: the pinned models (and the chat's own, always), the chat's
+ * thinking level in a side menu, and every provider's models under More models, where they are
+ * pinned and unpinned. Plain buttons rather than ARIA menu roles, since a More models row holds a
+ * pin button; a row that opens a side menu says so with `aria-expanded`.
+ */
+export function ModelMenu({ view }: { view: ChatView }) {
+  const { providers, modelLists, pins, visibility, setSettings } = useWorkspace();
+  const id = useId();
+  const button = useRef<HTMLButtonElement>(null);
+  const menu = useRef<HTMLDivElement>(null);
+  const [open, setOpen] = useState(false);
+  const [side, setSide] = useState<Side | null>(null);
+  const [stacked, setStacked] = useState(false);
+  /** The space above the button and right of its left edge, in pixels: no panel is larger. */
+  const [room, setRoom] = useState({ above: 0, right: 0 });
+  const [query, setQuery] = useState("");
+  const closeTimer = useRef<number | undefined>(undefined);
+  /** Where focus goes once the menu has rendered: the first of these selectors that matches. */
+  const focusNext = useRef<string[]>([]);
+  const { wantAll } = modelLists;
+
+  useEffect(() => {
+    const element = menu.current;
+    if (element === null) return;
+    // It opens in the top layer, so it is placed above its button then, as the copy menu is.
+    const place = (event: Event) => {
+      if ((event as ToggleEvent).newState !== "open" || button.current === null) return;
+      const box = button.current.getBoundingClientRect();
+      element.style.left = `${box.left}px`;
+      element.style.bottom = `${window.innerHeight - box.top + 4}px`;
+      setRoom({ above: box.top - 12, right: window.innerWidth - box.left - 8 });
+      setStacked(window.innerWidth - box.left < SIDE_BY_SIDE_PX);
+    };
+    const toggled = (event: Event) => {
+      const opened = (event as ToggleEvent).newState === "open";
+      window.clearTimeout(closeTimer.current);
+      setOpen(opened);
+      if (opened) {
+        wantAll();
+        focusNext.current = ["[data-panel='main'] [aria-current='true']", "[data-panel='main'] [data-row]"];
+      } else {
+        setSide(null);
+        setQuery("");
+      }
+    };
+    element.addEventListener("beforetoggle", place);
+    element.addEventListener("toggle", toggled);
+    return () => {
+      element.removeEventListener("beforetoggle", place);
+      element.removeEventListener("toggle", toggled);
+      window.clearTimeout(closeTimer.current);
+    };
+  }, [wantAll]);
+
+  useEffect(() => {
+    const root = menu.current;
+    if (root === null || focusNext.current.length === 0) return;
+    for (const selector of focusNext.current) {
+      const target = root.querySelector<HTMLElement>(selector);
+      if (target !== null) {
+        target.focus();
+        break;
+      }
+    }
+    focusNext.current = [];
+  });
+
+  const known = providers.status === "ready" ? providers.data : [];
+  const labelOf = (provider: string) => known.find((p) => p.id === provider)?.label ?? provider;
+  const find = (provider: string, model: string): ProviderModel | undefined => {
+    const list = modelLists.get(provider);
+    return list.status === "ready" ? list.data.models.find((m) => m.id === model) : undefined;
+  };
+  const current: ModelPin | null =
+    view.provider !== null && view.model !== null ? { provider: view.provider, model: view.model } : null;
+  const currentModel = current === null ? undefined : find(current.provider, current.model);
+  const level = levelLabel(currentModel, view.effort);
+  const name = currentModel?.name ?? view.model ?? "Model";
+  const pinned = pins.pins.status === "ready" ? pins.pins.data : [];
+  const rules = visibility.rules.status === "ready" ? visibility.rules.data : [];
+
+  const close = () => menu.current?.hidePopover();
+  const pick = (provider: string, model: ProviderModel) => {
+    view.setConfig(pickConfig(provider, model, view.effort));
+    close();
+  };
+  const setLevel = (effort: Effort | null) => {
+    view.setConfig({ effort });
+    close();
+  };
+  const openSide = (which: Side, focus: boolean) => {
+    window.clearTimeout(closeTimer.current);
+    setSide(which);
+    if (focus) focusNext.current = [`[data-panel='${which}'] [data-row]`];
+  };
+  const closeSide = () => {
+    if (side === null) return;
+    focusNext.current = [`[data-opens='${side}']`];
+    setSide(null);
+  };
+  // With a mouse, hovering a "›" row opens its side menu, and hovering another row closes it after
+  // a moment. Not where the side menu takes the list's place: it would swap under the pointer.
+  const hover = (which: Side | null) => (event: PointerEvent) => {
+    if (event.pointerType !== "mouse" || stacked) return;
+    window.clearTimeout(closeTimer.current);
+    if (which !== null) setSide(which);
+    else if (side !== null) closeTimer.current = window.setTimeout(() => setSide(null), CLOSE_DELAY_MS);
+  };
+  const keepSide = () => window.clearTimeout(closeTimer.current);
+
+  // Up and Down move through the open panel, Right opens a row's side menu, Left closes it. Escape
+  // closes the whole menu (the popover's light dismiss).
+  function onKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    const target = event.target as HTMLElement;
+    const panel = target.closest<HTMLElement>("[data-panel]");
+    if (panel === null) return;
+    const typing = target instanceof HTMLInputElement;
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      const rows = [...panel.querySelectorAll<HTMLElement>("[data-row]")];
+      // From a pin button, from its row.
+      const from = target.closest("[data-item]")?.querySelector<HTMLElement>("[data-row]") ?? target;
+      const at = rows.indexOf(from);
+      const next = event.key === "ArrowDown" ? (rows[at + 1] ?? rows[0]) : (rows[at - 1] ?? rows.at(-1));
+      next?.focus();
+      event.preventDefault();
+    } else if (event.key === "ArrowRight" && !typing) {
+      const opens = target.dataset.opens;
+      if (opens === "thinking" || opens === "more") {
+        openSide(opens, true);
+        event.preventDefault();
+      }
+    } else if (event.key === "ArrowLeft" && !typing && panel.dataset.panel !== "main") {
+      closeSide();
+      event.preventDefault();
+    }
+  }
+
+  const cap = { maxHeight: `min(${room.above}px, 70dvh, 32rem)`, maxWidth: `min(${room.right}px, 26rem)` };
+  const back = stacked && (
+    <button type="button" className="menu-row" data-row onClick={closeSide}>
+      <ChevronLeft size={16} aria-hidden="true" />
+      <span className="row-name">Back</span>
+    </button>
+  );
+
+  /** One provider's part of More models; nothing when a search leaves it empty. */
+  const moreSection = (provider: ProviderInfo): ReactNode => {
+    const ready = providerReady(provider);
+    const list = modelLists.get(provider.id);
+    const listed = ready && list.status === "ready" ? list.data.models : [];
+    const shown = new Set(
+      pickable(listed, provider.id, rules, provider.id === view.provider ? view.model : null).map((m) => m.id),
+    );
+    const rows = moreRows(provider.id, listed, shown, pinned, query);
+    const searching = query.trim() !== "";
+    let note: ReactNode = null;
+    if (!ready) {
+      note = searching ? null : (
+        <p className="menu-note muted small">
+          No key:{" "}
+          <button
+            type="button"
+            className="link"
+            onClick={() => {
+              close();
+              setSettings("providers");
+            }}
+          >
+            add one in Settings → Providers
+          </button>
+        </p>
+      );
+    } else if (list.status === "loading") {
+      note = <p className="menu-note muted small">Loading…</p>;
+    } else if (list.status === "error") {
+      note = (
+        <p className="menu-note error">
+          Couldn't load the models: {list.message}{" "}
+          <button type="button" className="link" onClick={() => modelLists.reload(provider.id)}>
+            Retry
+          </button>
+        </p>
+      );
+    } else if (rows.length === 0 && !searching) {
+      note = <p className="menu-note muted small">No models.</p>;
+    }
+    if (note === null && rows.length === 0) return null;
+    return (
+      <section key={provider.id} aria-label={provider.label}>
+        <h3 className="menu-heading">{provider.label}</h3>
+        {note}
+        {rows.map((row) => {
+          const pin = { provider: provider.id, model: row.id };
+          const isPinned = pinned.some((p) => samePin(p, pin));
+          const isCurrent = current !== null && samePin(pin, current);
+          return (
+            <div key={row.id} className="more-row" data-item>
+              <button
+                type="button"
+                className="menu-row"
+                data-row
+                aria-current={isCurrent ? "true" : undefined}
+                aria-disabled={row.model === null ? "true" : undefined}
+                title={row.id}
+                onClick={() => row.model !== null && pick(provider.id, row.model)}
+              >
+                <span className="row-name">{row.name}</span>
+                {row.model?.supports_tools === false && <span className="muted small">no tools</span>}
+                {row.model === null && list.status === "ready" && <span className="muted small">not listed</span>}
+                <Check className="tick" size={16} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className="pin-toggle"
+                aria-pressed={isPinned}
+                aria-label={`Pin ${row.name}`}
+                title={isPinned ? "Unpin" : "Pin"}
+                disabled={pins.pins.status !== "ready"}
+                onClick={() => pins.save(togglePin(pinned, pin))}
+              >
+                <Pin size={14} aria-hidden="true" fill={isPinned ? "currentColor" : "none"} />
+              </button>
+            </div>
+          );
+        })}
+      </section>
+    );
+  };
+
+  return (
+    <>
+      <button
+        type="button"
+        ref={button}
+        className="model-button"
+        popoverTarget={`${id}-menu`}
+        aria-label={`Model: ${name}${level === null ? "" : `, thinking ${level}`}`}
+        title={current === null ? undefined : `${labelOf(current.provider)}: ${current.model}`}
+      >
+        <span className="model-name">{name}</span>
+        {level !== null && <span className="muted">· {level}</span>}
+        <ChevronUp size={14} aria-hidden="true" />
+      </button>
+      <div
+        id={`${id}-menu`}
+        popover="auto"
+        ref={menu}
+        className="model-menu"
+        role="group"
+        aria-label="Model"
+        onKeyDown={onKeyDown}
+      >
+        {open && (
+          <>
+            <div className="menu-panel" data-panel="main" hidden={stacked && side !== null} style={cap}>
+              {pinnedList(pinned, current).map((pin) => {
+                const model = find(pin.provider, pin.model);
+                const unlisted = model === undefined && modelLists.get(pin.provider).status === "ready";
+                return (
+                  <button
+                    key={`${pin.provider} ${pin.model}`}
+                    type="button"
+                    className="menu-row"
+                    data-row
+                    aria-current={current !== null && samePin(pin, current) ? "true" : undefined}
+                    aria-disabled={model === undefined ? "true" : undefined}
+                    title={pin.model}
+                    onClick={() => model !== undefined && pick(pin.provider, model)}
+                    onPointerEnter={hover(null)}
+                  >
+                    <span className="row-name">{model?.name ?? pin.model}</span>
+                    <span className="muted small">{unlisted ? "not listed" : labelOf(pin.provider)}</span>
+                    <Check className="tick" size={16} aria-hidden="true" />
+                  </button>
+                );
+              })}
+              {pins.pins.status === "error" && (
+                <p className="menu-note error">Couldn't load your pins: {pins.pins.message}</p>
+              )}
+              {pins.pins.status === "ready" && pinned.length === 0 && (
+                <p className="menu-note muted small">Pin models from More models.</p>
+              )}
+              {currentModel !== undefined && (currentModel.efforts.length > 0 || view.effort !== null) && (
+                <>
+                  <hr />
+                  <button
+                    type="button"
+                    className="menu-row"
+                    data-row
+                    data-opens="thinking"
+                    aria-expanded={side === "thinking"}
+                    aria-controls={`${id}-side`}
+                    onClick={() => openSide("thinking", false)}
+                    onPointerEnter={hover("thinking")}
+                  >
+                    <span className="row-name">Thinking</span>
+                    <span className="muted">{level}</span>
+                    <ChevronRight size={16} aria-hidden="true" />
+                  </button>
+                </>
+              )}
+              <hr />
+              <button
+                type="button"
+                className="menu-row"
+                data-row
+                data-opens="more"
+                aria-expanded={side === "more"}
+                aria-controls={`${id}-side`}
+                onClick={() => openSide("more", false)}
+                onPointerEnter={hover("more")}
+              >
+                <span className="row-name">More models</span>
+                <ChevronRight size={16} aria-hidden="true" />
+              </button>
+            </div>
+            {side === "thinking" && currentModel !== undefined && (
+              <div
+                className="menu-panel"
+                data-panel="thinking"
+                id={`${id}-side`}
+                role="group"
+                aria-label="Thinking"
+                style={cap}
+                onPointerEnter={keepSide}
+              >
+                {back}
+                {[null, ...levelChoices(currentModel, view.effort)].map((choice) => (
+                  <button
+                    key={choice ?? "default"}
+                    type="button"
+                    className="menu-row"
+                    data-row
+                    aria-current={view.effort === choice ? "true" : undefined}
+                    onClick={() => setLevel(choice)}
+                  >
+                    <span className="row-name">
+                      {choice !== null
+                        ? EFFORT_LABELS[choice]
+                        : currentModel.default_effort === null
+                          ? "Default"
+                          : `Default (${EFFORT_LABELS[currentModel.default_effort].toLowerCase()})`}
+                    </span>
+                    <Check className="tick" size={16} aria-hidden="true" />
+                  </button>
+                ))}
+              </div>
+            )}
+            {side === "more" && (
+              <div
+                className="menu-panel more"
+                data-panel="more"
+                id={`${id}-side`}
+                role="group"
+                aria-label="More models"
+                style={cap}
+                onPointerEnter={keepSide}
+              >
+                {back}
+                <input
+                  type="search"
+                  className="menu-search"
+                  data-row
+                  aria-label="Search models"
+                  placeholder="Search models"
+                  value={query}
+                  onChange={(event) => setQuery(event.target.value)}
+                />
+                {pins.error !== null && (
+                  <p role="alert" className="menu-note error">
+                    Couldn't save your pins: {pins.error}
+                  </p>
+                )}
+                <div className="menu-scroll">{known.map(moreSection)}</div>
+              </div>
+            )}
+          </>
+        )}
+      </div>
+    </>
+  );
+}

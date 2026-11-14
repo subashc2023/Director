@@ -10,6 +10,8 @@ import {
 } from "react";
 import { api, json } from "./api";
 import type { Effort } from "./bindings/Effort";
+import type { ModelPin } from "./bindings/ModelPin";
+import type { ModelPins } from "./bindings/ModelPins";
 import type { ModelVisibility } from "./bindings/ModelVisibility";
 import type { Policy } from "./bindings/Policy";
 import type { ProviderInfo } from "./bindings/ProviderInfo";
@@ -59,7 +61,7 @@ export function useLoad<T>(path: string | null, key = ""): [Loadable<T>, () => v
 }
 
 /**
- * The open chat as the shell's right sidebar and the composer's chips see it. The chat page
+ * The open chat as the shell's right sidebar and the composer see it. The chat page
  * owns the state and publishes this; on a draft (`session` null) nothing exists on the daemon
  * yet and the config is what the first message will create the session with.
  */
@@ -73,8 +75,6 @@ export interface ChatView {
   model: string | null;
   /** The thinking level picked; null: the model's default. */
   effort: Effort | null;
-  /** Most tokens a reply may use; null: the daemon's default (8,192). */
-  maxOutputTokens: number | null;
   /** Toolsets the model isn't offered. */
   hiddenToolsets: string[];
   /** Each tool's policy; a tool that isn't in it is allowed. */
@@ -95,7 +95,10 @@ export interface ConfigPatch {
   model?: string;
   /** null: back to the model's default. */
   effort?: Effort | null;
-  /** null: back to the default. */
+  /**
+   * Most tokens a reply may use; null: the daemon's default (8,192). Set with the model, to the
+   * model's own limit (`pickConfig`).
+   */
   maxOutputTokens?: number | null;
   hiddenToolsets?: string[];
   toolPolicies?: ToolPolicies;
@@ -143,6 +146,96 @@ function useVisibility(): Visibility {
   }, [saved, loaded, save, error]);
 }
 
+/** The models the account pinned to the top of the model dropdown. */
+export interface Pins {
+  /** The pins in force; saved ones show at once, before the daemon has answered. */
+  pins: Loadable<ModelPin[]>;
+  /** Replaces the whole list. Saves go out in order. */
+  save: (pins: ModelPin[]) => void;
+  /** Why the last save was refused, if it was; the pins are then the daemon's. */
+  error: string | null;
+}
+
+/** As `useVisibility`, for the pins. */
+function usePins(): Pins {
+  const [loaded, reload] = useLoad<ModelPins>("/models/pins");
+  const [saved, setSaved] = useState<ModelPin[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const queue = useRef(Promise.resolve());
+  const save = useCallback(
+    (pins: ModelPin[]) => {
+      setSaved(pins);
+      setError(null);
+      queue.current = queue.current.then(async () => {
+        try {
+          await api<ModelPins>("/models/pins", json("PUT", { pins }));
+        } catch (cause) {
+          setError(errorText(cause));
+          setSaved(null);
+          reload();
+        }
+      });
+    },
+    [reload],
+  );
+  return useMemo(() => {
+    const pins: Loadable<ModelPin[]> =
+      saved !== null
+        ? { status: "ready", data: saved }
+        : loaded.status === "ready"
+          ? { status: "ready", data: loaded.data.pins }
+          : loaded;
+    return { pins, save, error };
+  }, [saved, loaded, save, error]);
+}
+
+/** Each provider's model list, asked for when first wanted and then kept for the page. */
+export interface ModelLists {
+  /** Loading until asked for and answered. */
+  get: (provider: string) => Loadable<ProviderModels>;
+  reload: (provider: string) => void;
+  /** Asks for every ready provider's list (the model dropdown does when it opens). */
+  wantAll: () => void;
+}
+
+/**
+ * The open chat's provider's list is always wanted; the others once `wantAll` is called. A list
+ * is asked for again when its provider's readiness changes (a key saved or removed) and on
+ * `reload`; until the answer comes, the last one shows.
+ */
+function useModelLists(providers: Loadable<ProviderInfo[]>, current: string | null): ModelLists {
+  const [all, setAll] = useState(false);
+  const [lists, setLists] = useState<Record<string, Loadable<ProviderModels>>>({});
+  const [ticks, setTicks] = useState<Record<string, number>>({});
+  /** The request last made for each provider; answers to earlier ones are dropped. */
+  const asked = useRef<Record<string, string>>({});
+  const wanted = useMemo(() => {
+    const known = providers.status === "ready" ? providers.data : [];
+    const ids = new Set(all ? known.filter(providerReady).map((p) => p.id) : []);
+    if (current !== null) ids.add(current);
+    return [...ids].map((id) => {
+      const info = known.find((p) => p.id === id);
+      return { id, request: `${info === undefined ? "unknown" : providerReady(info)}:${ticks[id] ?? 0}` };
+    });
+  }, [providers, current, all, ticks]);
+  useEffect(() => {
+    for (const { id, request } of wanted) {
+      if (asked.current[id] === request) continue;
+      asked.current[id] = request;
+      const answer = (value: Loadable<ProviderModels>) => {
+        if (asked.current[id] === request) setLists((shown) => ({ ...shown, [id]: value }));
+      };
+      api<ProviderModels>(`/providers/${encodeURIComponent(id)}/models`).then(
+        (data) => answer({ status: "ready", data }),
+        (cause: unknown) => answer({ status: "error", message: errorText(cause) }),
+      );
+    }
+  }, [wanted]);
+  const reload = useCallback((id: string) => setTicks((t) => ({ ...t, [id]: (t[id] ?? 0) + 1 })), []);
+  const wantAll = useCallback(() => setAll(true), []);
+  return useMemo(() => ({ get: (id) => lists[id] ?? LOADING, reload, wantAll }), [lists, reload, wantAll]);
+}
+
 /** A provider is ready when it needs no key or the key it calls with is saved or in the environment. */
 export function providerReady(provider: ProviderInfo): boolean {
   if (provider.inference_key === null) return true;
@@ -163,9 +256,13 @@ interface Workspace {
   refreshSessions: () => void;
   /** What a draft's first message creates the session with unless the draft says otherwise. */
   defaults: Loadable<SessionDefaults>;
-  /** The open chat's provider's models; reloads when that provider's readiness changes. */
+  /** The open chat's provider's models (`modelLists`' entry for it). */
   models: Loadable<ProviderModels>;
   reloadModels: () => void;
+  /** Every provider's models, for the model dropdown. */
+  modelLists: ModelLists;
+  /** The models pinned to the top of the model dropdown. */
+  pins: Pins;
   tools: Loadable<ToolsetInfo[]>;
   reloadTools: () => void;
   /** The providers and where each of their keys comes from. */
@@ -202,21 +299,23 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const [tools, reloadTools] = useLoad<ToolsetInfo[]>("/tools");
   const [providers, reloadProviders] = useLoad<ProviderInfo[]>("/providers");
   const visibility = useVisibility();
+  const pins = usePins();
 
   const providerId = view?.provider ?? null;
-  const providerInfo = providers.status === "ready" ? providers.data.find((p) => p.id === providerId) : undefined;
-  const [models, reloadModels] = useLoad<ProviderModels>(
-    providerId === null ? null : `/providers/${encodeURIComponent(providerId)}/models`,
-    String(providerInfo !== undefined && providerReady(providerInfo)),
-  );
+  const modelLists = useModelLists(providers, providerId);
+  const models = providerId === null ? LOADING : modelLists.get(providerId);
+  const reloadModels = useCallback(() => {
+    if (providerId !== null) modelLists.reload(providerId);
+  }, [modelLists, providerId]);
 
-  // Refetched when the chat changes, when an entry arrives, when a turn starts or ends, and when
-  // the tab is opened.
+  // Refetched when the chat changes, when an entry arrives, when a turn starts or ends, when its
+  // settings change (a change moves `updated_at`; the model, the reply limit and the tools offered
+  // all count), and when the Config tab, which shows it, is opened.
   const sessionId = view?.session?.id ?? null;
-  const watching = prefs.rightOpen && prefs.rightTab === "context";
+  const watching = prefs.rightOpen && prefs.rightTab === "config";
   const [context] = useLoad<SessionContext>(
     sessionId === null ? null : `/sessions/${sessionId}/context`,
-    `${view?.running ?? false}:${view?.lastEntryId ?? 0}:${watching}`,
+    `${view?.running ?? false}:${view?.lastEntryId ?? 0}:${view?.session?.updated_at ?? ""}:${watching}`,
   );
 
   const value = useMemo<Workspace>(
@@ -228,6 +327,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       defaults,
       models,
       reloadModels,
+      modelLists,
+      pins,
       tools,
       reloadTools,
       providers,
@@ -246,6 +347,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       defaults,
       models,
       reloadModels,
+      modelLists,
+      pins,
       tools,
       reloadTools,
       providers,
