@@ -241,12 +241,14 @@ pub fn insert_notice(conn: &Connection, session: i64, text: &str) -> rusqlite::R
     Ok(())
 }
 
-/// Stores a reply from `provider` (a `providers` id) and returns its entry's id. Its native
-/// content goes in `reasoning_details`, a name from when OpenRouter's was the only kind; `history`
-/// reads it back as the provider's kind.
+/// Stores a reply from `provider` (a `providers` id), paid for by team `team` (its spend counts
+/// there; a turn always has one), and returns its entry's id. Its native content goes in
+/// `reasoning_details`, a name from when OpenRouter's was the only kind; `history` reads it back
+/// as the provider's kind.
 pub fn insert_assistant(
     conn: &Connection,
     session: i64,
+    team: Option<i64>,
     provider: &str,
     completion: &Completion,
 ) -> rusqlite::Result<i64> {
@@ -262,8 +264,9 @@ pub fn insert_assistant(
             "INSERT INTO chat_entries
                  (session_id, kind, text, tool_calls, reasoning_details, model, cost_nanos,
                   prompt_tokens, completion_tokens, cached_tokens, cache_write_tokens, provider,
-                  thinking, parent_id)
-             VALUES (?1, 'assistant', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, {HEAD})"
+                  thinking, team_id, parent_id)
+             VALUES (?1, 'assistant', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
+                     {HEAD})"
         ),
         params![
             session,
@@ -278,6 +281,7 @@ pub fn insert_assistant(
             completion.cache_write_tokens,
             provider,
             completion.thinking,
+            team,
         ],
     )?;
     Ok(conn.last_insert_rowid())
@@ -733,7 +737,7 @@ mod tests {
         let db = open().await;
         db.call(|conn| {
             insert_user(conn, S, "hi", None)?;
-            insert_assistant(conn, S, "openrouter", &reply(Some("hello"), vec![]))
+            insert_assistant(conn, S, None, "openrouter", &reply(Some("hello"), vec![]))
         })
         .await
         .unwrap();
@@ -766,7 +770,7 @@ mod tests {
         db.call(|conn| {
             insert_user(conn, S, "go", None)?;
             let calls = vec![call("a"), call("b"), call("c")];
-            insert_assistant(conn, S, "openrouter", &reply(None, calls))?;
+            insert_assistant(conn, S, None, "openrouter", &reply(None, calls))?;
             let ok = Outcome::ok("ok".into());
             insert_tool_result(conn, S, &call("a"), &ok, Some(Duration::from_micros(1_999)))?;
             insert_tool_result(conn, S, &call("b"), &Outcome::error("not run"), None)?;
@@ -826,10 +830,10 @@ mod tests {
         db.call(|conn| {
             insert_user(conn, S, "hi", None)?;
             insert_notice(conn, S, "boo")?;
-            insert_assistant(conn, S, "openrouter", &reply(None, vec![]))?; // said nothing, called nothing
-            insert_assistant(conn, S, "openrouter", &reply(None, vec![call("c1")]))?;
+            insert_assistant(conn, S, None, "openrouter", &reply(None, vec![]))?; // said nothing, called nothing
+            insert_assistant(conn, S, None, "openrouter", &reply(None, vec![call("c1")]))?;
             insert_tool_result(conn, S, &call("c1"), &Outcome::ok("[]".into()), None)?;
-            insert_assistant(conn, S, "openrouter", &reply(Some("done"), vec![]))
+            insert_assistant(conn, S, None, "openrouter", &reply(Some("done"), vec![]))
         })
         .await
         .unwrap();
@@ -889,9 +893,9 @@ mod tests {
         let db = open().await;
         db.call(|conn| {
             insert_user(conn, S, "q1", None)?; // 1
-            insert_assistant(conn, S, "openrouter", &reply(Some("a1"), vec![]))?; // 2
+            insert_assistant(conn, S, None, "openrouter", &reply(Some("a1"), vec![]))?; // 2
             insert_user(conn, S, "q2", None)?; // 3
-            insert_assistant(conn, S, "openrouter", &reply(Some("a2"), vec![]))?; // 4
+            insert_assistant(conn, S, None, "openrouter", &reply(Some("a2"), vec![]))?; // 4
             assert_eq!(
                 shown(conn)?,
                 (vec![1, 2, 3, 4], vec![(1, vec![1]), (3, vec![3])])
@@ -903,7 +907,7 @@ mod tests {
                 panic!("expected a user entry");
             };
             assert_eq!((id, versions), (5, vec![3, 5]));
-            insert_assistant(conn, S, "openrouter", &reply(Some("a2'"), vec![]))?; // 6
+            insert_assistant(conn, S, None, "openrouter", &reply(Some("a2'"), vec![]))?; // 6
             assert_eq!(
                 shown(conn)?,
                 (vec![1, 2, 5, 6], vec![(1, vec![1]), (5, vec![3, 5])])
@@ -939,7 +943,7 @@ mod tests {
                 [],
             )?;
             insert_user(conn, S, "mine", None)?; // 1
-            insert_assistant(conn, S, "openrouter", &reply(Some("a"), vec![]))?; // 2
+            insert_assistant(conn, S, None, "openrouter", &reply(Some("a"), vec![]))?; // 2
             insert_user(conn, 2, "theirs", None)?; // 3
             assert!(is_user_entry(conn, S, 1)?);
             assert!(!is_user_entry(conn, S, 2)?, "a reply");
@@ -956,9 +960,9 @@ mod tests {
         let db = open().await;
         db.call(|conn| {
             insert_user(conn, S, "go", None)?; // 1
-            insert_assistant(conn, S, "openrouter", &reply(None, vec![call("c")]))?; // 2, dangling
+            insert_assistant(conn, S, None, "openrouter", &reply(None, vec![call("c")]))?; // 2, dangling
             insert_user(conn, S, "go, but differently", Some(1))?; // 3
-            insert_assistant(conn, S, "openrouter", &reply(Some("done"), vec![]))?; // 4
+            insert_assistant(conn, S, None, "openrouter", &reply(Some("done"), vec![]))?; // 4
             assert!(unanswered_calls(conn, S)?.is_empty());
             repair(conn, S)?;
             assert_eq!(shown(conn)?.0, [3, 4], "nothing to repair here");
@@ -989,8 +993,8 @@ mod tests {
         };
         db.call(move |conn| {
             insert_user(conn, S, "how many?", None)?;
-            insert_assistant(conn, S, "ollama", &thought)?;
-            insert_assistant(conn, S, "ollama", &reply(Some("no thoughts"), vec![]))
+            insert_assistant(conn, S, None, "ollama", &thought)?;
+            insert_assistant(conn, S, None, "ollama", &reply(Some("no thoughts"), vec![]))
         })
         .await
         .unwrap();
@@ -1023,12 +1027,12 @@ mod tests {
         );
         db.call(move |conn| {
             insert_user(conn, S, "hi", None)?;
-            insert_assistant(conn, S, "anthropic", &claude)?;
-            insert_assistant(conn, S, "openai", &openai)?;
+            insert_assistant(conn, S, None, "anthropic", &claude)?;
+            insert_assistant(conn, S, None, "openai", &openai)?;
             // Ollama's API returns no native content; anything stored is never sent back.
-            insert_assistant(conn, S, "ollama", &ollama)?;
+            insert_assistant(conn, S, None, "ollama", &ollama)?;
             // A provider a later build dropped.
-            insert_assistant(conn, S, "gone", &ollama)
+            insert_assistant(conn, S, None, "gone", &ollama)
         })
         .await
         .unwrap();
@@ -1072,7 +1076,7 @@ mod tests {
                     None,
                 )?;
                 let answer = "y".repeat(50);
-                insert_assistant(conn, S, "openrouter", &reply(Some(&answer), vec![]))?;
+                insert_assistant(conn, S, None, "openrouter", &reply(Some(&answer), vec![]))?;
             }
             Ok(())
         })
@@ -1093,6 +1097,7 @@ mod tests {
             insert_assistant(
                 conn,
                 S,
+                None,
                 "openrouter",
                 &reply(None, vec![call("a"), call("b"), call("c")]),
             )?;
@@ -1150,6 +1155,7 @@ mod tests {
                 insert_assistant(
                     conn,
                     S,
+                    None,
                     "openrouter",
                     &reply(None, vec![call("a"), call("b"), call("c")]),
                 )?;
@@ -1201,11 +1207,12 @@ mod tests {
         db.call(|conn| {
             assert!(unanswered_calls(conn, S)?.is_empty());
             insert_user(conn, S, "go", None)?;
-            insert_assistant(conn, S, "openrouter", &reply(None, vec![call("old")]))?;
+            insert_assistant(conn, S, None, "openrouter", &reply(None, vec![call("old")]))?;
             insert_tool_result(conn, S, &call("old"), &Outcome::ok("ok".into()), None)?;
             insert_assistant(
                 conn,
                 S,
+                None,
                 "openrouter",
                 &reply(None, vec![call("a"), call("b"), call("c")]),
             )?;
@@ -1234,6 +1241,7 @@ mod tests {
             insert_assistant(
                 conn,
                 S,
+                None,
                 "openrouter",
                 &reply(None, vec![call("a"), call("b")]),
             )?;
@@ -1277,7 +1285,7 @@ mod tests {
         // A finished turn, ending in a notice or an answer: nothing to repair.
         db.call(|conn| {
             insert_user(conn, S, "q", None)?;
-            insert_assistant(conn, S, "openrouter", &reply(Some("a"), vec![]))?;
+            insert_assistant(conn, S, None, "openrouter", &reply(Some("a"), vec![]))?;
             repair(conn, S)?;
             insert_user(conn, S, "q2", None)?;
             insert_notice(conn, S, "stopped")?;
@@ -1309,9 +1317,21 @@ mod tests {
                 [],
             )?;
             insert_user(conn, S, "mine", None)?;
-            insert_assistant(conn, S, "openrouter", &reply(None, vec![call("dangling")]))?;
+            insert_assistant(
+                conn,
+                S,
+                None,
+                "openrouter",
+                &reply(None, vec![call("dangling")]),
+            )?;
             insert_user(conn, 2, "theirs", None)?;
-            insert_assistant(conn, 2, "openrouter", &reply(Some("their answer"), vec![]))
+            insert_assistant(
+                conn,
+                2,
+                None,
+                "openrouter",
+                &reply(Some("their answer"), vec![]),
+            )
         })
         .await
         .unwrap();
@@ -1359,7 +1379,7 @@ mod tests {
                 [],
             )?;
             insert_user(conn, 3, "q", None)?;
-            insert_assistant(conn, 3, "openrouter", &reply(Some("a"), vec![]))?;
+            insert_assistant(conn, 3, None, "openrouter", &reply(Some("a"), vec![]))?;
             insert_user(conn, 4, "unanswered", None)?;
             repair(conn, 3)?;
             assert_eq!(kinds(&entries(conn, 3, None)?), ["user", "assistant"]);

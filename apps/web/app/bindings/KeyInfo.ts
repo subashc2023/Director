@@ -16,7 +16,7 @@ name: string, label: string,
 used_for: string, source: KeySource, 
 /**
  * The last four characters of the key in use. `None` when there is none, it is unreadable,
- * or it is too short to show any of.
+ * it is too short to show any of, or the caller doesn't manage the team (a member of it).
  */
 last4: string | null, 
 /**

@@ -54,6 +54,11 @@ folders: Array<string>,
  */
 machine_id: number | null, 
 /**
+ * The team (`GET /api/orgs`) whose keys pay for its model calls. A chat whose account may no
+ * longer use it makes none until it moves to another team.
+ */
+team_id: number, 
+/**
  * Whether a turn is running in this session.
  */
 running: boolean, 

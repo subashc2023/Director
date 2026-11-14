@@ -22,6 +22,8 @@ use crate::auth::{self, UserId};
 use crate::db::Db;
 use crate::http::ApiError;
 use crate::keys::Keys;
+use crate::money::UsdNanos;
+use crate::openrouter::PeriodSpend;
 use crate::teams;
 
 /// The team a new org starts with, its maker in it.
@@ -193,6 +195,20 @@ pub struct InviteToken {
     pub token: String,
 }
 
+/// What a team paid for: the model calls of chats while they were in it, by when the calls were
+/// made, in UTC.
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct TeamSpend {
+    /// Recorded costs, BYOK charges included: since midnight, since Monday, since the 1st, and
+    /// ever.
+    pub spend: PeriodSpend,
+    /// Every model call it paid for.
+    pub model_calls: u32,
+    /// Those that came with no cost, which `spend` leaves out.
+    pub unpriced_calls: u32,
+}
+
 /// What an invite offers, for whoever holds its link.
 #[derive(Debug, Serialize, TS)]
 #[ts(export)]
@@ -225,6 +241,7 @@ pub fn routes() -> Router<Arc<Orgs>> {
         .route("/orgs/{id}/invites", get(list_invites).post(create_invite))
         .route("/orgs/{id}/invites/{invite}", delete(revoke_invite))
         .route("/teams/{id}", patch(rename_team).delete(delete_team))
+        .route("/teams/{id}/spend", get(team_spend))
         .route(
             "/teams/{id}/members/{user}",
             put(add_team_member).delete(remove_team_member),
@@ -454,6 +471,21 @@ async fn delete_team(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// What the team paid for (`TeamSpend`), for its org's owners and admins; a personal team's
+/// owner sees their own.
+async fn team_spend(
+    State(orgs): State<Arc<Orgs>>,
+    Extension(user): Extension<UserId>,
+    Path(id): Path<i64>,
+) -> Result<Json<TeamSpend>, ApiError> {
+    let spend = in_tx(&orgs.db, move |tx| {
+        require_team(tx, user, id)?.admin()?;
+        Ok(spend_of(tx, id)?)
+    })
+    .await?;
+    Ok(Json(spend))
+}
+
 /// Puts a member of the team's org in it; already in it is fine.
 async fn add_team_member(
     State(orgs): State<Arc<Orgs>>,
@@ -680,17 +712,22 @@ impl Membership {
         }
     }
 
-    /// Refuses unless the caller manages the org (owner or admin), and it isn't personal.
-    fn manage(self) -> Result<Self, ApiError> {
-        let org = self.fixed()?;
-        if org.role.manages() {
-            Ok(org)
+    /// Refuses unless the caller owns or administers the org; a personal one too, whose owner
+    /// they are.
+    fn admin(self) -> Result<Self, ApiError> {
+        if self.role.manages() {
+            Ok(self)
         } else {
             Err(ApiError::new(
                 StatusCode::FORBIDDEN,
                 "only the organization's owners and admins can do that",
             ))
         }
+    }
+
+    /// Refuses unless the caller manages the org (owner or admin), and it isn't personal.
+    fn manage(self) -> Result<Self, ApiError> {
+        self.fixed()?.admin()
     }
 
     /// Refuses unless the caller owns the org, and it isn't personal.
@@ -882,6 +919,58 @@ fn pending_invites(
     Ok(invites)
 }
 
+/// When the current UTC day, week and month began, as SQLite computes them from `'now'`. A week
+/// starts on Monday: six days back, then forward to the first Monday.
+const TODAY: &str = "date('now')";
+const THIS_WEEK: &str = "date('now', '-6 days', 'weekday 1')";
+const THIS_MONTH: &str = "date('now', 'start of month')";
+
+/// What team `team` paid for: its assistant entries (`chat_entries.team_id`), summed by when the
+/// calls were made, in UTC as the stored timestamps are.
+fn spend_of(conn: &Connection, team: i64) -> rusqlite::Result<TeamSpend> {
+    let (today, week, month, ever, calls, unpriced): (i64, i64, i64, i64, i64, i64) = conn
+        .query_row(
+            &format!(
+                "SELECT
+                     COALESCE(SUM(CASE WHEN created_at >= {TODAY} THEN cost_nanos END), 0),
+                     COALESCE(SUM(CASE WHEN created_at >= {THIS_WEEK} THEN cost_nanos END), 0),
+                     COALESCE(SUM(CASE WHEN created_at >= {THIS_MONTH} THEN cost_nanos END), 0),
+                     COALESCE(SUM(cost_nanos), 0),
+                     count(*),
+                     COALESCE(SUM(cost_nanos IS NULL), 0)
+                 FROM chat_entries WHERE team_id = ?1 AND kind = 'assistant'"
+            ),
+            [team],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )?;
+    let usd = |nanos: i64| {
+        UsdNanos::from_nanos(nanos).map_err(|err| {
+            rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Integer, err.into())
+        })
+    };
+    // Call counts past u32 are far beyond any real team; they stop at the maximum.
+    let count = |n: i64| u32::try_from(n).unwrap_or(u32::MAX);
+    Ok(TeamSpend {
+        spend: PeriodSpend {
+            today: usd(today)?,
+            this_week: usd(week)?,
+            this_month: usd(month)?,
+            all_time: usd(ever)?,
+        },
+        model_calls: count(calls),
+        unpriced_calls: count(unpriced),
+    })
+}
+
 /// An unexpired invite, as its token finds it.
 struct FoundInvite {
     id: i64,
@@ -947,4 +1036,34 @@ pub fn join(conn: &Connection, user: UserId, token: &str) -> Result<Org, ApiErro
         "invite accepted"
     );
     Ok(detail(conn, &require(conn, user, invite.org)?)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The period starts, with `'now'` replaced by fixed days: a Sunday, a Monday, a Saturday, a
+    /// Sunday whose week began the month before, and a leap day.
+    #[test]
+    fn a_period_starts_at_midnight_on_the_day_monday_and_the_first() {
+        let conn = Connection::open_in_memory().unwrap();
+        let start = |expression: &str, day: &str| -> String {
+            let sql = format!(
+                "SELECT {}",
+                expression.replace("'now'", &format!("'{day}'"))
+            );
+            conn.query_row(&sql, [], |row| row.get(0)).unwrap()
+        };
+        for (day, week, month) in [
+            ("2026-11-15", "2026-11-09", "2026-11-01"),
+            ("2026-11-09", "2026-11-09", "2026-11-01"),
+            ("2026-11-14", "2026-11-09", "2026-11-01"),
+            ("2026-03-01", "2026-02-23", "2026-03-01"),
+            ("2024-02-29", "2024-02-26", "2024-02-01"),
+        ] {
+            assert_eq!(start(TODAY, day), day);
+            assert_eq!(start(THIS_WEEK, day), week, "{day}");
+            assert_eq!(start(THIS_MONTH, day), month, "{day}");
+        }
+    }
 }

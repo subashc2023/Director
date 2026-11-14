@@ -396,6 +396,23 @@ impl Chat {
         }
     }
 
+    /// The team a session of `user`'s runs in: `id`, when they may use it (`teams::usable`), else
+    /// `Invalid`; `None`: their personal team.
+    async fn team(&self, user: UserId, id: Option<i64>) -> Result<Team, SessionError> {
+        let found = self
+            .db
+            .call(move |conn| match id {
+                Some(id) => teams::usable(conn, user, id),
+                None => teams::personal(conn, user),
+            })
+            .await?;
+        found.ok_or_else(|| match id {
+            Some(id) => SessionError::Invalid(format!("no team {id}")),
+            // Every account has a personal team (`teams::ensure_personal`).
+            None => SessionError::Db(rusqlite::Error::QueryReturnedNoRows),
+        })
+    }
+
     /// `user`'s machine `id` (`None`: this computer); `Invalid` when it isn't theirs.
     async fn machine(
         &self,
@@ -497,12 +514,11 @@ impl Chat {
         Ok(SessionState { session, entries })
     }
 
-    /// Creates a session in `team` (the caller's) from its first message and starts that
-    /// message's turn.
+    /// Creates `user`'s session, in the team it names or their personal team, from its first
+    /// message and starts that message's turn.
     pub async fn create(
         &self,
         user: UserId,
-        team: Team,
         input: NewSession,
     ) -> Result<NewSessionReply, SessionError> {
         check_text(&input.text)?;
@@ -538,6 +554,7 @@ impl Chat {
         if let Some(tokens) = input.max_output_tokens {
             sessions::check_max_output_tokens(tokens).map_err(SessionError::Invalid)?;
         }
+        let team = self.team(user, input.team_id).await?;
         self.inference
             .ready(team, provider)
             .map_err(SessionError::NotConfigured)?;
@@ -567,6 +584,12 @@ impl Chat {
                         "machine {id} was removed"
                     ))));
                 }
+                if teams::usable(&tx, user, team.id)?.is_none() {
+                    return Ok(Err(SessionError::Invalid(format!(
+                        "you left team {} meanwhile",
+                        team.id
+                    ))));
+                }
                 let owner = sessions::Owner { user, team };
                 let mut session =
                     sessions::create(&tx, owner, &title, &model, &tools, provider.id, options)?;
@@ -592,8 +615,8 @@ impl Chat {
         Ok(NewSessionReply { session, entry })
     }
 
-    /// Changes the session's provider, model, thinking level, reply limit, folders and/or tool
-    /// settings; applies from its next model call. A new provider or model is checked against the other as
+    /// Changes the session's provider, model, thinking level, reply limit, folders, team and/or
+    /// tool settings; applies from its next model call. A new provider or model is checked against the other as
     /// they will be after the change: an OpenRouter session can't take `claude-haiku-5-5`, nor
     /// move to OpenRouter while it keeps that model.
     pub async fn update(
@@ -615,6 +638,7 @@ impl Chat {
         let provider = update.provider;
         let effort = update.effort;
         let max_output_tokens = update.max_output_tokens;
+        let team_id = update.team_id;
         if let Some(provider) = &provider {
             providers::check_provider(provider).map_err(SessionError::Invalid)?;
         }
@@ -670,6 +694,11 @@ impl Chat {
                 {
                     return Ok(Err(format!("machine {machine_id} was removed")));
                 }
+                if let Some(team) = team_id
+                    && teams::usable(&tx, user, team)?.is_none()
+                {
+                    return Ok(Err(format!("no team {team}")));
+                }
                 let changes = sessions::Changes {
                     model: model.as_deref(),
                     hidden_toolsets: hidden_toolsets.as_deref(),
@@ -683,6 +712,7 @@ impl Chat {
                             machine_id: *machine_id,
                             paths,
                         }),
+                    team_id,
                 };
                 let session = sessions::update(&tx, user, id, &changes)?;
                 tx.commit()?;
@@ -1219,7 +1249,9 @@ async fn drive_turn(
         }
         let stored = reply.clone();
         let entry = db
-            .call(move |conn| chat_store::insert_assistant(conn, session, provider.id, &stored))
+            .call(move |conn| {
+                chat_store::insert_assistant(conn, session, Some(team.id), provider.id, &stored)
+            })
             .await?;
         live.send_modify(|live| live.entry = Some(entry));
 
@@ -1589,13 +1621,9 @@ async fn list(
 async fn create(
     State(chat): State<Arc<Chat>>,
     Extension(user): Extension<UserId>,
-    team: Team,
     Json(input): Json<NewSession>,
 ) -> Result<(StatusCode, Json<NewSessionReply>), SessionError> {
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(chat.create(user, team, input).await?),
-    ))
+    Ok((StatusCode::ACCEPTED, Json(chat.create(user, input).await?)))
 }
 
 #[derive(Deserialize)]
@@ -2068,6 +2096,18 @@ mod tests {
         assert_eq!(model, "vendor/model-answered");
         assert_eq!(cost.map(UsdNanos::nanos), Some(12_500));
         assert_eq!((*prompt_tokens, *completion_tokens), (Some(100), Some(20)));
+        // Its spend counts toward the team whose key paid: the session's.
+        let paid_by: Option<i64> =
+            h.db.call(|conn| {
+                conn.query_row(
+                    "SELECT team_id FROM chat_entries WHERE kind = 'assistant'",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(paid_by, Some(team_of(&h.db, h.user).id));
 
         let messages = h.request_messages(0);
         assert_eq!(messages[0]["role"], "system");
@@ -2673,7 +2713,7 @@ mod tests {
         let h = harness(vec![text_reply("recovered")]).await;
         h.db.call(|conn| {
             chat_store::insert_user(conn, SESSION, "old", None)?;
-            chat_store::insert_assistant(conn, SESSION, "openrouter", &dangling_call())
+            chat_store::insert_assistant(conn, SESSION, None, "openrouter", &dangling_call())
         })
         .await
         .unwrap();
@@ -2735,7 +2775,7 @@ mod tests {
         let other = h.new_session("vendor/model").await;
         h.db.call(|conn| {
             chat_store::insert_user(conn, SESSION, "alpha, interrupted", None)?;
-            chat_store::insert_assistant(conn, SESSION, "openrouter", &dangling_call())
+            chat_store::insert_assistant(conn, SESSION, None, "openrouter", &dangling_call())
         })
         .await
         .unwrap();

@@ -253,7 +253,7 @@ pub struct KeyInfo {
     pub used_for: String,
     pub source: KeySource,
     /// The last four characters of the key in use. `None` when there is none, it is unreadable,
-    /// or it is too short to show any of.
+    /// it is too short to show any of, or the caller doesn't manage the team (a member of it).
     pub last4: Option<String>,
     /// The environment also sets this slot (a saved key takes precedence over it).
     pub in_environment: bool,
@@ -329,10 +329,10 @@ pub fn check_key(raw: &str) -> Result<&str, String> {
 // Routes
 // ---------------------------------------------------------------------------------------------
 
-/// The `/providers/*` routes, each about the caller's team: its keys, and the models they reach.
-///
-/// Any signed-in account may manage its team's keys. Today each account's team is its own; once
-/// teams have several members, `save` and `remove` need an admin check.
+/// The `/providers/*` routes, each about the team the request works in (`?team=`, else the
+/// caller's personal team): its keys, and the models they reach. Anyone who may use the team sees
+/// where each key comes from; only its org's owners and admins (`Team::managed`) save or remove
+/// one, or see its last four characters.
 pub fn routes() -> Router<Arc<Inference>> {
     Router::new()
         .route("/providers", get(list))
@@ -347,7 +347,8 @@ fn key_info(def: &KeyDef, keys: &crate::keys::Keys, team: Team) -> KeyInfo {
         label: def.label.to_owned(),
         used_for: def.used_for.to_owned(),
         source: state.source,
-        last4: state.last4,
+        // Members use a team's keys without seeing any of them.
+        last4: state.last4.filter(|_| team.manages),
         in_environment: state.in_environment,
     }
 }
@@ -410,6 +411,7 @@ async fn save(
     Path(name): Path<String>,
     Json(input): Json<SaveKey>,
 ) -> Result<Json<KeyInfo>, ApiError> {
+    let team = team.managed()?;
     let (_, def) = find_key(&name).ok_or_else(unknown_key)?;
     let key = check_key(&input.key).map_err(ApiError::bad_request)?;
     inference.keys().save(team, def.name, key).await?;
@@ -421,6 +423,7 @@ async fn remove(
     team: Team,
     Path(name): Path<String>,
 ) -> Result<Json<KeyInfo>, ApiError> {
+    let team = team.managed()?;
     let (_, def) = find_key(&name).ok_or_else(unknown_key)?;
     inference.keys().remove(team, def.name).await?;
     Ok(Json(key_info(def, inference.keys(), team)))

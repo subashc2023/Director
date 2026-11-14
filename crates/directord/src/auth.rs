@@ -152,7 +152,9 @@ pub struct Auth {
 /// What `Auth::identify` found for a request's cookie.
 pub struct Identified {
     pub login: LoginRef,
-    /// The account's team (`teams::personal`); `None` only in a damaged database.
+    /// The team the request asked for, if the account may use it (`teams::usable`); without one
+    /// asked for, the account's personal team (`teams::personal`), `None` only in a damaged
+    /// database.
     pub team: Option<Team>,
     /// Set when this request extended the login: the cookie should be re-issued with a fresh
     /// `Max-Age`, or the browser would drop it 30 days after sign-in however often it is used.
@@ -169,10 +171,14 @@ impl Auth {
         }
     }
 
-    /// The login the request's cookie names, if it is valid and unexpired, and its account's
-    /// team. Extends the login (`last_seen_at`, `expires_at`) when it was last extended over an
-    /// hour ago.
-    pub async fn identify(&self, headers: &HeaderMap) -> Result<Option<Identified>, ApiError> {
+    /// The login the request's cookie names, if it is valid and unexpired, and the team it works
+    /// in: `team`, the one it asked for, or the account's personal team. Extends the login
+    /// (`last_seen_at`, `expires_at`) when it was last extended over an hour ago.
+    pub async fn identify(
+        &self,
+        headers: &HeaderMap,
+        team: Option<i64>,
+    ) -> Result<Option<Identified>, ApiError> {
         let Some(token) = cookie_token(headers) else {
             return Ok(None);
         };
@@ -202,7 +208,10 @@ impl Auth {
                         [id],
                     )?;
                 }
-                let team = teams::personal(conn, UserId(user_id))?;
+                let team = match team {
+                    Some(team) => teams::usable(conn, UserId(user_id), team)?,
+                    None => teams::personal(conn, UserId(user_id))?,
+                };
                 Ok(Some((LoginRef { id, user_id }, team, stale)))
             })
             .await?;

@@ -440,6 +440,15 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (invite_id, team_id)
     ) STRICT;
     CREATE INDEX invite_teams_by_team ON invite_teams(team_id);",
+    // 22: the team that paid for an assistant entry's model call (`chat_store::insert_assistant`),
+    // so a chat that moves to another team leaves what it spent with the team that paid; a
+    // team's spend sums its entries (`orgs`). Earlier calls go to their chat's team: until now a
+    // chat never changed teams. NULL for other entries, and once the team is deleted.
+    "ALTER TABLE chat_entries ADD COLUMN team_id INTEGER REFERENCES teams(id) ON DELETE SET NULL;
+    UPDATE chat_entries SET team_id = (
+        SELECT s.team_id FROM chat_sessions s WHERE s.id = chat_entries.session_id)
+    WHERE kind = 'assistant';
+    CREATE INDEX chat_entries_by_team ON chat_entries(team_id);",
 ];
 
 /// The schema version this build writes: the number of migrations.
@@ -1279,6 +1288,42 @@ mod tests {
         }
         conn.pragma_update(None, "user_version", 19).unwrap();
         conn.execute_batch(inserts).unwrap();
+    }
+
+    #[test]
+    fn migration_22_charges_each_earlier_call_to_its_chats_team() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("director.db");
+        version_19_database(
+            &path,
+            "INSERT INTO users (id, email, name, password_hash) VALUES (1, 'a@x', 'A', 'x');
+             INSERT INTO chat_sessions (id, user_id, title, model) VALUES
+                 (1, 1, 'ann', 'a/b'), (2, NULL, 'before accounts', 'a/b');
+             INSERT INTO chat_entries (session_id, kind, text, model, tool_calls, cost_nanos) VALUES
+                 (1, 'user', 'hi', NULL, NULL, NULL),
+                 (1, 'assistant', NULL, 'a/b', '[]', 5),
+                 (2, 'assistant', NULL, 'a/b', '[]', 7);",
+        );
+
+        let db = Db::open(&path).unwrap();
+
+        // The account's chat is in its personal team, which paid for its call; a user message
+        // costs nothing, and the chat no account owns has no team yet.
+        assert_eq!(
+            query::<String>(
+                &db,
+                "SELECT e.kind || '|' || ifnull(e.team_id = s.team_id, 'none')
+                 FROM chat_entries e JOIN chat_sessions s ON s.id = e.session_id ORDER BY e.id"
+            ),
+            ["user|none", "assistant|1", "assistant|none"]
+        );
+        assert_eq!(
+            query::<i64>(
+                &db,
+                "SELECT count(*) FROM chat_entries WHERE team_id IS NOT NULL"
+            ),
+            [1]
+        );
     }
 
     #[test]

@@ -39,4 +39,9 @@ folders?: Array<string>,
  * Left out: unchanged. Moves the session's folders to one of the caller's machines, or with
  * `null` to this computer; without `folders` in the same update, the session then has none.
  */
-machine_id?: number | null, };
+machine_id?: number | null, 
+/**
+ * Left out: unchanged. Moves the session to another team the caller may use, whose keys pay
+ * from its next model call; what it spent so far stays with the team that paid.
+ */
+team_id?: number, };

@@ -58,6 +58,9 @@ pub struct Session {
     /// The machine (`GET /api/machines`) its folders are on; `null`: this computer, the
     /// daemon's own disk.
     pub machine_id: Option<i64>,
+    /// The team (`GET /api/orgs`) whose keys pay for its model calls. A chat whose account may no
+    /// longer use it makes none until it moves to another team.
+    pub team_id: i64,
     /// Whether a turn is running in this session.
     pub running: bool,
     /// UTC, RFC 3339 with milliseconds, like every timestamp in the API.
@@ -100,6 +103,9 @@ pub struct NewSession {
     /// The machine `folders` are on, one of the caller's; `null` or left out: this computer.
     #[ts(optional = nullable)]
     pub machine_id: Option<i64>,
+    /// The team whose keys pay, one the caller may use; `null` or left out: their personal team.
+    #[ts(optional = nullable)]
+    pub team_id: Option<i64>,
 }
 
 /// What a new session starts with when `NewSession` leaves a field out.
@@ -156,6 +162,10 @@ pub struct SessionUpdate {
     #[serde(default, with = "present")]
     #[ts(optional, as = "Option<Option<i64>>")]
     pub machine_id: Option<Option<i64>>,
+    /// Left out: unchanged. Moves the session to another team the caller may use, whose keys pay
+    /// from its next model call; what it spent so far stays with the team that paid.
+    #[ts(optional)]
+    pub team_id: Option<i64>,
 }
 
 /// A field whose `null` isn't the same as leaving it out: `Some(None)` for `null`, `None` (by
@@ -260,8 +270,8 @@ pub struct Settings {
 }
 
 const COLUMNS: &str = "id, title, model, hidden_toolsets, tool_policies, awaiting_call_id, \
-                       provider, effort, max_output_tokens, folders, machine_id, created_at, \
-                       updated_at";
+                       provider, effort, max_output_tokens, folders, machine_id, team_id, \
+                       created_at, updated_at";
 
 fn session_from_row(row: &rusqlite::Row) -> rusqlite::Result<Session> {
     let tools = tool_settings_from_row(row)?;
@@ -277,6 +287,7 @@ fn session_from_row(row: &rusqlite::Row) -> rusqlite::Result<Session> {
         max_output_tokens: row.get("max_output_tokens")?,
         folders: folders_from_row(row)?,
         machine_id: row.get("machine_id")?,
+        team_id: row.get("team_id")?,
         running: false,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
@@ -452,6 +463,8 @@ pub struct Changes<'a> {
     pub max_output_tokens: Option<Option<u32>>,
     /// Replaces the stored folders and the machine they are on, together.
     pub folders: Option<Folders<'a>>,
+    /// A team the session's account may use (`teams::usable`).
+    pub team_id: Option<i64>,
 }
 
 /// A session's folders and the machine they are on, stored together: the machine checked them
@@ -483,6 +496,7 @@ pub fn update(
                  max_output_tokens = CASE WHEN ?9 THEN ?10 ELSE max_output_tokens END,
                  folders = COALESCE(?11, folders),
                  machine_id = CASE WHEN ?11 IS NULL THEN machine_id ELSE ?12 END,
+                 team_id = COALESCE(?13, team_id),
                  updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
              WHERE id = ?1 AND user_id = ?2 RETURNING {COLUMNS}"
         ),
@@ -498,7 +512,8 @@ pub fn update(
             changes.max_output_tokens.is_some(),
             changes.max_output_tokens.flatten(),
             changes.folders.map(|folders| list_json(folders.paths)),
-            changes.folders.and_then(|folders| folders.machine_id)
+            changes.folders.and_then(|folders| folders.machine_id),
+            changes.team_id
         ],
         session_from_row,
     )
@@ -591,24 +606,20 @@ pub fn settings(conn: &Connection, id: i64) -> rusqlite::Result<Settings> {
     })
 }
 
-/// The team session `id` runs in, while its account is in it; `None` once the account has left
-/// it, or for a session no account owns.
+/// The team session `id` runs in, while its account may use it (`teams::usable`); `None` once
+/// the account has left it, or for a session no account owns.
 pub fn team(conn: &Connection, id: i64) -> rusqlite::Result<Option<Team>> {
-    conn.query_row(
-        "SELECT t.id, o.operator FROM chat_sessions s
-         JOIN team_members tm ON tm.team_id = s.team_id AND tm.user_id = s.user_id
-         JOIN teams t ON t.id = s.team_id
-         JOIN orgs o ON o.id = t.org_id
-         WHERE s.id = ?1",
-        [id],
-        |row| {
-            Ok(Team {
-                id: row.get(0)?,
-                deployment_keys: row.get(1)?,
-            })
-        },
-    )
-    .optional()
+    let owner: Option<(Option<i64>, Option<i64>)> = conn
+        .query_row(
+            "SELECT user_id, team_id FROM chat_sessions WHERE id = ?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    match owner {
+        Some((Some(user), Some(team))) => teams::usable(conn, UserId(user), team),
+        _ => Ok(None),
+    }
 }
 
 /// Tokens in `chars` characters, as an estimate: four characters a token, rounded up.
@@ -1219,9 +1230,39 @@ pub mod tests {
             let bob_settings = settings(conn, bobs)?;
             assert_eq!(bob_settings.team, Some(owner(conn, bob).team));
             assert!(!bob_settings.this_computer);
-            // Out of the team, the session has none to pay for its calls.
-            conn.execute("DELETE FROM team_members WHERE user_id = ?1", [bob.0])?;
-            assert_eq!(settings(conn, bobs)?.team, None);
+            // In an org Ann owns and Bob is a member of: out of its team, Bob's session has none
+            // to pay for its calls, while Ann, its owner, may use every team of it.
+            let org: i64 = conn.query_row(
+                "INSERT INTO orgs (name) VALUES ('Acme') RETURNING id",
+                [],
+                |r| r.get(0),
+            )?;
+            let acme: i64 = conn.query_row(
+                "INSERT INTO teams (org_id, name) VALUES (?1, 'Everyone') RETURNING id",
+                [org],
+                |r| r.get(0),
+            )?;
+            conn.execute(
+                "INSERT INTO org_members (org_id, user_id, role)
+                 VALUES (?1, ?2, 'owner'), (?1, ?3, 'member')",
+                params![org, ann.0, bob.0],
+            )?;
+            conn.execute(
+                "INSERT INTO team_members (team_id, user_id) VALUES (?1, ?2)",
+                params![acme, bob.0],
+            )?;
+            let in_acme = |user| -> rusqlite::Result<Owner> {
+                Ok(Owner {
+                    user,
+                    team: teams::usable(conn, user, acme)?.expect("may use it"),
+                })
+            };
+            let bobs_in_acme = new(in_acme(bob)?)?;
+            let anns_in_acme = new(in_acme(ann)?)?;
+            conn.execute("DELETE FROM team_members WHERE team_id = ?1", [acme])?;
+            assert_eq!(settings(conn, bobs_in_acme)?.team, None);
+            let anns_team = settings(conn, anns_in_acme)?.team.unwrap();
+            assert_eq!((anns_team.id, anns_team.manages), (acme, true));
             // An account's session can't be without a team.
             assert!(
                 conn.execute(

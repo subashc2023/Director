@@ -38,4 +38,8 @@ folders?: Array<string>,
 /**
  * The machine `folders` are on, one of the caller's; `null` or left out: this computer.
  */
-machine_id?: number | null, };
+machine_id?: number | null, 
+/**
+ * The team whose keys pay, one the caller may use; `null` or left out: their personal team.
+ */
+team_id?: number | null, };

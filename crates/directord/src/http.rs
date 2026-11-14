@@ -4,7 +4,7 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
-use axum::extract::{Request, State};
+use axum::extract::{Query, Request, State};
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -12,7 +12,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
@@ -233,16 +233,30 @@ fn is_public(method: &Method, path: &str) -> bool {
     }
 }
 
+/// The query parameter that picks the team a request works in.
+#[derive(Deserialize)]
+struct TeamQuery {
+    team: Option<i64>,
+}
+
 /// Finds who an `/api` request is from and puts it in the request's extensions: `Caller` for
-/// every `/api` request, and `UserId` and its `Team` when there is a valid login. Without one,
-/// only the `is_public` requests go on; the rest get 401. Static UI paths are public.
+/// every `/api` request, and `UserId` and its `Team` when there is a valid login. The team is the
+/// one `?team=<id>` names, which must be one the account may use (else 404), or the account's
+/// personal team. Without a login, only the `is_public` requests go on; the rest get 401. Static
+/// UI paths are public.
 async fn authenticate(State(auth): State<Arc<Auth>>, mut req: Request, next: Next) -> Response {
     let path = req.uri().path();
     if !is_api_path(path) {
         return next.run(req).await;
     }
     let public = is_public(req.method(), path);
-    let identified = match auth.identify(req.headers()).await {
+    let asked = match Query::<TeamQuery>::try_from_uri(req.uri()) {
+        Ok(Query(query)) => query.team,
+        Err(_) => {
+            return ApiError::bad_request("team must be a team's id").into_response();
+        }
+    };
+    let identified = match auth.identify(req.headers(), asked).await {
         Ok(identified) => identified,
         Err(err) => return err.into_response(),
     };
@@ -250,9 +264,15 @@ async fn authenticate(State(auth): State<Arc<Auth>>, mut req: Request, next: Nex
     match login {
         Some(login) => {
             req.extensions_mut().insert(UserId(login.user_id));
-            // A route that needs it and finds none answers 500 (`teams::Team`).
-            if let Some(team) = identified.as_ref().and_then(|found| found.team) {
-                req.extensions_mut().insert(team);
+            match (identified.as_ref().and_then(|found| found.team), asked) {
+                (Some(team), _) => {
+                    req.extensions_mut().insert(team);
+                }
+                (None, Some(_)) => {
+                    return ApiError::new(StatusCode::NOT_FOUND, "no such team").into_response();
+                }
+                // A route that needs it and finds none answers 500 (`teams::Team`).
+                (None, None) => {}
             }
         }
         None if !public => {
@@ -2611,6 +2631,204 @@ mod tests {
         }
     }
 
+    /// Bob is a member of Acme, in its team Everyone but not Backend; Ada owns it.
+    #[tokio::test]
+    async fn a_member_chats_in_a_team_it_may_use_and_never_sees_or_changes_its_keys() {
+        let app = api_only();
+        let ada = sign_up_as(&app, EMAIL).await;
+        let (_, [everyone, backend], token) = acme_with_invite(&app, &ada, "member").await;
+        let (_, user, bob) = sign_up_invited(&app, "bob@example.com", &token).await;
+        let bob_id = user["id"].as_i64().unwrap();
+        let (status, _) = as_account(
+            &app,
+            &bob,
+            Method::DELETE,
+            &format!("/api/teams/{backend}/members/{bob_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (_, orgs) = as_account(&app, &bob, Method::GET, "/api/orgs", None).await;
+        let bobs_own = orgs[0]["teams"][0]["id"].as_i64().unwrap();
+
+        // Only the org's owners and admins save or remove a team's keys.
+        let key = |team: i64| format!("/api/providers/keys/OPENROUTER_API_KEY?team={team}");
+        let save = json!({ "key": "sk-or-team-key-1234" });
+        let (status, _) =
+            as_account(&app, &bob, Method::PUT, &key(everyone), Some(save.clone())).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = as_account(&app, &ada, Method::PUT, &key(everyone), Some(save)).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = as_account(&app, &bob, Method::DELETE, &key(everyone), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        // A member sees that the team has one, but none of it; Ada, its last four characters.
+        let openrouter_key = |listing: &Value| listing[0]["keys"][0].clone();
+        let providers = format!("/api/providers?team={everyone}");
+        let (_, listing) = as_account(&app, &bob, Method::GET, &providers, None).await;
+        assert!(!listing.to_string().contains("1234"), "{listing}");
+        assert_eq!(openrouter_key(&listing)["source"], "saved", "{listing}");
+        let (_, listing) = as_account(&app, &ada, Method::GET, &providers, None).await;
+        assert_eq!(openrouter_key(&listing)["last4"], "1234");
+        // The team's OpenRouter account is for its managers to read (with the key, the address
+        // nothing listens on fails it).
+        let status_of_key = format!("/api/openrouter/key?team={everyone}");
+        let (status, _) = as_account(&app, &bob, Method::GET, &status_of_key, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = as_account(&app, &ada, Method::GET, &status_of_key, None).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        // A team the member left, or never could use, is no team to work in.
+        for uri in [
+            format!("/api/providers?team={backend}"),
+            "/api/providers?team=1".to_owned(),
+            "/api/providers?team=999".to_owned(),
+        ] {
+            let (status, _) = as_account(&app, &bob, Method::GET, &uri, None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+        }
+        let (status, _) = as_account(&app, &bob, Method::GET, "/api/providers?team=x", None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // Its owner may use a team without being in it.
+        let (status, _) = as_account(
+            &app,
+            &ada,
+            Method::GET,
+            &format!("/api/providers?team={backend}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // A chat runs in a team its account may use: the one it names, else its personal team,
+        // which has no key here.
+        let chat = |team: Option<i64>| json!({ "text": "hi", "hidden_toolsets": [], "tool_policies": {}, "team_id": team });
+        let (status, reply) = as_account(
+            &app,
+            &bob,
+            Method::POST,
+            "/api/sessions",
+            Some(chat(Some(everyone))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+        assert_eq!(reply["session"]["team_id"], everyone);
+        let session = reply["session"]["id"].as_i64().unwrap();
+        let (status, reply) =
+            as_account(&app, &bob, Method::POST, "/api/sessions", Some(chat(None))).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reply}");
+        for team in [backend, 1] {
+            let (status, reply) = as_account(
+                &app,
+                &bob,
+                Method::POST,
+                "/api/sessions",
+                Some(chat(Some(team))),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+            let (status, reply) = as_account(
+                &app,
+                &bob,
+                Method::PATCH,
+                &format!("/api/sessions/{session}"),
+                Some(json!({ "team_id": team })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+        }
+        // It can move to another of them.
+        let (status, reply) = as_account(
+            &app,
+            &bob,
+            Method::PATCH,
+            &format!("/api/sessions/{session}"),
+            Some(json!({ "team_id": bobs_own })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(reply["team_id"], bobs_own);
+    }
+
+    #[tokio::test]
+    async fn a_teams_spend_is_the_calls_it_paid_for_and_only_its_managers_see_it() {
+        let state = test_state();
+        let db = state.db.clone();
+        let app = router(state, None).unwrap();
+        let ada = sign_up_as(&app, EMAIL).await;
+        let (_, [everyone, backend], token) = acme_with_invite(&app, &ada, "member").await;
+        let (_, user, bob) = sign_up_invited(&app, "bob@example.com", &token).await;
+        let bob_id = user["id"].as_i64().unwrap();
+        // Bob's chat in Everyone made calls now, just before midnight, and long ago, one of them
+        // unpriced; then it moved to Backend, which paid for one more. A user message costs
+        // nothing.
+        db.call(move |conn| {
+            let session: i64 = conn.query_row(
+                "INSERT INTO chat_sessions (user_id, team_id, title, model)
+                 VALUES (?1, ?2, 't', 'a/b') RETURNING id",
+                rusqlite::params![bob_id, everyone],
+                |r| r.get(0),
+            )?;
+            for (team, cost, at) in [
+                (everyone, Some(1), "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')"),
+                (
+                    everyone,
+                    Some(10),
+                    "strftime('%Y-%m-%dT%H:%M:%fZ', date('now'), '-1 second')",
+                ),
+                (everyone, Some(100), "'2000-01-01T00:00:00.000Z'"),
+                (everyone, None, "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')"),
+                (backend, Some(1000), "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')"),
+            ] {
+                conn.execute(
+                    &format!(
+                        "INSERT INTO chat_entries (session_id, kind, model, tool_calls,
+                                                   cost_nanos, team_id, created_at)
+                         VALUES (?1, 'assistant', 'a/b', '[]', ?2, ?3, {at})"
+                    ),
+                    rusqlite::params![session, cost, team],
+                )?;
+            }
+            conn.execute(
+                "INSERT INTO chat_entries (session_id, kind, text) VALUES (?1, 'user', 'hi')",
+                [session],
+            )?;
+            conn.execute(
+                "UPDATE chat_sessions SET team_id = ?2 WHERE id = ?1",
+                rusqlite::params![session, backend],
+            )
+        })
+        .await
+        .unwrap();
+
+        let spend = |team: i64| format!("/api/teams/{team}/spend");
+        let (status, reply) = as_account(&app, &ada, Method::GET, &spend(everyone), None).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        let periods = &reply["spend"];
+        assert_eq!(
+            (&periods["today"], &periods["all_time"]),
+            (&json!(1), &json!(111))
+        );
+        // Yesterday's call counts this week and month unless one began today.
+        for period in ["this_week", "this_month"] {
+            assert!([json!(1), json!(11)].contains(&periods[period]), "{reply}");
+        }
+        assert_eq!(
+            (&reply["model_calls"], &reply["unpriced_calls"]),
+            (&json!(4), &json!(1))
+        );
+        let (_, reply) = as_account(&app, &ada, Method::GET, &spend(backend), None).await;
+        assert_eq!(reply["spend"]["all_time"], 1000);
+        // A member doesn't see it, and an account outside the org can't tell the team exists;
+        // everyone sees their personal team's.
+        let (status, _) = as_account(&app, &bob, Method::GET, &spend(everyone), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (_, orgs) = as_account(&app, &bob, Method::GET, "/api/orgs", None).await;
+        let bobs_own = orgs[0]["teams"][0]["id"].as_i64().unwrap();
+        let (status, reply) = as_account(&app, &bob, Method::GET, &spend(bobs_own), None).await;
+        assert_eq!((status, &reply["model_calls"]), (StatusCode::OK, &json!(0)));
+        let (status, _) = as_account(&app, &ada, Method::GET, &spend(bobs_own), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
     #[tokio::test]
     async fn deleting_a_team_moves_its_chats_home_and_takes_its_keys_and_projects() {
         let state = test_state();
@@ -2624,6 +2842,7 @@ mod tests {
         let team = |id| crate::teams::Team {
             id,
             deployment_keys: false,
+            manages: false,
         };
         // Bob's chats in both teams, and a project and a saved key in each.
         let chats = db

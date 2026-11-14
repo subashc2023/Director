@@ -1178,32 +1178,35 @@ pub fn routes() -> Router<Arc<OpenRouter>> {
         )
 }
 
+// The Usage page's sections read the OpenRouter account behind the team's keys: its spend,
+// balance and limits are for the team's org's owners and admins (`Team::managed`).
+
 async fn key(
     State(openrouter): State<Arc<OpenRouter>>,
     team: Team,
 ) -> Result<Json<KeyStatus>, ApiError> {
-    Ok(Json(openrouter.key_status(team).await?))
+    Ok(Json(openrouter.key_status(team.managed()?).await?))
 }
 
 async fn balance(
     State(openrouter): State<Arc<OpenRouter>>,
     team: Team,
 ) -> Result<Json<Balance>, ApiError> {
-    Ok(Json(openrouter.balance(team).await?))
+    Ok(Json(openrouter.balance(team.managed()?).await?))
 }
 
 async fn activity(
     State(openrouter): State<Arc<OpenRouter>>,
     team: Team,
 ) -> Result<Json<ActivitySummary>, ApiError> {
-    Ok(Json(openrouter.activity(team).await?))
+    Ok(Json(openrouter.activity(team.managed()?).await?))
 }
 
 async fn byok(
     State(openrouter): State<Arc<OpenRouter>>,
     team: Team,
 ) -> Result<Json<ByokKeys>, ApiError> {
-    Ok(Json(openrouter.byok_keys(team).await?))
+    Ok(Json(openrouter.byok_keys(team.managed()?).await?))
 }
 
 async fn models(State(openrouter): State<Arc<OpenRouter>>) -> Result<Json<ModelCatalog>, ApiError> {

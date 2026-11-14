@@ -1,13 +1,16 @@
 //! Organizations and teams. Every account has a personal org with one team, "Personal", made in
 //! its sign-up transaction; saved keys, projects and chats belong to a team (migration 20). A
 //! route finds the caller's team with the `Team` extractor, which `http::authenticate` fills in
-//! from the login; a chat uses its own team (`sessions::team`).
+//! from the login and the request's `?team=`; a chat uses its own team (`sessions::team`).
+//! `orgs` changes who is in what.
 //!
 //! The first account's personal org is the operator's (`orgs.operator`): its teams use the
 //! deployment's own keys (the environment and `.env`), and only that account may use "This
 //! computer".
 //!
-//! Every query here that finds a team for an account requires the account to be in it.
+//! An account may use a team it is in, and every team of an org it owns or administers (it could
+//! add itself to any of them anyway). Every query here that finds a team for an account holds it
+//! to that rule.
 
 use axum::extract::FromRequestParts;
 use axum::http::StatusCode;
@@ -20,16 +23,34 @@ use crate::http::ApiError;
 /// The name of a personal org and of its team.
 const PERSONAL: &str = "Personal";
 
-/// A team whose keys pay for a call, as found for an account that is in it.
+/// A team whose keys pay for a call, as found for an account that may use it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Team {
     pub id: i64,
     /// Whether a key slot it has nothing saved in uses the deployment's own key: only the
     /// operator's teams do.
     pub deployment_keys: bool,
+    /// Whether that account owns or administers the team's org, so may change the team's keys
+    /// and see what it spends (`managed`).
+    pub manages: bool,
 }
 
-/// The team a signed-in caller works in: their personal team (`personal`).
+impl Team {
+    /// This team, if the account it was found for manages it; else 403.
+    pub fn managed(self) -> Result<Self, ApiError> {
+        if self.manages {
+            Ok(self)
+        } else {
+            Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "only the owners and admins of this team's organization can do that",
+            ))
+        }
+    }
+}
+
+/// The team a signed-in caller asked for with `?team=<id>`, else their personal team
+/// (`personal`). `http::authenticate` has already answered 404 for a team they may not use.
 impl<S: Send + Sync> FromRequestParts<S> for Team {
     type Rejection = ApiError;
 
@@ -47,7 +68,24 @@ fn team_from_row(row: &Row) -> rusqlite::Result<Team> {
     Ok(Team {
         id: row.get(0)?,
         deployment_keys: row.get(1)?,
+        manages: row.get(2)?,
     })
+}
+
+/// Team `team`, if `user` may use it: they are in it, or own or administer its org.
+pub fn usable(conn: &Connection, user: UserId, team: i64) -> rusqlite::Result<Option<Team>> {
+    conn.query_row(
+        "SELECT t.id, o.operator, m.role IN ('owner', 'admin') AS manages
+         FROM teams t
+         JOIN orgs o ON o.id = t.org_id
+         JOIN org_members m ON m.org_id = t.org_id AND m.user_id = ?1
+         WHERE t.id = ?2
+           AND (manages OR EXISTS (
+                SELECT 1 FROM team_members tm WHERE tm.team_id = t.id AND tm.user_id = ?1))",
+        params![user.0, team],
+        team_from_row,
+    )
+    .optional()
 }
 
 /// Makes `user`'s personal org and its team, with `user` as the org's owner and the team's
@@ -89,9 +127,10 @@ pub fn ensure_personal(conn: &Connection, user: UserId, operator: bool) -> rusql
 /// one team; were there more, this is the oldest.
 pub fn personal(conn: &Connection, user: UserId) -> rusqlite::Result<Option<Team>> {
     conn.query_row(
-        "SELECT t.id, o.operator FROM orgs o
+        "SELECT t.id, o.operator, om.role IN ('owner', 'admin') FROM orgs o
          JOIN teams t ON t.org_id = o.id
          JOIN team_members m ON m.team_id = t.id AND m.user_id = o.personal_of
+         JOIN org_members om ON om.org_id = o.id AND om.user_id = o.personal_of
          WHERE o.personal_of = ?1
          ORDER BY t.id LIMIT 1",
         [user.0],
@@ -156,6 +195,7 @@ impl Team {
     pub const FIRST: Team = Team {
         id: 1,
         deployment_keys: true,
+        manages: true,
     };
 }
 
