@@ -8,15 +8,19 @@ staffs them with manager and worker agents, and keeps spending inside budget.
 This repository is the start of that: the daemon, the web UI and the desktop shell, wired together
 end to end. They support four features:
 
-- **Accounts.** The first visit creates the owner account; after that you sign in. Each account
-  has a team of its own, and its saved keys, projects and chats belong to that team.
+- **Accounts and organizations.** The first visit creates the owner account; after that you sign
+  in, and others join with an invite link. Each account has a personal team. An organization
+  (Settings → Organizations) has members (owners, admins and members) and teams, and each team has
+  its own saved keys, projects and spend. A chat stays private to whoever started it and runs in
+  one team, whose keys pay for it.
 - **Chat with the Director:** many sessions, each with its own provider (OpenRouter, Anthropic,
   OpenAI or a local Ollama), model (any the provider lists), thinking level (whichever levels the
   model has), replies as long as the model allows, tool settings (allow, ask or deny per tool), context and spend. Each one is an agent loop with tools, a persisted transcript, and the
   cost of every call. Replies stream in, thinking first. Any message can be copied (a reply's
   answer, or with its thinking too); editing or retrying a message keeps the earlier versions,
   with arrows to switch between them.
-- **Usage:** read-only OpenRouter balance, spend, usage, BYOK keys, prices and providers.
+- **Usage:** what a team's chats spent, and read-only OpenRouter balance, spend, usage, BYOK keys,
+  prices and providers.
 - **Projects.**
 
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) has the decisions behind it and where the rest of the
@@ -64,8 +68,11 @@ Then pick a client:
   - The login cookie works because the UI and the API share one origin.
 
 The first time you open the UI it asks you to create the owner account, with a password of 15 to
-256 characters. There is no password reset yet. If you lose the password, stop the daemon and
-delete the `users` row in `data/director.db`; the next visit offers sign-up again.
+256 characters. After that, accounts are made with an invite: in Settings → Organizations, make
+an organization, then an invite link, and send it yourself (nothing is emailed). It works once,
+for 7 days. There is no password reset yet. If you lose the password, stop the daemon and delete
+the `users` row in `data/director.db`; when no account is left, the next visit offers sign-up
+again.
 
 Daemon settings are environment variables:
 
@@ -94,9 +101,10 @@ doesn't have is unpriced, never counted as free. Ollama calls cost nothing.
 
 **Where a key comes from:**
 
-- **Saved in the app.** Settings → Providers. A saved key belongs to your team, wins over the
-  environment, and applies from the next call without a restart. Removing it makes the
-  environment's key apply again.
+- **Saved in the app.** Settings → Providers, for your personal team or a team of an organization
+  you own or administer. A saved key belongs to that team, wins over the environment, and applies
+  from the next call without a restart. Removing it makes the environment's key apply again. The
+  team's members use it without seeing any of it.
 - **The environment.** That includes `./.env`: the daemon loads it from its working directory at
   startup. It never overrides variables that are already set, and it can also hold the other
   variables above. These are the deployment's own keys: only the first account's team uses

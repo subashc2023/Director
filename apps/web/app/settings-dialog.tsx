@@ -6,6 +6,7 @@ import { PASSWORD } from "./auth";
 import type { ChangePassword } from "./bindings/ChangePassword";
 import type { KeyInfo } from "./bindings/KeyInfo";
 import type { Login } from "./bindings/Login";
+import type { ProviderInfo } from "./bindings/ProviderInfo";
 import type { UpdateProfile } from "./bindings/UpdateProfile";
 import type { User } from "./bindings/User";
 import { errorText } from "./load";
@@ -136,24 +137,62 @@ function value(form: HTMLFormElement, name: string): string {
   return field instanceof HTMLInputElement ? field.value : "";
 }
 
-/** Each provider's keys: where the one in use comes from, and a form to save or remove one. */
+/**
+ * The keys of a team the account manages, its personal team first: where each key in use comes
+ * from, and a form to save or remove one. Members of a team never see its keys.
+ */
 function ProviderSettings() {
-  const { providers, reloadProviders } = useShell();
-  if (providers.status === "loading") return <p className="muted">Loading…</p>;
+  const { teams, reloadOrgs, reloadProviders, view } = useShell();
+  const managed = teams.status === "ready" ? teams.data.filter((team) => team.manages) : [];
+  const [picked, setPicked] = useState<number | null>(null);
+  // The open chat's team when it is one of them: the model menu sends you here for its keys.
+  const chats = managed.find((team) => team.id === view?.teamId);
+  const team = picked ?? chats?.id ?? managed[0]?.id ?? null;
+  const [providers, reload] = useLoad<ProviderInfo[]>(team === null ? null : `/providers?team=${team}`);
+  // The open chat may run in this team: its model menu reads the shell's copy.
+  const changed = () => {
+    reload();
+    reloadProviders();
+  };
+  if (teams.status === "error") {
+    return (
+      <div>
+        <p role="alert" className="error">
+          Couldn't load your teams: {teams.message}
+        </p>
+        <button type="button" onClick={reloadOrgs}>
+          Retry
+        </button>
+      </div>
+    );
+  }
   if (providers.status === "error") {
     return (
       <div>
         <p role="alert" className="error">
           Couldn't load the providers: {providers.message}
         </p>
-        <button type="button" onClick={reloadProviders}>
+        <button type="button" onClick={reload}>
           Retry
         </button>
       </div>
     );
   }
+  if (providers.status === "loading" || team === null) return <p className="muted">Loading…</p>;
   return (
     <>
+      {managed.length > 1 && (
+        <label className="team-select">
+          Keys of
+          <select value={team} onChange={(event) => setPicked(Number(event.target.value))}>
+            {managed.map((choice) => (
+              <option key={choice.id} value={choice.id}>
+                {choice.label}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
       {providers.data.map((provider) => (
         <section key={provider.id}>
           <h3>{provider.label}</h3>
@@ -161,7 +200,7 @@ function ProviderSettings() {
             <p className="muted small">No key needed. Calls go to {provider.base_url}.</p>
           )}
           {provider.keys.map((key) => (
-            <KeyForm key={key.name} provider={provider.label} info={key} onChange={reloadProviders} />
+            <KeyForm key={key.name} team={team} provider={provider.label} info={key} onChange={changed} />
           ))}
         </section>
       ))}
@@ -183,8 +222,18 @@ function keyStatus(info: KeyInfo): string {
   }
 }
 
-function KeyForm({ provider, info, onChange }: { provider: string; info: KeyInfo; onChange: () => void }) {
-  const path = `/providers/keys/${encodeURIComponent(info.name)}`;
+function KeyForm({
+  team,
+  provider,
+  info,
+  onChange,
+}: {
+  team: number;
+  provider: string;
+  info: KeyInfo;
+  onChange: () => void;
+}) {
+  const path = `/providers/keys/${encodeURIComponent(info.name)}?team=${team}`;
   const save = useSubmit(async (form) => {
     await api<KeyInfo>(path, json("PUT", { key: value(form, "key") }));
     form.reset();

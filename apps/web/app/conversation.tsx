@@ -81,7 +81,7 @@ function groupTurns(entries: ChatEntry[]): Turn[] {
  */
 export function Conversation({ initial }: { initial: SessionState | null }) {
   const navigate = useNavigate();
-  const { setView, refreshSessions, defaults, models } = useShell();
+  const { setView, refreshSessions, defaults, models, sessions, teams } = useShell();
   const [session, setSession] = useState<Session | null>(initial?.session ?? null);
   const [entries, setEntries] = useState(initial?.entries ?? []);
   const [running, setRunning] = useState(initial?.session.running ?? false);
@@ -275,6 +275,7 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
       if (patch.maxOutputTokens !== undefined) update.max_output_tokens = patch.maxOutputTokens;
       if (patch.folders !== undefined) update.folders = patch.folders;
       if (patch.machineId !== undefined) update.machine_id = patch.machineId;
+      if (patch.teamId !== undefined) update.team_id = patch.teamId;
       try {
         setSession(await api<Session>(`/sessions/${sessionId}`, json("PATCH", update)));
       } catch (cause) {
@@ -294,6 +295,12 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
   const toolPolicies = session?.tool_policies ?? draft.toolPolicies ?? NO_POLICIES;
   const folders = session?.folders ?? draft.folders ?? NONE;
   const machineId = session !== null ? session.machine_id : (draft.machineId ?? null);
+  // A draft starts in the team of the chat used last (the list is newest first), if the account
+  // may still use it, else in its personal team (listed first).
+  const usable = teams.status === "ready" ? teams.data : null;
+  const newest = sessions.status === "ready" ? sessions.data[0]?.team_id : undefined;
+  const fallback = usable === null ? null : (usable.find((team) => team.id === newest) ?? usable[0] ?? null)?.id ?? null;
+  const teamId = session !== null ? session.team_id : (draft.teamId ?? fallback);
   const lastEntryId = entries.at(-1)?.id ?? 0;
   const view = useMemo<ChatView>(
     () => ({
@@ -305,6 +312,7 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
       toolPolicies,
       folders,
       machineId,
+      teamId,
       running,
       lastEntryId,
       configError,
@@ -319,6 +327,7 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
       toolPolicies,
       folders,
       machineId,
+      teamId,
       running,
       lastEntryId,
       configError,
@@ -374,6 +383,7 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
           tool_policies: draft.toolPolicies ?? {},
           folders: draft.folders ?? [],
           machine_id: draft.machineId ?? null,
+          team_id: teamId,
         };
         const reply = await api<NewSessionReply>("/sessions", json("POST", input));
         refreshSessions();

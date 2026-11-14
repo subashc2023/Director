@@ -1,36 +1,105 @@
-import { Link } from "react-router";
+import { Link, useNavigate } from "react-router";
 import { api } from "../api";
 import type { ActivitySummary } from "../bindings/ActivitySummary";
 import type { Balance } from "../bindings/Balance";
 import type { Budget } from "../bindings/Budget";
 import type { ByokKeys } from "../bindings/ByokKeys";
 import type { KeyStatus } from "../bindings/KeyStatus";
+import type { Org } from "../bindings/Org";
+import type { TeamSpend } from "../bindings/TeamSpend";
 import { formatUsd } from "../money";
 import { settle } from "../load";
+import { useShell } from "../shell-state";
 import { formatDateTime, ModelLink, Section } from "../usage";
 import type { Route } from "./+types/usage";
 
 /**
- * Each section is its own call and shows its own error, e.g. "Set OPENROUTER_MANAGEMENT_KEY and
- * restart directord". The loader returns promises that never reject, so the page renders at
- * once and each section fills in as its call finishes.
+ * One team's usage, `?team=<id>` or the personal team: what its chats spent, then what
+ * OpenRouter lets it spend with the team's keys. Each section is its own call and shows its own
+ * error, e.g. "Set OPENROUTER_MANAGEMENT_KEY and restart directord". The loader returns promises
+ * that never reject, so the page renders at once and each section fills in as its call finishes.
  */
 export const handle = { title: "Usage" };
 
-export function clientLoader() {
+/** The account's personal team: its personal org's one team (`GET /api/orgs` lists it first). */
+function personalTeam(orgs: Org[]): number {
+  const team = orgs.find((org) => org.personal)?.teams[0];
+  if (team === undefined) throw new Error("This account has no personal team.");
+  return team.id;
+}
+
+export function clientLoader({ request }: Route.ClientLoaderArgs) {
+  const asked = new URL(request.url).searchParams.get("team");
+  const query = asked === null ? "" : `?team=${encodeURIComponent(asked)}`;
+  const team = asked === null ? api<Org[]>("/orgs").then(personalTeam) : Promise.resolve(asked);
   return {
-    balance: settle(api<Balance>("/openrouter/balance")),
-    key: settle(api<KeyStatus>("/openrouter/key")),
-    activity: settle(api<ActivitySummary>("/openrouter/activity")),
-    byok: settle(api<ByokKeys>("/openrouter/byok")),
+    team: asked === null ? null : Number(asked),
+    spend: settle(team.then((id) => api<TeamSpend>(`/teams/${encodeURIComponent(id)}/spend`))),
+    balance: settle(api<Balance>(`/openrouter/balance${query}`)),
+    key: settle(api<KeyStatus>(`/openrouter/key${query}`)),
+    activity: settle(api<ActivitySummary>(`/openrouter/activity${query}`)),
+    byok: settle(api<ByokKeys>(`/openrouter/byok${query}`)),
   };
 }
 
 export default function Usage({ loaderData }: Route.ComponentProps) {
+  const { teams } = useShell();
+  const navigate = useNavigate();
+  // A team's usage is for its org's owners and admins.
+  const managed = teams.status === "ready" ? teams.data.filter((team) => team.manages) : [];
+  const shown = loaderData.team ?? managed[0]?.id ?? null;
   return (
     <div className="wide">
+      {managed.length > 1 && shown !== null && (
+        <label className="team-select">
+          Team
+          <select value={shown} onChange={(event) => void navigate(`/usage?team=${event.target.value}`)}>
+            {managed.map((team) => (
+              <option key={team.id} value={team.id}>
+                {team.label}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      <Section title="Spent in chats" result={loaderData.spend}>
+        {(spent) => (
+          <>
+            <p className="muted">
+              The model calls this team's keys paid for, as each call reported or was priced. A chat moved to another
+              team leaves what it spent here.
+            </p>
+            <div className="table-scroll">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Spend</th>
+                    <th className="num">Today</th>
+                    <th className="num">This week</th>
+                    <th className="num">This month</th>
+                    <th className="num">All time</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <th scope="row">
+                      {spent.model_calls.toLocaleString()} model {spent.model_calls === 1 ? "call" : "calls"}
+                    </th>
+                    <SpendCells spend={spent.spend} />
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            {spent.unpriced_calls > 0 && (
+              <p className="muted small">
+                {spent.unpriced_calls.toLocaleString()} of them came without a price and aren't counted.
+              </p>
+            )}
+          </>
+        )}
+      </Section>
       <p className="muted">
-        What OpenRouter lets Director spend, read live. <Link to="/usage/models">Models and prices</Link>
+        What OpenRouter lets this team spend, read live. <Link to="/usage/models">Models and prices</Link>
       </p>
 
       <Section title="Balance" result={loaderData.balance}>

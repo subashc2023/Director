@@ -1253,6 +1253,14 @@ dialog.settings::backdrop {
   margin-top: 18px;
 }
 
+/* Which team a tab or page shows: the Providers tab's keys, the Usage page's spend. */
+.team-select {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 18px;
+}
+
 .card.invite h2 {
   margin: 8px 0 0;
   font-size: 1rem;

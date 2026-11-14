@@ -60,7 +60,7 @@ export function shouldRevalidate() {
 
 export default function Shell({ loaderData }: Route.ComponentProps) {
   return (
-    <ShellProvider>
+    <ShellProvider user={loaderData.user}>
       <Grid user={loaderData.user} projects={loaderData.projects} />
     </ShellProvider>
   );

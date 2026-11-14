@@ -466,7 +466,29 @@ Each leaves `pnpm check` green; the structural ones change no behavior.
    - **API:** no request or response type changed; there is a team behind each route, not a new
      field.
 8. **Orgs, teams, invites:** routes and a Settings section; the team on chats; team keys; spend
-   per team. *In progress*, designed as follows:
+   per team. *Done* (`orgs.rs`, migrations 21 and 22), as designed below, with these notes:
+   - **Built in four commits:** the org routes, then their web tab and the invite page, then the
+     team on chats with team keys and spend, then their web side.
+   - **A chat stays private:** its team pays for it and counts its spend, but no one else in the
+     team sees it. Team chats are still under "Later".
+   - **Message left as it was:** a missing key's message still names the environment variable,
+     which helps only the operator's team. Saying who can add the key needs the team in three
+     error types; it is a follow-up.
+   - **Not tested:** the race where an account leaves a team between a new chat's check and its
+     insert; the insert's transaction checks again, but no test can stage the gap.
+   - **Checked:**
+     - Route tests through the whole HTTP app: an invite brings a second account in once; roles
+       decide every change, and an org keeps an owner; an outsider gets 404 on every org route;
+       deleting a team or org moves its chats home and drops its keys; a member chats in a team
+       it may use and never sees or changes its keys; a team's spend is what it paid for.
+     - Migration 22 on a version-19 database, and the period starts on fixed days.
+     - 32 mutants, one per rule, all caught (17 for the org routes, 15 for the team on chats).
+     - In the browser, on a QA server with a fake Ollama: made an org, a team and an invite
+       link; joined with it as a new account; changed a role and a team from the tab. As a
+       member, saw only the personal team's keys, picked the org's team in the model menu,
+       chatted there, and moved the chat home. The org's team still showed the call on Usage.
+
+   Designed as follows:
    - **Who may use a team:** an account in it, or an owner or admin of its org. Admins can add
      themselves to any team anyway, so this grants nothing new, and it lets them manage a
      team's keys without being in it. **Managing** (keys, members, teams, invites, the team's

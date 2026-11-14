@@ -22,10 +22,12 @@ import type { Session } from "./bindings/Session";
 import type { SessionContext } from "./bindings/SessionContext";
 import type { SessionDefaults } from "./bindings/SessionDefaults";
 import type { ToolsetInfo } from "./bindings/ToolsetInfo";
+import type { User } from "./bindings/User";
 import type { VisibilityRule } from "./bindings/VisibilityRule";
 import { errorText } from "./load";
 import { usePrefs } from "./prefs";
 import type { SettingsTab } from "./settings-dialog";
+import { usableTeams, type UsableTeam } from "./teams";
 
 /** A call made for the shell: in flight, answered, or failed with a message to show. */
 export type Loadable<T> =
@@ -85,6 +87,11 @@ export interface ChatView {
   folders: string[];
   /** The machine (`GET /api/machines`) the folders are on; null: this computer. */
   machineId: number | null;
+  /**
+   * The team whose keys pay for its calls. On a draft, the one picked, else the newest chat's if
+   * the account may still use it, else its personal team; null until the teams have loaded.
+   */
+  teamId: number | null;
   running: boolean;
   /** The newest transcript entry's id (0 for none): the context refetches when it changes. */
   lastEntryId: number;
@@ -115,6 +122,8 @@ export interface ConfigPatch {
    * the chat then has none, as the daemon does.
    */
   machineId?: number | null;
+  /** Moves the chat to this team, whose keys pay from its next call. */
+  teamId?: number;
 }
 
 /** The account's model visibility rules (`model-visibility.ts` applies them). */
@@ -212,41 +221,54 @@ export interface ModelLists {
 }
 
 /**
- * The open chat's provider's list is always wanted; the others once `wantAll` is called. A list
- * is asked for again when its provider's readiness changes (a key saved or removed) and on
- * `reload`; until the answer comes, the last one shows.
+ * The models `team`'s keys reach. The open chat's provider's list is always wanted; the others
+ * once `wantAll` is called. A list is asked for again when its provider's readiness changes (a key
+ * saved or removed) and on `reload`; until the answer comes, the last one for that team shows.
  */
-function useModelLists(providers: Loadable<ProviderInfo[]>, current: string | null): ModelLists {
+function useModelLists(
+  providers: Loadable<ProviderInfo[]>,
+  current: string | null,
+  team: number | null,
+): ModelLists {
   const [all, setAll] = useState(false);
+  /** By `team:provider`, so another team's list never stands in for this one's. */
   const [lists, setLists] = useState<Record<string, Loadable<ProviderModels>>>({});
   const [ticks, setTicks] = useState<Record<string, number>>({});
-  /** The request last made for each provider; answers to earlier ones are dropped. */
+  /** The request last made for each team and provider; answers to earlier ones are dropped. */
   const asked = useRef<Record<string, string>>({});
   const wanted = useMemo(() => {
+    if (team === null) return [];
     const known = providers.status === "ready" ? providers.data : [];
     const ids = new Set(all ? known.filter(providerReady).map((p) => p.id) : []);
     if (current !== null) ids.add(current);
     return [...ids].map((id) => {
       const info = known.find((p) => p.id === id);
-      return { id, request: `${info === undefined ? "unknown" : providerReady(info)}:${ticks[id] ?? 0}` };
-    });
-  }, [providers, current, all, ticks]);
-  useEffect(() => {
-    for (const { id, request } of wanted) {
-      if (asked.current[id] === request) continue;
-      asked.current[id] = request;
-      const answer = (value: Loadable<ProviderModels>) => {
-        if (asked.current[id] === request) setLists((shown) => ({ ...shown, [id]: value }));
+      return {
+        id,
+        key: `${team}:${id}`,
+        request: `${info === undefined ? "unknown" : providerReady(info)}:${ticks[id] ?? 0}`,
       };
-      api<ProviderModels>(`/providers/${encodeURIComponent(id)}/models`).then(
+    });
+  }, [providers, current, all, ticks, team]);
+  useEffect(() => {
+    for (const { id, key, request } of wanted) {
+      if (asked.current[key] === request) continue;
+      asked.current[key] = request;
+      const answer = (value: Loadable<ProviderModels>) => {
+        if (asked.current[key] === request) setLists((shown) => ({ ...shown, [key]: value }));
+      };
+      api<ProviderModels>(`/providers/${encodeURIComponent(id)}/models?team=${team}`).then(
         (data) => answer({ status: "ready", data }),
         (cause: unknown) => answer({ status: "error", message: errorText(cause) }),
       );
     }
-  }, [wanted]);
+  }, [wanted, team]);
   const reload = useCallback((id: string) => setTicks((t) => ({ ...t, [id]: (t[id] ?? 0) + 1 })), []);
   const wantAll = useCallback(() => setAll(true), []);
-  return useMemo(() => ({ get: (id) => lists[id] ?? LOADING, reload, wantAll }), [lists, reload, wantAll]);
+  return useMemo(
+    () => ({ get: (id) => lists[`${team}:${id}`] ?? LOADING, reload, wantAll }),
+    [lists, reload, wantAll, team],
+  );
 }
 
 /** A provider is ready when it needs no key or the key it calls with is saved or in the environment. */
@@ -278,7 +300,10 @@ interface ShellState {
   pins: Pins;
   tools: Loadable<ToolsetInfo[]>;
   reloadTools: () => void;
-  /** The providers and where each of their keys comes from. */
+  /**
+   * The providers and where each of their keys comes from, for the open chat's team (with no chat
+   * open, the personal team's).
+   */
   providers: Loadable<ProviderInfo[]>;
   reloadProviders: () => void;
   /** The account's machines, with whether each is online as of the last load. */
@@ -287,6 +312,8 @@ interface ShellState {
   /** The orgs the account is in, its personal one first, with their members and teams. */
   orgs: Loadable<Org[]>;
   reloadOrgs: () => void;
+  /** The teams the account may use (`usableTeams`), its personal team first. */
+  teams: Loadable<UsableTeam[]>;
   /** Which models the picker lists. */
   visibility: Visibility;
   /** The open session's context numbers; loading on a draft. */
@@ -308,7 +335,7 @@ export function useShell(): ShellState {
 }
 
 /** What the signed-in shell shares: the chat list, the catalogs, and the open chat's state. */
-export function ShellProvider({ children }: { children: ReactNode }) {
+export function ShellProvider({ user, children }: { user: User; children: ReactNode }) {
   const prefs = usePrefs();
   const [view, setView] = useState<ChatView | null>(null);
   const [bottomSlot, setBottomSlot] = useState<HTMLElement | null>(null);
@@ -316,14 +343,19 @@ export function ShellProvider({ children }: { children: ReactNode }) {
   const [sessions, refreshSessions] = useLoad<Session[]>("/sessions");
   const [defaults] = useLoad<SessionDefaults>("/sessions/defaults");
   const [tools, reloadTools] = useLoad<ToolsetInfo[]>("/tools");
-  const [providers, reloadProviders] = useLoad<ProviderInfo[]>("/providers");
   const [machines, reloadMachines] = useLoad<Machine[]>("/machines");
   const [orgs, reloadOrgs] = useLoad<Org[]>("/orgs");
+  const teams = useMemo<Loadable<UsableTeam[]>>(
+    () => (orgs.status === "ready" ? { status: "ready", data: usableTeams(orgs.data, user.id) } : orgs),
+    [orgs, user.id],
+  );
+  const team = view?.teamId ?? (teams.status === "ready" ? (teams.data[0]?.id ?? null) : null);
+  const [providers, reloadProviders] = useLoad<ProviderInfo[]>(team === null ? null : `/providers?team=${team}`);
   const visibility = useVisibility();
   const pins = usePins();
 
   const providerId = view?.provider ?? null;
-  const modelLists = useModelLists(providers, providerId);
+  const modelLists = useModelLists(providers, providerId, team);
   const models = providerId === null ? LOADING : modelLists.get(providerId);
   const reloadModels = useCallback(() => {
     if (providerId !== null) modelLists.reload(providerId);
@@ -358,6 +390,7 @@ export function ShellProvider({ children }: { children: ReactNode }) {
       reloadMachines,
       orgs,
       reloadOrgs,
+      teams,
       visibility,
       context,
       settings,
@@ -382,6 +415,7 @@ export function ShellProvider({ children }: { children: ReactNode }) {
       reloadMachines,
       orgs,
       reloadOrgs,
+      teams,
       visibility,
       context,
       settings,

@@ -1,4 +1,4 @@
-import { Check, ChevronLeft, ChevronRight, ChevronUp, Pin } from "lucide-react";
+import { Building2, Check, ChevronLeft, ChevronRight, ChevronUp, Pin } from "lucide-react";
 import { useEffect, useId, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
 import type { Effort } from "./bindings/Effort";
 import type { ModelPin } from "./bindings/ModelPin";
@@ -29,13 +29,19 @@ const CLOSE_DELAY_MS = 300;
 type Side = "thinking" | "more";
 
 /**
- * The bottom bar's model dropdown: the pinned models (and the chat's own, always), the chat's
- * thinking level in a side menu, and every provider's models under More models, where they are
- * pinned and unpinned. Plain buttons rather than ARIA menu roles, since a More models row holds a
- * pin button; a row that opens a side menu says so with `aria-expanded`.
+ * The bottom bar's model dropdown: the team whose keys pay (when there is a choice), the pinned
+ * models (and the chat's own, always), the chat's thinking level in a side menu, and every
+ * provider's models under More models, where they are pinned and unpinned. Plain buttons rather
+ * than ARIA menu roles, since a More models row holds a pin button; a row that opens a side menu
+ * says so with `aria-expanded`.
  */
 export function ModelMenu({ view }: { view: ChatView }) {
-  const { providers, modelLists, pins, visibility, setSettings } = useShell();
+  const { providers, modelLists, pins, visibility, setSettings, teams } = useShell();
+  const teamChoices = teams.status === "ready" ? teams.data : [];
+  // A chat whose team its account may no longer use shows it, so it can move.
+  const teamGone = view.teamId !== null && teams.status === "ready" && !teamChoices.some((t) => t.id === view.teamId);
+  // Only a team's managers can add its keys; a member is told who can.
+  const managesTeam = teamChoices.find((t) => t.id === view.teamId)?.manages ?? true;
   const id = useId();
   const button = useRef<HTMLButtonElement>(null);
   const menu = useRef<HTMLDivElement>(null);
@@ -143,6 +149,8 @@ export function ModelMenu({ view }: { view: ChatView }) {
   // closes the whole menu (the popover's light dismiss).
   function onKeyDown(event: KeyboardEvent<HTMLDivElement>) {
     const target = event.target as HTMLElement;
+    // The team select's keys are its own: Up and Down pick a team there.
+    if (target.closest("select") !== null) return;
     const panel = target.closest<HTMLElement>("[data-panel]");
     if (panel === null) return;
     const typing = target instanceof HTMLInputElement;
@@ -186,7 +194,7 @@ export function ModelMenu({ view }: { view: ChatView }) {
     const searching = query.trim() !== "";
     let note: ReactNode = null;
     if (!ready) {
-      note = searching ? null : (
+      note = searching ? null : managesTeam ? (
         <p className="menu-note muted small">
           No key:{" "}
           <button
@@ -200,6 +208,8 @@ export function ModelMenu({ view }: { view: ChatView }) {
             add one in Settings → Providers
           </button>
         </p>
+      ) : (
+        <p className="menu-note muted small">No key in this team; its organization's owners and admins add them.</p>
       );
     } else if (list.status === "loading") {
       note = <p className="menu-note muted small">Loading…</p>;
@@ -284,6 +294,25 @@ export function ModelMenu({ view }: { view: ChatView }) {
         {open && (
           <>
             <div className="menu-panel" data-panel="main" hidden={stacked && side !== null} style={cap}>
+              {(teamChoices.length > 1 || teamGone) && (
+                <label className="menu-machine">
+                  <Building2 size={14} aria-hidden="true" />
+                  <span className="muted small">Paid by</span>
+                  <select
+                    data-row
+                    aria-label="Team whose keys pay"
+                    value={view.teamId ?? ""}
+                    onChange={(event) => view.setConfig({ teamId: Number(event.target.value) })}
+                  >
+                    {teamGone && <option value={view.teamId ?? ""}>A team you're no longer in</option>}
+                    {teamChoices.map((team) => (
+                      <option key={team.id} value={team.id}>
+                        {team.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
               {pinnedList(pinned, current).map((pin) => {
                 const model = find(pin.provider, pin.model);
                 const unlisted = model === undefined && modelLists.get(pin.provider).status === "ready";

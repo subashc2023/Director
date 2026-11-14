@@ -15,14 +15,25 @@
 features:
 
 - **Accounts** (`auth.rs`, `/setup`, `/signin`, `/account`).
-  - The first account is created at first-run sign-up; there are no invites yet.
-  - Every API route except health, the auth state, sign-up, sign-in and sign-out needs a login.
+  - The first account is created at first-run sign-up. Later ones sign up with an invite link,
+    `/invite#<token>` (the fragment keeps the token out of server logs), which joins its org in
+    the same transaction.
+  - Every API route except health, the auth state, sign-up, sign-in, sign-out and an invite's
+    preview needs a login.
   - A login is an HttpOnly cookie, and the database keeps only the token's SHA-256.
-- **Organizations and teams** (`teams.rs`).
-  - Every account has a personal org with one team, made at sign-up.
+- **Organizations and teams** (`teams.rs` finds a team; `orgs.rs` changes who is in what).
+  - Every account has a personal org with one team, made at sign-up, which never changes. An
+    org made on purpose has members with a role (owner, admin, member), teams, and invites.
+    Owners and admins manage it; only owners delete it or make owners, and one always stays.
   - Saved keys, projects and chats belong to a team. A chat also stays its account's, private
-    to it. Each query that finds a team for an account requires the account to be in it.
-  - The login finds the caller's team for each request, so a route takes it as an argument.
+    to it. An account may use a team it is in, and every team of an org it owns or administers;
+    each query that finds a team for an account holds it to that.
+  - The login finds the team a request works in (`?team=<id>`, else the personal team), so a
+    route takes it as an argument. A chat names its own team, and stops making model calls when
+    its account may no longer use it. Deleting a team moves its chats to their accounts'
+    personal teams.
+  - Each model call records the team that paid (`chat_entries.team_id`); a team's spend sums
+    them, for its managers.
   - The first account's org is marked as the operator's. Its team uses the deployment's own keys
     (the environment), and only that account may use "This computer".
 - **Projects.** Create and list, per team.
@@ -140,16 +151,16 @@ features:
 
 - **Slots.** Each key is a slot named by its environment variable: `OPENROUTER_API_KEY`,
   `OPENROUTER_MANAGEMENT_KEY`, `ANTHROPIC_API_KEY` and `OPENAI_API_KEY`. Ollama needs none.
-- **Values.** A key saved through `PUT /api/providers/keys/:name` is the caller's team's, and
+- **Values.** A key saved through `PUT /api/providers/keys/:name?team=<id>` is that team's, and
   wins over the environment (`.env` included). The environment's keys are the deployment's, used
   only by the operator's team. Saved keys are sealed with AES-256-GCM in `provider_keys`:
   - the slot name is the associated data;
   - the master key is in `<data dir>/secret.key`.
 - **Reads.** Every client reads the store on each request, so a saved key applies at once.
-- **Clients** see only a key's source and its last four characters. In memory a key is a `Secret`,
-  which never prints.
-- **Any signed-in account manages its own team's keys.** Once a team has several members, that
-  needs an admin check (`plans/organizations-and-machines.md`, step 8).
+- **Clients** see only a key's source and, if they manage its team, its last four characters. In
+  memory a key is a `Secret`, which never prints.
+- **Only a team's managers change its keys**: the owners and admins of its org (a personal
+  team's owner). Its members use them without seeing them.
 
 ## Decisions
 
