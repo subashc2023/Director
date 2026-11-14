@@ -168,41 +168,34 @@ function ProviderTree({
     </Node>
   );
   return (
-    <>
-      <div className="tree-row">
-        <Check
-          state={tri(shown.size, models.length)}
-          label={`All ${provider.label} models`}
-          onToggle={toggle(scope(null, null, null))}
-        />
-        <span className="tree-name">All models</span>
-        <span className="tree-count muted small">
-          {shown.size} of {models.length} shown
-        </span>
-      </div>
-      <div className="tree-children">
-        {groups.map((group) =>
-          group.name === null ? (
-            group.families.map((family) => familyNode(null, family))
-          ) : (
-            <Node
-              key={group.name}
-              label={group.name}
-              shown={count(group.families.flatMap((f) => f.models))}
-              total={group.families.reduce((n, f) => n + f.models.length, 0)}
-              onToggle={toggle(scope(group.name, null, null))}
-            >
-              {group.families.map((family) => familyNode(group.name, family))}
-            </Node>
-          ),
-        )}
-      </div>
-    </>
+    <Node
+      label={`All ${provider.label} models`}
+      shown={shown.size}
+      total={models.length}
+      onToggle={toggle(scope(null, null, null))}
+    >
+      {groups.map((group) =>
+        group.name === null ? (
+          group.families.map((family) => familyNode(null, family))
+        ) : (
+          <Node
+            key={group.name}
+            label={group.name}
+            shown={count(group.families.flatMap((f) => f.models))}
+            total={group.families.reduce((n, f) => n + f.models.length, 0)}
+            onToggle={toggle(scope(group.name, null, null))}
+          >
+            {group.families.map((family) => familyNode(group.name, family))}
+          </Node>
+        ),
+      )}
+    </Node>
   );
 }
 
 /**
- * A collapsible tree node with a tri-state checkbox and its count. Its children are only
+ * A collapsible tree node with a tri-state checkbox and its count. It starts closed, the
+ * provider's own node included, so every provider fits on screen at once. Its children are only
  * rendered while it is open, which keeps OpenRouter's 470 models cheap.
  */
 function Node({

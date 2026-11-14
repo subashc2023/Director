@@ -3,12 +3,23 @@
  * chosen set on <html>. This file holds no colour values (scripts/check-themes.mjs fails the
  * build if it does), so a palette can't leave a rule half-themed. Until the tokens are applied,
  * the page uses the browser's own Canvas colours.
+ *
+ * The look is plain and square: no rounded corners anywhere (so no border-radius), and one
+ * monospace font for everything. The font is the JetBrains Mono Nerd Font where it is installed
+ * (under either of its family names), else the system's monospace. It isn't bundled.
  */
 :root {
   color-scheme: light dark;
   --bar: 4rem;
   --chat-width: 48rem;
-  font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  font: 15px/1.5 "JetBrainsMono Nerd Font", "JetBrainsMono NF", ui-monospace, "Cascadia Mono", Consolas, monospace;
+}
+
+/* The browser gives these the generic monospace; here they use the page's font. */
+code,
+pre,
+samp {
+  font-family: inherit;
 }
 
 * {
@@ -25,6 +36,33 @@ body {
 :focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
+}
+
+/*
+ * Every scrollbar: a thin square thumb with no track or arrows, brighter under the pointer.
+ * WebKit's pseudo-elements (Chromium and Safari), not the standard scrollbar-width and
+ * scrollbar-color: those keep the arrows on Windows, and in Chromium they turn these rules off.
+ * Firefox keeps its default scrollbar.
+ */
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-track,
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+/* The transparent border is padding around the visible 4px bar; it still takes clicks. */
+::-webkit-scrollbar-thumb {
+  background: var(--line-strong);
+  background-clip: padding-box;
+  border: 3px solid transparent;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background-color: var(--fg-muted);
 }
 
 h1 {
@@ -65,7 +103,6 @@ textarea {
   font: inherit;
   padding: 6px 10px;
   border: 1px solid var(--line-strong);
-  border-radius: 6px;
   color: inherit;
   background: var(--control);
 }
@@ -117,14 +154,12 @@ select:disabled {
     color: var(--fg);
     background: var(--raised);
     border: 1px solid var(--line);
-    border-radius: 8px;
     box-shadow: var(--shadow);
   }
 
   option {
     padding: 6px 10px;
     white-space: normal;
-    border-radius: 6px;
   }
 
   option:is(:hover, :focus-visible) {
@@ -171,7 +206,6 @@ kbd {
   font: inherit;
   font-size: 0.75rem;
   border: 1px solid var(--line-strong);
-  border-radius: 4px;
   background: var(--control);
 }
 
@@ -230,7 +264,6 @@ label:has(> input:is(:not([type]), [type="text"], [type="email"], [type="passwor
   width: min(24rem, 100%);
   padding: 24px;
   border: 1px solid var(--line);
-  border-radius: 12px;
   background: var(--surface);
   box-shadow: var(--shadow);
 }
@@ -467,7 +500,6 @@ main[data-fill] {
   text-decoration: none;
   background: none;
   border: 0;
-  border-radius: 0;
   cursor: pointer;
 }
 
@@ -568,7 +600,6 @@ main[data-fill] {
   color: var(--fg-muted);
   background: none;
   border: 0;
-  border-radius: 6px;
   cursor: pointer;
 }
 
@@ -621,7 +652,6 @@ main[data-fill] {
   justify-content: space-between;
   gap: 8px;
   padding: 6px 8px;
-  border-radius: 6px;
   color: var(--fg);
   text-decoration: none;
 }
@@ -653,12 +683,11 @@ main[data-fill] {
 .dot {
   width: 8px;
   height: 8px;
-  border-radius: 50%;
   background: var(--accent);
   animation: pulse 1.2s ease-in-out infinite;
 }
 
-/* A session waiting for the user: a still ring rather than the running pulse. */
+/* A session waiting for the user: a still outline rather than the running pulse. */
 .dot.asking {
   background: transparent;
   border: 2px solid var(--accent);
@@ -683,7 +712,6 @@ main[data-fill] {
   color: var(--fg);
   background: none;
   border: 0;
-  border-radius: 0;
 }
 
 .user-btn:hover {
@@ -705,7 +733,6 @@ main[data-fill] {
   place-items: center;
   width: 2.25rem;
   height: 2.25rem;
-  border-radius: 50%;
   font-size: 0.8rem;
   font-weight: 700;
   color: var(--on-accent);
@@ -739,7 +766,6 @@ main[data-fill] {
   color: var(--fg);
   background: var(--raised);
   border: 1px solid var(--line);
-  border-radius: 8px;
   box-shadow: var(--shadow);
 }
 
@@ -758,7 +784,6 @@ main[data-fill] {
   text-decoration: none;
   background: none;
   border: 0;
-  border-radius: 6px;
   cursor: pointer;
 }
 
@@ -784,7 +809,6 @@ main[data-fill] {
   margin: 8px 0;
   overflow: hidden;
   background: var(--surface-2);
-  border-radius: 5px;
 }
 
 .seg {
@@ -814,7 +838,6 @@ main[data-fill] {
   height: 10px;
   margin-right: 8px;
   border: 1px solid var(--line-strong);
-  border-radius: 2px;
 }
 
 .rows th,
@@ -892,7 +915,6 @@ main[data-fill] {
   margin-top: 16px;
   padding: 10px 12px 12px;
   border: 1px solid var(--line-strong);
-  border-radius: 8px;
 }
 
 .toolset > .tool-head {
@@ -955,7 +977,6 @@ main[data-fill] {
   height: 1.25rem;
   background: var(--control);
   border: 1px solid var(--line-strong);
-  border-radius: 999px;
   transition: background 0.15s;
 }
 
@@ -967,7 +988,6 @@ main[data-fill] {
   width: calc(1.25rem - 6px);
   height: calc(1.25rem - 6px);
   background: var(--line-strong);
-  border-radius: 50%;
   transition: transform 0.15s;
 }
 
@@ -1012,7 +1032,6 @@ dialog.settings {
   color: var(--fg);
   background: var(--raised);
   border: 1px solid var(--line);
-  border-radius: 12px;
   box-shadow: var(--shadow);
 }
 
@@ -1236,7 +1255,6 @@ dialog.settings::backdrop {
   padding: 6px 14px;
   background: var(--control);
   border: 1px solid var(--line-strong);
-  border-radius: 6px;
 }
 
 .segmented label:has(input:checked) {
@@ -1255,19 +1273,10 @@ dialog.settings::backdrop {
 .segmented.compact label {
   padding: 1px 7px;
   font-size: 0.75rem;
-  border-radius: 0;
 }
 
 .segmented.compact label + label {
   margin-left: -1px;
-}
-
-.segmented.compact label:first-child {
-  border-radius: 5px 0 0 5px;
-}
-
-.segmented.compact label:last-child {
-  border-radius: 0 5px 5px 0;
 }
 
 .segmented.compact label:has(input:checked) {
@@ -1294,7 +1303,6 @@ dialog.settings::backdrop {
   height: 4rem;
   overflow: hidden;
   border: 1px solid;
-  border-radius: 8px;
 }
 
 .palettes label:has(input:checked) .preview {
@@ -1314,7 +1322,6 @@ dialog.settings::backdrop {
   left: 0.6rem;
   width: 3.75rem;
   height: 0.3rem;
-  border-radius: 2px;
 }
 
 .preview-text.short {
@@ -1328,7 +1335,6 @@ dialog.settings::backdrop {
   bottom: 0.6rem;
   width: 0.8rem;
   height: 0.8rem;
-  border-radius: 50%;
 }
 
 .accents {
@@ -1345,7 +1351,6 @@ dialog.settings::backdrop {
   font-size: 0.85rem;
   background: var(--control);
   border: 1px solid var(--line-strong);
-  border-radius: 999px;
 }
 
 .accents label:has(input:checked) {
@@ -1356,7 +1361,6 @@ dialog.settings::backdrop {
 .accent-dot {
   width: 1rem;
   height: 1rem;
-  border-radius: 50%;
 }
 
 .range-row {
@@ -1434,7 +1438,6 @@ tbody th {
   font-size: 0.8rem;
   color: var(--fg-muted);
   border: 1px solid var(--line-strong);
-  border-radius: 4px;
 }
 
 .facts {
@@ -1486,17 +1489,17 @@ tbody th {
   gap: 16px;
 }
 
+/*
+ * A user message, then the Director's reply. Under both, the actions are 4px below the message and
+ * the next message is 16px below the actions.
+ */
 .turn {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 16px;
 }
 
 .msg {
-  padding: 8px 12px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--surface);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
@@ -1508,9 +1511,10 @@ tbody th {
 .msg.user {
   align-self: flex-end;
   max-width: 85%;
+  padding: 8px 12px;
   color: var(--on-bubble);
   background: var(--bubble);
-  border-color: var(--bubble);
+  border: 1px solid var(--bubble);
 }
 
 /* The browser's highlight is blue too: selected text inverts instead. */
@@ -1557,6 +1561,24 @@ tbody th {
   margin-top: 8px;
 }
 
+/*
+ * The Director's reply: all of a turn's model calls in one column on the page itself, with no box
+ * around them or line between them. Only thinking and tool calls are boxes. Its actions sit under
+ * it, as a user message's do.
+ */
+.reply {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.reply-body,
+.msg.assistant {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
 /* Small buttons under a message: copy, edit, retry, versions. */
 .msg-actions {
   display: flex;
@@ -1568,7 +1590,28 @@ tbody th {
 .msg-actions button {
   min-height: 26px;
   padding: 2px 8px;
+}
+
+/*
+ * Muted, except the edit form's Send: on the accent fill it keeps --on-accent, the pair the
+ * theme check guards.
+ */
+.msg-actions button:not(.primary) {
   color: var(--fg-muted);
+}
+
+/*
+ * Under a message the buttons are bare: no fill or border until hovered. The edit form's Cancel
+ * and Send stay buttons.
+ */
+:is(.user-message, .reply) > .msg-actions button {
+  background: none;
+  border-color: transparent;
+}
+
+:is(.user-message, .reply) > .msg-actions button:enabled:hover {
+  color: var(--fg);
+  background: var(--surface-2);
 }
 
 /* Copy, edit and retry: an icon, square, with any word (a failed copy) beside it. */
@@ -1595,15 +1638,8 @@ tbody th {
   display: inline-flex;
 }
 
-.split-button > button:first-child {
-  border-top-right-radius: 0;
-  border-bottom-right-radius: 0;
-}
-
 .split-button > button:nth-child(2) {
   border-left: 0;
-  border-top-left-radius: 0;
-  border-bottom-left-radius: 0;
 }
 
 /* A menu placed under its button when it opens (CopyMenu sets top and left). */
@@ -1651,7 +1687,6 @@ dialog.sheet {
   background: var(--raised);
   border: 1px solid var(--line);
   border-bottom: 0;
-  border-radius: 12px 12px 0 0;
   box-shadow: var(--shadow);
 }
 
@@ -1689,15 +1724,21 @@ dialog.sheet::backdrop {
   text-align: left;
   background: none;
   border: 0;
-  border-radius: 8px;
 }
 
 .sheet-actions p {
   margin: 4px 12px 8px;
 }
 
+/* A reply's thinking: a box of its own, folded to its "Thinking" line until opened. */
 .thinking {
-  margin-bottom: 6px;
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.thinking > div {
+  margin-top: 4px;
 }
 
 .thinking summary {
@@ -1745,10 +1786,8 @@ dialog.sheet::backdrop {
  * or, with data-tool-style="outline" on <html>, the border only.
  */
 .call {
-  margin-top: 8px;
   padding: 4px 8px;
   border: 1px solid var(--line);
-  border-radius: 6px;
   background: var(--surface-2);
   white-space: normal;
 }
@@ -1815,7 +1854,6 @@ dialog.sheet::backdrop {
 }
 
 .call-result {
-  font-family: ui-monospace, Consolas, monospace;
   font-size: 0.85rem;
 }
 
@@ -1888,11 +1926,18 @@ dialog.sheet::backdrop {
   padding: 0 16px;
 }
 
+/*
+ * The message box fits its text: one line when empty, growing up to 40% of the screen, then
+ * scrolling. A browser without field-sizing keeps the three rows composer.tsx sets.
+ */
+.composer textarea {
+  field-sizing: content;
+  max-height: 40dvh;
+}
+
 /* The textarea sits flush on the bottom bar's line. */
 .composer.docked textarea {
   border-bottom: 0;
-  border-bottom-left-radius: 0;
-  border-bottom-right-radius: 0;
   resize: none;
 }
 
@@ -1931,7 +1976,6 @@ dialog.sheet::backdrop {
   white-space: nowrap;
   background: var(--surface-2);
   border: 1px solid transparent;
-  border-radius: 999px;
 }
 
 .chip:hover {

@@ -100,6 +100,7 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
   const lastId = useRef(0);
   const wasRunning = useRef(running);
   const end = useRef<HTMLDivElement>(null);
+  const scroller = useRef<HTMLDivElement>(null);
   /** Runs the entries poll now instead of at its next tick; a no-op while no turn runs. */
   const pollNow = useRef(() => {});
   const sessionId = session?.id ?? null;
@@ -111,6 +112,27 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
   useEffect(() => {
     if (live !== null) end.current?.scrollIntoView({ block: "end" });
   }, [live]);
+  // When the scroll area changes height (the message box growing as you type, the window
+  // resizing), the end of the transcript stays in view if it was. What happens inside the
+  // transcript doesn't resize the area, so opening a tool call or thinking never scrolls.
+  const hasTranscript = session !== null;
+  useEffect(() => {
+    const area = scroller.current;
+    const marker = end.current;
+    if (area === null || marker === null) return;
+    let height = area.clientHeight;
+    const observer = new ResizeObserver(() => {
+      // Growing never hides the end. Shrinking happens at the bottom edge and leaves the scroll
+      // position alone, so the end's distance from the top hasn't moved: it was in view if that
+      // distance fit the old height. A pixel of slack, since positions are fractional on scaled
+      // displays.
+      const fromTop = marker.getBoundingClientRect().bottom - area.getBoundingClientRect().top;
+      if (fromTop <= height + 1) marker.scrollIntoView({ block: "end" });
+      height = area.clientHeight;
+    });
+    observer.observe(area);
+    return () => observer.disconnect();
+  }, [hasTranscript]);
 
   // While a turn runs, ask only for what's new. Each request starts after the previous one
   // finished, so a slow daemon is never hit with overlapping polls; one asked for meanwhile runs
@@ -467,32 +489,40 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
 
   return (
     <div className="chat">
-      <div className="chat-scroll">
+      <div ref={scroller} className="chat-scroll">
         <div className="chat-column transcript" role="log" aria-live="polite" aria-label="Conversation">
           {turns.map((turn, index) => {
             const answering = running && index === turns.length - 1;
-            const id = turn[0].id;
+            const first = turn[0];
+            const id = first.id;
+            // Only a turn's first entry can be a user message (groupTurns starts a turn at each).
+            const reply = turn.filter((entry): entry is Exclude<ChatEntry, UserEntry> => entry.kind !== "user");
+            const streamed = answering ? streaming : null;
             return (
               <section key={id} className="turn">
-                {turn.map((entry) =>
-                  entry.kind === "user" ? (
-                    <UserMessage key={entry.id} entry={entry} actions={actions} />
-                  ) : (
-                    <EntryView
-                      key={entry.id}
-                      entry={entry}
-                      results={results}
-                      called={called}
-                      thinkingOpen={entry.id === openThinking}
-                      running={answering}
-                      approval={approval}
-                      onHold={answering ? null : () => setReplySheet(id)}
-                    />
-                  ),
-                )}
-                {answering && streaming !== null && <LiveReply live={streaming} />}
-                {!answering && (
-                  <ReplyActions turn={turn} sheet={replySheet === id} onSheetClose={() => setReplySheet(null)} />
+                {first.kind === "user" && <UserMessage entry={first} actions={actions} />}
+                {/* Every model call of the turn in one column, its actions under the last. */}
+                {(reply.length > 0 || streamed !== null) && (
+                  <div className="reply">
+                    <div className="reply-body">
+                      {reply.map((entry) => (
+                        <EntryView
+                          key={entry.id}
+                          entry={entry}
+                          results={results}
+                          called={called}
+                          thinkingOpen={entry.id === openThinking}
+                          running={answering}
+                          approval={approval}
+                          onHold={answering ? null : () => setReplySheet(id)}
+                        />
+                      ))}
+                      {streamed !== null && <LiveReply live={streamed} />}
+                    </div>
+                    {!answering && (
+                      <ReplyActions turn={turn} sheet={replySheet === id} onSheetClose={() => setReplySheet(null)} />
+                    )}
+                  </div>
                 )}
               </section>
             );

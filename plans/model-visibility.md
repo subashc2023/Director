@@ -81,7 +81,9 @@ for a body of the wrong shape. Account-scoped like the session routes (`Extensio
   tree: provider, then group (OpenRouter only), then family, then model. Toggling a node writes
   one rule for it and removes the rules beneath it; the PUT goes out on each change. Nodes show
   "12 of 40 shown" and collapse (`<details>`, children rendered only when open, so OpenRouter's
-  470 models stay cheap). A provider without a key links to the Providers tab.
+  470 models stay cheap). Every node starts closed, the provider's own "All … models" node
+  included, so the other providers stay in view below OpenRouter. A provider without a key links
+  to the Providers tab.
 - The right sidebar's model picker lists only shown models. The session's current model stays
   listed even when hidden, so the select never shows another model.
 - The workspace loads the rules once and shares them, with a save that applies at once and
@@ -100,7 +102,7 @@ OpenRouter's price list" and the catalog entry it is priced as. Nothing for Open
 
 The settings dialog is `min(64rem, 100vw - 2rem)` wide and most of the viewport high, scrolling
 inside; on a phone it is the viewport less a margin. Each toolset in the Tools tab has a border in
-`--line-strong`, padding, a radius and space between groups.
+`--line-strong`, padding and space between groups.
 
 ## Tests
 

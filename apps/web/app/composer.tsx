@@ -53,7 +53,8 @@ export function Composer({
             onSend();
           }}
         >
-          {/* maxLength mirrors MAX_USER_CHARS in crates/directord/src/chat.rs */}
+          {/* maxLength mirrors MAX_USER_CHARS in crates/directord/src/chat.rs. rows only applies
+              where field-sizing doesn't: app.css sizes the box to its text. */}
           <textarea
             aria-label="Message to the Director"
             aria-describedby={KEYS_ID}
