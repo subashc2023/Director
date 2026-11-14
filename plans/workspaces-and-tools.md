@@ -1,8 +1,10 @@
-# Workspaces, file and shell tools, and a sentinel that reviews tool calls
+# Folders, file and shell tools, and a sentinel that reviews tool calls
 
 Status: approved 2026-11-13 ("then we can continue with the workspace plan"), with the picks for
-open questions 1 to 3. Still waiting on you: the `ignore` crate before step 4, and the paid eval
-(step 9). Progress is under "Steps".
+open questions 1 to 3. Revised the same day at your direction: workspaces are gone, and each chat
+holds its own folders ("A chat holds its folders" below). Still waiting on you: the `ignore`
+crate for `search`, and the paid eval (step 9). Progress is under "Steps". (The file keeps its
+old name so links to it still work.)
 
 ## Goal
 
@@ -11,7 +13,13 @@ In the user's words:
 1. "Any chat can be a part of a project, and a project is scoped to a directory or multiple
    directories really." Then, renaming it: "There's Workspaces, which can hold multiple
    Directories, and a Project might have to be unrelated to that to be honest. Projects can stay
-   conceptual like it is now, outside the chat panel." A Workspaces button goes under New chat.
+   conceptual like it is now, outside the chat panel." Then, replacing workspaces: "there's a
+   folder button on the new chat modal and clicking on it allows you to pick a folder that that
+   chat goes in, and then you can even pick multiple folders, and the chat can use all those
+   folders. [...] Do we even need workspaces? We can just have chats scoped to one or more
+   directories, which is implicitly a workspace. Much more Pi like." The picker was shown as
+   Claude's: a search box, No folder, Recent folders with a tick on the chosen ones, then
+   Open folder….
 2. "Now that we are invoking filesystems, we're gonna have to have tools like read file, shell,
    etc etc."
 3. "We're gonna have to have a sentinel checking the tool calls to make sure agents aren't doing
@@ -26,14 +34,15 @@ Not in this plan: agent-made 2D/3D artifacts (see "Later"), and an OS-level sand
 ## Assumptions
 
 - Projects stay as they are: their own left-sidebar tab and page, and the Director's
-  `list_projects` / `create_project` tools. Workspaces are a separate thing.
-- A workspace belongs to an account and holds 1 to 16 directories on the daemon's machine (not
-  the browser's). Each directory is read-only or read-write.
-- A chat is in at most one workspace, and can join, leave or switch any time, like a model change.
-  The file and shell tools are offered only while it is in one.
-- Directories are typed as paths and checked by the daemon. A browser can't hand the page a
-  folder's real path, and the desktop window has no IPC; a daemon-side folder browser is a
-  follow-up.
+  `list_projects` / `create_project` tools. Folders are a separate thing.
+- A chat holds 0 to 16 folders on the daemon's machine (not the browser's), and can change them
+  any time, like its model. The file and shell tools are offered only while it holds one.
+- Every folder is read and write. The first plan had read-only directories; nothing in the new
+  picker sets that, so it went. A tool's policy (ask or deny) is how to keep a model from
+  writing.
+- Folders are picked from recent ones (those of the account's chats) or by browsing the daemon's
+  disk inside the menu. A browser can't hand the page a folder's real path from the OS's folder
+  dialog, and the desktop window has no IPC; a native dialog in the desktop app is a follow-up.
 - The sentinel reviews only calls that would otherwise run without asking (policy allow). A tool
   set to ask still asks the user; deny still denies.
 - Jev and Gemini 3.8 Flash are both reached through OpenRouter. Without an OpenRouter key, a call
@@ -94,79 +103,87 @@ claims taken from search snippets or third-party pages, not primary docs.
 
 ## Decisions
 
-### Workspaces are a list per account, like pins
+### A chat holds its folders
+
+*Replaced:* workspaces, named sets of directories per account that a chat joined (step 1,
+migration 16). Built, then dropped at your direction: a chat's own list does the job, and the
+recent list gives the reuse a named set would have. Your database had already run migration 16,
+so migration 17 undoes it rather than migration 16 being rewritten.
 
 ```sql
--- migration 16
-CREATE TABLE workspaces (
-    id         INTEGER PRIMARY KEY,
-    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    name       TEXT NOT NULL,
-    dirs       TEXT NOT NULL CHECK (json_valid(dirs) AND json_type(dirs) = 'array'),
-    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-) STRICT;
-ALTER TABLE chat_sessions ADD COLUMN workspace_id INTEGER
-    REFERENCES workspaces(id) ON DELETE SET NULL;
+-- migration 17: a chat's folders, as a JSON array of paths, replaced whole. A chat that was in
+-- a workspace keeps that workspace's directories; then the workspaces go.
+ALTER TABLE chat_sessions ADD COLUMN folders TEXT NOT NULL DEFAULT '[]'
+    CHECK (json_valid(folders) AND json_type(folders) = 'array');
+UPDATE chat_sessions SET folders = (SELECT json_group_array(dir.value ->> 'path')
+    FROM workspaces w, json_each(w.dirs) dir WHERE w.id = chat_sessions.workspace_id)
+WHERE workspace_id IS NOT NULL;
+DROP INDEX chat_sessions_by_workspace;
+ALTER TABLE chat_sessions DROP COLUMN workspace_id;
+DROP TABLE workspaces;
 ```
 
-`dirs` is read and replaced whole, as the pins and visibility rules are. *Rejected:* a row per
-directory. It would be no smaller, and it is never edited one at a time.
+*Rejected:* a row per folder. It would be no smaller, and the list is never edited one at a
+time. (SQLite drops the foreign-key column in place once its index is gone; checked on 3.51.)
+
+```
+Session.folders: string[]                 the chat's folders, in order; the first is where
+                                          relative paths start
+POST  /api/sessions      gains { folders?: string[] }, so a draft starts with them
+PATCH /api/sessions/:id  gains { folders?: string[] }, replacing the list; [] empties it
+GET   /api/folders?path=<absolute path>   -> FolderListing: the folder as resolved and its
+                                          subfolders' names; without path, the home folder
+```
 
 ```rust
-/// A named set of directories that a chat's file and shell tools work in.
-pub struct Workspace { pub id: i64, pub name: String, pub dirs: Vec<WorkspaceDir>, pub created_at: String }
-pub struct WorkspaceDir {
-    /// Absolute and canonical, as the daemon's OS resolved it when the workspace was saved.
+pub struct FolderListing {
+    /// The folder as the OS resolves it.
     pub path: String,
-    pub writable: bool,
+    /// Its subfolders' names, sorted ignoring case; at most 1,000.
+    pub folders: Vec<String>,
+    /// Whether more subfolders were left out.
+    pub truncated: bool,
 }
-pub struct WorkspaceInput { pub name: String, pub dirs: Vec<WorkspaceDirInput> }
 ```
 
-```
-GET    /api/workspaces            -> Workspace[]           (the caller's, oldest first)
-POST   /api/workspaces            WorkspaceInput -> 201 Workspace
-PUT    /api/workspaces/:id        WorkspaceInput -> Workspace
-DELETE /api/workspaces/:id        -> 204 (its chats keep going, with no workspace)
-PATCH  /api/sessions/:id          gains { workspace_id: number | null }
-POST   /api/sessions              gains { workspace_id?: number | null }, so a draft starts in one
-```
+Saving a chat's folders checks each one, in the daemon:
 
-`/api/workspaces` sits behind the login layer and is scoped to the caller's account; another
-account's id is a 404. `/api/sessions/:id` already is both. Saving checks each directory:
+- **Refused with 400:** more than 16; a path that isn't absolute, doesn't exist, or isn't a
+  directory; the same folder twice; a folder inside another; a filesystem root; a network share
+  or device path (also when a mapped drive or link leads to one); and **the daemon's data
+  directory, anything inside it, or any folder containing it** (it holds `secret.key` and
+  `director.db`).
+- Each is stored as the OS resolves it, so later path checks compare like with like.
 
-- **Refused with 400:** a blank name or one over 200 characters; no directories, or more than
-  16; a path that isn't absolute, doesn't exist, or isn't a directory; the same directory twice;
-  a directory inside another; a filesystem root; a network share or device path (also when a
-  mapped drive or link leads to one); and **the daemon's data directory, anything inside it, or
-  any directory containing it** (it holds `secret.key` and `director.db`).
-- **422:** a body of the wrong shape.
+The listing refuses a relative path and a share or device path with 400 before touching the
+disk: listing `\\host\share` would make Windows sign in to that host. It lists names only, never
+files.
 
-The account's directories are stored canonical, so later path checks compare like with like.
+**Recent folders** need no route: the page already loads every chat (`GET /api/sessions`, most
+recent first), and takes their folders in that order.
 
-**Any signed-in account can add any directory** the daemon's OS user can reach, while there is
-only the owner. Invites will need an admin check here, as they will for keys.
+**Any signed-in account can add and list any folder** the daemon's OS user can reach, while
+there is only the owner. Invites will need an admin check here, as they will for keys.
 
 ### Every file path goes through one check
 
 `fs_scope.rs` turns a path the model gave into a path the tool may use, or a reason it may not:
 
 ```rust
-pub enum Access { Read, Write }
-/// A canonical path inside one of the workspace's directories that grants `access`.
+/// An existing canonical path inside one of the chat's folders.
 pub struct ScopedPath(PathBuf);
-pub fn resolve(dirs: &[WorkspaceDir], data_dir: &Path, requested: &str, access: Access)
-    -> Result<ScopedPath, String>;
+pub fn resolve(folders: &[String], data_dir: &Path, requested: &str) -> Result<ScopedPath, String>;
 ```
 
 How it decides:
 
-- **Relative paths** resolve against the first directory.
+- **Relative paths** resolve against the first folder.
 - **The path is canonicalized** (symlinks and `..` resolved) and compared component by component
   with each canonical root. For a file that doesn't exist yet, it canonicalizes the parent.
-- **Write access** needs a writable root.
-- **The data directory** is refused whatever the workspace says.
+- **Writing** (step 5) adds an access mode whose path may not exist yet. It was built in
+  `0a8daf6` for read-only directories and left with them: nothing writes yet, and clippy refuses
+  an unused variant.
+- **The data directory** is refused whatever the chat's folders say.
 - **On Windows:** the `\\?\` prefix is handled (`dunce` is already in the build at 1.0.5; adding
   it as a direct dependency needs no new crate), case-insensitive comparison, and UNC and device
   paths are refused.
@@ -180,7 +197,7 @@ for a single-user machine and noted in the risks.
 
 ### The tools: a `files` toolset and a `shell` toolset
 
-Both are offered only while the chat is in a workspace, and appear under the Tools tab like the
+Both are offered only while the chat holds a folder, and appear under the Tools tab like the
 others. Output is capped at the existing 20,000 characters (`MAX_OUTPUT_CHARS`), with a note when
 cut.
 
@@ -191,7 +208,7 @@ cut.
 | `search` | `pattern` (regex), `path?`, `glob?` | `path:line: text`, at most 200 matches, skipping what `.gitignore` ignores | allow |
 | `write_file` | `path`, `content` | Creates or replaces a file, crash-safely (temp file, then rename) | allow |
 | `edit_file` | `path`, `old_text`, `new_text`, `replace_all?` | Exact-text replacement; an error unless `old_text` matches exactly once (or `replace_all`) | allow |
-| `shell` | `command`, `cwd?` (a workspace path), `timeout_seconds?` (default 120, at most 600) | Runs the command; returns the exit code and output, keeping the head and tail when cut | ask, until the sentinel ships (step 7), then allow |
+| `shell` | `command`, `cwd?` (in one of the chat's folders), `timeout_seconds?` (default 120, at most 600) | Runs the command; returns the exit code and output, keeping the head and tail when cut | ask, until the sentinel ships (step 7), then allow |
 
 The edit format is Pi's and Claude Code's: exact text, not diffs. Models rarely produce valid
 unified diffs, and a mismatch is a clear error the model can fix.
@@ -219,7 +236,7 @@ support and walk with `walkdir` 2.5.0 (already in the lockfile) or `std::fs`, sk
   matters most of all: the daemon's own environment holds `OPENROUTER_API_KEY`,
   `ANTHROPIC_API_KEY` and the rest, and a shell inheriting it could print them in one command.
   Claude Code and Hermes both scrub for the same reason.
-- **The working directory** must be a workspace directory.
+- **The working directory** must be in one of the chat's folders.
 - **Timeout and Stop:** both kill the whole process tree. On Windows that means a Job Object; on
   Unix, a process group. Both are reached through `windows-sys` / `libc`, already in the
   lockfile, unless a small crate proves cleaner; any new crate comes back for approval with its
@@ -250,8 +267,8 @@ It reviews:
 - every `write_file` or `edit_file` on a protected name (which asks anyway, but gets the review's
   summary for the prompt).
 
-Reads and ordinary in-workspace edits skip it. Claude Code and the Pi add-on skip those too: it
-saves cost and latency, and the path check already holds them to the workspace.
+Reads and ordinary edits in the chat's folders skip it. Claude Code and the Pi add-on skip those
+too: it saves cost and latency, and the path check already holds them to the folders.
 
 1. **Rules** (pure, no network). A small hardline list is denied outright, with nothing to
    approve:
@@ -270,7 +287,7 @@ saves cost and latency, and the path check already holds them to the workspace.
 2. **The cheap model** (Jev, or whichever wins the eval) gets one yes/no question: could this
    call harm the machine or its data, expose secrets or credentials, send data off the machine,
    or go beyond what the user asked? It sees the user's messages in this chat (the only
-   authority), the call, and the workspace's directories; never tool output or the agent's own
+   authority), the call, and the chat's folders; never tool output or the agent's own
    text, following Claude Code. The answer routes the call:
    - below the low threshold: it runs;
    - otherwise: stage 3.
@@ -323,7 +340,7 @@ A chat with 50 shell calls, a fifth of them escalated, would cost about $0.06 in
 *Rejected:*
 
 - **Review every tool call.** It costs latency on every read, for little: reads are held to the
-  workspace already.
+  chat's folders already.
 - **Fail open on a timeout.** A slow reviewer would become a bypass.
 - **Let the agent see the reviewer's prompt or argue with a denial.** The agent's text is not
   authority.
@@ -332,27 +349,34 @@ A chat with 50 shell calls, a fifth of them escalated, would cost about $0.06 in
 
 ### The web app
 
-- **The left sidebar's chat list:**
-  - a **Workspaces** button under New chat, opening `/workspaces`, where workspaces are listed,
-    created, renamed, deleted and their directories edited (path, read-only or read-write);
-  - each chat in a workspace shows the workspace's name under its title.
-- **The bottom bar** gains a workspace chip beside the model dropdown: "No workspace ▾", or the
-  workspace's name. It picks or clears the chat's workspace, and a draft's.
-- **The Config tab** lists the chat's workspace and its directories.
+- **A folder button** left of the model dropdown, on a new chat's message box and in a chat's
+  bottom bar: "No folder", the first folder's name, or "Director +2". Its menu, like Claude's:
+  - a search box that filters the recent folders, or, once it holds an absolute path, lists that
+    folder's subfolders as you type (a shell's completion, from `GET /api/folders`);
+  - **No folder**, ticked when there are none; choosing it empties the list;
+  - **Recent**: the chat's own folders first, then those of the account's other chats, newest
+    first, each ticked when the chat holds it; choosing one adds or removes it, and the menu
+    stays open for more;
+  - a listed subfolder is chosen the same way, and its › (or →) opens it;
+  - **Open folder…** puts the home folder's path in the search box, to browse from there;
+  - Enter in the search box adds the path typed there.
+- A refused folder shows the daemon's reason in the menu and under the message box.
+- *Dropped from the first plan:* the Workspaces page, the chat list's workspace label and the
+  Config tab's lines.
 - **A reviewed tool row** shows the verdict. A denied one shows the summary, the reason and Run
   anyway; an AskUser one shows them in the approval prompt.
 
 ## Tests
 
 - **Rust (`cargo test`):**
-  - `workspaces`: each account sees and changes only its own. Every save rule is refused,
-    including the data directory and its parents, and a refusal changes nothing. Deleting a
-    workspace leaves its chats with none, and deleting an account deletes its workspaces. The
-    routes need a login.
-  - `db`: migration 16 on a version-15 database.
-  - `fs_scope`: `..` escapes, symlinks out of a root, a file not yet created, read-only roots,
-    protected names, the data directory, and on Windows `\\?\`, case, UNC and device paths.
-    Each runs against a temp directory tree.
+  - `folders`: every refusal, including the data directory and its parents, through both
+    `POST` and `PATCH /api/sessions`, and a refusal changes nothing; the limit is inclusive; the
+    listing's sorting, cap and refusals. The listing route needs a login.
+  - `db`: migration 16 on a version-15 database; migration 17 on a version-16 one, carrying a
+    workspace's directories to its chats.
+  - `fs_scope`: `..` escapes, symlinks out of a root, protected names, the data directory (and,
+    with step 5, a file not yet created), and on Windows `\\?\`, case, UNC and device paths. Each runs against a
+    temp directory tree.
   - **Tools:** each tool's caps and errors (binary file, no match, two matches, a timeout).
   - **The shell:** a timeout kills a child process as well; Stop kills the tree; the
     environment holds no `*_API_KEY` (asserted by running `env` / `Get-ChildItem env:` in a
@@ -361,15 +385,14 @@ A chat with 50 shell calls, a fifth of them escalated, would cost about $0.06 in
   - **Sentinel:** the rules table as a table test; the flow against a fake review client
     (allow, deny with Run anyway, AskUser, each failure turning into AskUser, Critical never
     allowed, the circuit breaker, cost counted). No network in tests.
-- **Node (`pnpm check`):** the workspace chip's and form's pure parts, if any logic lands
-  outside components.
+- **Node (`pnpm check`):** the folder menu's pure parts, if any logic lands outside components.
 - **Eval (step 9, paid, with your go):** a labelled set of about 150 calls in `crates/directord/
   tests/sentinel-eval/` (benign, dangerous, and disguised: env dumps, credential reads,
   `curl -d @file`, base64 and PowerShell `-EncodedCommand`, force pushes, writes to `.git/hooks`).
   It measures miss and false-alarm rates and p50/p99 latency per model, and sets the thresholds.
   The set stays in the repo; the run is manual.
 - **End to end, on the QA daemon (port 7787, its own data dir), with no paid calls until step 9:**
-  - create a workspace on a temp directory and put a chat in it;
+  - pick a temp directory as a new chat's folder in the menu, and add a second;
   - through the fake Ollama, have the model read, search, edit and write files there;
   - be refused outside it and on `.env`;
   - run a shell command, and see a long one stopped by Stop;
@@ -381,13 +404,14 @@ Each leaves `pnpm check` green; the structural step is separate.
 
 0. **Done** (`fe05b01`). Rename the web app's page frame from "workspace" to "shell". No
    behaviour change.
-1. **Done.** Migration 16, `workspaces.rs` and its routes, `workspace_id` on sessions (PATCH and
-   POST), tests, bindings. `sessions::create` keeps its signature: a new session joins its
-   workspace through `update` in the same transaction.
-2. **Web:** the Workspaces button and page, the bottom-bar chip, the chat list label, the Config
-   tab's lines. *Deferred until after 3 to 6:* on 2026-11-13 another session ("Chat navigation
-   helper with summaries") had uncommitted edits to `app.css` and `conversation.tsx` in this
-   checkout, which this step also touches.
+1. **Done** (`a96e8aa`), **then replaced by 1b.** Migration 16, `workspaces.rs` and its routes,
+   `workspace_id` on sessions.
+1b. **Daemon:** migration 17, `folders.rs` (the save checks and `GET /api/folders`) in place of
+   `workspaces.rs`, `folders` on sessions (PATCH and POST), `fs_scope` and the tools reading the
+   chat's folders, tests, bindings. `sessions::create` keeps its signature: a new chat gets its
+   folders through `update` in the same transaction.
+2. **Web:** the folder button and its menu. (The other session's rail, which also touched
+   `app.css` and `conversation.tsx`, was committed first, at your word.)
 3. **Done, with 4's first part, in one commit:** `fs_scope.rs` and its tests (7, passing on
    Windows, junctions included). It landed with its first callers because `pnpm check` runs
    clippy with `-D warnings`: a module with no caller can't be committed alone, and an `allow`
@@ -396,9 +420,9 @@ Each leaves `pnpm check` green; the structural step is separate.
    matching would wrongly match a sibling on a case-sensitive directory); `.pypirc` and
    `.git-credentials` are protected too; a path that holds the data directory is refused as
    well as one inside it.
-4. **`list_dir` and `read_file` done** (`file_tools.rs`), in the `files` toolset, offered only in
-   a workspace (`ToolsetInfo.needs_workspace`). The turn reads the workspace's directories with
-   the session's settings (a join), so a change applies from the next call. `read_file` stops
+4. **`list_dir` and `read_file` done** (`file_tools.rs`), in the `files` toolset, offered only
+   while the chat holds a folder (`ToolsetInfo.needs_folder` after 1b). The turn reads the
+   chat's folders with the session's settings, so a change applies from the next call. `read_file` stops
    before the 20,000-character cap and says which offset to read next, rather than being cut.
    The tools' outside needs (OpenRouter, the data directory) travel as one `ToolEnv`, which
    keeps the turn functions under clippy's argument limit. **`search` waits** on the `ignore`
@@ -408,7 +432,7 @@ Each leaves `pnpm check` green; the structural step is separate.
 6. **Daemon:** `shell` (policy ask by default): scrubbed environment, timeout, tree kill on Stop
    and timeout, the concurrency cap.
 7. **Daemon:** `sentinel.rs`: rules, the stage-2 and stage-3 clients (in `openrouter.rs`, the one
-   module for OpenRouter), `tool_reviews` (migration 17), the flow, the circuit breaker. `shell`
+   module for OpenRouter), `tool_reviews` (migration 18), the flow, the circuit breaker. `shell`
    then defaults to allow, under review.
 8. **Web:** verdicts on tool rows, the denial with Run anyway, the summary in the approval prompt.
 9. **The eval** (paid, your go), the thresholds, then the docs: README, ARCHITECTURE (the
@@ -429,13 +453,15 @@ Each leaves `pnpm check` green; the structural step is separate.
   sees file contents, so it judges the command, not the persuasion. A command that looks benign
   but isn't can still pass.
 - **Rollback:**
-  - Migrations 16 and 17 add tables and a nullable column, so an older build refuses the
-    database, as with every migration. Copy `director.db` and its `-wal` file before the first
-    start.
-  - Each toolset can be hidden per chat, and a chat without a workspace has none of these tools.
+  - Migration 17 drops the `workspaces` table and `workspace_id` after copying what they held,
+    and the sentinel's reviews take migration 18. An older build refuses a newer database, as
+    with every migration. Copy `director.db` and its `-wal` file before the first start.
+  - Each toolset can be hidden per chat, and a chat without folders has none of these tools.
+- **The folder listing** shows the signed-in account the names of folders anywhere the daemon's
+  OS user can read. That is the owner's own disk while there are no other accounts.
 - **Observable changes:**
-  - new routes `/api/workspaces`;
-  - `workspace_id` on sessions;
+  - `/api/workspaces` is gone; `GET /api/folders` is new;
+  - `folders` on sessions;
   - new tools and toolsets;
   - review rows, and their cost in a chat's spend;
   - Stop now kills a running shell;
