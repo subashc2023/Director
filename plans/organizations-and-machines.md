@@ -337,7 +337,8 @@ CREATE TABLE invites (
 Each leaves `pnpm check` green; the structural ones change no behavior.
 
 1. **Structural:** `crates/director-machine` as a library; move `fs_scope`, `file_tools` and the
-   folder checks into it; `directord` depends on it. Tests move unchanged.
+   folder checks into it; `directord` depends on it. Tests move unchanged. *Done:* `Outcome`
+   moved too, since the file tools return it; the `/api/folders` route stays in `directord`.
 2. **Structural:** the protocol types and `serve`; `directord`'s file tools and folder routes
    call `serve` in process.
 3. **Machines on the server:** the migration (`machines`, join codes, `chat_sessions.machine_id`,

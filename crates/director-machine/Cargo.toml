@@ -1,0 +1,28 @@
+[package]
+name = "director-machine"
+description = "Director machine: what touches a computer's disk for a Director server, held to the folders a chat works in."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Paths as the OS resolves them, without Windows' `\\?\` prefix where it isn't needed. Already in
+# the build through aws-lc-sys, at this version.
+dunce = "=1.0.5"
+# The temp file's random name in a crash-safe replace.
+getrandom = "=0.4.3"
+# The `search` tool's walk, skipping what .gitignore ignores: ripgrep's own walker, by its author.
+ignore = "=0.4.34"
+# The `search` tool's patterns, matched in linear time whatever the model sends. Already in the
+# build through tracing-subscriber, at this version.
+regex = "=1.13.1"
+serde = { version = "1.0.229", features = ["derive"] }
+ts-rs = "12.0.1"
+
+[target.'cfg(windows)'.dependencies]
+# `MoveFileExW` with `MOVEFILE_WRITE_THROUGH`, the durable rename `write_file` and `edit_file`
+# replace a file with. Already in the build, at this version.
+windows-sys = { version = "=0.61.2", features = ["Win32_Storage_FileSystem"] }
+
+[dev-dependencies]
+tempfile = "3"

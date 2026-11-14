@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/directord", "apps/desktop/src-tauri"]
+members = ["crates/directord", "crates/director-machine", "apps/desktop/src-tauri"]
 
 [workspace.package]
 version = "0.1.0"

@@ -788,6 +788,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "director-machine"
+version = "0.1.0"
+dependencies = [
+ "dunce",
+ "getrandom 0.4.3",
+ "ignore",
+ "regex",
+ "serde",
+ "tempfile",
+ "ts-rs",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "directord"
 version = "0.1.0"
 dependencies = [
@@ -795,11 +809,11 @@ dependencies = [
  "aws-lc-rs",
  "axum",
  "base64 0.23.1",
+ "director-machine",
  "dotenvy",
  "dunce",
  "getrandom 0.4.3",
  "http-body-util",
- "ignore",
  "regex",
  "reqwest",
  "rusqlite",
@@ -813,7 +827,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "ts-rs",
- "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -8,50 +8,21 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use director_machine::Outcome;
+use director_machine::file_tools;
+use director_machine::fs_scope::ScopedPath;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use ts_rs::TS;
 
 use crate::chat_completions::ToolSpec;
-use crate::file_tools;
-use crate::fs_scope::ScopedPath;
 use crate::money::UsdNanos;
 use crate::openrouter::{Balance, Budget, KeyStatus, OpenRouter, OpenRouterError, PeriodSpend};
 use crate::projects;
 
-/// Longest tool output kept, in characters; the rest is cut with a note.
-pub const MAX_OUTPUT_CHARS: usize = 20_000;
 /// Longest unknown tool name echoed back to the model, in characters.
 const MAX_ECHOED_NAME_CHARS: usize = 64;
-
-/// What a tool call produced. `is_error` tells the model (and the UI) the call did not work.
-#[derive(Debug, PartialEq)]
-pub struct Outcome {
-    pub output: String,
-    pub is_error: bool,
-}
-
-impl Outcome {
-    pub fn ok(output: String) -> Self {
-        Self::new(output, false)
-    }
-
-    pub fn error(message: impl Into<String>) -> Self {
-        Self::new(message.into(), true)
-    }
-
-    fn new(output: String, is_error: bool) -> Self {
-        let output = match output.char_indices().nth(MAX_OUTPUT_CHARS) {
-            Some((end, _)) => format!(
-                "{}\n[output truncated at {MAX_OUTPUT_CHARS} characters]",
-                &output[..end]
-            ),
-            None => output,
-        };
-        Self { output, is_error }
-    }
-}
 
 /// A validated tool call, grouped by how it runs.
 #[derive(Debug, PartialEq)]
@@ -1155,16 +1126,6 @@ mod tests {
     fn a_huge_unknown_tool_name_is_not_echoed_whole() {
         let err = Tool::parse(&"n".repeat(10_000), "{}").unwrap_err();
         assert!(err.len() < 300, "{}", err.len());
-    }
-
-    #[test]
-    fn long_output_is_cut_with_a_note_counting_characters() {
-        let exact = "é".repeat(MAX_OUTPUT_CHARS);
-        assert_eq!(Outcome::ok(exact.clone()).output, exact);
-        let cut = Outcome::ok(format!("{exact}é")).output;
-        assert!(cut.starts_with(&exact));
-        assert!(cut.ends_with("[output truncated at 20000 characters]"));
-        assert!(!cut.starts_with(&format!("{exact}é")));
     }
 
     #[test]

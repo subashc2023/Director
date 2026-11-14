@@ -27,6 +27,9 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
+use director_machine::Outcome;
+use director_machine::folders;
+use director_machine::fs_scope::{self, ScopedPath};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -39,8 +42,6 @@ use crate::chat_completions::{
 };
 use crate::chat_store::{self, ChatEntry, HISTORY_CHAR_BUDGET};
 use crate::db::Db;
-use crate::folders;
-use crate::fs_scope::{self, ScopedPath};
 use crate::http::{ApiError, ApiErrorBody};
 use crate::inference::{Ended, Inference};
 use crate::money::UsdNanos;
@@ -50,7 +51,7 @@ use crate::sessions::{
     self, NewSession, NewSessionReply, Session, SessionContext, SessionDefaults, SessionState,
     SessionUpdate,
 };
-use crate::tools::{self, Outcome, Policy, Tool, ToolSettings, ToolsetInfo};
+use crate::tools::{self, Policy, Tool, ToolSettings, ToolsetInfo};
 
 /// Model calls in one turn, however the turn goes.
 const MAX_MODEL_CALLS: usize = 10;

@@ -11,6 +11,7 @@
 use std::error::Error;
 use std::time::Duration;
 
+use director_machine::Outcome;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Serialize;
 use serde_json::Value;
@@ -19,7 +20,6 @@ use ts_rs::TS;
 use crate::chat_completions::{Completion, Message, Native, ToolCall};
 use crate::money::UsdNanos;
 use crate::providers::{self, Dialect, Wire};
-use crate::tools::Outcome;
 
 /// Most entries one `GET /api/chat` returns.
 pub const PAGE_LIMIT: usize = 500;

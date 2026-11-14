@@ -9,8 +9,7 @@ use ignore::WalkBuilder;
 use ignore::overrides::OverrideBuilder;
 use regex::bytes::Regex;
 
-use crate::fs_scope;
-use crate::tools::{MAX_OUTPUT_CHARS, Outcome};
+use crate::{MAX_OUTPUT_CHARS, Outcome, fs_scope};
 
 /// Most entries `list_dir` shows; it says how many it left out.
 pub const MAX_ENTRIES: usize = 1_000;

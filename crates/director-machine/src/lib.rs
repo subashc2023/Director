@@ -1,0 +1,57 @@
+//! director-machine: what touches a computer's disk on a Director server's behalf. The file tools
+//! (`file_tools`), the check that holds every path they get to a chat's folders (`fs_scope`), and
+//! the checks and listing for choosing those folders (`folders`).
+//!
+//! The server, `directord`, calls it in process for its own disk. The `director-machine` program
+//! will call it for requests from a server elsewhere (plans/organizations-and-machines.md), so
+//! both run the same code.
+
+pub mod file_tools;
+pub mod folders;
+pub mod fs_scope;
+
+/// Longest tool output kept, in characters; the rest is cut with a note.
+pub const MAX_OUTPUT_CHARS: usize = 20_000;
+
+/// What a tool call produced. `is_error` tells the model (and the UI) the call did not work.
+#[derive(Debug, PartialEq)]
+pub struct Outcome {
+    pub output: String,
+    pub is_error: bool,
+}
+
+impl Outcome {
+    pub fn ok(output: String) -> Self {
+        Self::new(output, false)
+    }
+
+    pub fn error(message: impl Into<String>) -> Self {
+        Self::new(message.into(), true)
+    }
+
+    fn new(output: String, is_error: bool) -> Self {
+        let output = match output.char_indices().nth(MAX_OUTPUT_CHARS) {
+            Some((end, _)) => format!(
+                "{}\n[output truncated at {MAX_OUTPUT_CHARS} characters]",
+                &output[..end]
+            ),
+            None => output,
+        };
+        Self { output, is_error }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_output_is_cut_with_a_note_counting_characters() {
+        let exact = "é".repeat(MAX_OUTPUT_CHARS);
+        assert_eq!(Outcome::ok(exact.clone()).output, exact);
+        let cut = Outcome::ok(format!("{exact}é")).output;
+        assert!(cut.starts_with(&exact));
+        assert!(cut.ends_with("[output truncated at 20000 characters]"));
+        assert!(!cut.starts_with(&format!("{exact}é")));
+    }
+}

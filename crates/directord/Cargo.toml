@@ -11,15 +11,14 @@ argon2 = "=0.6.0"
 aws-lc-rs = { version = "=1.19.0", default-features = false, features = ["aws-lc-sys", "alloc"] }
 axum = "0.8.9"
 base64 = "=0.23.1"
+director-machine = { path = "../director-machine" }
 dotenvy = "=0.15.7"
-# Paths as the OS resolves them, without Windows' `\\?\` prefix where it isn't needed (workspace
-# directories). Already in the build through aws-lc-sys, at this version.
+# Paths as the OS resolves them, without Windows' `\\?\` prefix where it isn't needed (the data
+# directory). Already in the build through aws-lc-sys, at this version.
 dunce = "=1.0.5"
 getrandom = "=0.4.3"
-# The `search` tool's walk, skipping what .gitignore ignores: ripgrep's own walker, by its author.
-ignore = "=0.4.34"
-# The `search` tool's patterns, matched in linear time whatever the model sends. Already in the
-# build through tracing-subscriber, at this version.
+# The `search` tool's patterns, compiled when a call is parsed. Already in the build through
+# tracing-subscriber, at this version.
 regex = "=1.13.1"
 # rustls (aws-lc-rs) with the OS trust store; no system proxy lookup, no implicit JSON or
 # decompression. We read bodies ourselves, with a size cap, and parse them with serde_json.
@@ -33,11 +32,6 @@ tower-http = { version = "0.7.1", features = ["fs", "trace"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 ts-rs = "12.0.1"
-
-[target.'cfg(windows)'.dependencies]
-# `MoveFileExW` with `MOVEFILE_WRITE_THROUGH`, the durable rename `write_file` and `edit_file`
-# replace a file with. Already in the build, at this version.
-windows-sys = { version = "=0.61.2", features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 # `channel`: the fake model endpoint's streamed replies. No crate beyond what's already built.
