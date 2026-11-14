@@ -35,7 +35,9 @@ features:
   - Each model call records the team that paid (`chat_entries.team_id`); a team's spend sums
     them, for its managers.
   - The first account's org is marked as the operator's. Its team uses the deployment's own keys
-    (the environment), and only that account may use "This computer".
+    (the environment), and only that account may use "This computer", the daemon's own disk. A
+    server with a public URL offers that disk to nobody: `Machines` refuses everything asked of it
+    there.
 - **Projects.** Create and list, per team.
 - **Usage** (`openrouter.rs`, `/usage` pages; the code still calls it supply). Read-only views of
   OpenRouter:
@@ -183,14 +185,15 @@ writes them to `apps/web/app/bindings`, and `pnpm check` typechecks the UI again
 client/daemon drift is a compile error. *Rejected for now:* OpenAPI (utoipa). Worth it once
 third parties consume the API.
 
-**4. Accounts, on loopback only for now.** Every request passes these layers, in order:
+**4. Accounts, on loopback or behind a proxy.** Every request passes these layers, in order:
 
-1. **The `Host` check.** A request whose `Host` isn't a loopback name is rejected, which blocks DNS
-   rebinding.
-2. **The `Origin` check.** A non-GET request whose `Origin` isn't a loopback origin is rejected.
+1. **The `Host` check.** A request whose `Host` is neither a loopback name nor the public URL's
+   host (`DIRECTOR_PUBLIC_URL`) is rejected, which blocks DNS rebinding.
+2. **The `Origin` check.** A non-GET request whose `Origin` is neither a loopback origin nor the
+   public URL is rejected.
 3. **The login check.** A route that isn't public needs a login: a random token in an HttpOnly,
-   `SameSite=Strict` cookie. Only the token's SHA-256 is stored, so a copy of the database can't
-   be replayed as cookies.
+   `SameSite=Strict` cookie, also `Secure` on a server with a public URL. Only the token's SHA-256
+   is stored, so a copy of the database can't be replayed as cookies.
 
 How accounts work:
 
@@ -200,9 +203,10 @@ How accounts work:
 - **The served UI** gets a strict Content-Security-Policy. The hashes of React Router's inline
   scripts are computed from `index.html` at startup.
 
-`directord` still binds only loopback addresses, because it serves plain HTTP. Remote access comes
-later, likely `tailscale serve` in front of the loopback daemon, adding TLS and Tailscale's
-identity.
+`directord` still binds only loopback addresses, because it serves plain HTTP. Other computers
+reach it through a proxy on the same server that terminates TLS (Caddy, or `tailscale serve` for
+a tailnet), at the `https://` address `DIRECTOR_PUBLIC_URL` names. *Rejected for now:* serving TLS
+in the daemon, which would mean certificates and their renewal in the daemon too.
 
 *Rejected:*
 

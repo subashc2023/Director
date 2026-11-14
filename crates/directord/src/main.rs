@@ -78,6 +78,21 @@ async fn run() -> Result<(), BoxError> {
         .into());
     }
 
+    // Empty is unset, as in a `.env` that lists the variable without a value.
+    let public_url = match env_or("DIRECTOR_PUBLIC_URL", "")?.as_str() {
+        "" => None,
+        raw => Some(Arc::new(
+            http::PublicUrl::parse(raw).map_err(|why| format!("DIRECTOR_PUBLIC_URL {why}"))?,
+        )),
+    };
+    match &public_url {
+        Some(url) => tracing::info!(
+            public_url = url.origin(),
+            "reached through a proxy: login cookies are Secure, and this computer serves no folders"
+        ),
+        None => tracing::info!("no public URL: reached on loopback only"),
+    }
+
     let data_dir =
         PathBuf::from(env::var_os("DIRECTOR_DATA_DIR").unwrap_or(DEFAULT_DATA_DIR.into()));
     std::fs::create_dir_all(&data_dir)
@@ -124,7 +139,9 @@ async fn run() -> Result<(), BoxError> {
         model,
         |provider| bases[provider.id].clone(),
     ));
-    let machines = Arc::new(machines::Machines::new(db.clone(), Arc::clone(&data_dir)));
+    // A server with a public URL never offers its own disk to anyone.
+    let this_computer = public_url.is_none().then(|| Arc::clone(&data_dir));
+    let machines = Arc::new(machines::Machines::new(db.clone(), this_computer));
     let chat = Arc::new(chat::Chat::new(
         db.clone(),
         Arc::clone(&inference),
@@ -133,15 +150,19 @@ async fn run() -> Result<(), BoxError> {
     ));
 
     let web_dir = web_dir()?;
+    let accounts = auth::Config {
+        secure_cookies: public_url.is_some(),
+    };
     let app = http::router(
         http::AppState {
-            auth: Arc::new(auth::Auth::new(db.clone(), Arc::clone(&keys))),
+            auth: Arc::new(auth::Auth::new(db.clone(), Arc::clone(&keys), accounts)),
             orgs: Arc::new(orgs::Orgs::new(db.clone(), keys)),
             db,
             openrouter,
             chat: Arc::clone(&chat),
             inference,
             machines: Arc::clone(&machines),
+            public_url,
         },
         web_dir.as_deref(),
     )

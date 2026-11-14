@@ -12,6 +12,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tower_http::services::{ServeDir, ServeFile};
@@ -39,6 +40,54 @@ pub struct AppState {
     pub inference: Arc<Inference>,
     pub machines: Arc<Machines>,
     pub orgs: Arc<Orgs>,
+    /// Where browsers reach this server from elsewhere, if they do (`DIRECTOR_PUBLIC_URL`).
+    pub public_url: Option<Arc<PublicUrl>>,
+}
+
+/// The address browsers reach this server at from other computers (`DIRECTOR_PUBLIC_URL`), through
+/// a proxy that terminates TLS: requests may name it as well as loopback.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PublicUrl {
+    /// As a browser sends it in `Origin`: `https://director.example.com`, with a port only when it
+    /// isn't 443.
+    origin: String,
+    /// As a request names it in `Host`: the host, and the port as above.
+    host: String,
+}
+
+impl PublicUrl {
+    /// `raw` must be https, since browsers send passwords and the login cookie to it, and nothing
+    /// after the host and port but an optional `/`, since the web app and the API are served from
+    /// the root. The message doesn't repeat `raw`.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let url = Url::parse(raw).map_err(|err| format!("isn't a URL: {err}"))?;
+        if url.scheme() != "https" {
+            return Err("must be https: browsers send passwords and the login cookie to it".into());
+        }
+        let bare = url.username().is_empty()
+            && url.password().is_none()
+            && url.path() == "/"
+            && url.query().is_none()
+            && url.fragment().is_none();
+        let Some(host) = url.host_str().filter(|_| bare) else {
+            return Err(
+                "must be the server's address alone, such as https://director.example.com".into(),
+            );
+        };
+        // `port` is `None` for 443, as browsers leave it out of `Host` and `Origin` then.
+        let host = match url.port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_owned(),
+        };
+        Ok(Self {
+            origin: url.origin().ascii_serialization(),
+            host,
+        })
+    }
+
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
 }
 
 /// Builds the whole HTTP app. With `web_dir`, also serves that directory (a built SPA) for
@@ -75,8 +124,14 @@ pub fn router(state: AppState, web_dir: Option<&Path>) -> io::Result<Router> {
     // The last layer added runs first: headers wrap everything, so refusals carry them too.
     Ok(app
         .layer(middleware::from_fn_with_state(state.auth, authenticate))
-        .layer(middleware::from_fn(require_local_origin))
-        .layer(middleware::from_fn(require_loopback_host))
+        .layer(middleware::from_fn_with_state(
+            state.public_url.clone(),
+            require_known_origin,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.public_url,
+            require_known_host,
+        ))
         .layer(middleware::from_fn_with_state(csp, security_headers))
         .layer(TraceLayer::new_for_http()))
 }
@@ -158,24 +213,34 @@ impl From<OpenRouterError> for ApiError {
     }
 }
 
-/// Rejects requests whose Host isn't a loopback name (`main` also refuses non-loopback binds).
-/// Without it, any web page could drive the API by pointing its own hostname at 127.0.0.1 (DNS
-/// rebinding): the browser would treat the daemon as that page's own origin and send the login
-/// cookie along.
-async fn require_loopback_host(req: Request, next: Next) -> Response {
+/// Rejects requests whose Host is neither a loopback name nor the public URL's (`main` also
+/// refuses non-loopback binds, so the public URL is reached through a proxy that passes its Host
+/// on). Without it, any web page could drive the API by pointing its own hostname at 127.0.0.1
+/// (DNS rebinding): the browser would treat the daemon as that page's own origin and send the
+/// login cookie along.
+async fn require_known_host(
+    State(public): State<Option<Arc<PublicUrl>>>,
+    req: Request,
+    next: Next,
+) -> Response {
     let host = req
         .headers()
         .get(header::HOST)
         .and_then(|h| h.to_str().ok());
-    if host.is_some_and(is_loopback_host) {
-        next.run(req).await
-    } else {
-        ApiError::new(
-            StatusCode::FORBIDDEN,
-            "address the daemon as localhost, 127.0.0.1 or [::1]",
-        )
-        .into_response()
+    let known = host.is_some_and(|host| {
+        is_loopback_host(host)
+            || public
+                .as_ref()
+                .is_some_and(|url| host.eq_ignore_ascii_case(&url.host))
+    });
+    if known {
+        return next.run(req).await;
     }
+    let message = match public {
+        Some(url) => format!("address the server as {}", url.origin),
+        None => "address the daemon as localhost, 127.0.0.1 or [::1]".to_owned(),
+    };
+    ApiError::new(StatusCode::FORBIDDEN, message).into_response()
 }
 
 /// True for `localhost`, `127.0.0.1` and `[::1]`, with or without a port.
@@ -189,14 +254,24 @@ fn is_loopback_host(host: &str) -> bool {
 
 /// Refuses a state-changing request (anything but GET and HEAD) that a page on another site
 /// sent: its `Origin` must be http(s) on a loopback name, any port (so the Vite dev server
-/// works). Requests without `Origin`, such as `curl`'s, pass; the browser always sends it on
-/// cross-site POSTs. `SameSite=Strict` already keeps the login cookie off those requests; this
-/// is the second layer. With no CORS headers anywhere, a preflight (OPTIONS) from another
-/// origin is refused here too.
-async fn require_local_origin(req: Request, next: Next) -> Response {
+/// works), or the public URL's. Requests without `Origin`, such as `curl`'s, pass; the browser
+/// always sends it on cross-site POSTs. `SameSite=Strict` already keeps the login cookie off
+/// those requests; this is the second layer. With no CORS headers anywhere, a preflight
+/// (OPTIONS) from another origin is refused here too.
+async fn require_known_origin(
+    State(public): State<Option<Arc<PublicUrl>>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let known = |origin: &str| {
+        is_loopback_origin(origin)
+            || public
+                .as_ref()
+                .is_some_and(|url| origin.eq_ignore_ascii_case(&url.origin))
+    };
     if !matches!(*req.method(), Method::GET | Method::HEAD)
         && let Some(origin) = req.headers().get(header::ORIGIN)
-        && !origin.to_str().is_ok_and(is_loopback_origin)
+        && !origin.to_str().is_ok_and(known)
     {
         return ApiError::new(StatusCode::FORBIDDEN, "cross-origin request refused")
             .into_response();
@@ -437,6 +512,18 @@ mod tests {
 
     /// `test_state` with these key slots set in the environment.
     fn test_state_with_env(environment: &[(&str, &str)]) -> AppState {
+        state_with(environment, None)
+    }
+
+    /// A server reached at `PUBLIC_URL` through a proxy, as well as on loopback.
+    fn hosted_state() -> AppState {
+        state_with(&[], Some(PublicUrl::parse(PUBLIC_URL).unwrap()))
+    }
+
+    const PUBLIC_URL: &str = "https://director.example.com";
+    const PUBLIC_HOST: &str = "director.example.com";
+
+    fn state_with(environment: &[(&str, &str)], public_url: Option<PublicUrl>) -> AppState {
         let db = Db::open_in_memory().unwrap();
         // No keys and an address nothing listens on: these tests never reach the model or
         // OpenRouter. The key store shares the app's database, so saved keys persist like real
@@ -455,7 +542,12 @@ mod tests {
             "test/model".to_owned(),
             |_| "http://127.0.0.1:9".parse().unwrap(),
         ));
-        let machines = Arc::new(Machines::new(db.clone(), std::env::temp_dir().into()));
+        // As `main` builds them for a server with or without a public URL.
+        let this_computer = public_url.is_none().then(|| std::env::temp_dir().into());
+        let machines = Arc::new(Machines::new(db.clone(), this_computer));
+        let accounts = auth::Config {
+            secure_cookies: public_url.is_some(),
+        };
         AppState {
             chat: Arc::new(Chat::new(
                 db.clone(),
@@ -463,12 +555,13 @@ mod tests {
                 Arc::clone(&openrouter),
                 Arc::clone(&machines),
             )),
-            auth: Arc::new(Auth::new(db.clone(), Arc::clone(&keys))),
+            auth: Arc::new(Auth::new(db.clone(), Arc::clone(&keys), accounts)),
             orgs: Arc::new(Orgs::new(db.clone(), keys)),
             db,
             openrouter,
             inference,
             machines,
+            public_url: public_url.map(Arc::new),
         }
     }
 
@@ -1052,6 +1145,140 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert!(!headers.contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+    }
+
+    /// A server with a public URL answers to that name, through its proxy, and to loopback; its
+    /// page may write and other sites may not. The login cookie is Secure, and this computer
+    /// serves the operator no folders.
+    #[tokio::test]
+    async fn a_server_with_a_public_url_answers_to_it_and_keeps_its_own_disk() {
+        let app = router(hosted_state(), None).unwrap();
+        for host in [PUBLIC_HOST, "Director.Example.com", HOST, "localhost"] {
+            let (status, _) = send(&app, Method::GET, "/api/health", host, None).await;
+            assert_eq!(status, StatusCode::OK, "{host}");
+        }
+        for host in [
+            "evil.example",
+            "director.example.com.evil.example",
+            "director.example.com:8443",
+            "example.com",
+        ] {
+            let (status, body) = send(&app, Method::GET, "/api/health", host, None).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{host}");
+            assert!(body.contains(PUBLIC_URL), "{body}");
+        }
+
+        let sign_up_from = |origin: &'static str| {
+            let app = app.clone();
+            async move {
+                send_with(
+                    &app,
+                    Method::POST,
+                    "/api/auth/signup",
+                    PUBLIC_HOST,
+                    &[("origin", origin)],
+                    Some(json!({ "name": "Ada", "email": EMAIL, "password": PASSWORD })),
+                )
+                .await
+            }
+        };
+        for origin in [
+            "https://evil.example",
+            "http://director.example.com",
+            "https://director.example.com:8443",
+        ] {
+            assert_eq!(
+                sign_up_from(origin).await.0,
+                StatusCode::FORBIDDEN,
+                "{origin}"
+            );
+        }
+        let (status, headers, body) = sign_up_from(PUBLIC_URL).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let set = headers[header::SET_COOKIE].to_str().unwrap();
+        assert!(
+            set.ends_with("; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000; Secure"),
+            "{set}"
+        );
+        let cookie = cookie_pair(&headers);
+        let as_ada = |method: Method, uri: &'static str, body: Option<Value>| {
+            let (app, cookie) = (app.clone(), cookie.clone());
+            async move {
+                let headers = [("cookie", cookie.as_str()), ("origin", PUBLIC_URL)];
+                send_with(&app, method, uri, PUBLIC_HOST, &headers, body).await
+            }
+        };
+
+        // Ada is the operator, and still gets no folders here: not listed, not stored.
+        let (status, _, body) = as_ada(Method::GET, "/api/folders", None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(json_of(&body)["error"], machines::NO_THIS_COMPUTER);
+        let folder = dunce::canonicalize(std::env::temp_dir()).unwrap();
+        let (status, _, body) = as_ada(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "text": "hi",
+                // Needs no key, so the folders are what's checked.
+                "provider": "ollama",
+                "model": "llama3.2:3b",
+                "hidden_toolsets": [],
+                "tool_policies": {},
+                "folders": [folder.to_str().unwrap()],
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(
+            json_of(&body)["error"]
+                .as_str()
+                .unwrap()
+                .contains(machines::NO_THIS_COMPUTER),
+            "{body}"
+        );
+
+        let (status, headers, _) = as_ada(Method::POST, "/api/auth/signout", None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(
+            headers[header::SET_COOKIE],
+            "director_login=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0; Secure"
+        );
+    }
+
+    #[test]
+    fn a_public_url_is_an_https_address_alone() {
+        let parsed = |raw: &str| PublicUrl::parse(raw).map(|url| (url.origin, url.host));
+        for (raw, origin, host) in [
+            (PUBLIC_URL, PUBLIC_URL, PUBLIC_HOST),
+            ("https://Director.Example.COM/", PUBLIC_URL, PUBLIC_HOST),
+            ("https://director.example.com:443", PUBLIC_URL, PUBLIC_HOST),
+            (
+                "https://box.tail1234.ts.net:8443/",
+                "https://box.tail1234.ts.net:8443",
+                "box.tail1234.ts.net:8443",
+            ),
+            ("https://[::1]", "https://[::1]", "[::1]"),
+        ] {
+            assert_eq!(
+                parsed(raw),
+                Ok((origin.to_owned(), host.to_owned())),
+                "{raw}"
+            );
+        }
+        for raw in [
+            "",
+            "director.example.com",
+            "http://director.example.com",
+            "https://director.example.com/director",
+            "https://director.example.com/?a=b",
+            "https://director.example.com/#top",
+            "https://ada:secret@director.example.com",
+        ] {
+            assert!(parsed(raw).is_err(), "{raw}");
+        }
+        // The message doesn't repeat the value, which may hold a password.
+        let err = parsed("https://ada:secret@director.example.com").unwrap_err();
+        assert!(!err.contains("secret"), "{err}");
     }
 
     #[tokio::test]

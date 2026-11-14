@@ -265,7 +265,8 @@ pub struct Settings {
     pub machine: Option<OnMachine>,
     /// Whose keys pay for its calls (`team`); `None` when its account is no longer in its team.
     pub team: Option<Team>,
-    /// Whether its account may use this computer (`teams::is_operator`).
+    /// Whether its account is the operator, the one account this computer may serve
+    /// (`teams::is_operator`); on a server with a public URL it serves nobody (`Machines`).
     pub this_computer: bool,
 }
 

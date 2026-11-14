@@ -140,13 +140,22 @@ pub struct Login {
     pub current: bool,
 }
 
-/// The account service: the database, the sign-in throttle and the hashing limit, and the key
-/// store, which the first sign-up may give keys to.
+/// The account service: the database, the sign-in throttle and the hashing limit, the key
+/// store, which the first sign-up may give keys to, and the server's settings for accounts.
 pub struct Auth {
     db: Db,
     keys: Arc<Keys>,
+    config: Config,
     throttle: Mutex<Throttle>,
     hashing: Semaphore,
+}
+
+/// The server's settings for accounts.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Config {
+    /// Login cookies are `Secure`, so browsers send them over https alone: set when the server
+    /// has a public URL, which is https.
+    pub secure_cookies: bool,
 }
 
 /// What `Auth::identify` found for a request's cookie.
@@ -162,10 +171,11 @@ pub struct Identified {
 }
 
 impl Auth {
-    pub fn new(db: Db, keys: Arc<Keys>) -> Self {
+    pub fn new(db: Db, keys: Arc<Keys>, config: Config) -> Self {
         Self {
             db,
             keys,
+            config,
             throttle: Mutex::new(Throttle::default()),
             hashing: Semaphore::new(MAX_CONCURRENT_HASHES),
         }
@@ -218,8 +228,29 @@ impl Auth {
         Ok(found.map(|(login, team, stale)| Identified {
             login,
             team,
-            reissue_cookie: stale.then(|| set_cookie(&token)),
+            reissue_cookie: stale.then(|| self.set_cookie(&token)),
         }))
+    }
+
+    /// The `Set-Cookie` value that keeps `token` for 30 days.
+    fn set_cookie(&self, token: &str) -> String {
+        self.cookie(token, COOKIE_MAX_AGE_SECS)
+    }
+
+    /// The `Set-Cookie` value that clears the login cookie.
+    fn clear_cookie(&self) -> String {
+        self.cookie("", 0)
+    }
+
+    fn cookie(&self, value: &str, max_age_secs: u32) -> String {
+        let secure = if self.config.secure_cookies {
+            "; Secure"
+        } else {
+            ""
+        };
+        format!(
+            "{COOKIE_NAME}={value}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age_secs}{secure}"
+        )
     }
 
     /// Argon2id hash of `password` as a PHC string, on a blocking thread.
@@ -278,9 +309,11 @@ fn internal(err: impl std::fmt::Display) -> ApiError {
     ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
 }
 
-/// Failed sign-ins per email, in memory (resets on restart; enough while the daemon is
-/// loopback-only). Windows are pruned as failures are recorded. Each recorded failure cost an
-/// Argon2 hash, so the map can't grow faster than a few entries a second.
+/// Failed sign-ins per email, in memory (resets on restart). It limits guesses at one account;
+/// guesses spread over many emails are limited only by `MAX_CONCURRENT_HASHES`, which is the
+/// ceiling on a server with a public URL until there is a limit per client address. Windows are
+/// pruned as failures are recorded. Each recorded failure cost an Argon2 hash, so the map can't
+/// grow faster than a few entries a second.
 #[derive(Default)]
 struct Throttle {
     windows: HashMap<String, Window>,
@@ -390,7 +423,7 @@ async fn sign_up(
     }
     Ok((
         StatusCode::CREATED,
-        [(header::SET_COOKIE, set_cookie(&token))],
+        [(header::SET_COOKIE, auth.set_cookie(&token))],
         Json(user),
     ))
 }
@@ -508,19 +541,22 @@ async fn sign_in(
         })
         .await?
         .ok_or_else(|| internal("user vanished during sign-in"))?;
-    Ok(([(header::SET_COOKIE, set_cookie(&token))], Json(user)))
+    Ok(([(header::SET_COOKIE, auth.set_cookie(&token))], Json(user)))
 }
 
 async fn sign_out(
     State(auth): State<Arc<Auth>>,
     Extension(Caller(caller)): Extension<Caller>,
-) -> Result<(StatusCode, [(header::HeaderName, &'static str); 1]), ApiError> {
+) -> Result<(StatusCode, [(header::HeaderName, String); 1]), ApiError> {
     if let Some(login) = caller {
         auth.db
             .call(move |conn| conn.execute("DELETE FROM logins WHERE id = ?1", [login.id]))
             .await?;
     }
-    Ok((StatusCode::NO_CONTENT, [(header::SET_COOKIE, CLEAR_COOKIE)]))
+    Ok((
+        StatusCode::NO_CONTENT,
+        [(header::SET_COOKIE, auth.clear_cookie())],
+    ))
 }
 
 async fn me(
@@ -639,13 +675,11 @@ async fn revoke_login(
     }
     let mut headers = HeaderMap::new();
     if caller.is_some_and(|login| login.id == id) {
-        headers.insert(header::SET_COOKIE, HeaderValue::from_static(CLEAR_COOKIE));
+        let clear = HeaderValue::from_str(&auth.clear_cookie()).expect("a cookie of ASCII parts");
+        headers.insert(header::SET_COOKIE, clear);
     }
     Ok((StatusCode::NO_CONTENT, headers))
 }
-
-/// A `Set-Cookie` value that clears the cookie.
-const CLEAR_COOKIE: &str = "director_login=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0";
 
 async fn current_user(db: &Db, user_id: UserId) -> Result<User, ApiError> {
     db.call(move |conn| user_by_id(conn, user_id.0))
@@ -712,12 +746,6 @@ pub(crate) fn new_token() -> Result<(String, String), ApiError> {
 
 pub(crate) fn hash_token(token: &str) -> String {
     format!("{:x}", Sha256::digest(token.as_bytes()))
-}
-
-fn set_cookie(token: &str) -> String {
-    format!(
-        "{COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={COOKIE_MAX_AGE_SECS}"
-    )
 }
 
 /// The login token in the request's cookies, if one is present and shaped like a token.
@@ -796,7 +824,11 @@ mod tests {
 
     #[tokio::test]
     async fn hashes_verify_and_the_dummy_hash_is_a_valid_default_argon2id_hash() {
-        let auth = Auth::new(Db::open_in_memory().unwrap(), Keys::detached(&[]));
+        let auth = Auth::new(
+            Db::open_in_memory().unwrap(),
+            Keys::detached(&[]),
+            Config::default(),
+        );
         let hash = auth.hash("correct horse battery".to_owned()).await.unwrap();
         assert!(
             hash.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"),

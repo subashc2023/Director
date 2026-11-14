@@ -430,7 +430,7 @@ impl Chat {
 
     /// Where `raw` should be stored, as `machine` (`None`: this computer) resolves them
     /// (`Op::CheckFolders`). No folders need no machine, even an offline one; this computer's
-    /// are only for the operator (`teams::is_operator`).
+    /// are only for those it serves (`Machines::this_computer_refusal`).
     async fn check_folders(
         &self,
         user: UserId,
@@ -441,12 +441,9 @@ impl Chat {
             return Ok(raw);
         }
         if machine.is_none()
-            && !self
-                .db
-                .call(move |conn| teams::is_operator(conn, user))
-                .await?
+            && let Some(why) = self.env.machines.this_computer_refusal(user).await?
         {
-            return Err(SessionError::Invalid(teams::NOT_THE_OPERATOR.to_owned()));
+            return Err(SessionError::Invalid(why.to_owned()));
         }
         let asked = raw.len();
         let op = Op::CheckFolders { folders: raw };
@@ -1770,7 +1767,7 @@ mod tests {
             db.clone(),
             inference_at(&fake, keys),
             keyless_openrouter(),
-            Arc::new(Machines::new(db.clone(), data_dir.into())),
+            Arc::new(Machines::new(db.clone(), Some(data_dir.into()))),
         ));
         let user = db
             .call(|conn| {
@@ -3013,7 +3010,7 @@ mod tests {
             db.clone(),
             inference_at(&fake, Keys::detached(&[])),
             keyless_openrouter(),
-            Arc::new(Machines::new(db.clone(), std::env::temp_dir().into())),
+            Arc::new(Machines::new(db.clone(), Some(std::env::temp_dir().into()))),
         ));
         let user = db
             .call(|conn| {
@@ -5826,7 +5823,7 @@ mod tests {
             db.clone(),
             inference_at(&fake, Keys::detached(&[])),
             keyless_openrouter(),
-            Arc::new(Machines::new(db.clone(), std::env::temp_dir().into())),
+            Arc::new(Machines::new(db.clone(), Some(std::env::temp_dir().into()))),
         ));
         let user = db
             .call(|conn| {

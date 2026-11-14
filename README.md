@@ -79,6 +79,7 @@ Daemon settings are environment variables:
 | Variable                    | Default                      | Meaning                                                                                 |
 | --------------------------- | ---------------------------- | --------------------------------------------------------------------------------------- |
 | `DIRECTOR_ADDR`             | `127.0.0.1:7777`             | Listen address. Must be loopback: the daemon serves plain HTTP.                         |
+| `DIRECTOR_PUBLIC_URL`       | unset                        | The `https://` address a proxy serves the daemon at, for other computers (see Hosting). |
 | `DIRECTOR_DATA_DIR`         | `data`                       | Directory for `director.db`.                                                            |
 | `DIRECTOR_WEB_DIR`          | `apps/web/build/client`      | Built UI to serve; when unset and absent, API only.                                     |
 | `RUST_LOG`                  | `info`                       | Log filter, e.g. `info,tower_http=debug` for requests.                                  |
@@ -122,10 +123,57 @@ four characters.
 The daemon computes the UI's Content-Security-Policy from the `index.html` it finds at startup, so
 restart it after rebuilding the UI.
 
+## Hosting
+
+The daemon serves plain HTTP on loopback only. To reach it from other computers, put a proxy that
+terminates TLS in front of it on the same server, and give the daemon the address the proxy serves:
+
+```bash
+DIRECTOR_PUBLIC_URL=https://director.example.com
+```
+
+It must be `https://`, with nothing after the host and port. With it set:
+
+- **Host and origin checks** accept that address as well as loopback. They are what stop other
+  sites, and DNS rebinding, from using the API.
+- **Login cookies** are `Secure`, so browsers send them over HTTPS only.
+- **"This computer" is off.** The server never offers its own disk, not even to the first account.
+  Chats work on machines, which can include the server itself running `director-machine`.
+
+**Make the owner account first.** The first account made becomes the owner and uses the deployment's
+own keys. So create it before the proxy is running, for example over an SSH tunnel
+(`ssh -L 7777:127.0.0.1:7777 <server>`, then http://127.0.0.1:7777). After that, sign in at the
+public address.
+
+**Caddy** gets and renews the certificate itself. It passes the browser's `Host` header on, which
+the daemon checks, and streams replies as they arrive:
+
+```
+director.example.com {
+	reverse_proxy 127.0.0.1:7777
+}
+```
+
+**Tailscale** reaches the daemon from your own devices only, with no public exposure:
+
+```bash
+tailscale serve --bg http://127.0.0.1:7777
+```
+
+This serves it at `https://<machine>.<tailnet>.ts.net`. Set `DIRECTOR_PUBLIC_URL` to that address.
+
+Join codes and invite links use the address the page was opened at, so make them from the public
+one.
+
+Failed sign-ins are limited per email, not per client address.
+
+To back up, stop the daemon, then copy `director.db`, its `-wal` file and `secret.key` from the
+data directory.
+
 ## Machines
 
-A chat's folders can be on the daemon's own disk ("This computer", for the first account only)
-or on another computer running `director-machine`. That program connects out to the daemon, so
+A chat's folders can be on the daemon's own disk ("This computer": for the first account only, and
+only on a server without a public URL) or on another computer running `director-machine`. That program connects out to the daemon, so
 the computer needs no open port, and it serves only the folders shared on it.
 
 The chat's file tools and its `shell` run on that computer.

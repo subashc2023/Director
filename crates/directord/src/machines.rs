@@ -1,7 +1,8 @@
 //! Machines: the computers running `director-machine` whose folders an account's chats work in.
 //! A machine joins with a single-use code from its owner's Machines page, gets a token, and
 //! polls this daemon for requests (`relay`); only its owner's chats use it. A chat on the
-//! daemon's own disk names no machine: that is "This computer", served in process.
+//! daemon's own disk names no machine: that is "This computer", served in process, and only on a
+//! server without a public URL.
 //!
 //! The two routes a machine calls (`/api/machine/...`) take only its token, never a login; every
 //! other route here takes only a login. `/api/machines/join` takes the join code.
@@ -40,6 +41,9 @@ const MAX_NAME_CHARS: usize = 100;
 /// Longest OS name a machine reports, in characters.
 const MAX_OS_CHARS: usize = 32;
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
+/// What this computer answers on a server with a public URL.
+pub const NO_THIS_COMPUTER: &str =
+    "this server offers no folders of its own; pick one of your machines";
 
 /// Where requests for folders and file tools go: this computer, in process, or a machine
 /// elsewhere through the relay.
@@ -47,7 +51,8 @@ pub struct Machines {
     db: Db,
     relay: Relay,
     /// What "This computer" serves: any local folder, but never the daemon's data directory.
-    this_computer: Arc<Shared>,
+    /// `None` on a server with a public URL, which never offers its own disk.
+    this_computer: Option<Arc<Shared>>,
 }
 
 /// A machine a session's folders are on.
@@ -93,17 +98,20 @@ struct ListQuery {
 }
 
 impl Machines {
-    /// `data_dir` is the daemon's, resolved (`dunce::canonicalize`).
-    pub fn new(db: Db, data_dir: Arc<Path>) -> Self {
+    /// With `this_computer`, the daemon's data directory, resolved (`dunce::canonicalize`), this
+    /// computer serves any other folder; without, it serves nothing.
+    pub fn new(db: Db, this_computer: Option<Arc<Path>>) -> Self {
         Self {
             db,
             relay: Relay::default(),
-            this_computer: Arc::new(Shared::new(data_dir.to_path_buf(), Roots::All)),
+            this_computer: this_computer
+                .map(|data_dir| Arc::new(Shared::new(data_dir.to_path_buf(), Roots::All))),
         }
     }
 
     /// Asks `machine` (`None`: this computer) `op`. A machine elsewhere has `timeout` to answer;
-    /// this computer answers in process, on a blocking thread, and never fails.
+    /// this computer answers in process, on a blocking thread, and never fails. Where it serves
+    /// nothing, it refuses everything.
     pub async fn ask(
         &self,
         machine: Option<i64>,
@@ -112,7 +120,9 @@ impl Machines {
     ) -> Result<Answer, RelayError> {
         match machine {
             None => {
-                let shared = Arc::clone(&self.this_computer);
+                let Some(shared) = self.this_computer.clone() else {
+                    return Ok(Answer::Refused(NO_THIS_COMPUTER.to_owned()));
+                };
                 Ok(
                     tokio::task::spawn_blocking(move || protocol::serve(op, &shared))
                         .await
@@ -121,6 +131,22 @@ impl Machines {
             }
             Some(id) => self.relay.call(id, op, timeout).await,
         }
+    }
+
+    /// Why `user` may not use this computer, if they may not: it serves nothing on a server with
+    /// a public URL, and otherwise only the operator (`teams::is_operator`).
+    pub async fn this_computer_refusal(
+        &self,
+        user: UserId,
+    ) -> rusqlite::Result<Option<&'static str>> {
+        if self.this_computer.is_none() {
+            return Ok(Some(NO_THIS_COMPUTER));
+        }
+        let operator = self
+            .db
+            .call(move |conn| teams::is_operator(conn, user))
+            .await?;
+        Ok((!operator).then_some(teams::NOT_THE_OPERATOR))
     }
 
     /// `user`'s machine `id`, or `None` if there is none or it is someone else's.
@@ -257,23 +283,16 @@ pub fn routes() -> Router<Arc<Machines>> {
 }
 
 /// `GET /api/folders?path=`: a folder's subfolders on this computer, to pick a chat's folders
-/// from; without `path`, the home folder's. 403 for anyone but the operator
-/// (`teams::is_operator`); 400 when the path is relative, a network share or device path,
-/// missing or not a folder, or when the folder can't be read.
+/// from; without `path`, the home folder's. 403 on a server with a public URL and for anyone but
+/// the operator (`Machines::this_computer_refusal`); 400 when the path is relative, a network
+/// share or device path, missing or not a folder, or when the folder can't be read.
 async fn list_local_folder(
     State(machines): State<Arc<Machines>>,
     Extension(user): Extension<UserId>,
     Query(query): Query<ListQuery>,
 ) -> Result<Json<FolderListing>, ApiError> {
-    let operator = machines
-        .db
-        .call(move |conn| teams::is_operator(conn, user))
-        .await?;
-    if !operator {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            teams::NOT_THE_OPERATOR,
-        ));
+    if let Some(why) = machines.this_computer_refusal(user).await? {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, why));
     }
     list_folder(&machines, None, query.path).await
 }
@@ -590,7 +609,7 @@ mod tests {
             })
             .await
             .unwrap();
-        let machines = Arc::new(Machines::new(db, data_dir));
+        let machines = Arc::new(Machines::new(db, Some(data_dir)));
         let given = |rel: &str| root.path().join(rel).to_str().unwrap().to_owned();
         let get_as = |user: UserId, path: String| {
             let machines = Arc::clone(&machines);
@@ -622,6 +641,58 @@ mod tests {
         let (status, body) = get(given("nope")).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(body["error"].as_str().unwrap().contains("does not exist"));
+    }
+
+    /// A server with a public URL: the operator's folder menu is refused, and so is anything else
+    /// asked of this computer, a write included, however the chat's folders got stored.
+    #[tokio::test]
+    async fn without_this_computer_its_disk_serves_nobody() {
+        let root = tempfile::tempdir().unwrap();
+        let ws = dunce::canonicalize(root.path()).unwrap();
+        let db = Db::open_in_memory().unwrap();
+        let operator = db
+            .call(|conn| Ok(insert_user(conn, "ann@example.com")))
+            .await
+            .unwrap();
+        let machines = Arc::new(Machines::new(db, None));
+        assert_eq!(
+            machines.this_computer_refusal(operator).await.unwrap(),
+            Some(NO_THIS_COMPUTER)
+        );
+
+        let req = Request::get("/folders")
+            .header(header::HOST, "127.0.0.1:7777")
+            .body(Body::empty())
+            .unwrap();
+        let app = routes()
+            .layer(Extension(operator))
+            .with_state(Arc::clone(&machines));
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"], NO_THIS_COMPUTER);
+
+        let folders = vec![ws.to_str().unwrap().to_owned()];
+        let write = Op::Run {
+            call_id: "c1".to_owned(),
+            folders: folders.clone(),
+            tool: "write_file".to_owned(),
+            arguments: serde_json::json!({ "path": "a.txt", "content": "x" }).to_string(),
+            ask: false,
+            approved: true,
+        };
+        for op in [
+            write,
+            Op::CheckFolders { folders },
+            Op::ListFolder { path: None },
+        ] {
+            match machines.ask(None, op, FOLDER_TIMEOUT).await {
+                Ok(Answer::Refused(why)) => assert_eq!(why, NO_THIS_COMPUTER),
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(!ws.join("a.txt").exists());
     }
 
     #[test]
