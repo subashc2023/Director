@@ -19,6 +19,7 @@ use crate::chat_completions::ToolSpec;
 use crate::money::UsdNanos;
 use crate::openrouter::{Balance, Budget, KeyStatus, OpenRouter, OpenRouterError, PeriodSpend};
 use crate::projects;
+use crate::teams::Team;
 
 /// Longest unknown tool name echoed back to the model, in characters.
 const MAX_ECHOED_NAME_CHARS: usize = 64;
@@ -507,16 +508,16 @@ impl Tool {
 }
 
 impl DbTool {
-    /// Runs the tool. Call it inside the transaction that stores the call's result, so a call
-    /// either has both its effect and its result or neither.
-    pub fn run(&self, tx: &Connection) -> rusqlite::Result<Outcome> {
+    /// Runs the tool on `team`'s projects (the chat's team). Call it inside the transaction that
+    /// stores the call's result, so a call either has both its effect and its result or neither.
+    pub fn run(&self, tx: &Connection, team: Team) -> rusqlite::Result<Outcome> {
         match self {
             DbTool::ListProjects => {
-                let projects = projects::all(tx)?;
+                let projects = projects::of_team(tx, team)?;
                 Ok(Outcome::ok(to_json(&projects)))
             }
             DbTool::CreateProject { name } => {
-                let project = projects::insert(tx, name)?;
+                let project = projects::insert(tx, team, name)?;
                 tracing::info!(project_id = project.id, "project created by the Director");
                 Ok(Outcome::ok(to_json(&project)))
             }
@@ -524,10 +525,10 @@ impl DbTool {
     }
 }
 
-/// The `get_budget` tool: reads the balance and this key's status from OpenRouter, both at once.
-/// Each call has OpenRouter's own 20 s timeout.
-pub async fn get_budget(openrouter: &OpenRouter) -> Outcome {
-    let (balance, key) = tokio::join!(openrouter.balance(), openrouter.key_status());
+/// The `get_budget` tool: reads the balance and the key's status from OpenRouter with `team`'s
+/// keys (the chat's team), both at once. Each call has OpenRouter's own 20 s timeout.
+pub async fn get_budget(openrouter: &OpenRouter, team: Team) -> Outcome {
+    let (balance, key) = tokio::join!(openrouter.balance(team), openrouter.key_status(team));
     budget_report(balance, key)
 }
 

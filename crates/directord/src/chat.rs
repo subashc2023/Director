@@ -51,10 +51,14 @@ use crate::sessions::{
     self, NewSession, NewSessionReply, Session, SessionContext, SessionDefaults, SessionState,
     SessionUpdate,
 };
+use crate::teams::{self, Team};
 use crate::tools::{self, Policy, Tool, ToolSettings, ToolsetInfo};
 
 /// Model calls in one turn, however the turn goes.
 const MAX_MODEL_CALLS: usize = 10;
+/// Why a chat can't use its team's keys or projects. Only possible once an account can leave a
+/// team.
+const NOT_IN_TEAM: &str = "this chat's account is no longer in the team that pays for it";
 /// Tool calls run from one model reply; the rest get a "not run" result.
 const MAX_TOOL_CALLS_PER_REPLY: usize = 16;
 /// The result of a call the user denied.
@@ -374,13 +378,19 @@ impl Chat {
         }
     }
 
-    /// `NotConfigured` when `provider` needs a key that isn't there. A provider this build
-    /// doesn't know passes: the turn says so in the transcript.
-    fn check_ready(&self, provider: &str) -> Result<(), SessionError> {
+    /// `NotConfigured` when session `id`'s team has no key for `provider`, and `Invalid` when its
+    /// account is no longer in that team. A provider this build doesn't know passes: the turn
+    /// says so in the transcript.
+    async fn check_ready(&self, id: i64, provider: &str) -> Result<(), SessionError> {
+        let team = self
+            .db
+            .call(move |conn| sessions::team(conn, id))
+            .await?
+            .ok_or_else(|| SessionError::Invalid(NOT_IN_TEAM.to_owned()))?;
         match providers::find(provider) {
             Some(provider) => self
                 .inference
-                .ready(provider)
+                .ready(team, provider)
                 .map_err(SessionError::NotConfigured),
             None => Ok(()),
         }
@@ -402,14 +412,24 @@ impl Chat {
     }
 
     /// Where `raw` should be stored, as `machine` (`None`: this computer) resolves them
-    /// (`Op::CheckFolders`). No folders need no machine, even an offline one.
+    /// (`Op::CheckFolders`). No folders need no machine, even an offline one; this computer's
+    /// are only for the operator (`teams::is_operator`).
     async fn check_folders(
         &self,
+        user: UserId,
         machine: Option<&OnMachine>,
         raw: Vec<String>,
     ) -> Result<Vec<String>, SessionError> {
         if raw.is_empty() {
             return Ok(raw);
+        }
+        if machine.is_none()
+            && !self
+                .db
+                .call(move |conn| teams::is_operator(conn, user))
+                .await?
+        {
+            return Err(SessionError::Invalid(teams::NOT_THE_OPERATOR.to_owned()));
         }
         let asked = raw.len();
         let op = Op::CheckFolders { folders: raw };
@@ -477,10 +497,12 @@ impl Chat {
         Ok(SessionState { session, entries })
     }
 
-    /// Creates a session from its first message and starts that message's turn.
+    /// Creates a session in `team` (the caller's) from its first message and starts that
+    /// message's turn.
     pub async fn create(
         &self,
         user: UserId,
+        team: Team,
         input: NewSession,
     ) -> Result<NewSessionReply, SessionError> {
         check_text(&input.text)?;
@@ -517,11 +539,11 @@ impl Chat {
             sessions::check_max_output_tokens(tokens).map_err(SessionError::Invalid)?;
         }
         self.inference
-            .ready(provider)
+            .ready(team, provider)
             .map_err(SessionError::NotConfigured)?;
         let machine = self.machine(user, input.machine_id).await?;
         let folders = match input.folders {
-            Some(raw) => self.check_folders(machine.as_ref(), raw).await?,
+            Some(raw) => self.check_folders(user, machine.as_ref(), raw).await?,
             None => Vec::new(),
         };
         let machine_id = machine.map(|machine| machine.id);
@@ -545,8 +567,9 @@ impl Chat {
                         "machine {id} was removed"
                     ))));
                 }
+                let owner = sessions::Owner { user, team };
                 let mut session =
-                    sessions::create(&tx, user, &title, &model, &tools, provider.id, options)?;
+                    sessions::create(&tx, owner, &title, &model, &tools, provider.id, options)?;
                 if !folders.is_empty() || machine_id.is_some() {
                     let changes = sessions::Changes {
                         folders: Some(sessions::Folders {
@@ -613,7 +636,7 @@ impl Chat {
             };
             let machine = self.machine(user, machine_id).await?;
             let paths = match update.folders {
-                Some(raw) => self.check_folders(machine.as_ref(), raw).await?,
+                Some(raw) => self.check_folders(user, machine.as_ref(), raw).await?,
                 None => Vec::new(),
             };
             Some((machine_id, paths))
@@ -696,7 +719,7 @@ impl Chat {
                 return Err(no_such_message(entry));
             }
         }
-        self.check_ready(&session.provider)?;
+        self.check_ready(id, &session.provider).await?;
 
         let reservation = self.reserve(Some(id))?;
         let entry = self
@@ -768,7 +791,7 @@ impl Chat {
             };
         }
 
-        self.check_ready(&session.provider)?;
+        self.check_ready(id, &session.provider).await?;
         let reservation = self.reserve(Some(id))?;
         let waiting = call_id.clone();
         let cleared = self
@@ -1137,6 +1160,14 @@ async fn drive_turn(
             );
             return notice(db, session, why).await;
         };
+        let Some(team) = settings.team else {
+            return notice(
+                db,
+                session,
+                format!("The model call wasn't made: {NOT_IN_TEAM}."),
+            )
+            .await;
+        };
         let specs = tools::offered_specs(
             &settings.tools.hidden_toolsets,
             !settings.folders.is_empty(),
@@ -1169,7 +1200,7 @@ async fn drive_turn(
             // either way.
             let _ = stopping.wait_for(|stop| *stop).await;
         };
-        let (reply, cut) = match inference.complete(provider, &call, stopped).await {
+        let (reply, cut) = match inference.complete(team, provider, &call, stopped).await {
             Ok(Ended::Replied(reply)) => (reply, false),
             Ok(Ended::Stopped { cost }) => (cut_reply(&live.borrow(), &settings.model, cost), true),
             Err(err) => {
@@ -1308,6 +1339,7 @@ enum CallStep {
 /// Handles one tool call, in this order: a tool that doesn't exist, whose toolset the session
 /// hides, or that needs a folder the session doesn't hold, gets an error result and doesn't run,
 /// even though the model called it anyway; then a denied tool; then invalid arguments; then a file
+/// tool or the shell on this computer for an account that isn't the operator; then a file
 /// tool's path, which the machine must allow (`protocol::serve`); then, unless the user already
 /// `approved` this call, an ask stops here, and so does a file tool on a protected name whatever
 /// its policy; otherwise the tool runs. An approved call skips only the deny and ask checks.
@@ -1368,8 +1400,12 @@ async fn run_tool(
         Tool::File(file) => (file.writes(), machines::TOOL_TIMEOUT, false),
         Tool::Shell(shell) => (true, shell.timeout + machines::SHELL_MARGIN, true),
         Tool::GetBudget => {
+            let Some(team) = settings.team else {
+                skip(db, session, call, &format!("not run: {NOT_IN_TEAM}")).await?;
+                return Ok(CallStep::Answered);
+            };
             let started = Instant::now();
-            let outcome = tools::get_budget(&env.openrouter).await;
+            let outcome = tools::get_budget(&env.openrouter, team).await;
             let ran_for = started.elapsed();
             store_result(db, session, call, outcome, Some(ran_for)).await?;
             return Ok(CallStep::Answered);
@@ -1382,11 +1418,15 @@ async fn run_tool(
             return Ok(CallStep::Answered);
         }
         Tool::Db(tool) => {
+            let Some(team) = settings.team else {
+                skip(db, session, call, &format!("not run: {NOT_IN_TEAM}")).await?;
+                return Ok(CallStep::Answered);
+            };
             let call = call.clone();
             db.call(move |conn| {
                 let tx = conn.transaction()?;
                 let started = Instant::now();
-                let outcome = tool.run(&tx)?;
+                let outcome = tool.run(&tx, team)?;
                 let ran_for = started.elapsed();
                 chat_store::insert_tool_result(&tx, session, &call, &outcome, Some(ran_for))?;
                 tx.commit()
@@ -1395,6 +1435,12 @@ async fn run_tool(
             return Ok(CallStep::Answered);
         }
     };
+    // Its folders passed this check when they were stored; it holds however they got there.
+    if settings.machine.is_none() && !settings.this_computer {
+        let why = format!("not run: {}", teams::NOT_THE_OPERATOR);
+        skip(db, session, call, &why).await?;
+        return Ok(CallStep::Answered);
+    }
     if writes {
         let call_id = call.id.clone();
         db.call(move |conn| sessions::set_running(conn, session, Some(&call_id)))
@@ -1543,9 +1589,13 @@ async fn list(
 async fn create(
     State(chat): State<Arc<Chat>>,
     Extension(user): Extension<UserId>,
+    team: Team,
     Json(input): Json<NewSession>,
 ) -> Result<(StatusCode, Json<NewSessionReply>), SessionError> {
-    Ok((StatusCode::ACCEPTED, Json(chat.create(user, input).await?)))
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(chat.create(user, team, input).await?),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -1661,7 +1711,7 @@ mod tests {
     use crate::openrouter::INFERENCE_KEY_VAR;
     use crate::pricing::PriceBook;
     use crate::projects;
-    use crate::sessions::tests::insert_user;
+    use crate::sessions::tests::{insert_user, owner};
 
     /// The id of the session `harness` creates for its user.
     const SESSION: i64 = 1;
@@ -1699,7 +1749,7 @@ mod tests {
                 let user = insert_user(conn, "ann@example.com");
                 let session = sessions::create(
                     conn,
-                    user,
+                    owner(conn, user),
                     "test",
                     "vendor/model",
                     &Default::default(),
@@ -1751,7 +1801,7 @@ mod tests {
                 .call(move |conn| {
                     sessions::create(
                         conn,
-                        user,
+                        owner(conn, user),
                         "another",
                         model,
                         &Default::default(),
@@ -1829,9 +1879,11 @@ mod tests {
             })
         }
 
+        /// The names of the projects in the user's team.
         async fn project_names(&self) -> Vec<String> {
+            let team = team_of(&self.db, self.user);
             self.db
-                .call(|conn| projects::all(conn))
+                .call(move |conn| projects::of_team(conn, team))
                 .await
                 .unwrap()
                 .into_iter()
@@ -2091,6 +2143,97 @@ mod tests {
         assert_eq!(second[3]["role"], "tool");
         assert_eq!(second[3]["tool_call_id"], "c1");
         assert_eq!(second[4]["tool_call_id"], "c2");
+    }
+
+    #[tokio::test]
+    async fn the_directors_project_tools_work_in_the_chats_team_alone() {
+        let h = harness(vec![
+            calls_reply(&[
+                ("c1", "create_project", r#"{"name":"Mine"}"#),
+                ("c2", "list_projects", "{}"),
+            ]),
+            text_reply("Done."),
+        ])
+        .await;
+        let theirs =
+            h.db.call(|conn| {
+                let bob = insert_user(conn, "bob@example.com");
+                let team = owner(conn, bob).team;
+                projects::insert(conn, team, "Theirs")?;
+                Ok(team)
+            })
+            .await
+            .unwrap();
+        let entries = h.say("make a project").await;
+
+        let ChatEntry::ToolResult { output, .. } = &entries[3] else {
+            panic!("{entries:?}")
+        };
+        assert!(
+            output.contains("Mine") && !output.contains("Theirs"),
+            "{output}"
+        );
+        assert_eq!(h.project_names().await, ["Mine"]);
+        let still: Vec<String> =
+            h.db.call(move |conn| projects::of_team(conn, theirs))
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|p| p.name)
+                .collect();
+        assert_eq!(still, ["Theirs"]);
+    }
+
+    #[tokio::test]
+    async fn folders_on_this_computer_run_nothing_for_anyone_but_the_operator() {
+        let h = harness(vec![
+            calls_reply(&[("c1", "list_dir", r#"{"path":"."}"#)]),
+            text_reply("Couldn't."),
+        ])
+        .await;
+        let ws = dunce::canonicalize(h.files.path().join("ws")).unwrap();
+        let folders = serde_json::to_string(&[ws.to_str().unwrap()]).unwrap();
+        // However they were stored: the check when they're set refuses them.
+        let (bob, session) =
+            h.db.call(move |conn| {
+                let bob = insert_user(conn, "bob@example.com");
+                let session = sessions::create(
+                    conn,
+                    owner(conn, bob),
+                    "bob's",
+                    "llama3.2:3b",
+                    &Default::default(),
+                    "ollama",
+                    CallOptions::default(),
+                )?;
+                conn.execute(
+                    "UPDATE chat_sessions SET folders = ?1 WHERE id = ?2",
+                    rusqlite::params![folders, session.id],
+                )?;
+                Ok((bob, session.id))
+            })
+            .await
+            .unwrap();
+        h.chat
+            .send(bob, session, "list it".into(), None)
+            .await
+            .unwrap();
+        h.chat.wait_for_turn(session).await;
+        let entries = h.transcript_of(session).await;
+
+        let ChatEntry::ToolResult {
+            output, is_error, ..
+        } = &entries[2]
+        else {
+            panic!("{entries:?}")
+        };
+        assert!(is_error);
+        assert!(
+            output.starts_with(
+                "not run: this computer's folders are only for the server's first account"
+            ),
+            "{output}"
+        );
     }
 
     #[tokio::test]
@@ -2769,11 +2912,19 @@ mod tests {
         )
     }
 
-    /// The routes as `user` sees them: the layer stands in for the auth middleware.
+    /// The routes as `user` sees them: the layers stand in for the auth middleware.
     fn app_as(h: &Harness, user: UserId) -> Router {
         routes()
+            .layer(Extension(team_of(&h.db, user)))
             .layer(Extension(user))
             .with_state(Arc::clone(&h.chat))
+    }
+
+    /// `user`'s personal team, as `http::authenticate` finds it.
+    fn team_of(db: &Db, user: UserId) -> Team {
+        db.call_now(|conn| teams::personal(conn, user))
+            .unwrap()
+            .expect("every account has a team")
     }
 
     fn app(h: &Harness) -> Router {
@@ -2829,7 +2980,7 @@ mod tests {
                 let user = insert_user(conn, "ann@example.com");
                 sessions::create(
                     conn,
-                    user,
+                    owner(conn, user),
                     "t",
                     "a/b",
                     &Default::default(),
@@ -2840,7 +2991,10 @@ mod tests {
             })
             .await
             .unwrap();
-        let app = routes().layer(Extension(user)).with_state(chat);
+        let app = routes()
+            .layer(Extension(team_of(&db, user)))
+            .layer(Extension(user))
+            .with_state(chat);
 
         let (status, body) = call(
             &app,
@@ -5639,7 +5793,7 @@ mod tests {
                 let user = insert_user(conn, "ann@example.com");
                 sessions::create(
                     conn,
-                    user,
+                    owner(conn, user),
                     "t",
                     "a/b",
                     &Default::default(),
@@ -5658,7 +5812,10 @@ mod tests {
             })
             .await
             .unwrap();
-        let app = routes().layer(Extension(user)).with_state(chat);
+        let app = routes()
+            .layer(Extension(team_of(&db, user)))
+            .layer(Extension(user))
+            .with_state(chat);
 
         let (status, body) = call(&app, Method::POST, &decision_uri(1), decision("a", true)).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);

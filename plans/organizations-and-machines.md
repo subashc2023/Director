@@ -419,7 +419,52 @@ Each leaves `pnpm check` green; the structural ones change no behavior.
      The command ran in the folder there without the machine's API key, and Stop killed it and
      its child in about 0.1 s.
    - **Untested here:** the Unix process group and `/bin/sh`.
-7. **Tenancy schema and backfill**, every query scoped. No UI change for a single account.
+7. **Tenancy schema and backfill**, every query scoped. No UI change for a single account. *Done*
+   (migration 20, `teams.rs`), with these decisions:
+   - **Tables:** `orgs`, `org_members`, `teams` and `team_members` as above, and a team on chats,
+     projects and saved keys (`provider_keys` is keyed by team and slot). The backfill is as
+     planned. `invites` comes in step 8 with its routes: until something reads or writes it,
+     its shape would be a guess.
+   - **The operator** is a stored mark on the first account's personal org (`orgs.operator`), not
+     "the lowest user id". Otherwise removing that account would hand the deployment's keys and
+     This computer to the next one. Its teams use the environment's keys, and only its account
+     may use This computer. That is checked in three places:
+     - the folder listing (`/api/folders` is 403 to anyone else);
+     - storing folders (400);
+     - each tool run, however the folders were stored.
+   - **The caller's team** is found with the login on every request (`teams::personal`), and a
+     route takes it as an argument (the `Team` extractor). A chat uses its own team
+     (`sessions::team`), and only while its account is in that team.
+   - **Keys:** the store holds saved keys by team. The environment applies only to the
+     operator's teams; any other team sees `missing` and never learns whether the environment
+     has a key. The sealed value's associated data stays the slot name: whoever can write the
+     database can also change who is in a team.
+   - **Projects** are listed for every team the caller is in, and created in the caller's team.
+     The Director's project tools see the chat's team. The Usage page and `get_budget` use the
+     team's keys.
+   - **Nothing owned:** with no account at migration time, keys, projects and the pre-accounts chat
+     stay unclaimed until the first sign-up adopts them, and the key store reads them again.
+   - **Integrity:**
+     - A chat with an account always has a team. Two triggers enforce it: SQLite can't add a
+       NOT NULL reference column, nor a CHECK that existing rows would fail.
+     - Team ids are never reused, since the key store keys teams by id in memory.
+     - Making a personal org at sign-up completes one left behind by an account row deleted by
+       hand (the README's lost-password step), rather than failing on it.
+   - **Checked:**
+     - A two-account test through the whole HTTP app. The other account gets 404 on every
+       route naming the operator's chat or machine, and sees none of the operator's chats,
+       projects, machines or keys, not even as "in the environment". It can't spend the
+       deployment's keys, and is refused This computer. What it saves and makes leaves the
+       operator's alone.
+     - Migration 20 on version-19 databases, with and without accounts.
+     - On a snapshot of the real database (schema 17, one account, 5 chats, 1 project, no
+       saved keys), migrations 18 to 20 made the account the operator, with all 5 chats and the
+       project in its team. There were no foreign-key or integrity problems, and the API showed
+       it all to that account.
+     - The machines and shell end-to-end checks (steps 4 and 6) pass on the new build.
+     - 14 mutants, one per rule above.
+   - **API:** no request or response type changed; there is a team behind each route, not a new
+     field.
 8. **Orgs, teams, invites:** routes and a Settings section; the team on chats; team keys; spend
    per team.
 9. **Hosting:** the public URL, `Secure` cookies, the sign-up setting, the manifest, the docs.

@@ -28,6 +28,7 @@ use crate::keys::Keys;
 use crate::money::UsdNanos;
 use crate::providers::missing_key_message;
 use crate::secret::Secret;
+use crate::teams::Team;
 
 /// OpenRouter's API root. The chat's model calls go to `{BASE_URL}/chat/completions`.
 pub const BASE_URL: &str = "https://openrouter.ai/api/v1";
@@ -388,16 +389,16 @@ impl OpenRouter {
         })
     }
 
-    /// This key's spend, limits and budgets. Needs `OPENROUTER_API_KEY`.
-    pub async fn key_status(&self) -> Result<KeyStatus, OpenRouterError> {
-        let auth = self.require(INFERENCE_KEY_VAR)?;
+    /// The spend, limits and budgets of `team`'s key. Needs its `OPENROUTER_API_KEY`.
+    pub async fn key_status(&self, team: Team) -> Result<KeyStatus, OpenRouterError> {
+        let auth = self.require(team, INFERENCE_KEY_VAR)?;
         let raw: Envelope<RawKey> = self.get_json(self.url(&["key"]), Some(auth)).await?;
         key_status(raw.data)
     }
 
-    /// Credits purchased and used. Needs `OPENROUTER_MANAGEMENT_KEY`.
-    pub async fn balance(&self) -> Result<Balance, OpenRouterError> {
-        let auth = self.require(MANAGEMENT_KEY_VAR)?;
+    /// Credits purchased and used, on `team`'s account. Needs its `OPENROUTER_MANAGEMENT_KEY`.
+    pub async fn balance(&self, team: Team) -> Result<Balance, OpenRouterError> {
+        let auth = self.require(team, MANAGEMENT_KEY_VAR)?;
         let raw: Envelope<RawCredits> = self.get_json(self.url(&["credits"]), Some(auth)).await?;
         let purchased = money(raw.data.total_credits, "total_credits")?;
         let used = money(raw.data.total_usage, "total_usage")?;
@@ -411,10 +412,10 @@ impl OpenRouter {
         })
     }
 
-    /// Spend and tokens per model over OpenRouter's last 30 completed UTC days. Needs
-    /// `OPENROUTER_MANAGEMENT_KEY`.
-    pub async fn activity(&self) -> Result<ActivitySummary, OpenRouterError> {
-        let auth = self.require(MANAGEMENT_KEY_VAR)?;
+    /// Spend and tokens per model over OpenRouter's last 30 completed UTC days, on `team`'s
+    /// account. Needs its `OPENROUTER_MANAGEMENT_KEY`.
+    pub async fn activity(&self, team: Team) -> Result<ActivitySummary, OpenRouterError> {
+        let auth = self.require(team, MANAGEMENT_KEY_VAR)?;
         let raw: Envelope<Vec<RawActivityRow>> =
             self.get_json(self.url(&["activity"]), Some(auth)).await?;
         let rows = raw
@@ -425,10 +426,10 @@ impl OpenRouter {
         summarize_activity(rows).map_err(|why| bad_response("activity", why))
     }
 
-    /// The provider keys attached to the account (the first 100). Needs
+    /// The provider keys attached to `team`'s account (the first 100). Needs its
     /// `OPENROUTER_MANAGEMENT_KEY`.
-    pub async fn byok_keys(&self) -> Result<ByokKeys, OpenRouterError> {
-        let auth = self.require(MANAGEMENT_KEY_VAR)?;
+    pub async fn byok_keys(&self, team: Team) -> Result<ByokKeys, OpenRouterError> {
+        let auth = self.require(team, MANAGEMENT_KEY_VAR)?;
         let mut url = self.url(&["byok"]);
         url.query_pairs_mut()
             .append_pair("limit", &BYOK_PAGE_LIMIT.to_string());
@@ -470,10 +471,14 @@ impl OpenRouter {
     }
 
     /// Every provider serving `model`, with price, uptime and (when OpenRouter reports them)
-    /// latency and throughput. Needs no key, but sends the inference key when one is set,
+    /// latency and throughput. Needs no key, but sends `team`'s inference key when it has one,
     /// because OpenRouter reports latency and throughput only to callers with a key.
-    pub async fn endpoints(&self, model: &ModelId) -> Result<Vec<ModelEndpoint>, OpenRouterError> {
-        let auth = self.keys.get(INFERENCE_KEY_VAR).map(|secret| Auth {
+    pub async fn endpoints(
+        &self,
+        team: Team,
+        model: &ModelId,
+    ) -> Result<Vec<ModelEndpoint>, OpenRouterError> {
+        let auth = self.keys.get(team, INFERENCE_KEY_VAR).map(|secret| Auth {
             secret,
             env_var: INFERENCE_KEY_VAR,
         });
@@ -487,9 +492,9 @@ impl OpenRouter {
             .map_err(|why| bad_response("endpoints", why))
     }
 
-    fn require(&self, env_var: &'static str) -> Result<Auth, OpenRouterError> {
+    fn require(&self, team: Team, env_var: &'static str) -> Result<Auth, OpenRouterError> {
         self.keys
-            .get(env_var)
+            .get(team, env_var)
             .map(|secret| Auth { secret, env_var })
             .ok_or(OpenRouterError::NotConfigured { env_var })
     }
@@ -1158,8 +1163,8 @@ fn per_token_to_nanos_per_million(text: &str) -> Result<i64, String> {
 // Routes
 // ---------------------------------------------------------------------------------------------
 
-/// The `/openrouter/*` routes. Like every route, they sit behind the loopback-Host check in
-/// `http::router`; the account routes return account data, so that is their permission check.
+/// The `/openrouter/*` routes. The account routes read the account of the caller's team's keys;
+/// the catalog routes are OpenRouter's public data.
 pub fn routes() -> Router<Arc<OpenRouter>> {
     Router::new()
         .route("/openrouter/key", get(key))
@@ -1173,22 +1178,32 @@ pub fn routes() -> Router<Arc<OpenRouter>> {
         )
 }
 
-async fn key(State(openrouter): State<Arc<OpenRouter>>) -> Result<Json<KeyStatus>, ApiError> {
-    Ok(Json(openrouter.key_status().await?))
+async fn key(
+    State(openrouter): State<Arc<OpenRouter>>,
+    team: Team,
+) -> Result<Json<KeyStatus>, ApiError> {
+    Ok(Json(openrouter.key_status(team).await?))
 }
 
-async fn balance(State(openrouter): State<Arc<OpenRouter>>) -> Result<Json<Balance>, ApiError> {
-    Ok(Json(openrouter.balance().await?))
+async fn balance(
+    State(openrouter): State<Arc<OpenRouter>>,
+    team: Team,
+) -> Result<Json<Balance>, ApiError> {
+    Ok(Json(openrouter.balance(team).await?))
 }
 
 async fn activity(
     State(openrouter): State<Arc<OpenRouter>>,
+    team: Team,
 ) -> Result<Json<ActivitySummary>, ApiError> {
-    Ok(Json(openrouter.activity().await?))
+    Ok(Json(openrouter.activity(team).await?))
 }
 
-async fn byok(State(openrouter): State<Arc<OpenRouter>>) -> Result<Json<ByokKeys>, ApiError> {
-    Ok(Json(openrouter.byok_keys().await?))
+async fn byok(
+    State(openrouter): State<Arc<OpenRouter>>,
+    team: Team,
+) -> Result<Json<ByokKeys>, ApiError> {
+    Ok(Json(openrouter.byok_keys(team).await?))
 }
 
 async fn models(State(openrouter): State<Arc<OpenRouter>>) -> Result<Json<ModelCatalog>, ApiError> {
@@ -1197,10 +1212,11 @@ async fn models(State(openrouter): State<Arc<OpenRouter>>) -> Result<Json<ModelC
 
 async fn endpoints(
     State(openrouter): State<Arc<OpenRouter>>,
+    team: Team,
     Path((author, slug)): Path<(String, String)>,
 ) -> Result<Json<Vec<ModelEndpoint>>, ApiError> {
     let model = ModelId::parse(&format!("{author}/{slug}")).map_err(ApiError::bad_request)?;
-    Ok(Json(openrouter.endpoints(&model).await?))
+    Ok(Json(openrouter.endpoints(team, &model).await?))
 }
 
 #[cfg(test)]
@@ -1568,7 +1584,10 @@ mod tests {
     #[tokio::test]
     async fn key_status_maps_every_field() {
         let (base, _) = fake_openrouter(&all_answers()).await;
-        let status = client(base, true, false).key_status().await.unwrap();
+        let status = client(base, true, false)
+            .key_status(Team::FIRST)
+            .await
+            .unwrap();
         let budget = |scope: &str,
                       limit: i64,
                       spent: i64,
@@ -1618,7 +1637,12 @@ mod tests {
         key["data"]["effective_budget"] = Value::Null;
         let body = key.to_string();
         let (base, _) = fake_openrouter(&[("/key", 200, &body)]).await;
-        let status = json_of(&client(base, true, false).key_status().await.unwrap());
+        let status = json_of(
+            &client(base, true, false)
+                .key_status(Team::FIRST)
+                .await
+                .unwrap(),
+        );
         assert_eq!(status["limit"], Value::Null);
         assert_eq!(status["budgets"], json!([]));
         assert_eq!(status["effective_budget"], Value::Null);
@@ -1627,7 +1651,10 @@ mod tests {
     #[tokio::test]
     async fn balance_is_purchased_minus_used() {
         let (base, _) = fake_openrouter(&all_answers()).await;
-        let balance = client(base, false, true).balance().await.unwrap();
+        let balance = client(base, false, true)
+            .balance(Team::FIRST)
+            .await
+            .unwrap();
         assert_eq!(
             json_of(&balance),
             json!({"purchased": 100_000_000_000i64, "used": 25_750_000_000i64, "remaining": 74_250_000_000i64})
@@ -1637,7 +1664,10 @@ mod tests {
     #[tokio::test]
     async fn activity_is_summed_per_model_through_the_client() {
         let (base, _) = fake_openrouter(&all_answers()).await;
-        let summary = client(base, false, true).activity().await.unwrap();
+        let summary = client(base, false, true)
+            .activity(Team::FIRST)
+            .await
+            .unwrap();
         let summary = json_of(&summary);
         assert_eq!(summary["first_day"], "2026-11-09");
         assert_eq!(summary["last_day"], "2026-11-11");
@@ -1674,7 +1704,10 @@ mod tests {
     #[tokio::test]
     async fn byok_keys_map_and_ask_for_one_hundred() {
         let (base, seen) = fake_openrouter(&all_answers()).await;
-        let keys = client(base, false, true).byok_keys().await.unwrap();
+        let keys = client(base, false, true)
+            .byok_keys(Team::FIRST)
+            .await
+            .unwrap();
         assert_eq!(
             json_of(&keys),
             json!({"total": 2, "keys": [
@@ -1834,7 +1867,10 @@ mod tests {
     async fn endpoints_map_prices_uptime_latency_and_throughput() {
         let (base, seen) = fake_openrouter(&all_answers()).await;
         let model = ModelId::parse("anthropic/claude-sonnet-4.5").unwrap();
-        let endpoints = client(base, true, false).endpoints(&model).await.unwrap();
+        let endpoints = client(base, true, false)
+            .endpoints(Team::FIRST, &model)
+            .await
+            .unwrap();
         assert_eq!(endpoints.len(), 3);
         let first = json_of(&endpoints[0]);
         assert_eq!(first["provider"], "Claude Platform on AWS");
@@ -1870,12 +1906,12 @@ mod tests {
         let (base, seen) = fake_openrouter(&all_answers()).await;
         let client = client(base, true, true);
         let model = ModelId::parse("anthropic/claude-sonnet-4.5").unwrap();
-        client.key_status().await.unwrap();
-        client.balance().await.unwrap();
-        client.activity().await.unwrap();
-        client.byok_keys().await.unwrap();
+        client.key_status(Team::FIRST).await.unwrap();
+        client.balance(Team::FIRST).await.unwrap();
+        client.activity(Team::FIRST).await.unwrap();
+        client.byok_keys(Team::FIRST).await.unwrap();
         client.models().await.unwrap();
-        client.endpoints(&model).await.unwrap();
+        client.endpoints(Team::FIRST, &model).await.unwrap();
         let seen: Vec<(String, Option<String>)> = seen.lock().unwrap().clone();
         assert_eq!(
             seen,
@@ -1898,7 +1934,10 @@ mod tests {
     async fn endpoints_work_without_any_key() {
         let (base, seen) = fake_openrouter(&all_answers()).await;
         let model = ModelId::parse("anthropic/claude-sonnet-4.5").unwrap();
-        let endpoints = client(base, false, false).endpoints(&model).await.unwrap();
+        let endpoints = client(base, false, false)
+            .endpoints(Team::FIRST, &model)
+            .await
+            .unwrap();
         assert_eq!(endpoints.len(), 3);
         assert_eq!(seen.lock().unwrap()[0].1, None);
     }
@@ -1909,9 +1948,9 @@ mod tests {
         // The inference key alone doesn't serve account calls, and vice versa.
         let only_inference = client(base.clone(), true, false);
         for result in [
-            only_inference.balance().await.err(),
-            only_inference.activity().await.err(),
-            only_inference.byok_keys().await.err(),
+            only_inference.balance(Team::FIRST).await.err(),
+            only_inference.activity(Team::FIRST).await.err(),
+            only_inference.byok_keys(Team::FIRST).await.err(),
         ] {
             assert!(
                 matches!(
@@ -1924,7 +1963,7 @@ mod tests {
             );
         }
         let only_management = client(base, false, true);
-        let err = only_management.key_status().await.unwrap_err();
+        let err = only_management.key_status(Team::FIRST).await.unwrap_err();
         assert!(matches!(
             err,
             OpenRouterError::NotConfigured {
@@ -1943,19 +1982,19 @@ mod tests {
         let (base, seen) = fake_openrouter(&all_answers()).await;
         let keys = Keys::detached(&[(MANAGEMENT_KEY_VAR, MANAGEMENT)]);
         let client = OpenRouter::new(base, Arc::clone(&keys)).unwrap();
-        client.balance().await.unwrap();
+        client.balance(Team::FIRST).await.unwrap();
 
         // The fake accepts only the right management key, so a saved key it doesn't know is a
         // 502 (rejected), which proves the saved key was the one sent.
-        keys.save(MANAGEMENT_KEY_VAR, "saved-management-key")
+        keys.save(Team::FIRST, MANAGEMENT_KEY_VAR, "saved-management-key")
             .await
             .unwrap();
         assert!(matches!(
-            client.balance().await.unwrap_err(),
+            client.balance(Team::FIRST).await.unwrap_err(),
             OpenRouterError::Rejected { .. }
         ));
-        keys.remove(MANAGEMENT_KEY_VAR).await.unwrap();
-        client.balance().await.unwrap();
+        keys.remove(Team::FIRST, MANAGEMENT_KEY_VAR).await.unwrap();
+        client.balance(Team::FIRST).await.unwrap();
 
         let sent: Vec<Option<String>> = seen.lock().unwrap().iter().map(|s| s.1.clone()).collect();
         assert_eq!(
@@ -1982,32 +2021,32 @@ mod tests {
         .await;
         let client = client(base, true, true);
 
-        match client.balance().await.unwrap_err() {
+        match client.balance(Team::FIRST).await.unwrap_err() {
             OpenRouterError::Rejected { env_var, message } => {
                 assert_eq!(env_var, "OPENROUTER_MANAGEMENT_KEY");
                 assert_eq!(message, "Only management keys can perform this operation");
             }
             other => panic!("{other:?}"),
         }
-        match client.key_status().await.unwrap_err() {
+        match client.key_status(Team::FIRST).await.unwrap_err() {
             OpenRouterError::Rejected { env_var, message } => {
                 assert_eq!(env_var, "OPENROUTER_API_KEY");
                 assert_eq!(message, "not json at all");
             }
             other => panic!("{other:?}"),
         }
-        let err = client.byok_keys().await.unwrap_err();
+        let err = client.byok_keys(Team::FIRST).await.unwrap_err();
         assert!(
             matches!(&err, OpenRouterError::Unavailable(m) if m == "HTTP 500: boom"),
             "{err:?}"
         );
-        let err = client.activity().await.unwrap_err();
+        let err = client.activity(Team::FIRST).await.unwrap_err();
         assert!(
             matches!(&err, OpenRouterError::Unavailable(m) if m.starts_with("HTTP 429")),
             "{err:?}"
         );
         let err = client
-            .endpoints(&ModelId::parse("a/b").unwrap())
+            .endpoints(Team::FIRST, &ModelId::parse("a/b").unwrap())
             .await
             .unwrap_err();
         assert!(matches!(err, OpenRouterError::NotFound), "{err:?}");
@@ -2020,8 +2059,10 @@ mod tests {
             "x".repeat(1000)
         );
         let (base, _) = fake_openrouter(&[("/key", 401, &long)]).await;
-        let OpenRouterError::Rejected { message, .. } =
-            client(base, true, false).key_status().await.unwrap_err()
+        let OpenRouterError::Rejected { message, .. } = client(base, true, false)
+            .key_status(Team::FIRST)
+            .await
+            .unwrap_err()
         else {
             panic!("expected Rejected")
         };
@@ -2034,7 +2075,7 @@ mod tests {
     async fn an_unauthenticated_401_is_unavailable_not_a_rejected_key() {
         let (base, _) = fake_openrouter(&[("/models/a/b/endpoints", 401, "{}")]).await;
         let err = client(base, false, false)
-            .endpoints(&ModelId::parse("a/b").unwrap())
+            .endpoints(Team::FIRST, &ModelId::parse("a/b").unwrap())
             .await
             .unwrap_err();
         assert!(matches!(err, OpenRouterError::Unavailable(_)), "{err:?}");
@@ -2173,7 +2214,10 @@ mod tests {
     async fn a_redirect_is_not_followed_so_a_key_never_travels_with_it() {
         let (base, seen) =
             fake_openrouter(&[("/byok", 302, ""), ("/models", 200, MODELS_JSON)]).await;
-        let err = client(base, false, true).byok_keys().await.unwrap_err();
+        let err = client(base, false, true)
+            .byok_keys(Team::FIRST)
+            .await
+            .unwrap_err();
         assert!(
             matches!(&err, OpenRouterError::Unavailable(m) if m.starts_with("HTTP 302")),
             "{err:?}"
@@ -2190,7 +2234,7 @@ mod tests {
         .await;
         let client = client(base, false, true);
         assert!(matches!(
-            client.balance().await,
+            client.balance(Team::FIRST).await,
             Err(OpenRouterError::BadResponse(_))
         ));
         assert!(matches!(
@@ -2211,8 +2255,11 @@ mod tests {
 
     // --- routes ---------------------------------------------------------------------------
 
+    /// `uri` as the operator asks for it: the layer stands in for the auth middleware.
     async fn get_route(openrouter: OpenRouter, uri: &str) -> (StatusCode, Value) {
-        let app = Router::new().nest("/api", routes().with_state(Arc::new(openrouter)));
+        let app = Router::new()
+            .nest("/api", routes().with_state(Arc::new(openrouter)))
+            .layer(axum::Extension(Team::FIRST));
         let res = app
             .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
             .await

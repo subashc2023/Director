@@ -17,6 +17,7 @@ use crate::openai;
 use crate::openrouter::{Price, PricedModel, TokenPrices};
 use crate::pricing::{self, PriceBook};
 use crate::providers::{self, Dialect, Pricing, ProviderDef, Wire};
+use crate::teams::Team;
 
 /// A model a provider offers, as the model picker shows it.
 #[derive(Debug, Serialize, TS)]
@@ -121,25 +122,26 @@ impl Inference {
             .expect("every registered provider has a base URL")
     }
 
-    /// Whether `provider`'s calls can be made now; `Err` names the empty key slot they need.
-    pub fn ready(&self, provider: &ProviderDef) -> Result<(), &'static str> {
+    /// Whether `team` can make `provider`'s calls now; `Err` names the empty key slot they need.
+    pub fn ready(&self, team: Team, provider: &ProviderDef) -> Result<(), &'static str> {
         match provider.inference_key {
-            Some(slot) if self.keys.get(slot).is_none() => Err(slot),
+            Some(slot) if self.keys.get(team, slot).is_none() => Err(slot),
             _ => Ok(()),
         }
     }
 
-    /// Makes `call` at `provider` (see each wire's `complete`) unless `stop` finishes first, and
-    /// sets the reply's cost: as the provider reported it, estimated from OpenRouter's prices, or
-    /// zero for a local server. A reply that has arrived is priced and returned whatever `stop`
-    /// does. Without the provider's key it is `NotConfigured` and nothing is sent.
+    /// Makes `call` at `provider` with `team`'s key (see each wire's `complete`) unless `stop`
+    /// finishes first, and sets the reply's cost: as the provider reported it, estimated from
+    /// OpenRouter's prices, or zero for a local server. A reply that has arrived is priced and
+    /// returned whatever `stop` does. Without the key it is `NotConfigured` and nothing is sent.
     pub async fn complete(
         &self,
+        team: Team,
         provider: &ProviderDef,
         call: &Call<'_>,
         stop: impl Future<Output = ()>,
     ) -> Result<Ended, ChatError> {
-        let endpoint = self.endpoint(provider)?;
+        let endpoint = self.endpoint(team, provider)?;
         let reply = async {
             match provider.wire {
                 Wire::ChatCompletions(dialect) => {
@@ -179,10 +181,15 @@ impl Inference {
         Ok(Ended::Replied(completion))
     }
 
-    /// Every model `provider` lists, with prices where known. OpenRouter's list is its catalog;
-    /// the others list their own, priced from that catalog (`prices_error` says why not, when it
-    /// can't be read). Ids a session couldn't store are left out.
-    pub async fn models(&self, provider: &ProviderDef) -> Result<ProviderModels, ChatError> {
+    /// Every model `provider` lists, with prices where known. OpenRouter's list is its catalog,
+    /// which needs no key; the others list their own with `team`'s key, priced from that catalog
+    /// (`prices_error` says why not, when it can't be read). Ids a session couldn't store are
+    /// left out.
+    pub async fn models(
+        &self,
+        team: Team,
+        provider: &ProviderDef,
+    ) -> Result<ProviderModels, ChatError> {
         let listed: Vec<anthropic::ListedModel> = match provider.wire {
             Wire::ChatCompletions(Dialect::OpenRouter) => {
                 let catalog = self.prices.catalog().await?;
@@ -193,7 +200,7 @@ impl Inference {
             }
             // OpenAI's and Ollama's lists have the same shape.
             Wire::ChatCompletions(Dialect::Ollama) | Wire::OpenAiResponses => {
-                chat_completions::list_models(&self.http, &self.endpoint(provider)?)
+                chat_completions::list_models(&self.http, &self.endpoint(team, provider)?)
                     .await?
                     .into_iter()
                     .map(|id| anthropic::ListedModel {
@@ -207,7 +214,7 @@ impl Inference {
                     .collect()
             }
             Wire::AnthropicMessages => {
-                anthropic::list_models(&self.http, &self.endpoint(provider)?).await?
+                anthropic::list_models(&self.http, &self.endpoint(team, provider)?).await?
             }
         };
         let (catalog, prices_error) = match provider.pricing {
@@ -270,13 +277,16 @@ impl Inference {
         })
     }
 
-    /// Where `provider`'s requests go, with its key and any header slots that are set.
-    /// `NotConfigured` when the key it needs is missing.
-    fn endpoint(&self, provider: &ProviderDef) -> Result<Endpoint<'_>, ChatError> {
+    /// Where `provider`'s requests go, with `team`'s key and any of its header slots that are
+    /// set. `NotConfigured` when the key it needs is missing.
+    fn endpoint(&self, team: Team, provider: &ProviderDef) -> Result<Endpoint<'_>, ChatError> {
         let key = match provider.inference_key {
             Some(slot) => Some(ApiKey {
                 slot,
-                secret: self.keys.get(slot).ok_or(ChatError::NotConfigured(slot))?,
+                secret: self
+                    .keys
+                    .get(team, slot)
+                    .ok_or(ChatError::NotConfigured(slot))?,
             }),
             None => None,
         };
@@ -284,7 +294,7 @@ impl Inference {
             .keys
             .iter()
             .filter_map(|def| {
-                let secret = self.keys.get(def.name)?;
+                let secret = self.keys.get(team, def.name)?;
                 Some((
                     def.header?,
                     ApiKey {
@@ -422,7 +432,7 @@ mod tests {
             on_delta: &ignore_delta,
         };
         match inference
-            .complete(provider, &call, std::future::pending())
+            .complete(Team::FIRST, provider, &call, std::future::pending())
             .await?
         {
             Ended::Replied(completion) => Ok(completion),
@@ -617,7 +627,7 @@ mod tests {
         call(&inference, anthropic, "claude-haiku-5-5", options)
             .await
             .unwrap();
-        inference.models(anthropic).await.unwrap();
+        inference.models(Team::FIRST, anthropic).await.unwrap();
         call(&inference, provider("openrouter"), "vendor/model", options)
             .await
             .unwrap();
@@ -736,7 +746,12 @@ mod tests {
             on_delta: &ignore_delta,
         };
         let (ended, ()) = tokio::join!(
-            inference.complete(provider("anthropic"), &call, stop_now.notified()),
+            inference.complete(
+                Team::FIRST,
+                provider("anthropic"),
+                &call,
+                stop_now.notified()
+            ),
             async {
                 release_now.notified().await;
                 release.notify_one();
@@ -881,7 +896,7 @@ mod tests {
             ("anthropic", anthropic::KEY_VAR),
             ("openai", OPENAI_KEY),
         ] {
-            assert_eq!(inference.ready(provider(id)), Err(slot));
+            assert_eq!(inference.ready(Team::FIRST, provider(id)), Err(slot));
             assert_eq!(
                 call(&inference, provider(id), "m", CallOptions::default())
                     .await
@@ -895,10 +910,13 @@ mod tests {
             } else {
                 ChatError::NotConfigured(slot)
             };
-            assert_eq!(inference.models(provider(id)).await.err(), Some(list_error));
+            assert_eq!(
+                inference.models(Team::FIRST, provider(id)).await.err(),
+                Some(list_error)
+            );
         }
         // A local server needs none.
-        assert_eq!(inference.ready(provider("ollama")), Ok(()));
+        assert_eq!(inference.ready(Team::FIRST, provider("ollama")), Ok(()));
         // Only OpenRouter's catalog was asked for.
         assert_eq!(fake.seen().len(), 1);
         // The message names both ways to fix it.
@@ -913,16 +931,18 @@ mod tests {
         let keys = Keys::detached(&[]);
         let inference = inference(&fake, Arc::clone(&keys));
         let openai = provider("openai");
-        assert!(inference.ready(openai).is_err());
+        assert!(inference.ready(Team::FIRST, openai).is_err());
 
-        keys.save(OPENAI_KEY, "sk-saved-later").await.unwrap();
-        assert_eq!(inference.ready(openai), Ok(()));
+        keys.save(Team::FIRST, OPENAI_KEY, "sk-saved-later")
+            .await
+            .unwrap();
+        assert_eq!(inference.ready(Team::FIRST, openai), Ok(()));
         call(&inference, openai, "m", CallOptions::default())
             .await
             .unwrap();
         // Removing it takes effect at once too.
-        keys.remove(OPENAI_KEY).await.unwrap();
-        assert_eq!(inference.ready(openai), Err(OPENAI_KEY));
+        keys.remove(Team::FIRST, OPENAI_KEY).await.unwrap();
+        assert_eq!(inference.ready(Team::FIRST, openai), Err(OPENAI_KEY));
 
         // One model call (and the price list, read to price it).
         let seen = fake.seen();
@@ -960,7 +980,10 @@ mod tests {
         .await;
         let inference = inference(&fake, all_keys());
 
-        let openai = inference.models(provider("openai")).await.unwrap();
+        let openai = inference
+            .models(Team::FIRST, provider("openai"))
+            .await
+            .unwrap();
         assert_eq!(openai.prices_error, None);
         let ids: Vec<&str> = openai.models.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, ["gpt-x-2026-01-01", "text-embedding-9"]);
@@ -980,11 +1003,17 @@ mod tests {
         );
 
         // OpenRouter's list is the catalog itself, already read.
-        let openrouter = inference.models(provider("openrouter")).await.unwrap();
+        let openrouter = inference
+            .models(Team::FIRST, provider("openrouter"))
+            .await
+            .unwrap();
         assert_eq!(openrouter.models.len(), 2);
         assert_eq!(openrouter.models[0].priced_as, None);
 
-        let ollama = inference.models(provider("ollama")).await.unwrap();
+        let ollama = inference
+            .models(Team::FIRST, provider("ollama"))
+            .await
+            .unwrap();
         assert_eq!(ollama.models[0].id, "llama3.2:3b");
         assert_eq!(
             ollama.models[0].prices.as_ref().unwrap().prompt,
@@ -993,7 +1022,10 @@ mod tests {
 
         // Thinking levels: OpenRouter's with its default; OpenAI's from the entry it is priced
         // as, without OpenRouter's default; Anthropic's from its own list, not the catalog's.
-        let anthropic = inference.models(provider("anthropic")).await.unwrap();
+        let anthropic = inference
+            .models(Team::FIRST, provider("anthropic"))
+            .await
+            .unwrap();
         let levels = |model: &ProviderModel| (model.efforts.clone(), model.default_effort);
         let catalog_levels = vec![Effort::High, Effort::Low, Effort::None];
         assert_eq!(
@@ -1038,7 +1070,7 @@ mod tests {
         ])
         .await;
         let listed = inference(&fake, all_keys())
-            .models(provider("anthropic"))
+            .models(Team::FIRST, provider("anthropic"))
             .await
             .unwrap();
         assert_eq!(listed.models[0].name, "Claude Haiku 5.5");

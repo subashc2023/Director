@@ -1,10 +1,11 @@
-//! API keys, from two places. A key saved in the app lives in SQLite (`provider_keys`), sealed
-//! with AES-256-GCM under a master key in `<data dir>/secret.key`; the environment (and the
-//! `.env` file loaded into it at startup) is the other. A saved key wins.
+//! API keys, from two places. A key saved in the app belongs to a team and lives in SQLite
+//! (`provider_keys`), sealed with AES-256-GCM under a master key in `<data dir>/secret.key`. The
+//! environment (and the `.env` file loaded into it at startup) holds the deployment's own keys,
+//! which only the operator's teams use (`Team::deployment_keys`). A team's saved key wins.
 //!
-//! A slot is named by its environment variable (`providers` lists them). Callers ask for a slot's
-//! key at request time with `get`, so a key saved in Settings applies to the next call without a
-//! restart. A saved key that no longer opens (the master key was lost or replaced) is
+//! A slot is named by its environment variable (`providers` lists them). Callers ask for a team's
+//! key in a slot at request time with `get`, so a key saved in Settings applies to the next call
+//! without a restart. A saved key that no longer opens (the master key was lost or replaced) is
 //! unreadable, and nothing is used for its slot: falling back to the environment would quietly
 //! use a different key than the one that was saved.
 //!
@@ -22,6 +23,7 @@ use rusqlite::params;
 use crate::db::Db;
 use crate::providers::{self, KeySource};
 use crate::secret::Secret;
+use crate::teams::Team;
 
 const MASTER_KEY_BYTES: usize = 32;
 /// AES-GCM's authentication tag.
@@ -84,6 +86,8 @@ impl MasterKey {
 
     /// `value` sealed for the slot `name`: a random 12-byte nonce, then the ciphertext and tag.
     /// The slot name is the associated data, so a sealed value can't be moved to another slot.
+    /// The team isn't: whoever can write the database can also change who is in a team, so tying
+    /// a sealed value to its team would stop nobody.
     fn seal(&self, name: &str, value: &str) -> Vec<u8> {
         let mut data = value.as_bytes().to_vec();
         let nonce = self
@@ -125,15 +129,18 @@ pub struct KeyState {
     pub in_environment: bool,
 }
 
+/// Saved keys by team id, then slot name; a slot with nothing saved is absent.
+type SavedKeys = HashMap<i64, HashMap<String, Saved>>;
+
 pub struct Keys {
     db: Db,
     master: MasterKey,
-    /// The environment's keys, read once at startup (after `.env`), by slot name.
+    /// The deployment's keys, read once at startup (after `.env`), by slot name.
     environment: HashMap<String, Secret>,
-    /// Saved keys by slot name; a slot with nothing saved is absent. Held only briefly, never
-    /// across an await.
-    saved: RwLock<HashMap<String, Saved>>,
-    /// Serializes saves and removals, so the database and `saved` can't end up disagreeing.
+    /// Held only briefly, never across an await.
+    saved: RwLock<SavedKeys>,
+    /// Serializes saves, removals and reloads, so the database and `saved` can't end up
+    /// disagreeing.
     writes: tokio::sync::Mutex<()>,
 }
 
@@ -153,30 +160,13 @@ impl Keys {
     }
 
     /// Opens the saved keys with `master`. A row that doesn't open is unreadable, not an error;
-    /// a row for a slot this build doesn't know is left alone.
+    /// a row for a slot this build doesn't know is left alone, and so is one no team has claimed.
     pub async fn load(
         db: Db,
         master: MasterKey,
         environment: HashMap<String, Secret>,
     ) -> rusqlite::Result<Self> {
-        let rows: Vec<(String, Vec<u8>)> = db
-            .call(|conn| {
-                conn.prepare("SELECT name, sealed FROM provider_keys")?
-                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-                    .collect()
-            })
-            .await?;
-        let saved = rows
-            .into_iter()
-            .filter(|(name, _)| providers::find_key(name).is_some())
-            .map(|(name, sealed)| {
-                let state = match master.open(&name, &sealed) {
-                    Some(secret) => Saved::Open(secret),
-                    None => Saved::Unreadable,
-                };
-                (name, state)
-            })
-            .collect();
+        let saved = read_saved(&db, &master).await?;
         Ok(Self {
             db,
             master,
@@ -186,28 +176,39 @@ impl Keys {
         })
     }
 
-    fn saved(&self) -> std::sync::RwLockReadGuard<'_, HashMap<String, Saved>> {
+    /// Reads the saved keys again, as `load` does: after the first sign-up gave the keys no team
+    /// had claimed to its own (`teams::adopt_unclaimed`).
+    pub async fn reload(&self) -> rusqlite::Result<()> {
+        let _write = self.writes.lock().await;
+        let saved = read_saved(&self.db, &self.master).await?;
+        *self.saved.write().expect("key store lock poisoned") = saved;
+        Ok(())
+    }
+
+    fn saved(&self) -> std::sync::RwLockReadGuard<'_, SavedKeys> {
         // Nothing runs while holding the lock that could panic.
         self.saved.read().expect("key store lock poisoned")
     }
 
-    /// The key to use for slot `name` right now: the saved one, else the environment's. `None`
-    /// when neither exists or the saved one is unreadable.
-    pub fn get(&self, name: &str) -> Option<Secret> {
-        match self.saved().get(name) {
+    /// The key `team` uses for slot `name` right now: its saved one, else the deployment's when
+    /// the team uses those. `None` when there is neither or the saved one is unreadable.
+    pub fn get(&self, team: Team, name: &str) -> Option<Secret> {
+        match self.saved().get(&team.id).and_then(|slots| slots.get(name)) {
             Some(Saved::Open(secret)) => Some(secret.clone()),
             Some(Saved::Unreadable) => None,
-            None => self.environment.get(name).cloned(),
+            None if team.deployment_keys => self.environment.get(name).cloned(),
+            None => None,
         }
     }
 
-    /// Where slot `name`'s key comes from, and its last four characters.
-    pub fn state(&self, name: &str) -> KeyState {
-        let in_environment = self.environment.contains_key(name);
-        let (source, value) = match self.saved().get(name) {
+    /// Where the key `team` uses for slot `name` comes from, and its last four characters. A
+    /// team that doesn't use the deployment's keys never learns whether the environment has one.
+    pub fn state(&self, team: Team, name: &str) -> KeyState {
+        let environment = self.environment.get(name).filter(|_| team.deployment_keys);
+        let (source, value) = match self.saved().get(&team.id).and_then(|slots| slots.get(name)) {
             Some(Saved::Open(secret)) => (KeySource::Saved, Some(secret.clone())),
             Some(Saved::Unreadable) => (KeySource::Unreadable, None),
-            None => match self.environment.get(name) {
+            None => match environment {
                 Some(secret) => (KeySource::Environment, Some(secret.clone())),
                 None => (KeySource::Missing, None),
             },
@@ -215,23 +216,28 @@ impl Keys {
         KeyState {
             source,
             last4: value.as_ref().and_then(|secret| last4(secret.expose())),
-            in_environment,
+            in_environment: environment.is_some(),
         }
     }
 
-    /// Saves `key` (already checked by `providers::check_key`) for the slot `name`, replacing
-    /// what was saved. It is used from the next call on.
-    pub async fn save(&self, name: &str, key: &str) -> rusqlite::Result<()> {
+    /// Whether the environment sets slot `name`, for the startup log.
+    pub fn in_environment(&self, name: &str) -> bool {
+        self.environment.contains_key(name)
+    }
+
+    /// Saves `key` (already checked by `providers::check_key`) as `team`'s for the slot `name`,
+    /// replacing what the team had saved. It is used from the next call on.
+    pub async fn save(&self, team: Team, name: &str, key: &str) -> rusqlite::Result<()> {
         let _write = self.writes.lock().await;
         let sealed = self.master.seal(name, key);
         let slot = name.to_owned();
         self.db
             .call(move |conn| {
                 conn.execute(
-                    "INSERT INTO provider_keys (name, sealed) VALUES (?1, ?2)
-                     ON CONFLICT (name) DO UPDATE SET sealed = excluded.sealed,
+                    "INSERT INTO provider_keys (team_id, name, sealed) VALUES (?1, ?2, ?3)
+                     ON CONFLICT (team_id, name) DO UPDATE SET sealed = excluded.sealed,
                          updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
-                    params![slot, sealed],
+                    params![team.id, slot, sealed],
                 )
             })
             .await?;
@@ -239,21 +245,33 @@ impl Keys {
         self.saved
             .write()
             .expect("key store lock poisoned")
+            .entry(team.id)
+            .or_default()
             .insert(name.to_owned(), Saved::Open(secret));
         Ok(())
     }
 
-    /// Forgets the saved key of slot `name`, so the environment's (if any) applies again.
-    pub async fn remove(&self, name: &str) -> rusqlite::Result<()> {
+    /// Forgets `team`'s saved key in slot `name`, so the deployment's (if the team uses those)
+    /// applies again.
+    pub async fn remove(&self, team: Team, name: &str) -> rusqlite::Result<()> {
         let _write = self.writes.lock().await;
         let slot = name.to_owned();
         self.db
-            .call(move |conn| conn.execute("DELETE FROM provider_keys WHERE name = ?1", [slot]))
+            .call(move |conn| {
+                conn.execute(
+                    "DELETE FROM provider_keys WHERE team_id = ?1 AND name = ?2",
+                    params![team.id, slot],
+                )
+            })
             .await?;
-        self.saved
+        if let Some(slots) = self
+            .saved
             .write()
             .expect("key store lock poisoned")
-            .remove(name);
+            .get_mut(&team.id)
+        {
+            slots.remove(name);
+        }
         Ok(())
     }
 
@@ -275,11 +293,43 @@ impl Keys {
         }
     }
 
-    /// `for_test` over a database of its own, for tests that never look at the database.
+    /// `for_test` over a database of its own, for tests that never look at the database. Its one
+    /// account is the operator, so keys save for `Team::FIRST`.
     #[cfg(test)]
     pub fn detached(environment: &[(&str, &str)]) -> std::sync::Arc<Self> {
-        std::sync::Arc::new(Self::for_test(Db::open_in_memory().unwrap(), environment))
+        let db = Db::open_in_memory().unwrap();
+        db.call_now(|conn| {
+            crate::sessions::tests::insert_user(conn, "operator@example.com");
+            Ok(())
+        })
+        .unwrap();
+        std::sync::Arc::new(Self::for_test(db, environment))
     }
+}
+
+/// Every team's saved keys, opened with `master`; see `Keys::load`.
+async fn read_saved(db: &Db, master: &MasterKey) -> rusqlite::Result<SavedKeys> {
+    let rows: Vec<(i64, String, Vec<u8>)> = db
+        .call(|conn| {
+            conn.prepare(
+                "SELECT team_id, name, sealed FROM provider_keys WHERE team_id IS NOT NULL",
+            )?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect()
+        })
+        .await?;
+    let mut saved = SavedKeys::new();
+    for (team, name, sealed) in rows {
+        if providers::find_key(&name).is_none() {
+            continue;
+        }
+        let state = match master.open(&name, &sealed) {
+            Some(secret) => Saved::Open(secret),
+            None => Saved::Unreadable,
+        };
+        saved.entry(team).or_default().insert(name, state);
+    }
+    Ok(saved)
 }
 
 /// The last four characters, for a key long enough that they don't give it away.
@@ -306,6 +356,22 @@ mod tests {
             .map(|(name, value)| ((*name).to_owned(), Secret::for_test(value)))
             .collect();
         Keys::load(db.clone(), master, environment).await.unwrap()
+    }
+
+    /// A database with two accounts: the operator, whose team is `Team::FIRST`, and another,
+    /// whose team is returned.
+    async fn two_teams() -> (Db, Team) {
+        let db = Db::open_in_memory().unwrap();
+        let other = db
+            .call(|conn| {
+                let first = crate::sessions::tests::insert_user(conn, "ann@example.com");
+                assert_eq!(crate::teams::personal(conn, first)?, Some(Team::FIRST));
+                let other = crate::sessions::tests::insert_user(conn, "bob@example.com");
+                Ok(crate::teams::personal(conn, other)?.unwrap())
+            })
+            .await
+            .unwrap();
+        (db, other)
     }
 
     #[test]
@@ -361,60 +427,134 @@ mod tests {
 
     #[tokio::test]
     async fn a_saved_key_wins_over_the_environment_and_removing_it_falls_back() {
-        let db = Db::open_in_memory().unwrap();
+        let (db, _) = two_teams().await;
+        let team = Team::FIRST;
         let keys = load(&db, master(1), &[(API, "sk-env-1234567")]).await;
-        assert_eq!(keys.get(API).unwrap().expose(), "sk-env-1234567");
-        assert!(matches!(keys.state(API).source, KeySource::Environment));
+        assert_eq!(keys.get(team, API).unwrap().expose(), "sk-env-1234567");
+        assert!(matches!(
+            keys.state(team, API).source,
+            KeySource::Environment
+        ));
 
-        keys.save(API, "sk-saved-abcdefg").await.unwrap();
-        assert_eq!(keys.get(API).unwrap().expose(), "sk-saved-abcdefg");
-        let state = keys.state(API);
+        keys.save(team, API, "sk-saved-abcdefg").await.unwrap();
+        assert_eq!(keys.get(team, API).unwrap().expose(), "sk-saved-abcdefg");
+        let state = keys.state(team, API);
         assert!(matches!(state.source, KeySource::Saved));
         assert_eq!(state.last4.as_deref(), Some("defg"));
         assert!(state.in_environment);
 
-        keys.remove(API).await.unwrap();
-        assert_eq!(keys.get(API).unwrap().expose(), "sk-env-1234567");
-        assert!(matches!(keys.state(API).source, KeySource::Environment));
+        keys.remove(team, API).await.unwrap();
+        assert_eq!(keys.get(team, API).unwrap().expose(), "sk-env-1234567");
+        assert!(matches!(
+            keys.state(team, API).source,
+            KeySource::Environment
+        ));
         // Another slot was never touched.
-        assert!(keys.get(MANAGEMENT).is_none());
-        assert!(matches!(keys.state(MANAGEMENT).source, KeySource::Missing));
+        assert!(keys.get(team, MANAGEMENT).is_none());
+        assert!(matches!(
+            keys.state(team, MANAGEMENT).source,
+            KeySource::Missing
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_teams_saved_key_is_its_own_and_only_the_operator_uses_the_environment() {
+        let (db, other) = two_teams().await;
+        let keys = load(&db, master(1), &[(API, "sk-env-1234567")]).await;
+        // The other team neither uses nor learns of the deployment's key.
+        assert!(keys.get(other, API).is_none());
+        let state = keys.state(other, API);
+        assert!(matches!(state.source, KeySource::Missing));
+        assert!(!state.in_environment);
+
+        keys.save(other, API, "sk-other-abcdefg").await.unwrap();
+        assert_eq!(keys.get(other, API).unwrap().expose(), "sk-other-abcdefg");
+        assert_eq!(
+            keys.get(Team::FIRST, API).unwrap().expose(),
+            "sk-env-1234567"
+        );
+        // Removing the operator's own key leaves the other team's alone, and the reverse.
+        keys.save(Team::FIRST, API, "sk-first-1234567")
+            .await
+            .unwrap();
+        keys.remove(Team::FIRST, API).await.unwrap();
+        assert_eq!(keys.get(other, API).unwrap().expose(), "sk-other-abcdefg");
+        keys.remove(other, API).await.unwrap();
+        assert!(keys.get(other, API).is_none());
+
+        // After a restart each team still has its own.
+        keys.save(other, API, "sk-other-abcdefg").await.unwrap();
+        let restarted = load(&db, master(1), &[]).await;
+        assert_eq!(
+            restarted.get(other, API).unwrap().expose(),
+            "sk-other-abcdefg"
+        );
+        assert!(restarted.get(Team::FIRST, API).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_reload_reads_keys_a_team_was_given_meanwhile() {
+        let (db, other) = two_teams().await;
+        let keys = load(&db, master(1), &[]).await;
+        keys.save(other, API, "sk-other-abcdefg").await.unwrap();
+        db.call(|conn| conn.execute("UPDATE provider_keys SET team_id = NULL", []))
+            .await
+            .unwrap();
+        // Unclaimed, a key belongs to no team.
+        keys.reload().await.unwrap();
+        assert!(keys.get(other, API).is_none());
+        db.call(|conn| conn.execute("UPDATE provider_keys SET team_id = 1", []))
+            .await
+            .unwrap();
+        keys.reload().await.unwrap();
+        assert_eq!(
+            keys.get(Team::FIRST, API).unwrap().expose(),
+            "sk-other-abcdefg"
+        );
     }
 
     #[tokio::test]
     async fn saved_keys_survive_a_restart_and_a_lost_master_key_makes_them_unreadable() {
-        let db = Db::open_in_memory().unwrap();
+        let (db, _) = two_teams().await;
+        let team = Team::FIRST;
         load(&db, master(1), &[])
             .await
-            .save(API, "sk-saved-abcdefg")
+            .save(team, API, "sk-saved-abcdefg")
             .await
             .unwrap();
 
         let restarted = load(&db, master(1), &[]).await;
-        assert_eq!(restarted.get(API).unwrap().expose(), "sk-saved-abcdefg");
+        assert_eq!(
+            restarted.get(team, API).unwrap().expose(),
+            "sk-saved-abcdefg"
+        );
 
         // The same database under another master key: the row is there but doesn't open, and the
         // environment's key is not used in its place.
         let replaced = load(&db, master(2), &[(API, "sk-env-1234567")]).await;
-        assert!(replaced.get(API).is_none());
-        let state = replaced.state(API);
+        assert!(replaced.get(team, API).is_none());
+        let state = replaced.state(team, API);
         assert!(matches!(state.source, KeySource::Unreadable));
         assert_eq!(state.last4, None);
         assert!(state.in_environment);
 
         // Saving again repairs it; removing clears it.
-        replaced.save(API, "sk-new-key-123456").await.unwrap();
-        assert_eq!(replaced.get(API).unwrap().expose(), "sk-new-key-123456");
-        replaced.remove(API).await.unwrap();
-        assert_eq!(replaced.get(API).unwrap().expose(), "sk-env-1234567");
+        replaced.save(team, API, "sk-new-key-123456").await.unwrap();
+        assert_eq!(
+            replaced.get(team, API).unwrap().expose(),
+            "sk-new-key-123456"
+        );
+        replaced.remove(team, API).await.unwrap();
+        assert_eq!(replaced.get(team, API).unwrap().expose(), "sk-env-1234567");
     }
 
     #[tokio::test]
     async fn a_sealed_value_moved_to_another_slot_is_unreadable_there() {
-        let db = Db::open_in_memory().unwrap();
+        let (db, _) = two_teams().await;
+        let team = Team::FIRST;
         load(&db, master(1), &[])
             .await
-            .save(API, "sk-saved-abcdefg")
+            .save(team, API, "sk-saved-abcdefg")
             .await
             .unwrap();
         db.call(|conn| {
@@ -426,9 +566,9 @@ mod tests {
         .await
         .unwrap();
         let keys = load(&db, master(1), &[]).await;
-        assert!(keys.get(MANAGEMENT).is_none());
+        assert!(keys.get(team, MANAGEMENT).is_none());
         assert!(matches!(
-            keys.state(MANAGEMENT).source,
+            keys.state(team, MANAGEMENT).source,
             KeySource::Unreadable
         ));
     }

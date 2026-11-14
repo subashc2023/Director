@@ -1,6 +1,7 @@
 //! Chat sessions: the API types and the SQL behind them. A session is one conversation with the
-//! Director, owned by one user, with its own model and tool settings. Its transcript is the
-//! `chat_entries` rows that carry its id (`chat_store`); running turns are `chat`'s business.
+//! Director, owned by one user and private to them, run in one of their teams (whose keys pay
+//! for it), with its own model and tool settings. Its transcript is the `chat_entries` rows that
+//! carry its id (`chat_store`); running turns are `chat`'s business.
 //!
 //! Every function that takes a `UserId` only sees that user's sessions: another user's session
 //! is the same as a missing one.
@@ -17,6 +18,7 @@ use crate::chat_completions::{CallOptions, Effort};
 use crate::chat_store::{self, ChatEntry, HISTORY_CHAR_BUDGET};
 use crate::machines::OnMachine;
 use crate::money::UsdNanos;
+use crate::teams::{self, Team};
 use crate::tools::{self, Policy, ToolSettings};
 
 /// Longest session title before the ellipsis, in characters.
@@ -251,6 +253,10 @@ pub struct Settings {
     pub folders: Vec<String>,
     /// The machine they are on; `None`: this computer.
     pub machine: Option<OnMachine>,
+    /// Whose keys pay for its calls (`team`); `None` when its account is no longer in its team.
+    pub team: Option<Team>,
+    /// Whether its account may use this computer (`teams::is_operator`).
+    pub this_computer: bool,
 }
 
 const COLUMNS: &str = "id, title, model, hidden_toolsets, tool_policies, awaiting_call_id, \
@@ -361,13 +367,21 @@ pub fn title_from(text: &str) -> String {
     }
 }
 
-/// Creates `user`'s session, with no folders, on this computer (`update` sets them). `tools` must come from
-/// `tools::parse_hidden` and `tools::check_policies`, `provider` must have passed
+/// Who a new session belongs to: its account, and the team (one of the account's) whose keys pay
+/// for it.
+#[derive(Clone, Copy, Debug)]
+pub struct Owner {
+    pub user: UserId,
+    pub team: Team,
+}
+
+/// Creates `owner`'s session, with no folders, on this computer (`update` sets them). `tools`
+/// must come from `tools::parse_hidden` and `tools::check_policies`, `provider` must have passed
 /// `providers::check_provider`, and a reply limit `check_max_output_tokens`. Call it in the
 /// transaction that stores the first message.
 pub fn create(
     conn: &Connection,
-    user: UserId,
+    owner: Owner,
     title: &str,
     model: &str,
     tools: &ToolSettings,
@@ -376,12 +390,13 @@ pub fn create(
 ) -> rusqlite::Result<Session> {
     conn.query_row(
         &format!(
-            "INSERT INTO chat_sessions (user_id, title, model, hidden_toolsets, tool_policies,
-                                        provider, effort, max_output_tokens)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) RETURNING {COLUMNS}"
+            "INSERT INTO chat_sessions (user_id, team_id, title, model, hidden_toolsets,
+                                        tool_policies, provider, effort, max_output_tokens)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) RETURNING {COLUMNS}"
         ),
         params![
-            user.0,
+            owner.user.0,
+            owner.team.id,
             title,
             model,
             list_json(&tools.hidden_toolsets),
@@ -533,9 +548,9 @@ pub fn touch(conn: &Connection, id: i64) -> rusqlite::Result<()> {
 /// The session's model and tool switches as they are now. A running turn reads them before each
 /// model call, which is how a change applies from the next call.
 pub fn settings(conn: &Connection, id: i64) -> rusqlite::Result<Settings> {
-    conn.query_row(
+    let (settings, user) = conn.query_row(
         "SELECT s.model, s.hidden_toolsets, s.tool_policies, s.provider, s.effort,
-                s.max_output_tokens, s.folders, s.machine_id, m.name AS machine_name
+                s.max_output_tokens, s.folders, s.machine_id, m.name AS machine_name, s.user_id
          FROM chat_sessions s LEFT JOIN machines m ON m.id = s.machine_id
          WHERE s.id = ?1",
         [id],
@@ -548,7 +563,7 @@ pub fn settings(conn: &Connection, id: i64) -> rusqlite::Result<Settings> {
                 }),
                 None => None,
             };
-            Ok(Settings {
+            let settings = Settings {
                 model: row.get("model")?,
                 tools: tool_settings_from_row(row)?,
                 provider: row.get("provider")?,
@@ -559,18 +574,41 @@ pub fn settings(conn: &Connection, id: i64) -> rusqlite::Result<Settings> {
                 },
                 folders: folders_from_row(row)?,
                 machine,
+                team: None,
+                this_computer: false,
+            };
+            Ok((settings, row.get::<_, Option<i64>>("user_id")?))
+        },
+    )?;
+    let this_computer = match user {
+        Some(user) => teams::is_operator(conn, UserId(user))?,
+        None => false,
+    };
+    Ok(Settings {
+        team: team(conn, id)?,
+        this_computer,
+        ..settings
+    })
+}
+
+/// The team session `id` runs in, while its account is in it; `None` once the account has left
+/// it, or for a session no account owns.
+pub fn team(conn: &Connection, id: i64) -> rusqlite::Result<Option<Team>> {
+    conn.query_row(
+        "SELECT t.id, o.operator FROM chat_sessions s
+         JOIN team_members tm ON tm.team_id = s.team_id AND tm.user_id = s.user_id
+         JOIN teams t ON t.id = s.team_id
+         JOIN orgs o ON o.id = t.org_id
+         WHERE s.id = ?1",
+        [id],
+        |row| {
+            Ok(Team {
+                id: row.get(0)?,
+                deployment_keys: row.get(1)?,
             })
         },
     )
-}
-
-/// Gives every session that has no owner (the one made from the pre-accounts transcript) to
-/// `user`; returns how many. The first account's sign-up transaction calls it.
-pub fn adopt_orphan_sessions(conn: &Connection, user: UserId) -> rusqlite::Result<usize> {
-    conn.execute(
-        "UPDATE chat_sessions SET user_id = ?1 WHERE user_id IS NULL",
-        [user.0],
-    )
+    .optional()
 }
 
 /// Tokens in `chars` characters, as an estimate: four characters a token, rounded up.
@@ -711,14 +749,32 @@ pub mod tests {
     use super::*;
     use crate::db::Db;
 
-    /// Inserts a user and returns its id. (The real sign-up lives in the accounts module.)
+    /// Inserts a user with their personal team, as sign-up does, and returns its id; the first
+    /// in a database is the operator. (The real sign-up lives in the accounts module.)
     pub fn insert_user(conn: &Connection, email: &str) -> UserId {
         conn.execute(
             "INSERT INTO users (email, name, password_hash) VALUES (?1, 'Test', 'not a hash')",
             [email],
         )
         .unwrap();
-        UserId(conn.last_insert_rowid())
+        let user = UserId(conn.last_insert_rowid());
+        let first: bool = conn
+            .query_row(
+                "SELECT NOT EXISTS (SELECT 1 FROM orgs WHERE operator = 1)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        teams::ensure_personal(conn, user, first).unwrap();
+        user
+    }
+
+    /// `user` in their personal team, for a new session.
+    pub fn owner(conn: &Connection, user: UserId) -> Owner {
+        Owner {
+            user,
+            team: teams::personal(conn, user).unwrap().unwrap(),
+        }
     }
 
     fn hide_usage() -> ToolSettings {
@@ -748,7 +804,7 @@ pub mod tests {
             };
             let session = create(
                 conn,
-                ann,
+                owner(conn, ann),
                 "t",
                 "a/b",
                 &tools,
@@ -840,7 +896,7 @@ pub mod tests {
             let ann = insert_user(conn, "ann@example.com");
             let id = create(
                 conn,
-                ann,
+                owner(conn, ann),
                 "t",
                 "a/b",
                 &Default::default(),
@@ -904,7 +960,7 @@ pub mod tests {
             let bob = insert_user(conn, "bob@example.com");
             let first = create(
                 conn,
-                ann,
+                owner(conn, ann),
                 "first",
                 "a/b",
                 &Default::default(),
@@ -913,7 +969,7 @@ pub mod tests {
             )?;
             let second = create(
                 conn,
-                ann,
+                owner(conn, ann),
                 "second",
                 "a/b",
                 &hide_usage(),
@@ -922,7 +978,7 @@ pub mod tests {
             )?;
             let theirs = create(
                 conn,
-                bob,
+                owner(conn, bob),
                 "bobs",
                 "a/b",
                 &Default::default(),
@@ -971,7 +1027,7 @@ pub mod tests {
             let ann = insert_user(conn, "ann@example.com");
             let session = create(
                 conn,
-                ann,
+                owner(conn, ann),
                 "t",
                 "a/b",
                 &hide_usage(),
@@ -1025,7 +1081,7 @@ pub mod tests {
             let ann = insert_user(conn, "ann@example.com");
             let plain = create(
                 conn,
-                ann,
+                owner(conn, ann),
                 "t",
                 "a/b",
                 &Default::default(),
@@ -1040,7 +1096,7 @@ pub mod tests {
             };
             let session = create(
                 conn,
-                ann,
+                owner(conn, ann),
                 "t",
                 "a/b",
                 &Default::default(),
@@ -1138,36 +1194,49 @@ pub mod tests {
     }
 
     #[tokio::test]
-    async fn adoption_gives_ownerless_sessions_to_the_user_and_leaves_owned_ones() {
+    async fn a_session_runs_in_its_team_while_its_account_is_in_it() {
         let db = Db::open_in_memory().unwrap();
         db.call(|conn| {
             let ann = insert_user(conn, "ann@example.com");
             let bob = insert_user(conn, "bob@example.com");
-            for title in ["old one", "old two"] {
+            let new = |owner: Owner| {
+                create(
+                    conn,
+                    owner,
+                    "t",
+                    "a/b",
+                    &Default::default(),
+                    "openrouter",
+                    CallOptions::default(),
+                )
+                .map(|session| session.id)
+            };
+            let anns = new(owner(conn, ann))?;
+            let bobs = new(owner(conn, bob))?;
+            let ann_settings = settings(conn, anns)?;
+            assert_eq!(ann_settings.team, Some(owner(conn, ann).team));
+            assert!(ann_settings.this_computer, "the operator's");
+            let bob_settings = settings(conn, bobs)?;
+            assert_eq!(bob_settings.team, Some(owner(conn, bob).team));
+            assert!(!bob_settings.this_computer);
+            // Out of the team, the session has none to pay for its calls.
+            conn.execute("DELETE FROM team_members WHERE user_id = ?1", [bob.0])?;
+            assert_eq!(settings(conn, bobs)?.team, None);
+            // An account's session can't be without a team.
+            assert!(
                 conn.execute(
-                    "INSERT INTO chat_sessions (title, model) VALUES (?1, 'a/b')",
-                    [title],
-                )?;
-            }
-            let bobs = create(
-                conn,
-                bob,
-                "bobs",
-                "a/b",
-                &Default::default(),
-                "openrouter",
-                CallOptions::default(),
-            )?;
-
-            assert_eq!(adopt_orphan_sessions(conn, ann)?, 2);
-            let mut titles: Vec<String> = list(conn, ann)?.into_iter().map(|s| s.title).collect();
-            titles.sort();
-            assert_eq!(titles, ["old one", "old two"]);
-            assert_eq!(get(conn, bob, bobs.id)?.unwrap().title, "bobs");
-            assert_eq!(list(conn, bob)?.len(), 1);
-            // Nothing is left to adopt.
-            assert_eq!(adopt_orphan_sessions(conn, bob)?, 0);
-            assert_eq!(list(conn, ann)?.len(), 2);
+                    "UPDATE chat_sessions SET team_id = NULL WHERE id = ?1",
+                    [anns]
+                )
+                .is_err()
+            );
+            assert!(
+                conn.execute(
+                    "INSERT INTO chat_sessions (user_id, title, model) VALUES (?1, 't', 'a/b')",
+                    [ann.0],
+                )
+                .is_err()
+            );
             Ok(())
         })
         .await
@@ -1198,7 +1267,7 @@ pub mod tests {
             let ann = insert_user(conn, "ann@example.com");
             let a = create(
                 conn,
-                ann,
+                owner(conn, ann),
                 "a",
                 "x/y",
                 &Default::default(),
@@ -1208,7 +1277,7 @@ pub mod tests {
             .id;
             let b = create(
                 conn,
-                ann,
+                owner(conn, ann),
                 "b",
                 "x/y",
                 &Default::default(),
@@ -1235,7 +1304,7 @@ pub mod tests {
             );
             let empty = create(
                 conn,
-                ann,
+                owner(conn, ann),
                 "c",
                 "x/y",
                 &Default::default(),
@@ -1267,7 +1336,7 @@ pub mod tests {
             let ann = insert_user(conn, "ann@example.com");
             let a = create(
                 conn,
-                ann,
+                owner(conn, ann),
                 "a",
                 "x/y",
                 &Default::default(),
@@ -1296,7 +1365,7 @@ pub mod tests {
             let ann = insert_user(conn, "ann@example.com");
             let a = create(
                 conn,
-                ann,
+                owner(conn, ann),
                 "a",
                 "x/y",
                 &Default::default(),
@@ -1306,7 +1375,7 @@ pub mod tests {
             .id;
             let b = create(
                 conn,
-                ann,
+                owner(conn, ann),
                 "b",
                 "x/y",
                 &Default::default(),
@@ -1351,7 +1420,7 @@ pub mod tests {
             let ann = insert_user(conn, "ann@example.com");
             let id = create(
                 conn,
-                ann,
+                owner(conn, ann),
                 "t",
                 "x/y",
                 &Default::default(),

@@ -23,6 +23,7 @@ mod relay;
 mod secret;
 mod sessions;
 mod sse;
+mod teams;
 mod tools;
 mod visibility;
 
@@ -97,11 +98,11 @@ async fn run() -> Result<(), BoxError> {
     );
     for provider in providers::all() {
         for key in provider.keys {
-            // Names and where they come from; never the keys.
+            // Names, never the keys. Keys saved in the app are each team's own.
             tracing::info!(
                 key = key.name,
-                source = ?keys.state(key.name).source,
-                "API key"
+                in_environment = keys.in_environment(key.name),
+                "deployment API key"
             );
         }
     }
@@ -117,7 +118,7 @@ async fn run() -> Result<(), BoxError> {
     let model = env_or("DIRECTOR_MODEL", DEFAULT_MODEL)?;
     tracing::info!(%model, "the Director's model");
     let inference = Arc::new(inference::Inference::new(
-        keys,
+        Arc::clone(&keys),
         pricing::PriceBook::new(Arc::clone(&openrouter)),
         model,
         |provider| bases[provider.id].clone(),
@@ -133,7 +134,7 @@ async fn run() -> Result<(), BoxError> {
     let web_dir = web_dir()?;
     let app = http::router(
         http::AppState {
-            auth: Arc::new(auth::Auth::new(db.clone())),
+            auth: Arc::new(auth::Auth::new(db.clone(), keys)),
             db,
             openrouter,
             chat: Arc::clone(&chat),

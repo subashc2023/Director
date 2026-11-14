@@ -331,6 +331,95 @@ const MIGRATIONS: &[&str] = &[
     ) STRICT;
     ALTER TABLE chat_sessions ADD COLUMN machine_id INTEGER REFERENCES machines(id);
     CREATE INDEX chat_sessions_by_machine ON chat_sessions(machine_id);",
+    // 20: organizations and teams (`teams`). Every account has a personal org (`personal_of`)
+    // with one team, "Personal", and is its owner and member. Saved keys, projects and chats
+    // belong to a team; a chat stays its account's too, and private to it.
+    // - `orgs.operator` marks the first account's personal org, at most one: its teams use the
+    //   deployment's own keys (the environment and `.env`), and only its account may use "This
+    //   computer". A stored mark, not "the lowest user id", so removing that account hands
+    //   neither to the next one.
+    // - Team ids are never reused (`AUTOINCREMENT`): the key store keys saved keys by team id
+    //   in memory.
+    // - A team's saved keys and projects go with it; a team that still has chats can't be
+    //   deleted (no ON DELETE action, like `machine_id`).
+    // - Backfill: each account gets its org and team, and its chats go to that team. Saved keys
+    //   and projects go to the first account's team: there was only ever one account to own
+    //   them. With no account at all, keys, projects and the pre-accounts chat stay unclaimed
+    //   (NULL) until the first sign-up adopts them (`teams::adopt_unclaimed`).
+    // - `provider_keys` is rebuilt (copy, drop, rename) to key it by team and name; nothing
+    //   references it. Its `team_id` is NULL only while unclaimed.
+    // - The triggers keep a chat with an account in a team from now on. They check only rows
+    //   that are written, so a chat whose account row was deleted by hand (no account, so the
+    //   backfill had no team to give it) stays as it was, until an account with that id signs
+    //   up and adopts it.
+    "CREATE TABLE orgs (
+        id          INTEGER PRIMARY KEY,
+        name        TEXT NOT NULL,
+        personal_of INTEGER UNIQUE REFERENCES users(id) ON DELETE CASCADE,
+        operator    INTEGER NOT NULL DEFAULT 0
+            CHECK (operator IN (0, 1) AND (operator = 0 OR personal_of IS NOT NULL)),
+        created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    ) STRICT;
+    CREATE UNIQUE INDEX orgs_one_operator ON orgs(operator) WHERE operator = 1;
+    CREATE TABLE org_members (
+        org_id  INTEGER NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        role    TEXT NOT NULL CHECK (role IN ('owner', 'admin', 'member')),
+        PRIMARY KEY (org_id, user_id)
+    ) STRICT;
+    CREATE INDEX org_members_by_user ON org_members(user_id);
+    CREATE TABLE teams (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        org_id     INTEGER NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
+        name       TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        UNIQUE (org_id, name)
+    ) STRICT;
+    CREATE TABLE team_members (
+        team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        PRIMARY KEY (team_id, user_id)
+    ) STRICT;
+    CREATE INDEX team_members_by_user ON team_members(user_id);
+    INSERT INTO orgs (name, personal_of, operator)
+        SELECT 'Personal', id, id = (SELECT MIN(id) FROM users) FROM users ORDER BY id;
+    INSERT INTO org_members (org_id, user_id, role) SELECT id, personal_of, 'owner' FROM orgs;
+    INSERT INTO teams (org_id, name) SELECT id, 'Personal' FROM orgs ORDER BY id;
+    INSERT INTO team_members (team_id, user_id)
+        SELECT t.id, o.personal_of FROM teams t JOIN orgs o ON o.id = t.org_id;
+    ALTER TABLE chat_sessions ADD COLUMN team_id INTEGER REFERENCES teams(id);
+    UPDATE chat_sessions SET team_id = (
+        SELECT t.id FROM teams t JOIN orgs o ON o.id = t.org_id
+        WHERE o.personal_of = chat_sessions.user_id)
+    WHERE user_id IS NOT NULL;
+    CREATE INDEX chat_sessions_by_team ON chat_sessions(team_id);
+    ALTER TABLE projects ADD COLUMN team_id INTEGER REFERENCES teams(id) ON DELETE CASCADE;
+    UPDATE projects SET team_id = (
+        SELECT t.id FROM teams t JOIN orgs o ON o.id = t.org_id WHERE o.operator = 1);
+    CREATE INDEX projects_by_team ON projects(team_id);
+    CREATE TABLE provider_keys_new (
+        team_id    INTEGER REFERENCES teams(id) ON DELETE CASCADE,
+        name       TEXT NOT NULL,
+        sealed     BLOB NOT NULL,
+        updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        UNIQUE (team_id, name)
+    ) STRICT;
+    INSERT INTO provider_keys_new (team_id, name, sealed, updated_at)
+        SELECT (SELECT t.id FROM teams t JOIN orgs o ON o.id = t.org_id WHERE o.operator = 1),
+               name, sealed, updated_at
+        FROM provider_keys;
+    DROP TABLE provider_keys;
+    ALTER TABLE provider_keys_new RENAME TO provider_keys;
+    CREATE TRIGGER chat_sessions_new_in_a_team BEFORE INSERT ON chat_sessions
+        WHEN NEW.user_id IS NOT NULL AND NEW.team_id IS NULL
+    BEGIN
+        SELECT RAISE(ABORT, 'a chat with an account needs a team');
+    END;
+    CREATE TRIGGER chat_sessions_stay_in_a_team BEFORE UPDATE OF user_id, team_id ON chat_sessions
+        WHEN NEW.user_id IS NOT NULL AND NEW.team_id IS NULL
+    BEGIN
+        SELECT RAISE(ABORT, 'a chat with an account needs a team');
+    END;",
 ];
 
 /// The schema version this build writes: the number of migrations.
@@ -362,6 +451,16 @@ impl Db {
     #[cfg(test)]
     pub fn open_in_memory() -> Result<Self, Box<dyn Error + Send + Sync>> {
         Self::init(Connection::open_in_memory()?)
+    }
+
+    /// Runs `f` with the connection on this thread, for test setup that has no runtime to await
+    /// `call` in.
+    #[cfg(test)]
+    pub fn call_now<T>(
+        &self,
+        f: impl FnOnce(&mut Connection) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<T> {
+        f(&mut self.0.lock().expect("no test query panicked"))
     }
 
     fn init(mut conn: Connection) -> Result<Self, Box<dyn Error + Send + Sync>> {
@@ -1084,9 +1183,10 @@ mod tests {
         assert!(set(r#"["/d"]"#).is_ok());
         assert!(set("{}").is_err());
         assert!(set("nope").is_err());
-        // A new session starts with none.
+        // A new session starts with none. (In its account's team, which migration 20 requires.)
         conn.execute(
-            "INSERT INTO chat_sessions (id, user_id, title, model) VALUES (3, 1, 't', 'a/b')",
+            "INSERT INTO chat_sessions (id, user_id, team_id, title, model)
+             VALUES (3, 1, (SELECT id FROM teams), 't', 'a/b')",
             [],
         )
         .unwrap();
@@ -1148,6 +1248,167 @@ mod tests {
         let next: i64 = conn.query_row(insert, [], |r| r.get(0)).unwrap();
         assert_eq!(next, 2);
         assert!(conn.query_row(insert, [], |r| r.get::<_, i64>(0)).is_err());
+    }
+
+    /// A database as version 19 left it, with `inserts` run against it.
+    fn version_19_database(path: &Path, inserts: &str) {
+        let conn = Connection::open(path).unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        for sql in &MIGRATIONS[..19] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 19).unwrap();
+        conn.execute_batch(inserts).unwrap();
+    }
+
+    #[test]
+    fn migration_20_gives_each_account_a_team_and_the_first_one_the_keys_and_projects() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("director.db");
+        version_19_database(
+            &path,
+            "INSERT INTO users (id, email, name, password_hash) VALUES
+                 (1, 'a@x', 'A', 'x'), (2, 'b@x', 'B', 'x');
+             INSERT INTO chat_sessions (id, user_id, title, model) VALUES
+                 (1, 1, 'ann', 'a/b'), (2, 2, 'bob', 'a/b'), (3, NULL, 'before accounts', 'a/b');
+             INSERT INTO projects (name) VALUES ('alpha'), ('beta');
+             INSERT INTO provider_keys (name, sealed) VALUES ('OPENROUTER_API_KEY', x'0102');",
+        );
+
+        let db = Db::open(&path).unwrap();
+
+        assert_eq!(
+            query::<i64>(&db, "SELECT user_version FROM pragma_user_version"),
+            [SCHEMA_VERSION]
+        );
+        // Each account owns its personal org and is in its one team; the first is the operator.
+        assert_eq!(
+            query::<String>(
+                &db,
+                "SELECT o.name || '|' || o.personal_of || '|' || o.operator || '|' || m.role
+                        || '|' || t.name || '|' || tm.user_id
+                 FROM orgs o
+                 JOIN org_members m ON m.org_id = o.id
+                 JOIN teams t ON t.org_id = o.id
+                 JOIN team_members tm ON tm.team_id = t.id
+                 ORDER BY o.id"
+            ),
+            [
+                "Personal|1|1|owner|Personal|1",
+                "Personal|2|0|owner|Personal|2"
+            ]
+        );
+        let team_of = |user: i64| -> i64 {
+            query(
+                &db,
+                &format!(
+                    "SELECT t.id FROM teams t JOIN orgs o ON o.id = t.org_id
+                     WHERE o.personal_of = {user}"
+                ),
+            )[0]
+        };
+        let (first, second) = (team_of(1), team_of(2));
+        // Each chat is in its account's team; the one nobody owns waits for the first sign-up.
+        assert_eq!(
+            query::<Option<i64>>(&db, "SELECT team_id FROM chat_sessions ORDER BY id"),
+            [Some(first), Some(second), None]
+        );
+        // Keys and projects were the only account's: they go to the first account's team, and
+        // the key keeps its sealed bytes.
+        assert_eq!(
+            query::<i64>(&db, "SELECT team_id FROM projects ORDER BY id"),
+            [first, first]
+        );
+        assert_eq!(
+            query::<String>(
+                &db,
+                "SELECT team_id || '|' || name || '|' || hex(sealed) FROM provider_keys"
+            ),
+            [format!("{first}|OPENROUTER_API_KEY|0102")]
+        );
+        assert!(query::<String>(&db, "SELECT \"table\" FROM pragma_foreign_key_check").is_empty());
+
+        let conn = db.0.lock().unwrap();
+        // One key per team and slot, and another team may have its own.
+        let save = |team: i64| {
+            conn.execute(
+                "INSERT INTO provider_keys (team_id, name, sealed) VALUES (?1, 'OPENROUTER_API_KEY', x'03')",
+                [team],
+            )
+        };
+        assert!(save(first).is_err());
+        assert!(save(second).is_ok());
+        // There is one operator, and only a personal org can be it.
+        assert!(
+            conn.execute("UPDATE orgs SET operator = 1 WHERE personal_of = 2", [])
+                .is_err()
+        );
+        assert!(
+            conn.execute("INSERT INTO orgs (name, operator) VALUES ('Shared', 1)", [])
+                .is_err()
+        );
+        // A chat with an account needs a team, when made and from then on.
+        assert!(
+            conn.execute(
+                "INSERT INTO chat_sessions (user_id, title, model) VALUES (1, 't', 'a/b')",
+                []
+            )
+            .is_err()
+        );
+        assert!(
+            conn.execute("UPDATE chat_sessions SET team_id = NULL WHERE id = 1", [])
+                .is_err()
+        );
+        // A team's keys and projects go with it; a team with chats can't go.
+        assert!(
+            conn.execute("DELETE FROM teams WHERE id = ?1", [first])
+                .is_err()
+        );
+        conn.execute("DELETE FROM chat_sessions WHERE team_id = ?1", [second])
+            .unwrap();
+        conn.execute("UPDATE projects SET team_id = ?1", [second])
+            .unwrap();
+        conn.execute("DELETE FROM teams WHERE id = ?1", [second])
+            .unwrap();
+        let left: i64 = conn
+            .query_row(
+                "SELECT (SELECT count(*) FROM projects) + (SELECT count(*) FROM provider_keys)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(left, 1, "only the first team's key is left");
+        // A removed team's id isn't given to the next one.
+        let next: i64 = conn
+            .query_row(
+                "INSERT INTO teams (org_id, name) VALUES (1, 'Next') RETURNING id",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(next > second, "{next} after {second}");
+    }
+
+    #[test]
+    fn migration_20_leaves_keys_and_projects_unclaimed_without_an_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("director.db");
+        version_19_database(
+            &path,
+            "INSERT INTO projects (name) VALUES ('alpha');
+             INSERT INTO provider_keys (name, sealed) VALUES ('OPENROUTER_API_KEY', x'0102');",
+        );
+
+        let db = Db::open(&path).unwrap();
+
+        assert!(query::<i64>(&db, "SELECT id FROM orgs").is_empty());
+        assert_eq!(
+            query::<Option<i64>>(
+                &db,
+                "SELECT team_id FROM projects UNION ALL SELECT team_id FROM provider_keys"
+            ),
+            [None, None]
+        );
     }
 
     #[test]

@@ -25,6 +25,7 @@ use crate::auth::{self, UserId};
 use crate::db::Db;
 use crate::http::ApiError;
 use crate::relay::{Relay, RelayError};
+use crate::teams;
 
 /// How long a machine's poll waits for a request before it comes back empty.
 const POLL_WAIT: Duration = Duration::from_secs(25);
@@ -256,12 +257,24 @@ pub fn routes() -> Router<Arc<Machines>> {
 }
 
 /// `GET /api/folders?path=`: a folder's subfolders on this computer, to pick a chat's folders
-/// from; without `path`, the home folder's. 400 when the path is relative, a network share or
-/// device path, missing or not a folder, or when the folder can't be read.
+/// from; without `path`, the home folder's. 403 for anyone but the operator
+/// (`teams::is_operator`); 400 when the path is relative, a network share or device path,
+/// missing or not a folder, or when the folder can't be read.
 async fn list_local_folder(
     State(machines): State<Arc<Machines>>,
+    Extension(user): Extension<UserId>,
     Query(query): Query<ListQuery>,
 ) -> Result<Json<FolderListing>, ApiError> {
+    let operator = machines
+        .db
+        .call(move |conn| teams::is_operator(conn, user))
+        .await?;
+    if !operator {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            teams::NOT_THE_OPERATOR,
+        ));
+    }
     list_folder(&machines, None, query.path).await
 }
 
@@ -557,18 +570,29 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
+    use crate::sessions::tests::insert_user;
 
     #[tokio::test]
-    async fn the_route_takes_the_path_from_the_query() {
+    async fn the_route_takes_the_path_from_the_query_for_the_operator_alone() {
         let root = tempfile::tempdir().unwrap();
         fs::create_dir_all(root.path().join("b/with space & more")).unwrap();
         fs::create_dir_all(root.path().join("data")).unwrap();
         let data_dir: Arc<Path> = dunce::canonicalize(root.path().join("data"))
             .unwrap()
             .into();
-        let machines = Arc::new(Machines::new(Db::open_in_memory().unwrap(), data_dir));
+        let db = Db::open_in_memory().unwrap();
+        let (operator, other) = db
+            .call(|conn| {
+                Ok((
+                    insert_user(conn, "ann@example.com"),
+                    insert_user(conn, "bob@example.com"),
+                ))
+            })
+            .await
+            .unwrap();
+        let machines = Arc::new(Machines::new(db, data_dir));
         let given = |rel: &str| root.path().join(rel).to_str().unwrap().to_owned();
-        let get = |path: String| {
+        let get_as = |user: UserId, path: String| {
             let machines = Arc::clone(&machines);
             async move {
                 let url =
@@ -578,12 +602,17 @@ mod tests {
                     .header(header::HOST, "127.0.0.1:7777")
                     .body(Body::empty())
                     .unwrap();
-                let res = routes().with_state(machines).oneshot(req).await.unwrap();
+                let app = routes().layer(Extension(user)).with_state(machines);
+                let res = app.oneshot(req).await.unwrap();
                 let status = res.status();
                 let bytes = res.into_body().collect().await.unwrap().to_bytes();
                 (status, serde_json::from_slice::<Value>(&bytes).unwrap())
             }
         };
+        let get = |path: String| get_as(operator, path);
+        // This computer is the operator's alone.
+        let (status, body) = get_as(other, given("b")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
         let (status, body) = get(given("b")).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let resolved = dunce::canonicalize(root.path().join("b")).unwrap();

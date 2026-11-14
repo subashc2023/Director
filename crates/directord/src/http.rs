@@ -228,8 +228,8 @@ fn is_public(method: &Method, path: &str) -> bool {
 }
 
 /// Finds who an `/api` request is from and puts it in the request's extensions: `Caller` for
-/// every `/api` request, and `UserId` when there is a valid login. Without one, only the
-/// `is_public` requests go on; the rest get 401. Static UI paths are public.
+/// every `/api` request, and `UserId` and its `Team` when there is a valid login. Without one,
+/// only the `is_public` requests go on; the rest get 401. Static UI paths are public.
 async fn authenticate(State(auth): State<Arc<Auth>>, mut req: Request, next: Next) -> Response {
     let path = req.uri().path();
     if !is_api_path(path) {
@@ -244,6 +244,10 @@ async fn authenticate(State(auth): State<Arc<Auth>>, mut req: Request, next: Nex
     match login {
         Some(login) => {
             req.extensions_mut().insert(UserId(login.user_id));
+            // A route that needs it and finds none answers 500 (`teams::Team`).
+            if let Some(team) = identified.as_ref().and_then(|found| found.team) {
+                req.extensions_mut().insert(team);
+            }
         }
         None if !public => {
             return ApiError::new(StatusCode::UNAUTHORIZED, "sign in first").into_response();
@@ -420,7 +424,7 @@ mod tests {
             .unwrap(),
         );
         let inference = Arc::new(Inference::new(
-            keys,
+            Arc::clone(&keys),
             PriceBook::new(Arc::clone(&openrouter)),
             "test/model".to_owned(),
             |_| "http://127.0.0.1:9".parse().unwrap(),
@@ -433,7 +437,7 @@ mod tests {
                 Arc::clone(&openrouter),
                 Arc::clone(&machines),
             )),
-            auth: Arc::new(Auth::new(db.clone())),
+            auth: Arc::new(Auth::new(db.clone(), keys)),
             db,
             openrouter,
             inference,
@@ -514,12 +518,39 @@ mod tests {
                     "INSERT INTO chat_sessions (user_id, title, model)
                      VALUES (NULL, 'Earlier conversation', 'test/model')",
                     [],
+                )?;
+                // A key no team has claimed (migration 20 found no account). These bytes don't
+                // open, so once it is the first account's it shows as unreadable.
+                conn.execute(
+                    "INSERT INTO provider_keys (name, sealed) VALUES ('OPENAI_API_KEY', x'00')",
+                    [],
                 )
             })
             .await
             .unwrap();
         let app = router(state, None).unwrap();
         let cookie = sign_up_as(&app, EMAIL).await;
+
+        let (_, _, body) = send_with(
+            &app,
+            Method::GET,
+            "/api/providers",
+            HOST,
+            &[("cookie", &cookie)],
+            None,
+        )
+        .await;
+        let openai = json_of(&body)
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|provider| provider["id"] == "openai")
+            .unwrap()["keys"][0]
+            .clone();
+        assert_eq!(
+            openai["source"], "unreadable",
+            "the key store read it again"
+        );
 
         let (status, _, body) = send_with(
             &app,
@@ -1718,6 +1749,253 @@ mod tests {
         let (status, _) = as_machine(&app, &machine, Method::GET, uri, None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         assert_eq!(listed(&app, &cookie).await, json!([]));
+    }
+
+    /// Two accounts, as a second one will exist once invites do: the operator signed up, and
+    /// another with a team of its own. Whatever the other account asks, it sees nothing of the
+    /// operator's chats, projects, keys or machines, can change none of them, and spends none of
+    /// the deployment's keys.
+    #[tokio::test]
+    async fn another_account_sees_and_spends_nothing_of_the_operators() {
+        let state = test_state_with_env(&[
+            ("OPENROUTER_API_KEY", "sk-env-inference-1234"),
+            ("OPENROUTER_MANAGEMENT_KEY", "sk-env-management-1234"),
+        ]);
+        let db = state.db.clone();
+        let app = router(state, None).unwrap();
+        let operator = sign_up_as(&app, EMAIL).await;
+        let other_token = "cd".repeat(32);
+        let other = format!("director_login={other_token}");
+        let (session, machine) = db
+            .call(move |conn| {
+                let operator = UserId(1);
+                let session = crate::sessions::create(
+                    conn,
+                    crate::sessions::tests::owner(conn, operator),
+                    "the operator's",
+                    "test/model",
+                    &Default::default(),
+                    "openrouter",
+                    Default::default(),
+                )?;
+                let machine: i64 = conn.query_row(
+                    "INSERT INTO machines (user_id, name, os, token_hash)
+                     VALUES (1, 'Studio', 'linux', 'h') RETURNING id",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let bob = crate::sessions::tests::insert_user(conn, "bob@example.com");
+                conn.execute(
+                    "INSERT INTO logins (user_id, token_hash, expires_at)
+                     VALUES (?1, ?2, '9999-01-01T00:00:00.000Z')",
+                    rusqlite::params![bob.0, auth::hash_token(&other_token)],
+                )?;
+                Ok((session.id, machine))
+            })
+            .await
+            .unwrap();
+        async fn as_user(
+            app: &Router,
+            cookie: &str,
+            method: Method,
+            uri: &str,
+            body: Option<Value>,
+        ) -> (StatusCode, String) {
+            let (status, _, body) =
+                send_with(app, method, uri, HOST, &[("cookie", cookie)], body).await;
+            (status, body)
+        }
+        let saved_key = "/api/providers/keys/OPENAI_API_KEY";
+        let (status, _) = as_user(
+            &app,
+            &operator,
+            Method::PUT,
+            saved_key,
+            Some(json!({ "key": "sk-operator-saved-5678" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let new_project = |name: &str| Some(json!({ "name": name }));
+        let (status, _) = as_user(
+            &app,
+            &operator,
+            Method::POST,
+            "/api/projects",
+            new_project("Operator's"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        // Every route that names the operator's chat or machine is a 404 to the other account.
+        for (method, uri, body) in [
+            (Method::GET, format!("/api/sessions/{session}"), None),
+            (
+                Method::PATCH,
+                format!("/api/sessions/{session}"),
+                Some(json!({ "model": "x/y" })),
+            ),
+            (
+                Method::POST,
+                format!("/api/sessions/{session}/messages"),
+                Some(json!({ "text": "hi" })),
+            ),
+            (
+                Method::POST,
+                format!("/api/sessions/{session}/branch"),
+                Some(json!({ "entry_id": 1 })),
+            ),
+            (
+                Method::POST,
+                format!("/api/sessions/{session}/decision"),
+                Some(json!({ "call_id": "a", "allow": false })),
+            ),
+            (
+                Method::POST,
+                format!("/api/sessions/{session}/stop"),
+                Some(json!({})),
+            ),
+            (
+                Method::GET,
+                format!("/api/sessions/{session}/context"),
+                None,
+            ),
+            (Method::GET, format!("/api/sessions/{session}/live"), None),
+            (
+                Method::GET,
+                format!("/api/machines/{machine}/folders"),
+                None,
+            ),
+            (
+                Method::PATCH,
+                format!("/api/machines/{machine}"),
+                Some(json!({ "name": "Mine" })),
+            ),
+            (Method::DELETE, format!("/api/machines/{machine}"), None),
+        ] {
+            let (status, reply) = as_user(&app, &other, method.clone(), &uri, body).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {uri}: {reply}");
+        }
+        // Its lists hold none of the operator's things.
+        for uri in ["/api/sessions", "/api/projects", "/api/machines"] {
+            let (status, reply) = as_user(&app, &other, Method::GET, uri, None).await;
+            assert_eq!((status, reply.as_str()), (StatusCode::OK, "[]"), "{uri}");
+        }
+        // Its keys are its own: the operator's saved key and the deployment's keys don't show,
+        // not even as being in the environment.
+        let (_, reply) = as_user(&app, &other, Method::GET, "/api/providers", None).await;
+        assert!(
+            !reply.contains("1234") && !reply.contains("5678"),
+            "{reply}"
+        );
+        let listing = json_of(&reply);
+        for provider in listing.as_array().unwrap() {
+            for key in provider["keys"].as_array().unwrap() {
+                assert_eq!(key["source"], "missing", "{key}");
+                assert_eq!(key["in_environment"], false, "{key}");
+            }
+        }
+        // So it can't spend them: no chat on OpenRouter, and no OpenRouter account to read.
+        let (status, reply) = as_user(
+            &app,
+            &other,
+            Method::POST,
+            "/api/sessions",
+            Some(json!({ "text": "hi", "hidden_toolsets": [], "tool_policies": {} })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reply}");
+        assert!(reply.contains("OPENROUTER_API_KEY"), "{reply}");
+        let (status, _) = as_user(&app, &other, Method::GET, "/api/openrouter/balance", None).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        // The operator's balance is asked for with the deployment's key (and the address
+        // nothing listens on fails it), so the key reached the operator alone.
+        let (status, _) = as_user(
+            &app,
+            &operator,
+            Method::GET,
+            "/api/openrouter/balance",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        // Nor this computer's disk, which is the operator's alone.
+        let (status, _) = as_user(&app, &other, Method::GET, "/api/folders", None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = as_user(&app, &operator, Method::GET, "/api/folders", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let on_this_computer = json!({
+            "text": "hi", "hidden_toolsets": [], "tool_policies": {},
+            "provider": "ollama", "model": "llama3.2:3b",
+            "folders": [std::env::temp_dir().to_str().unwrap()],
+        });
+        let (status, reply) = as_user(
+            &app,
+            &other,
+            Method::POST,
+            "/api/sessions",
+            Some(on_this_computer),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+        assert!(reply.contains("first account"), "{reply}");
+
+        // What it saves and makes is its own, and changes nothing of the operator's.
+        let (status, _) = as_user(
+            &app,
+            &other,
+            Method::PUT,
+            saved_key,
+            Some(json!({ "key": "sk-other-saved-9999" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = as_user(
+            &app,
+            &other,
+            Method::POST,
+            "/api/projects",
+            new_project("Other's"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let (status, _) = as_user(&app, &other, Method::DELETE, saved_key, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, reply) = as_user(&app, &operator, Method::GET, "/api/providers", None).await;
+        let openai = json_of(&reply)
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|provider| provider["id"] == "openai")
+            .unwrap()["keys"][0]
+            .clone();
+        assert_eq!(
+            (&openai["source"], &openai["last4"]),
+            (&json!("saved"), &json!("5678"))
+        );
+        let names = |reply: &str| -> Vec<String> {
+            json_of(reply)
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| p["name"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        let (_, reply) = as_user(&app, &operator, Method::GET, "/api/projects", None).await;
+        assert_eq!(names(&reply), ["Operator's"]);
+        let (_, reply) = as_user(&app, &other, Method::GET, "/api/projects", None).await;
+        assert_eq!(names(&reply), ["Other's"]);
+        let (status, reply) = as_user(
+            &app,
+            &operator,
+            Method::GET,
+            &format!("/api/sessions/{session}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_of(&reply)["session"]["model"], "test/model");
+        let (_, reply) = as_user(&app, &operator, Method::GET, "/api/machines", None).await;
+        assert_eq!(json_of(&reply)[0]["name"], "Studio");
     }
 
     #[test]

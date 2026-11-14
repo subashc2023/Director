@@ -18,7 +18,14 @@ features:
   - The first account is created at first-run sign-up; there are no invites yet.
   - Every API route except health, the auth state, sign-up, sign-in and sign-out needs a login.
   - A login is an HttpOnly cookie, and the database keeps only the token's SHA-256.
-- **Projects.** Create and list.
+- **Organizations and teams** (`teams.rs`).
+  - Every account has a personal org with one team, made at sign-up.
+  - Saved keys, projects and chats belong to a team. A chat also stays its account's, private
+    to it. Each query that finds a team for an account requires the account to be in it.
+  - The login finds the caller's team for each request, so a route takes it as an argument.
+  - The first account's org is marked as the operator's. Its team uses the deployment's own keys
+    (the environment), and only that account may use "This computer".
+- **Projects.** Create and list, per team.
 - **Usage** (`openrouter.rs`, `/usage` pages; the code still calls it supply). Read-only views of
   OpenRouter:
   - the credit balance;
@@ -133,15 +140,16 @@ features:
 
 - **Slots.** Each key is a slot named by its environment variable: `OPENROUTER_API_KEY`,
   `OPENROUTER_MANAGEMENT_KEY`, `ANTHROPIC_API_KEY` and `OPENAI_API_KEY`. Ollama needs none.
-- **Values.** A key saved through `PUT /api/providers/keys/:name` wins over the environment
-  (`.env` included). Saved keys are sealed with AES-256-GCM in `provider_keys`:
+- **Values.** A key saved through `PUT /api/providers/keys/:name` is the caller's team's, and
+  wins over the environment (`.env` included). The environment's keys are the deployment's, used
+  only by the operator's team. Saved keys are sealed with AES-256-GCM in `provider_keys`:
   - the slot name is the associated data;
   - the master key is in `<data dir>/secret.key`.
 - **Reads.** Every client reads the store on each request, so a saved key applies at once.
 - **Clients** see only a key's source and its last four characters. In memory a key is a `Secret`,
   which never prints.
-- **Any signed-in account can manage keys** while there is only the owner. Invites will need an
-  admin check there (see the tenancy proposal in `plans/providers-and-tool-policy.md`).
+- **Any signed-in account manages its own team's keys.** Once a team has several members, that
+  needs an admin check (`plans/organizations-and-machines.md`, step 8).
 
 ## Decisions
 
@@ -155,8 +163,9 @@ window closes and couldn't serve Discord or a browser.
 thousands of events a day, which SQLite in WAL mode handles easily. It needs no other server to
 install, back up or upgrade. Commits use `synchronous=FULL`, so a committed state change survives
 power loss. *Rejected:* Postgres, Temporal, NATS, Redis and Kubernetes. Each is another server to
-run on an appliance, and none is needed at this scale. If a hosted multi-tenant version comes
-later, it can run one daemon per customer before anything has to be shared.
+run on an appliance, and none is needed at this scale. Tenancy lives in the same daemon and file
+(organizations and teams, `plans/organizations-and-machines.md`): one VPS holds a few thousand
+accounts that way.
 
 **3. The API contract is generated from Rust.** API types derive `ts_rs::TS`. `cargo test`
 writes them to `apps/web/app/bindings`, and `pnpm check` typechecks the UI against them, so

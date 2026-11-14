@@ -8,7 +8,8 @@ staffs them with manager and worker agents, and keeps spending inside budget.
 This repository is the start of that: the daemon, the web UI and the desktop shell, wired together
 end to end. They support four features:
 
-- **Accounts.** The first visit creates the owner account; after that you sign in.
+- **Accounts.** The first visit creates the owner account; after that you sign in. Each account
+  has a team of its own, and its saved keys, projects and chats belong to that team.
 - **Chat with the Director:** many sessions, each with its own provider (OpenRouter, Anthropic,
   OpenAI or a local Ollama), model (any the provider lists), thinking level (whichever levels the
   model has), replies as long as the model allows, tool settings (allow, ask or deny per tool), context and spend. Each one is an agent loop with tools, a persisted transcript, and the
@@ -93,11 +94,13 @@ doesn't have is unpriced, never counted as free. Ollama calls cost nothing.
 
 **Where a key comes from:**
 
-- **Saved in the app.** Settings → Providers. A saved key wins over the environment, and applies
-  from the next call without a restart. Removing it makes the environment's key apply again.
+- **Saved in the app.** Settings → Providers. A saved key belongs to your team, wins over the
+  environment, and applies from the next call without a restart. Removing it makes the
+  environment's key apply again.
 - **The environment.** That includes `./.env`: the daemon loads it from its working directory at
   startup. It never overrides variables that are already set, and it can also hold the other
-  variables above.
+  variables above. These are the deployment's own keys: only the first account's team uses
+  them, and other accounts never see whether they are set.
 - **Errors.** A missing key makes the features that need it answer 503, naming both ways to set
   it. A key that is set but empty, or a malformed `.env`, stops startup. OpenRouter's model
   catalog needs no key; Anthropic's and OpenAI's model lists need theirs.
@@ -113,9 +116,9 @@ restart it after rebuilding the UI.
 
 ## Machines
 
-A chat's folders can be on the daemon's own disk ("This computer") or on another computer
-running `director-machine`. That program connects out to the daemon, so the computer needs no
-open port, and it serves only the folders shared on it.
+A chat's folders can be on the daemon's own disk ("This computer", for the first account only)
+or on another computer running `director-machine`. That program connects out to the daemon, so
+the computer needs no open port, and it serves only the folders shared on it.
 
 The chat's file tools and its `shell` run on that computer.
 

@@ -19,6 +19,7 @@ use crate::http::ApiError;
 use crate::inference::{Inference, ProviderModels, list_failure};
 use crate::openrouter::{self, ModelId};
 use crate::pricing;
+use crate::teams::Team;
 
 /// The provider a session starts on.
 pub const DEFAULT_PROVIDER: &str = "openrouter";
@@ -328,10 +329,10 @@ pub fn check_key(raw: &str) -> Result<&str, String> {
 // Routes
 // ---------------------------------------------------------------------------------------------
 
-/// The `/providers/*` routes.
+/// The `/providers/*` routes, each about the caller's team: its keys, and the models they reach.
 ///
-/// Any signed-in account may manage keys. Today that is only the owner, since sign-up closes after
-/// the first account; once invites exist, `save` and `remove` need an admin check.
+/// Any signed-in account may manage its team's keys. Today each account's team is its own; once
+/// teams have several members, `save` and `remove` need an admin check.
 pub fn routes() -> Router<Arc<Inference>> {
     Router::new()
         .route("/providers", get(list))
@@ -339,8 +340,8 @@ pub fn routes() -> Router<Arc<Inference>> {
         .route("/providers/keys/{name}", put(save).delete(remove))
 }
 
-fn key_info(def: &KeyDef, keys: &crate::keys::Keys) -> KeyInfo {
-    let state = keys.state(def.name);
+fn key_info(def: &KeyDef, keys: &crate::keys::Keys, team: Team) -> KeyInfo {
+    let state = keys.state(team, def.name);
     KeyInfo {
         name: def.name.to_owned(),
         label: def.label.to_owned(),
@@ -355,7 +356,7 @@ fn unknown_key() -> ApiError {
     ApiError::new(StatusCode::NOT_FOUND, "no such key")
 }
 
-async fn list(State(inference): State<Arc<Inference>>) -> Json<Vec<ProviderInfo>> {
+async fn list(State(inference): State<Arc<Inference>>, team: Team) -> Json<Vec<ProviderInfo>> {
     Json(
         all()
             .iter()
@@ -368,7 +369,7 @@ async fn list(State(inference): State<Arc<Inference>>) -> Json<Vec<ProviderInfo>
                 keys: provider
                     .keys
                     .iter()
-                    .map(|key| key_info(key, inference.keys()))
+                    .map(|key| key_info(key, inference.keys(), team))
                     .collect(),
             })
             .collect(),
@@ -380,18 +381,21 @@ async fn list(State(inference): State<Arc<Inference>>) -> Json<Vec<ProviderInfo>
 /// other failure.
 async fn models(
     State(inference): State<Arc<Inference>>,
+    team: Team,
     Path(id): Path<String>,
 ) -> Result<Json<ProviderModels>, ApiError> {
     let provider =
         find(&id).ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such provider"))?;
-    Ok(Json(inference.models(provider).await.map_err(|err| {
-        let status = match err {
-            ChatError::NotConfigured(_) => StatusCode::SERVICE_UNAVAILABLE,
-            ChatError::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
-            _ => StatusCode::BAD_GATEWAY,
-        };
-        ApiError::new(status, list_failure(provider.label, &err))
-    })?))
+    Ok(Json(inference.models(team, provider).await.map_err(
+        |err| {
+            let status = match err {
+                ChatError::NotConfigured(_) => StatusCode::SERVICE_UNAVAILABLE,
+                ChatError::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
+                _ => StatusCode::BAD_GATEWAY,
+            };
+            ApiError::new(status, list_failure(provider.label, &err))
+        },
+    )?))
 }
 
 #[derive(Deserialize)]
@@ -402,22 +406,24 @@ struct SaveKey {
 
 async fn save(
     State(inference): State<Arc<Inference>>,
+    team: Team,
     Path(name): Path<String>,
     Json(input): Json<SaveKey>,
 ) -> Result<Json<KeyInfo>, ApiError> {
     let (_, def) = find_key(&name).ok_or_else(unknown_key)?;
     let key = check_key(&input.key).map_err(ApiError::bad_request)?;
-    inference.keys().save(def.name, key).await?;
-    Ok(Json(key_info(def, inference.keys())))
+    inference.keys().save(team, def.name, key).await?;
+    Ok(Json(key_info(def, inference.keys(), team)))
 }
 
 async fn remove(
     State(inference): State<Arc<Inference>>,
+    team: Team,
     Path(name): Path<String>,
 ) -> Result<Json<KeyInfo>, ApiError> {
     let (_, def) = find_key(&name).ok_or_else(unknown_key)?;
-    inference.keys().remove(def.name).await?;
-    Ok(Json(key_info(def, inference.keys())))
+    inference.keys().remove(team, def.name).await?;
+    Ok(Json(key_info(def, inference.keys(), team)))
 }
 
 #[cfg(test)]

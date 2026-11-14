@@ -24,7 +24,8 @@ use ts_rs::TS;
 
 use crate::db::Db;
 use crate::http::ApiError;
-use crate::sessions;
+use crate::keys::Keys;
+use crate::teams::{self, Team};
 
 const COOKIE_NAME: &str = "director_login";
 const COOKIE_MAX_AGE_SECS: u32 = 30 * 24 * 60 * 60;
@@ -133,9 +134,11 @@ pub struct Login {
     pub current: bool,
 }
 
-/// The account service: the database, the sign-in throttle and the hashing limit.
+/// The account service: the database, the sign-in throttle and the hashing limit, and the key
+/// store, which the first sign-up may give keys to.
 pub struct Auth {
     db: Db,
+    keys: Arc<Keys>,
     throttle: Mutex<Throttle>,
     hashing: Semaphore,
 }
@@ -143,22 +146,26 @@ pub struct Auth {
 /// What `Auth::identify` found for a request's cookie.
 pub struct Identified {
     pub login: LoginRef,
+    /// The account's team (`teams::personal`); `None` only in a damaged database.
+    pub team: Option<Team>,
     /// Set when this request extended the login: the cookie should be re-issued with a fresh
     /// `Max-Age`, or the browser would drop it 30 days after sign-in however often it is used.
     pub reissue_cookie: Option<String>,
 }
 
 impl Auth {
-    pub fn new(db: Db) -> Self {
+    pub fn new(db: Db, keys: Arc<Keys>) -> Self {
         Self {
             db,
+            keys,
             throttle: Mutex::new(Throttle::default()),
             hashing: Semaphore::new(MAX_CONCURRENT_HASHES),
         }
     }
 
-    /// The login the request's cookie names, if it is valid and unexpired. Extends the login
-    /// (`last_seen_at`, `expires_at`) when it was last extended over an hour ago.
+    /// The login the request's cookie names, if it is valid and unexpired, and its account's
+    /// team. Extends the login (`last_seen_at`, `expires_at`) when it was last extended over an
+    /// hour ago.
     pub async fn identify(&self, headers: &HeaderMap) -> Result<Option<Identified>, ApiError> {
         let Some(token) = cookie_token(headers) else {
             return Ok(None);
@@ -189,11 +196,13 @@ impl Auth {
                         [id],
                     )?;
                 }
-                Ok(Some((LoginRef { id, user_id }, stale)))
+                let team = teams::personal(conn, UserId(user_id))?;
+                Ok(Some((LoginRef { id, user_id }, team, stale)))
             })
             .await?;
-        Ok(found.map(|(login, stale)| Identified {
+        Ok(found.map(|(login, team, stale)| Identified {
             login,
+            team,
             reissue_cookie: stale.then(|| set_cookie(&token)),
         }))
     }
@@ -339,7 +348,7 @@ async fn sign_up(
     let password_hash = auth.hash(input.password).await?;
     let (token, token_hash) = new_token()?;
     let user_agent = user_agent(&headers);
-    let user = auth
+    let (user, adopted_keys) = auth
         .db
         .call(move |conn| {
             let tx = conn.transaction()?;
@@ -354,15 +363,20 @@ async fn sign_up(
                 (&email, &name, &password_hash),
                 user_from_row,
             )?;
-            // The chat session that predates accounts has no owner; the first user adopts it in
-            // this same transaction, so a crash can't leave an account without it.
-            sessions::adopt_orphan_sessions(&tx, UserId(user.id))?;
+            // The first account is the operator. It adopts what nobody owns (the chat from
+            // before accounts, and keys and projects from before teams) in this same
+            // transaction, so a crash can't leave an account without them.
+            let team = teams::ensure_personal(&tx, UserId(user.id), true)?;
+            let adopted_keys = teams::adopt_unclaimed(&tx, UserId(user.id), team)?;
             insert_login(&tx, user.id, &token_hash, user_agent.as_deref())?;
             tx.commit()?;
-            Ok(Some(user))
+            Ok(Some((user, adopted_keys)))
         })
         .await?
         .ok_or_else(sign_up_closed)?;
+    if adopted_keys > 0 {
+        auth.keys.reload().await?;
+    }
     tracing::info!(user_id = user.id, "owner account created");
     Ok((
         StatusCode::CREATED,
@@ -721,7 +735,7 @@ mod tests {
 
     #[tokio::test]
     async fn hashes_verify_and_the_dummy_hash_is_a_valid_default_argon2id_hash() {
-        let auth = Auth::new(Db::open_in_memory().unwrap());
+        let auth = Auth::new(Db::open_in_memory().unwrap(), Keys::detached(&[]));
         let hash = auth.hash("correct horse battery".to_owned()).await.unwrap();
         assert!(
             hash.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"),
