@@ -1102,23 +1102,36 @@ impl Chat {
         self.lock().running()
     }
 
-    /// Waits for the session's running turn, if any, to finish on its own. Polls, so that `stop`
-    /// keeps working while a test waits.
+    /// Waits for the session's running turn, if any, to finish on its own, at most
+    /// `TEST_TURN_LIMIT`. Polls, so that `stop` keeps working while a test waits.
     #[cfg(test)]
     pub async fn wait_for_turn(&self, id: i64) {
-        while self.lock().is_busy(id) {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
+        tokio::time::timeout(TEST_TURN_LIMIT, async {
+            while self.lock().is_busy(id) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the turn ends within TEST_TURN_LIMIT");
     }
 
-    /// Waits until no turn is running in any session.
+    /// Waits until no turn is running in any session, at most `TEST_TURN_LIMIT`.
     #[cfg(test)]
     pub async fn wait_idle(&self) {
-        while self.running_turns() > 0 {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
+        tokio::time::timeout(TEST_TURN_LIMIT, async {
+            while self.running_turns() > 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("every turn ends within TEST_TURN_LIMIT");
     }
 }
+
+/// The longest a test waits for turns to end: a turn that never ends fails the test instead of
+/// hanging the run. The whole suite takes about 10 s.
+#[cfg(test)]
+const TEST_TURN_LIMIT: Duration = Duration::from_secs(60);
 
 enum Held {
     /// A slot for a session being created.
@@ -2024,15 +2037,19 @@ mod tests {
             self.transcript_of(session).await
         }
 
-        /// Waits until `session`'s call in flight has streamed `text`.
+        /// Waits until `session`'s call in flight has streamed `text`, at most 10 s.
         async fn streamed(&self, session: i64, text: &str) {
             let arrived = || match self.chat.lock().sessions.get(&session) {
                 Some(TurnState::Running { live, .. }) => live.borrow().text == text,
                 _ => false,
             };
-            while !arrived() {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !arrived() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{text:?} didn't stream within 10 s"));
         }
 
         /// Waits for `session`'s turn to end, failing the test after 5 s instead of hanging: a
@@ -2092,14 +2109,27 @@ mod tests {
     struct Gated {
         replies: Vec<Reply>,
         gates: Vec<Arc<Notify>>,
-        arrived: Vec<Arc<Notify>>,
+        arrived: Arrivals,
+    }
+
+    /// Notified when each gated reply's request comes.
+    struct Arrivals(Vec<Arc<Notify>>);
+
+    impl Arrivals {
+        /// Waits for reply `i`'s request, at most 10 s, so a request that never comes fails the
+        /// test instead of hanging the run.
+        async fn wait(&self, i: usize) {
+            tokio::time::timeout(Duration::from_secs(10), self.0[i].notified())
+                .await
+                .unwrap_or_else(|_| panic!("reply {i}'s request didn't come within 10 s"));
+        }
     }
 
     fn gated(replies: Vec<Reply>) -> Gated {
         let mut gated = Gated {
             replies: Vec::new(),
             gates: Vec::new(),
-            arrived: Vec::new(),
+            arrived: Arrivals(Vec::new()),
         };
         for reply in replies {
             let gate = Arc::new(Notify::new());
@@ -2111,7 +2141,7 @@ mod tests {
                     .wait_for(Arc::clone(&gate)),
             );
             gated.gates.push(gate);
-            gated.arrived.push(arrived);
+            gated.arrived.0.push(arrived);
         }
         gated
     }
@@ -3026,8 +3056,8 @@ mod tests {
 
         // Both model calls reached the endpoint and neither has been answered: the turns are
         // running at the same time.
-        g.arrived[0].notified().await;
-        g.arrived[1].notified().await;
+        g.arrived.wait(0).await;
+        g.arrived.wait(1).await;
         assert_eq!(h.chat.running_turns(), 2);
         for gate in &g.gates {
             gate.notify_one();
@@ -3066,8 +3096,8 @@ mod tests {
             .await
             .unwrap();
         h.chat.send(h.user, other, "go".into(), None).await.unwrap();
-        g.arrived[0].notified().await;
-        g.arrived[1].notified().await;
+        g.arrived.wait(0).await;
+        g.arrived.wait(1).await;
 
         // The stopped session's call is cut while both replies are held back.
         h.chat.stop(h.user, SESSION).await.unwrap();
@@ -3106,8 +3136,8 @@ mod tests {
             .await
             .unwrap();
         h.chat.send(h.user, other, "go".into(), None).await.unwrap();
-        g.arrived[0].notified().await;
-        g.arrived[1].notified().await;
+        g.arrived.wait(0).await;
+        g.arrived.wait(1).await;
 
         // Both calls are cut; their replies are never released.
         tokio::time::timeout(Duration::from_secs(1), h.chat.shutdown())
@@ -3313,7 +3343,7 @@ mod tests {
         let (_, listed) = call(&app, Method::GET, "/sessions", None).await;
         assert_eq!(listed[0]["running"], true);
 
-        g.arrived[0].notified().await;
+        g.arrived.wait(0).await;
         g.gates[0].notify_one();
         h.chat.wait_for_turn(SESSION).await;
         let (_, state) = call(&app, Method::GET, &uri, None).await;
@@ -3427,10 +3457,15 @@ mod tests {
             .await
             .unwrap();
         // The first answer holds what has streamed so far: everything, as the client has nothing.
-        let mut first = live(String::new()).await;
-        while first["text"] != "Hel" {
-            first = live(String::new()).await;
-        }
+        let first = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut first = live(String::new()).await;
+            while first["text"] != "Hel" {
+                first = live(String::new()).await;
+            }
+            first
+        })
+        .await
+        .expect("the first part streams");
         assert_eq!(first["running"], true);
         assert_eq!(first["reset"], true);
         assert_eq!(first["thinking"], "Greet é.");
@@ -3456,11 +3491,15 @@ mod tests {
         halfway.notify_one();
         let mut next = waiting.await.unwrap();
         let mut text = first["text"].as_str().unwrap().to_owned();
-        while next["entry"].is_null() && next["running"] == true {
-            assert_eq!(next["reset"], false);
-            text.push_str(next["text"].as_str().unwrap());
-            next = live(at(&next)).await;
-        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while next["entry"].is_null() && next["running"] == true {
+                assert_eq!(next["reset"], false);
+                text.push_str(next["text"].as_str().unwrap());
+                next = live(at(&next)).await;
+            }
+        })
+        .await
+        .expect("the reply finishes streaming");
         text.push_str(next["text"].as_str().unwrap());
         assert_eq!(text, "Hello!");
         assert_eq!(next["call"].as_u64(), Some(call_id));
@@ -3545,8 +3584,8 @@ mod tests {
             assert_eq!(status, StatusCode::ACCEPTED);
             ids.push(body["session"]["id"].as_i64().unwrap());
         }
-        for arrived in &g.arrived[..4] {
-            arrived.notified().await;
+        for i in 0..4 {
+            g.arrived.wait(i).await;
         }
         assert_eq!(h.chat.running_turns(), 4);
 
@@ -3584,9 +3623,13 @@ mod tests {
 
         // One turn finishing frees a slot.
         g.gates[0].notify_one();
-        while h.chat.running_turns() == 4 {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while h.chat.running_turns() == 4 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the released turn ends");
         let (status, _) = call(
             &app,
             Method::POST,
@@ -3926,7 +3969,7 @@ mod tests {
             .send(h.user, SESSION, "go".into(), None)
             .await
             .unwrap();
-        g.arrived[0].notified().await;
+        g.arrived.wait(0).await;
         // The first call is in flight; the change lands before the second is made.
         call(
             &app,
@@ -4454,7 +4497,7 @@ mod tests {
             .send(h.user, SESSION, "first".into(), None)
             .await
             .unwrap();
-        g.arrived[0].notified().await;
+        g.arrived.wait(0).await;
         for (uri, body) in [
             (branch_uri.clone(), json!({ "entry_id": 1 })),
             (
@@ -5421,9 +5464,7 @@ mod tests {
             .send(h.user, SESSION, "say hello".into(), None)
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(10), review.arrived[0].notified())
-            .await
-            .expect("the review is asked for");
+        review.arrived.wait(0).await;
         h.chat.stop(h.user, SESSION).await.unwrap();
         review.gates[0].notify_one();
         h.ended(SESSION).await;
@@ -5792,9 +5833,13 @@ mod tests {
             let machines = Arc::clone(&machines);
             async move { machines.serve_in_process(laptop, shared).await }
         });
-        while !machines.is_online(laptop) {
-            tokio::task::yield_now().await;
-        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !machines.is_online(laptop) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the laptop comes online");
         let ws = dunce::canonicalize(remote.join("ws")).unwrap();
         let ws = ws.to_str().unwrap();
         let uri = format!("/sessions/{SESSION}");
@@ -6466,7 +6511,7 @@ mod tests {
             .send(h.user, SESSION, "go".into(), None)
             .await
             .unwrap();
-        g.arrived[0].notified().await;
+        g.arrived.wait(0).await;
         // A turn sets the wait just before it ends; an answer in that gap must wait its turn.
         wait_on(&h, SESSION, "a").await;
         for allow in [true, false] {
@@ -6562,8 +6607,8 @@ mod tests {
             .await;
             assert_eq!(status, StatusCode::ACCEPTED);
         }
-        for arrived in &g.arrived {
-            arrived.notified().await;
+        for i in 0..4 {
+            g.arrived.wait(i).await;
         }
         h.db.call(|conn| {
             chat_store::insert_user(conn, SESSION, "go", None)?;
