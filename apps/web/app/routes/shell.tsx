@@ -1,6 +1,7 @@
 import type { KeyboardEvent, PointerEvent } from "react";
 import { Link, Outlet, redirect, useMatches } from "react-router";
 import { api } from "../api";
+import { Backdrop } from "../backdrop";
 import type { AuthState } from "../bindings/AuthState";
 import type { Project } from "../bindings/Project";
 import { LeftSidebar, LeftToggle, UserCorner } from "../left-sidebar";
@@ -68,7 +69,7 @@ export default function Shell({ loaderData }: Route.ComponentProps) {
 /**
  * Four rem bars on all four sides and a square in each corner. The sidebars are the left and
  * right bars; expanding one widens its column, which turns its corners into rectangles, and
- * gives it an edge to drag.
+ * gives it an edge to drag. Behind the page, in the same grid area, is the animated backdrop.
  */
 function Grid({ user, projects }: Pick<Route.ComponentProps["loaderData"], "user" | "projects">) {
   const { leftOpen, rightOpen } = usePrefs();
@@ -105,6 +106,7 @@ function Grid({ user, projects }: Pick<Route.ComponentProps["loaderData"], "user
       <aside id="left-sidebar" className="side left" aria-label="Navigation">
         <LeftSidebar projects={projects} />
       </aside>
+      <Backdrop />
       <main data-fill={handle.fill ? "" : undefined}>
         <Outlet />
       </main>

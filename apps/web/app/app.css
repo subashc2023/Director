@@ -494,12 +494,34 @@ label:has(> input:is(:not([type]), [type="text"], [type="email"], [type="passwor
   border-left: 1px solid var(--line);
 }
 
+/*
+ * Positioned: it paints over the backdrop in the same area, and visually hidden text inside it
+ * can't stretch the page's scroll area (as with .panel).
+ */
 main {
+  position: relative;
   grid-area: main;
   min-width: 0;
   min-height: 0;
   padding: 24px 32px;
   overflow: auto;
+}
+
+/*
+ * Behind the page, filling exactly its area: the neon grid backdrop.tsx draws. The canvas is
+ * taken out of flow so its pixel size never sizes the grid's tracks.
+ */
+.backdrop {
+  position: relative;
+  grid-area: main;
+  pointer-events: none;
+}
+
+.backdrop canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
 }
 
 main:not([data-fill]) > * {
@@ -1529,11 +1551,29 @@ tbody th {
 /* Chat */
 
 .chat {
+  position: relative;
+  isolation: isolate;
   display: flex;
   flex: 1;
   flex-direction: column;
   min-width: 0;
   min-height: 0;
+}
+
+/*
+ * The chat's column, as wide as its messages and composer and as tall as the page, is a heavy
+ * tint of the background over the backdrop's grid, which shows on either side. Under everything
+ * else in the chat (the isolation above keeps it over the backdrop).
+ */
+.chat::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  width: min(var(--chat-width), 100%);
+  margin: 0 auto;
+  background: var(--bg);
+  opacity: 0.9;
 }
 
 .chat-scroll {
