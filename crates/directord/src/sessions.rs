@@ -15,6 +15,7 @@ use ts_rs::TS;
 use crate::auth::UserId;
 use crate::chat_completions::{CallOptions, Effort};
 use crate::chat_store::{self, ChatEntry, HISTORY_CHAR_BUDGET};
+use crate::machines::OnMachine;
 use crate::money::UsdNanos;
 use crate::tools::{Policy, ToolSettings};
 
@@ -48,10 +49,13 @@ pub struct Session {
     /// Most tokens each of its replies may use, thinking included; `null`: 8,192. A reply that
     /// reaches it is cut off. A change applies from the session's next model call.
     pub max_output_tokens: Option<u32>,
-    /// The folders on the daemon's machine its file tools work in, as the OS resolved them when
-    /// they were set; the first is where relative paths start. Empty: none, and no file tools. A
-    /// change applies from the session's next model call.
+    /// The folders its file tools work in, on `machine_id`, as that machine's OS resolved them
+    /// when they were set; the first is where relative paths start. Empty: none, and no file
+    /// tools. A change applies from the session's next model call.
     pub folders: Vec<String>,
+    /// The machine (`GET /api/machines`) its folders are on; `null`: this computer, the
+    /// daemon's own disk.
+    pub machine_id: Option<i64>,
     /// Whether a turn is running in this session.
     pub running: bool,
     /// UTC, RFC 3339 with milliseconds, like every timestamp in the API.
@@ -91,6 +95,9 @@ pub struct NewSession {
     /// The folders to work in, as for `SessionUpdate::folders`; left out: none.
     #[ts(optional)]
     pub folders: Option<Vec<String>>,
+    /// The machine `folders` are on, one of the caller's; `null` or left out: this computer.
+    #[ts(optional = nullable)]
+    pub machine_id: Option<i64>,
 }
 
 /// What a new session starts with when `NewSession` leaves a field out.
@@ -134,12 +141,19 @@ pub struct SessionUpdate {
     #[serde(default, with = "present")]
     #[ts(optional, as = "Option<Option<u32>>")]
     pub max_output_tokens: Option<Option<u32>>,
-    /// Replaces the session's folders; `[]` removes them all. At most 16 existing local folders,
-    /// each stored as the OS resolves it. Refused: a relative path, a network share or device
-    /// path, a filesystem root, the same folder twice, one inside another, and the daemon's data
-    /// directory, anything inside it or anything holding it.
+    /// Replaces the session's folders; `[]` removes them all. At most 16 existing local folders
+    /// on the session's machine (or the `machine_id` this update sets), each stored as that
+    /// machine's OS resolves it. Refused: a relative path, a network share or device path, a
+    /// filesystem root, the same folder twice, one inside another, and the data directory of the
+    /// program serving them, anything inside it or anything holding it. 503 while the machine is
+    /// offline.
     #[ts(optional)]
     pub folders: Option<Vec<String>>,
+    /// Left out: unchanged. Moves the session's folders to one of the caller's machines, or with
+    /// `null` to this computer; without `folders` in the same update, the session then has none.
+    #[serde(default, with = "present")]
+    #[ts(optional, as = "Option<Option<i64>>")]
+    pub machine_id: Option<Option<i64>>,
 }
 
 /// A field whose `null` isn't the same as leaving it out: `Some(None)` for `null`, `None` (by
@@ -235,10 +249,13 @@ pub struct Settings {
     pub options: CallOptions,
     /// The session's folders, as stored; empty when it has none.
     pub folders: Vec<String>,
+    /// The machine they are on; `None`: this computer.
+    pub machine: Option<OnMachine>,
 }
 
 const COLUMNS: &str = "id, title, model, hidden_toolsets, tool_policies, awaiting_call_id, \
-                       provider, effort, max_output_tokens, folders, created_at, updated_at";
+                       provider, effort, max_output_tokens, folders, machine_id, created_at, \
+                       updated_at";
 
 fn session_from_row(row: &rusqlite::Row) -> rusqlite::Result<Session> {
     let tools = tool_settings_from_row(row)?;
@@ -253,6 +270,7 @@ fn session_from_row(row: &rusqlite::Row) -> rusqlite::Result<Session> {
         effort: effort_from_row(row)?,
         max_output_tokens: row.get("max_output_tokens")?,
         folders: folders_from_row(row)?,
+        machine_id: row.get("machine_id")?,
         running: false,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
@@ -337,7 +355,7 @@ pub fn title_from(text: &str) -> String {
     }
 }
 
-/// Creates `user`'s session, with no folders (`update` sets them). `tools` must come from
+/// Creates `user`'s session, with no folders, on this computer (`update` sets them). `tools` must come from
 /// `tools::parse_hidden` and `tools::check_policies`, `provider` must have passed
 /// `providers::check_provider`, and a reply limit `check_max_output_tokens`. Call it in the
 /// transaction that stores the first message.
@@ -411,8 +429,17 @@ pub struct Changes<'a> {
     pub effort: Option<Option<Effort>>,
     /// `Some(None)` sets the default; a limit must have passed `check_max_output_tokens`.
     pub max_output_tokens: Option<Option<u32>>,
-    /// Replaces the stored list. From `folders::check`.
-    pub folders: Option<&'a [String]>,
+    /// Replaces the stored folders and the machine they are on, together.
+    pub folders: Option<Folders<'a>>,
+}
+
+/// A session's folders and the machine they are on, stored together: the machine checked them
+/// (`Op::CheckFolders`), and its tools resolve paths against them.
+#[derive(Clone, Copy)]
+pub struct Folders<'a> {
+    /// One of the session's account's machines; `None`: this computer.
+    pub machine_id: Option<i64>,
+    pub paths: &'a [String],
 }
 
 /// Makes `changes`, and moves `updated_at`, in `user`'s session `id`. `None` if it doesn't exist
@@ -434,6 +461,7 @@ pub fn update(
                  effort = CASE WHEN ?7 THEN ?8 ELSE effort END,
                  max_output_tokens = CASE WHEN ?9 THEN ?10 ELSE max_output_tokens END,
                  folders = COALESCE(?11, folders),
+                 machine_id = CASE WHEN ?11 IS NULL THEN machine_id ELSE ?12 END,
                  updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
              WHERE id = ?1 AND user_id = ?2 RETURNING {COLUMNS}"
         ),
@@ -448,7 +476,8 @@ pub fn update(
             changes.effort.flatten().map(Effort::as_str),
             changes.max_output_tokens.is_some(),
             changes.max_output_tokens.flatten(),
-            changes.folders.map(list_json)
+            changes.folders.map(|folders| list_json(folders.paths)),
+            changes.folders.and_then(|folders| folders.machine_id)
         ],
         session_from_row,
     )
@@ -499,10 +528,20 @@ pub fn touch(conn: &Connection, id: i64) -> rusqlite::Result<()> {
 /// model call, which is how a change applies from the next call.
 pub fn settings(conn: &Connection, id: i64) -> rusqlite::Result<Settings> {
     conn.query_row(
-        "SELECT model, hidden_toolsets, tool_policies, provider, effort, max_output_tokens, folders
-         FROM chat_sessions WHERE id = ?1",
+        "SELECT s.model, s.hidden_toolsets, s.tool_policies, s.provider, s.effort,
+                s.max_output_tokens, s.folders, s.machine_id, m.name AS machine_name
+         FROM chat_sessions s LEFT JOIN machines m ON m.id = s.machine_id
+         WHERE s.id = ?1",
         [id],
         |row| {
+            let machine_id: Option<i64> = row.get("machine_id")?;
+            let machine = match machine_id {
+                Some(id) => Some(OnMachine {
+                    id,
+                    name: row.get("machine_name")?,
+                }),
+                None => None,
+            };
             Ok(Settings {
                 model: row.get("model")?,
                 tools: tool_settings_from_row(row)?,
@@ -513,6 +552,7 @@ pub fn settings(conn: &Connection, id: i64) -> rusqlite::Result<Settings> {
                     conversation: None,
                 },
                 folders: folders_from_row(row)?,
+                machine,
             })
         },
     )

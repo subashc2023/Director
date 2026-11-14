@@ -34,4 +34,8 @@ max_output_tokens?: number | null,
 /**
  * The folders to work in, as for `SessionUpdate::folders`; left out: none.
  */
-folders?: Array<string>, };
+folders?: Array<string>, 
+/**
+ * The machine `folders` are on, one of the caller's; `null` or left out: this computer.
+ */
+machine_id?: number | null, };

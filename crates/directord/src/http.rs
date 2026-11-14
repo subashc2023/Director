@@ -21,8 +21,8 @@ use ts_rs::TS;
 use crate::auth::{self, Auth, Caller, UserId};
 use crate::chat::{self, Chat};
 use crate::db::Db;
-use crate::folders;
 use crate::inference::Inference;
+use crate::machines::{self, Machines};
 use crate::openrouter::{self, OpenRouter, OpenRouterError};
 use crate::pins;
 use crate::projects;
@@ -36,8 +36,7 @@ pub struct AppState {
     pub openrouter: Arc<OpenRouter>,
     pub chat: Arc<Chat>,
     pub inference: Arc<Inference>,
-    /// The daemon's data directory, resolved: the folder menu never lets a chat hold it.
-    pub data_dir: Arc<Path>,
+    pub machines: Arc<Machines>,
 }
 
 /// Builds the whole HTTP app. With `web_dir`, also serves that directory (a built SPA) for
@@ -57,7 +56,7 @@ pub fn router(state: AppState, web_dir: Option<&Path>) -> io::Result<Router> {
         .merge(projects::routes().with_state(state.db.clone()))
         .merge(visibility::routes().with_state(state.db.clone()))
         .merge(pins::routes().with_state(state.db))
-        .merge(folders::routes().with_state(state.data_dir))
+        .merge(machines::routes().with_state(state.machines))
         .merge(openrouter::routes().with_state(state.openrouter))
         .merge(chat::routes().with_state(state.chat))
         .merge(providers::routes().with_state(state.inference))
@@ -216,11 +215,14 @@ fn is_api_path(path: &str) -> bool {
 }
 
 /// The only `/api` requests that work without a login. Anything not listed here, including
-/// paths that match no route, needs one.
+/// paths that match no route, needs one. A machine's routes check its token instead
+/// (`machines`), and joining checks the join code.
 fn is_public(method: &Method, path: &str) -> bool {
     match path {
         "/api/health" | "/api/auth" => matches!(*method, Method::GET | Method::HEAD),
         "/api/auth/signup" | "/api/auth/signin" | "/api/auth/signout" => *method == Method::POST,
+        "/api/machines/join" | "/api/machine/replies" => *method == Method::POST,
+        "/api/machine/requests" => *method == Method::GET,
         _ => false,
     }
 }
@@ -423,19 +425,19 @@ mod tests {
             "test/model".to_owned(),
             |_| "http://127.0.0.1:9".parse().unwrap(),
         ));
-        let data_dir: Arc<Path> = std::env::temp_dir().into();
+        let machines = Arc::new(Machines::new(db.clone(), std::env::temp_dir().into()));
         AppState {
             chat: Arc::new(Chat::new(
                 db.clone(),
                 Arc::clone(&inference),
                 Arc::clone(&openrouter),
-                Arc::clone(&data_dir),
+                Arc::clone(&machines),
             )),
             auth: Arc::new(Auth::new(db.clone())),
             db,
             openrouter,
             inference,
-            data_dir,
+            machines,
         }
     }
 
@@ -1496,6 +1498,226 @@ mod tests {
             .await;
             assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_machine_joins_once_and_answers_requests_with_its_token_alone() {
+        let state = test_state();
+        let db = state.db.clone();
+        // No cookie layer: the owner's requests carry the login, a machine's never do.
+        let app = router(state, None).unwrap();
+        let cookie = sign_up_as(&app, EMAIL).await;
+        async fn as_owner(
+            app: &Router,
+            cookie: &str,
+            method: Method,
+            uri: &str,
+            body: Option<Value>,
+        ) -> (StatusCode, String) {
+            let (status, _, body) =
+                send_with(app, method, uri, HOST, &[("cookie", cookie)], body).await;
+            (status, body)
+        }
+        async fn as_machine(
+            app: &Router,
+            headers: &[(&str, &str)],
+            method: Method,
+            uri: &str,
+            body: Option<Value>,
+        ) -> (StatusCode, String) {
+            let (status, _, body) = send_with(app, method, uri, HOST, headers, body).await;
+            (status, body)
+        }
+        async fn new_code(app: &Router, cookie: &str) -> String {
+            let uri = "/api/machines/join-codes";
+            let (status, body) = as_owner(app, cookie, Method::POST, uri, None).await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            json_of(&body)["code"].as_str().unwrap().to_owned()
+        }
+        async fn join(app: &Router, code: &str) -> (StatusCode, String) {
+            let input = json!({ "code": code, "name": " Laptop ", "os": "linux" });
+            as_machine(app, &[], Method::POST, "/api/machines/join", Some(input)).await
+        }
+        async fn listed(app: &Router, cookie: &str) -> Value {
+            let (status, body) = as_owner(app, cookie, Method::GET, "/api/machines", None).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            json_of(&body)
+        }
+
+        // A join code works once, with no login, and gives the machine a token the server
+        // keeps only hashed.
+        let code = new_code(&app, &cookie).await;
+        let (status, body) = join(&app, &code).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let joined = json_of(&body);
+        let id = joined["machine_id"].as_i64().unwrap();
+        let token = joined["token"].as_str().unwrap().to_owned();
+        assert_eq!(
+            join(&app, &code).await.0,
+            StatusCode::UNAUTHORIZED,
+            "used up"
+        );
+        let stored: String = db
+            .call(|conn| conn.query_row("SELECT token_hash FROM machines", [], |r| r.get(0)))
+            .await
+            .unwrap();
+        assert_eq!(stored, auth::hash_token(&token));
+        // An expired code is refused too.
+        let late = new_code(&app, &cookie).await;
+        db.call(|conn| {
+            conn.execute(
+                "UPDATE machine_join_codes SET expires_at = '2000-01-01T00:00:00.000Z'",
+                [],
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            join(&app, &late).await.0,
+            StatusCode::UNAUTHORIZED,
+            "expired"
+        );
+
+        // A machine's routes take its token and nothing else: not a login, not a wrong token.
+        let bearer = format!("Bearer {token}");
+        let wrong = format!("Bearer {}", "ab".repeat(32));
+        let machine = [("authorization", bearer.as_str())];
+        for headers in [
+            vec![],
+            vec![("authorization", wrong.as_str())],
+            vec![("cookie", cookie.as_str())],
+        ] {
+            let uri = "/api/machine/requests";
+            let (status, _) = as_machine(&app, &headers, Method::GET, uri, None).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{headers:?}");
+            let reply = json!({ "id": 1, "answer": "needs_approval" });
+            let uri = "/api/machine/replies";
+            let (status, _) = as_machine(&app, &headers, Method::POST, uri, Some(reply)).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{headers:?}");
+        }
+        // And its token opens nothing an owner's login does.
+        let (status, _) = as_machine(&app, &machine, Method::GET, "/api/machines", None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // Once it polls it is online, and the folder menu's request reaches it and comes back
+        // with its answer.
+        let poll = tokio::spawn({
+            let (app, bearer) = (app.clone(), bearer.clone());
+            async move {
+                let headers = [("authorization", bearer.as_str())];
+                as_machine(&app, &headers, Method::GET, "/api/machine/requests", None).await
+            }
+        });
+        for _ in 0..500 {
+            if listed(&app, &cookie).await[0]["online"] == true {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let listing = tokio::spawn({
+            let (app, cookie) = (app.clone(), cookie.clone());
+            async move {
+                let uri = format!("/api/machines/{id}/folders?path=%2Fw");
+                as_owner(&app, &cookie, Method::GET, &uri, None).await
+            }
+        });
+        let (status, body) = poll.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let polled: director_machine::protocol::Polled = serde_json::from_str(&body).unwrap();
+        let [request] = &polled.requests[..] else {
+            panic!("one request: {body}");
+        };
+        assert!(
+            matches!(&request.op, director_machine::protocol::Op::ListFolder { path: Some(p) } if p == "/w"),
+            "{body}"
+        );
+        let reply = |id: u64| {
+            json!({ "id": id, "answer": "folders",
+                    "value": { "Ok": { "path": "/w", "folders": ["src"], "truncated": false } } })
+        };
+        let uri = "/api/machine/replies";
+        let (status, _) = as_machine(
+            &app,
+            &machine,
+            Method::POST,
+            uri,
+            Some(reply(request.id + 1)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "no such request");
+        let (status, _) =
+            as_machine(&app, &machine, Method::POST, uri, Some(reply(request.id))).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) =
+            as_machine(&app, &machine, Method::POST, uri, Some(reply(request.id))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "answered once");
+        let (status, body) = listing.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(json_of(&body)["folders"], json!(["src"]));
+
+        // Its owner sees it online and can rename it.
+        let uri = format!("/api/machines/{id}");
+        let rename = json!({ "name": "Work laptop" });
+        let (status, body) = as_owner(&app, &cookie, Method::PATCH, &uri, Some(rename)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let listed_now = listed(&app, &cookie).await;
+        assert_eq!(
+            (
+                &listed_now[0]["name"],
+                &listed_now[0]["os"],
+                &listed_now[0]["online"]
+            ),
+            (&json!("Work laptop"), &json!("linux"), &json!(true))
+        );
+
+        // Someone else's machine is a 404 on every route.
+        let theirs: i64 = db
+            .call(|conn| {
+                conn.execute(
+                    "INSERT INTO users (id, email, name, password_hash) VALUES (99, 'b@x', 'B', 'x')",
+                    [],
+                )?;
+                conn.query_row(
+                    "INSERT INTO machines (user_id, name, os, token_hash) VALUES (99, 'Theirs', 'linux', 'h')
+                     RETURNING id",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+            .await
+            .unwrap();
+        for (method, uri) in [
+            (Method::GET, format!("/api/machines/{theirs}/folders")),
+            (Method::PATCH, format!("/api/machines/{theirs}")),
+            (Method::DELETE, format!("/api/machines/{theirs}")),
+        ] {
+            let body = json!({ "name": "Mine now" });
+            let (status, _) = as_owner(&app, &cookie, method.clone(), &uri, Some(body)).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {uri}");
+        }
+
+        // Removed, its waiting poll ends and its token stops working at once.
+        let poll = tokio::spawn({
+            let (app, bearer) = (app.clone(), bearer.clone());
+            async move {
+                let headers = [("authorization", bearer.as_str())];
+                as_machine(&app, &headers, Method::GET, "/api/machine/requests", None).await
+            }
+        });
+        // Time for the poll to start waiting; if it hasn't, it is refused below instead.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let (status, _) = as_owner(&app, &cookie, Method::DELETE, &uri, None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), poll).await;
+        let status = ended.expect("the poll ends before its 25 s").unwrap().0;
+        assert!(
+            [StatusCode::SERVICE_UNAVAILABLE, StatusCode::UNAUTHORIZED].contains(&status),
+            "{status}"
+        );
+        let uri = "/api/machine/requests";
+        let (status, _) = as_machine(&app, &machine, Method::GET, uri, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(listed(&app, &cookie).await, json!([]));
     }
 
     #[test]

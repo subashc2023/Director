@@ -306,6 +306,31 @@ const MIGRATIONS: &[&str] = &[
     // set just before it runs and cleared with its result: after a crash, `chat_store::repair`
     // answers it "outcome unknown", not "not run".
     "ALTER TABLE chat_sessions ADD COLUMN running_call_id TEXT;",
+    // 19: machines, the computers running `director-machine` whose folders an account's chats
+    // can work in (`machines`). A machine's token is stored only as its hex SHA-256, like a
+    // login's, and so is a join code, which works once before `expires_at`. A session's
+    // `machine_id` is the machine its folders are on; NULL: the daemon's own disk ("This
+    // computer"). Removing a machine first takes its sessions off it (the reference has no ON
+    // DELETE action, so a machine still in use can't be deleted by mistake). AUTOINCREMENT: an id
+    // is never reused, since the relay keys requests by machine id and a poll that passed its
+    // token check just before its machine was removed may still be waiting under that id.
+    "CREATE TABLE machines (
+        id           INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id      INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        name         TEXT NOT NULL,
+        os           TEXT NOT NULL,
+        token_hash   TEXT NOT NULL UNIQUE,
+        created_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        last_seen_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    ) STRICT;
+    CREATE INDEX machines_by_user ON machines(user_id);
+    CREATE TABLE machine_join_codes (
+        code_hash  TEXT PRIMARY KEY,
+        user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        expires_at TEXT NOT NULL
+    ) STRICT;
+    ALTER TABLE chat_sessions ADD COLUMN machine_id INTEGER REFERENCES machines(id);
+    CREATE INDEX chat_sessions_by_machine ON chat_sessions(machine_id);",
 ];
 
 /// The schema version this build writes: the number of migrations.
@@ -1071,6 +1096,58 @@ mod tests {
             })
             .unwrap();
         assert_eq!(folders, "[]");
+    }
+
+    #[test]
+    fn migration_19_puts_earlier_sessions_on_this_computer_and_keeps_used_machines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("director.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        for sql in &MIGRATIONS[..18] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 18).unwrap();
+        conn.execute_batch(
+            r#"INSERT INTO users (id, email, name, password_hash) VALUES (1, 'a@x', 'A', 'x');
+               INSERT INTO chat_sessions (id, user_id, title, model, folders) VALUES
+                   (1, 1, 'with folders', 'a/b', '["/a"]');"#,
+        )
+        .unwrap();
+        drop(conn);
+
+        let db = Db::open(&path).unwrap();
+
+        assert_eq!(
+            query::<Option<i64>>(&db, "SELECT machine_id FROM chat_sessions"),
+            [None]
+        );
+        let conn = db.0.lock().unwrap();
+        conn.execute(
+            "INSERT INTO machines (id, user_id, name, os, token_hash) VALUES (1, 1, 'L', 'linux', 'h')",
+            [],
+        )
+        .unwrap();
+        conn.execute("UPDATE chat_sessions SET machine_id = 1", [])
+            .unwrap();
+        // A machine a session is on can't be deleted until the session is moved off it.
+        assert!(
+            conn.execute("DELETE FROM machines WHERE id = 1", [])
+                .is_err()
+        );
+        conn.execute("UPDATE chat_sessions SET machine_id = NULL", [])
+            .unwrap();
+        assert_eq!(
+            conn.execute("DELETE FROM machines WHERE id = 1", [])
+                .unwrap(),
+            1
+        );
+        // A removed machine's id isn't given to the next one, and no two share a token.
+        let insert = "INSERT INTO machines (user_id, name, os, token_hash)
+                      VALUES (1, 'M', 'linux', 'same') RETURNING id";
+        let next: i64 = conn.query_row(insert, [], |r| r.get(0)).unwrap();
+        assert_eq!(next, 2);
+        assert!(conn.query_row(insert, [], |r| r.get::<_, i64>(0)).is_err());
     }
 
     #[test]

@@ -28,7 +28,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use director_machine::Outcome;
-use director_machine::protocol::{self, Answer, Op};
+use director_machine::protocol::{Answer, Op};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -43,6 +43,7 @@ use crate::chat_store::{self, ChatEntry, HISTORY_CHAR_BUDGET};
 use crate::db::Db;
 use crate::http::{ApiError, ApiErrorBody};
 use crate::inference::{Ended, Inference};
+use crate::machines::{self, Machines, OnMachine};
 use crate::money::UsdNanos;
 use crate::openrouter::OpenRouter;
 use crate::providers;
@@ -227,8 +228,8 @@ pub struct Chat {
 struct ToolEnv {
     /// For `get_budget`.
     openrouter: Arc<OpenRouter>,
-    /// The daemon's data directory, resolved (`dunce::canonicalize`): no file tool may touch it.
-    data_dir: Arc<std::path::Path>,
+    /// Where file tools and folder checks run: this computer or the session's machine.
+    machines: Arc<Machines>,
 }
 
 #[derive(Default)]
@@ -290,6 +291,9 @@ pub enum SessionError {
     AwaitingDecision,
     /// `MAX_RUNNING_TURNS` turns are already running.
     TooManyTurns,
+    /// The session's machine couldn't check its folders: offline, busy, no answer in time, or a
+    /// wrong answer. The message says which.
+    Machine(String),
     Db(rusqlite::Error),
 }
 
@@ -329,6 +333,7 @@ impl IntoResponse for SessionError {
                 StatusCode::TOO_MANY_REQUESTS,
                 format!("{MAX_RUNNING_TURNS} turns are already running; wait for one to finish"),
             ),
+            SessionError::Machine(message) => (StatusCode::SERVICE_UNAVAILABLE, message),
             SessionError::Db(err) => return ApiError::from(err).into_response(),
         };
         (status, Json(ApiErrorBody { error: message })).into_response()
@@ -352,19 +357,18 @@ fn check_text(text: &str) -> Result<(), SessionError> {
 }
 
 impl Chat {
-    /// `data_dir` must be resolved (`dunce::canonicalize`), like the chats' folders.
     pub fn new(
         db: Db,
         inference: Arc<Inference>,
         openrouter: Arc<OpenRouter>,
-        data_dir: Arc<std::path::Path>,
+        machines: Arc<Machines>,
     ) -> Self {
         Self {
             db,
             inference,
             env: Arc::new(ToolEnv {
                 openrouter,
-                data_dir,
+                machines,
             }),
             turns: Mutex::new(Turns::default()),
         }
@@ -382,19 +386,52 @@ impl Chat {
         }
     }
 
-    /// Asks the machine to check `raw` (`Op::CheckFolders`), on a blocking thread, since it reads
-    /// the filesystem.
-    async fn check_folders(&self, raw: Vec<String>) -> Result<Vec<String>, SessionError> {
-        let data_dir = Arc::clone(&self.env.data_dir);
+    /// `user`'s machine `id` (`None`: this computer); `Invalid` when it isn't theirs.
+    async fn machine(
+        &self,
+        user: UserId,
+        id: Option<i64>,
+    ) -> Result<Option<OnMachine>, SessionError> {
+        let Some(id) = id else {
+            return Ok(None);
+        };
+        match self.env.machines.find(user, id).await? {
+            Some(machine) => Ok(Some(machine)),
+            None => Err(SessionError::Invalid(format!("no machine {id}"))),
+        }
+    }
+
+    /// Where `raw` should be stored, as `machine` (`None`: this computer) resolves them
+    /// (`Op::CheckFolders`). No folders need no machine, even an offline one.
+    async fn check_folders(
+        &self,
+        machine: Option<&OnMachine>,
+        raw: Vec<String>,
+    ) -> Result<Vec<String>, SessionError> {
+        if raw.is_empty() {
+            return Ok(raw);
+        }
+        let asked = raw.len();
         let op = Op::CheckFolders { folders: raw };
-        let answer = tokio::task::spawn_blocking(move || protocol::serve(op, &data_dir))
-            .await
-            .expect("the folder check panicked");
+        let answer = self
+            .env
+            .machines
+            .ask(
+                machine.map(|machine| machine.id),
+                op,
+                machines::FOLDER_TIMEOUT,
+            )
+            .await;
         match answer {
-            Answer::Checked(checked) => checked.map_err(SessionError::Invalid),
-            _ => Err(SessionError::Invalid(
-                "the machine's answer isn't a folder check".to_owned(),
+            Ok(Answer::Checked(Ok(folders))) if folders.len() == asked => Ok(folders),
+            Ok(Answer::Checked(Err(why))) => Err(SessionError::Invalid(why)),
+            Ok(_) => Err(SessionError::Machine(
+                "the machine's answer isn't a check of those folders".to_owned(),
             )),
+            Err(err) => {
+                let name = machine.map_or("this computer", |machine| &machine.name);
+                Err(SessionError::Machine(machines::unavailable(name, &err)))
+            }
         }
     }
 
@@ -482,10 +519,12 @@ impl Chat {
         self.inference
             .ready(provider)
             .map_err(SessionError::NotConfigured)?;
+        let machine = self.machine(user, input.machine_id).await?;
         let folders = match input.folders {
-            Some(raw) => self.check_folders(raw).await?,
+            Some(raw) => self.check_folders(machine.as_ref(), raw).await?,
             None => Vec::new(),
         };
+        let machine_id = machine.map(|machine| machine.id);
 
         let mut reservation = self.reserve(None)?;
         let title = sessions::title_from(&input.text);
@@ -499,11 +538,21 @@ impl Chat {
             .db
             .call(move |conn| {
                 let tx = conn.transaction()?;
+                if let Some(id) = machine_id
+                    && machines::find(&tx, user, id)?.is_none()
+                {
+                    return Ok(Err(SessionError::Invalid(format!(
+                        "machine {id} was removed"
+                    ))));
+                }
                 let mut session =
                     sessions::create(&tx, user, &title, &model, &tools, provider.id, options)?;
-                if !folders.is_empty() {
+                if !folders.is_empty() || machine_id.is_some() {
                     let changes = sessions::Changes {
-                        folders: Some(&folders),
+                        folders: Some(sessions::Folders {
+                            machine_id,
+                            paths: &folders,
+                        }),
                         ..Default::default()
                     };
                     session = sessions::update(&tx, user, session.id, &changes)?
@@ -511,9 +560,9 @@ impl Chat {
                 }
                 let entry = chat_store::insert_user(&tx, session.id, &text, None)?;
                 tx.commit()?;
-                Ok((session, entry))
+                Ok(Ok((session, entry)))
             })
-            .await?;
+            .await??;
         reservation.bind(session.id);
         self.launch(reservation, session.id, None);
         session.running = true;
@@ -549,9 +598,27 @@ impl Chat {
         if let Some(Some(tokens)) = max_output_tokens {
             sessions::check_max_output_tokens(tokens).map_err(SessionError::Invalid)?;
         }
-        let folders = match update.folders {
-            Some(raw) => Some(self.check_folders(raw).await?),
-            None => None,
+        // Folders are checked on the machine they will be on: the one this update moves to, or
+        // the session's own.
+        let folders = if update.machine_id.is_some() || update.folders.is_some() {
+            let machine_id = match update.machine_id {
+                Some(machine_id) => machine_id,
+                None => {
+                    self.db
+                        .call(move |conn| sessions::get(conn, user, id))
+                        .await?
+                        .ok_or(SessionError::NotFound)?
+                        .machine_id
+                }
+            };
+            let machine = self.machine(user, machine_id).await?;
+            let paths = match update.folders {
+                Some(raw) => self.check_folders(machine.as_ref(), raw).await?,
+                None => Vec::new(),
+            };
+            Some((machine_id, paths))
+        } else {
+            None
         };
         let updated = self
             .db
@@ -574,6 +641,12 @@ impl Chat {
                         return Ok(Err(why));
                     }
                 }
+                // Removed since its folders were checked: they can't be stored on it.
+                if let Some((Some(machine_id), _)) = &folders
+                    && machines::find(&tx, user, *machine_id)?.is_none()
+                {
+                    return Ok(Err(format!("machine {machine_id} was removed")));
+                }
                 let changes = sessions::Changes {
                     model: model.as_deref(),
                     hidden_toolsets: hidden_toolsets.as_deref(),
@@ -581,7 +654,12 @@ impl Chat {
                     provider: provider.as_deref(),
                     effort,
                     max_output_tokens,
-                    folders: folders.as_deref(),
+                    folders: folders
+                        .as_ref()
+                        .map(|(machine_id, paths)| sessions::Folders {
+                            machine_id: *machine_id,
+                            paths,
+                        }),
                 };
                 let session = sessions::update(&tx, user, id, &changes)?;
                 tx.commit()?;
@@ -1296,26 +1374,36 @@ async fn run_tool(
                 ask: policy == Policy::Ask,
                 approved,
             };
-            let data_dir = Arc::clone(&env.data_dir);
+            let machine = settings.machine.as_ref();
             let started = Instant::now();
-            let answer = tokio::task::spawn_blocking(move || protocol::serve(op, &data_dir))
-                .await
-                .expect("a file tool panicked");
+            let answer = env
+                .machines
+                .ask(
+                    machine.map(|machine| machine.id),
+                    op,
+                    machines::TOOL_TIMEOUT,
+                )
+                .await;
             let ran_for = started.elapsed();
             let (outcome, ran_for) = match answer {
-                Answer::Ran(outcome) => (outcome, Some(ran_for)),
-                Answer::Refused(why) => (Outcome::error(why), None),
-                Answer::NeedsApproval => {
+                Ok(Answer::Ran(outcome)) => (outcome, Some(ran_for)),
+                Ok(Answer::Refused(why)) => (Outcome::error(why), None),
+                Ok(Answer::NeedsApproval) => {
                     if writes {
                         db.call(move |conn| sessions::set_running(conn, session, None))
                             .await?;
                     }
                     return Ok(CallStep::Waiting);
                 }
-                Answer::Folders(_) | Answer::Checked(_) => (
+                Ok(Answer::Folders(_) | Answer::Checked(_)) => (
                     Outcome::error("the machine's answer isn't a tool's result"),
                     None,
                 ),
+                Err(err) => {
+                    let name = machine.map_or("this computer", |machine| &machine.name);
+                    let why = machines::unanswered_tool(name, &err, writes);
+                    (Outcome::error(why), None)
+                }
             };
             let call = call.clone();
             db.call(move |conn| {
@@ -1582,7 +1670,7 @@ mod tests {
             db.clone(),
             inference_at(&fake, keys),
             keyless_openrouter(),
-            data_dir.into(),
+            Arc::new(Machines::new(db.clone(), data_dir.into())),
         ));
         let user = db
             .call(|conn| {
@@ -2246,7 +2334,7 @@ mod tests {
             h.db.clone(),
             Arc::new(inference),
             keyless_openrouter(),
-            Arc::clone(&h.chat.env.data_dir),
+            Arc::clone(&h.chat.env.machines),
         ));
         slot.set(Arc::clone(&h.chat)).ok().unwrap();
         let fields = json!({ "provider": "anthropic", "model": "claude-haiku-5-5" });
@@ -2712,7 +2800,7 @@ mod tests {
             db.clone(),
             inference_at(&fake, Keys::detached(&[])),
             keyless_openrouter(),
-            std::env::temp_dir().into(),
+            Arc::new(Machines::new(db.clone(), std::env::temp_dir().into())),
         ));
         let user = db
             .call(|conn| {
@@ -4700,6 +4788,140 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_chat_on_a_machine_works_in_its_folders_there_and_says_when_it_is_offline() {
+        let h = harness(vec![
+            calls_reply(&[
+                ("w", "write_file", r#"{"path":"a.txt","content":"hi\n"}"#),
+                ("r", "read_file", r#"{"path":"a.txt"}"#),
+            ]),
+            text_reply("done"),
+            calls_reply(&[("x", "write_file", r#"{"path":"b.txt","content":"x"}"#)]),
+            text_reply("it's offline"),
+        ])
+        .await;
+        // The laptop is served in process from `remote/`; the desk never polls; the third
+        // machine is someone else's.
+        let remote = h.files.path().join("remote");
+        for dir in ["ws", "data"] {
+            std::fs::create_dir_all(remote.join(dir)).unwrap();
+        }
+        let user = h.user;
+        let (laptop, desk, theirs) =
+            h.db.call(move |conn| {
+                let other = insert_user(conn, "bo@example.com");
+                let add = |owner: UserId, name: &str| {
+                    conn.query_row(
+                        "INSERT INTO machines (user_id, name, os, token_hash)
+                         VALUES (?1, ?2, 'linux', ?2) RETURNING id",
+                        rusqlite::params![owner.0, name],
+                        |r| r.get::<_, i64>(0),
+                    )
+                };
+                Ok((
+                    add(user, "Laptop")?,
+                    add(user, "Desk")?,
+                    add(other, "Theirs")?,
+                ))
+            })
+            .await
+            .unwrap();
+        let machines = Arc::clone(&h.chat.env.machines);
+        let remote_data: Arc<std::path::Path> =
+            dunce::canonicalize(remote.join("data")).unwrap().into();
+        let laptop_task = tokio::spawn({
+            let machines = Arc::clone(&machines);
+            async move { machines.serve_in_process(laptop, remote_data).await }
+        });
+        while !machines.is_online(laptop) {
+            tokio::task::yield_now().await;
+        }
+        let ws = dunce::canonicalize(remote.join("ws")).unwrap();
+        let ws = ws.to_str().unwrap();
+        let uri = format!("/sessions/{SESSION}");
+        let patch = |fields: Value| {
+            let (app, uri) = (app(&h), uri.clone());
+            async move { call(&app, Method::PATCH, &uri, Some(fields)).await }
+        };
+
+        // Folders on a machine are checked there, and stored with it.
+        let (status, body) = patch(json!({ "machine_id": laptop, "folders": [ws] })).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            (&body["machine_id"], &body["folders"]),
+            (&json!(laptop), &json!([ws]))
+        );
+        let missing = format!("{ws}/nope");
+        let (status, body) = patch(json!({ "folders": [missing] })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(
+            body["error"].as_str().unwrap().contains("does not exist"),
+            "{body}"
+        );
+        // Someone else's machine is refused before it is asked anything.
+        let (status, body) = patch(json!({ "machine_id": theirs, "folders": [ws] })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(
+            body["error"].as_str().unwrap().contains("no machine"),
+            "{body}"
+        );
+
+        // The model's file tools run on the laptop, in its folder.
+        let got = results(&h.say("write and read").await);
+        assert!(got[0].1.starts_with("created ") && !got[0].2, "{got:?}");
+        assert_eq!(got[1], ("r".to_owned(), "     1\thi\n".to_owned(), false));
+        assert_eq!(
+            std::fs::read_to_string(remote.join("ws/a.txt")).unwrap(),
+            "hi\n"
+        );
+
+        // The desk never polled: folders can't be checked there, and moving to it without
+        // folders leaves the chat none.
+        let (status, body) = patch(json!({ "machine_id": desk, "folders": [ws] })).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            body["error"].as_str().unwrap().contains("Desk is offline"),
+            "{body}"
+        );
+        let (status, body) = patch(json!({ "machine_id": desk })).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            (&body["machine_id"], &body["folders"]),
+            (&json!(desk), &json!([]))
+        );
+        // Back on this computer, with a folder here, it names no machine.
+        let here = dunce::canonicalize(h.files.path().join("ws")).unwrap();
+        let here = here.to_str().unwrap();
+        let (status, body) = patch(json!({ "machine_id": null, "folders": [here] })).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            (&body["machine_id"], &body["folders"]),
+            (&json!(null), &json!([here]))
+        );
+        let (status, body) = patch(json!({ "machine_id": desk })).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        // A chat whose machine is offline gets that as the call's result, and nothing ran.
+        let folders = json!([ws]).to_string();
+        h.db.call(move |conn| {
+            conn.execute(
+                "UPDATE chat_sessions SET folders = ?1 WHERE id = ?2",
+                rusqlite::params![folders, SESSION],
+            )
+        })
+        .await
+        .unwrap();
+        let got = results(&h.say("again").await);
+        assert!(
+            got[2].2 && got[2].1.starts_with("not run: Desk is offline"),
+            "{:?}",
+            got[2]
+        );
+        assert!(!remote.join("ws/b.txt").exists());
+        assert_eq!(running(&h).await, None);
+        laptop_task.abort();
+    }
+
     async fn running(h: &Harness) -> Option<String> {
         h.db.call(|conn| {
             conn.query_row("SELECT running_call_id FROM chat_sessions", [], |r| {
@@ -5300,7 +5522,7 @@ mod tests {
             db.clone(),
             inference_at(&fake, Keys::detached(&[])),
             keyless_openrouter(),
-            std::env::temp_dir().into(),
+            Arc::new(Machines::new(db.clone(), std::env::temp_dir().into())),
         ));
         let user = db
             .call(|conn| {

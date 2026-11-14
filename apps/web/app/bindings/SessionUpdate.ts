@@ -27,9 +27,16 @@ effort?: Effort | null,
  */
 max_output_tokens?: number | null, 
 /**
- * Replaces the session's folders; `[]` removes them all. At most 16 existing local folders,
- * each stored as the OS resolves it. Refused: a relative path, a network share or device
- * path, a filesystem root, the same folder twice, one inside another, and the daemon's data
- * directory, anything inside it or anything holding it.
+ * Replaces the session's folders; `[]` removes them all. At most 16 existing local folders
+ * on the session's machine (or the `machine_id` this update sets), each stored as that
+ * machine's OS resolves it. Refused: a relative path, a network share or device path, a
+ * filesystem root, the same folder twice, one inside another, and the data directory of the
+ * program serving them, anything inside it or anything holding it. 503 while the machine is
+ * offline.
  */
-folders?: Array<string>, };
+folders?: Array<string>, 
+/**
+ * Left out: unchanged. Moves the session's folders to one of the caller's machines, or with
+ * `null` to this computer; without `folders` in the same update, the session then has none.
+ */
+machine_id?: number | null, };

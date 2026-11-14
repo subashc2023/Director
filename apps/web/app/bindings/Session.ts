@@ -43,11 +43,16 @@ effort: Effort | null,
  */
 max_output_tokens: number | null, 
 /**
- * The folders on the daemon's machine its file tools work in, as the OS resolved them when
- * they were set; the first is where relative paths start. Empty: none, and no file tools. A
- * change applies from the session's next model call.
+ * The folders its file tools work in, on `machine_id`, as that machine's OS resolved them
+ * when they were set; the first is where relative paths start. Empty: none, and no file
+ * tools. A change applies from the session's next model call.
  */
 folders: Array<string>, 
+/**
+ * The machine (`GET /api/machines`) its folders are on; `null`: this computer, the
+ * daemon's own disk.
+ */
+machine_id: number | null, 
 /**
  * Whether a turn is running in this session.
  */

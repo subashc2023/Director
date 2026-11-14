@@ -8,10 +8,10 @@ mod chat_completions;
 mod chat_store;
 mod db;
 mod families;
-mod folders;
 mod http;
 mod inference;
 mod keys;
+mod machines;
 mod money;
 mod openai;
 mod openrouter;
@@ -19,6 +19,7 @@ mod pins;
 mod pricing;
 mod projects;
 mod providers;
+mod relay;
 mod secret;
 mod sessions;
 mod sse;
@@ -121,11 +122,12 @@ async fn run() -> Result<(), BoxError> {
         model,
         |provider| bases[provider.id].clone(),
     ));
+    let machines = Arc::new(machines::Machines::new(db.clone(), Arc::clone(&data_dir)));
     let chat = Arc::new(chat::Chat::new(
         db.clone(),
         Arc::clone(&inference),
         Arc::clone(&openrouter),
-        Arc::clone(&data_dir),
+        Arc::clone(&machines),
     ));
 
     let web_dir = web_dir()?;
@@ -136,7 +138,7 @@ async fn run() -> Result<(), BoxError> {
             openrouter,
             chat: Arc::clone(&chat),
             inference,
-            data_dir,
+            machines: Arc::clone(&machines),
         },
         web_dir.as_deref(),
     )
@@ -147,10 +149,12 @@ async fn run() -> Result<(), BoxError> {
         .map_err(|err| format!("binding {addr}: {err}"))?;
     tracing::info!(%addr, db = %db_path.display(), "directord listening");
     axum::serve(listener, app)
-        .with_graceful_shutdown(async {
+        .with_graceful_shutdown(async move {
             tokio::signal::ctrl_c()
                 .await
                 .expect("failed to listen for Ctrl+C");
+            // Machines' polls wait 25 s; end them so the server isn't kept waiting.
+            machines.close();
         })
         .await?;
     chat.shutdown().await;

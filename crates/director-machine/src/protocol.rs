@@ -12,6 +12,32 @@ use crate::file_tools::FileTool;
 use crate::folders::{self, FolderListing};
 use crate::{Outcome, fs_scope};
 
+/// `POST /api/machines/join`: a machine joins its owner's account with a code from the web app's
+/// Machines page. The code works once, for 10 minutes.
+#[derive(Serialize, Deserialize)]
+pub struct Join {
+    pub code: String,
+    /// What the owner will see it as: 1 to 100 characters, trimmed.
+    pub name: String,
+    /// The machine's OS (`std::env::consts::OS`), at most 32 characters.
+    pub os: String,
+}
+
+/// The answer to `Join`: the machine's id, and the token it polls with, which is never shown
+/// again (the server keeps only its SHA-256).
+#[derive(Serialize, Deserialize)]
+pub struct Joined {
+    pub machine_id: i64,
+    pub token: String,
+}
+
+/// The answer to `GET /api/machine/requests`: requests for the machine, oldest first, handed
+/// over now; empty when none came during the poll's wait.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Polled {
+    pub requests: Vec<Request>,
+}
+
 /// An `Op` as a server sends it, with the id its `Reply` names.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Request {

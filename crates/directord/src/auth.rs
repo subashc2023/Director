@@ -627,8 +627,8 @@ fn insert_login(
 }
 
 /// 32 bytes from the OS generator, as the cookie value (64 hex characters) and the SHA-256 the
-/// database stores.
-fn new_token() -> Result<(String, String), ApiError> {
+/// database stores. Machines' tokens and join codes are made the same way.
+pub(crate) fn new_token() -> Result<(String, String), ApiError> {
     let mut bytes = [0u8; TOKEN_BYTES];
     getrandom::fill(&mut bytes).map_err(internal)?;
     let token = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
@@ -654,10 +654,13 @@ fn cookie_token(headers: &HeaderMap) -> Option<String> {
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(';'))
         .filter_map(|pair| pair.trim().strip_prefix("director_login="))
-        .find(|token| {
-            token.len() == TOKEN_BYTES * 2 && token.bytes().all(|b| b.is_ascii_hexdigit())
-        })
+        .find(|token| is_token_shaped(token))
         .map(str::to_owned)
+}
+
+/// Whether `token` is shaped like one `new_token` makes: 64 hex characters.
+pub(crate) fn is_token_shaped(token: &str) -> bool {
+    token.len() == TOKEN_BYTES * 2 && token.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// The User-Agent header cut to 300 characters, for the list of signed-in devices.

@@ -353,7 +353,24 @@ Each leaves `pnpm check` green; the structural ones change no behavior.
    running before the machine checks its path, so a crash during that check reports "outcome
    unknown" where it said "not run". A machine elsewhere needs that order, and it errs safe.
 3. **Machines on the server:** the migration (`machines`, join codes, `chat_sessions.machine_id`,
-   "This computer"), the relay, the routes, machine tokens, revoking.
+   "This computer"), the relay, the routes, machine tokens, revoking. *Done*, with these
+   decisions:
+   - "This computer" is no row: a session's `machine_id` NULL. Only its first account can use
+     it once there can be two (step 7); today sign-up closes after the first account.
+   - `GET /api/folders` stays as this computer's folder menu, beside
+     `GET /api/machines/:id/folders`. `Session` carries `machine_id`, not a machine object; the
+     web app reads names and online from `GET /api/machines`.
+   - A session's folders and machine are stored together (`sessions::Folders`): folders are
+     checked on the machine they're stored with, and moving a chat to another machine without
+     folders leaves it none.
+   - Machine ids are never reused (`AUTOINCREMENT`): a poll that passed its token check just
+     before its machine was removed can still be waiting under that id.
+   - Removing a machine takes its chats off it (no folders) in the same transaction, then ends
+     its poll and fails its waiting calls.
+   - Ctrl+C closes the relay, so the server isn't kept waiting on 25 s polls.
+   - Known limit: Stop doesn't interrupt a call waiting on a machine (up to 60 s); `Cancel`
+     comes with the shell (step 6).
+   - Not yet: a machine's shared roots in `GET /api/machines` (step 4 or 5).
 4. **The `director-machine` binary:** join, share, the poll loop, then service installation per
    OS. End-to-end check above.
 5. **Web:** the Machines page (join command, rename, revoke, online), the machine row in the
