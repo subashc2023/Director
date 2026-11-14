@@ -1285,6 +1285,7 @@ function ToolRow({
       {review !== null && (
         <ReviewLine
           review={review}
+          asking={asking}
           rerun={rerun !== null && callId !== null ? { blocked: rerun.blocked, run: () => rerun.run(callId) } : null}
         />
       )}
@@ -1324,12 +1325,21 @@ function reviewLabel(review: ToolReview): string {
 }
 
 /**
- * The sentinel's review on a tool row: its verdict in a few words and, unless it allowed the call
- * or a rule decided (the result says why), what the call would do and why. A reviewer's denial
- * offers Run anyway, once; `rerun` is null where it can't be offered.
+ * The sentinel's review on a tool row: its verdict in a few words and, while the call is `asking`
+ * the user or unless it allowed the call or a rule decided (the result says why), what the call
+ * would do and why. A call that is asking after a review allowed it has a protected path. A
+ * reviewer's denial offers Run anyway, once; `rerun` is null where it can't be offered.
  */
-function ReviewLine({ review, rerun }: { review: ToolReview; rerun: { blocked: string | null; run: () => void } | null }) {
-  const why = review.verdict !== "allow" && review.stage !== "rule";
+function ReviewLine({
+  review,
+  asking,
+  rerun,
+}: {
+  review: ToolReview;
+  asking: boolean;
+  rerun: { blocked: string | null; run: () => void } | null;
+}) {
+  const why = asking || (review.verdict !== "allow" && review.stage !== "rule");
   const offer = review.stage === "review" && review.verdict === "deny";
   return (
     <div className="call-review">
@@ -1343,6 +1353,9 @@ function ReviewLine({ review, rerun }: { review: ToolReview; rerun: { blocked: s
         <div className="call-review-why">
           {review.summary !== null && <p>{review.summary}</p>}
           <p className="muted">{review.reason}</p>
+          {asking && review.verdict === "allow" && (
+            <p className="muted">You're asked anyway: its path usually holds secrets or runs code.</p>
+          )}
         </div>
       )}
       {offer &&
