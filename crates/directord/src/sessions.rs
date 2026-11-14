@@ -17,7 +17,7 @@ use crate::chat_completions::{CallOptions, Effort};
 use crate::chat_store::{self, ChatEntry, HISTORY_CHAR_BUDGET};
 use crate::machines::OnMachine;
 use crate::money::UsdNanos;
-use crate::tools::{Policy, ToolSettings};
+use crate::tools::{self, Policy, ToolSettings};
 
 /// Longest session title before the ellipsis, in characters.
 const TITLE_MAX_CHARS: usize = 80;
@@ -322,21 +322,27 @@ fn list_json(items: &[String]) -> String {
     serde_json::to_string(items).expect("strings always serialize")
 }
 
-/// The policies as stored: only the ones that aren't allow.
+/// The policies as stored: only the ones that aren't their tool's default.
 fn policies_json(policies: &BTreeMap<String, Policy>) -> String {
     let set: BTreeMap<&String, Policy> = policies
         .iter()
-        .filter(|(_, policy)| **policy != Policy::Allow)
+        .filter(|(name, policy)| **policy != tools::default_policy(name))
         .map(|(name, policy)| (name, *policy))
         .collect();
     serde_json::to_string(&set).expect("strings always serialize")
 }
 
-/// `policies` as a JSON merge patch (RFC 7396) for the stored object: allow removes the entry.
+/// `policies` as a JSON merge patch (RFC 7396) for the stored object: a tool's default removes
+/// its entry.
 fn policies_patch(policies: &BTreeMap<String, Policy>) -> String {
     let patch: BTreeMap<&String, Option<Policy>> = policies
         .iter()
-        .map(|(name, policy)| (name, (*policy != Policy::Allow).then_some(*policy)))
+        .map(|(name, policy)| {
+            (
+                name,
+                (*policy != tools::default_policy(name)).then_some(*policy),
+            )
+        })
         .collect();
     serde_json::to_string(&patch).expect("strings always serialize")
 }
@@ -766,6 +772,7 @@ pub mod tests {
                     ("search", Policy::Allow),
                     ("write_file", Policy::Allow),
                     ("edit_file", Policy::Allow),
+                    ("shell", Policy::Ask),
                 ])
             );
 
@@ -810,6 +817,16 @@ pub mod tests {
             };
             update(conn, ann, session.id, &model)?;
             assert_eq!(settings(conn, session.id)?.tools.tool_policies.len(), 2);
+            // The shell asks by default, so allowing it is what's stored, and asking again
+            // removes the entry.
+            let allow = policies(&[("shell", Policy::Allow)]);
+            let allowed = update(conn, ann, session.id, &merge(&allow))?.unwrap();
+            assert_eq!(allowed.tool_policies["shell"], Policy::Allow);
+            assert!(stored(conn)?.contains(r#""shell":"allow""#));
+            let ask = policies(&[("shell", Policy::Ask)]);
+            let asked = update(conn, ann, session.id, &merge(&ask))?.unwrap();
+            assert_eq!(asked.tool_policies["shell"], Policy::Ask);
+            assert!(!stored(conn)?.contains("shell"));
             Ok(())
         })
         .await

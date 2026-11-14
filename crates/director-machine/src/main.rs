@@ -290,11 +290,9 @@ fn run() -> Result<(), String> {
     let path = config_path()?;
     let config = load(&path)?;
     let dir = path.parent().ok_or("the config file has no folder")?;
-    let shared = Arc::new(Shared {
-        data_dir: dunce::canonicalize(dir)
-            .map_err(|err| format!("resolving {}: {err}", dir.display()))?,
-        roots: Roots::Under(config.roots.clone()),
-    });
+    let data_dir =
+        dunce::canonicalize(dir).map_err(|err| format!("resolving {}: {err}", dir.display()))?;
+    let shared = Arc::new(Shared::new(data_dir, Roots::Under(config.roots.clone())));
     runtime()?.block_on(serve_server(config, shared))
 }
 
@@ -375,7 +373,9 @@ async fn serve_server(config: Config, shared: Arc<Shared>) -> Result<(), String>
             }
         }
     };
-    // Let requests already running finish and send their answers.
+    // Shells could run for minutes: stop them, so they answer "stopped". Let the rest finish and
+    // send their answers.
+    shared.shells.cancel_all();
     while answering.join_next().await.is_some() {}
     stopped
 }
@@ -463,6 +463,7 @@ fn describe(op: &Op) -> String {
         Op::ListFolder { .. } => "listed a folder".to_owned(),
         Op::CheckFolders { folders } => format!("checked {} folder(s)", folders.len()),
         Op::Run { tool, .. } => format!("ran {tool}"),
+        Op::Cancel { .. } => "stopped a shell".to_owned(),
     }
 }
 

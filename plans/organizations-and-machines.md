@@ -405,7 +405,20 @@ Each leaves `pnpm check` green; the structural ones change no behavior.
      folders. Part of this used element clicks, because the pane was hidden.
    - **Known gap:** a chat page that's already open keeps showing a removed machine until it
      reloads.
-6. **The shell**, on machines (folders plan step 6, with `Cancel`).
+6. **The shell**, on machines (folders plan step 6, with `Cancel`). *Done* (`director_machine::shell`):
+   - **Running:** PowerShell 7 (else 5.1) on Windows, `/bin/sh` elsewhere. It gets an
+     allowlisted environment, so a test shows none of the process's own variables reach the
+     command. At most 4 run per machine.
+   - **Stopping:** a Job Object on Windows, a process group elsewhere, killed on timeout, on
+     Stop (`Op::Cancel`, which a `Cancel` arriving before its `Run` also covers), and when the
+     command ends, so nothing it started outlives it.
+   - **Policy and crashes:** the shell asks by default (`tools::default_policy`, so a chosen
+     "allow" is stored), and counts as a write, so a crash or a lost answer is "outcome
+     unknown".
+   - **Checked end to end** (scratchpad `e2e-shell.mjs`, free) on a real `director-machine`.
+     The command ran in the folder there without the machine's API key, and Stop killed it and
+     its child in about 0.1 s.
+   - **Untested here:** the Unix process group and `/bin/sh`.
 7. **Tenancy schema and backfill**, every query scoped. No UI change for a single account.
 8. **Orgs, teams, invites:** routes and a Settings section; the team on chats; team keys; spend
    per team.

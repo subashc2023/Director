@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::file_tools::FileTool;
 use crate::folders::{self, FolderListing, Roots};
+use crate::shell::{self, ShellCall, Shells};
 use crate::{Outcome, fs_scope};
 
 /// `POST /api/machines/join`: a machine joins its owner's account with a code from the web app's
@@ -61,18 +62,23 @@ pub enum Op {
     ListFolder { path: Option<String> },
     /// Before a chat's folders are stored: each as the OS resolves it, or why they can't be.
     CheckFolders { folders: Vec<String> },
-    /// A file tool call as the model wrote it, in the chat's `folders` (stored resolved). It
-    /// answers `NeedsApproval` instead of running unless the user `approved` it, when `ask` (the
-    /// tool's policy on the server is ask) or when its path is protected (a name that usually
-    /// holds secrets, or inside `.git`). The path is checked first, so a call that can't run is
-    /// refused without asking anyone.
+    /// A file tool or `shell` call as the model wrote it, in the chat's `folders` (stored
+    /// resolved). It answers `NeedsApproval` instead of running unless the user `approved` it,
+    /// when `ask` (the tool's policy on the server is ask) or when its path (a shell's `cwd`) is
+    /// protected (a name that usually holds secrets, or inside `.git`). The path is checked
+    /// first, so a call that can't run is refused without asking anyone. `call_id` is the tool
+    /// call's, which `Cancel` names.
     Run {
+        call_id: String,
         folders: Vec<String>,
         tool: String,
         arguments: String,
         ask: bool,
         approved: bool,
     },
+    /// Stop: kills the shell running for this tool call, with everything it started. Its `Run`
+    /// then answers that it was stopped.
+    Cancel { call_id: String },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -89,10 +95,12 @@ pub enum Answer {
     /// To `Run`: nothing ran, and why (a message for the model): the call isn't one this machine
     /// can parse, or its path isn't allowed.
     Refused(String),
+    /// To `Cancel`: whether a shell was running for that call (it is stopping now).
+    Cancelled(bool),
 }
 
 /// What a machine serves from.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Shared {
     /// The serving program's own directory (the server's data directory, or the machine's
     /// config directory), resolved: no chat folder holds it or is inside it, and no tool
@@ -100,6 +108,36 @@ pub struct Shared {
     pub data_dir: PathBuf,
     /// The folders chats may choose and work in.
     pub roots: Roots,
+    /// The shells running here, for `Cancel`.
+    pub shells: Shells,
+}
+
+impl Shared {
+    pub fn new(data_dir: PathBuf, roots: Roots) -> Self {
+        Self {
+            data_dir,
+            roots,
+            shells: Shells::default(),
+        }
+    }
+}
+
+/// A `Run`'s call, parsed.
+enum Call {
+    File(FileTool),
+    Shell(ShellCall),
+}
+
+/// `tool` called with `arguments`, parsed by the same code the server parsed it with. The error
+/// is a message for the model.
+fn parse_call(tool: &str, arguments: &str) -> Result<Call, String> {
+    if let Some(file) = FileTool::parse(tool, arguments)? {
+        return Ok(Call::File(file));
+    }
+    match ShellCall::parse(tool, arguments)? {
+        Some(shell) => Ok(Call::Shell(shell)),
+        None => Err("this machine doesn't have that tool; update director-machine".to_owned()),
+    }
 }
 
 /// Answers `op` from `shared`. A `Run`'s folders, which the server sends with every call, must
@@ -115,19 +153,15 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
             Answer::Checked(folders::check(&folders, data_dir, &shared.roots))
         }
         Op::Run {
+            call_id,
             folders,
             tool,
             arguments,
             ask,
             approved,
         } => {
-            let file = match FileTool::parse(&tool, &arguments) {
-                Ok(Some(file)) => file,
-                Ok(None) => {
-                    return Answer::Refused(
-                        "this machine doesn't have that tool; update director-machine".to_owned(),
-                    );
-                }
+            let call = match parse_call(&tool, &arguments) {
+                Ok(call) => call,
                 Err(why) => return Answer::Refused(why),
             };
             if let Some(folder) = folders
@@ -136,20 +170,29 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
             {
                 return Answer::Refused(folders::not_shared(folder));
             }
-            let resolved = if file.writes() {
-                fs_scope::resolve_for_writing(&folders, data_dir, file.path())
-            } else {
-                fs_scope::resolve(&folders, data_dir, file.path())
+            let resolved = match &call {
+                Call::File(file) if file.writes() => {
+                    fs_scope::resolve_for_writing(&folders, data_dir, file.path())
+                }
+                Call::File(file) => fs_scope::resolve(&folders, data_dir, file.path()),
+                Call::Shell(shell) => fs_scope::resolve(&folders, data_dir, &shell.cwd),
             };
             let scoped = match resolved {
                 Ok(scoped) => scoped,
                 Err(why) => return Answer::Refused(why),
             };
+            if matches!(call, Call::Shell(_)) && !scoped.path().is_dir() {
+                return Answer::Refused(format!("{} is not a folder", scoped.path().display()));
+            }
             if (ask || scoped.is_protected()) && !approved {
                 return Answer::NeedsApproval;
             }
-            Answer::Ran(file.run(&scoped, data_dir))
+            Answer::Ran(match call {
+                Call::File(file) => file.run(&scoped, data_dir),
+                Call::Shell(shell) => shell::run(&shell, scoped.path(), &shared.shells, &call_id),
+            })
         }
+        Op::Cancel { call_id } => Answer::Cancelled(shared.shells.cancel(&call_id)),
     }
 }
 
@@ -166,15 +209,16 @@ mod tests {
         fs::create_dir_all(root.path().join("ws")).unwrap();
         fs::create_dir_all(root.path().join("data")).unwrap();
         let ws = dunce::canonicalize(root.path().join("ws")).unwrap();
-        let data = Shared {
-            data_dir: dunce::canonicalize(root.path().join("data")).unwrap(),
-            roots: Roots::All,
-        };
+        let data = Shared::new(
+            dunce::canonicalize(root.path().join("data")).unwrap(),
+            Roots::All,
+        );
         (root, ws, data)
     }
 
     fn write(ws: &Path, path: &str, ask: bool, approved: bool) -> Op {
         Op::Run {
+            call_id: "c1".to_owned(),
             folders: vec![ws.to_str().unwrap().to_owned()],
             tool: "write_file".to_owned(),
             arguments: serde_json::json!({ "path": path, "content": "x" }).to_string(),
@@ -256,6 +300,7 @@ mod tests {
         let request = Request {
             id: 7,
             op: Op::Run {
+                call_id: "c1".to_owned(),
                 folders: vec!["/w".to_owned()],
                 tool: "read_file".to_owned(),
                 arguments: r#"{"path":"a"}"#.to_owned(),
@@ -265,13 +310,17 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_value(&request).unwrap(),
-            serde_json::json!({ "id": 7, "op": "run", "folders": ["/w"], "tool": "read_file",
-                                "arguments": "{\"path\":\"a\"}", "ask": false, "approved": true })
+            serde_json::json!({ "id": 7, "op": "run", "call_id": "c1", "folders": ["/w"],
+                                "tool": "read_file", "arguments": "{\"path\":\"a\"}",
+                                "ask": false, "approved": true })
         );
         for op in [
             Op::ListFolder { path: None },
             Op::CheckFolders {
                 folders: vec!["/w".to_owned()],
+            },
+            Op::Cancel {
+                call_id: "c1".to_owned(),
             },
             request.op,
         ] {
@@ -304,6 +353,7 @@ mod tests {
             reply.answer,
             Answer::NeedsApproval,
             Answer::Refused("no".to_owned()),
+            Answer::Cancelled(true),
         ] {
             let json = serde_json::to_string(&Reply { id: 1, answer }).unwrap();
             let back: Reply = serde_json::from_str(&json).unwrap();

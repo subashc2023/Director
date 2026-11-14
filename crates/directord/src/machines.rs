@@ -32,6 +32,8 @@ const POLL_WAIT: Duration = Duration::from_secs(25);
 pub const FOLDER_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a chat waits for a machine to run a file tool.
 pub const TOOL_TIMEOUT: Duration = Duration::from_secs(60);
+/// A shell's machine has the command's own timeout plus this to answer.
+pub const SHELL_MARGIN: Duration = Duration::from_secs(10);
 /// Longest machine name, in characters.
 const MAX_NAME_CHARS: usize = 100;
 /// Longest OS name a machine reports, in characters.
@@ -95,10 +97,7 @@ impl Machines {
         Self {
             db,
             relay: Relay::default(),
-            this_computer: Arc::new(Shared {
-                data_dir: data_dir.to_path_buf(),
-                roots: Roots::All,
-            }),
+            this_computer: Arc::new(Shared::new(data_dir.to_path_buf(), Roots::All)),
         }
     }
 

@@ -464,7 +464,8 @@ Each leaves `pnpm check` green; the structural step is separate.
    paid calls): a reply's write, search, edit and read ran in a picked folder, and a write to
    `.git/hooks` waited for Allow, then ran.
 6. **Daemon:** `shell` (policy ask by default): scrubbed environment, timeout, tree kill on Stop
-   and timeout, the concurrency cap.
+   and timeout, the concurrency cap. **Done**, on machines (see `organizations-and-machines.md`,
+   step 6): the cap is per machine, and the command ending kills what it started as well.
 7. **Daemon:** `sentinel.rs`: rules, the stage-2 and stage-3 clients (in `openrouter.rs`, the one
    module for OpenRouter), `tool_reviews` (migration 19), the flow, the circuit breaker. `shell`
    then defaults to allow, under review.

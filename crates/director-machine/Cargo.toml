@@ -26,8 +26,19 @@ ts-rs = "12.0.1"
 
 [target.'cfg(windows)'.dependencies]
 # `MoveFileExW` with `MOVEFILE_WRITE_THROUGH`, the durable rename `write_file` and `edit_file`
-# replace a file with. Already in the build, at this version.
-windows-sys = { version = "=0.61.2", features = ["Win32_Storage_FileSystem"] }
+# replace a file with; and the Job Object the `shell` tool's process tree is killed through.
+# Already in the build, at this version.
+windows-sys = { version = "=0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
+[target.'cfg(unix)'.dependencies]
+# `kill` on the `shell` tool's process group. Already in the build, at this version.
+libc = "=0.2.191"
 
 [dev-dependencies]
 tempfile = "3"

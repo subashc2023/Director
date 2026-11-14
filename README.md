@@ -117,6 +117,12 @@ A chat's folders can be on the daemon's own disk ("This computer") or on another
 running `director-machine`. That program connects out to the daemon, so the computer needs no
 open port, and it serves only the folders shared on it.
 
+The chat's file tools and its `shell` run on that computer.
+
+- **Asking:** the shell asks before each command unless the chat's tool settings allow it.
+- **Environment:** a command gets only an allowlisted environment, so the computer's API keys don't reach it.
+- **Stopping:** Stop, its timeout or the command ending kills it with everything it started.
+
 ```bash
 cargo build --release -p director-machine
 ```

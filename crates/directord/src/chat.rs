@@ -1285,7 +1285,7 @@ async fn answer_pending(
         } else {
             let is_approved = approved == Some(call.id.as_str());
             if let CallStep::Waiting =
-                run_tool(db, env, session, &settings, call, is_approved).await?
+                run_tool(db, env, session, &settings, call, is_approved, stop).await?
             {
                 let call_id = call.id.clone();
                 db.call(move |conn| sessions::set_awaiting(conn, session, &call_id))
@@ -1316,9 +1316,11 @@ enum CallStep {
 /// nothing, so they run first and their result is stored after. A file tool that writes can't
 /// share a transaction with the disk, so the session marks it running before asking the machine
 /// (`running_call_id`) and clears the mark with its result, or when the machine asks for
-/// approval: a crash in between leaves "outcome unknown" (`chat_store::repair`). A tool that runs
-/// is timed around its run alone (a file tool: the machine's answer): not the wait for approval,
-/// for the database connection, or for storing the result.
+/// approval: a crash in between leaves "outcome unknown" (`chat_store::repair`). `shell` counts
+/// as writing, and is the one call `stop` cuts: the machine kills it (`Op::Cancel`) and answers
+/// that it was stopped. A tool that runs is timed around its run alone (a machine's tool: the
+/// machine's answer): not the wait for approval, for the database connection, or for storing the
+/// result.
 async fn run_tool(
     db: &Db,
     env: &ToolEnv,
@@ -1326,6 +1328,7 @@ async fn run_tool(
     settings: &sessions::Settings,
     call: &ToolCall,
     approved: bool,
+    stop: &watch::Receiver<bool>,
 ) -> rusqlite::Result<CallStep> {
     let Some(toolset) = tools::toolset_of(&call.name) else {
         let outcome = Outcome::error(tools::unknown_tool(&call.name));
@@ -1355,78 +1358,28 @@ async fn run_tool(
             return Ok(CallStep::Answered);
         }
     };
-    // A file tool asks once the machine has checked its path (`Op::Run`).
-    if policy == Policy::Ask && !approved && !matches!(tool, Tool::File(_)) {
+    // A file tool or the shell asks once the machine has checked its path (`Op::Run`).
+    if policy == Policy::Ask && !approved && !matches!(tool, Tool::File(_) | Tool::Shell(_)) {
         return Ok(CallStep::Waiting);
     }
-    match tool {
-        Tool::File(file) => {
-            let writes = file.writes();
-            if writes {
-                let call_id = call.id.clone();
-                db.call(move |conn| sessions::set_running(conn, session, Some(&call_id)))
-                    .await?;
-            }
-            let op = Op::Run {
-                folders: settings.folders.clone(),
-                tool: call.name.clone(),
-                arguments: call.arguments.clone(),
-                ask: policy == Policy::Ask,
-                approved,
-            };
-            let machine = settings.machine.as_ref();
-            let started = Instant::now();
-            let answer = env
-                .machines
-                .ask(
-                    machine.map(|machine| machine.id),
-                    op,
-                    machines::TOOL_TIMEOUT,
-                )
-                .await;
-            let ran_for = started.elapsed();
-            let (outcome, ran_for) = match answer {
-                Ok(Answer::Ran(outcome)) => (outcome, Some(ran_for)),
-                Ok(Answer::Refused(why)) => (Outcome::error(why), None),
-                Ok(Answer::NeedsApproval) => {
-                    if writes {
-                        db.call(move |conn| sessions::set_running(conn, session, None))
-                            .await?;
-                    }
-                    return Ok(CallStep::Waiting);
-                }
-                Ok(Answer::Folders(_) | Answer::Checked(_)) => (
-                    Outcome::error("the machine's answer isn't a tool's result"),
-                    None,
-                ),
-                Err(err) => {
-                    let name = machine.map_or("this computer", |machine| &machine.name);
-                    let why = machines::unanswered_tool(name, &err, writes);
-                    (Outcome::error(why), None)
-                }
-            };
-            let call = call.clone();
-            db.call(move |conn| {
-                let tx = conn.transaction()?;
-                chat_store::insert_tool_result(&tx, session, &call, &outcome, ran_for)?;
-                if writes {
-                    sessions::set_running(&tx, session, None)?;
-                }
-                tx.commit()
-            })
-            .await?;
-        }
+    // What a machine tool needs: whether it may change the disk (a shell may change anything),
+    // how long its machine has to answer, and whether Stop cuts it.
+    let (writes, timeout, stoppable) = match tool {
+        Tool::File(file) => (file.writes(), machines::TOOL_TIMEOUT, false),
+        Tool::Shell(shell) => (true, shell.timeout + machines::SHELL_MARGIN, true),
         Tool::GetBudget => {
             let started = Instant::now();
             let outcome = tools::get_budget(&env.openrouter).await;
             let ran_for = started.elapsed();
             store_result(db, session, call, outcome, Some(ran_for)).await?;
+            return Ok(CallStep::Answered);
         }
         Tool::Calculate { expression } => {
             let started = Instant::now();
             let outcome = tools::calculate(&expression);
             let ran_for = started.elapsed();
             store_result(db, session, call, outcome, Some(ran_for)).await?;
+            return Ok(CallStep::Answered);
         }
         Tool::Db(tool) => {
             let call = call.clone();
@@ -1439,8 +1392,77 @@ async fn run_tool(
                 tx.commit()
             })
             .await?;
+            return Ok(CallStep::Answered);
         }
+    };
+    if writes {
+        let call_id = call.id.clone();
+        db.call(move |conn| sessions::set_running(conn, session, Some(&call_id)))
+            .await?;
     }
+    let op = Op::Run {
+        call_id: call.id.clone(),
+        folders: settings.folders.clone(),
+        tool: call.name.clone(),
+        arguments: call.arguments.clone(),
+        ask: policy == Policy::Ask,
+        approved,
+    };
+    let machine_id = settings.machine.as_ref().map(|machine| machine.id);
+    let started = Instant::now();
+    let asked = env.machines.ask(machine_id, op, timeout);
+    tokio::pin!(asked);
+    let answer = if stoppable {
+        let mut stopping = stop.clone();
+        // False when the sender is gone without a stop: then only the answer ends the wait.
+        let stopped = async move { stopping.wait_for(|stop| *stop).await.is_ok() };
+        tokio::select! {
+            answer = &mut asked => answer,
+            true = stopped => {
+                // The machine kills the command; its `Run` then answers that it was stopped. A
+                // lost Cancel leaves the command to its own timeout.
+                let cancel = Op::Cancel { call_id: call.id.clone() };
+                let _ = env.machines.ask(machine_id, cancel, machines::FOLDER_TIMEOUT).await;
+                asked.await
+            }
+        }
+    } else {
+        asked.await
+    };
+    let ran_for = started.elapsed();
+    let (outcome, ran_for) = match answer {
+        Ok(Answer::Ran(outcome)) => (outcome, Some(ran_for)),
+        Ok(Answer::Refused(why)) => (Outcome::error(why), None),
+        Ok(Answer::NeedsApproval) => {
+            if writes {
+                db.call(move |conn| sessions::set_running(conn, session, None))
+                    .await?;
+            }
+            return Ok(CallStep::Waiting);
+        }
+        Ok(Answer::Folders(_) | Answer::Checked(_) | Answer::Cancelled(_)) => (
+            Outcome::error("the machine's answer isn't a tool's result"),
+            None,
+        ),
+        Err(err) => {
+            let name = settings
+                .machine
+                .as_ref()
+                .map_or("this computer", |machine| &machine.name);
+            let why = machines::unanswered_tool(name, &err, writes);
+            (Outcome::error(why), None)
+        }
+    };
+    let call = call.clone();
+    db.call(move |conn| {
+        let tx = conn.transaction()?;
+        chat_store::insert_tool_result(&tx, session, &call, &outcome, ran_for)?;
+        if writes {
+            sessions::set_running(&tx, session, None)?;
+        }
+        tx.commit()
+    })
+    .await?;
     Ok(CallStep::Answered)
 }
 
@@ -3217,7 +3239,7 @@ mod tests {
         assert_eq!(session["hidden_toolsets"], json!(["usage"]));
         assert_eq!(
             session["tool_policies"],
-            json!({ "calculate": "allow", "create_project": "ask", "get_budget": "allow", "list_dir": "allow", "list_projects": "allow", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow" })
+            json!({ "calculate": "allow", "create_project": "ask", "get_budget": "allow", "list_dir": "allow", "list_projects": "allow", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "ask" })
         );
         assert_eq!(session["awaiting_approval"], Value::Null);
         assert_eq!(session["running"], true);
@@ -3443,32 +3465,32 @@ mod tests {
         };
         assert_eq!(
             patch(json!({})).await,
-            json!({ "calculate": "allow", "create_project": "allow", "get_budget": "allow", "list_dir": "allow", "list_projects": "allow", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow" }),
+            json!({ "calculate": "allow", "create_project": "allow", "get_budget": "allow", "list_dir": "allow", "list_projects": "allow", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "ask" }),
             "every tool shows, allow by default"
         );
         assert_eq!(
             patch(json!({ "tool_policies": { "create_project": "ask" } })).await,
-            json!({ "calculate": "allow", "create_project": "ask", "get_budget": "allow", "list_dir": "allow", "list_projects": "allow", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow" })
+            json!({ "calculate": "allow", "create_project": "ask", "get_budget": "allow", "list_dir": "allow", "list_projects": "allow", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "ask" })
         );
         // The next PATCH names other tools: create_project keeps its policy.
         assert_eq!(
             patch(json!({ "tool_policies": { "get_budget": "deny", "list_projects": "ask" } }))
                 .await,
-            json!({ "calculate": "allow", "create_project": "ask", "get_budget": "deny", "list_dir": "allow", "list_projects": "ask", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow" })
+            json!({ "calculate": "allow", "create_project": "ask", "get_budget": "deny", "list_dir": "allow", "list_projects": "ask", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "ask" })
         );
         // Naming a tool sets it, allow included, and the others stay.
         assert_eq!(
             patch(json!({ "tool_policies": { "create_project": "allow" } })).await,
-            json!({ "calculate": "allow", "create_project": "allow", "get_budget": "deny", "list_dir": "allow", "list_projects": "ask", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow" })
+            json!({ "calculate": "allow", "create_project": "allow", "get_budget": "deny", "list_dir": "allow", "list_projects": "ask", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "ask" })
         );
         // Other fields, and an empty map, leave them be.
         assert_eq!(
             patch(json!({ "model": "a/b", "hidden_toolsets": ["usage"] })).await,
-            json!({ "calculate": "allow", "create_project": "allow", "get_budget": "deny", "list_dir": "allow", "list_projects": "ask", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow" })
+            json!({ "calculate": "allow", "create_project": "allow", "get_budget": "deny", "list_dir": "allow", "list_projects": "ask", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "ask" })
         );
         assert_eq!(
             patch(json!({ "tool_policies": {} })).await,
-            json!({ "calculate": "allow", "create_project": "allow", "get_budget": "deny", "list_dir": "allow", "list_projects": "ask", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow" })
+            json!({ "calculate": "allow", "create_project": "allow", "get_budget": "deny", "list_dir": "allow", "list_projects": "ask", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "ask" })
         );
     }
 
@@ -4256,7 +4278,8 @@ mod tests {
                 ("projects", "Projects"),
                 ("usage", "Usage"),
                 ("calculator", "Calculator"),
-                ("files", "Files")
+                ("files", "Files"),
+                ("shell", "Shell")
             ]
         );
         let needs_folder: Vec<bool> = body
@@ -4265,7 +4288,7 @@ mod tests {
             .iter()
             .map(|s| s["needs_folder"].as_bool().unwrap())
             .collect();
-        assert_eq!(needs_folder, [false, false, false, true]);
+        assert_eq!(needs_folder, [false, false, false, true, true]);
         let tools: Vec<&Value> = body
             .as_array()
             .unwrap()
@@ -4287,7 +4310,8 @@ mod tests {
                 ("read_file", false),
                 ("search", false),
                 ("write_file", true),
-                ("edit_file", true)
+                ("edit_file", true),
+                ("shell", true)
             ]
         );
         assert_eq!(body[0]["tools"].as_array().unwrap().len(), 2);
@@ -4630,7 +4654,8 @@ mod tests {
             "read_file".to_owned(),
             "search".to_owned(),
             "write_file".to_owned(),
-            "edit_file".to_owned()
+            "edit_file".to_owned(),
+            "shell".to_owned()
         ]));
         let got = results(&entries);
         assert_eq!(got.len(), 5, "c1 to c5 answered, c6 waiting: {got:?}");
@@ -4789,6 +4814,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_shell_asks_first_runs_in_the_folder_and_stop_kills_it() {
+        let (hello, long) = if cfg!(windows) {
+            ("Write-Output hello-from-the-shell", "Start-Sleep 60")
+        } else {
+            ("echo hello-from-the-shell", "sleep 60")
+        };
+        let hello = json!({ "command": hello }).to_string();
+        let long = json!({ "command": long }).to_string();
+        let h = harness(vec![
+            calls_reply(&[("s1", "shell", &hello)]),
+            text_reply("said hello"),
+            calls_reply(&[("s2", "shell", &long)]),
+            text_reply("stopped"),
+        ])
+        .await;
+        let ws = h.files.path().join("ws");
+        let folders = json!([dunce::canonicalize(&ws).unwrap()]).to_string();
+        h.db.call(move |conn| {
+            conn.execute(
+                "UPDATE chat_sessions SET folders = ?1 WHERE id = ?2",
+                rusqlite::params![folders, SESSION],
+            )
+        })
+        .await
+        .unwrap();
+
+        // The shell asks by default; allowed, it runs in the chat's folder.
+        let got = results(&h.say("say hello").await);
+        assert!(got.is_empty(), "{got:?}");
+        assert_eq!(awaiting(&h).await.as_deref(), Some("s1"));
+        decide_call(&h, "s1", true).await;
+        let got = results(&h.transcript().await);
+        assert!(
+            !got[0].2
+                && got[0].1.contains("exited with code 0")
+                && got[0].1.contains("hello-from-the-shell"),
+            "{:?}",
+            got[0]
+        );
+
+        // Set to allow, a long command runs until Stop kills it, well before its timeout.
+        patch_tools(
+            &h,
+            SESSION,
+            json!({ "tool_policies": { "shell": "allow" } }),
+        )
+        .await;
+        h.chat
+            .send(h.user, SESSION, "wait".into(), None)
+            .await
+            .unwrap();
+        while running(&h).await.as_deref() != Some("s2") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let stopped_at = Instant::now();
+        h.chat.stop(h.user, SESSION).await.unwrap();
+        h.chat.wait_for_turn(SESSION).await;
+        assert!(stopped_at.elapsed() < Duration::from_secs(20));
+        let got = results(&h.transcript().await);
+        let (id, output, failed) = &got[1];
+        assert_eq!(id, "s2");
+        assert!(
+            *failed
+                && (output.starts_with("stopped by the user")
+                    || output == "not run: stopped by the user before it started"),
+            "{output}"
+        );
+        assert_eq!(running(&h).await, None);
+    }
+
+    #[tokio::test]
     async fn a_chat_on_a_machine_works_in_its_folders_there_and_says_when_it_is_offline() {
         let h = harness(vec![
             calls_reply(&[
@@ -4828,12 +4924,10 @@ mod tests {
             .unwrap();
         let machines = Arc::clone(&h.chat.env.machines);
         // It shares `remote/` only.
-        let shared = director_machine::protocol::Shared {
-            data_dir: dunce::canonicalize(remote.join("data")).unwrap(),
-            roots: director_machine::folders::Roots::Under(vec![
-                dunce::canonicalize(&remote).unwrap(),
-            ]),
-        };
+        let shared = director_machine::protocol::Shared::new(
+            dunce::canonicalize(remote.join("data")).unwrap(),
+            director_machine::folders::Roots::Under(vec![dunce::canonicalize(&remote).unwrap()]),
+        );
         let laptop_task = tokio::spawn({
             let machines = Arc::clone(&machines);
             async move { machines.serve_in_process(laptop, shared).await }

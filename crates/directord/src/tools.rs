@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 
 use director_machine::Outcome;
 use director_machine::file_tools::{self, FileTool};
+use director_machine::shell::{self, ShellCall};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -36,6 +37,9 @@ pub enum Tool {
     /// Works on a file or directory in the session's folders, on the machine that holds them
     /// (`director_machine::protocol::serve`).
     File(FileTool),
+    /// Runs a command in one of the session's folders, on the machine that holds them. Stop
+    /// stops it (`Op::Cancel`).
+    Shell(ShellCall),
 }
 
 #[derive(Debug, PartialEq)]
@@ -109,15 +113,31 @@ const TOOLSETS: &[Toolset] = &[
         tools: &["list_dir", "read_file", "search", "write_file", "edit_file"],
         needs_folder: true,
     },
+    Toolset {
+        id: "shell",
+        label: "Shell",
+        tools: &["shell"],
+        needs_folder: true,
+    },
 ];
 
+/// A tool's policy until a session sets another: allow, except `shell`, which asks until the
+/// sentinel reviews its commands (plans/workspaces-and-tools.md, step 7).
+pub fn default_policy(tool: &str) -> Policy {
+    if tool == "shell" {
+        Policy::Ask
+    } else {
+        Policy::Allow
+    }
+}
+
 /// A session's tool settings as stored: toolsets hidden from the model, and the policy of each
-/// tool that isn't allowed.
+/// tool that isn't its default.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ToolSettings {
     /// Known toolset ids, sorted, unique.
     pub hidden_toolsets: Vec<String>,
-    /// Only tools whose policy isn't `Allow`; a tool that isn't here is allowed.
+    /// Only tools whose policy isn't their `default_policy`; a tool that isn't here has that.
     pub tool_policies: BTreeMap<String, Policy>,
 }
 
@@ -127,10 +147,13 @@ impl ToolSettings {
     }
 
     pub fn policy(&self, tool: &str) -> Policy {
-        self.tool_policies.get(tool).copied().unwrap_or_default()
+        self.tool_policies
+            .get(tool)
+            .copied()
+            .unwrap_or_else(|| default_policy(tool))
     }
 
-    /// The policy of every known tool, unset ones as `Allow`.
+    /// The policy of every known tool, unset ones as their default.
     pub fn all_policies(&self) -> BTreeMap<String, Policy> {
         specs()
             .iter()
@@ -292,11 +315,36 @@ pub fn specs() -> Vec<ToolSpec> {
                 "additionalProperties": false,
             }),
         },
+        ToolSpec {
+            name: "shell",
+            description: "Run a command in a shell in one of the chat's folders: PowerShell on Windows machines, /bin/sh on Linux and macOS (the result names which). Returns its exit code and output, the start and end of each stream when long. It gets a minimal environment, no input, and is killed with everything it started when it ends, times out or the user stops it, so nothing keeps running in the background. Prefer the file tools for reading and editing files.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "description": "The command line, in that shell's syntax."
+                    },
+                    "cwd": {
+                        "type": "string",
+                        "description": "Where it runs: a directory in the chat's folders, absolute or relative to the first. Default: the first folder."
+                    },
+                    "timeout_seconds": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": shell::MAX_TIMEOUT_SECS,
+                        "description": "Kill it after this many seconds, 1 to 600. Default 120."
+                    }
+                },
+                "required": ["command"],
+                "additionalProperties": false,
+            }),
+        },
     ]
 }
 
 /// The tools that change state when they run. Every other tool only reads.
-const WRITING_TOOLS: [&str; 3] = ["create_project", "write_file", "edit_file"];
+const WRITING_TOOLS: [&str; 4] = ["create_project", "write_file", "edit_file", "shell"];
 
 /// What a client shows about a tool, in the order the model is offered them.
 #[derive(Debug, Serialize, TS)]
@@ -445,10 +493,15 @@ impl Tool {
                     expression: args.expression,
                 })
             }
-            _ => match FileTool::parse(name, arguments)? {
-                Some(file) => Ok(Tool::File(file)),
-                None => Err(unknown_tool(name)),
-            },
+            _ => {
+                if let Some(file) = FileTool::parse(name, arguments)? {
+                    return Ok(Tool::File(file));
+                }
+                match ShellCall::parse(name, arguments)? {
+                    Some(shell) => Ok(Tool::Shell(shell)),
+                    None => Err(unknown_tool(name)),
+                }
+            }
         }
     }
 }
@@ -953,13 +1006,16 @@ mod tests {
                 "read_file",
                 "search",
                 "write_file",
-                "edit_file"
+                "edit_file",
+                "shell"
             ]
         );
         let writes: Vec<bool> = infos.iter().map(|i| i.writes).collect();
         assert_eq!(
             writes,
-            [false, true, false, false, false, false, false, true, true]
+            [
+                false, true, false, false, false, false, false, true, true, true
+            ]
         );
         assert!(infos.iter().all(|i| !i.description.is_empty()));
         // The model sees the output's shape; descriptions don't spend tokens restating the format.
@@ -1007,9 +1063,20 @@ mod tests {
         assert!(offered(&all, false).is_empty());
         assert_eq!(
             offered(&all, true),
-            ["list_dir", "read_file", "search", "write_file", "edit_file"]
+            [
+                "list_dir",
+                "read_file",
+                "search",
+                "write_file",
+                "edit_file",
+                "shell"
+            ]
         );
-        assert!(offered(&["projects", "usage", "calculator", "files"], true).is_empty());
+        assert_eq!(
+            offered(&["projects", "usage", "calculator", "files"], true),
+            ["shell"]
+        );
+        assert!(offered(&["projects", "usage", "calculator", "files", "shell"], true).is_empty());
         assert!(needs_folder("files") && !needs_folder("projects"));
     }
 
@@ -1068,6 +1135,8 @@ mod tests {
         };
         assert_eq!(settings.policy("get_budget"), Policy::Deny);
         assert_eq!(settings.policy("list_projects"), Policy::Allow);
+        // The shell asks until a session says otherwise; set to allow, it allows.
+        assert_eq!(settings.policy("shell"), Policy::Ask);
         assert_eq!(
             settings.all_policies(),
             BTreeMap::from([
@@ -1080,8 +1149,14 @@ mod tests {
                 ("search".to_owned(), Policy::Allow),
                 ("write_file".to_owned(), Policy::Allow),
                 ("edit_file".to_owned(), Policy::Allow),
+                ("shell".to_owned(), Policy::Ask),
             ])
         );
+        let allowed = ToolSettings {
+            hidden_toolsets: vec![],
+            tool_policies: BTreeMap::from([("shell".to_owned(), Policy::Allow)]),
+        };
+        assert_eq!(allowed.policy("shell"), Policy::Allow);
     }
 
     #[test]
@@ -1095,6 +1170,7 @@ mod tests {
                 "search" => r#"{"pattern":"x"}"#,
                 "write_file" => r#"{"path":"a","content":""}"#,
                 "edit_file" => r#"{"path":"a","old_text":"x","new_text":"y"}"#,
+                "shell" => r#"{"command":"git status"}"#,
                 _ => "{}",
             };
             assert!(Tool::parse(spec.name, args).is_ok(), "{}", spec.name);
