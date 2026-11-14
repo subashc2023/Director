@@ -6,7 +6,7 @@ import type { VisibilityRule } from "./bindings/VisibilityRule";
 import { EstimateInfo } from "./estimate-info";
 import { isShown, setScope, tri, type Scope, type Tri } from "./model-visibility";
 import { formatPrice } from "./usage";
-import { providerReady, useLoad, useWorkspace } from "./workspace";
+import { providerReady, useLoad, useShell } from "./shell-state";
 
 /**
  * The Models tab: which models the model picker lists, as a tree of checkboxes per provider
@@ -14,7 +14,7 @@ import { providerReady, useLoad, useWorkspace } from "./workspace";
  * below it and unticking hides it; the rules are the account's, saved on each change.
  */
 export function ModelSettings() {
-  const { providers, reloadProviders, setSettings, visibility } = useWorkspace();
+  const { providers, reloadProviders, setSettings, visibility } = useShell();
   if (providers.status === "loading") return <p className="muted">Loading…</p>;
   if (providers.status === "error") {
     return (

@@ -15,7 +15,7 @@ import {
   togglePin,
 } from "./model-picker";
 import { pickable } from "./model-visibility";
-import { providerReady, useWorkspace, type ChatView } from "./workspace";
+import { providerReady, useShell, type ChatView } from "./shell-state";
 
 /**
  * Room the list and a side menu need side by side, right of the button, in pixels: .menu-panel's
@@ -35,7 +35,7 @@ type Side = "thinking" | "more";
  * pin button; a row that opens a side menu says so with `aria-expanded`.
  */
 export function ModelMenu({ view }: { view: ChatView }) {
-  const { providers, modelLists, pins, visibility, setSettings } = useWorkspace();
+  const { providers, modelLists, pins, visibility, setSettings } = useShell();
   const id = useId();
   const button = useRef<HTMLButtonElement>(null);
   const menu = useRef<HTMLDivElement>(null);

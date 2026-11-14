@@ -17,7 +17,7 @@ import {
 import { RightCorner, RightSidebar } from "../right-sidebar";
 import { SettingsDialog } from "../settings-dialog";
 import { formatDateTime } from "../usage";
-import { useWorkspace, WorkspaceProvider } from "../workspace";
+import { useShell, ShellProvider } from "../shell-state";
 import type { Route } from "./+types/shell";
 
 /** What a route says about itself to the shell, through `export const handle`. */
@@ -60,9 +60,9 @@ export function shouldRevalidate() {
 
 export default function Shell({ loaderData }: Route.ComponentProps) {
   return (
-    <WorkspaceProvider>
+    <ShellProvider>
       <Grid user={loaderData.user} projects={loaderData.projects} />
-    </WorkspaceProvider>
+    </ShellProvider>
   );
 }
 
@@ -73,13 +73,13 @@ export default function Shell({ loaderData }: Route.ComponentProps) {
  */
 function Grid({ user, projects }: Pick<Route.ComponentProps["loaderData"], "user" | "projects">) {
   const { leftOpen, rightOpen } = usePrefs();
-  const { view, setBottomSlot, settings, setSettings } = useWorkspace();
+  const { view, setBottomSlot, settings, setSettings } = useShell();
   const matches = useMatches();
   const handle = pageHandle(matches.at(-1)?.handle);
   const title = view?.session?.title ?? handle.title ?? "Director";
 
   return (
-    <div className="workspace" data-left={leftOpen ? "open" : "closed"} data-right={rightOpen ? "open" : "closed"}>
+    <div className="shell" data-left={leftOpen ? "open" : "closed"} data-right={rightOpen ? "open" : "closed"}>
       <div className="corner tl">
         <Link to="/" className="logo" aria-label="Director">
           <span className="logo-d" aria-hidden="true">
@@ -155,8 +155,8 @@ function SidebarEdge({ side }: { side: Side }) {
   const store = (rem: number) => setPrefs(side === "left" ? { leftWidth: rem } : { rightWidth: rem });
 
   function onPointerDown(event: PointerEvent<HTMLDivElement>) {
-    const workspace = event.currentTarget.closest<HTMLElement>(".workspace");
-    if (event.button !== 0 || workspace === null) return;
+    const shell = event.currentTarget.closest<HTMLElement>(".shell");
+    if (event.button !== 0 || shell === null) return;
     event.preventDefault();
     const edge = event.currentTarget;
     edge.setPointerCapture(event.pointerId);
@@ -164,7 +164,7 @@ function SidebarEdge({ side }: { side: Side }) {
     const start = shownWidth(side);
     const remPx = Number.parseFloat(getComputedStyle(document.documentElement).fontSize);
     let rem = width;
-    workspace.dataset.resizing = "";
+    shell.dataset.resizing = "";
     const move = (e: globalThis.PointerEvent) => {
       const dx = side === "left" ? e.clientX - startX : startX - e.clientX;
       rem = clampSidebarWidth(side, start + dx / remPx);
@@ -174,7 +174,7 @@ function SidebarEdge({ side }: { side: Side }) {
       edge.removeEventListener("pointermove", move);
       edge.removeEventListener("pointerup", end);
       edge.removeEventListener("pointercancel", end);
-      delete workspace.dataset.resizing;
+      delete shell.dataset.resizing;
       store(rem);
     };
     edge.addEventListener("pointermove", move);

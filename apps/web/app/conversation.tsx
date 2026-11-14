@@ -24,7 +24,7 @@ import type { ShowBranch } from "./bindings/ShowBranch";
 import { Composer } from "./composer";
 import { formatDuration } from "./format";
 import { errorText } from "./load";
-import { useWorkspace, type ChatView, type ConfigPatch, type ToolPolicies } from "./workspace";
+import { useShell, type ChatView, type ConfigPatch, type ToolPolicies } from "./shell-state";
 
 /** How often a running turn is polled for new entries. */
 const POLL_MS = 1000;
@@ -80,7 +80,7 @@ function groupTurns(entries: ChatEntry[]): Turn[] {
  */
 export function Conversation({ initial }: { initial: SessionState | null }) {
   const navigate = useNavigate();
-  const { setView, refreshSessions, defaults, models } = useWorkspace();
+  const { setView, refreshSessions, defaults, models } = useShell();
   const [session, setSession] = useState<Session | null>(initial?.session ?? null);
   const [entries, setEntries] = useState(initial?.entries ?? []);
   const [running, setRunning] = useState(initial?.session.running ?? false);

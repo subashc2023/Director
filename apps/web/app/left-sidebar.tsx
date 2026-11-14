@@ -18,7 +18,7 @@ import { timeAgo } from "./format";
 import type { Settled } from "./load";
 import { errorText } from "./load";
 import { isNarrow, setPrefs, usePrefs } from "./prefs";
-import { useWorkspace } from "./workspace";
+import { useShell } from "./shell-state";
 
 type LeftTab = "chat" | "usage" | "projects";
 
@@ -86,7 +86,7 @@ export function LeftSidebar({ projects }: { projects: Settled<Project[]> }) {
 }
 
 function ChatList() {
-  const { sessions, refreshSessions } = useWorkspace();
+  const { sessions, refreshSessions } = useShell();
   return (
     <>
       <Link to="/chat" className="button new-chat">

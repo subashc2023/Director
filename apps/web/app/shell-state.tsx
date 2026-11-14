@@ -248,7 +248,7 @@ export function policyOf(policies: ToolPolicies, tool: string): Policy {
   return policies[tool] ?? "allow";
 }
 
-interface Workspace {
+interface ShellState {
   view: ChatView | null;
   /** Called by the chat page when it mounts (with its view), changes it, and unmounts (null). */
   setView: (view: ChatView | null) => void;
@@ -280,16 +280,16 @@ interface Workspace {
   setBottomSlot: (element: HTMLElement | null) => void;
 }
 
-const WorkspaceContext = createContext<Workspace | null>(null);
+const ShellContext = createContext<ShellState | null>(null);
 
-export function useWorkspace(): Workspace {
-  const workspace = useContext(WorkspaceContext);
-  if (workspace === null) throw new Error("useWorkspace outside <WorkspaceProvider>");
-  return workspace;
+export function useShell(): ShellState {
+  const shell = useContext(ShellContext);
+  if (shell === null) throw new Error("useShell outside <ShellProvider>");
+  return shell;
 }
 
 /** What the signed-in shell shares: the chat list, the catalogs, and the open chat's state. */
-export function WorkspaceProvider({ children }: { children: ReactNode }) {
+export function ShellProvider({ children }: { children: ReactNode }) {
   const prefs = usePrefs();
   const [view, setView] = useState<ChatView | null>(null);
   const [bottomSlot, setBottomSlot] = useState<HTMLElement | null>(null);
@@ -318,7 +318,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     `${view?.running ?? false}:${view?.lastEntryId ?? 0}:${view?.session?.updated_at ?? ""}:${watching}`,
   );
 
-  const value = useMemo<Workspace>(
+  const value = useMemo<ShellState>(
     () => ({
       view,
       setView,
@@ -359,5 +359,5 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       bottomSlot,
     ],
   );
-  return <WorkspaceContext value={value}>{children}</WorkspaceContext>;
+  return <ShellContext value={value}>{children}</ShellContext>;
 }

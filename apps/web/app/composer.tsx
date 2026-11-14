@@ -1,7 +1,7 @@
 import { ArrowUp, Square } from "lucide-react";
 import { createPortal } from "react-dom";
 import { ModelMenu } from "./model-menu";
-import { useWorkspace, type ChatView } from "./workspace";
+import { useShell, type ChatView } from "./shell-state";
 
 const FORM_ID = "composer-form";
 const KEYS_ID = "composer-keys";
@@ -32,7 +32,7 @@ export function Composer({
   stopping: boolean;
   error: string | null;
 }) {
-  const { bottomSlot } = useWorkspace();
+  const { bottomSlot } = useShell();
   const line = (
     <ConfigLine
       view={view}

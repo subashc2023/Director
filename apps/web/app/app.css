@@ -267,9 +267,9 @@ label:has(> input:is(:not([type]), [type="text"], [type="email"], [type="passwor
   font-size: 1.25rem;
 }
 
-/* The workspace: four rem bars on all four sides, and a corner square where two meet. */
+/* The shell: four rem bars on all four sides, and a corner square where two meet. */
 
-.workspace {
+.shell {
   --left-w: var(--bar);
   --right-w: var(--bar);
   display: grid;
@@ -287,16 +287,16 @@ label:has(> input:is(:not([type]), [type="text"], [type="email"], [type="passwor
  * An expanded sidebar is as wide as its dragged edge left it (prefs.ts), but never more than a
  * share of the window, so on a small window both open still leave the page a quarter of it.
  */
-.workspace[data-left="open"] {
+.shell[data-left="open"] {
   --left-w: min(var(--left-open-w), 33vw);
 }
 
-.workspace[data-right="open"] {
+.shell[data-right="open"] {
   --right-w: min(var(--right-open-w), 42vw);
 }
 
 /* While an edge is dragged, the columns follow the pointer without easing. */
-.workspace[data-resizing] {
+.shell[data-resizing] {
   cursor: col-resize;
   user-select: none;
   transition: none;
@@ -328,7 +328,7 @@ label:has(> input:is(:not([type]), [type="text"], [type="email"], [type="passwor
 
 .edge:hover,
 .edge:focus-visible,
-.workspace[data-resizing] .edge {
+.shell[data-resizing] .edge {
   background: linear-gradient(var(--accent), var(--accent)) left / 2px 100% no-repeat;
   outline: none;
 }
@@ -386,7 +386,7 @@ label:has(> input:is(:not([type]), [type="text"], [type="email"], [type="passwor
   text-decoration: none;
 }
 
-.workspace[data-left="closed"] .logo {
+.shell[data-left="closed"] .logo {
   justify-content: center;
   padding-left: 0;
 }
@@ -422,7 +422,7 @@ label:has(> input:is(:not([type]), [type="text"], [type="email"], [type="passwor
   margin-right: 1px;
 }
 
-.workspace[data-left="closed"] .left-toggle {
+.shell[data-left="closed"] .left-toggle {
   grid-column: 2;
   justify-self: start;
   margin-right: 0;
@@ -460,7 +460,7 @@ label:has(> input:is(:not([type]), [type="text"], [type="email"], [type="passwor
 }
 
 /* The title clears the left sidebar's toggle. */
-.workspace[data-left="closed"] .topbar {
+.shell[data-left="closed"] .topbar {
   padding-left: var(--bar);
 }
 
@@ -548,18 +548,18 @@ main[data-fill] {
   flex: none;
 }
 
-.workspace[data-left="closed"] .left .strip,
-.workspace[data-right="closed"] .right .strip {
+.shell[data-left="closed"] .left .strip,
+.shell[data-right="closed"] .right .strip {
   flex-direction: column;
 }
 
-.workspace[data-left="open"] .left .strip,
-.workspace[data-right="open"] .right .strip {
+.shell[data-left="open"] .left .strip,
+.shell[data-right="open"] .right .strip {
   border-bottom: 1px solid var(--line);
 }
 
 /* Expanded, the left strip's tabs share the sidebar's width, so the row reaches its edge. */
-.workspace[data-left="open"] .left .square {
+.shell[data-left="open"] .left .square {
   flex: 1 1 0;
   width: auto;
 }
@@ -597,8 +597,8 @@ main[data-fill] {
   box-shadow: inset 3px 0 0 var(--accent);
 }
 
-.workspace[data-left="open"] .left .square:is(.active, [aria-current]),
-.workspace[data-right="open"] .right .square[aria-current] {
+.shell[data-left="open"] .left .square:is(.active, [aria-current]),
+.shell[data-right="open"] .right .square[aria-current] {
   box-shadow: inset 0 -3px 0 var(--accent);
 }
 
@@ -608,15 +608,15 @@ main[data-fill] {
     --bar: 3rem;
   }
 
-  .workspace[data-left="open"] {
+  .shell[data-left="open"] {
     --left-w: var(--bar);
   }
 
-  .workspace[data-right="open"] {
+  .shell[data-right="open"] {
     --right-w: var(--bar);
   }
 
-  .workspace[data-left="open"] :is(.tl, .side.left, .bl) {
+  .shell[data-left="open"] :is(.tl, .side.left, .bl) {
     width: min(18rem, calc(100vw - var(--bar)));
     justify-self: start;
     z-index: 5;
@@ -626,14 +626,14 @@ main[data-fill] {
    * The corner is wider than its column here (the width above), so its toggle is placed from the
    * window's left edge.
    */
-  .workspace[data-left="open"] .left-toggle {
+  .shell[data-left="open"] .left-toggle {
     grid-column: 1 / -1;
     justify-self: start;
     z-index: 6;
     margin-left: calc(min(18rem, calc(100vw - var(--bar))) - var(--bar));
   }
 
-  .workspace[data-right="open"] :is(.tr, .side.right, .br) {
+  .shell[data-right="open"] :is(.tr, .side.right, .br) {
     width: min(24rem, calc(100vw - var(--bar)));
     justify-self: end;
     z-index: 5;
@@ -653,7 +653,7 @@ main[data-fill] {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .workspace {
+  .shell {
     transition: none;
   }
 
@@ -802,7 +802,7 @@ main[data-fill] {
   outline-offset: -2px;
 }
 
-.workspace[data-left="closed"] .user-btn {
+.shell[data-left="closed"] .user-btn {
   justify-content: center;
 }
 

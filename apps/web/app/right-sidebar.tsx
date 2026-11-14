@@ -10,7 +10,7 @@ import { compactTokens } from "./format";
 import { formatCost } from "./money";
 import { openRight, setPrefs, usePrefs, type RightTab } from "./prefs";
 import { formatDateTime, formatPrice, formatTokens } from "./usage";
-import { policyOf, useWorkspace, type ChatView, type Loadable } from "./workspace";
+import { policyOf, useShell, type ChatView, type Loadable } from "./shell-state";
 
 const TABS: { id: RightTab; label: string; icon: typeof Wrench }[] = [
   { id: "config", label: "Config", icon: SlidersHorizontal },
@@ -73,7 +73,7 @@ export function RightSidebar() {
 }
 
 function RightPanel({ tab }: { tab: RightTab }) {
-  const { view } = useWorkspace();
+  const { view } = useShell();
   if (view === null) return <p className="panel muted">No chat open.</p>;
   return (
     <div className="panel" role="region" aria-label={TABS.find((t) => t.id === tab)?.label}>
@@ -107,7 +107,7 @@ function Pending({ what, state, retry }: { what: string; state: Loadable<unknown
  * in the top bar.
  */
 function ConfigTab({ view }: { view: ChatView }) {
-  const { models, reloadModels, providers } = useWorkspace();
+  const { models, reloadModels, providers } = useShell();
   const provider = providers.status === "ready" ? providers.data.find((p) => p.id === view.provider) : undefined;
   const providerLabel = provider?.label ?? view.provider ?? "";
   const listed = models.status === "ready" ? models.data : null;
@@ -167,7 +167,7 @@ function ModelFacts({ model, provider, estimated }: { model: ProviderModel; prov
 
 /** The context window the next call would use, and the session's model calls. */
 function ContextSections({ view }: { view: ChatView }) {
-  const { context, models } = useWorkspace();
+  const { context, models } = useShell();
   if (view.session === null) {
     return (
       <>
@@ -272,7 +272,7 @@ function share(tokens: number, length: number | null): string {
 /** The session's totals, then every model call, newest first. */
 function Calls({ context }: { context: SessionContext }) {
   const { calls, spend } = context;
-  const { providers } = useWorkspace();
+  const { providers } = useShell();
   const estimates = providers.status === "ready" ? providers.data.filter((p) => p.pricing === "estimated") : [];
   const isEstimated = (call: ModelCall) => call.cost !== null && estimates.some((p) => p.id === call.provider);
   if (spend.model_calls === 0) return null;
@@ -357,7 +357,7 @@ const POLICIES: { id: Policy; label: string }[] = [
  * while the tools below differ.
  */
 function ToolsTab({ view }: { view: ChatView }) {
-  const { tools, reloadTools } = useWorkspace();
+  const { tools, reloadTools } = useShell();
   if (tools.status !== "ready") return <Pending what="the tools" state={tools} retry={reloadTools} />;
   const toolsets = tools.data;
   const hidden = new Set(view.hiddenToolsets);

@@ -13,7 +13,7 @@ import { ModelSettings } from "./model-settings";
 import { CHAT_WIDTH, setPrefs, shownMode, usePrefs, type Theme, type ToolStyle, type UserStyle } from "./prefs";
 import { ACCENTS, PALETTES, type Palette, type ThemeMode } from "./themes";
 import { formatDateTime } from "./usage";
-import { useLoad, useWorkspace } from "./workspace";
+import { useLoad, useShell } from "./shell-state";
 
 export type SettingsTab = "account" | "providers" | "models" | "appearance";
 
@@ -132,7 +132,7 @@ function value(form: HTMLFormElement, name: string): string {
 
 /** Each provider's keys: where the one in use comes from, and a form to save or remove one. */
 function ProviderSettings() {
-  const { providers, reloadProviders } = useWorkspace();
+  const { providers, reloadProviders } = useShell();
   if (providers.status === "loading") return <p className="muted">Loading…</p>;
   if (providers.status === "error") {
     return (
