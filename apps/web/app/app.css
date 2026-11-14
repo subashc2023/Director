@@ -2310,6 +2310,29 @@ dialog.sheet::backdrop {
   margin: 4px;
 }
 
+/* Settings → Machines: the join command, whole, to select or copy. */
+.join-command {
+  display: block;
+  padding: 8px 10px;
+  overflow-wrap: anywhere;
+  user-select: all;
+  border: 1px solid var(--line-strong);
+}
+
+/* The folder menu's first row: which machine the folders are on. */
+.menu-machine {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  margin: 4px 4px 0 10px;
+}
+
+.menu-machine select {
+  flex: 1;
+  min-width: 0;
+}
+
 .menu-scroll {
   flex: 1;
   min-height: 0;

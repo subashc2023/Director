@@ -1,4 +1,4 @@
-import { Check, ChevronRight, ChevronUp, Folder, FolderOpen } from "lucide-react";
+import { Check, ChevronRight, ChevronUp, Folder, FolderOpen, Monitor } from "lucide-react";
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
 import { api } from "./api";
 import type { FolderListing } from "./bindings/FolderListing";
@@ -20,15 +20,18 @@ import { useShell, type ChatView } from "./shell-state";
 type Listed = { status: "loading" } | { status: "ready"; data: FolderListing } | { status: "error"; message: string };
 
 /**
- * The bottom bar's folder button: the folders on the daemon's machine that the chat's file tools
- * work in. Its menu lists recent folders (the chat's own, then other chats', newest first) and,
- * once the search box holds an absolute path, that folder's subfolders as the name is typed, from
- * the daemon (`GET /api/folders`). Choosing a folder adds or removes it and leaves the menu open
- * for more; a row's › lists that folder's own subfolders. Open folder… starts browsing from the
- * folder that holds the latest recent one, else from the home folder. Enter adds the typed path.
+ * The bottom bar's folder button: the folders the chat's file tools work in, on this computer or
+ * one of the account's machines. Its menu starts with the machine, once there is one to choose;
+ * changing it leaves the chat no folders. Then it lists recent folders on that machine (the
+ * chat's own, then other chats', newest first) and, once the search box holds an absolute path,
+ * that folder's subfolders as the name is typed (`GET /api/folders`, or
+ * `/api/machines/:id/folders`). Choosing a folder adds or removes it and leaves the menu open for
+ * more; a row's › lists that folder's own subfolders. Open folder… starts browsing from the
+ * folder that holds the latest recent one, else from the home folder (on a machine that doesn't
+ * share it, its first shared folder). Enter adds the typed path.
  */
 export function FolderMenu({ view }: { view: ChatView }) {
-  const { sessions } = useShell();
+  const { sessions, machines, reloadMachines } = useShell();
   const id = useId();
   const button = useRef<HTMLButtonElement>(null);
   const menu = useRef<HTMLDivElement>(null);
@@ -57,6 +60,8 @@ export function FolderMenu({ view }: { view: ChatView }) {
     const toggled = (event: Event) => {
       const opened = (event as ToggleEvent).newState === "open";
       setOpen(opened);
+      // Which machines are online now.
+      if (opened) reloadMachines();
       if (!opened) {
         opening.current += 1;
         setQuery("");
@@ -70,30 +75,42 @@ export function FolderMenu({ view }: { view: ChatView }) {
       element.removeEventListener("beforetoggle", place);
       element.removeEventListener("toggle", toggled);
     };
-  }, []);
+  }, [reloadMachines]);
 
   useEffect(() => {
     if (open) search.current?.focus();
   }, [open]);
 
+  const machineId = view.machineId;
+  const machineList = machines.status === "ready" ? machines.data : [];
+  const machine = machineId === null ? null : (machineList.find((m) => m.id === machineId) ?? null);
+  const machineName = machineId === null ? null : (machine?.name ?? `Machine ${machineId}`);
+  /** Where folders are listed: this computer, or the chat's machine. */
+  const listing = machineId === null ? "/folders" : `/machines/${machineId}/folders`;
   const typed = splitTyped(query);
   const dir = typed?.dir ?? null;
+  /** Listings are kept by machine and folder: the same path on two machines is two folders. */
+  const listedKey = dir === null ? null : `${machineId ?? ""}|${dir}`;
   // Each folder is fetched once while the menu is open; typing a name's start filters it here.
   useEffect(() => {
-    if (dir === null || listed.has(dir)) return;
+    if (dir === null || listedKey === null || listed.has(listedKey)) return;
     const at = opening.current;
     const put = (entry: Listed) => {
-      if (opening.current === at) setListed((current) => new Map(current).set(dir, entry));
+      if (opening.current === at) setListed((current) => new Map(current).set(listedKey, entry));
     };
     put({ status: "loading" });
-    api<FolderListing>(`/folders?path=${encodeURIComponent(dir)}`).then(
+    api<FolderListing>(`${listing}?path=${encodeURIComponent(dir)}`).then(
       (data) => put({ status: "ready", data }),
       (cause: unknown) => put({ status: "error", message: errorText(cause) }),
     );
-  }, [dir, listed]);
+  }, [dir, listedKey, listing, listed]);
 
   const chosen = view.folders;
-  const recents = recentFolders(chosen, sessions.status === "ready" ? sessions.data : []);
+  const chats = sessions.status === "ready" ? sessions.data : [];
+  const recents = recentFolders(
+    chosen,
+    chats.filter((chat) => chat.machine_id === machineId),
+  );
   const close = () => menu.current?.hidePopover();
   const choose = (path: string) => view.setConfig({ folders: toggleFolder(chosen, path) });
   const browse = (path: string) => {
@@ -110,9 +127,9 @@ export function FolderMenu({ view }: { view: ChatView }) {
     }
     const at = opening.current;
     try {
-      const home = await api<FolderListing>("/folders");
+      const home = await api<FolderListing>(listing);
       if (opening.current !== at) return;
-      const start = withSeparator(home.path);
+      const start = `${machineId ?? ""}|${withSeparator(home.path)}`;
       setListed((current) => new Map(current).set(start, { status: "ready", data: home }));
       browse(home.path);
     } catch (cause) {
@@ -124,6 +141,8 @@ export function FolderMenu({ view }: { view: ChatView }) {
   // Enter in the search box adds the path typed there. Escape closes the menu (light dismiss).
   function onKeyDown(event: KeyboardEvent<HTMLDivElement>) {
     const target = event.target as HTMLElement;
+    // The machine select's keys are its own: Up and Down pick a machine there.
+    if (target.closest("select") !== null) return;
     const typing = target instanceof HTMLInputElement;
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       const rows = [...event.currentTarget.querySelectorAll<HTMLElement>("[data-row]")];
@@ -209,10 +228,10 @@ export function FolderMenu({ view }: { view: ChatView }) {
 
   /** The rows for a typed path: the subfolders of its folder whose names start as typed. */
   const pathRows = (dir: string, prefix: string) => {
-    const listing: Listed = listed.get(dir) ?? { status: "loading" };
-    if (listing.status === "loading") return <p className="menu-note muted small">Loading…</p>;
-    if (listing.status === "error") return <p className="menu-note error">{listing.message}</p>;
-    const { path, folders, truncated } = listing.data;
+    const entry: Listed = listed.get(`${machineId ?? ""}|${dir}`) ?? { status: "loading" };
+    if (entry.status === "loading") return <p className="menu-note muted small">Loading…</p>;
+    if (entry.status === "error") return <p className="menu-note error">{entry.message}</p>;
+    const { path, folders, truncated } = entry.data;
     const start = prefix.toLowerCase();
     const shown = folders.filter((name) => name.toLowerCase().startsWith(start));
     return (
@@ -236,6 +255,7 @@ export function FolderMenu({ view }: { view: ChatView }) {
   };
 
   const cap = { maxHeight: `min(${room.above}px, 70dvh, 32rem)`, maxWidth: `min(${room.right}px, 26rem)` };
+  const on = machineName === null ? "" : `${machineName}: `;
   return (
     <>
       <button
@@ -243,11 +263,18 @@ export function FolderMenu({ view }: { view: ChatView }) {
         ref={button}
         className="folder-button"
         popoverTarget={`${id}-menu`}
-        aria-label={`Folders: ${chosen.length === 0 ? "none" : chosen.join(", ")}`}
-        title={chosen.length === 0 ? "Pick the folders this chat's file tools work in" : chosen.join("\n")}
+        aria-label={`Folders: ${on}${chosen.length === 0 ? "none" : chosen.join(", ")}`}
+        title={
+          chosen.length === 0
+            ? `Pick the folders this chat's file tools work in${machineName === null ? "" : `, on ${machineName}`}`
+            : on + chosen.join("\n")
+        }
       >
         <Folder size={14} aria-hidden="true" />
-        <span className="folder-label">{folderLabel(chosen)}</span>
+        <span className="folder-label">
+          {on}
+          {folderLabel(chosen)}
+        </span>
         <ChevronUp size={14} aria-hidden="true" />
       </button>
       <div
@@ -261,6 +288,33 @@ export function FolderMenu({ view }: { view: ChatView }) {
       >
         {open && (
           <div className="menu-panel folders" style={cap}>
+            {(machineList.length > 0 || machineId !== null) && (
+              <label className="menu-machine">
+                <Monitor size={14} aria-hidden="true" />
+                <span className="muted small">On</span>
+                <select
+                  data-row
+                  aria-label="Machine the folders are on"
+                  value={machineId ?? ""}
+                  onChange={(event) =>
+                    view.setConfig({ machineId: event.target.value === "" ? null : Number(event.target.value) })
+                  }
+                >
+                  <option value="">This computer</option>
+                  {machineId !== null && machine === null && <option value={machineId}>{machineName}</option>}
+                  {machineList.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.online ? m.name : `${m.name} (offline)`}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+            {machine !== null && !machine.online && (
+              <p className="menu-note muted small">
+                {machine.name} is offline: start <code>director-machine run</code> there.
+              </p>
+            )}
             <input
               ref={search}
               type="search"
@@ -277,7 +331,11 @@ export function FolderMenu({ view }: { view: ChatView }) {
               <FolderOpen size={14} aria-hidden="true" />
               <span className="row-name">Open folder…</span>
             </button>
-            {homeError !== null && <p className="menu-note error">Couldn't open your home folder: {homeError}</p>}
+            {homeError !== null && (
+              <p className="menu-note error">
+                Couldn't open {machineName === null ? "your home folder" : `a folder on ${machineName}`}: {homeError}
+              </p>
+            )}
             {view.configError !== null && (
               <p role="alert" className="menu-note error">
                 {view.configError}

@@ -391,7 +391,20 @@ Each leaves `pnpm check` green; the structural ones change no behavior.
      covered end to end: killing it mid-write (a write takes milliseconds), which the relay's
      tests cover.
 5. **Web:** the Machines page (join command, rename, revoke, online), the machine row in the
-   folder menu, the machine in the chat bar.
+   folder menu, the machine in the chat bar. *Done:*
+   - **Machines tab:** a Settings tab lists machines (online, or offline with when last seen),
+     with rename and remove. It makes a join code shown as the whole command, and reloads every
+     5 s while open.
+   - **Folder menu:** a native select chooses the machine, shown only once there is one or the
+     chat is on one. Listing, Open folder… and Recent follow it, and a note says when it's
+     offline. The menu's arrow keys leave the select's own keys alone.
+   - **Folder button:** reads "Studio PC: project" off this computer.
+   - **Checked in the browser** with a QA daemon, the fake model and a real machine. Joined
+     with the tab's command, then chose the machine and its shared folder for a new chat; the
+     tools ran there. Stopped, it showed offline; removed from the tab, the chat lost its
+     folders. Part of this used element clicks, because the pane was hidden.
+   - **Known gap:** a chat page that's already open keeps showing a removed machine until it
+     reloads.
 6. **The shell**, on machines (folders plan step 6, with `Cancel`).
 7. **Tenancy schema and backfill**, every query scoped. No UI change for a single account.
 8. **Orgs, teams, invites:** routes and a Settings section; the team on chats; team keys; spend

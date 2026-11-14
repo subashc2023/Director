@@ -10,6 +10,7 @@ import {
 } from "react";
 import { api, json } from "./api";
 import type { Effort } from "./bindings/Effort";
+import type { Machine } from "./bindings/Machine";
 import type { ModelPin } from "./bindings/ModelPin";
 import type { ModelPins } from "./bindings/ModelPins";
 import type { ModelVisibility } from "./bindings/ModelVisibility";
@@ -81,6 +82,8 @@ export interface ChatView {
   toolPolicies: ToolPolicies;
   /** The folders its file tools work in; on a draft, the ones picked so far. */
   folders: string[];
+  /** The machine (`GET /api/machines`) the folders are on; null: this computer. */
+  machineId: number | null;
   running: boolean;
   /** The newest transcript entry's id (0 for none): the context refetches when it changes. */
   lastEntryId: number;
@@ -106,6 +109,11 @@ export interface ConfigPatch {
   toolPolicies?: ToolPolicies;
   /** Replaces the list; [] for none. */
   folders?: string[];
+  /**
+   * Moves the folders to this machine; null: this computer. Without `folders` in the same patch,
+   * the chat then has none, as the daemon does.
+   */
+  machineId?: number | null;
 }
 
 /** The account's model visibility rules (`model-visibility.ts` applies them). */
@@ -272,6 +280,9 @@ interface ShellState {
   /** The providers and where each of their keys comes from. */
   providers: Loadable<ProviderInfo[]>;
   reloadProviders: () => void;
+  /** The account's machines, with whether each is online as of the last load. */
+  machines: Loadable<Machine[]>;
+  reloadMachines: () => void;
   /** Which models the picker lists. */
   visibility: Visibility;
   /** The open session's context numbers; loading on a draft. */
@@ -302,6 +313,7 @@ export function ShellProvider({ children }: { children: ReactNode }) {
   const [defaults] = useLoad<SessionDefaults>("/sessions/defaults");
   const [tools, reloadTools] = useLoad<ToolsetInfo[]>("/tools");
   const [providers, reloadProviders] = useLoad<ProviderInfo[]>("/providers");
+  const [machines, reloadMachines] = useLoad<Machine[]>("/machines");
   const visibility = useVisibility();
   const pins = usePins();
 
@@ -337,6 +349,8 @@ export function ShellProvider({ children }: { children: ReactNode }) {
       reloadTools,
       providers,
       reloadProviders,
+      machines,
+      reloadMachines,
       visibility,
       context,
       settings,
@@ -357,6 +371,8 @@ export function ShellProvider({ children }: { children: ReactNode }) {
       reloadTools,
       providers,
       reloadProviders,
+      machines,
+      reloadMachines,
       visibility,
       context,
       settings,

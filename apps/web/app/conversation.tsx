@@ -257,6 +257,8 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
       if (sessionId === null) {
         setDraft((current) => ({
           ...current,
+          // Another machine's folders mean nothing here, as on the daemon.
+          ...(patch.machineId !== undefined && patch.machineId !== (current.machineId ?? null) ? { folders: [] } : {}),
           ...patch,
           toolPolicies: { ...current.toolPolicies, ...patch.toolPolicies },
         }));
@@ -272,6 +274,7 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
       if (patch.effort !== undefined) update.effort = patch.effort;
       if (patch.maxOutputTokens !== undefined) update.max_output_tokens = patch.maxOutputTokens;
       if (patch.folders !== undefined) update.folders = patch.folders;
+      if (patch.machineId !== undefined) update.machine_id = patch.machineId;
       try {
         setSession(await api<Session>(`/sessions/${sessionId}`, json("PATCH", update)));
       } catch (cause) {
@@ -290,6 +293,7 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
   const hiddenToolsets = session?.hidden_toolsets ?? draft.hiddenToolsets ?? NONE;
   const toolPolicies = session?.tool_policies ?? draft.toolPolicies ?? NO_POLICIES;
   const folders = session?.folders ?? draft.folders ?? NONE;
+  const machineId = session !== null ? session.machine_id : (draft.machineId ?? null);
   const lastEntryId = entries.at(-1)?.id ?? 0;
   const view = useMemo<ChatView>(
     () => ({
@@ -300,6 +304,7 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
       hiddenToolsets,
       toolPolicies,
       folders,
+      machineId,
       running,
       lastEntryId,
       configError,
@@ -313,6 +318,7 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
       hiddenToolsets,
       toolPolicies,
       folders,
+      machineId,
       running,
       lastEntryId,
       configError,
@@ -367,6 +373,7 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
           hidden_toolsets: draft.hiddenToolsets ?? [],
           tool_policies: draft.toolPolicies ?? {},
           folders: draft.folders ?? [],
+          machine_id: draft.machineId ?? null,
         };
         const reply = await api<NewSessionReply>("/sessions", json("POST", input));
         refreshSessions();

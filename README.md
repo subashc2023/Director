@@ -123,13 +123,14 @@ cargo build --release -p director-machine
 
 Then, on that computer:
 
-1. Make a join code with `POST /api/machines/join-codes` (the web app's Machines page will show it). It works once, for 10 minutes.
+1. Make a join code in Settings → Machines, which shows the whole command to run. A code works once, for 10 minutes.
 2. Run `director-machine join <server> <code>`, optionally with `--name <name>`. It shares the home folder.
 3. Change what it shares with `director-machine share <folder>` and `unshare <folder>`; `status` lists them.
 4. Run `director-machine run` to serve. Stop it with Ctrl+C; it finishes answering what it started.
 
-The server must be `https://`, or plain `http://` to the same computer. Removing the machine
-(`DELETE /api/machines/:id`) stops its token at once; the program then exits saying so.
+A chat picks its machine at the top of the folder menu. The server must be `https://`, or plain
+`http://` to the same computer. Removing the machine (Settings → Machines) stops its token at
+once, and its chats lose their folders; the program then exits saying so.
 
 Its config, holding the machine's token, is `machine.json`:
 

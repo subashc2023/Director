@@ -1,0 +1,205 @@
+import { useEffect, useState, type FormEvent } from "react";
+import { api, json } from "./api";
+import type { JoinCode } from "./bindings/JoinCode";
+import type { Machine } from "./bindings/Machine";
+import type { MachineUpdate } from "./bindings/MachineUpdate";
+import { errorText } from "./load";
+import { useShell } from "./shell-state";
+import { formatDateTime } from "./usage";
+
+/** How often the list reloads while the tab is open, so a machine that joins or stops shows. */
+const REFRESH_MS = 5000;
+
+/**
+ * Settings → Machines: the computers running `director-machine` whose folders chats can work in,
+ * whether each is online, and how to add one. Removing one stops its token at once, and its
+ * chats lose their folders.
+ */
+export function MachineSettings() {
+  const { machines, reloadMachines } = useShell();
+  useEffect(() => {
+    reloadMachines();
+    const timer = window.setInterval(reloadMachines, REFRESH_MS);
+    return () => window.clearInterval(timer);
+  }, [reloadMachines]);
+  return (
+    <>
+      <section>
+        <h3>Your machines</h3>
+        <p className="muted small">
+          Chats work in folders on this computer, or on another one running <code>director-machine</code>. That
+          program connects out to this server, and serves only the folders shared on it.
+        </p>
+        {machines.status === "loading" && <p className="muted">Loading…</p>}
+        {machines.status === "error" && (
+          <div>
+            <p role="alert" className="error">
+              Couldn't load your machines: {machines.message}
+            </p>
+            <button type="button" onClick={reloadMachines}>
+              Retry
+            </button>
+          </div>
+        )}
+        {machines.status === "ready" && machines.data.length === 0 && (
+          <p className="muted">None yet. Add one below.</p>
+        )}
+        {machines.status === "ready" && machines.data.length > 0 && (
+          <div className="table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>Machine</th>
+                  <th>Status</th>
+                  <th>
+                    <span className="visually-hidden">Remove</span>
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                {machines.data.map((machine) => (
+                  <MachineRow key={machine.id} machine={machine} onChange={reloadMachines} />
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+      <section>
+        <h3>Add a machine</h3>
+        <JoinCommand />
+      </section>
+    </>
+  );
+}
+
+function MachineRow({ machine, onChange }: { machine: Machine; onChange: () => void }) {
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const path = `/machines/${machine.id}`;
+
+  async function rename(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const field = event.currentTarget.elements.namedItem("name");
+    const name = field instanceof HTMLInputElement ? field.value : "";
+    if (name.trim() === machine.name) return;
+    setPending(true);
+    setError(null);
+    try {
+      const update: MachineUpdate = { name };
+      await api<Machine>(path, json("PATCH", update));
+      onChange();
+    } catch (cause) {
+      setError(errorText(cause));
+    } finally {
+      setPending(false);
+    }
+  }
+
+  async function remove() {
+    const warning = `Remove ${machine.name}? Its token stops working now, and chats on it lose their folders.`;
+    if (!window.confirm(warning)) return;
+    setPending(true);
+    setError(null);
+    try {
+      await api<void>(path, { method: "DELETE" });
+      onChange();
+    } catch (cause) {
+      setError(errorText(cause));
+      setPending(false);
+    }
+  }
+
+  return (
+    <tr>
+      <td>
+        <form className="row" onSubmit={(event) => void rename(event)}>
+          <input name="name" aria-label={`Name of ${machine.name}`} defaultValue={machine.name} maxLength={100} required />
+          <button type="submit" disabled={pending}>
+            Rename
+          </button>
+        </form>
+        <div className="muted small">
+          {machine.os} · added {formatDateTime(machine.created_at)}
+        </div>
+        {error && (
+          <p role="alert" className="error">
+            {error}
+          </p>
+        )}
+      </td>
+      <td>
+        {machine.online ? "Online" : <span className="muted">Offline · last seen {formatDateTime(machine.last_seen_at)}</span>}
+      </td>
+      <td>
+        <button type="button" onClick={() => void remove()} disabled={pending}>
+          Remove
+        </button>
+      </td>
+    </tr>
+  );
+}
+
+/** A join code, shown as the whole command to run on the other computer. */
+function JoinCommand() {
+  const [code, setCode] = useState<JoinCode | null>(null);
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [copied, setCopied] = useState<"copied" | "failed" | null>(null);
+
+  async function make() {
+    setPending(true);
+    setError(null);
+    setCopied(null);
+    try {
+      setCode(await api<JoinCode>("/machines/join-codes", { method: "POST" }));
+    } catch (cause) {
+      setError(errorText(cause));
+    } finally {
+      setPending(false);
+    }
+  }
+
+  // The server's address as this page reaches it; the machine refuses plain http to another computer.
+  const command = code === null ? null : `director-machine join ${window.location.origin} ${code.code}`;
+  return (
+    <div className="stack">
+      <p className="muted small">
+        Build <code>director-machine</code> on the other computer (see the README), then run the command below there.
+        It shares the home folder; change that with <code>director-machine share</code> and <code>unshare</code>.
+        Start it with <code>director-machine run</code>.
+      </p>
+      {command !== null && code !== null && (
+        <>
+          <code className="join-command">{command}</code>
+          <div className="row">
+            <button
+              type="button"
+              onClick={() =>
+                void navigator.clipboard.writeText(command).then(
+                  () => setCopied("copied"),
+                  () => setCopied("failed"),
+                )
+              }
+            >
+              Copy
+            </button>
+            {copied === "copied" && <span role="status">Copied.</span>}
+            {copied === "failed" && <span role="status">Couldn't copy; select it instead.</span>}
+            <span className="muted small">Works once, until {formatDateTime(code.expires_at)}.</span>
+          </div>
+        </>
+      )}
+      <div className="row">
+        <button type="button" onClick={() => void make()} disabled={pending}>
+          {code === null ? "Make a join code" : "Make another"}
+        </button>
+      </div>
+      {error && (
+        <p role="alert" className="error">
+          {error}
+        </p>
+      )}
+    </div>
+  );
+}
