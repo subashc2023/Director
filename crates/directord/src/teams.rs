@@ -100,6 +100,21 @@ pub fn personal(conn: &Connection, user: UserId) -> rusqlite::Result<Option<Team
     .optional()
 }
 
+/// Moves the chats in team `team` to their accounts' personal teams (`personal`). Run it before
+/// deleting the team, in the same transaction: a chat with an account needs a team.
+pub fn move_chats_home(conn: &Connection, team: i64) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE chat_sessions SET team_id = (
+             SELECT t.id FROM orgs o
+             JOIN teams t ON t.org_id = o.id
+             JOIN team_members m ON m.team_id = t.id AND m.user_id = o.personal_of
+             WHERE o.personal_of = chat_sessions.user_id
+             ORDER BY t.id LIMIT 1)
+         WHERE team_id = ?1",
+        [team],
+    )
+}
+
 /// Whether `user` is the operator: the account whose personal org is marked as the operator's.
 /// Only the operator may use "This computer", the daemon's own disk.
 pub fn is_operator(conn: &Connection, user: UserId) -> rusqlite::Result<bool> {

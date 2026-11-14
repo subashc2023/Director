@@ -12,4 +12,9 @@ email: string,
 /**
  * 15 to 256 characters.
  */
-password: string, };
+password: string, 
+/**
+ * An invite's token (`orgs::join`). With one, the account can be made after the first, and
+ * joins the invite's org as it is made. Left out: only the first account can sign up.
+ */
+invite?: string | null, };

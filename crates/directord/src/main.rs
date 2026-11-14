@@ -15,6 +15,7 @@ mod machines;
 mod money;
 mod openai;
 mod openrouter;
+mod orgs;
 mod pins;
 mod pricing;
 mod projects;
@@ -134,7 +135,8 @@ async fn run() -> Result<(), BoxError> {
     let web_dir = web_dir()?;
     let app = http::router(
         http::AppState {
-            auth: Arc::new(auth::Auth::new(db.clone(), keys)),
+            auth: Arc::new(auth::Auth::new(db.clone(), Arc::clone(&keys))),
+            orgs: Arc::new(orgs::Orgs::new(db.clone(), keys)),
             db,
             openrouter,
             chat: Arc::clone(&chat),

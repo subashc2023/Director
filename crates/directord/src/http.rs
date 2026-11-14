@@ -24,6 +24,7 @@ use crate::db::Db;
 use crate::inference::Inference;
 use crate::machines::{self, Machines};
 use crate::openrouter::{self, OpenRouter, OpenRouterError};
+use crate::orgs::{self, Orgs};
 use crate::pins;
 use crate::projects;
 use crate::providers;
@@ -37,6 +38,7 @@ pub struct AppState {
     pub chat: Arc<Chat>,
     pub inference: Arc<Inference>,
     pub machines: Arc<Machines>,
+    pub orgs: Arc<Orgs>,
 }
 
 /// Builds the whole HTTP app. With `web_dir`, also serves that directory (a built SPA) for
@@ -57,6 +59,7 @@ pub fn router(state: AppState, web_dir: Option<&Path>) -> io::Result<Router> {
         .merge(visibility::routes().with_state(state.db.clone()))
         .merge(pins::routes().with_state(state.db))
         .merge(machines::routes().with_state(state.machines))
+        .merge(orgs::routes().with_state(state.orgs))
         .merge(openrouter::routes().with_state(state.openrouter))
         .merge(chat::routes().with_state(state.chat))
         .merge(providers::routes().with_state(state.inference))
@@ -216,12 +219,15 @@ fn is_api_path(path: &str) -> bool {
 
 /// The only `/api` requests that work without a login. Anything not listed here, including
 /// paths that match no route, needs one. A machine's routes check its token instead
-/// (`machines`), and joining checks the join code.
+/// (`machines`), and joining checks the join code. An invite's preview shows its link's holder
+/// what it offers before they sign in or up.
 fn is_public(method: &Method, path: &str) -> bool {
     match path {
         "/api/health" | "/api/auth" => matches!(*method, Method::GET | Method::HEAD),
         "/api/auth/signup" | "/api/auth/signin" | "/api/auth/signout" => *method == Method::POST,
-        "/api/machines/join" | "/api/machine/replies" => *method == Method::POST,
+        "/api/machines/join" | "/api/machine/replies" | "/api/invites/lookup" => {
+            *method == Method::POST
+        }
         "/api/machine/requests" => *method == Method::GET,
         _ => false,
     }
@@ -437,7 +443,8 @@ mod tests {
                 Arc::clone(&openrouter),
                 Arc::clone(&machines),
             )),
-            auth: Arc::new(Auth::new(db.clone(), keys)),
+            auth: Arc::new(Auth::new(db.clone(), Arc::clone(&keys))),
+            orgs: Arc::new(Orgs::new(db.clone(), keys)),
             db,
             openrouter,
             inference,
@@ -1751,8 +1758,8 @@ mod tests {
         assert_eq!(listed(&app, &cookie).await, json!([]));
     }
 
-    /// Two accounts, as a second one will exist once invites do: the operator signed up, and
-    /// another with a team of its own. Whatever the other account asks, it sees nothing of the
+    /// Two accounts that share no org: the operator signed up, and another with a team of its
+    /// own (made here directly; an invite would put it in one of the operator's orgs). Whatever the other account asks, it sees nothing of the
     /// operator's chats, projects, keys or machines, can change none of them, and spends none of
     /// the deployment's keys.
     #[tokio::test]
@@ -1996,6 +2003,725 @@ mod tests {
         assert_eq!(json_of(&reply)["session"]["model"], "test/model");
         let (_, reply) = as_user(&app, &operator, Method::GET, "/api/machines", None).await;
         assert_eq!(json_of(&reply)[0]["name"], "Studio");
+    }
+
+    /// A request as the account whose login `cookie` is, and the reply as JSON (`Null` when empty).
+    async fn as_account(
+        app: &Router,
+        cookie: &str,
+        method: Method,
+        uri: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let headers: &[(&str, &str)] = if cookie.is_empty() {
+            &[]
+        } else {
+            &[("cookie", cookie)]
+        };
+        let (status, _, body) = send_with(app, method, uri, HOST, headers, body).await;
+        let reply = if body.is_empty() {
+            Value::Null
+        } else {
+            json_of(&body)
+        };
+        (status, reply)
+    }
+
+    /// Signs up with `invite`, as `name` <`email`>; the status, and the login cookie on success.
+    async fn sign_up_invited(
+        app: &Router,
+        email: &str,
+        invite: &str,
+    ) -> (StatusCode, Value, String) {
+        let (status, headers, body) = send_with(
+            app,
+            Method::POST,
+            "/api/auth/signup",
+            HOST,
+            &[],
+            Some(json!({ "name": email, "email": email, "password": PASSWORD, "invite": invite })),
+        )
+        .await;
+        let cookie = headers
+            .get(header::SET_COOKIE)
+            .map(|_| cookie_pair(&headers))
+            .unwrap_or_default();
+        (status, json_of(&body), cookie)
+    }
+
+    /// The org named `name` in a `GET /api/orgs` reply.
+    fn org_named<'a>(orgs: &'a Value, name: &str) -> &'a Value {
+        orgs.as_array()
+            .unwrap()
+            .iter()
+            .find(|org| org["name"] == name)
+            .unwrap_or_else(|| panic!("no org {name} in {orgs}"))
+    }
+
+    /// The id of the team named `name` in an org of a `GET /api/orgs` reply.
+    fn team_id(org: &Value, name: &str) -> i64 {
+        org["teams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|team| team["name"] == name)
+            .unwrap_or_else(|| panic!("no team {name} in {org}"))["id"]
+            .as_i64()
+            .unwrap()
+    }
+
+    /// The operator makes org "Acme" with a second team, "Backend", and an invite to both for
+    /// `role`; its id, its teams' ids (Everyone, Backend), and the invite's token.
+    async fn acme_with_invite(app: &Router, operator: &str, role: &str) -> (i64, [i64; 2], String) {
+        let (status, org) = as_account(
+            app,
+            operator,
+            Method::POST,
+            "/api/orgs",
+            Some(json!({ "name": " Acme " })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{org}");
+        let id = org["id"].as_i64().unwrap();
+        let (status, _) = as_account(
+            app,
+            operator,
+            Method::POST,
+            &format!("/api/orgs/{id}/teams"),
+            Some(json!({ "name": "Backend" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (_, orgs) = as_account(app, operator, Method::GET, "/api/orgs", None).await;
+        let acme = org_named(&orgs, "Acme");
+        let teams = [team_id(acme, "Everyone"), team_id(acme, "Backend")];
+        let (status, created) = as_account(
+            app,
+            operator,
+            Method::POST,
+            &format!("/api/orgs/{id}/invites"),
+            Some(json!({ "role": role, "team_ids": [teams[1], teams[0], teams[1]] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        (id, teams, created["token"].as_str().unwrap().to_owned())
+    }
+
+    #[tokio::test]
+    async fn an_invite_link_brings_a_second_account_into_an_org_once() {
+        let state = test_state();
+        let db = state.db.clone();
+        let app = router(state, None).unwrap();
+        let ada = sign_up_as(&app, EMAIL).await;
+        let (acme, [everyone, backend], token) = acme_with_invite(&app, &ada, "member").await;
+
+        // The maker owns the new org and is in its first team.
+        let (_, orgs) = as_account(&app, &ada, Method::GET, "/api/orgs", None).await;
+        assert_eq!(orgs[0]["personal"], true, "personal first: {orgs}");
+        let org = org_named(&orgs, "Acme");
+        assert_eq!(
+            (&org["role"], &org["personal"]),
+            (&json!("owner"), &json!(false))
+        );
+        assert_eq!(org["teams"][1]["members"], json!([1]), "{org}");
+        // A team's name is its org's alone.
+        let (status, _) = as_account(
+            &app,
+            &ada,
+            Method::POST,
+            &format!("/api/orgs/{acme}/teams"),
+            Some(json!({ "name": "Backend" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        // Its holder sees what it offers before signing in, without a login.
+        let lookup = json!({ "token": token });
+        let (status, preview) = as_account(
+            &app,
+            "",
+            Method::POST,
+            "/api/invites/lookup",
+            Some(lookup.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{preview}");
+        assert_eq!(
+            preview,
+            json!({
+                "org": "Acme", "role": "member", "teams": ["Backend", "Everyone"],
+                "invited_by": "Ada", "expires_at": preview["expires_at"],
+            })
+        );
+        // Its admins see it, and never its token again.
+        let (_, invites) = as_account(
+            &app,
+            &ada,
+            Method::GET,
+            &format!("/api/orgs/{acme}/invites"),
+            None,
+        )
+        .await;
+        assert_eq!(invites[0]["team_ids"], json!([everyone, backend]));
+        assert!(!invites.to_string().contains(&token));
+
+        // Sign-up stays closed without an invite, and an invite doesn't take a used email.
+        let (status, _) = send(
+            &app,
+            Method::POST,
+            "/api/auth/signup",
+            HOST,
+            Some(json!({ "name": "Bob", "email": "bob@example.com", "password": PASSWORD })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (status, reply, _) = sign_up_invited(&app, EMAIL, &token).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+
+        // With it, the new account joins the org, in the invite's teams, with the invite's role.
+        let (status, user, bob) = sign_up_invited(&app, "bob@example.com", &token).await;
+        assert_eq!(status, StatusCode::CREATED, "{user}");
+        let (_, orgs) = as_account(&app, &bob, Method::GET, "/api/orgs", None).await;
+        assert_eq!(orgs.as_array().unwrap().len(), 2, "{orgs}");
+        assert_eq!(orgs[0]["personal"], true);
+        let org = org_named(&orgs, "Acme");
+        assert_eq!(org["role"], "member");
+        let bob_id = user["id"].as_i64().unwrap();
+        for team in org["teams"].as_array().unwrap() {
+            assert!(
+                team["members"].as_array().unwrap().contains(&json!(bob_id)),
+                "{team}"
+            );
+        }
+        // It isn't the operator.
+        let operator: bool = db
+            .call(move |conn| crate::teams::is_operator(conn, UserId(bob_id)))
+            .await
+            .unwrap();
+        assert!(!operator);
+
+        // Used, the invite is gone.
+        let (status, _) = as_account(
+            &app,
+            "",
+            Method::POST,
+            "/api/invites/lookup",
+            Some(lookup.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _, _) = sign_up_invited(&app, "carol@example.com", &token).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (_, invites) = as_account(
+            &app,
+            &ada,
+            Method::GET,
+            &format!("/api/orgs/{acme}/invites"),
+            None,
+        )
+        .await;
+        assert_eq!(invites, json!([]));
+
+        // Accepting while already in the org is refused, and leaves the invite for someone else.
+        let (status, created) = as_account(
+            &app,
+            &ada,
+            Method::POST,
+            &format!("/api/orgs/{acme}/invites"),
+            Some(json!({ "role": "admin", "team_ids": [] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let second = json!({ "token": created["token"] });
+        let (status, _) = as_account(
+            &app,
+            &bob,
+            Method::POST,
+            "/api/invites/accept",
+            Some(second.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (status, _) = as_account(
+            &app,
+            "",
+            Method::POST,
+            "/api/invites/lookup",
+            Some(second.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        // Expired, it does nothing.
+        db.call(|conn| {
+            conn.execute(
+                "UPDATE invites SET expires_at = '2000-01-01T00:00:00.000Z'",
+                [],
+            )
+        })
+        .await
+        .unwrap();
+        let (status, _) = as_account(
+            &app,
+            "",
+            Method::POST,
+            "/api/invites/lookup",
+            Some(second.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _, _) = sign_up_invited(
+            &app,
+            "carol@example.com",
+            created["token"].as_str().unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // A token that isn't one, and no login on accepting.
+        for token in ["", "not-a-token", &"ab".repeat(32)] {
+            let (status, _) = as_account(
+                &app,
+                "",
+                Method::POST,
+                "/api/invites/lookup",
+                Some(json!({ "token": token })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{token}");
+        }
+        let (status, _) =
+            as_account(&app, "", Method::POST, "/api/invites/accept", Some(second)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn an_org_has_at_most_100_unused_invites_and_expired_ones_dont_count() {
+        let state = test_state();
+        let db = state.db.clone();
+        let app = router(state, None).unwrap();
+        let ada = sign_up_as(&app, EMAIL).await;
+        let (acme, _, _) = acme_with_invite(&app, &ada, "member").await;
+        db.call(move |conn| {
+            for n in 0..99 {
+                conn.execute(
+                    "INSERT INTO invites (org_id, role, token_hash, created_by, expires_at)
+                     VALUES (?1, 'member', ?2, 1, '9999-01-01T00:00:00.000Z')",
+                    rusqlite::params![acme, format!("hash {n}")],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let uri = format!("/api/orgs/{acme}/invites");
+        let invite = || {
+            as_account(
+                &app,
+                &ada,
+                Method::POST,
+                &uri,
+                Some(json!({ "role": "member", "team_ids": [] })),
+            )
+        };
+        let (status, reply) = invite().await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+        assert!(reply.to_string().contains("100 unused"), "{reply}");
+        db.call(|conn| {
+            conn.execute(
+                "UPDATE invites SET expires_at = '2000-01-01T00:00:00.000Z' WHERE token_hash = 'hash 0'",
+                [],
+            )
+        })
+        .await
+        .unwrap();
+        let (status, reply) = invite().await;
+        assert_eq!(status, StatusCode::CREATED, "{reply}");
+    }
+
+    #[tokio::test]
+    async fn roles_decide_who_changes_an_org_and_an_org_keeps_an_owner() {
+        let app = api_only();
+        let ada = sign_up_as(&app, EMAIL).await;
+        let (acme, [everyone, backend], token) = acme_with_invite(&app, &ada, "member").await;
+        let (_, user, bob) = sign_up_invited(&app, "bob@example.com", &token).await;
+        let bob_id = user["id"].as_i64().unwrap();
+        let ada_id = 1;
+        let manage = |id: i64| -> Vec<(Method, String, Option<Value>)> {
+            vec![
+                (
+                    Method::PATCH,
+                    format!("/api/orgs/{acme}"),
+                    Some(json!({ "name": "Mine" })),
+                ),
+                (
+                    Method::POST,
+                    format!("/api/orgs/{acme}/teams"),
+                    Some(json!({ "name": "New" })),
+                ),
+                (
+                    Method::POST,
+                    format!("/api/orgs/{acme}/invites"),
+                    Some(json!({ "role": "member", "team_ids": [] })),
+                ),
+                (Method::GET, format!("/api/orgs/{acme}/invites"), None),
+                (
+                    Method::PATCH,
+                    format!("/api/teams/{backend}"),
+                    Some(json!({ "name": "Ops" })),
+                ),
+                (Method::DELETE, format!("/api/teams/{backend}"), None),
+                (
+                    Method::PUT,
+                    format!("/api/teams/{backend}/members/{id}"),
+                    None,
+                ),
+                (
+                    Method::DELETE,
+                    format!("/api/teams/{everyone}/members/{id}"),
+                    None,
+                ),
+                (
+                    Method::PATCH,
+                    format!("/api/orgs/{acme}/members/{id}"),
+                    Some(json!({ "role": "member" })),
+                ),
+                (
+                    Method::DELETE,
+                    format!("/api/orgs/{acme}/members/{id}"),
+                    None,
+                ),
+                (Method::DELETE, format!("/api/orgs/{acme}"), None),
+            ]
+        };
+
+        // A member changes nothing of the org's, or of anyone else's place in it: an owner's
+        // (Ada's) or another member's (Dave's).
+        let (_, invite) = as_account(
+            &app,
+            &ada,
+            Method::POST,
+            &format!("/api/orgs/{acme}/invites"),
+            Some(json!({ "role": "member", "team_ids": [everyone] })),
+        )
+        .await;
+        let (_, dave, _) =
+            sign_up_invited(&app, "dave@example.com", invite["token"].as_str().unwrap()).await;
+        let dave_id = dave["id"].as_i64().unwrap();
+        for target in [ada_id, dave_id] {
+            for (method, uri, body) in manage(target) {
+                let (status, reply) = as_account(&app, &bob, method.clone(), &uri, body).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}: {reply}");
+            }
+        }
+        // An account outside it can't tell it exists.
+        let (_, carol_user, carol) = {
+            let (_, created) = as_account(
+                &app,
+                &ada,
+                Method::POST,
+                "/api/orgs",
+                Some(json!({ "name": "Carol's way in" })),
+            )
+            .await;
+            let (_, invite) = as_account(
+                &app,
+                &ada,
+                Method::POST,
+                &format!("/api/orgs/{}/invites", created["id"]),
+                Some(json!({ "role": "member", "team_ids": [] })),
+            )
+            .await;
+            sign_up_invited(&app, "carol@example.com", invite["token"].as_str().unwrap()).await
+        };
+        for (method, uri, body) in manage(bob_id) {
+            let (status, reply) = as_account(&app, &carol, method.clone(), &uri, body).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {uri}: {reply}");
+        }
+        let (status, _) = as_account(
+            &app,
+            &carol,
+            Method::POST,
+            "/api/invites/accept",
+            Some(json!({ "token": token })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "the invite was used");
+
+        // A member can leave a team.
+        let (status, _) = as_account(
+            &app,
+            &bob,
+            Method::DELETE,
+            &format!("/api/teams/{backend}/members/{bob_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (_, orgs) = as_account(&app, &bob, Method::GET, "/api/orgs", None).await;
+        let org = org_named(&orgs, "Acme");
+        assert_eq!(org["teams"][0]["name"], "Backend");
+        assert_eq!(org["teams"][0]["members"], json!([]));
+
+        // An admin manages members and teams, but not owners.
+        let (status, _) = as_account(
+            &app,
+            &ada,
+            Method::PATCH,
+            &format!("/api/orgs/{acme}/members/{bob_id}"),
+            Some(json!({ "role": "admin" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = as_account(
+            &app,
+            &bob,
+            Method::PUT,
+            &format!("/api/teams/{backend}/members/{bob_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        for (method, uri, body) in [
+            (
+                Method::PATCH,
+                format!("/api/orgs/{acme}/members/{bob_id}"),
+                Some(json!({ "role": "owner" })),
+            ),
+            (
+                Method::PATCH,
+                format!("/api/orgs/{acme}/members/{ada_id}"),
+                Some(json!({ "role": "member" })),
+            ),
+            (
+                Method::DELETE,
+                format!("/api/orgs/{acme}/members/{ada_id}"),
+                None,
+            ),
+            (Method::DELETE, format!("/api/orgs/{acme}"), None),
+        ] {
+            let (status, reply) = as_account(&app, &bob, method.clone(), &uri, body).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}: {reply}");
+        }
+        // An account must be in the org to join one of its teams. An invite can't make an owner,
+        // nor join a team of another org (team 1 is Ada's personal one).
+        let (status, _) = as_account(
+            &app,
+            &bob,
+            Method::PUT,
+            &format!("/api/teams/{backend}/members/{}", carol_user["id"]),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        for body in [
+            json!({ "role": "owner", "team_ids": [] }),
+            json!({ "role": "member", "team_ids": [backend, 1] }),
+        ] {
+            let (status, reply) = as_account(
+                &app,
+                &bob,
+                Method::POST,
+                &format!("/api/orgs/{acme}/invites"),
+                Some(body),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+        }
+
+        // The last owner can neither stop being one nor leave.
+        for (method, uri, body) in [
+            (
+                Method::PATCH,
+                format!("/api/orgs/{acme}/members/{ada_id}"),
+                Some(json!({ "role": "admin" })),
+            ),
+            (
+                Method::DELETE,
+                format!("/api/orgs/{acme}/members/{ada_id}"),
+                None,
+            ),
+        ] {
+            let (status, reply) = as_account(&app, &ada, method.clone(), &uri, body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{method} {uri}: {reply}");
+            assert!(reply.to_string().contains("one owner"), "{reply}");
+        }
+        // With a second owner, the first can leave, and the org and its teams are gone for them.
+        let (status, _) = as_account(
+            &app,
+            &ada,
+            Method::PATCH,
+            &format!("/api/orgs/{acme}/members/{bob_id}"),
+            Some(json!({ "role": "owner" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = as_account(
+            &app,
+            &ada,
+            Method::DELETE,
+            &format!("/api/orgs/{acme}/members/{ada_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (_, orgs) = as_account(&app, &ada, Method::GET, "/api/orgs", None).await;
+        assert!(!orgs.to_string().contains("Acme"), "{orgs}");
+        let (_, orgs) = as_account(&app, &bob, Method::GET, "/api/orgs", None).await;
+        let org = org_named(&orgs, "Acme");
+        assert_eq!(org["members"].as_array().unwrap().len(), 2, "{org}");
+        assert_eq!(
+            org["teams"][1]["members"],
+            json!([bob_id, dave_id]),
+            "{org}"
+        );
+
+        // A personal org doesn't change.
+        let personal = orgs[0]["id"].as_i64().unwrap();
+        let mine = orgs[0]["teams"][0]["id"].as_i64().unwrap();
+        for (method, uri, body) in [
+            (
+                Method::PATCH,
+                format!("/api/orgs/{personal}"),
+                Some(json!({ "name": "X" })),
+            ),
+            (
+                Method::POST,
+                format!("/api/orgs/{personal}/teams"),
+                Some(json!({ "name": "X" })),
+            ),
+            (
+                Method::POST,
+                format!("/api/orgs/{personal}/invites"),
+                Some(json!({ "role": "member", "team_ids": [] })),
+            ),
+            (Method::DELETE, format!("/api/teams/{mine}"), None),
+            (
+                Method::DELETE,
+                format!("/api/teams/{mine}/members/{bob_id}"),
+                None,
+            ),
+            (
+                Method::DELETE,
+                format!("/api/orgs/{personal}/members/{bob_id}"),
+                None,
+            ),
+            (Method::DELETE, format!("/api/orgs/{personal}"), None),
+        ] {
+            let (status, reply) = as_account(&app, &bob, method.clone(), &uri, body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{method} {uri}: {reply}");
+        }
+    }
+
+    #[tokio::test]
+    async fn deleting_a_team_moves_its_chats_home_and_takes_its_keys_and_projects() {
+        let state = test_state();
+        let (db, inference) = (state.db.clone(), Arc::clone(&state.inference));
+        let keys = inference.keys();
+        let app = router(state, None).unwrap();
+        let ada = sign_up_as(&app, EMAIL).await;
+        let (acme, [everyone, backend], token) = acme_with_invite(&app, &ada, "member").await;
+        let (_, user, _) = sign_up_invited(&app, "bob@example.com", &token).await;
+        let bob = UserId(user["id"].as_i64().unwrap());
+        let team = |id| crate::teams::Team {
+            id,
+            deployment_keys: false,
+        };
+        // Bob's chats in both teams, and a project and a saved key in each.
+        let chats = db
+            .call(move |conn| {
+                let mut chats = Vec::new();
+                for id in [everyone, backend] {
+                    let chat = crate::sessions::create(
+                        conn,
+                        crate::sessions::Owner {
+                            user: bob,
+                            team: team(id),
+                        },
+                        "a chat",
+                        "test/model",
+                        &Default::default(),
+                        "openrouter",
+                        Default::default(),
+                    )?;
+                    chats.push(chat.id);
+                    crate::projects::insert(conn, team(id), "A project")?;
+                }
+                Ok(chats)
+            })
+            .await
+            .unwrap();
+        for id in [everyone, backend] {
+            keys.save(team(id), "OPENAI_API_KEY", "sk-team-key-1234")
+                .await
+                .unwrap();
+        }
+
+        let (status, _) = as_account(
+            &app,
+            &ada,
+            Method::DELETE,
+            &format!("/api/teams/{backend}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let bobs_personal = db
+            .call(move |conn| crate::teams::personal(conn, bob))
+            .await
+            .unwrap()
+            .unwrap()
+            .id;
+        let chat_teams = |db: Db| {
+            let chats = chats.clone();
+            async move {
+                db.call(move |conn| {
+                    chats
+                        .iter()
+                        .map(|id| {
+                            conn.query_row(
+                                "SELECT team_id FROM chat_sessions WHERE id = ?1",
+                                [id],
+                                |r| r.get::<_, i64>(0),
+                            )
+                        })
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .await
+                .unwrap()
+            }
+        };
+        assert_eq!(chat_teams(db.clone()).await, [everyone, bobs_personal]);
+        assert!(keys.get(team(backend), "OPENAI_API_KEY").is_none());
+        assert!(keys.get(team(everyone), "OPENAI_API_KEY").is_some());
+        let projects: i64 = db
+            .call(|conn| conn.query_row("SELECT count(*) FROM projects", [], |r| r.get(0)))
+            .await
+            .unwrap();
+        assert_eq!(projects, 1);
+
+        // Deleting the org does the same for each of its teams, and only its owner may.
+        let (status, _) = as_account(
+            &app,
+            &ada,
+            Method::DELETE,
+            &format!("/api/orgs/{acme}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(chat_teams(db.clone()).await, [bobs_personal, bobs_personal]);
+        assert!(keys.get(team(everyone), "OPENAI_API_KEY").is_none());
+        let left: (i64, i64, i64) = db
+            .call(|conn| {
+                conn.query_row(
+                    "SELECT (SELECT count(*) FROM projects), (SELECT count(*) FROM invites),
+                            (SELECT count(*) FROM orgs)",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(left, (0, 0, 2), "the two personal orgs stay");
     }
 
     #[test]

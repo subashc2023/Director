@@ -420,6 +420,26 @@ const MIGRATIONS: &[&str] = &[
     BEGIN
         SELECT RAISE(ABORT, 'a chat with an account needs a team');
     END;",
+    // 21: invites to an org (`orgs`). A token is stored only as its hex SHA-256, like a login's.
+    // An invite is deleted when it is used, which is what makes it single-use, or revoked, and
+    // works until `expires_at`. Accepting it joins its org with `role` and its teams, which
+    // `invite_teams` lists so a deleted team drops out of the invites naming it.
+    "CREATE TABLE invites (
+        id         INTEGER PRIMARY KEY,
+        org_id     INTEGER NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
+        role       TEXT NOT NULL CHECK (role IN ('admin', 'member')),
+        token_hash TEXT NOT NULL UNIQUE,
+        created_by INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        expires_at TEXT NOT NULL
+    ) STRICT;
+    CREATE INDEX invites_by_org ON invites(org_id);
+    CREATE TABLE invite_teams (
+        invite_id INTEGER NOT NULL REFERENCES invites(id) ON DELETE CASCADE,
+        team_id   INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+        PRIMARY KEY (invite_id, team_id)
+    ) STRICT;
+    CREATE INDEX invite_teams_by_team ON invite_teams(team_id);",
 ];
 
 /// The schema version this build writes: the number of migrations.

@@ -25,6 +25,7 @@ use ts_rs::TS;
 use crate::db::Db;
 use crate::http::ApiError;
 use crate::keys::Keys;
+use crate::orgs;
 use crate::teams::{self, Team};
 
 const COOKIE_NAME: &str = "director_login";
@@ -99,6 +100,11 @@ pub struct SignUp {
     pub email: String,
     /// 15 to 256 characters.
     pub password: String,
+    /// An invite's token (`orgs::join`). With one, the account can be made after the first, and
+    /// joins the invite's org as it is made. Left out: only the first account can sign up.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub invite: Option<String>,
 }
 
 #[derive(Deserialize, TS)]
@@ -341,48 +347,93 @@ async fn sign_up(
     let email = parse_email(&input.email).map_err(ApiError::bad_request)?;
     parse_new_password(&input.password).map_err(ApiError::bad_request)?;
 
+    let invite = input.invite;
     // Cheap early answer; the transaction below is the check that counts.
-    if any_user(&auth.db).await? {
+    if invite.is_none() && any_user(&auth.db).await? {
         return Err(sign_up_closed());
     }
     let password_hash = auth.hash(input.password).await?;
     let (token, token_hash) = new_token()?;
     let user_agent = user_agent(&headers);
+    let invited = invite.is_some();
     let (user, adopted_keys) = auth
         .db
         .call(move |conn| {
             let tx = conn.transaction()?;
-            let taken: bool =
-                tx.query_row("SELECT EXISTS (SELECT 1 FROM users)", [], |r| r.get(0))?;
-            if taken {
-                return Ok(None);
+            let made = create_account(&tx, &email, &name, &password_hash, invite.as_deref())
+                .and_then(|made| {
+                    insert_login(&tx, made.0.id, &token_hash, user_agent.as_deref())?;
+                    Ok(made)
+                });
+            if made.is_ok() {
+                tx.commit()?;
             }
-            let user = tx.query_row(
-                "INSERT INTO users (email, name, password_hash) VALUES (?1, ?2, ?3)
-                 RETURNING id, email, name, created_at",
-                (&email, &name, &password_hash),
-                user_from_row,
-            )?;
-            // The first account is the operator. It adopts what nobody owns (the chat from
-            // before accounts, and keys and projects from before teams) in this same
-            // transaction, so a crash can't leave an account without them.
-            let team = teams::ensure_personal(&tx, UserId(user.id), true)?;
-            let adopted_keys = teams::adopt_unclaimed(&tx, UserId(user.id), team)?;
-            insert_login(&tx, user.id, &token_hash, user_agent.as_deref())?;
-            tx.commit()?;
-            Ok(Some((user, adopted_keys)))
+            Ok(made)
         })
-        .await?
-        .ok_or_else(sign_up_closed)?;
+        .await??;
     if adopted_keys > 0 {
         auth.keys.reload().await?;
     }
-    tracing::info!(user_id = user.id, "owner account created");
+    if invited {
+        tracing::info!(user_id = user.id, "account created with an invite");
+    } else {
+        tracing::info!(user_id = user.id, "owner account created");
+    }
     Ok((
         StatusCode::CREATED,
         [(header::SET_COOKIE, set_cookie(&token))],
         Json(user),
     ))
+}
+
+/// Makes an account, with its personal org, and returns it with how many saved keys it adopted
+/// (`Keys::reload` must then read them). Without `invite` it must be the first account: it is the
+/// operator, and adopts what nobody owns (the chat from before accounts, and keys and projects
+/// from before teams). With one, it joins the invite's org (`orgs::join`). Run it in the sign-up
+/// transaction, so a crash can't leave an account without what it adopted or joined.
+fn create_account(
+    conn: &Connection,
+    email: &str,
+    name: &str,
+    password_hash: &str,
+    invite: Option<&str>,
+) -> Result<(User, usize), ApiError> {
+    let taken: bool = match invite {
+        None => conn.query_row("SELECT EXISTS (SELECT 1 FROM users)", [], |r| r.get(0))?,
+        Some(_) => conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM users WHERE email = ?1)",
+            [email],
+            |r| r.get(0),
+        )?,
+    };
+    if taken {
+        return Err(match invite {
+            None => sign_up_closed(),
+            Some(_) => ApiError::new(
+                StatusCode::CONFLICT,
+                "an account with this email already exists; sign in to accept the invite",
+            ),
+        });
+    }
+    let user = conn.query_row(
+        "INSERT INTO users (email, name, password_hash) VALUES (?1, ?2, ?3)
+         RETURNING id, email, name, created_at",
+        (email, name, password_hash),
+        user_from_row,
+    )?;
+    let id = UserId(user.id);
+    let adopted_keys = match invite {
+        None => {
+            let team = teams::ensure_personal(conn, id, true)?;
+            teams::adopt_unclaimed(conn, id, team)?
+        }
+        Some(token) => {
+            teams::ensure_personal(conn, id, false)?;
+            orgs::join(conn, id, token)?;
+            0
+        }
+    };
+    Ok((user, adopted_keys))
 }
 
 fn sign_up_closed() -> ApiError {
@@ -683,8 +734,9 @@ fn user_agent(headers: &HeaderMap) -> Option<String> {
     Some(value.chars().take(USER_AGENT_MAX_CHARS).collect())
 }
 
-/// `raw` trimmed, 1 to 100 characters. The error is the reason, ready to show.
-fn parse_name(raw: &str) -> Result<String, String> {
+/// `raw` trimmed, 1 to 100 characters. The error is the reason, ready to show. Org and team
+/// names follow the same rule (`orgs`).
+pub(crate) fn parse_name(raw: &str) -> Result<String, String> {
     let name = raw.trim();
     if name.is_empty() {
         return Err("name must not be empty".to_owned());

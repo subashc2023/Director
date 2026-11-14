@@ -466,7 +466,70 @@ Each leaves `pnpm check` green; the structural ones change no behavior.
    - **API:** no request or response type changed; there is a team behind each route, not a new
      field.
 8. **Orgs, teams, invites:** routes and a Settings section; the team on chats; team keys; spend
-   per team.
+   per team. *In progress*, designed as follows:
+   - **Who may use a team:** an account in it, or an owner or admin of its org. Admins can add
+     themselves to any team anyway, so this grants nothing new, and it lets them manage a
+     team's keys without being in it. **Managing** (keys, members, teams, invites, the team's
+     spend) is for the org's owners and admins. `Team` gains `admin: bool`.
+   - **Personal orgs stay fixed:** one team, the owner alone, no invites or new teams, and they
+     can't be renamed, left or deleted. Someone working with others makes an org.
+   - **A new org** has its maker as owner and a team "Everyone" with them in it.
+   - **Routes** (`orgs.rs`, each next to its check). Changes answer 204 and the web app reloads
+     the list, except where noted:
+     ```
+     GET    /api/orgs                               login   Org[]: yours, personal first, with
+                                                            members and teams
+     POST   /api/orgs                {name}          login   201 Org
+     PATCH  /api/orgs/:id            {name}          admin
+     DELETE /api/orgs/:id                            owner   chats in its teams move to their
+                                                            accounts' personal teams; its keys
+                                                            and projects go
+     PATCH  /api/orgs/:id/members/:user {role}       admin   owner changes need an owner; the
+                                                            last owner stays
+     DELETE /api/orgs/:id/members/:user              admin   or yourself (leaving); an owner only
+                                                            by an owner, never the last; also
+                                                            leaves the org's teams
+     POST   /api/orgs/:id/teams      {name}          admin
+     PATCH  /api/teams/:id           {name}          admin
+     DELETE /api/teams/:id                           admin   chats move as above
+     PUT    /api/teams/:id/members/:user             admin   the account must be in the org
+     DELETE /api/teams/:id/members/:user             admin   or yourself
+     GET    /api/teams/:id/spend                     admin   TeamSpend
+     POST   /api/orgs/:id/invites    {role, team_ids} admin  201 CreatedInvite (the token, once)
+     GET    /api/orgs/:id/invites                    admin   Invite[]: unused and unexpired
+     DELETE /api/orgs/:id/invites/:id                admin
+     POST   /api/invites/lookup      {token}         public  InvitePreview
+     POST   /api/invites/accept      {token}         login   Org
+     POST   /api/auth/signup         {…, invite}     public  with a valid invite, also when
+                                                            sign-up is closed
+     ```
+   - **Invites:** the link is `/invite#<token>`, so the token stays in the fragment, which
+     browsers never send, rather than in server and proxy logs as `/invite/<token>` would; the
+     web app posts it in a body. A token is 256 bits, stored as its SHA-256. An invite lasts 7
+     days, is deleted when used (that is what makes it single-use), and names its teams in
+     `invite_teams`, whose foreign keys drop a deleted team, rather than the JSON list sketched
+     above. At most 100 unused per org. Accepting while already in the org is refused, and the
+     invite stays usable. Signing up with one makes a non-operator account and joins it in the
+     same transaction; an email that's taken is a 409.
+   - **Chats:** `Session.team_id`; `NewSession.team_id` (left out: the personal team) and
+     `SessionUpdate.team_id` take a team you may use, else 400, as `machine_id` does. A chat
+     whose team you leave stays in it and stops with the step-7 message until you pick another;
+     a deleted team's chats move to their accounts' personal teams, since a chat needs a team.
+     The web app starts a new chat in the team of your most recently used one, derived from the
+     chat list, so nothing new is stored.
+   - **The team routes take `?team=<id>`:** providers and their models, key saves, the Usage
+     page's OpenRouter routes, and new projects. `authenticate` resolves it (404 for a team you
+     may not use) and the personal team is the default. Saving or removing a key, and the
+     OpenRouter usage routes, are 403 for non-admins; members see a key's source but not its
+     last four characters.
+   - **Spend per team:** each model call records the team that paid
+     (`chat_entries.team_id`, backfilled from its chat), so a chat that moves keeps its past
+     spend where it was paid. `TeamSpend` reuses `PeriodSpend` (UTC today, ISO week, month, all
+     time) and counts unpriced calls.
+   - **Web:** an Organizations tab in Settings; the `/invite` page (join, or sign in or sign up
+     first); a team select in the model menu when you may use more than one team; a team select
+     on the Providers tab and the Usage page for the teams you manage, with the team's recorded
+     spend on Usage.
 9. **Hosting:** the public URL, `Secure` cookies, the sign-up setting, the manifest, the docs.
 10. **The sentinel**, verdicts in the web app, and the paid eval (folders plan steps 7 to 9).
 
