@@ -4,4 +4,8 @@ import type { ToolInfo } from "./ToolInfo";
 /**
  * A toolset and its tools, for a client.
  */
-export type ToolsetInfo = { id: string, label: string, tools: Array<ToolInfo>, };
+export type ToolsetInfo = { id: string, label: string, tools: Array<ToolInfo>, 
+/**
+ * Offered only while the session is in a workspace.
+ */
+needs_workspace: boolean, };

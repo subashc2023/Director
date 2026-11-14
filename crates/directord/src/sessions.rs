@@ -17,6 +17,7 @@ use crate::chat_completions::{CallOptions, Effort};
 use crate::chat_store::{self, ChatEntry, HISTORY_CHAR_BUDGET};
 use crate::money::UsdNanos;
 use crate::tools::{Policy, ToolSettings};
+use crate::workspaces::WorkspaceDir;
 
 /// Longest session title before the ellipsis, in characters.
 const TITLE_MAX_CHARS: usize = 80;
@@ -230,6 +231,8 @@ pub struct Settings {
     pub tools: ToolSettings,
     pub provider: String,
     pub options: CallOptions,
+    /// The directories of the workspace the session is in; `None` when it is in none.
+    pub workspace_dirs: Option<Vec<WorkspaceDir>>,
 }
 
 const COLUMNS: &str = "id, title, model, hidden_toolsets, tool_policies, awaiting_call_id, \
@@ -479,10 +482,13 @@ pub fn touch(conn: &Connection, id: i64) -> rusqlite::Result<()> {
 /// model call, which is how a change applies from the next call.
 pub fn settings(conn: &Connection, id: i64) -> rusqlite::Result<Settings> {
     conn.query_row(
-        "SELECT model, hidden_toolsets, tool_policies, provider, effort, max_output_tokens
-         FROM chat_sessions WHERE id = ?1",
+        "SELECT s.model, s.hidden_toolsets, s.tool_policies, s.provider, s.effort,
+                s.max_output_tokens, w.dirs AS workspace_dirs
+         FROM chat_sessions s LEFT JOIN workspaces w ON w.id = s.workspace_id
+         WHERE s.id = ?1",
         [id],
         |row| {
+            let dirs: Option<String> = row.get("workspace_dirs")?;
             Ok(Settings {
                 model: row.get("model")?,
                 tools: tool_settings_from_row(row)?,
@@ -492,6 +498,17 @@ pub fn settings(conn: &Connection, id: i64) -> rusqlite::Result<Settings> {
                     max_output_tokens: row.get("max_output_tokens")?,
                     conversation: None,
                 },
+                workspace_dirs: dirs
+                    .map(|json| {
+                        serde_json::from_str(&json).map_err(|err| {
+                            rusqlite::Error::FromSqlConversionFailure(
+                                0,
+                                rusqlite::types::Type::Text,
+                                format!("workspaces.dirs: {err}").into(),
+                            )
+                        })
+                    })
+                    .transpose()?,
             })
         },
     )
@@ -700,6 +717,8 @@ pub mod tests {
                     ("create_project", Policy::Ask),
                     ("get_budget", Policy::Allow),
                     ("calculate", Policy::Allow),
+                    ("list_dir", Policy::Allow),
+                    ("read_file", Policy::Allow),
                 ])
             );
 

@@ -197,9 +197,20 @@ The edit format is Pi's and Claude Code's: exact text, not diffs. Models rarely 
 unified diffs, and a mismatch is a clear error the model can fix.
 
 `search` needs `ignore` (gitignore-aware walking, by ripgrep's author) and the `regex` crate.
-`regex` 1.13.1 is already in the lockfile; `ignore` would be new. Its evidence (crates.io owner,
-repository, downloads) and the pinned version go into this plan before step 4 starts, for your OK.
-*Else:* drop `.gitignore` support and walk with `std::fs`.
+`regex` 1.13.1 is already in the lockfile; `ignore` would be new. *Else:* drop `.gitignore`
+support and walk with `walkdir` 2.5.0 (already in the lockfile) or `std::fs`, skipping `.git`,
+`node_modules` and `target` by name.
+
+**Evidence for `ignore`, for your OK** (read 2026-11-13 from `cargo info` and the crates.io API):
+
+- **Pin:** `ignore = "=0.4.34"`, released 2026-10-27 (17 days before). License Unlicense OR MIT;
+  needs Rust 1.88.
+- **Owner:** one, `BurntSushi` (Andrew Gallant, ripgrep's author). Repository
+  `github.com/BurntSushi/ripgrep/tree/master/crates/ignore`, ripgrep's own walker.
+- **Use:** 213 million downloads, 54 million recent.
+- **New crates it brings:** five: `ignore`, `globset`, `bstr`, `crossbeam-deque` and
+  `crossbeam-epoch`. Its other dependencies (`crossbeam-utils`, `log`, `memchr`,
+  `regex-automata`, `same-file`, `walkdir`, `winapi-util`) are already built.
 
 ### The shell runs scrubbed, bounded and stoppable
 
@@ -374,10 +385,24 @@ Each leaves `pnpm check` green; the structural step is separate.
    POST), tests, bindings. `sessions::create` keeps its signature: a new session joins its
    workspace through `update` in the same transaction.
 2. **Web:** the Workspaces button and page, the bottom-bar chip, the chat list label, the Config
-   tab's lines.
-3. **Daemon:** `fs_scope.rs` and its tests.
-4. **Daemon:** the read tools (`list_dir`, `read_file`, `search`) in the `files` toolset, offered
-   only in a workspace. The `ignore` dependency comes back for approval first.
+   tab's lines. *Deferred until after 3 to 6:* on 2026-11-13 another session ("Chat navigation
+   helper with summaries") had uncommitted edits to `app.css` and `conversation.tsx` in this
+   checkout, which this step also touches.
+3. **Done, with 4's first part, in one commit:** `fs_scope.rs` and its tests (7, passing on
+   Windows, junctions included). It landed with its first callers because `pnpm check` runs
+   clippy with `-D warnings`: a module with no caller can't be committed alone, and an `allow`
+   would be a pragma. Differences from the text above: the comparison is exact, not
+   case-insensitive (canonical paths already carry the disk's case, and case-insensitive
+   matching would wrongly match a sibling on a case-sensitive directory); `.pypirc` and
+   `.git-credentials` are protected too; a path that holds the data directory is refused as
+   well as one inside it.
+4. **`list_dir` and `read_file` done** (`file_tools.rs`), in the `files` toolset, offered only in
+   a workspace (`ToolsetInfo.needs_workspace`). The turn reads the workspace's directories with
+   the session's settings (a join), so a change applies from the next call. `read_file` stops
+   before the 20,000-character cap and says which offset to read next, rather than being cut.
+   The tools' outside needs (OpenRouter, the data directory) travel as one `ToolEnv`, which
+   keeps the turn functions under clippy's argument limit. **`search` waits** on the `ignore`
+   decision above.
 5. **Daemon:** `write_file` and `edit_file`; protected names ask; `running_call_id` and the
    "outcome unknown" repair.
 6. **Daemon:** `shell` (policy ask by default): scrubbed environment, timeout, tree kill on Stop

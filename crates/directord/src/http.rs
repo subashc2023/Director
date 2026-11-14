@@ -427,6 +427,7 @@ mod tests {
                 db.clone(),
                 Arc::clone(&inference),
                 Arc::clone(&openrouter),
+                std::env::temp_dir().into(),
             )),
             auth: Arc::new(Auth::new(db.clone())),
             // An existing directory these tests never put in a workspace.

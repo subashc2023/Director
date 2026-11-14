@@ -8,6 +8,8 @@ mod chat_completions;
 mod chat_store;
 mod db;
 mod families;
+mod file_tools;
+mod fs_scope;
 mod http;
 mod inference;
 mod keys;
@@ -79,6 +81,10 @@ async fn run() -> Result<(), BoxError> {
         PathBuf::from(env::var_os("DIRECTOR_DATA_DIR").unwrap_or(DEFAULT_DATA_DIR.into()));
     std::fs::create_dir_all(&data_dir)
         .map_err(|err| format!("creating data dir {}: {err}", data_dir.display()))?;
+    // As the OS resolves it, the form the workspaces' directories are compared in.
+    let data_dir: Arc<Path> = dunce::canonicalize(&data_dir)
+        .map_err(|err| format!("resolving data dir {}: {err}", data_dir.display()))?
+        .into();
     let db_path = data_dir.join("director.db");
     let db =
         db::Db::open(&db_path).map_err(|err| format!("opening {}: {err}", db_path.display()))?;
@@ -121,6 +127,7 @@ async fn run() -> Result<(), BoxError> {
         db.clone(),
         Arc::clone(&inference),
         Arc::clone(&openrouter),
+        Arc::clone(&data_dir),
     ));
 
     let web_dir = web_dir()?;

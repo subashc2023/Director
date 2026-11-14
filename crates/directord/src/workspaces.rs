@@ -234,7 +234,7 @@ fn resolve_dir(raw: &str, data_dir: &Path) -> Result<PathBuf, String> {
 }
 
 /// No prefix (Unix), or a drive letter (Windows); not a share (`\\server\share`) or a device.
-fn is_local(path: &Path) -> bool {
+pub fn is_local(path: &Path) -> bool {
     match path.components().next() {
         Some(Component::Prefix(prefix)) => {
             matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))

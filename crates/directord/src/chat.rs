@@ -39,6 +39,7 @@ use crate::chat_completions::{
 };
 use crate::chat_store::{self, ChatEntry, HISTORY_CHAR_BUDGET};
 use crate::db::Db;
+use crate::fs_scope::{self, ScopedPath};
 use crate::http::{ApiError, ApiErrorBody};
 use crate::inference::{Ended, Inference};
 use crate::money::UsdNanos;
@@ -218,9 +219,16 @@ pub struct Decision {
 pub struct Chat {
     db: Db,
     inference: Arc<Inference>,
-    /// For the `get_budget` tool.
-    openrouter: Arc<OpenRouter>,
+    env: Arc<ToolEnv>,
     turns: Mutex<Turns>,
+}
+
+/// What the tools need besides the database.
+struct ToolEnv {
+    /// For `get_budget`.
+    openrouter: Arc<OpenRouter>,
+    /// The daemon's data directory, resolved (`dunce::canonicalize`): no file tool may touch it.
+    data_dir: Arc<std::path::Path>,
 }
 
 #[derive(Default)]
@@ -359,11 +367,20 @@ fn check_workspace(
 }
 
 impl Chat {
-    pub fn new(db: Db, inference: Arc<Inference>, openrouter: Arc<OpenRouter>) -> Self {
+    /// `data_dir` must be resolved (`dunce::canonicalize`), like the workspaces' directories.
+    pub fn new(
+        db: Db,
+        inference: Arc<Inference>,
+        openrouter: Arc<OpenRouter>,
+        data_dir: Arc<std::path::Path>,
+    ) -> Self {
         Self {
             db,
             inference,
-            openrouter,
+            env: Arc::new(ToolEnv {
+                openrouter,
+                data_dir,
+            }),
             turns: Mutex::new(Turns::default()),
         }
     }
@@ -780,7 +797,10 @@ impl Chat {
             .db
             .call(move |conn| {
                 let settings = sessions::settings(conn, id)?;
-                let specs = tools::offered_specs(&settings.tools.hidden_toolsets);
+                let specs = tools::offered_specs(
+                    &settings.tools.hidden_toolsets,
+                    settings.workspace_dirs.is_some(),
+                );
                 let prompt = system_prompt(&chat_store::today(conn)?, &specs);
                 sessions::context(
                     conn,
@@ -849,7 +869,7 @@ impl Chat {
         let task = tokio::spawn(run_turn(
             self.db.clone(),
             Arc::clone(&self.inference),
-            Arc::clone(&self.openrouter),
+            Arc::clone(&self.env),
             id,
             stopped,
             sender,
@@ -958,7 +978,7 @@ struct TurnStats {
 async fn run_turn(
     db: Db,
     inference: Arc<Inference>,
-    openrouter: Arc<OpenRouter>,
+    env: Arc<ToolEnv>,
     session: i64,
     stop: watch::Receiver<bool>,
     live: watch::Sender<Live>,
@@ -973,7 +993,7 @@ async fn run_turn(
     let driven = drive_turn(
         &db,
         &inference,
-        &openrouter,
+        &env,
         &stop,
         &live,
         approved.as_deref(),
@@ -1007,14 +1027,14 @@ async fn run_turn(
 async fn drive_turn(
     db: &Db,
     inference: &Inference,
-    openrouter: &OpenRouter,
+    env: &ToolEnv,
     stop: &watch::Receiver<bool>,
     live: &watch::Sender<Live>,
     approved: Option<&str>,
     stats: &mut TurnStats,
 ) -> rusqlite::Result<()> {
     let session = stats.session;
-    if approved.is_some() && !answer_pending(db, openrouter, session, stop, approved).await? {
+    if approved.is_some() && !answer_pending(db, env, session, stop, approved).await? {
         return Ok(());
     }
     for _ in 0..MAX_MODEL_CALLS {
@@ -1039,7 +1059,10 @@ async fn drive_turn(
             );
             return notice(db, session, why).await;
         };
-        let specs = tools::offered_specs(&settings.tools.hidden_toolsets);
+        let specs = tools::offered_specs(
+            &settings.tools.hidden_toolsets,
+            settings.workspace_dirs.is_some(),
+        );
         let mut messages = vec![Message::System(system_prompt(&date, &specs))];
         messages.extend(history);
         live.send_replace(Live {
@@ -1122,7 +1145,7 @@ async fn drive_turn(
             return Ok(());
         }
 
-        if !answer_pending(db, openrouter, session, stop, None).await? {
+        if !answer_pending(db, env, session, stop, None).await? {
             return Ok(());
         }
     }
@@ -1161,7 +1184,7 @@ fn cut_reply(live: &Live, model: &str, cost: Option<UsdNanos>) -> Completion {
 /// unanswered, and the turn must end.
 async fn answer_pending(
     db: &Db,
-    openrouter: &OpenRouter,
+    env: &ToolEnv,
     session: i64,
     stop: &watch::Receiver<bool>,
     approved: Option<&str>,
@@ -1184,7 +1207,7 @@ async fn answer_pending(
         } else {
             let is_approved = approved == Some(call.id.as_str());
             if let CallStep::Waiting =
-                run_tool(db, openrouter, session, &settings.tools, call, is_approved).await?
+                run_tool(db, env, session, &settings, call, is_approved).await?
             {
                 let call_id = call.id.clone();
                 db.call(move |conn| sessions::set_awaiting(conn, session, &call_id))
@@ -1204,19 +1227,22 @@ enum CallStep {
     Waiting,
 }
 
-/// Handles one tool call, in this order: a tool that doesn't exist, or whose toolset the session
-/// hides, gets an error result and doesn't run, even though the model called it anyway; then a
-/// denied tool; then invalid arguments; then, unless the user already `approved` this call, an
-/// ask stops here; otherwise the tool runs. An approved call skips only the deny and ask checks.
+/// Handles one tool call, in this order: a tool that doesn't exist, whose toolset the session
+/// hides, or that needs a workspace the session isn't in, gets an error result and doesn't run,
+/// even though the model called it anyway; then a denied tool; then invalid arguments; then a file
+/// tool's path, which `fs_scope` must allow; then, unless the user already `approved` this call,
+/// an ask stops here, and so does a file tool on a protected name whatever its policy; otherwise
+/// the tool runs. An approved call skips only the deny and ask checks.
 /// A database tool's effects and its result row commit in one transaction: after a crash such a
-/// call either has its result or never ran. `get_budget` only reads OpenRouter, so it runs first
-/// and its result is stored after. A tool that runs is timed around its run alone: not the wait
-/// for approval, for the database connection, or for storing the result.
+/// call either has its result or never ran. `get_budget` and the read-only file tools change
+/// nothing, so they run first and their result is stored after. A tool that runs is timed around
+/// its run alone: not the wait for approval, for the database connection, or for storing the
+/// result.
 async fn run_tool(
     db: &Db,
-    openrouter: &OpenRouter,
+    env: &ToolEnv,
     session: i64,
-    settings: &ToolSettings,
+    settings: &sessions::Settings,
     call: &ToolCall,
     approved: bool,
 ) -> rusqlite::Result<CallStep> {
@@ -1225,9 +1251,15 @@ async fn run_tool(
         store_result(db, session, call, outcome, None).await?;
         return Ok(CallStep::Answered);
     };
-    let policy = settings.policy(&call.name);
-    if settings.is_hidden(toolset) {
+    let dirs = settings.workspace_dirs.as_deref();
+    let policy = settings.tools.policy(&call.name);
+    if settings.tools.is_hidden(toolset) {
         let why = format!("{} isn't offered in this session", call.name);
+        skip(db, session, call, &why).await?;
+        return Ok(CallStep::Answered);
+    }
+    if tools::needs_workspace(toolset) && dirs.is_none() {
+        let why = format!("{} needs the chat to be in a workspace", call.name);
         skip(db, session, call, &why).await?;
         return Ok(CallStep::Answered);
     }
@@ -1243,13 +1275,43 @@ async fn run_tool(
             return Ok(CallStep::Answered);
         }
     };
-    if policy == Policy::Ask && !approved {
+    let scoped = match &tool {
+        Tool::File(file) => {
+            let file = file.clone();
+            let dirs = dirs.map(<[_]>::to_vec).unwrap_or_default();
+            let data_dir = Arc::clone(&env.data_dir);
+            let resolved = tokio::task::spawn_blocking(move || {
+                fs_scope::resolve(&dirs, &data_dir, file.path(), file.access())
+            })
+            .await
+            .expect("the path check panicked");
+            match resolved {
+                Ok(scoped) => Some(scoped),
+                Err(why) => {
+                    store_result(db, session, call, Outcome::error(why), None).await?;
+                    return Ok(CallStep::Answered);
+                }
+            }
+        }
+        _ => None,
+    };
+    let protected = scoped.as_ref().is_some_and(ScopedPath::is_protected);
+    if (policy == Policy::Ask || protected) && !approved {
         return Ok(CallStep::Waiting);
     }
     match tool {
+        Tool::File(file) => {
+            let scoped = scoped.expect("a file tool's path is resolved above");
+            let started = Instant::now();
+            let outcome = tokio::task::spawn_blocking(move || file.run(&scoped))
+                .await
+                .expect("a file tool panicked");
+            let ran_for = started.elapsed();
+            store_result(db, session, call, outcome, Some(ran_for)).await?;
+        }
         Tool::GetBudget => {
             let started = Instant::now();
-            let outcome = tools::get_budget(openrouter).await;
+            let outcome = tools::get_budget(&env.openrouter).await;
             let ran_for = started.elapsed();
             store_result(db, session, call, outcome, Some(ran_for)).await?;
         }
@@ -1481,6 +1543,8 @@ mod tests {
         fake: FakeEndpoint,
         /// Owns `SESSION`, whose model is `vendor/model`, the daemon's default.
         user: UserId,
+        /// `data/` is the daemon's data directory, and `ws/` a directory for workspaces.
+        files: tempfile::TempDir,
     }
 
     async fn harness(script: Vec<Reply>) -> Harness {
@@ -1490,10 +1554,16 @@ mod tests {
             (crate::anthropic::KEY_VAR, "sk-ant-test"),
         ]);
         let db = Db::open_in_memory().unwrap();
+        let files = tempfile::tempdir().unwrap();
+        for dir in ["data", "ws"] {
+            std::fs::create_dir(files.path().join(dir)).unwrap();
+        }
+        let data_dir = dunce::canonicalize(files.path().join("data")).unwrap();
         let chat = Arc::new(Chat::new(
             db.clone(),
             inference_at(&fake, keys),
             keyless_openrouter(),
+            data_dir.into(),
         ));
         let user = db
             .call(|conn| {
@@ -1517,6 +1587,7 @@ mod tests {
             db,
             fake,
             user,
+            files,
         }
     }
 
@@ -1821,9 +1892,9 @@ mod tests {
         assert_eq!(messages[0]["role"], "system");
         let prompt = messages[0]["content"].as_str().unwrap();
         assert!(prompt.contains("Today's date (UTC) is 20"));
-        // With every tool on, the prompt lists each one, from the same descriptions the model's
-        // `tools` field carries.
-        for tool in tools::infos() {
+        // With every tool on that a chat in no workspace has, the prompt lists each one, from the
+        // same descriptions the model's `tools` field carries.
+        for tool in tools::offered_specs(&[], false) {
             assert!(
                 prompt.contains(&format!("- {}: {}", tool.name, tool.description)),
                 "{}",
@@ -2156,6 +2227,7 @@ mod tests {
             h.db.clone(),
             Arc::new(inference),
             keyless_openrouter(),
+            Arc::clone(&h.chat.env.data_dir),
         ));
         slot.set(Arc::clone(&h.chat)).ok().unwrap();
         let fields = json!({ "provider": "anthropic", "model": "claude-haiku-5-5" });
@@ -2621,6 +2693,7 @@ mod tests {
             db.clone(),
             inference_at(&fake, Keys::detached(&[])),
             keyless_openrouter(),
+            std::env::temp_dir().into(),
         ));
         let user = db
             .call(|conn| {
@@ -3037,7 +3110,7 @@ mod tests {
         assert_eq!(session["hidden_toolsets"], json!(["usage"]));
         assert_eq!(
             session["tool_policies"],
-            json!({ "calculate": "allow", "create_project": "ask", "get_budget": "allow", "list_projects": "allow" })
+            json!({ "calculate": "allow", "create_project": "ask", "get_budget": "allow", "list_dir": "allow", "list_projects": "allow", "read_file": "allow" })
         );
         assert_eq!(session["awaiting_approval"], Value::Null);
         assert_eq!(session["running"], true);
@@ -3280,32 +3353,32 @@ mod tests {
         };
         assert_eq!(
             patch(json!({})).await,
-            json!({ "calculate": "allow", "create_project": "allow", "get_budget": "allow", "list_projects": "allow" }),
+            json!({ "calculate": "allow", "create_project": "allow", "get_budget": "allow", "list_dir": "allow", "list_projects": "allow", "read_file": "allow" }),
             "every tool shows, allow by default"
         );
         assert_eq!(
             patch(json!({ "tool_policies": { "create_project": "ask" } })).await,
-            json!({ "calculate": "allow", "create_project": "ask", "get_budget": "allow", "list_projects": "allow" })
+            json!({ "calculate": "allow", "create_project": "ask", "get_budget": "allow", "list_dir": "allow", "list_projects": "allow", "read_file": "allow" })
         );
         // The next PATCH names other tools: create_project keeps its policy.
         assert_eq!(
             patch(json!({ "tool_policies": { "get_budget": "deny", "list_projects": "ask" } }))
                 .await,
-            json!({ "calculate": "allow", "create_project": "ask", "get_budget": "deny", "list_projects": "ask" })
+            json!({ "calculate": "allow", "create_project": "ask", "get_budget": "deny", "list_dir": "allow", "list_projects": "ask", "read_file": "allow" })
         );
         // Naming a tool sets it, allow included, and the others stay.
         assert_eq!(
             patch(json!({ "tool_policies": { "create_project": "allow" } })).await,
-            json!({ "calculate": "allow", "create_project": "allow", "get_budget": "deny", "list_projects": "ask" })
+            json!({ "calculate": "allow", "create_project": "allow", "get_budget": "deny", "list_dir": "allow", "list_projects": "ask", "read_file": "allow" })
         );
         // Other fields, and an empty map, leave them be.
         assert_eq!(
             patch(json!({ "model": "a/b", "hidden_toolsets": ["usage"] })).await,
-            json!({ "calculate": "allow", "create_project": "allow", "get_budget": "deny", "list_projects": "ask" })
+            json!({ "calculate": "allow", "create_project": "allow", "get_budget": "deny", "list_dir": "allow", "list_projects": "ask", "read_file": "allow" })
         );
         assert_eq!(
             patch(json!({ "tool_policies": {} })).await,
-            json!({ "calculate": "allow", "create_project": "allow", "get_budget": "deny", "list_projects": "ask" })
+            json!({ "calculate": "allow", "create_project": "allow", "get_budget": "deny", "list_dir": "allow", "list_projects": "ask", "read_file": "allow" })
         );
     }
 
@@ -4092,9 +4165,17 @@ mod tests {
             [
                 ("projects", "Projects"),
                 ("usage", "Usage"),
-                ("calculator", "Calculator")
+                ("calculator", "Calculator"),
+                ("files", "Files")
             ]
         );
+        let needs_workspace: Vec<bool> = body
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["needs_workspace"].as_bool().unwrap())
+            .collect();
+        assert_eq!(needs_workspace, [false, false, false, true]);
         let tools: Vec<&Value> = body
             .as_array()
             .unwrap()
@@ -4111,7 +4192,9 @@ mod tests {
                 ("list_projects", false),
                 ("create_project", true),
                 ("get_budget", false),
-                ("calculate", false)
+                ("calculate", false),
+                ("list_dir", false),
+                ("read_file", false)
             ]
         );
         assert_eq!(body[0]["tools"].as_array().unwrap().len(), 2);
@@ -4396,6 +4479,97 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn the_file_tools_work_only_in_the_chats_workspace_and_protected_names_ask() {
+        let h = harness(vec![
+            calls_reply(&[("c1", "read_file", r#"{"path":"notes.md"}"#)]),
+            text_reply("no workspace"),
+            calls_reply(&[
+                ("c2", "list_dir", r#"{"path":"."}"#),
+                ("c3", "read_file", r#"{"path":"notes.md","offset":2}"#),
+                ("c4", "read_file", r#"{"path":"../data/secret.key"}"#),
+                ("c5", "read_file", r#"{"path":".env"}"#),
+            ]),
+            text_reply("done"),
+        ])
+        .await;
+        let ws = h.files.path().join("ws");
+        std::fs::write(ws.join("notes.md"), "first\nsecond\n").unwrap();
+        std::fs::write(ws.join(".env"), "TOKEN=x").unwrap();
+        std::fs::write(h.files.path().join("data/secret.key"), "k").unwrap();
+
+        // In no workspace: the file tools aren't offered, and a call anyway doesn't run.
+        let entries = h.say("read my notes").await;
+        assert!(
+            !h.request_tools(0)
+                .unwrap()
+                .contains(&"read_file".to_owned())
+        );
+        assert_eq!(
+            results(&entries),
+            [(
+                "c1".to_owned(),
+                "read_file needs the chat to be in a workspace".to_owned(),
+                true
+            )]
+        );
+
+        let dirs = json!([{ "path": dunce::canonicalize(&ws).unwrap(), "writable": false }]);
+        let user = h.user;
+        h.db.call(move |conn| {
+            conn.execute(
+                "INSERT INTO workspaces (user_id, name, dirs) VALUES (?1, 'W', ?2)",
+                rusqlite::params![user.0, dirs.to_string()],
+            )?;
+            let id = conn.last_insert_rowid();
+            conn.execute(
+                "UPDATE chat_sessions SET workspace_id = ?1 WHERE id = ?2",
+                [id, SESSION],
+            )
+        })
+        .await
+        .unwrap();
+
+        // In one: they're offered and read inside it; the data directory is refused, and a
+        // protected name waits for the user although read_file is allowed.
+        let entries = h.say("now?").await;
+        let offered = h.request_tools(2).unwrap();
+        assert!(offered.ends_with(&["list_dir".to_owned(), "read_file".to_owned()]));
+        let got = results(&entries);
+        assert_eq!(got.len(), 4, "c1 to c4 answered, c5 waiting: {got:?}");
+        let (_, listing, failed) = &got[1];
+        assert!(!failed);
+        assert!(
+            listing.contains("\nf .env 7\n") && listing.contains("\nf notes.md 13\n"),
+            "{listing}"
+        );
+        assert_eq!(
+            got[2],
+            ("c3".to_owned(), "     2\tsecond\n".to_owned(), false)
+        );
+        let (_, why, failed) = &got[3];
+        assert!(*failed && why.contains("data directory"), "{why}");
+        assert_eq!(awaiting(&h).await.as_deref(), Some("c5"));
+
+        h.chat
+            .decide(
+                h.user,
+                SESSION,
+                Decision {
+                    call_id: "c5".into(),
+                    allow: true,
+                },
+            )
+            .await
+            .unwrap();
+        h.chat.wait_for_turn(SESSION).await;
+        let got = results(&h.transcript().await);
+        assert_eq!(
+            got[4],
+            ("c5".to_owned(), "     1\tTOKEN=x\n".to_owned(), false)
+        );
     }
 
     /// The tool results of a transcript as (call id, whether it has a duration), in order.
@@ -4988,6 +5162,7 @@ mod tests {
             db.clone(),
             inference_at(&fake, Keys::detached(&[])),
             keyless_openrouter(),
+            std::env::temp_dir().into(),
         ));
         let user = db
             .call(|conn| {

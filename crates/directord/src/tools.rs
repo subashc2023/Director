@@ -13,6 +13,8 @@ use serde_json::{Value, json};
 use ts_rs::TS;
 
 use crate::chat_completions::ToolSpec;
+use crate::file_tools;
+use crate::fs_scope::{Access, ScopedPath};
 use crate::money::UsdNanos;
 use crate::openrouter::{Balance, Budget, KeyStatus, OpenRouter, OpenRouterError, PeriodSpend};
 use crate::projects;
@@ -61,6 +63,47 @@ pub enum Tool {
     GetBudget,
     /// Evaluates arithmetic (see `calculate`). Reads and changes nothing.
     Calculate { expression: String },
+    /// Works on a file or directory in the session's workspace (`file_tools`), after `fs_scope`
+    /// allows its path.
+    File(FileTool),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum FileTool {
+    ListDir {
+        path: String,
+    },
+    /// `offset` is 1-based; both are checked by `Tool::parse`.
+    ReadFile {
+        path: String,
+        offset: usize,
+        limit: usize,
+    },
+}
+
+impl FileTool {
+    /// The path as the model gave it.
+    pub fn path(&self) -> &str {
+        match self {
+            FileTool::ListDir { path } | FileTool::ReadFile { path, .. } => path,
+        }
+    }
+
+    pub fn access(&self) -> Access {
+        match self {
+            FileTool::ListDir { .. } | FileTool::ReadFile { .. } => Access::Read,
+        }
+    }
+
+    /// Runs the tool on `path`, which `fs_scope::resolve` allowed for `self.access()`. Blocks.
+    pub fn run(&self, path: &ScopedPath) -> Outcome {
+        match self {
+            FileTool::ListDir { .. } => file_tools::list_dir(path.path()),
+            FileTool::ReadFile { offset, limit, .. } => {
+                file_tools::read_file(path.path(), *offset, *limit)
+            }
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -85,6 +128,20 @@ struct CalculateArguments {
     expression: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PathArguments {
+    path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadFileArguments {
+    path: String,
+    offset: Option<usize>,
+    limit: Option<usize>,
+}
+
 /// What a session does when the model calls a tool. A new session allows every tool.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
@@ -104,6 +161,8 @@ struct Toolset {
     id: &'static str,
     label: &'static str,
     tools: &'static [&'static str],
+    /// Offered only while the session is in a workspace.
+    needs_workspace: bool,
 }
 
 /// In offer order: `specs` lists the tools in the same order.
@@ -112,16 +171,25 @@ const TOOLSETS: &[Toolset] = &[
         id: "projects",
         label: "Projects",
         tools: &["list_projects", "create_project"],
+        needs_workspace: false,
     },
     Toolset {
         id: "usage",
         label: "Usage",
         tools: &["get_budget"],
+        needs_workspace: false,
     },
     Toolset {
         id: "calculator",
         label: "Calculator",
         tools: &["calculate"],
+        needs_workspace: false,
+    },
+    Toolset {
+        id: "files",
+        label: "Files",
+        tools: &["list_dir", "read_file"],
+        needs_workspace: true,
     },
 ];
 
@@ -196,6 +264,47 @@ pub fn specs() -> Vec<ToolSpec> {
                 "additionalProperties": false,
             }),
         },
+        ToolSpec {
+            name: "list_dir",
+            description: "List a directory in the chat's workspace: one entry a line, sorted, as `d name/`, `f name size` (bytes) or `l name` (a link); at most 1,000.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Absolute, or relative to the workspace's first directory. \".\" is that directory."
+                    }
+                },
+                "required": ["path"],
+                "additionalProperties": false,
+            }),
+        },
+        ToolSpec {
+            name: "read_file",
+            description: "Read a text file in the chat's workspace as numbered lines. Long output stops early and says which offset to read from next.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Absolute, or relative to the workspace's first directory."
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "The first line to show, from 1. Default 1."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": file_tools::MAX_LINES,
+                        "description": "How many lines to show, at most 2,000. Default 2,000."
+                    }
+                },
+                "required": ["path"],
+                "additionalProperties": false,
+            }),
+        },
     ]
 }
 
@@ -230,6 +339,8 @@ pub struct ToolsetInfo {
     pub id: String,
     pub label: String,
     pub tools: Vec<ToolInfo>,
+    /// Offered only while the session is in a workspace.
+    pub needs_workspace: bool,
 }
 
 /// Every toolset with its tools, in offer order.
@@ -239,6 +350,7 @@ pub fn toolsets() -> Vec<ToolsetInfo> {
         .map(|set| ToolsetInfo {
             id: set.id.to_owned(),
             label: set.label.to_owned(),
+            needs_workspace: set.needs_workspace,
             tools: infos()
                 .into_iter()
                 .filter(|info| set.tools.contains(&info.name.as_str()))
@@ -255,12 +367,22 @@ pub fn toolset_of(tool: &str) -> Option<&'static str> {
         .map(|set| set.id)
 }
 
-/// The tools offered to a session that has hidden the toolsets `hidden`.
-pub fn offered_specs(hidden: &[String]) -> Vec<ToolSpec> {
+/// Whether toolset `id` needs the session to be in a workspace.
+pub fn needs_workspace(id: &str) -> bool {
+    TOOLSETS
+        .iter()
+        .any(|set| set.id == id && set.needs_workspace)
+}
+
+/// The tools offered to a session that has hidden the toolsets `hidden`, and is or isn't
+/// `in_workspace`.
+pub fn offered_specs(hidden: &[String], in_workspace: bool) -> Vec<ToolSpec> {
     specs()
         .into_iter()
         .filter(|spec| {
-            toolset_of(spec.name).is_some_and(|id| !hidden.iter().any(|hidden| hidden == id))
+            toolset_of(spec.name).is_some_and(|id| {
+                !hidden.iter().any(|hidden| hidden == id) && (in_workspace || !needs_workspace(id))
+            })
         })
         .collect()
 }
@@ -337,6 +459,26 @@ impl Tool {
                 Ok(Tool::Calculate {
                     expression: args.expression,
                 })
+            }
+            "list_dir" => {
+                let args: PathArguments = serde_json::from_str(arguments).map_err(invalid)?;
+                Ok(Tool::File(FileTool::ListDir { path: args.path }))
+            }
+            "read_file" => {
+                let args: ReadFileArguments = serde_json::from_str(arguments).map_err(invalid)?;
+                let offset = args.offset.unwrap_or(1);
+                let limit = args.limit.unwrap_or(file_tools::MAX_LINES);
+                if offset == 0 {
+                    return Err("offset counts from 1".to_owned());
+                }
+                if limit == 0 || limit > file_tools::MAX_LINES {
+                    return Err(format!("limit must be 1 to {}", file_tools::MAX_LINES));
+                }
+                Ok(Tool::File(FileTool::ReadFile {
+                    path: args.path,
+                    offset,
+                    limit,
+                }))
             }
             _ => Err(unknown_tool(name)),
         }
@@ -844,10 +986,17 @@ mod tests {
         let names: Vec<&str> = infos.iter().map(|i| i.name.as_str()).collect();
         assert_eq!(
             names,
-            ["list_projects", "create_project", "get_budget", "calculate"]
+            [
+                "list_projects",
+                "create_project",
+                "get_budget",
+                "calculate",
+                "list_dir",
+                "read_file"
+            ]
         );
         let writes: Vec<bool> = infos.iter().map(|i| i.writes).collect();
-        assert_eq!(writes, [false, true, false, false]);
+        assert_eq!(writes, [false, true, false, false, false, false]);
         assert!(infos.iter().all(|i| !i.description.is_empty()));
         // The model sees the output's shape; descriptions don't spend tokens restating the format.
         assert!(infos.iter().all(|i| !i.description.contains("JSON")));
@@ -864,7 +1013,7 @@ mod tests {
     #[test]
     fn hidden_toolsets_are_left_out_of_the_offer() {
         let offered = |hidden: &[&str]| -> Vec<&'static str> {
-            offered_specs(&names(hidden))
+            offered_specs(&names(hidden), false)
                 .iter()
                 .map(|s| s.name)
                 .collect()
@@ -880,6 +1029,47 @@ mod tests {
         );
         assert_eq!(offered(&["usage", "projects"]), ["calculate"]);
         assert!(offered(&["usage", "projects", "calculator"]).is_empty());
+    }
+
+    #[test]
+    fn the_file_tools_are_offered_only_in_a_workspace() {
+        let offered = |hidden: &[&str], in_workspace: bool| -> Vec<&'static str> {
+            offered_specs(&names(hidden), in_workspace)
+                .iter()
+                .map(|s| s.name)
+                .collect()
+        };
+        let all = ["projects", "usage", "calculator"];
+        assert!(offered(&all, false).is_empty());
+        assert_eq!(offered(&all, true), ["list_dir", "read_file"]);
+        assert!(offered(&["projects", "usage", "calculator", "files"], true).is_empty());
+        assert!(needs_workspace("files") && !needs_workspace("projects"));
+    }
+
+    #[test]
+    fn file_tool_arguments_are_checked_and_defaulted() {
+        assert_eq!(
+            Tool::parse("read_file", r#"{"path":"a.txt"}"#),
+            Ok(Tool::File(FileTool::ReadFile {
+                path: "a.txt".into(),
+                offset: 1,
+                limit: file_tools::MAX_LINES
+            }))
+        );
+        assert_eq!(
+            Tool::parse("list_dir", r#"{"path":"."}"#),
+            Ok(Tool::File(FileTool::ListDir { path: ".".into() }))
+        );
+        for bad in [
+            r#"{"path":"a","offset":0}"#,
+            r#"{"path":"a","limit":0}"#,
+            r#"{"path":"a","limit":2001}"#,
+            r#"{"path":"a","offset":-1}"#,
+            r#"{"offset":1}"#,
+            r#"{"path":"a","extra":1}"#,
+        ] {
+            assert!(Tool::parse("read_file", bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -944,6 +1134,8 @@ mod tests {
                 ("create_project".to_owned(), Policy::Allow),
                 ("get_budget".to_owned(), Policy::Deny),
                 ("calculate".to_owned(), Policy::Allow),
+                ("list_dir".to_owned(), Policy::Allow),
+                ("read_file".to_owned(), Policy::Allow),
             ])
         );
     }
@@ -955,6 +1147,7 @@ mod tests {
             let args = match spec.name {
                 "create_project" => r#"{"name":"x"}"#,
                 "calculate" => r#"{"expression":"1"}"#,
+                "list_dir" | "read_file" => r#"{"path":"."}"#,
                 _ => "{}",
             };
             assert!(Tool::parse(spec.name, args).is_ok(), "{}", spec.name);
