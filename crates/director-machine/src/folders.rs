@@ -27,7 +27,7 @@ pub struct FolderListing {
 /// The folder's subfolders, to pick a chat's folders from; without `raw`, the home folder's.
 /// Refused, with a message for the client: a relative path, a network share or device path, a
 /// missing folder or not a folder, and a folder that can't be read. Reads the filesystem.
-pub fn list_folder(raw: Option<&str>) -> Result<FolderListing, String> {
+pub(crate) fn list_folder(raw: Option<&str>) -> Result<FolderListing, String> {
     let home;
     let raw = match raw {
         Some(raw) => raw,
@@ -67,7 +67,7 @@ pub fn list_folder(raw: Option<&str>) -> Result<FolderListing, String> {
 /// relative path, a network share or device path, a missing folder or not a folder, a
 /// filesystem root, the same folder twice, one inside another, and the daemon's `data_dir`
 /// (resolved), anything inside it or anything holding it. Reads the filesystem.
-pub fn check(raw: &[String], data_dir: &Path) -> Result<Vec<String>, String> {
+pub(crate) fn check(raw: &[String], data_dir: &Path) -> Result<Vec<String>, String> {
     if raw.len() > MAX_FOLDERS {
         return Err(format!(
             "a chat holds at most {MAX_FOLDERS} folders, not {}",
@@ -139,7 +139,7 @@ fn unicode(path: PathBuf, given: &str) -> Result<String, String> {
 }
 
 /// No prefix (Unix), or a drive letter (Windows); not a share (`\\server\share`) or a device.
-pub fn is_local(path: &Path) -> bool {
+pub(crate) fn is_local(path: &Path) -> bool {
     match path.components().next() {
         Some(Component::Prefix(prefix)) => {
             matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))

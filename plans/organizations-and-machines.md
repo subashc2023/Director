@@ -146,21 +146,30 @@ pub enum Op {
     /// Before a chat's folders are saved: each resolved, or why not (today's `folders::check`,
     /// plus "is under a shared root").
     CheckFolders { folders: Vec<String> },
-    /// A file tool (later the shell) in the chat's folders. Without `approved`, a protected name
-    /// answers `NeedsApproval` instead of running.
-    Run { folders: Vec<String>, call: ToolCall, approved: bool },
+    /// A file tool (later the shell) as the model wrote it, in the chat's folders. Unless
+    /// `approved`, it answers `NeedsApproval` instead of running when `ask` (the server's policy
+    /// for the tool) or when its path is protected. The path is checked first, so a call that
+    /// can't run is refused without asking anyone (today's order).
+    Run { folders: Vec<String>, tool: String, arguments: String, ask: bool, approved: bool },
 }
 
 pub struct Reply { pub id: u64, pub result: Answer }
 pub enum Answer {
-    Folders(FolderListing),
+    Folders(Result<FolderListing, String>),
     Checked(Result<Vec<String>, String>),
     Ran(Outcome),
     NeedsApproval,
-    /// Not run: outside the shared roots, an unknown op from a newer server, a bad request.
+    /// Not run: a path that isn't allowed, a call the machine can't parse (an unknown tool from
+    /// a newer server), and later, outside the shared roots.
     Refused(String),
 }
 ```
+
+*Built in step 2:* `Op`, `Answer` and `serve(op, data_dir) -> Answer`. The machine parses the
+call again with the same code the server uses (`FileTool::parse`), rather than trusting a parsed
+form. `ask` was added once it was clear the server can't decide alone: only the machine knows
+whether a path is protected. `Request`, `Reply` and their JSON come with the relay in step 3, and
+the shared roots (a `Shared` argument to `serve`) with the binary in step 4.
 
 Routes, all next to their permission check:
 
@@ -340,7 +349,9 @@ Each leaves `pnpm check` green; the structural ones change no behavior.
    folder checks into it; `directord` depends on it. Tests move unchanged. *Done:* `Outcome`
    moved too, since the file tools return it; the `/api/folders` route stays in `directord`.
 2. **Structural:** the protocol types and `serve`; `directord`'s file tools and folder routes
-   call `serve` in process.
+   call `serve` in process. *Done.* One change in a crash's window: a writing call is marked
+   running before the machine checks its path, so a crash during that check reports "outcome
+   unknown" where it said "not run". A machine elsewhere needs that order, and it errs safe.
 3. **Machines on the server:** the migration (`machines`, join codes, `chat_sessions.machine_id`,
    "This computer"), the relay, the routes, machine tokens, revoking.
 4. **The `director-machine` binary:** join, share, the poll loop, then service installation per

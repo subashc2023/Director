@@ -1,14 +1,16 @@
 //! director-machine: what touches a computer's disk on a Director server's behalf. The file tools
 //! (`file_tools`), the check that holds every path they get to a chat's folders (`fs_scope`), and
-//! the checks and listing for choosing those folders (`folders`).
+//! the checks and listing for choosing those folders (`folders`), all reached through one
+//! function, `protocol::serve`.
 //!
-//! The server, `directord`, calls it in process for its own disk. The `director-machine` program
-//! will call it for requests from a server elsewhere (plans/organizations-and-machines.md), so
-//! both run the same code.
+//! The server, `directord`, calls `serve` in process for its own disk. The `director-machine`
+//! program will call it for requests from a server elsewhere (plans/organizations-and-machines.md),
+//! so both run the same code.
 
 pub mod file_tools;
 pub mod folders;
-pub mod fs_scope;
+mod fs_scope;
+pub mod protocol;
 
 /// Longest tool output kept, in characters; the rest is cut with a note.
 pub const MAX_OUTPUT_CHARS: usize = 20_000;

@@ -28,8 +28,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use director_machine::Outcome;
-use director_machine::folders;
-use director_machine::fs_scope::{self, ScopedPath};
+use director_machine::protocol::{self, Answer, Op};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -383,13 +382,20 @@ impl Chat {
         }
     }
 
-    /// `folders::check` on a blocking thread, since it reads the filesystem.
+    /// Asks the machine to check `raw` (`Op::CheckFolders`), on a blocking thread, since it reads
+    /// the filesystem.
     async fn check_folders(&self, raw: Vec<String>) -> Result<Vec<String>, SessionError> {
         let data_dir = Arc::clone(&self.env.data_dir);
-        tokio::task::spawn_blocking(move || folders::check(&raw, &data_dir))
+        let op = Op::CheckFolders { folders: raw };
+        let answer = tokio::task::spawn_blocking(move || protocol::serve(op, &data_dir))
             .await
-            .expect("the folder check panicked")
-            .map_err(SessionError::Invalid)
+            .expect("the folder check panicked");
+        match answer {
+            Answer::Checked(checked) => checked.map_err(SessionError::Invalid),
+            _ => Err(SessionError::Invalid(
+                "the machine's answer isn't a folder check".to_owned(),
+            )),
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Turns> {
@@ -1224,16 +1230,17 @@ enum CallStep {
 /// Handles one tool call, in this order: a tool that doesn't exist, whose toolset the session
 /// hides, or that needs a folder the session doesn't hold, gets an error result and doesn't run,
 /// even though the model called it anyway; then a denied tool; then invalid arguments; then a file
-/// tool's path, which `fs_scope` must allow; then, unless the user already `approved` this call,
-/// an ask stops here, and so does a file tool on a protected name whatever its policy; otherwise
-/// the tool runs. An approved call skips only the deny and ask checks.
+/// tool's path, which the machine must allow (`protocol::serve`); then, unless the user already
+/// `approved` this call, an ask stops here, and so does a file tool on a protected name whatever
+/// its policy; otherwise the tool runs. An approved call skips only the deny and ask checks.
 /// A database tool's effects and its result row commit in one transaction: after a crash such a
 /// call either has its result or never ran. `get_budget` and the read-only file tools change
 /// nothing, so they run first and their result is stored after. A file tool that writes can't
-/// share a transaction with the disk, so the session marks it running first (`running_call_id`)
-/// and clears the mark with its result: a crash between the two leaves "outcome unknown"
-/// (`chat_store::repair`). A tool that runs is timed around its run alone: not the wait for
-/// approval, for the database connection, or for storing the result.
+/// share a transaction with the disk, so the session marks it running before asking the machine
+/// (`running_call_id`) and clears the mark with its result, or when the machine asks for
+/// approval: a crash in between leaves "outcome unknown" (`chat_store::repair`). A tool that runs
+/// is timed around its run alone (a file tool: the machine's answer): not the wait for approval,
+/// for the database connection, or for storing the result.
 async fn run_tool(
     db: &Db,
     env: &ToolEnv,
@@ -1270,53 +1277,50 @@ async fn run_tool(
             return Ok(CallStep::Answered);
         }
     };
-    let scoped = match &tool {
-        Tool::File(file) => {
-            let file = file.clone();
-            let folders = settings.folders.clone();
-            let data_dir = Arc::clone(&env.data_dir);
-            let resolved = tokio::task::spawn_blocking(move || {
-                if file.writes() {
-                    fs_scope::resolve_for_writing(&folders, &data_dir, file.path())
-                } else {
-                    fs_scope::resolve(&folders, &data_dir, file.path())
-                }
-            })
-            .await
-            .expect("the path check panicked");
-            match resolved {
-                Ok(scoped) => Some(scoped),
-                Err(why) => {
-                    store_result(db, session, call, Outcome::error(why), None).await?;
-                    return Ok(CallStep::Answered);
-                }
-            }
-        }
-        _ => None,
-    };
-    let protected = scoped.as_ref().is_some_and(ScopedPath::is_protected);
-    if (policy == Policy::Ask || protected) && !approved {
+    // A file tool asks once the machine has checked its path (`Op::Run`).
+    if policy == Policy::Ask && !approved && !matches!(tool, Tool::File(_)) {
         return Ok(CallStep::Waiting);
     }
     match tool {
         Tool::File(file) => {
-            let scoped = scoped.expect("a file tool's path is resolved above");
             let writes = file.writes();
             if writes {
                 let call_id = call.id.clone();
                 db.call(move |conn| sessions::set_running(conn, session, Some(&call_id)))
                     .await?;
             }
+            let op = Op::Run {
+                folders: settings.folders.clone(),
+                tool: call.name.clone(),
+                arguments: call.arguments.clone(),
+                ask: policy == Policy::Ask,
+                approved,
+            };
             let data_dir = Arc::clone(&env.data_dir);
             let started = Instant::now();
-            let outcome = tokio::task::spawn_blocking(move || file.run(&scoped, &data_dir))
+            let answer = tokio::task::spawn_blocking(move || protocol::serve(op, &data_dir))
                 .await
                 .expect("a file tool panicked");
             let ran_for = started.elapsed();
+            let (outcome, ran_for) = match answer {
+                Answer::Ran(outcome) => (outcome, Some(ran_for)),
+                Answer::Refused(why) => (Outcome::error(why), None),
+                Answer::NeedsApproval => {
+                    if writes {
+                        db.call(move |conn| sessions::set_running(conn, session, None))
+                            .await?;
+                    }
+                    return Ok(CallStep::Waiting);
+                }
+                Answer::Folders(_) | Answer::Checked(_) => (
+                    Outcome::error("the machine's answer isn't a tool's result"),
+                    None,
+                ),
+            };
             let call = call.clone();
             db.call(move |conn| {
                 let tx = conn.transaction()?;
-                chat_store::insert_tool_result(&tx, session, &call, &outcome, Some(ran_for))?;
+                chat_store::insert_tool_result(&tx, session, &call, &outcome, ran_for)?;
                 if writes {
                     sessions::set_running(&tx, session, None)?;
                 }
@@ -4647,6 +4651,53 @@ mod tests {
         let hook = ws.join(".git").join("hooks").join("pre-commit");
         assert_eq!(std::fs::read_to_string(hook).unwrap(), "echo hi");
         assert_eq!(running(&h).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_file_tool_set_to_ask_waits_only_once_its_path_is_allowed() {
+        let h = harness(vec![
+            calls_reply(&[
+                ("r1", "read_file", r#"{"path":"../outside.txt"}"#),
+                ("r2", "read_file", r#"{"path":"notes.md"}"#),
+            ]),
+            text_reply("done"),
+        ])
+        .await;
+        let ws = h.files.path().join("ws");
+        std::fs::write(ws.join("notes.md"), "first\n").unwrap();
+        std::fs::write(h.files.path().join("outside.txt"), "x").unwrap();
+        let folders = json!([dunce::canonicalize(&ws).unwrap()]).to_string();
+        h.db.call(move |conn| {
+            conn.execute(
+                "UPDATE chat_sessions SET folders = ?1 WHERE id = ?2",
+                rusqlite::params![folders, SESSION],
+            )
+        })
+        .await
+        .unwrap();
+        patch_tools(
+            &h,
+            SESSION,
+            json!({ "tool_policies": { "read_file": "ask" } }),
+        )
+        .await;
+
+        // A path the chat can't have is refused without asking; one it can waits for the user.
+        let got = results(&h.say("read them").await);
+        assert_eq!(got.len(), 1, "r1 answered, r2 waiting: {got:?}");
+        assert!(
+            got[0].2 && got[0].1.contains("outside the chat's folders"),
+            "{:?}",
+            got[0]
+        );
+        assert_eq!(awaiting(&h).await.as_deref(), Some("r2"));
+
+        decide_call(&h, "r2", true).await;
+        let got = results(&h.transcript().await);
+        assert_eq!(
+            got[1],
+            ("r2".to_owned(), "     1\tfirst\n".to_owned(), false)
+        );
     }
 
     async fn running(h: &Harness) -> Option<String> {

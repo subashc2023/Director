@@ -136,6 +136,7 @@ async fn run() -> Result<(), BoxError> {
             openrouter,
             chat: Arc::clone(&chat),
             inference,
+            data_dir,
         },
         web_dir.as_deref(),
     )

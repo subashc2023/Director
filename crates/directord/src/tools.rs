@@ -6,11 +6,9 @@
 //! `DbTool::run` (database tools) or a function the chat calls (tools that only read elsewhere).
 
 use std::collections::BTreeMap;
-use std::path::Path;
 
 use director_machine::Outcome;
-use director_machine::file_tools;
-use director_machine::fs_scope::ScopedPath;
+use director_machine::file_tools::{self, FileTool};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -35,93 +33,9 @@ pub enum Tool {
     GetBudget,
     /// Evaluates arithmetic (see `calculate`). Reads and changes nothing.
     Calculate { expression: String },
-    /// Works on a file or directory in the session's folders (`file_tools`), after `fs_scope`
-    /// allows its path.
+    /// Works on a file or directory in the session's folders, on the machine that holds them
+    /// (`director_machine::protocol::serve`).
     File(FileTool),
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum FileTool {
-    ListDir {
-        path: String,
-    },
-    /// `offset` is 1-based; both are checked by `Tool::parse`.
-    ReadFile {
-        path: String,
-        offset: usize,
-        limit: usize,
-    },
-    /// `path` is "." (the first folder) when the model gave none.
-    Search {
-        path: String,
-        pattern: Pattern,
-        glob: Option<String>,
-    },
-    WriteFile {
-        path: String,
-        content: String,
-    },
-    /// `old_text` is not empty and differs from `new_text` (`Tool::parse` checks).
-    EditFile {
-        path: String,
-        old_text: String,
-        new_text: String,
-        replace_all: bool,
-    },
-}
-
-/// A `search` pattern, compiled when the call is parsed. Two are equal when their source is.
-#[derive(Debug, Clone)]
-pub struct Pattern(regex::bytes::Regex);
-
-impl PartialEq for Pattern {
-    fn eq(&self, other: &Self) -> bool {
-        self.0.as_str() == other.0.as_str()
-    }
-}
-
-impl FileTool {
-    /// The path as the model gave it.
-    pub fn path(&self) -> &str {
-        match self {
-            FileTool::ListDir { path }
-            | FileTool::ReadFile { path, .. }
-            | FileTool::Search { path, .. }
-            | FileTool::WriteFile { path, .. }
-            | FileTool::EditFile { path, .. } => path,
-        }
-    }
-
-    /// Whether it changes the disk: its path then goes through `fs_scope::resolve_for_writing`,
-    /// and the turn marks it running (`sessions::set_running`), since after a crash it may or
-    /// may not have run.
-    pub fn writes(&self) -> bool {
-        match self {
-            FileTool::ListDir { .. } | FileTool::ReadFile { .. } | FileTool::Search { .. } => false,
-            FileTool::WriteFile { .. } | FileTool::EditFile { .. } => true,
-        }
-    }
-
-    /// Runs the tool on `path`, which `fs_scope` allowed; `data_dir` is the daemon's, resolved,
-    /// which a tool that walks directories skips. Blocks.
-    pub fn run(&self, path: &ScopedPath, data_dir: &Path) -> Outcome {
-        match self {
-            FileTool::ListDir { .. } => file_tools::list_dir(path.path()),
-            FileTool::ReadFile { offset, limit, .. } => {
-                file_tools::read_file(path.path(), *offset, *limit)
-            }
-            FileTool::Search { pattern, glob, .. } => {
-                file_tools::search(path.path(), &pattern.0, glob.as_deref(), data_dir)
-            }
-            FileTool::WriteFile { content, .. } => file_tools::write_file(path.path(), content),
-            FileTool::EditFile {
-                old_text,
-                new_text,
-                replace_all,
-                ..
-            } => file_tools::edit_file(path.path(), old_text, new_text, *replace_all),
-        }
-    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -144,48 +58,6 @@ struct CreateProjectArguments {
 #[serde(deny_unknown_fields)]
 struct CalculateArguments {
     expression: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PathArguments {
-    path: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ReadFileArguments {
-    path: String,
-    offset: Option<usize>,
-    limit: Option<usize>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SearchArguments {
-    pattern: String,
-    path: Option<String>,
-    glob: Option<String>,
-}
-
-/// Longest `search` pattern, in characters.
-const MAX_PATTERN_CHARS: usize = 1_000;
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WriteFileArguments {
-    path: String,
-    content: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct EditFileArguments {
-    path: String,
-    old_text: String,
-    new_text: String,
-    #[serde(default)]
-    replace_all: bool,
 }
 
 /// What a session does when the model calls a tool. A new session allows every tool.
@@ -573,72 +445,10 @@ impl Tool {
                     expression: args.expression,
                 })
             }
-            "list_dir" => {
-                let args: PathArguments = serde_json::from_str(arguments).map_err(invalid)?;
-                Ok(Tool::File(FileTool::ListDir { path: args.path }))
-            }
-            "read_file" => {
-                let args: ReadFileArguments = serde_json::from_str(arguments).map_err(invalid)?;
-                let offset = args.offset.unwrap_or(1);
-                let limit = args.limit.unwrap_or(file_tools::MAX_LINES);
-                if offset == 0 {
-                    return Err("offset counts from 1".to_owned());
-                }
-                if limit == 0 || limit > file_tools::MAX_LINES {
-                    return Err(format!("limit must be 1 to {}", file_tools::MAX_LINES));
-                }
-                Ok(Tool::File(FileTool::ReadFile {
-                    path: args.path,
-                    offset,
-                    limit,
-                }))
-            }
-            "search" => {
-                let args: SearchArguments = serde_json::from_str(arguments).map_err(invalid)?;
-                if args.pattern.is_empty() {
-                    return Err("the pattern is empty".to_owned());
-                }
-                if args.pattern.chars().count() > MAX_PATTERN_CHARS {
-                    return Err(format!(
-                        "the pattern is longer than {MAX_PATTERN_CHARS} characters"
-                    ));
-                }
-                // The crate's default size limit bounds what compiling it can take.
-                let pattern = regex::bytes::Regex::new(&args.pattern)
-                    .map_err(|err| format!("invalid pattern: {err}"))?;
-                Ok(Tool::File(FileTool::Search {
-                    path: args.path.unwrap_or_else(|| ".".to_owned()),
-                    pattern: Pattern(pattern),
-                    glob: args.glob,
-                }))
-            }
-            "write_file" => {
-                let args: WriteFileArguments = serde_json::from_str(arguments).map_err(invalid)?;
-                Ok(Tool::File(FileTool::WriteFile {
-                    path: args.path,
-                    content: args.content,
-                }))
-            }
-            "edit_file" => {
-                let args: EditFileArguments = serde_json::from_str(arguments).map_err(invalid)?;
-                if args.old_text.is_empty() {
-                    return Err(
-                        "old_text is empty; to write a whole file, use write_file".to_owned()
-                    );
-                }
-                if args.old_text == args.new_text {
-                    return Err(
-                        "old_text and new_text are the same: nothing would change".to_owned()
-                    );
-                }
-                Ok(Tool::File(FileTool::EditFile {
-                    path: args.path,
-                    old_text: args.old_text,
-                    new_text: args.new_text,
-                    replace_all: args.replace_all,
-                }))
-            }
-            _ => Err(unknown_tool(name)),
+            _ => match FileTool::parse(name, arguments)? {
+                Some(file) => Ok(Tool::File(file)),
+                None => Err(unknown_tool(name)),
+            },
         }
     }
 }
@@ -1201,116 +1011,6 @@ mod tests {
         );
         assert!(offered(&["projects", "usage", "calculator", "files"], true).is_empty());
         assert!(needs_folder("files") && !needs_folder("projects"));
-    }
-
-    #[test]
-    fn file_tool_arguments_are_checked_and_defaulted() {
-        assert_eq!(
-            Tool::parse("read_file", r#"{"path":"a.txt"}"#),
-            Ok(Tool::File(FileTool::ReadFile {
-                path: "a.txt".into(),
-                offset: 1,
-                limit: file_tools::MAX_LINES
-            }))
-        );
-        assert_eq!(
-            Tool::parse("list_dir", r#"{"path":"."}"#),
-            Ok(Tool::File(FileTool::ListDir { path: ".".into() }))
-        );
-        for bad in [
-            r#"{"path":"a","offset":0}"#,
-            r#"{"path":"a","limit":0}"#,
-            r#"{"path":"a","limit":2001}"#,
-            r#"{"path":"a","offset":-1}"#,
-            r#"{"offset":1}"#,
-            r#"{"path":"a","extra":1}"#,
-        ] {
-            assert!(Tool::parse("read_file", bad).is_err(), "{bad}");
-        }
-    }
-
-    #[test]
-    fn writing_tools_are_checked_when_parsed_and_say_they_write() {
-        let write = Tool::parse("write_file", r#"{"path":"a.txt","content":"hi\n"}"#).unwrap();
-        assert_eq!(
-            write,
-            Tool::File(FileTool::WriteFile {
-                path: "a.txt".into(),
-                content: "hi\n".into()
-            })
-        );
-        let edit = Tool::parse(
-            "edit_file",
-            r#"{"path":"a.txt","old_text":"hi","new_text":"bye"}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            edit,
-            Tool::File(FileTool::EditFile {
-                path: "a.txt".into(),
-                old_text: "hi".into(),
-                new_text: "bye".into(),
-                replace_all: false
-            })
-        );
-        for tool in [write, edit] {
-            let Tool::File(file) = tool else { panic!() };
-            assert!(file.writes());
-        }
-        let read = Tool::parse("read_file", r#"{"path":"a"}"#).unwrap();
-        let Tool::File(read) = read else { panic!() };
-        assert!(!read.writes());
-
-        for (name, arguments, expected) in [
-            ("write_file", r#"{"path":"a"}"#, "missing field"),
-            (
-                "edit_file",
-                r#"{"path":"a","old_text":"","new_text":"x"}"#,
-                "old_text is empty",
-            ),
-            (
-                "edit_file",
-                r#"{"path":"a","old_text":"x","new_text":"x"}"#,
-                "the same",
-            ),
-            (
-                "edit_file",
-                r#"{"path":"a","old_text":"x","new_text":"y","all":true}"#,
-                "unknown field",
-            ),
-        ] {
-            let err = Tool::parse(name, arguments).unwrap_err();
-            assert!(err.contains(expected), "{arguments}: {err}");
-        }
-    }
-
-    #[test]
-    fn a_search_pattern_is_compiled_when_parsed_and_the_path_defaults_to_the_first_folder() {
-        let Ok(Tool::File(FileTool::Search {
-            path,
-            pattern,
-            glob,
-        })) = Tool::parse("search", r#"{"pattern":"fn \\w+"}"#)
-        else {
-            panic!("search parses");
-        };
-        assert_eq!((path.as_str(), glob), (".", None));
-        assert!(pattern.0.is_match(b"pub fn run("));
-        assert_eq!(
-            Tool::parse("search", r#"{"pattern":"x","path":"src","glob":"*.rs"}"#).unwrap(),
-            Tool::parse("search", r#"{"glob":"*.rs","path":"src","pattern":"x"}"#).unwrap()
-        );
-        let long = json!({ "pattern": "a".repeat(MAX_PATTERN_CHARS + 1) }).to_string();
-        for (arguments, expected) in [
-            (r#"{"pattern":"("}"#, "invalid pattern"),
-            (r#"{"pattern":""}"#, "the pattern is empty"),
-            (r#"{"path":"."}"#, "missing field"),
-            (r#"{"pattern":"x","regex":true}"#, "unknown field"),
-            (long.as_str(), "longer than 1000"),
-        ] {
-            let err = Tool::parse("search", arguments).unwrap_err();
-            assert!(err.contains(expected), "{arguments}: {err}");
-        }
     }
 
     #[test]

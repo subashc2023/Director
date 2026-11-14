@@ -1,5 +1,6 @@
-//! What the file tools do once `fs_scope` has allowed their path. Each runs on a blocking thread
-//! and reads no more of the disk than its output can show.
+//! The file tools: a call parsed from the model's arguments (`FileTool::parse`), and what each
+//! does once `fs_scope` has allowed its path. Each runs on a blocking thread and reads no more of
+//! the disk than its output can show.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -8,8 +9,211 @@ use std::path::Path;
 use ignore::WalkBuilder;
 use ignore::overrides::OverrideBuilder;
 use regex::bytes::Regex;
+use serde::Deserialize;
 
-use crate::{MAX_OUTPUT_CHARS, Outcome, fs_scope};
+use crate::fs_scope::{self, ScopedPath};
+use crate::{MAX_OUTPUT_CHARS, Outcome};
+
+/// A file tool call, checked when parsed: the server parses it to decide how to handle it, and
+/// the machine parses it again before running it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FileTool {
+    ListDir {
+        path: String,
+    },
+    /// `offset` is 1-based; both are checked by `parse`.
+    ReadFile {
+        path: String,
+        offset: usize,
+        limit: usize,
+    },
+    /// `path` is "." (the first folder) when the model gave none.
+    Search {
+        path: String,
+        pattern: Pattern,
+        glob: Option<String>,
+    },
+    WriteFile {
+        path: String,
+        content: String,
+    },
+    /// `old_text` is not empty and differs from `new_text` (`parse` checks).
+    EditFile {
+        path: String,
+        old_text: String,
+        new_text: String,
+        replace_all: bool,
+    },
+}
+
+/// A `search` pattern, compiled when the call is parsed. Two are equal when their source is.
+#[derive(Debug, Clone)]
+pub struct Pattern(Regex);
+
+impl PartialEq for Pattern {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.as_str() == other.0.as_str()
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PathArguments {
+    path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadFileArguments {
+    path: String,
+    offset: Option<usize>,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SearchArguments {
+    pattern: String,
+    path: Option<String>,
+    glob: Option<String>,
+}
+
+/// Longest `search` pattern, in characters.
+const MAX_PATTERN_CHARS: usize = 1_000;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WriteFileArguments {
+    path: String,
+    content: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditFileArguments {
+    path: String,
+    old_text: String,
+    new_text: String,
+    #[serde(default)]
+    replace_all: bool,
+}
+
+impl FileTool {
+    /// Parses a call to the tool `name` as the model wrote it; `Ok(None)` when `name` isn't a
+    /// file tool. The error is a message for the model.
+    pub fn parse(name: &str, arguments: &str) -> Result<Option<FileTool>, String> {
+        let invalid = |err: serde_json::Error| format!("invalid arguments for {name}: {err}");
+        let tool = match name {
+            "list_dir" => {
+                let args: PathArguments = serde_json::from_str(arguments).map_err(invalid)?;
+                FileTool::ListDir { path: args.path }
+            }
+            "read_file" => {
+                let args: ReadFileArguments = serde_json::from_str(arguments).map_err(invalid)?;
+                let offset = args.offset.unwrap_or(1);
+                let limit = args.limit.unwrap_or(MAX_LINES);
+                if offset == 0 {
+                    return Err("offset counts from 1".to_owned());
+                }
+                if limit == 0 || limit > MAX_LINES {
+                    return Err(format!("limit must be 1 to {MAX_LINES}"));
+                }
+                FileTool::ReadFile {
+                    path: args.path,
+                    offset,
+                    limit,
+                }
+            }
+            "search" => {
+                let args: SearchArguments = serde_json::from_str(arguments).map_err(invalid)?;
+                if args.pattern.is_empty() {
+                    return Err("the pattern is empty".to_owned());
+                }
+                if args.pattern.chars().count() > MAX_PATTERN_CHARS {
+                    return Err(format!(
+                        "the pattern is longer than {MAX_PATTERN_CHARS} characters"
+                    ));
+                }
+                // The crate's default size limit bounds what compiling it can take.
+                let pattern =
+                    Regex::new(&args.pattern).map_err(|err| format!("invalid pattern: {err}"))?;
+                FileTool::Search {
+                    path: args.path.unwrap_or_else(|| ".".to_owned()),
+                    pattern: Pattern(pattern),
+                    glob: args.glob,
+                }
+            }
+            "write_file" => {
+                let args: WriteFileArguments = serde_json::from_str(arguments).map_err(invalid)?;
+                FileTool::WriteFile {
+                    path: args.path,
+                    content: args.content,
+                }
+            }
+            "edit_file" => {
+                let args: EditFileArguments = serde_json::from_str(arguments).map_err(invalid)?;
+                if args.old_text.is_empty() {
+                    return Err(
+                        "old_text is empty; to write a whole file, use write_file".to_owned()
+                    );
+                }
+                if args.old_text == args.new_text {
+                    return Err(
+                        "old_text and new_text are the same: nothing would change".to_owned()
+                    );
+                }
+                FileTool::EditFile {
+                    path: args.path,
+                    old_text: args.old_text,
+                    new_text: args.new_text,
+                    replace_all: args.replace_all,
+                }
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(tool))
+    }
+
+    /// The path as the model gave it.
+    pub(crate) fn path(&self) -> &str {
+        match self {
+            FileTool::ListDir { path }
+            | FileTool::ReadFile { path, .. }
+            | FileTool::Search { path, .. }
+            | FileTool::WriteFile { path, .. }
+            | FileTool::EditFile { path, .. } => path,
+        }
+    }
+
+    /// Whether it changes the disk: its path then goes through `fs_scope::resolve_for_writing`,
+    /// and the server marks it running while it runs, since after a crash or a lost answer it
+    /// may or may not have run.
+    pub fn writes(&self) -> bool {
+        match self {
+            FileTool::ListDir { .. } | FileTool::ReadFile { .. } | FileTool::Search { .. } => false,
+            FileTool::WriteFile { .. } | FileTool::EditFile { .. } => true,
+        }
+    }
+
+    /// Runs the tool on `path`, which `fs_scope` allowed; `data_dir` is the serving program's,
+    /// resolved, which a tool that walks directories skips. Blocks.
+    pub(crate) fn run(&self, path: &ScopedPath, data_dir: &Path) -> Outcome {
+        match self {
+            FileTool::ListDir { .. } => list_dir(path.path()),
+            FileTool::ReadFile { offset, limit, .. } => read_file(path.path(), *offset, *limit),
+            FileTool::Search { pattern, glob, .. } => {
+                search(path.path(), &pattern.0, glob.as_deref(), data_dir)
+            }
+            FileTool::WriteFile { content, .. } => write_file(path.path(), content),
+            FileTool::EditFile {
+                old_text,
+                new_text,
+                replace_all,
+                ..
+            } => edit_file(path.path(), old_text, new_text, *replace_all),
+        }
+    }
+}
 
 /// Most entries `list_dir` shows; it says how many it left out.
 pub const MAX_ENTRIES: usize = 1_000;
@@ -588,6 +792,120 @@ fn search_report(root: &Path, found: Found) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_tool_arguments_are_checked_and_defaulted() {
+        assert_eq!(
+            FileTool::parse("read_file", r#"{"path":"a.txt"}"#),
+            Ok(Some(FileTool::ReadFile {
+                path: "a.txt".into(),
+                offset: 1,
+                limit: MAX_LINES
+            }))
+        );
+        assert_eq!(
+            FileTool::parse("list_dir", r#"{"path":"."}"#),
+            Ok(Some(FileTool::ListDir { path: ".".into() }))
+        );
+        for bad in [
+            r#"{"path":"a","offset":0}"#,
+            r#"{"path":"a","limit":0}"#,
+            r#"{"path":"a","limit":2001}"#,
+            r#"{"path":"a","offset":-1}"#,
+            r#"{"offset":1}"#,
+            r#"{"path":"a","extra":1}"#,
+        ] {
+            assert!(FileTool::parse("read_file", bad).is_err(), "{bad}");
+        }
+        assert_eq!(FileTool::parse("calculate", "{}"), Ok(None));
+    }
+
+    #[test]
+    fn writing_tools_are_checked_when_parsed_and_say_they_write() {
+        let write = FileTool::parse("write_file", r#"{"path":"a.txt","content":"hi\n"}"#)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            write,
+            FileTool::WriteFile {
+                path: "a.txt".into(),
+                content: "hi\n".into()
+            }
+        );
+        let edit = FileTool::parse(
+            "edit_file",
+            r#"{"path":"a.txt","old_text":"hi","new_text":"bye"}"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            edit,
+            FileTool::EditFile {
+                path: "a.txt".into(),
+                old_text: "hi".into(),
+                new_text: "bye".into(),
+                replace_all: false
+            }
+        );
+        for file in [write, edit] {
+            assert!(file.writes());
+        }
+        let read = FileTool::parse("read_file", r#"{"path":"a"}"#)
+            .unwrap()
+            .unwrap();
+        assert!(!read.writes());
+
+        for (name, arguments, expected) in [
+            ("write_file", r#"{"path":"a"}"#, "missing field"),
+            (
+                "edit_file",
+                r#"{"path":"a","old_text":"","new_text":"x"}"#,
+                "old_text is empty",
+            ),
+            (
+                "edit_file",
+                r#"{"path":"a","old_text":"x","new_text":"x"}"#,
+                "the same",
+            ),
+            (
+                "edit_file",
+                r#"{"path":"a","old_text":"x","new_text":"y","all":true}"#,
+                "unknown field",
+            ),
+        ] {
+            let err = FileTool::parse(name, arguments).unwrap_err();
+            assert!(err.contains(expected), "{arguments}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_search_pattern_is_compiled_when_parsed_and_the_path_defaults_to_the_first_folder() {
+        let Ok(Some(FileTool::Search {
+            path,
+            pattern,
+            glob,
+        })) = FileTool::parse("search", r#"{"pattern":"fn \\w+"}"#)
+        else {
+            panic!("search parses");
+        };
+        assert_eq!((path.as_str(), glob), (".", None));
+        assert!(pattern.0.is_match(b"pub fn run("));
+        assert_eq!(
+            FileTool::parse("search", r#"{"pattern":"x","path":"src","glob":"*.rs"}"#).unwrap(),
+            FileTool::parse("search", r#"{"glob":"*.rs","path":"src","pattern":"x"}"#).unwrap()
+        );
+        let long = serde_json::json!({ "pattern": "a".repeat(MAX_PATTERN_CHARS + 1) }).to_string();
+        for (arguments, expected) in [
+            (r#"{"pattern":"("}"#, "invalid pattern"),
+            (r#"{"pattern":""}"#, "the pattern is empty"),
+            (r#"{"path":"."}"#, "missing field"),
+            (r#"{"pattern":"x","regex":true}"#, "unknown field"),
+            (long.as_str(), "longer than 1000"),
+        ] {
+            let err = FileTool::parse("search", arguments).unwrap_err();
+            assert!(err.contains(expected), "{arguments}: {err}");
+        }
+    }
 
     #[test]
     fn a_listing_is_sorted_says_what_each_entry_is_and_caps_its_length() {

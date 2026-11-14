@@ -36,6 +36,8 @@ pub struct AppState {
     pub openrouter: Arc<OpenRouter>,
     pub chat: Arc<Chat>,
     pub inference: Arc<Inference>,
+    /// The daemon's data directory, resolved: the folder menu never lets a chat hold it.
+    pub data_dir: Arc<Path>,
 }
 
 /// Builds the whole HTTP app. With `web_dir`, also serves that directory (a built SPA) for
@@ -55,7 +57,7 @@ pub fn router(state: AppState, web_dir: Option<&Path>) -> io::Result<Router> {
         .merge(projects::routes().with_state(state.db.clone()))
         .merge(visibility::routes().with_state(state.db.clone()))
         .merge(pins::routes().with_state(state.db))
-        .merge(folders::routes())
+        .merge(folders::routes().with_state(state.data_dir))
         .merge(openrouter::routes().with_state(state.openrouter))
         .merge(chat::routes().with_state(state.chat))
         .merge(providers::routes().with_state(state.inference))
@@ -421,17 +423,19 @@ mod tests {
             "test/model".to_owned(),
             |_| "http://127.0.0.1:9".parse().unwrap(),
         ));
+        let data_dir: Arc<Path> = std::env::temp_dir().into();
         AppState {
             chat: Arc::new(Chat::new(
                 db.clone(),
                 Arc::clone(&inference),
                 Arc::clone(&openrouter),
-                std::env::temp_dir().into(),
+                Arc::clone(&data_dir),
             )),
             auth: Arc::new(Auth::new(db.clone())),
             db,
             openrouter,
             inference,
+            data_dir,
         }
     }
 

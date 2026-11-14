@@ -17,9 +17,6 @@ dotenvy = "=0.15.7"
 # directory). Already in the build through aws-lc-sys, at this version.
 dunce = "=1.0.5"
 getrandom = "=0.4.3"
-# The `search` tool's patterns, compiled when a call is parsed. Already in the build through
-# tracing-subscriber, at this version.
-regex = "=1.13.1"
 # rustls (aws-lc-rs) with the OS trust store; no system proxy lookup, no implicit JSON or
 # decompression. We read bodies ourselves, with a size cap, and parse them with serde_json.
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2"] }
