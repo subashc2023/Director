@@ -4,7 +4,7 @@
 
 use std::path::{Component, Path, PathBuf, Prefix};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 /// Most folders a chat holds. Each tool call checks its path against every one.
@@ -12,7 +12,7 @@ pub const MAX_FOLDERS: usize = 16;
 /// Most subfolder names one listing returns.
 const MAX_LISTED: usize = 1000;
 
-#[derive(Debug, Serialize, TS)]
+#[derive(Debug, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct FolderListing {
     /// The folder as the OS resolves it: links and `..` followed, in the letter case on disk.

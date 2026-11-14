@@ -12,14 +12,31 @@ pub mod folders;
 mod fs_scope;
 pub mod protocol;
 
+use serde::{Deserialize, Serialize};
+
 /// Longest tool output kept, in characters; the rest is cut with a note.
 pub const MAX_OUTPUT_CHARS: usize = 20_000;
 
 /// What a tool call produced. `is_error` tells the model (and the UI) the call did not work.
-#[derive(Debug, PartialEq)]
+/// Read from JSON (a machine's answer), the output is cut to `MAX_OUTPUT_CHARS` again.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(from = "OutcomeFields")]
 pub struct Outcome {
     pub output: String,
     pub is_error: bool,
+}
+
+/// `Outcome` as read, before its output is cut.
+#[derive(Deserialize)]
+struct OutcomeFields {
+    output: String,
+    is_error: bool,
+}
+
+impl From<OutcomeFields> for Outcome {
+    fn from(fields: OutcomeFields) -> Self {
+        Self::new(fields.output, fields.is_error)
+    }
 }
 
 impl Outcome {
@@ -55,5 +72,13 @@ mod tests {
         assert!(cut.starts_with(&exact));
         assert!(cut.ends_with("[output truncated at 20000 characters]"));
         assert!(!cut.starts_with(&format!("{exact}é")));
+        // The same cut applies to one read from a machine's answer.
+        let sent = serde_json::json!({ "output": format!("{exact}é"), "is_error": true });
+        let read: Outcome = serde_json::from_value(sent).unwrap();
+        assert_eq!(read, Outcome::error(format!("{exact}é")));
+        assert!(
+            read.output
+                .ends_with("[output truncated at 20000 characters]")
+        );
     }
 }

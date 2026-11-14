@@ -1,14 +1,35 @@
 //! What a Director server asks of a machine (`Op`), what the machine answers (`Answer`), and
 //! `serve`, which answers one on the disk of the machine it runs on. The server calls `serve` in
-//! process for its own disk; the `director-machine` program will call it for a server elsewhere.
+//! process for its own disk; the `director-machine` program calls it for a server elsewhere, and
+//! the two exchange `Request` and `Reply` as JSON. Each side parses what the other sends: neither
+//! trusts the other's checks.
 
 use std::path::Path;
+
+use serde::{Deserialize, Serialize};
 
 use crate::file_tools::FileTool;
 use crate::folders::{self, FolderListing};
 use crate::{Outcome, fs_scope};
 
-#[derive(Debug)]
+/// An `Op` as a server sends it, with the id its `Reply` names.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Request {
+    pub id: u64,
+    #[serde(flatten)]
+    pub op: Op,
+}
+
+/// The answer to the `Request` with this `id`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Reply {
+    pub id: u64,
+    #[serde(flatten)]
+    pub answer: Answer,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
 pub enum Op {
     /// The folder menu: a folder's subfolders; without `path`, the home folder's.
     ListFolder { path: Option<String> },
@@ -28,7 +49,8 @@ pub enum Op {
     },
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "answer", content = "value", rename_all = "snake_case")]
 pub enum Answer {
     /// To `ListFolder`: the listing, or why not (a message for the client).
     Folders(Result<FolderListing, String>),
@@ -166,6 +188,66 @@ mod tests {
             *tool = "format_disk".to_owned();
         }
         assert!(refused(serve(unknown, &data)).contains("update director-machine"));
+    }
+
+    #[test]
+    fn requests_and_replies_cross_as_json_and_an_unknown_op_is_refused_when_read() {
+        let request = Request {
+            id: 7,
+            op: Op::Run {
+                folders: vec!["/w".to_owned()],
+                tool: "read_file".to_owned(),
+                arguments: r#"{"path":"a"}"#.to_owned(),
+                ask: false,
+                approved: true,
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            serde_json::json!({ "id": 7, "op": "run", "folders": ["/w"], "tool": "read_file",
+                                "arguments": "{\"path\":\"a\"}", "ask": false, "approved": true })
+        );
+        for op in [
+            Op::ListFolder { path: None },
+            Op::CheckFolders {
+                folders: vec!["/w".to_owned()],
+            },
+            request.op,
+        ] {
+            let json = serde_json::to_string(&Request { id: 1, op }).unwrap();
+            let back: Request = serde_json::from_str(&json).unwrap();
+            assert_eq!(serde_json::to_string(&back).unwrap(), json);
+        }
+        let unknown = serde_json::json!({ "id": 2, "op": "format_disk" });
+        assert!(serde_json::from_value::<Request>(unknown).is_err());
+
+        let reply = Reply {
+            id: 7,
+            answer: Answer::Ran(Outcome::ok("hi".to_owned())),
+        };
+        assert_eq!(
+            serde_json::to_value(&reply).unwrap(),
+            serde_json::json!({ "id": 7, "answer": "ran",
+                                "value": { "output": "hi", "is_error": false } })
+        );
+        let listing = FolderListing {
+            path: "/w".to_owned(),
+            folders: vec!["src".to_owned()],
+            truncated: false,
+        };
+        for answer in [
+            Answer::Folders(Ok(listing)),
+            Answer::Folders(Err("no".to_owned())),
+            Answer::Checked(Ok(vec!["/w".to_owned()])),
+            Answer::Checked(Err("no".to_owned())),
+            reply.answer,
+            Answer::NeedsApproval,
+            Answer::Refused("no".to_owned()),
+        ] {
+            let json = serde_json::to_string(&Reply { id: 1, answer }).unwrap();
+            let back: Reply = serde_json::from_str(&json).unwrap();
+            assert_eq!(serde_json::to_string(&back).unwrap(), json);
+        }
     }
 
     #[test]
