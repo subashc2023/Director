@@ -1,4 +1,14 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type HTMLAttributes,
+  type ReactNode,
+} from "react";
 import { useNavigate } from "react-router";
 import { api, ApiError, json } from "./api";
 import type { ChatEntry } from "./bindings/ChatEntry";
@@ -29,6 +39,12 @@ type Reply = Extract<ChatEntry, { kind: "assistant" }>;
 type Turn = [ChatEntry, ...ChatEntry[]];
 /** How long "Copied" shows after a copy. */
 const COPIED_MS = 1500;
+/** A screen with no mouse. The same query hides the buttons under messages in app.css. */
+const TOUCH_SCREEN = "(hover: none) and (pointer: coarse)";
+/** How long a touch stays on a message, without moving, to open its actions. */
+const HOLD_MS = 500;
+/** How far (px) a touch can drift and still count as holding still rather than scrolling. */
+const HOLD_SLOP = 10;
 
 /** The model call in flight, as far as it has streamed in (from `/live`). */
 interface LiveCall {
@@ -78,6 +94,8 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
   const [error, setError] = useState<string | null>(null);
   const [pollError, setPollError] = useState<string | null>(null);
   const [configError, setConfigError] = useState<string | null>(null);
+  /** The finished turn whose reply's actions are open in a sheet: its first entry's id. */
+  const [replySheet, setReplySheet] = useState<number | null>(null);
   const [live, setLive] = useState<LiveCall | null>(null);
   const lastId = useRef(0);
   const wasRunning = useRef(running);
@@ -453,8 +471,9 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
         <div className="chat-column transcript" role="log" aria-live="polite" aria-label="Conversation">
           {turns.map((turn, index) => {
             const answering = running && index === turns.length - 1;
+            const id = turn[0].id;
             return (
-              <section key={turn[0].id} className="turn">
+              <section key={id} className="turn">
                 {turn.map((entry) =>
                   entry.kind === "user" ? (
                     <UserMessage key={entry.id} entry={entry} actions={actions} />
@@ -467,11 +486,14 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
                       thinkingOpen={entry.id === openThinking}
                       running={answering}
                       approval={approval}
+                      onHold={answering ? null : () => setReplySheet(id)}
                     />
                   ),
                 )}
                 {answering && streaming !== null && <LiveReply live={streaming} />}
-                {!answering && <ReplyActions turn={turn} />}
+                {!answering && (
+                  <ReplyActions turn={turn} sheet={replySheet === id} onSheetClose={() => setReplySheet(null)} />
+                )}
               </section>
             );
           })}
@@ -503,10 +525,15 @@ interface MessageActions {
   sendVersion: (versionOf: number, text: string) => Promise<boolean>;
 }
 
-/** A user message with Copy, Edit and Retry, and arrows between its versions when it has several. */
+/**
+ * A user message with Copy, Edit and Retry, and arrows between its versions when it has several.
+ * On a touch screen, holding the message opens Copy, Edit and Retry in a sheet instead.
+ */
 function UserMessage({ entry, actions }: { entry: UserEntry; actions: MessageActions }) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(entry.text);
+  const [sheet, setSheet] = useState(false);
+  const hold = useHold(() => setSheet(true));
   const position = entry.versions.indexOf(entry.id);
   const previous = entry.versions[position - 1];
   const next = entry.versions[position + 1];
@@ -514,6 +541,15 @@ function UserMessage({ entry, actions }: { entry: UserEntry; actions: MessageAct
 
   async function sendEdit() {
     if (await actions.sendVersion(entry.id, draft)) setEditing(false);
+  }
+
+  function edit() {
+    setDraft(entry.text);
+    setEditing(true);
+  }
+
+  function retry() {
+    void actions.sendVersion(entry.id, entry.text);
   }
 
   if (editing) {
@@ -554,7 +590,9 @@ function UserMessage({ entry, actions }: { entry: UserEntry; actions: MessageAct
 
   return (
     <div className="user-message">
-      <div className="msg user">{entry.text}</div>
+      <div className="msg user" {...hold}>
+        {entry.text}
+      </div>
       <div className="msg-actions">
         {entry.versions.length > 1 && (
           <span className="versions" title={switchBlocked ?? undefined}>
@@ -586,10 +624,7 @@ function UserMessage({ entry, actions }: { entry: UserEntry; actions: MessageAct
           aria-label="Edit"
           disabled={resendBlocked !== null}
           title={resendBlocked ?? "Edit"}
-          onClick={() => {
-            setDraft(entry.text);
-            setEditing(true);
-          }}
+          onClick={edit}
         >
           <Icon name="edit" />
         </button>
@@ -599,20 +634,51 @@ function UserMessage({ entry, actions }: { entry: UserEntry; actions: MessageAct
           aria-label="Retry"
           disabled={resendBlocked !== null}
           title={resendBlocked ?? "Retry"}
-          onClick={() => void actions.sendVersion(entry.id, entry.text)}
+          onClick={retry}
         >
           <Icon name="retry" />
         </button>
       </div>
+      {sheet && (
+        <ActionSheet label="Message actions" text={entry.text} onClose={() => setSheet(false)}>
+          <SheetCopy text={entry.text} onCopied={() => setSheet(false)}>
+            Copy
+          </SheetCopy>
+          <button
+            type="button"
+            disabled={resendBlocked !== null}
+            onClick={() => {
+              setSheet(false);
+              edit();
+            }}
+          >
+            <Icon name="edit" />
+            Edit
+          </button>
+          <button
+            type="button"
+            disabled={resendBlocked !== null}
+            onClick={() => {
+              setSheet(false);
+              retry();
+            }}
+          >
+            <Icon name="retry" />
+            Retry
+          </button>
+          {resendBlocked !== null && <p className="muted small">{resendBlocked}</p>}
+        </ActionSheet>
+      )}
     </div>
   );
 }
 
 /**
  * The copy menu under the Director's reply to a turn. Copy: the reply's final answer (its last
- * text). Copy all: every step's thinking and text, in order.
+ * text). Copy all: every step's thinking and text, in order. The same two in a sheet while `sheet`
+ * (a touch screen, where holding the reply's text opens it).
  */
-function ReplyActions({ turn }: { turn: Turn }) {
+function ReplyActions({ turn, sheet, onSheetClose }: { turn: Turn; sheet: boolean; onSheetClose: () => void }) {
   const replies = turn.filter((entry): entry is Reply => entry.kind === "assistant");
   const answer = replies.findLast((reply) => reply.text !== null)?.text ?? null;
   const all = replies
@@ -621,27 +687,146 @@ function ReplyActions({ turn }: { turn: Turn }) {
     .join("\n\n");
   if (all === "") return null;
   return (
-    <div className="msg-actions reply-actions">
-      <CopyMenu answer={answer} all={all} />
-    </div>
+    <>
+      <div className="msg-actions reply-actions">
+        <CopyMenu answer={answer} all={all} />
+      </div>
+      {/* Outside the row: the row is hidden on a touch screen until something in it has focus. */}
+      {sheet && (
+        <ActionSheet label="Reply actions" text={all} onClose={onSheetClose}>
+          <SheetCopy text={answer} onCopied={onSheetClose}>
+            Copy{" "}
+            <span className="muted small">{answer === null ? "this reply has no answer text" : "the final answer"}</span>
+          </SheetCopy>
+          <SheetCopy text={all} onCopied={onSheetClose}>
+            Copy all <span className="muted small">with thinking</span>
+          </SheetCopy>
+        </ActionSheet>
+      )}
+    </>
   );
 }
 
-/** Copies to the clipboard and says how it went, for a moment. */
-function useCopy(): ["idle" | "copied" | "failed", (text: string) => void] {
+/** Copies to the clipboard and says how it went, for a moment. `copy` resolves to whether it worked. */
+function useCopy(): ["idle" | "copied" | "failed", (text: string) => Promise<boolean>] {
   const [state, setState] = useState<"idle" | "copied" | "failed">("idle");
   useEffect(() => {
     if (state === "idle") return;
     const timer = setTimeout(() => setState("idle"), COPIED_MS);
     return () => clearTimeout(timer);
   }, [state]);
-  const copy = (text: string) => {
+  const copy = (text: string) =>
     navigator.clipboard.writeText(text).then(
-      () => setState("copied"),
-      () => setState("failed"),
+      () => {
+        setState("copied");
+        return true;
+      },
+      () => {
+        setState("failed");
+        return false;
+      },
     );
-  };
   return [state, copy];
+}
+
+/**
+ * Pointer handlers that call `onHold` once a touch has stayed on the element, still, for HOLD_MS.
+ * Only on a touch screen: with a mouse, the buttons under a message do the same. app.css turns the
+ * browser's own long press (selecting text, the callout) off on the elements these go on.
+ */
+function useHold(onHold: (() => void) | null): HTMLAttributes<HTMLElement> {
+  const press = useRef<{ x: number; y: number; timer: number } | null>(null);
+  const cancel = useCallback(() => {
+    if (press.current === null) return;
+    clearTimeout(press.current.timer);
+    press.current = null;
+  }, []);
+  // A message that leaves the page mid-press doesn't open its sheet afterwards.
+  useEffect(() => cancel, [cancel]);
+  if (onHold === null) return {};
+  return {
+    onPointerDown: (event) => {
+      if (event.pointerType !== "touch" || !event.isPrimary || !matchMedia(TOUCH_SCREEN).matches) return;
+      cancel();
+      const timer = window.setTimeout(() => {
+        press.current = null;
+        onHold();
+      }, HOLD_MS);
+      press.current = { x: event.clientX, y: event.clientY, timer };
+    },
+    onPointerMove: (event) => {
+      const start = press.current;
+      if (start !== null && Math.hypot(event.clientX - start.x, event.clientY - start.y) > HOLD_SLOP) cancel();
+    },
+    onPointerUp: cancel,
+    // The browser took the touch over: a scroll or a pinch.
+    onPointerCancel: cancel,
+    // Android's own long-press menu.
+    onContextMenu: (event) => {
+      if (matchMedia(TOUCH_SCREEN).matches) event.preventDefault();
+    },
+  };
+}
+
+/**
+ * A message's actions on a touch screen, opened by holding the message: a native <dialog> along
+ * the bottom of the screen, shown with showModal(), so the page behind is inert and Esc, Back or a
+ * tap on the backdrop closes it. Holding a message no longer selects its text, so the text shows
+ * at the top of the sheet, where it can be selected. Mounted only while open.
+ *
+ * Esc, Back and the backdrop call `onClose` themselves, which unmounts the sheet at once. The
+ * dialog's close event can come most of a second after it closes (Chromium), and a hold in that
+ * gap would find its sheet still mounted, so it wouldn't open again.
+ */
+function ActionSheet({
+  label,
+  text,
+  onClose,
+  children,
+}: {
+  label: string;
+  text: string;
+  onClose: () => void;
+  children: ReactNode;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+
+  useEffect(() => {
+    const element = dialog.current;
+    if (element !== null && !element.open) element.showModal();
+  }, []);
+
+  return (
+    <dialog
+      ref={dialog}
+      className="sheet"
+      aria-label={label}
+      onCancel={onClose}
+      onClose={onClose}
+      onClick={(event) => {
+        // The content fills the dialog, so a click on the dialog itself is on the backdrop.
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      <div className="sheet-text">{text}</div>
+      <div className="sheet-actions">{children}</div>
+    </dialog>
+  );
+}
+
+/** A sheet's Copy: closes the sheet once copied, and says so when copying failed. `text` null: off. */
+function SheetCopy({ text, onCopied, children }: { text: string | null; onCopied: () => void; children: ReactNode }) {
+  const [state, copy] = useCopy();
+  return (
+    <button
+      type="button"
+      disabled={text === null}
+      onClick={() => text !== null && void copy(text).then((copied) => copied && onCopied())}
+    >
+      <Icon name="copy" />
+      {state === "failed" ? "Copy failed" : children}
+    </button>
+  );
 }
 
 const COPY_LABEL = { idle: "Copy", copied: "Copied", failed: "Copy failed" } as const;
@@ -770,7 +955,7 @@ function CopyMenu({ answer, all }: { answer: string | null; all: string }) {
 
   function choose(text: string) {
     menu.current?.hidePopover();
-    copy(text);
+    void copy(text);
   }
 
   return (
@@ -802,7 +987,8 @@ function CopyMenu({ answer, all }: { answer: string | null; all: string }) {
 
 /**
  * A transcript entry other than a user message. `thinkingOpen`: a reply's thinking shows open (it
- * is the newest); otherwise folded, until opened by hand.
+ * is the newest); otherwise folded, until opened by hand. `onHold`: what holding a reply's text or
+ * thinking on a touch screen does (opens its turn's sheet); tool rows keep the browser's own.
  */
 function EntryView({
   entry,
@@ -811,6 +997,7 @@ function EntryView({
   thinkingOpen,
   running,
   approval,
+  onHold,
 }: {
   entry: Exclude<ChatEntry, UserEntry>;
   results: Map<string, ToolResult>;
@@ -818,7 +1005,9 @@ function EntryView({
   thinkingOpen: boolean;
   running: boolean;
   approval: Approval | null;
+  onHold: (() => void) | null;
 }) {
+  const hold = useHold(onHold);
   switch (entry.kind) {
     case "notice":
       return (
@@ -839,10 +1028,16 @@ function EntryView({
               <summary className="muted">
                 <span className="glow">Thinking</span>
               </summary>
-              <div className="muted">{entry.thinking}</div>
+              <div className="muted" {...hold}>
+                {entry.thinking}
+              </div>
             </details>
           )}
-          {entry.text !== null && <div className="text">{entry.text}</div>}
+          {entry.text !== null && (
+            <div className="text" {...hold}>
+              {entry.text}
+            </div>
+          )}
           {entry.text === null && entry.tool_calls.length === 0 && entry.thinking === null && (
             <div className="muted">(no reply)</div>
           )}

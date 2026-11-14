@@ -128,6 +128,51 @@ Errors: `version_of` or `entry_id` that isn't a user message of the session is a
 - Ollama (`gpt-oss` 20B) returns its reasoning, which shows as thinking.
 - At phone width the actions stay inside the transcript column.
 
+## Touch screens: hold for the actions (added 2026-11-13)
+
+The user asked for this ("we can get rid of the buttons underneath each message, as they will
+just hold to open a dropdown").
+
+**What it does.** On a screen with no mouse, `(hover: none) and (pointer: coarse)`:
+
+- **Hiding.** The buttons under messages are visually hidden. They stay for screen readers, and
+  show when a keyboard focuses them.
+- **Holding.** Holding a message for 500 ms opens its actions in a sheet along the bottom of the
+  screen. Moving more than 10 px, or a scroll, cancels the hold.
+  - On a user message: Copy, Edit and Retry.
+  - On a reply's text or thinking: Copy and Copy all.
+  - Tool rows keep the browser's own behaviour.
+- **Text selection.** Holding message text no longer selects it, so the sheet shows the text at
+  the top, where it can be selected.
+- **Version arrows.** They stay visible, since they're the only sign that versions exist.
+
+**Decisions.**
+
+- **Why not by width.** A narrow desktop window still has a mouse, and a tablet has none, so the
+  query is about the pointer, not the 720 px breakpoint.
+- **Why not a native menu.** Tauri's menus are desktop-only (`#[cfg(desktop)] pub mod menu` in
+  tauri 2.12.5). Phones reach Director through a browser, and the desktop window has no IPC
+  (ARCHITECTURE decision 5).
+- **The sheet.** It's a `<dialog>` shown with `showModal()`, mounted only while open. Each user
+  message owns its sheet, because Edit is that message's state. A reply's sheet belongs to its
+  turn, like its copy menu.
+- **Closing.** Esc, Back and the backdrop call `onClose` directly instead of waiting for the
+  dialog's `close` event. In Chromium that event arrived about 900 ms after `close()`. A hold in
+  that gap found the sheet still mounted, so it didn't open. That happened in 2 of 3 runs before
+  this fix and 0 of 4 after.
+
+**Checked**, in the built-in browser's phone emulation, with synthetic touch pointer events
+(a QA daemon on port 7787 with a fresh data folder and a fake Ollama):
+
+- Only a held, still touch opens the sheet. A short tap, a drag, a cancelled touch and a mouse
+  hold don't.
+- Android's `contextmenu` is suppressed.
+- Edit, Retry, Copy, the copy failure path, the backdrop and Esc all work.
+- At desktop size nothing changed.
+
+**Not checked:** a real phone. The daemon only listens on loopback. iOS Safari's long-press
+behaviour and Android's handling of the suppressed context menu need a device.
+
 ## Risks and rollback
 
 - Migration 10 adds columns, an index and a trigger. Older builds refuse the newer schema, so a
