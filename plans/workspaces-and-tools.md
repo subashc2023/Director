@@ -499,7 +499,17 @@ Each leaves `pnpm check` green; the structural step is separate.
      waiting hung the test run. 15 mutants of the flow (critical allowed, ask run, the breaker,
      the rules off, Run anyway on a rule or twice, a reused allowance, unlinked results, spend),
      all caught.
-8. **Web:** verdicts on tool rows, the denial with Run anyway, the summary in the approval prompt.
+8. **Done. Web:** a reviewed call's row shows the verdict under it ("Reviewed · allowed · low
+   risk · 1.2 s", "Denied by the sentinel's rules", "Not reviewed: left to you"); unless it was
+   allowed or a rule decided, the summary and the reason too. A reviewer's denial offers Run
+   anyway, once ("You chose Run anyway." after). The approval prompt shows the review that left
+   the call to the user (`SessionState.awaiting_review`).
+   - **Checked** on a QA daemon with no keys and a fake Ollama (free): a shell call waited, "Not
+     reviewed", saying the team has no OpenRouter key, and nothing was sent for review; Allow
+     ran it and its row kept the review. With a reviewer's denial seeded into the QA database
+     (no key, so no real one), the row showed the verdict, summary, reason and Run anyway; Run
+     anyway posted the message, the call made again ran on the allowance, and a second Run
+     anyway was refused. The row wraps at 375 px.
 9. **The eval** (paid, your go), the thresholds, then the docs: README, ARCHITECTURE (the
    decisions above, including the changed Stop rule) and this plan.
 

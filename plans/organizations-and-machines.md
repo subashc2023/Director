@@ -592,12 +592,14 @@ Each leaves `pnpm check` green; the structural ones change no behavior.
        made an account and opened the chat, and the page's manifest loaded with no console
        errors.
 10. **The sentinel**, verdicts in the web app, and the paid eval (folders plan steps 7 to 9).
+    **Steps 7 and 8 done** (see the folders plan): the sentinel runs on the server, as above,
+    with the chat team's OpenRouter key. **The eval (9) waits for your go.**
 
 ## Risks, rollback, observable changes
 
 - **A compromised server can run code on every connected machine** once the shell exists: that
-  is what the feature is. What limits it: shared roots enforced on the machine, the shell's
-  ask-by-default policy and the sentinel, the scrubbed environment, revoking a machine from the
+  is what the feature is. What limits it: shared roots enforced on the machine, the sentinel's
+  review of each shell call (or a policy of ask), the scrubbed environment, revoking a machine from the
   web app, and stopping the daemon on the machine itself. On a managed host your customers trust
   the operator with this, and the docs must say so plainly. A later option: a machine setting
   that asks on the machine itself before any shell command.

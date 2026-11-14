@@ -2162,6 +2162,28 @@ dialog.sheet::backdrop {
   transform: rotate(180deg);
 }
 
+/*
+ * The sentinel's review, under the call: a shield and its verdict; then, unless it allowed the
+ * call, what the call would do and why, indented under the verdict (the icon and the gap).
+ */
+.call-review {
+  margin-top: 2px;
+  font-size: 0.85rem;
+}
+
+.call-review .call-line > .icon,
+.call-review-label {
+  color: var(--fg-muted);
+}
+
+.call-review-why {
+  margin: 0 0 0 24px;
+}
+
+.call-review-why p {
+  margin: 2px 0;
+}
+
 .approve {
   display: flex;
   gap: 8px;

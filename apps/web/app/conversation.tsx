@@ -17,10 +17,13 @@ import type { LiveUpdate } from "./bindings/LiveUpdate";
 import type { NewChatMessage } from "./bindings/NewChatMessage";
 import type { NewSession } from "./bindings/NewSession";
 import type { NewSessionReply } from "./bindings/NewSessionReply";
+import type { RunAnyway } from "./bindings/RunAnyway";
 import type { Session } from "./bindings/Session";
 import type { SessionState } from "./bindings/SessionState";
 import type { SessionUpdate } from "./bindings/SessionUpdate";
 import type { ShowBranch } from "./bindings/ShowBranch";
+import type { ToolReview } from "./bindings/ToolReview";
+import type { Verdict } from "./bindings/Verdict";
 import { Composer } from "./composer";
 import { formatDuration } from "./format";
 import { errorText } from "./load";
@@ -85,6 +88,8 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
   const [session, setSession] = useState<Session | null>(initial?.session ?? null);
   const [entries, setEntries] = useState(initial?.entries ?? []);
   const [running, setRunning] = useState(initial?.session.running ?? false);
+  /** The sentinel's review of the call waiting for approval, when its review left it to the user. */
+  const [awaitingReview, setAwaitingReview] = useState(initial?.awaiting_review ?? null);
   const [draft, setDraft] = useState<ConfigPatch>({});
   const [deciding, setDeciding] = useState(false);
   /** An edit, retry or version switch is on its way to the daemon. */
@@ -159,6 +164,7 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
         if (cancelled) return;
         setEntries((current) => append(current, state.entries));
         setSession(state.session);
+        setAwaitingReview(state.awaiting_review);
         setRunning(state.session.running);
         setPollError(null);
       } catch (cause) {
@@ -349,12 +355,14 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
       await api<void>(`/sessions/${session.id}/decision`, json("POST", decision));
       if (allow) {
         setSession({ ...session, awaiting_approval: null });
+        setAwaitingReview(null);
         setRunning(true);
       } else {
         // The denial's results are stored; no turn runs to bring them, so fetch them once.
         const state = await api<SessionState>(`/sessions/${session.id}?after=${lastId.current}`);
         setEntries((current) => append(current, state.entries));
         setSession(state.session);
+        setAwaitingReview(state.awaiting_review);
       }
       refreshSessions();
     } catch (cause) {
@@ -414,6 +422,7 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
       const state = await api<SessionState>(`/sessions/${session.id}/branch`, json("POST", input));
       setEntries(state.entries);
       setSession(state.session);
+      setAwaitingReview(state.awaiting_review);
       setRunning(state.session.running);
     } catch (cause) {
       setError(errorText(cause));
@@ -437,6 +446,7 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
       const state = await api<SessionState>(`/sessions/${session.id}`);
       setEntries(state.entries);
       setSession(state.session);
+      setAwaitingReview(state.awaiting_review);
       setRunning(state.session.running);
       refreshSessions();
       return true;
@@ -444,6 +454,32 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
       setError(errorText(cause));
       if (cause instanceof ApiError && cause.status === 409) setRunning(true);
       return false;
+    } finally {
+      setActing(false);
+    }
+  }
+
+  /**
+   * Run anyway on the sentinel reviewer's denial of call `callId`: the daemon asks the model to
+   * make the call again, which then runs once, and starts that turn.
+   */
+  async function runAnyway(callId: string) {
+    if (session === null || running || acting) return;
+    setActing(true);
+    setError(null);
+    try {
+      const input: RunAnyway = { call_id: callId };
+      await api<ChatEntry>(`/sessions/${session.id}/run-anyway`, json("POST", input));
+      // Loaded whole: the denial's row now shows Run anyway as chosen.
+      const state = await api<SessionState>(`/sessions/${session.id}`);
+      setEntries(state.entries);
+      setSession(state.session);
+      setAwaitingReview(state.awaiting_review);
+      setRunning(state.session.running);
+      refreshSessions();
+    } catch (cause) {
+      setError(errorText(cause));
+      if (cause instanceof ApiError && cause.status === 409) setRunning(true);
     } finally {
       setActing(false);
     }
@@ -484,10 +520,14 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
       : (entries.findLast((entry) => entry.kind === "assistant" && entry.thinking !== null)?.id ?? null);
   const awaiting = running ? null : (session?.awaiting_approval ?? null);
   const approval: Approval | null =
-    awaiting === null ? null : { callId: awaiting, deciding, decide: (allow) => void decide(awaiting, allow) };
+    awaiting === null
+      ? null
+      : { callId: awaiting, review: awaitingReview, deciding, decide: (allow) => void decide(awaiting, allow) };
   // Why a message can't be edited, retried or switched to another version right now. An edit or
   // retry while a call waits for approval answers that call "not run", like a new message does.
   const busy = running || sending || acting ? "The Director is still answering." : null;
+  // Run anyway starts a turn with a message of its own, so it waits like a new message.
+  const rerun: Rerun = { blocked: busy, run: (callId) => void runAnyway(callId) };
   const actions: MessageActions = {
     resendBlocked: busy,
     switchBlocked: busy ?? (awaiting === null ? null : "Allow or deny the waiting tool call first."),
@@ -542,6 +582,7 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
                             thinkingOpen={entry.id === openThinking}
                             running={answering}
                             approval={approval}
+                            rerun={rerun}
                             onHold={answering ? null : () => setReplySheet(id)}
                           />
                         ))}
@@ -576,8 +617,16 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
 /** The tool call a stopped turn waits on, and how to answer it. */
 interface Approval {
   callId: string;
+  /** The sentinel's review, when that is what left the call to the user. */
+  review: ToolReview | null;
   deciding: boolean;
   decide: (allow: boolean) => void;
+}
+
+/** Run anyway on a call the sentinel's reviewer denied, and why it can't right now (null: it can). */
+interface Rerun {
+  blocked: string | null;
+  run: (callId: string) => void;
 }
 
 /** What a user message's buttons do, and why they can't right now (null: they can). */
@@ -944,6 +993,7 @@ const ICON_PATHS = {
   ),
   check: <path d="M20 6 9 17l-5-5" />,
   chevron: <path d="m6 9 6 6 6-6" />,
+  shield: <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />,
   tool: (
     <path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z" />
   ),
@@ -1060,6 +1110,7 @@ function EntryView({
   thinkingOpen,
   running,
   approval,
+  rerun,
   onHold,
 }: {
   entry: Exclude<ChatEntry, UserEntry>;
@@ -1068,6 +1119,7 @@ function EntryView({
   thinkingOpen: boolean;
   running: boolean;
   approval: Approval | null;
+  rerun: Rerun;
   onHold: (() => void) | null;
 }) {
   const hold = useHold(onHold);
@@ -1081,7 +1133,15 @@ function EntryView({
     case "tool_result":
       // Normally shown inside its call; this is a result whose call isn't in the page.
       return called.has(entry.tool_call_id) ? null : (
-        <ToolRow name={entry.tool_name} args={null} result={entry} running={false} approval={null} callId={null} />
+        <ToolRow
+          name={entry.tool_name}
+          args={null}
+          result={entry}
+          running={false}
+          approval={null}
+          rerun={null}
+          callId={null}
+        />
       );
     case "assistant":
       return (
@@ -1113,6 +1173,7 @@ function EntryView({
               result={results.get(call.id) ?? null}
               running={running}
               approval={approval}
+              rerun={rerun}
             />
           ))}
         </div>
@@ -1127,6 +1188,7 @@ function ToolRow({
   result,
   running,
   approval,
+  rerun,
 }: {
   callId: string | null;
   name: string;
@@ -1134,8 +1196,11 @@ function ToolRow({
   result: ToolResult | null;
   running: boolean;
   approval: Approval | null;
+  /** Null for a result whose call isn't in the page. */
+  rerun: Rerun | null;
 }) {
   const asking = result === null && approval !== null && approval.callId === callId;
+  const review = result?.review ?? (asking ? approval.review : null);
   const [open, setOpen] = useState(false);
   const [clipped, setClipped] = useState(false);
   const argsLine = useRef<HTMLSpanElement>(null);
@@ -1217,6 +1282,12 @@ function ToolRow({
           )}
         </div>
       )}
+      {review !== null && (
+        <ReviewLine
+          review={review}
+          rerun={rerun !== null && callId !== null ? { blocked: rerun.blocked, run: () => rerun.run(callId) } : null}
+        />
+      )}
       {asking && (
         <div className="approve">
           <button type="button" className="primary" disabled={approval.deciding} onClick={() => approval.decide(true)}>
@@ -1227,6 +1298,69 @@ function ToolRow({
           </button>
         </div>
       )}
+    </div>
+  );
+}
+
+const VERDICT_WORDS: Record<Verdict, string> = { allow: "allowed", deny: "denied", ask_user: "left to you" };
+
+/** A review in a few words: "Reviewed · allowed · low risk · 180 ms". */
+function reviewLabel(review: ToolReview): string {
+  switch (review.stage) {
+    case "rule":
+      return "Denied by the sentinel's rules";
+    case "allowance":
+      return "Run anyway: allowed by you";
+    case "unreviewed":
+      return "Not reviewed: left to you";
+    case "screen":
+    case "review": {
+      const parts = [review.stage === "review" ? "Reviewed" : "Screened", VERDICT_WORDS[review.verdict]];
+      if (review.risk !== null) parts.push(`${review.risk} risk`);
+      parts.push(formatDuration(review.ms));
+      return parts.join(" · ");
+    }
+  }
+}
+
+/**
+ * The sentinel's review on a tool row: its verdict in a few words and, unless it allowed the call
+ * or a rule decided (the result says why), what the call would do and why. A reviewer's denial
+ * offers Run anyway, once; `rerun` is null where it can't be offered.
+ */
+function ReviewLine({ review, rerun }: { review: ToolReview; rerun: { blocked: string | null; run: () => void } | null }) {
+  const why = review.verdict !== "allow" && review.stage !== "rule";
+  const offer = review.stage === "review" && review.verdict === "deny";
+  return (
+    <div className="call-review">
+      <div className="call-line">
+        <Icon name="shield" />
+        <span className="call-review-label" title={why ? undefined : review.reason}>
+          {reviewLabel(review)}
+        </span>
+      </div>
+      {why && (
+        <div className="call-review-why">
+          {review.summary !== null && <p>{review.summary}</p>}
+          <p className="muted">{review.reason}</p>
+        </div>
+      )}
+      {offer &&
+        rerun !== null &&
+        (review.run_anyway ? (
+          <p className="call-review-why muted">You chose Run anyway.</p>
+        ) : (
+          <div className="approve">
+            <button
+              type="button"
+              disabled={rerun.blocked !== null}
+              title={rerun.blocked ?? "The model makes this call again, and it runs once"}
+              onClick={rerun.run}
+            >
+              Run anyway
+            </button>
+          </div>
+        ))}
     </div>
   );
 }
