@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { ACCENTS, PALETTES, themeTokens } from "../app/themes.ts";
 import { cssProblems, themeProblems } from "../app/theme-check.ts";
 
-const LAYOUT_VARS = ["bar", "chat-width", "left-w", "right-w"];
+const LAYOUT_VARS = ["bar", "chat-width", "left-w", "right-w", "left-open-w", "right-open-w"];
 const themesOnly = process.argv.includes("--themes-only");
 
 let failed = false;

@@ -1,10 +1,18 @@
+import type { KeyboardEvent, PointerEvent } from "react";
 import { Link, Outlet, redirect, useMatches } from "react-router";
 import { api } from "../api";
 import type { AuthState } from "../bindings/AuthState";
 import type { Project } from "../bindings/Project";
 import { LeftSidebar, LeftToggle, UserCorner } from "../left-sidebar";
 import { settle } from "../load";
-import { usePrefs } from "../prefs";
+import {
+  clampSidebarWidth,
+  previewSidebarWidth,
+  SIDEBAR_WIDTH,
+  type Side,
+  setPrefs,
+  usePrefs,
+} from "../prefs";
 import { RightCorner, RightSidebar } from "../right-sidebar";
 import { SettingsDialog } from "../settings-dialog";
 import { formatDateTime } from "../usage";
@@ -59,7 +67,8 @@ export default function Shell({ loaderData }: Route.ComponentProps) {
 
 /**
  * Four rem bars on all four sides and a square in each corner. The sidebars are the left and
- * right bars; expanding one widens its column, which turns its corners into rectangles.
+ * right bars; expanding one widens its column, which turns its corners into rectangles, and
+ * gives it an edge to drag.
  */
 function Grid({ user, projects }: Pick<Route.ComponentProps["loaderData"], "user" | "projects">) {
   const { leftOpen, rightOpen } = usePrefs();
@@ -102,6 +111,8 @@ function Grid({ user, projects }: Pick<Route.ComponentProps["loaderData"], "user
       <aside id="right-sidebar" className="side right" aria-label="Session">
         <RightSidebar />
       </aside>
+      {leftOpen && <SidebarEdge side="left" />}
+      {rightOpen && <SidebarEdge side="right" />}
 
       <div className="corner bl">
         <UserCorner user={user} onSettings={() => setSettings("account")} />
@@ -114,5 +125,96 @@ function Grid({ user, projects }: Pick<Route.ComponentProps["loaderData"], "user
 
       <SettingsDialog user={user} tab={settings} onTab={setSettings} onClose={() => setSettings(null)} />
     </div>
+  );
+}
+
+const SIDEBAR_LABEL: Record<Side, string> = { left: "the navigation", right: "the session sidebar" };
+
+/**
+ * In rem, how wide the sidebar is on screen: app.css may hold it under the stored width on a
+ * small window, so a drag or a key press starts from what the user sees.
+ */
+function shownWidth(side: Side): number {
+  const sidebar = document.getElementById(`${side}-sidebar`);
+  if (sidebar === null) throw new Error(`No #${side}-sidebar`);
+  return sidebar.getBoundingClientRect().width / Number.parseFloat(getComputedStyle(document.documentElement).fontSize);
+}
+
+/**
+ * The handle on an expanded sidebar's inner edge, over its border (app.css places it; it is hidden
+ * under 720px, where an open sidebar covers the page). Dragging it sets the sidebar's width; so
+ * do the arrow keys, a rem at a time, and Home and End, to the narrowest and widest. While
+ * dragging, only the CSS width changes; the width is stored when the drag ends.
+ */
+function SidebarEdge({ side }: { side: Side }) {
+  const prefs = usePrefs();
+  const width = side === "left" ? prefs.leftWidth : prefs.rightWidth;
+  const { min, max } = SIDEBAR_WIDTH[side];
+  const store = (rem: number) => setPrefs(side === "left" ? { leftWidth: rem } : { rightWidth: rem });
+
+  function onPointerDown(event: PointerEvent<HTMLDivElement>) {
+    const workspace = event.currentTarget.closest<HTMLElement>(".workspace");
+    if (event.button !== 0 || workspace === null) return;
+    event.preventDefault();
+    const edge = event.currentTarget;
+    edge.setPointerCapture(event.pointerId);
+    const startX = event.clientX;
+    const start = shownWidth(side);
+    const remPx = Number.parseFloat(getComputedStyle(document.documentElement).fontSize);
+    let rem = width;
+    workspace.dataset.resizing = "";
+    const move = (e: globalThis.PointerEvent) => {
+      const dx = side === "left" ? e.clientX - startX : startX - e.clientX;
+      rem = clampSidebarWidth(side, start + dx / remPx);
+      previewSidebarWidth(side, rem);
+    };
+    const end = () => {
+      edge.removeEventListener("pointermove", move);
+      edge.removeEventListener("pointerup", end);
+      edge.removeEventListener("pointercancel", end);
+      delete workspace.dataset.resizing;
+      store(rem);
+    };
+    edge.addEventListener("pointermove", move);
+    edge.addEventListener("pointerup", end);
+    edge.addEventListener("pointercancel", end);
+  }
+
+  function onKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    // The arrows move the edge itself: right widens the left sidebar and narrows the right one.
+    const wider = side === "left" ? "ArrowRight" : "ArrowLeft";
+    const narrower = side === "left" ? "ArrowLeft" : "ArrowRight";
+    const shown = Math.min(width, shownWidth(side));
+    const next =
+      event.key === wider
+        ? shown + 1
+        : event.key === narrower
+          ? shown - 1
+          : event.key === "Home"
+            ? min
+            : event.key === "End"
+              ? max
+              : null;
+    if (next === null) return;
+    event.preventDefault();
+    store(clampSidebarWidth(side, next));
+  }
+
+  // A focusable separator is ARIA's window splitter pattern.
+  return (
+    <div
+      role="separator"
+      aria-orientation="vertical"
+      aria-label={`Resize ${SIDEBAR_LABEL[side]}`}
+      aria-controls={`${side}-sidebar`}
+      aria-valuemin={min}
+      aria-valuemax={max}
+      aria-valuenow={Math.round(width)}
+      aria-valuetext={`${Math.round(width)} rem`}
+      tabIndex={0}
+      className={`edge ${side}`}
+      onPointerDown={onPointerDown}
+      onKeyDown={onKeyDown}
+    />
   );
 }

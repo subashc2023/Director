@@ -12,6 +12,8 @@
   color-scheme: light dark;
   --bar: 4rem;
   --chat-width: 48rem;
+  --left-open-w: 18rem;
+  --right-open-w: 24rem;
   font: 15px/1.5 "JetBrainsMono Nerd Font", "JetBrainsMono NF", ui-monospace, "Cascadia Mono", Consolas, monospace;
 }
 
@@ -281,12 +283,54 @@ label:has(> input:is(:not([type]), [type="text"], [type="email"], [type="passwor
   transition: grid-template-columns 0.15s ease;
 }
 
+/*
+ * An expanded sidebar is as wide as its dragged edge left it (prefs.ts), but never more than a
+ * share of the window, so on a small window both open still leave the page a quarter of it.
+ */
 .workspace[data-left="open"] {
-  --left-w: 18rem;
+  --left-w: min(var(--left-open-w), 33vw);
 }
 
 .workspace[data-right="open"] {
-  --right-w: 24rem;
+  --right-w: min(var(--right-open-w), 42vw);
+}
+
+/* While an edge is dragged, the columns follow the pointer without easing. */
+.workspace[data-resizing] {
+  cursor: col-resize;
+  user-select: none;
+  transition: none;
+}
+
+/*
+ * The drag handle of an expanded sidebar: a grid item over the sidebar's border, reaching 5px
+ * into the side with no scrollbar there (the page for the left one, the sidebar for the right).
+ */
+.edge {
+  grid-row: 2;
+  z-index: 4;
+  width: 6px;
+  cursor: col-resize;
+  touch-action: none;
+}
+
+.edge.left {
+  grid-column: 1;
+  justify-self: end;
+  margin-right: -5px;
+}
+
+.edge.right {
+  grid-column: 3;
+  justify-self: start;
+  margin-left: -1px;
+}
+
+.edge:hover,
+.edge:focus-visible,
+.workspace[data-resizing] .edge {
+  background: linear-gradient(var(--accent), var(--accent)) left / 2px 100% no-repeat;
+  outline: none;
 }
 
 .corner,
@@ -579,6 +623,10 @@ main[data-fill] {
 
   main {
     padding: 16px;
+  }
+
+  .edge {
+    display: none;
   }
 }
 

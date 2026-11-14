@@ -11,7 +11,8 @@ import {
 
 /**
  * Per-device preferences, kept in localStorage: the theme, how tool calls and the user's own
- * messages show, the chat width, which sidebars are open and which right-hand tab is showing.
+ * messages show, the chat width, which sidebars are open, how wide, and which right-hand tab is
+ * showing.
  * Storage can be blocked or hold junk, so every read and write is guarded and falls back to the
  * defaults.
  */
@@ -40,10 +41,22 @@ export interface Prefs {
   chatWidth: number;
   leftOpen: boolean;
   rightOpen: boolean;
+  /** In rem: each sidebar's width while expanded. */
+  leftWidth: number;
+  rightWidth: number;
   rightTab: RightTab;
 }
 
 export const CHAT_WIDTH = { min: 36, max: 96, step: 4 } as const;
+/** In rem: how narrow and wide dragging an expanded sidebar's edge can make it. */
+export const SIDEBAR_WIDTH = { left: { min: 12, max: 32 }, right: { min: 16, max: 48 } } as const;
+export type Side = keyof typeof SIDEBAR_WIDTH;
+
+/** `rem` held to the side's bounds, to a hundredth of a rem. */
+export function clampSidebarWidth(side: Side, rem: number): number {
+  const { min, max } = SIDEBAR_WIDTH[side];
+  return Math.min(max, Math.max(min, Math.round(rem * 100) / 100));
+}
 
 const DEFAULTS: Prefs = {
   theme: "system",
@@ -55,6 +68,8 @@ const DEFAULTS: Prefs = {
   chatWidth: 48,
   leftOpen: true,
   rightOpen: false,
+  leftWidth: 18,
+  rightWidth: 24,
   rightTab: "config",
 };
 
@@ -91,6 +106,10 @@ function isAccent(value: unknown): value is string {
   return ACCENTS.some((accent) => accent.id === value);
 }
 
+function isSidebarWidth(side: Side, value: unknown): value is number {
+  return typeof value === "number" && value >= SIDEBAR_WIDTH[side].min && value <= SIDEBAR_WIDTH[side].max;
+}
+
 /** Each field of whatever storage held, or its default when absent or of the wrong type. */
 function parse(text: string | null): Prefs {
   let raw: unknown = null;
@@ -100,8 +119,20 @@ function parse(text: string | null): Prefs {
     // Corrupt JSON: use the defaults.
   }
   const stored: Record<string, unknown> = typeof raw === "object" && raw !== null ? { ...raw } : {};
-  const { theme, lightPalette, darkPalette, accent, toolStyle, userStyle, chatWidth, leftOpen, rightOpen, rightTab } =
-    stored;
+  const {
+    theme,
+    lightPalette,
+    darkPalette,
+    accent,
+    toolStyle,
+    userStyle,
+    chatWidth,
+    leftOpen,
+    rightOpen,
+    leftWidth,
+    rightWidth,
+    rightTab,
+  } = stored;
   return {
     theme: isTheme(theme) ? theme : DEFAULTS.theme,
     lightPalette: isPalette("light", lightPalette) ? lightPalette : DEFAULTS.lightPalette,
@@ -115,6 +146,8 @@ function parse(text: string | null): Prefs {
         : DEFAULTS.chatWidth,
     leftOpen: typeof leftOpen === "boolean" ? leftOpen : DEFAULTS.leftOpen,
     rightOpen: typeof rightOpen === "boolean" ? rightOpen : DEFAULTS.rightOpen,
+    leftWidth: isSidebarWidth("left", leftWidth) ? leftWidth : DEFAULTS.leftWidth,
+    rightWidth: isSidebarWidth("right", rightWidth) ? rightWidth : DEFAULTS.rightWidth,
     rightTab: isRightTab(rightTab) ? rightTab : DEFAULTS.rightTab,
   };
 }
@@ -151,8 +184,8 @@ export function shownMode(theme: Theme): ThemeMode {
 }
 
 /**
- * Puts the theme's colour tokens, the style choices and the chat width on <html>, where app.css
- * reads them. (Set through the CSSOM, which the Content-Security-Policy allows, unlike a style
+ * Puts the theme's colour tokens, the style choices, the chat width and the sidebar widths on
+ * <html>, where app.css reads them. (Set through the CSSOM, which the Content-Security-Policy allows, unlike a style
  * attribute.) Until this runs, app.css falls back to the browser's own Canvas colours, and its
  * defaults stand in for the style choices.
  */
@@ -171,6 +204,16 @@ function apply(prefs: Prefs) {
   root.dataset.toolStyle = prefs.toolStyle;
   root.dataset.userStyle = prefs.userStyle;
   root.style.setProperty("--chat-width", `${prefs.chatWidth}rem`);
+  previewSidebarWidth("left", prefs.leftWidth);
+  previewSidebarWidth("right", prefs.rightWidth);
+}
+
+/**
+ * Shows an expanded sidebar `rem` wide without storing it or re-rendering, while its edge is
+ * dragged; `setPrefs` stores the width the drag ends on.
+ */
+export function previewSidebarWidth(side: Side, rem: number) {
+  document.documentElement.style.setProperty(`--${side}-open-w`, `${rem}rem`);
 }
 
 // Runs when the app's first module loads, before React renders, so the right theme is in place
