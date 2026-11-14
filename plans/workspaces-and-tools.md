@@ -406,12 +406,16 @@ Each leaves `pnpm check` green; the structural step is separate.
    behaviour change.
 1. **Done** (`a96e8aa`), **then replaced by 1b.** Migration 16, `workspaces.rs` and its routes,
    `workspace_id` on sessions.
-1b. **Daemon:** migration 17, `folders.rs` (the save checks and `GET /api/folders`) in place of
+1b. **Done** (`8c7862a`). **Daemon:** migration 17, `folders.rs` (the save checks and `GET /api/folders`) in place of
    `workspaces.rs`, `folders` on sessions (PATCH and POST), `fs_scope` and the tools reading the
    chat's folders, tests, bindings. `sessions::create` keeps its signature: a new chat gets its
    folders through `update` in the same transaction.
-2. **Web:** the folder button and its menu. (The other session's rail, which also touched
-   `app.css` and `conversation.tsx`, was committed first, at your word.)
+2. **Done. Web:** the folder button and its menu (`folder-menu.tsx`), its pure parts in
+   `folder-picker.ts`, checked by `scripts/check-folder-picker.mjs` in `pnpm check`. (The other
+   session's rail, which also touched `app.css` and `conversation.tsx`, was committed first, at
+   your word.) Checked on a QA daemon: browsing, filtering, choosing several, a refused overlap,
+   Enter, No folder, Recent from another chat; and migration 17 on a backup copy of the real
+   database (integrity ok, nothing lost).
 3. **Done, with 4's first part, in one commit:** `fs_scope.rs` and its tests (7, passing on
    Windows, junctions included). It landed with its first callers because `pnpm check` runs
    clippy with `-D warnings`: a module with no caller can't be committed alone, and an `allow`

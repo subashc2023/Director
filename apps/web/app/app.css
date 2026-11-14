@@ -2177,9 +2177,11 @@ dialog.sheet::backdrop {
  * The model dropdown (model-menu.tsx). Its button shows the model and thinking level; the popover
  * is see-through and holds the list and, beside it, a side menu, each a menu panel. Where the two
  * don't fit side by side, the side menu takes the list's place (the list is hidden). The widths
- * here are in SIDE_BY_SIDE_PX.
+ * here are in SIDE_BY_SIDE_PX. The folder dropdown (folder-menu.tsx) is built the same way, with
+ * one panel.
  */
-.model-button {
+.model-button,
+.folder-button {
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -2190,12 +2192,14 @@ dialog.sheet::backdrop {
   border-color: transparent;
 }
 
-.model-button .model-name {
+.model-button .model-name,
+.folder-button .folder-label {
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.model-menu {
+.model-menu,
+.folder-menu {
   position: fixed;
   inset: auto;
   margin: 0;
@@ -2206,7 +2210,8 @@ dialog.sheet::backdrop {
   border: 0;
 }
 
-.model-menu:popover-open {
+.model-menu:popover-open,
+.folder-menu:popover-open {
   display: flex;
   align-items: flex-end;
   gap: 4px;
@@ -2233,8 +2238,9 @@ dialog.sheet::backdrop {
   display: none;
 }
 
-/* The search stays put; the models under it scroll. */
-.menu-panel.more {
+/* The search stays put; the models or folders under it scroll. */
+.menu-panel.more,
+.menu-panel.folders {
   width: 23rem;
   overflow: hidden;
 }
@@ -2285,8 +2291,18 @@ dialog.sheet::backdrop {
   visibility: hidden;
 }
 
-.menu-row[aria-current="true"] .tick {
+/* The model in use, or a folder the chat holds. */
+.menu-row:is([aria-current="true"], [aria-pressed="true"]) .tick {
   visibility: visible;
+}
+
+/* Where a recent folder is, after its name; the name keeps the room. */
+.menu-row .row-path {
+  flex: 0 1 auto;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .menu-search {
@@ -2310,6 +2326,11 @@ dialog.sheet::backdrop {
   margin: 4px 10px;
 }
 
+/* A folder's full path, and the daemon's messages that quote them, wrap rather than widen. */
+.menu-panel.folders :is(.menu-heading, .menu-note) {
+  overflow-wrap: anywhere;
+}
+
 .more-row {
   display: flex;
   align-items: center;
@@ -2320,7 +2341,8 @@ dialog.sheet::backdrop {
   min-width: 0;
 }
 
-.pin-toggle {
+.pin-toggle,
+.row-open {
   display: inline-flex;
   flex: none;
   padding: 6px 8px;
@@ -2329,7 +2351,8 @@ dialog.sheet::backdrop {
   border: 0;
 }
 
-.pin-toggle:hover {
+.pin-toggle:hover,
+.row-open:hover {
   color: var(--fg);
 }
 

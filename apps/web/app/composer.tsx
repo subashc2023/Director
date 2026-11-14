@@ -1,5 +1,6 @@
 import { ArrowUp, Square } from "lucide-react";
 import { createPortal } from "react-dom";
+import { FolderMenu } from "./folder-menu";
 import { ModelMenu } from "./model-menu";
 import { useShell, type ChatView } from "./shell-state";
 
@@ -91,7 +92,10 @@ export function Composer({
   );
 }
 
-/** The line under the message box: the model dropdown, then Send, or Stop while a turn runs. */
+/**
+ * The line under the message box: the folder and model dropdowns, then Send, or Stop while a
+ * turn runs.
+ */
 function ConfigLine({
   view,
   canSend,
@@ -105,6 +109,7 @@ function ConfigLine({
 }) {
   return (
     <div className="config-line">
+      <FolderMenu view={view} />
       <ModelMenu view={view} />
       {view.running ? (
         <button type="button" className="send" onClick={onStop} disabled={stopping}>

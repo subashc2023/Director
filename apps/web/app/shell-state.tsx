@@ -79,6 +79,8 @@ export interface ChatView {
   hiddenToolsets: string[];
   /** Each tool's policy; a tool that isn't in it is allowed. */
   toolPolicies: ToolPolicies;
+  /** The folders its file tools work in; on a draft, the ones picked so far. */
+  folders: string[];
   running: boolean;
   /** The newest transcript entry's id (0 for none): the context refetches when it changes. */
   lastEntryId: number;
@@ -102,6 +104,8 @@ export interface ConfigPatch {
   maxOutputTokens?: number | null;
   hiddenToolsets?: string[];
   toolPolicies?: ToolPolicies;
+  /** Replaces the list; [] for none. */
+  folders?: string[];
 }
 
 /** The account's model visibility rules (`model-visibility.ts` applies them). */
