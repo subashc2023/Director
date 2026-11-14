@@ -30,4 +30,8 @@ effort?: Effort | null,
 /**
  * At least 1; `null` or left out: the default (8,192).
  */
-max_output_tokens?: number | null, };
+max_output_tokens?: number | null, 
+/**
+ * One of the account's workspaces; `null` or left out: none.
+ */
+workspace_id?: number | null, };

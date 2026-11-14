@@ -27,6 +27,7 @@ use crate::pins;
 use crate::projects;
 use crate::providers;
 use crate::visibility;
+use crate::workspaces::{self, Workspaces};
 
 /// The long-lived services the routes use. Each feature's routes get only the part they need.
 pub struct AppState {
@@ -35,6 +36,7 @@ pub struct AppState {
     pub openrouter: Arc<OpenRouter>,
     pub chat: Arc<Chat>,
     pub inference: Arc<Inference>,
+    pub workspaces: Workspaces,
 }
 
 /// Builds the whole HTTP app. With `web_dir`, also serves that directory (a built SPA) for
@@ -54,6 +56,7 @@ pub fn router(state: AppState, web_dir: Option<&Path>) -> io::Result<Router> {
         .merge(projects::routes().with_state(state.db.clone()))
         .merge(visibility::routes().with_state(state.db.clone()))
         .merge(pins::routes().with_state(state.db))
+        .merge(workspaces::routes().with_state(state.workspaces))
         .merge(openrouter::routes().with_state(state.openrouter))
         .merge(chat::routes().with_state(state.chat))
         .merge(providers::routes().with_state(state.inference))
@@ -426,6 +429,8 @@ mod tests {
                 Arc::clone(&openrouter),
             )),
             auth: Arc::new(Auth::new(db.clone())),
+            // An existing directory these tests never put in a workspace.
+            workspaces: Workspaces::new(db.clone(), &std::env::temp_dir()).unwrap(),
             db,
             openrouter,
             inference,
@@ -883,6 +888,10 @@ mod tests {
             (Method::PUT, "/api/models/visibility"),
             (Method::GET, "/api/models/pins"),
             (Method::PUT, "/api/models/pins"),
+            (Method::GET, "/api/workspaces"),
+            (Method::POST, "/api/workspaces"),
+            (Method::PUT, "/api/workspaces/1"),
+            (Method::DELETE, "/api/workspaces/1"),
             (Method::GET, "/api/no-such-route"),
             (Method::GET, "/api/health/"),
             (Method::DELETE, "/api/health"),

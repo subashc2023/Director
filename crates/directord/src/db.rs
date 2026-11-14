@@ -274,6 +274,21 @@ const MIGRATIONS: &[&str] = &[
         pins       TEXT NOT NULL CHECK (json_valid(pins) AND json_type(pins) = 'array'),
         updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
     ) STRICT;",
+    // 16: an account's workspaces (`workspaces`), each a name and its directories as a JSON
+    // array, replaced as one; and the workspace a session is in, which deleting the workspace
+    // takes it out of. The app checks the workspace is the session's account's.
+    "CREATE TABLE workspaces (
+        id         INTEGER PRIMARY KEY,
+        user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        name       TEXT NOT NULL,
+        dirs       TEXT NOT NULL CHECK (json_valid(dirs) AND json_type(dirs) = 'array'),
+        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    ) STRICT;
+    CREATE INDEX workspaces_by_user ON workspaces(user_id);
+    ALTER TABLE chat_sessions ADD COLUMN workspace_id INTEGER
+        REFERENCES workspaces(id) ON DELETE SET NULL;
+    CREATE INDEX chat_sessions_by_workspace ON chat_sessions(workspace_id);",
 ];
 
 /// The schema version this build writes: the number of migrations.
@@ -971,6 +986,66 @@ mod tests {
             .query_row("SELECT count(*) FROM model_pins", [], |r| r.get(0))
             .unwrap();
         assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn migration_16_adds_workspaces_that_follow_their_account_and_leave_their_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("director.db");
+        let conn = Connection::open(&path).unwrap();
+        for sql in &MIGRATIONS[..15] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 15).unwrap();
+        conn.execute_batch(
+            "INSERT INTO users (id, email, name, password_hash) VALUES (1, 'a@x', 'A', 'x');
+             INSERT INTO chat_sessions (id, user_id, title, model) VALUES (1, 1, 't', 'a/b');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let db = Db::open(&path).unwrap();
+
+        assert_eq!(
+            query::<i64>(&db, "SELECT user_version FROM pragma_user_version"),
+            [SCHEMA_VERSION]
+        );
+        // An existing session is in no workspace.
+        assert_eq!(
+            query::<Option<i64>>(&db, "SELECT workspace_id FROM chat_sessions"),
+            [None]
+        );
+        let conn = db.0.lock().unwrap();
+        let add = |user: i64, dirs: &str| {
+            conn.execute(
+                "INSERT INTO workspaces (user_id, name, dirs) VALUES (?1, 'W', ?2)",
+                rusqlite::params![user, dirs],
+            )
+        };
+        assert!(add(1, r#"[{"path":"/a","writable":true}]"#).is_ok());
+        // A list and not anything else, and only for an account.
+        assert!(add(1, "{}").is_err());
+        assert!(add(1, "nope").is_err());
+        assert!(add(2, "[]").is_err());
+        let workspace = conn.last_insert_rowid();
+        conn.execute("UPDATE chat_sessions SET workspace_id = ?1", [workspace])
+            .unwrap();
+        assert!(
+            conn.execute("UPDATE chat_sessions SET workspace_id = 99", [])
+                .is_err()
+        );
+
+        conn.execute("DELETE FROM workspaces", []).unwrap();
+        let left: Option<i64> = conn
+            .query_row("SELECT workspace_id FROM chat_sessions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, None);
+        add(1, "[]").unwrap();
+        conn.execute("DELETE FROM users", []).unwrap();
+        let count: i64 = conn
+            .query_row("SELECT count(*) FROM workspaces", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
     }
 
     #[test]

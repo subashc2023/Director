@@ -48,6 +48,9 @@ pub struct Session {
     /// Most tokens each of its replies may use, thinking included; `null`: 8,192. A reply that
     /// reaches it is cut off. A change applies from the session's next model call.
     pub max_output_tokens: Option<u32>,
+    /// The account's workspace the session is in (`GET /api/workspaces`); `null`: none. A change
+    /// applies from the session's next model call.
+    pub workspace_id: Option<i64>,
     /// Whether a turn is running in this session.
     pub running: bool,
     /// UTC, RFC 3339 with milliseconds, like every timestamp in the API.
@@ -84,6 +87,9 @@ pub struct NewSession {
     /// At least 1; `null` or left out: the default (8,192).
     #[ts(optional = nullable)]
     pub max_output_tokens: Option<u32>,
+    /// One of the account's workspaces; `null` or left out: none.
+    #[ts(optional = nullable)]
+    pub workspace_id: Option<i64>,
 }
 
 /// What a new session starts with when `NewSession` leaves a field out.
@@ -127,6 +133,10 @@ pub struct SessionUpdate {
     #[serde(default, with = "present")]
     #[ts(optional, as = "Option<Option<u32>>")]
     pub max_output_tokens: Option<Option<u32>>,
+    /// Left out: unchanged. `null`: no workspace. Otherwise one of the account's workspaces.
+    #[serde(default, with = "present")]
+    #[ts(optional, as = "Option<Option<i64>>")]
+    pub workspace_id: Option<Option<i64>>,
 }
 
 /// A field whose `null` isn't the same as leaving it out: `Some(None)` for `null`, `None` (by
@@ -223,7 +233,7 @@ pub struct Settings {
 }
 
 const COLUMNS: &str = "id, title, model, hidden_toolsets, tool_policies, awaiting_call_id, \
-                       provider, effort, max_output_tokens, created_at, updated_at";
+                       provider, effort, max_output_tokens, workspace_id, created_at, updated_at";
 
 fn session_from_row(row: &rusqlite::Row) -> rusqlite::Result<Session> {
     let tools = tool_settings_from_row(row)?;
@@ -237,6 +247,7 @@ fn session_from_row(row: &rusqlite::Row) -> rusqlite::Result<Session> {
         provider: row.get("provider")?,
         effort: effort_from_row(row)?,
         max_output_tokens: row.get("max_output_tokens")?,
+        workspace_id: row.get("workspace_id")?,
         running: false,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
@@ -315,9 +326,10 @@ pub fn title_from(text: &str) -> String {
     }
 }
 
-/// Creates `user`'s session. `tools` must come from `tools::parse_hidden` and
-/// `tools::check_policies`, `provider` must have passed `providers::check_provider`, and a reply
-/// limit `check_max_output_tokens`. Call it in the transaction that stores the first message.
+/// Creates `user`'s session, in no workspace (`update` puts it in one). `tools` must come from
+/// `tools::parse_hidden` and `tools::check_policies`, `provider` must have passed
+/// `providers::check_provider`, and a reply limit `check_max_output_tokens`. Call it in the
+/// transaction that stores the first message.
 pub fn create(
     conn: &Connection,
     user: UserId,
@@ -388,6 +400,9 @@ pub struct Changes<'a> {
     pub effort: Option<Option<Effort>>,
     /// `Some(None)` sets the default; a limit must have passed `check_max_output_tokens`.
     pub max_output_tokens: Option<Option<u32>>,
+    /// `Some(None)` takes the session out of its workspace. A workspace must be the session's
+    /// account's (`workspaces::get`).
+    pub workspace_id: Option<Option<i64>>,
 }
 
 /// Makes `changes`, and moves `updated_at`, in `user`'s session `id`. `None` if it doesn't exist
@@ -408,6 +423,7 @@ pub fn update(
                  provider = COALESCE(?6, provider),
                  effort = CASE WHEN ?7 THEN ?8 ELSE effort END,
                  max_output_tokens = CASE WHEN ?9 THEN ?10 ELSE max_output_tokens END,
+                 workspace_id = CASE WHEN ?11 THEN ?12 ELSE workspace_id END,
                  updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
              WHERE id = ?1 AND user_id = ?2 RETURNING {COLUMNS}"
         ),
@@ -421,7 +437,9 @@ pub fn update(
             changes.effort.is_some(),
             changes.effort.flatten().map(Effort::as_str),
             changes.max_output_tokens.is_some(),
-            changes.max_output_tokens.flatten()
+            changes.max_output_tokens.flatten(),
+            changes.workspace_id.is_some(),
+            changes.workspace_id.flatten()
         ],
         session_from_row,
     )

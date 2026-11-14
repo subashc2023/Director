@@ -49,6 +49,7 @@ use crate::sessions::{
     SessionUpdate,
 };
 use crate::tools::{self, Outcome, Policy, Tool, ToolSettings, ToolsetInfo};
+use crate::workspaces;
 
 /// Model calls in one turn, however the turn goes.
 const MAX_MODEL_CALLS: usize = 10;
@@ -342,6 +343,21 @@ fn check_text(text: &str) -> Result<(), SessionError> {
     Ok(())
 }
 
+/// Whether a session of `user`'s can be put in `workspace_id`: `None`, or one of `user`'s. The
+/// error is the message for the client; read it in the transaction that stores the session.
+fn check_workspace(
+    conn: &rusqlite::Connection,
+    user: UserId,
+    workspace_id: Option<i64>,
+) -> rusqlite::Result<Result<(), String>> {
+    Ok(match workspace_id {
+        Some(id) if workspaces::get(conn, user, id)?.is_none() => {
+            Err(format!("no such workspace: {id}"))
+        }
+        _ => Ok(()),
+    })
+}
+
 impl Chat {
     pub fn new(db: Db, inference: Arc<Inference>, openrouter: Arc<OpenRouter>) -> Self {
         Self {
@@ -457,17 +473,30 @@ impl Chat {
             max_output_tokens: input.max_output_tokens,
             conversation: None,
         };
+        let workspace_id = input.workspace_id;
         let (mut session, entry) = self
             .db
             .call(move |conn| {
                 let tx = conn.transaction()?;
-                let session =
+                if let Err(why) = check_workspace(&tx, user, workspace_id)? {
+                    return Ok(Err(why));
+                }
+                let mut session =
                     sessions::create(&tx, user, &title, &model, &tools, provider.id, options)?;
+                if workspace_id.is_some() {
+                    let changes = sessions::Changes {
+                        workspace_id: Some(workspace_id),
+                        ..Default::default()
+                    };
+                    session = sessions::update(&tx, user, session.id, &changes)?
+                        .expect("the session was created in this transaction");
+                }
                 let entry = chat_store::insert_user(&tx, session.id, &text, None)?;
                 tx.commit()?;
-                Ok((session, entry))
+                Ok(Ok((session, entry)))
             })
-            .await?;
+            .await?
+            .map_err(SessionError::Invalid)?;
         reservation.bind(session.id);
         self.launch(reservation, session.id, None);
         session.running = true;
@@ -497,6 +526,7 @@ impl Chat {
         let provider = update.provider;
         let effort = update.effort;
         let max_output_tokens = update.max_output_tokens;
+        let workspace_id = update.workspace_id;
         if let Some(provider) = &provider {
             providers::check_provider(provider).map_err(SessionError::Invalid)?;
         }
@@ -524,6 +554,9 @@ impl Chat {
                         return Ok(Err(why));
                     }
                 }
+                if let Err(why) = check_workspace(&tx, user, workspace_id.flatten())? {
+                    return Ok(Err(why));
+                }
                 let changes = sessions::Changes {
                     model: model.as_deref(),
                     hidden_toolsets: hidden_toolsets.as_deref(),
@@ -531,6 +564,7 @@ impl Chat {
                     provider: provider.as_deref(),
                     effort,
                     max_output_tokens,
+                    workspace_id,
                 };
                 let session = sessions::update(&tx, user, id, &changes)?;
                 tx.commit()?;
@@ -3147,6 +3181,87 @@ mod tests {
             state["session"]["tool_policies"]["get_budget"], "allow",
             "a refused PATCH applied none of its policies"
         );
+    }
+
+    #[tokio::test]
+    async fn a_session_is_put_in_only_its_own_accounts_workspaces() {
+        let h = harness(vec![text_reply("Hello!")]).await;
+        let app = app(&h);
+        let uri = format!("/sessions/{SESSION}");
+        let user = h.user;
+        let (anns, bobs) =
+            h.db.call(move |conn| {
+                let bob = insert_user(conn, "bob@example.com");
+                let add = |owner: UserId| -> rusqlite::Result<i64> {
+                    conn.execute(
+                        "INSERT INTO workspaces (user_id, name, dirs) VALUES (?1, 'W', '[]')",
+                        [owner.0],
+                    )?;
+                    Ok(conn.last_insert_rowid())
+                };
+                Ok((add(user)?, add(bob)?))
+            })
+            .await
+            .unwrap();
+        let workspace_of = |body: &Value| body["workspace_id"].as_i64();
+
+        let (_, body) = call(&app, Method::GET, &uri, None).await;
+        assert_eq!(workspace_of(&body["session"]), None);
+        let (status, body) = call(
+            &app,
+            Method::PATCH,
+            &uri,
+            Some(json!({ "workspace_id": anns })),
+        )
+        .await;
+        assert_eq!((status, workspace_of(&body)), (StatusCode::OK, Some(anns)));
+        let (_, body) = call(&app, Method::PATCH, &uri, Some(json!({ "model": "a/b" }))).await;
+        assert_eq!(workspace_of(&body), Some(anns), "left out: unchanged");
+
+        // Another account's workspace is the same as a missing one, and changes nothing.
+        for id in [bobs, 999] {
+            let (status, reply) = call(
+                &app,
+                Method::PATCH,
+                &uri,
+                Some(json!({ "workspace_id": id })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{id}");
+            assert_eq!(reply["error"], format!("no such workspace: {id}"));
+            let body = json!({ "text": "hi", "model": null, "hidden_toolsets": [], "tool_policies": {}, "workspace_id": id });
+            let (status, _) = call(&app, Method::POST, "/sessions", Some(body)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{id}");
+        }
+        let (_, body) = call(&app, Method::GET, &uri, None).await;
+        assert_eq!(workspace_of(&body["session"]), Some(anns));
+        let (_, listed) = call(&app, Method::GET, "/sessions", None).await;
+        assert_eq!(
+            listed.as_array().unwrap().len(),
+            1,
+            "no session was created"
+        );
+
+        let (_, body) = call(
+            &app,
+            Method::PATCH,
+            &uri,
+            Some(json!({ "workspace_id": null })),
+        )
+        .await;
+        assert_eq!(workspace_of(&body), None);
+
+        // A new session can start in one, and deleting the workspace takes its sessions out.
+        let body = json!({ "text": "hi", "model": null, "hidden_toolsets": [], "tool_policies": {}, "workspace_id": anns });
+        let (status, reply) = call(&app, Method::POST, "/sessions", Some(body)).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(workspace_of(&reply["session"]), Some(anns));
+        h.chat.wait_for_turn(2).await;
+        h.db.call(move |conn| conn.execute("DELETE FROM workspaces WHERE id = ?1", [anns]))
+            .await
+            .unwrap();
+        let (_, body) = call(&app, Method::GET, "/sessions/2", None).await;
+        assert_eq!(workspace_of(&body["session"]), None);
     }
 
     #[tokio::test]

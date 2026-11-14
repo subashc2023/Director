@@ -43,6 +43,11 @@ effort: Effort | null,
  */
 max_output_tokens: number | null, 
 /**
+ * The account's workspace the session is in (`GET /api/workspaces`); `null`: none. A change
+ * applies from the session's next model call.
+ */
+workspace_id: number | null, 
+/**
  * Whether a turn is running in this session.
  */
 running: boolean, 

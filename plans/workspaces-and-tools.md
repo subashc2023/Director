@@ -130,6 +130,7 @@ POST   /api/workspaces            WorkspaceInput -> 201 Workspace
 PUT    /api/workspaces/:id        WorkspaceInput -> Workspace
 DELETE /api/workspaces/:id        -> 204 (its chats keep going, with no workspace)
 PATCH  /api/sessions/:id          gains { workspace_id: number | null }
+POST   /api/sessions              gains { workspace_id?: number | null }, so a draft starts in one
 ```
 
 `/api/workspaces` sits behind the login layer and is scoped to the caller's account; another
@@ -137,8 +138,9 @@ account's id is a 404. `/api/sessions/:id` already is both. Saving checks each d
 
 - **Refused with 400:** a blank name or one over 200 characters; no directories, or more than
   16; a path that isn't absolute, doesn't exist, or isn't a directory; the same directory twice;
-  a directory inside another; a filesystem root; and **the daemon's data directory, or any
-  directory containing it** (it holds `secret.key` and `director.db`).
+  a directory inside another; a filesystem root; a network share or device path (also when a
+  mapped drive or link leads to one); and **the daemon's data directory, anything inside it, or
+  any directory containing it** (it holds `secret.key` and `director.db`).
 - **422:** a body of the wrong shape.
 
 The account's directories are stored canonical, so later path checks compare like with like.
@@ -366,10 +368,11 @@ A chat with 50 shell calls, a fifth of them escalated, would cost about $0.06 in
 
 Each leaves `pnpm check` green; the structural step is separate.
 
-0. *(structural, if question 1 goes that way)* Rename the web app's page frame from "workspace"
-   to "shell". No behaviour change.
-1. **Daemon:** migration 16, `workspaces.rs` and its routes, `workspace_id` on sessions, tests,
-   bindings.
+0. **Done** (`fe05b01`). Rename the web app's page frame from "workspace" to "shell". No
+   behaviour change.
+1. **Done.** Migration 16, `workspaces.rs` and its routes, `workspace_id` on sessions (PATCH and
+   POST), tests, bindings. `sessions::create` keeps its signature: a new session joins its
+   workspace through `update` in the same transaction.
 2. **Web:** the Workspaces button and page, the bottom-bar chip, the chat list label, the Config
    tab's lines.
 3. **Daemon:** `fs_scope.rs` and its tests.

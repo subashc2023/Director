@@ -12,6 +12,9 @@ aws-lc-rs = { version = "=1.19.0", default-features = false, features = ["aws-lc
 axum = "0.8.9"
 base64 = "=0.23.1"
 dotenvy = "=0.15.7"
+# Paths as the OS resolves them, without Windows' `\\?\` prefix where it isn't needed (workspace
+# directories). Already in the build through aws-lc-sys, at this version.
+dunce = "=1.0.5"
 getrandom = "=0.4.3"
 # rustls (aws-lc-rs) with the OS trust store; no system proxy lookup, no implicit JSON or
 # decompression. We read bodies ourselves, with a size cap, and parse them with serde_json.

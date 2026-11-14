@@ -25,4 +25,8 @@ effort?: Effort | null,
  * against the model's own limit, so a model call it's too large for fails with the
  * provider's message.
  */
-max_output_tokens?: number | null, };
+max_output_tokens?: number | null, 
+/**
+ * Left out: unchanged. `null`: no workspace. Otherwise one of the account's workspaces.
+ */
+workspace_id?: number | null, };

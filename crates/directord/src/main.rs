@@ -23,6 +23,7 @@ mod sessions;
 mod sse;
 mod tools;
 mod visibility;
+mod workspaces;
 
 use std::collections::HashMap;
 use std::env::{self, VarError};
@@ -123,9 +124,12 @@ async fn run() -> Result<(), BoxError> {
     ));
 
     let web_dir = web_dir()?;
+    let workspaces = workspaces::Workspaces::new(db.clone(), &data_dir)
+        .map_err(|err| format!("resolving data dir {}: {err}", data_dir.display()))?;
     let app = http::router(
         http::AppState {
             auth: Arc::new(auth::Auth::new(db.clone())),
+            workspaces,
             db,
             openrouter,
             chat: Arc::clone(&chat),
