@@ -1211,6 +1211,53 @@ dialog.settings::backdrop {
   margin: 0;
 }
 
+/* The Organizations tab: per org, its members, its teams (each with who is in it), and invites. */
+.settings-panel h4 {
+  margin: 18px 0 8px;
+  font-size: 0.95rem;
+}
+
+.team {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 0;
+  border-top: 1px solid var(--line);
+}
+
+.team-members {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.team-members li {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.team-picks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+}
+
+.org-leave {
+  margin-top: 18px;
+}
+
+.card.invite h2 {
+  margin: 8px 0 0;
+  font-size: 1rem;
+}
+
 /* The Models tab's tree: a checkbox, a name and a count per node, nested under its parent. */
 .tree-row {
   display: flex;

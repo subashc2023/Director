@@ -14,6 +14,7 @@ import type { Machine } from "./bindings/Machine";
 import type { ModelPin } from "./bindings/ModelPin";
 import type { ModelPins } from "./bindings/ModelPins";
 import type { ModelVisibility } from "./bindings/ModelVisibility";
+import type { Org } from "./bindings/Org";
 import type { Policy } from "./bindings/Policy";
 import type { ProviderInfo } from "./bindings/ProviderInfo";
 import type { ProviderModels } from "./bindings/ProviderModels";
@@ -283,6 +284,9 @@ interface ShellState {
   /** The account's machines, with whether each is online as of the last load. */
   machines: Loadable<Machine[]>;
   reloadMachines: () => void;
+  /** The orgs the account is in, its personal one first, with their members and teams. */
+  orgs: Loadable<Org[]>;
+  reloadOrgs: () => void;
   /** Which models the picker lists. */
   visibility: Visibility;
   /** The open session's context numbers; loading on a draft. */
@@ -314,6 +318,7 @@ export function ShellProvider({ children }: { children: ReactNode }) {
   const [tools, reloadTools] = useLoad<ToolsetInfo[]>("/tools");
   const [providers, reloadProviders] = useLoad<ProviderInfo[]>("/providers");
   const [machines, reloadMachines] = useLoad<Machine[]>("/machines");
+  const [orgs, reloadOrgs] = useLoad<Org[]>("/orgs");
   const visibility = useVisibility();
   const pins = usePins();
 
@@ -351,6 +356,8 @@ export function ShellProvider({ children }: { children: ReactNode }) {
       reloadProviders,
       machines,
       reloadMachines,
+      orgs,
+      reloadOrgs,
       visibility,
       context,
       settings,
@@ -373,6 +380,8 @@ export function ShellProvider({ children }: { children: ReactNode }) {
       reloadProviders,
       machines,
       reloadMachines,
+      orgs,
+      reloadOrgs,
       visibility,
       context,
       settings,
