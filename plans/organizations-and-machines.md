@@ -553,6 +553,43 @@ Each leaves `pnpm check` green; the structural ones change no behavior.
      on the Providers tab and the Usage page for the teams you manage, with the team's recorded
      spend on Usage.
 9. **Hosting:** the public URL, `Secure` cookies, the sign-up setting, the manifest, the docs.
+   *Done*, with these notes:
+   - **Built in three commits:** `DIRECTOR_PUBLIC_URL`, then `DIRECTOR_SIGNUP`, then the
+     manifest and icons. The README's Hosting section covers Caddy, `tailscale serve`, making
+     the owner account before the proxy runs, and backups.
+   - **The public URL** must be `https://` with nothing after the host and port; startup stops
+     otherwise, without repeating the value. The Host and Origin checks accept it exactly, as
+     well as loopback.
+   - **"This computer" is off** on a server with a public URL, the operator included.
+     `Machines` holds it as an `Option`, and anything asked of it without one is refused, so
+     listing, storing folders and running a tool all stop in that one place. The folder menu
+     still offers it and shows the refusal; hiding it there is a follow-up, as is the same
+     menu for a non-operator.
+   - **Open sign-up** makes an account with its personal org alone, never the operator. Every
+     sign-up now checks the email first (a 409). `AuthState.sign_up_open` tells the sign-in page
+     to link to `/setup`, which makes either the owner's account or, where open, anyone's.
+   - **The manifest** opens a standalone window, coloured like the icon. Its icons are made from
+     the desktop app's: transparent-cornered at 192 and 512 px, and opaque at 512 px (maskable)
+     and 180 px (Apple).
+   - **Left for later:** a limit per client address on sign-ins and sign-ups (the per-email
+     throttle and the hashing limit are what there is), email verification, the `__Host-`
+     cookie prefix, and running the first sign-up only from loopback.
+   - **Checked:**
+     - Route tests: a server with a public URL answers to it and loopback only, takes writes
+       from its own origin only, sets Secure cookies (and clears them as Secure), and serves its
+       operator no folders, listed or stored; this computer refuses even a write when off; the
+       public URL's parsing; open sign-up makes accounts that aren't the operator.
+     - 21 mutants, all caught (13 for the public URL, 8 for sign-up).
+     - End to end on a QA server, with the Host and Origin a proxy passes on (no real proxy or
+       TLS ran): the public host and loopback answered and another host didn't; sign-up from
+       another site was refused and from the public origin made the owner, with a Secure
+       cookie; the owner got no folders; sign-up stayed closed; the manifest and the four icons
+       were served, and the page links the manifest; sign-out cleared the cookie as Secure.
+       With open sign-up: a second account made without an invite wasn't the operator and had
+       its personal org alone, and its email couldn't be used again.
+     - In the browser, with open sign-up: the sign-in page linked to "Create one", that page
+       made an account and opened the chat, and the page's manifest loaded with no console
+       errors.
 10. **The sentinel**, verdicts in the web app, and the paid eval (folders plan steps 7 to 9).
 
 ## Risks, rollback, observable changes

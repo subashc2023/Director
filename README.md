@@ -169,6 +169,9 @@ the tailnet. Set `DIRECTOR_PUBLIC_URL` to that address.
 The join command (Settings → Machines) and invite links use the address the page was opened at,
 so make them from the public one.
 
+On a phone, open the public address and use Add to Home Screen (or Install): Director then opens
+in a window of its own, with its icon.
+
 Failed sign-ins are limited per email, not per client address. With `DIRECTOR_SIGNUP=open`, nothing
 limits how many accounts are made, and emails aren't verified.
 
