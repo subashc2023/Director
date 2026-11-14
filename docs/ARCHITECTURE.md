@@ -266,7 +266,10 @@ dependency plus a string type in the UI.
   reason; the user can Run anyway, once), or leaves it to the user. No key, a failed review and a
   critical risk all leave it to the user, and three denials in a row end the turn. Each review
   is a row (`tool_reviews`) counted in the spend. `directord sentinel-eval` measures both models
-  on a labelled set (`plans/workspaces-and-tools.md`, step 9).
+  on a labelled set (`plans/workspaces-and-tools.md`, step 9). A write to a protected name (a
+  `.env` file, a key, anything inside `.git`) always asks the user. The machine says so when
+  asked to run it, and the reviewer then sees it, skipping the cheap stage, so the question
+  carries a summary; a denial stands.
 - **Hard limits:**
   - 10 model calls and 16 tool calls per reply;
   - per call, the session's reply length (8,192 output tokens unless it sets one) and 120 s per

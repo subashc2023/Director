@@ -4,9 +4,9 @@ Status: approved 2026-11-13 ("then we can continue with the workspace plan"), wi
 open questions 1 to 3. Revised the same day at your direction: workspaces are gone, and each chat
 holds its own folders ("A chat holds its folders" below). The `ignore` crate for `search` was
 approved the same day ("Go ahead with the search tool with the ignore crate, and do the step 5
-stuff"). The paid eval was approved 2026-11-14 ("Go ahead and run it"). All steps are done, except
-reviews of writes to protected names (step 7). Progress is under "Steps". (The file keeps its old
-name so links to it still work.)
+stuff"). The paid eval was approved 2026-11-14 ("Go ahead and run it"). All steps are done, the
+last being reviews of writes to protected names (step 7), on 2026-11-14. Progress is under
+"Steps". (The file keeps its old name so links to it still work.)
 
 ## Goal
 
@@ -492,7 +492,15 @@ Each leaves `pnpm check` green; the structural step is separate.
      result keeps that review.
    - A review can take seconds. A call stopped meanwhile is never sent to its machine (a remote
      one could start it before the Cancel arrived); the review still counts in the spend.
-   - **Not built: reviews of writes to protected names.** They still ask, without a summary.
+   - **Reviews of writes to protected names**, built after step 9. Only the machine knows a
+     name is protected, so a `write_file` or `edit_file` its policy allows is reviewed when the
+     machine answers `NeedsApproval`. The review skips the cheap stage
+     (`sentinel::PROTECTED_WRITE`), since the call asks anyway, and the question needs the
+     summary. It then waits for the user whatever the verdict, unless the reviewer denies it;
+     Run anyway's allowance runs it without asking. The approval prompt shows the summary and
+     reason whatever the verdict, and after an allow says why it asks. A write set to ask, and
+     a read of a protected name, still ask without a review. The reviewer's instructions gained
+     a sentence on the two tools; the eval, all shell commands, wasn't run again.
    - Tests: the rules table, the judgment parser, and the flow against the fake endpoint (allow
      and what the reviewer is sent; deny, Run anyway once; the rules and the breaker; a failed
      and a critical review left to the user; a stop during a review; spend). The shell test's

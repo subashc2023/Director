@@ -200,6 +200,10 @@ The chat's file tools and its `shell` run on that computer.
     one. The set is small and was written with the sentinel, so real misses will happen: Claude
     Code's similar reviewer missed 17% of real overeager actions. `directord sentinel-eval`
     measures it again (paid, about $0.30).
+- **Protected names:** reading or changing a file whose name usually holds secrets (`.env` files,
+  keys, `.npmrc`, anything under `.ssh`), and writing inside `.git`, whose hooks run code, always
+  asks you. The reviewer sees such a write first, so you're asked with what it would do, and
+  its denial stands.
 - **Environment:** a command gets only an allowlisted environment, so the computer's API keys don't reach it.
 - **Stopping:** Stop, its timeout or the command ending kills it with everything it started.
 

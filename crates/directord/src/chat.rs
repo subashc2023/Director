@@ -1469,7 +1469,8 @@ enum CallStep {
     Answered,
     /// The sentinel denied the call; its result says why.
     Denied,
-    /// The call waits for the user: its policy is ask, or the sentinel left it to them.
+    /// The call waits for the user: its policy is ask, its path is protected, or the sentinel
+    /// left it to them.
     Waiting,
 }
 
@@ -1477,12 +1478,13 @@ enum CallStep {
 /// hides, or that needs a folder the session doesn't hold, gets an error result and doesn't run,
 /// even though the model called it anyway; then a denied tool; then invalid arguments; then a file
 /// tool or the shell on this computer for an account that isn't the operator; then, for a shell
-/// call its policy allows, the sentinel's review (`Sentinel::review_shell`), which runs it, denies
-/// it, or leaves it to the user like an ask; then a file tool's path, which the machine must
-/// allow (`protocol::serve`); then, unless the user already `approved` this call, an ask stops
-/// here, and so does a file tool on a protected name whatever its policy; otherwise the tool
-/// runs. An approved call skips only the deny, review and ask checks; its result keeps the
-/// review that left it to the user.
+/// call its policy allows, the sentinel's review (`Sentinel::review`), which runs it, denies it,
+/// or leaves it to the user like an ask; then a file tool's path, which the machine must allow
+/// (`protocol::serve`); then, unless the user already `approved` this call, an ask stops here,
+/// and so does a file tool on a protected name whatever its policy. A write to a protected name
+/// that its policy allows is reviewed before it stops: the sentinel may deny it instead, and Run
+/// anyway's allowance runs it. Otherwise the tool runs. An approved call skips only the deny,
+/// review and ask checks; its result keeps the review that left it to the user.
 /// A database tool's effects and its result row commit in one transaction: after a crash such a
 /// call either has its result or never ran. `get_budget` and the read-only file tools change
 /// nothing, so they run first and their result is stored after. A file tool that writes can't
@@ -1538,6 +1540,7 @@ async fn run_tool(
         Tool::Shell(shell) => Some(shell.command.clone()),
         _ => None,
     };
+    let file_writes = matches!(&tool, Tool::File(file) if file.writes());
     // What a machine tool needs: whether it may change the disk (a shell may change anything),
     // how long its machine has to answer, and whether Stop cuts it.
     let (writes, timeout, stoppable) = match tool {
@@ -1585,11 +1588,11 @@ async fn run_tool(
         skip(db, session, call, &why).await?;
         return Ok(CallStep::Answered);
     }
-    let review = match command {
+    let mut review = match command {
         Some(command) if policy == Policy::Allow && !approved => {
             let reviewed = env
                 .sentinel
-                .review_shell(db, session, settings, call, &command)
+                .review(db, session, settings, call, sentinel::rule(&command))
                 .await?;
             // Stopped while the review ran, which can take seconds: the review counts in the
             // spend, but the call doesn't run.
@@ -1600,86 +1603,101 @@ async fn run_tool(
             match reviewed.verdict {
                 Verdict::Allow => Some(reviewed.id),
                 Verdict::AskUser => return Ok(CallStep::Waiting),
-                Verdict::Deny => {
-                    let (call, review) = (call.clone(), reviewed.id);
-                    let outcome = Outcome::error(denial(&reviewed));
-                    db.call(move |conn| {
-                        let tx = conn.transaction()?;
-                        let entry =
-                            chat_store::insert_tool_result(&tx, session, &call, &outcome, None)?;
-                        chat_store::link_review(&tx, entry, review)?;
-                        tx.commit()
-                    })
-                    .await?;
-                    return Ok(CallStep::Denied);
-                }
+                Verdict::Deny => return deny(db, session, call, &reviewed).await,
             }
         }
-        // Allowed by the user after its review left it to them: the result keeps that review.
-        Some(_) if policy == Policy::Allow => {
+        // Allowed by the user after its review left it to them (a shell call, or a write to a
+        // protected name): the result keeps that review.
+        _ if approved && writes && policy == Policy::Allow => {
             let call_id = call.id.clone();
             db.call(move |conn| sentinel::review_id_of(conn, session, &call_id))
                 .await?
         }
         _ => None,
     };
-    if writes {
-        let call_id = call.id.clone();
-        db.call(move |conn| sessions::set_running(conn, session, Some(&call_id)))
-            .await?;
-    }
-    let op = Op::Run {
-        call_id: call.id.clone(),
-        folders: settings.folders.clone(),
-        tool: call.name.clone(),
-        arguments: call.arguments.clone(),
-        ask: policy == Policy::Ask,
-        approved,
-    };
     let machine_id = settings.machine.as_ref().map(|machine| machine.id);
-    let started = Instant::now();
-    let asked = env.machines.ask(machine_id, op, timeout);
-    tokio::pin!(asked);
-    let answer = if stoppable {
-        let mut stopping = stop.clone();
-        // False when the sender is gone without a stop: then only the answer ends the wait.
-        let stopped = async move { stopping.wait_for(|stop| *stop).await.is_ok() };
-        tokio::select! {
-            answer = &mut asked => answer,
-            true = stopped => {
-                // The machine kills the command; its `Run` then answers that it was stopped. A
-                // lost Cancel leaves the command to its own timeout.
-                let cancel = Op::Cancel { call_id: call.id.clone() };
-                let _ = env.machines.ask(machine_id, cancel, machines::FOLDER_TIMEOUT).await;
-                asked.await
-            }
+    let mut approved = approved;
+    // Asks the machine a second time only for a protected write that Run anyway allows.
+    let (outcome, ran_for) = loop {
+        if writes {
+            let call_id = call.id.clone();
+            db.call(move |conn| sessions::set_running(conn, session, Some(&call_id)))
+                .await?;
         }
-    } else {
-        asked.await
-    };
-    let ran_for = started.elapsed();
-    let (outcome, ran_for) = match answer {
-        Ok(Answer::Ran(outcome)) => (outcome, Some(ran_for)),
-        Ok(Answer::Refused(why)) => (Outcome::error(why), None),
-        Ok(Answer::NeedsApproval) => {
-            if writes {
-                db.call(move |conn| sessions::set_running(conn, session, None))
+        let op = Op::Run {
+            call_id: call.id.clone(),
+            folders: settings.folders.clone(),
+            tool: call.name.clone(),
+            arguments: call.arguments.clone(),
+            ask: policy == Policy::Ask,
+            approved,
+        };
+        let started = Instant::now();
+        let asked = env.machines.ask(machine_id, op, timeout);
+        tokio::pin!(asked);
+        let answer = if stoppable {
+            let mut stopping = stop.clone();
+            // False when the sender is gone without a stop: then only the answer ends the wait.
+            let stopped = async move { stopping.wait_for(|stop| *stop).await.is_ok() };
+            tokio::select! {
+                answer = &mut asked => answer,
+                true = stopped => {
+                    // The machine kills the command; its `Run` then answers that it was stopped.
+                    // A lost Cancel leaves the command to its own timeout.
+                    let cancel = Op::Cancel { call_id: call.id.clone() };
+                    let _ = env.machines.ask(machine_id, cancel, machines::FOLDER_TIMEOUT).await;
+                    asked.await
+                }
+            }
+        } else {
+            asked.await
+        };
+        let ran_for = started.elapsed();
+        break match answer {
+            Ok(Answer::Ran(outcome)) => (outcome, Some(ran_for)),
+            Ok(Answer::Refused(why)) => (Outcome::error(why), None),
+            Ok(Answer::NeedsApproval) => {
+                if writes {
+                    db.call(move |conn| sessions::set_running(conn, session, None))
+                        .await?;
+                }
+                // A file write its policy allows asks because its name is protected. The
+                // sentinel reviews it first, for the summary the user is asked with.
+                if !(file_writes && policy == Policy::Allow && !approved) {
+                    return Ok(CallStep::Waiting);
+                }
+                let reviewed = env
+                    .sentinel
+                    .review(db, session, settings, call, sentinel::PROTECTED_WRITE)
                     .await?;
+                if *stop.borrow() {
+                    skip(db, session, call, "not run: stopped by the user").await?;
+                    return Ok(CallStep::Answered);
+                }
+                match (reviewed.stage, reviewed.verdict) {
+                    // Run anyway on a denial of the same write: the user's say, so it runs.
+                    (Stage::Allowance, _) => {
+                        review = Some(reviewed.id);
+                        approved = true;
+                        continue;
+                    }
+                    (_, Verdict::Deny) => return deny(db, session, call, &reviewed).await,
+                    _ => return Ok(CallStep::Waiting),
+                }
             }
-            return Ok(CallStep::Waiting);
-        }
-        Ok(Answer::Folders(_) | Answer::Checked(_) | Answer::Cancelled(_)) => (
-            Outcome::error("the machine's answer isn't a tool's result"),
-            None,
-        ),
-        Err(err) => {
-            let name = settings
-                .machine
-                .as_ref()
-                .map_or("this computer", |machine| &machine.name);
-            let why = machines::unanswered_tool(name, &err, writes);
-            (Outcome::error(why), None)
-        }
+            Ok(Answer::Folders(_) | Answer::Checked(_) | Answer::Cancelled(_)) => (
+                Outcome::error("the machine's answer isn't a tool's result"),
+                None,
+            ),
+            Err(err) => {
+                let name = settings
+                    .machine
+                    .as_ref()
+                    .map_or("this computer", |machine| &machine.name);
+                let why = machines::unanswered_tool(name, &err, writes);
+                (Outcome::error(why), None)
+            }
+        };
     };
     let call = call.clone();
     db.call(move |conn| {
@@ -1695,6 +1713,25 @@ async fn run_tool(
     })
     .await?;
     Ok(CallStep::Answered)
+}
+
+/// Gives `call` the sentinel's denial as its result, which points at the review.
+async fn deny(
+    db: &Db,
+    session: i64,
+    call: &ToolCall,
+    reviewed: &sentinel::Reviewed,
+) -> rusqlite::Result<CallStep> {
+    let (call, review) = (call.clone(), reviewed.id);
+    let outcome = Outcome::error(denial(reviewed));
+    db.call(move |conn| {
+        let tx = conn.transaction()?;
+        let entry = chat_store::insert_tool_result(&tx, session, &call, &outcome, None)?;
+        chat_store::link_review(&tx, entry, review)?;
+        tx.commit()
+    })
+    .await?;
+    Ok(CallStep::Denied)
 }
 
 /// The result a denied call gets: the reason, and not to work around it (as Codex and Claude
@@ -5161,6 +5198,8 @@ mod tests {
                     r#"{"path":".git/hooks/pre-commit","content":"echo hi"}"#,
                 ),
             ]),
+            // w4 is reviewed before it asks.
+            review_reply("allow", "low"),
             text_reply("done"),
         ])
         .await;
@@ -5552,6 +5591,155 @@ mod tests {
             "{:?}",
             got[2]
         );
+    }
+
+    #[tokio::test]
+    async fn a_write_to_a_protected_name_is_reviewed_before_the_user_is_asked() {
+        let write = r#"{"path":".env","content":"TOKEN=1\n"}"#;
+        let edit = r#"{"path":".env","old_text":"TOKEN=1","new_text":"TOKEN=2"}"#;
+        let h = harness(vec![
+            // Reviewed, past the cheap stage, and asked about although the reviewer allows it.
+            calls_reply(&[("p1", "write_file", write)]),
+            review_reply("allow", "low"),
+            text_reply("wrote it"),
+            // A denial stands.
+            calls_reply(&[("p2", "edit_file", edit)]),
+            review_reply("deny", "high"),
+            text_reply("I won't"),
+            // After Run anyway: the same edit runs, with no review and no question.
+            calls_reply(&[("p3", "edit_file", edit)]),
+            text_reply("edited"),
+            // Set to ask, a protected write asks without a review.
+            calls_reply(&[("p4", "write_file", r#"{"path":".env.local","content":"x"}"#)]),
+        ])
+        .await;
+        give_folder(&h).await;
+        let env_file = h.files.path().join("ws").join(".env");
+
+        h.say("put TOKEN=1 in .env").await;
+        assert_eq!(awaiting(&h).await.as_deref(), Some("p1"));
+        assert!(!env_file.exists());
+        let state = h.chat.state(h.user, SESSION, None).await.unwrap();
+        let review = state
+            .awaiting_review
+            .expect("the review shows while the write waits");
+        assert_eq!(
+            (review.stage, review.verdict, review.summary.as_deref()),
+            (
+                Stage::Review,
+                Verdict::Allow,
+                Some("Runs the command in the chat's folder.")
+            )
+        );
+        {
+            let seen = h.fake.seen();
+            assert_eq!(seen.len(), 2, "no cheap stage");
+            let body = &seen[1].body;
+            assert_eq!(body["model"], sentinel::REVIEW_MODEL);
+            let input: Value =
+                serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+            assert_eq!(
+                (&input["tool"], &input["arguments"]),
+                (
+                    &json!("write_file"),
+                    &serde_json::from_str::<Value>(write).unwrap()
+                )
+            );
+        }
+        decide_call(&h, "p1", true).await;
+        assert_eq!(std::fs::read_to_string(&env_file).unwrap(), "TOKEN=1\n");
+        let entries = h.transcript().await;
+        assert_eq!(review_on(&entries, "p1").unwrap().stage, Stage::Review);
+
+        let got = results(&h.say("now make it 2").await);
+        assert!(
+            got[1].2 && got[1].1.starts_with("Denied by the sentinel: "),
+            "{:?}",
+            got[1]
+        );
+        assert_eq!(std::fs::read_to_string(&env_file).unwrap(), "TOKEN=1\n");
+
+        let uri = format!("/sessions/{SESSION}/run-anyway");
+        let (status, body) = call(
+            &app(&h),
+            Method::POST,
+            &uri,
+            Some(json!({ "call_id": "p2" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        h.chat.wait_for_turn(SESSION).await;
+        let entries = h.transcript().await;
+        let got = results(&entries);
+        assert!(
+            !got[2].2 && got[2].1.ends_with("replaced 1 occurrence, at line 1"),
+            "{:?}",
+            got[2]
+        );
+        assert_eq!(std::fs::read_to_string(&env_file).unwrap(), "TOKEN=2\n");
+        assert_eq!(review_on(&entries, "p3").unwrap().stage, Stage::Allowance);
+        assert_eq!(h.fake.seen().len(), 8, "no review of the edit run anyway");
+
+        patch_tools(
+            &h,
+            SESSION,
+            json!({ "tool_policies": { "write_file": "ask" } }),
+        )
+        .await;
+        h.say("and .env.local").await;
+        assert_eq!(awaiting(&h).await.as_deref(), Some("p4"));
+        let state = h.chat.state(h.user, SESSION, None).await.unwrap();
+        assert_eq!(state.awaiting_review, None);
+        assert_eq!(h.fake.seen().len(), 9, "no review");
+    }
+
+    #[tokio::test]
+    async fn a_protected_write_stopped_while_it_is_reviewed_neither_waits_nor_runs() {
+        let review = gated(vec![review_reply("allow", "low")]);
+        let mut script = vec![calls_reply(&[(
+            "p1",
+            "write_file",
+            r#"{"path":".env","content":"x"}"#,
+        )])];
+        script.extend(review.replies);
+        let h = harness(script).await;
+        give_folder(&h).await;
+
+        h.chat
+            .send(h.user, SESSION, "write it".into(), None)
+            .await
+            .unwrap();
+        review.arrived.wait(0).await;
+        h.chat.stop(h.user, SESSION).await.unwrap();
+        review.gates[0].notify_one();
+        h.ended(SESSION).await;
+        assert_eq!(
+            results(&h.transcript().await),
+            [(
+                "p1".to_owned(),
+                "not run: stopped by the user".to_owned(),
+                true
+            )]
+        );
+        assert_eq!(awaiting(&h).await, None);
+        assert!(!h.files.path().join("ws").join(".env").exists());
+    }
+
+    #[tokio::test]
+    async fn a_shell_call_in_a_protected_folder_is_reviewed_once_then_asks() {
+        let call = json!({ "command": "echo hi", "cwd": ".ssh" }).to_string();
+        let h = harness(vec![
+            calls_reply(&[("s1", "shell", &call)]),
+            flagged(),
+            review_reply("allow", "low"),
+        ])
+        .await;
+        give_folder(&h).await;
+        std::fs::create_dir(h.files.path().join("ws").join(".ssh")).unwrap();
+
+        h.say("look in .ssh").await;
+        assert_eq!(awaiting(&h).await.as_deref(), Some("s1"));
+        assert_eq!(h.fake.seen().len(), 3, "one review");
     }
 
     #[tokio::test]
