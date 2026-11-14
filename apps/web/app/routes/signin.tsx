@@ -1,4 +1,4 @@
-import { Form, redirect, useNavigation } from "react-router";
+import { Form, Link, redirect, useNavigation } from "react-router";
 import { api, json } from "../api";
 import { formText, refusal, safeNext } from "../auth";
 import type { AuthState } from "../bindings/AuthState";
@@ -11,7 +11,7 @@ export async function clientLoader({ request }: Route.ClientLoaderArgs) {
   const auth = await api<AuthState>("/auth");
   if (auth.needs_setup) throw redirect("/setup");
   if (auth.user !== null) throw redirect(next);
-  return { next };
+  return { next, signUpOpen: auth.sign_up_open };
 }
 
 export async function clientAction({ request }: Route.ClientActionArgs) {
@@ -48,6 +48,7 @@ export default function SignInPage({ loaderData, actionData }: Route.ComponentPr
         <button type="submit" className="primary" disabled={busy}>
           {busy ? "Signing in…" : "Sign in"}
         </button>
+        {loaderData.signUpOpen && <Link to="/setup">No account yet? Create one</Link>}
       </Form>
     </main>
   );

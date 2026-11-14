@@ -150,8 +150,12 @@ async fn run() -> Result<(), BoxError> {
     ));
 
     let web_dir = web_dir()?;
+    let sign_up = auth::SignUpRule::parse(&env_or("DIRECTOR_SIGNUP", "closed")?)
+        .map_err(|why| format!("DIRECTOR_SIGNUP {why}"))?;
+    tracing::info!(?sign_up, "sign-up without an invite");
     let accounts = auth::Config {
         secure_cookies: public_url.is_some(),
+        sign_up,
     };
     let app = http::router(
         http::AppState {

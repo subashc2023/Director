@@ -7,6 +7,11 @@ export type AuthState = {
  */
 needs_setup: boolean, 
 /**
+ * Anyone may make an account now: before the first one, and always where sign-up is open
+ * (`DIRECTOR_SIGNUP=open`). An invite makes one either way.
+ */
+sign_up_open: boolean, 
+/**
  * The signed-in user, if this request has a valid login.
  */
 user: User | null, };

@@ -15,6 +15,7 @@ email: string,
 password: string, 
 /**
  * An invite's token (`orgs::join`). With one, the account can be made after the first, and
- * joins the invite's org as it is made. Left out: only the first account can sign up.
+ * joins the invite's org as it is made. Left out: only the first account can sign up, unless
+ * sign-up is open.
  */
 invite?: string | null, };

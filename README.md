@@ -69,7 +69,9 @@ Then pick a client:
 
 The first time you open the UI it asks you to create the owner account, with a password of 15 to
 256 characters. After that, accounts are made with an invite: in Settings → Organizations, make
-an organization, then an invite link, and send it yourself (nothing is emailed). It works once,
+an organization, then an invite link, and send it yourself (nothing is emailed). With
+`DIRECTOR_SIGNUP=open`, anyone can also make an account from the sign-in page, with a personal
+team of its own; it isn't in any organization until invited, and never uses the deployment's keys. It works once,
 for 7 days. There is no password reset yet. If you lose the password, stop the daemon and delete
 the `users` row in `data/director.db`; when no account is left, the next visit offers sign-up
 again.
@@ -80,6 +82,7 @@ Daemon settings are environment variables:
 | --------------------------- | ---------------------------- | --------------------------------------------------------------------------------------- |
 | `DIRECTOR_ADDR`             | `127.0.0.1:7777`             | Listen address. Must be loopback: the daemon serves plain HTTP.                         |
 | `DIRECTOR_PUBLIC_URL`       | unset                        | The `https://` address a proxy serves the daemon at, for other computers (see Hosting). |
+| `DIRECTOR_SIGNUP`           | `closed`                     | `closed`: after the first account, only invites make accounts. `open`: anyone can.      |
 | `DIRECTOR_DATA_DIR`         | `data`                       | Directory for `director.db`.                                                            |
 | `DIRECTOR_WEB_DIR`          | `apps/web/build/client`      | Built UI to serve; when unset and absent, API only.                                     |
 | `RUST_LOG`                  | `info`                       | Log filter, e.g. `info,tower_http=debug` for requests.                                  |
@@ -160,12 +163,14 @@ director.example.com {
 tailscale serve --bg http://127.0.0.1:7777
 ```
 
-This serves it at `https://<machine>.<tailnet>.ts.net`. Set `DIRECTOR_PUBLIC_URL` to that address.
+This serves it at `https://<machine>.<tailnet>.ts.net`, once HTTPS certificates are turned on for
+the tailnet. Set `DIRECTOR_PUBLIC_URL` to that address.
 
-Join codes and invite links use the address the page was opened at, so make them from the public
-one.
+The join command (Settings → Machines) and invite links use the address the page was opened at,
+so make them from the public one.
 
-Failed sign-ins are limited per email, not per client address.
+Failed sign-ins are limited per email, not per client address. With `DIRECTOR_SIGNUP=open`, nothing
+limits how many accounts are made, and emails aren't verified.
 
 To back up, stop the daemon, then copy `director.db`, its `-wal` file and `secret.key` from the
 data directory.

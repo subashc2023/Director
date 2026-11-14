@@ -77,6 +77,9 @@ pub struct LoginRef {
 pub struct AuthState {
     /// No account exists yet: the first visitor creates the owner.
     pub needs_setup: bool,
+    /// Anyone may make an account now: before the first one, and always where sign-up is open
+    /// (`DIRECTOR_SIGNUP=open`). An invite makes one either way.
+    pub sign_up_open: bool,
     /// The signed-in user, if this request has a valid login.
     pub user: Option<User>,
 }
@@ -101,7 +104,8 @@ pub struct SignUp {
     /// 15 to 256 characters.
     pub password: String,
     /// An invite's token (`orgs::join`). With one, the account can be made after the first, and
-    /// joins the invite's org as it is made. Left out: only the first account can sign up.
+    /// joins the invite's org as it is made. Left out: only the first account can sign up, unless
+    /// sign-up is open.
     #[serde(default)]
     #[ts(optional = nullable)]
     pub invite: Option<String>,
@@ -156,6 +160,28 @@ pub struct Config {
     /// Login cookies are `Secure`, so browsers send them over https alone: set when the server
     /// has a public URL, which is https.
     pub secure_cookies: bool,
+    pub sign_up: SignUpRule,
+}
+
+/// Who may make an account without an invite (`DIRECTOR_SIGNUP`). An invite makes one either way.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SignUpRule {
+    /// `closed`: the first account alone, who becomes the operator.
+    #[default]
+    Closed,
+    /// `open`: anyone, as on a managed host. Each account after the first has its personal org
+    /// alone, and is never the operator.
+    Open,
+}
+
+impl SignUpRule {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "closed" => Ok(Self::Closed),
+            "open" => Ok(Self::Open),
+            _ => Err("must be closed or open".to_owned()),
+        }
+    }
 }
 
 /// What `Auth::identify` found for a request's cookie.
@@ -365,6 +391,7 @@ async fn auth_state(
     State(auth): State<Arc<Auth>>,
     Extension(Caller(caller)): Extension<Caller>,
 ) -> Result<Json<AuthState>, ApiError> {
+    let open = auth.config.sign_up == SignUpRule::Open;
     let state = auth
         .db
         .call(move |conn| {
@@ -374,7 +401,11 @@ async fn auth_state(
                 Some(login) => user_by_id(conn, login.user_id)?,
                 None => None,
             };
-            Ok(AuthState { needs_setup, user })
+            Ok(AuthState {
+                needs_setup,
+                sign_up_open: needs_setup || open,
+                user,
+            })
         })
         .await?;
     Ok(Json(state))
@@ -390,21 +421,22 @@ async fn sign_up(
     parse_new_password(&input.password).map_err(ApiError::bad_request)?;
 
     let invite = input.invite;
+    let rule = auth.config.sign_up;
     // Cheap early answer; the transaction below is the check that counts.
-    if invite.is_none() && any_user(&auth.db).await? {
+    if invite.is_none() && rule == SignUpRule::Closed && any_user(&auth.db).await? {
         return Err(sign_up_closed());
     }
     let password_hash = auth.hash(input.password).await?;
     let (token, token_hash) = new_token()?;
     let user_agent = user_agent(&headers);
     let invited = invite.is_some();
-    let (user, adopted_keys) = auth
+    let made = auth
         .db
         .call(move |conn| {
             let tx = conn.transaction()?;
-            let made = create_account(&tx, &email, &name, &password_hash, invite.as_deref())
+            let made = create_account(&tx, &email, &name, &password_hash, invite.as_deref(), rule)
                 .and_then(|made| {
-                    insert_login(&tx, made.0.id, &token_hash, user_agent.as_deref())?;
+                    insert_login(&tx, made.user.id, &token_hash, user_agent.as_deref())?;
                     Ok(made)
                 });
             if made.is_ok() {
@@ -413,13 +445,16 @@ async fn sign_up(
             Ok(made)
         })
         .await??;
-    if adopted_keys > 0 {
+    if made.adopted_keys > 0 {
         auth.keys.reload().await?;
     }
+    let user = made.user;
     if invited {
         tracing::info!(user_id = user.id, "account created with an invite");
-    } else {
+    } else if made.operator {
         tracing::info!(user_id = user.id, "owner account created");
+    } else {
+        tracing::info!(user_id = user.id, "account created by open sign-up");
     }
     Ok((
         StatusCode::CREATED,
@@ -428,34 +463,48 @@ async fn sign_up(
     ))
 }
 
-/// Makes an account, with its personal org, and returns it with how many saved keys it adopted
-/// (`Keys::reload` must then read them). Without `invite` it must be the first account: it is the
-/// operator, and adopts what nobody owns (the chat from before accounts, and keys and projects
-/// from before teams). With one, it joins the invite's org (`orgs::join`). Run it in the sign-up
-/// transaction, so a crash can't leave an account without what it adopted or joined.
+/// What `create_account` made.
+struct Made {
+    user: User,
+    /// The first account, made without an invite.
+    operator: bool,
+    /// How many saved keys it adopted: `Keys::reload` must then read them.
+    adopted_keys: usize,
+}
+
+/// Makes an account, with its personal org. Without `invite`, it must be the first account or
+/// sign-up must be open (`rule`). The first account made without an invite is the operator, and
+/// adopts what nobody owns (the chat from before accounts, and keys and projects from before
+/// teams). With an invite, it joins the invite's org (`orgs::join`). An email that's taken is a
+/// 409. Run it in the sign-up transaction, so a crash can't leave an account without what it
+/// adopted or joined.
 fn create_account(
     conn: &Connection,
     email: &str,
     name: &str,
     password_hash: &str,
     invite: Option<&str>,
-) -> Result<(User, usize), ApiError> {
-    let taken: bool = match invite {
-        None => conn.query_row("SELECT EXISTS (SELECT 1 FROM users)", [], |r| r.get(0))?,
-        Some(_) => conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM users WHERE email = ?1)",
-            [email],
-            |r| r.get(0),
-        )?,
-    };
+    rule: SignUpRule,
+) -> Result<Made, ApiError> {
+    let first: bool =
+        conn.query_row("SELECT NOT EXISTS (SELECT 1 FROM users)", [], |r| r.get(0))?;
+    if !first && invite.is_none() && rule == SignUpRule::Closed {
+        return Err(sign_up_closed());
+    }
+    let taken: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM users WHERE email = ?1)",
+        [email],
+        |r| r.get(0),
+    )?;
     if taken {
-        return Err(match invite {
-            None => sign_up_closed(),
-            Some(_) => ApiError::new(
-                StatusCode::CONFLICT,
-                "an account with this email already exists; sign in to accept the invite",
-            ),
-        });
+        let then = match invite {
+            Some(_) => "sign in to accept the invite",
+            None => "sign in instead",
+        };
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            format!("an account with this email already exists; {then}"),
+        ));
     }
     let user = conn.query_row(
         "INSERT INTO users (email, name, password_hash) VALUES (?1, ?2, ?3)
@@ -464,10 +513,15 @@ fn create_account(
         user_from_row,
     )?;
     let id = UserId(user.id);
+    let operator = first && invite.is_none();
     let adopted_keys = match invite {
-        None => {
+        None if operator => {
             let team = teams::ensure_personal(conn, id, true)?;
             teams::adopt_unclaimed(conn, id, team)?
+        }
+        None => {
+            teams::ensure_personal(conn, id, false)?;
+            0
         }
         Some(token) => {
             teams::ensure_personal(conn, id, false)?;
@@ -475,7 +529,11 @@ fn create_account(
             0
         }
     };
-    Ok((user, adopted_keys))
+    Ok(Made {
+        user,
+        operator,
+        adopted_keys,
+    })
 }
 
 fn sign_up_closed() -> ApiError {
@@ -915,6 +973,15 @@ mod tests {
 
         throttle.clear("a@b");
         assert!(throttle.windows.is_empty());
+    }
+
+    #[test]
+    fn sign_up_is_closed_or_open_and_nothing_else() {
+        assert_eq!(SignUpRule::parse("closed"), Ok(SignUpRule::Closed));
+        assert_eq!(SignUpRule::parse("open"), Ok(SignUpRule::Open));
+        for raw in ["", "Open", "yes", "true", "invite"] {
+            assert!(SignUpRule::parse(raw).is_err(), "{raw}");
+        }
     }
 
     #[test]

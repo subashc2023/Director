@@ -17,7 +17,7 @@ features:
 - **Accounts** (`auth.rs`, `/setup`, `/signin`, `/account`).
   - The first account is created at first-run sign-up. Later ones sign up with an invite link,
     `/invite#<token>` (the fragment keeps the token out of server logs), which joins its org in
-    the same transaction.
+    the same transaction; where sign-up is open (`DIRECTOR_SIGNUP=open`), also without one.
   - Every API route except health, the auth state, sign-up, sign-in, sign-out and an invite's
     preview needs a login.
   - A login is an HttpOnly cookie, and the database keeps only the token's SHA-256.

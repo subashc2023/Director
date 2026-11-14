@@ -449,6 +449,7 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
+    use crate::auth::SignUpRule;
     use crate::keys::Keys;
     use crate::pricing::PriceBook;
 
@@ -512,18 +513,26 @@ mod tests {
 
     /// `test_state` with these key slots set in the environment.
     fn test_state_with_env(environment: &[(&str, &str)]) -> AppState {
-        state_with(environment, None)
+        state_with(environment, None, SignUpRule::Closed)
     }
 
     /// A server reached at `PUBLIC_URL` through a proxy, as well as on loopback.
     fn hosted_state() -> AppState {
-        state_with(&[], Some(PublicUrl::parse(PUBLIC_URL).unwrap()))
+        state_with(
+            &[],
+            Some(PublicUrl::parse(PUBLIC_URL).unwrap()),
+            SignUpRule::Closed,
+        )
     }
 
     const PUBLIC_URL: &str = "https://director.example.com";
     const PUBLIC_HOST: &str = "director.example.com";
 
-    fn state_with(environment: &[(&str, &str)], public_url: Option<PublicUrl>) -> AppState {
+    fn state_with(
+        environment: &[(&str, &str)],
+        public_url: Option<PublicUrl>,
+        sign_up: SignUpRule,
+    ) -> AppState {
         let db = Db::open_in_memory().unwrap();
         // No keys and an address nothing listens on: these tests never reach the model or
         // OpenRouter. The key store shares the app's database, so saved keys persist like real
@@ -547,6 +556,7 @@ mod tests {
         let machines = Arc::new(Machines::new(db.clone(), this_computer));
         let accounts = auth::Config {
             secure_cookies: public_url.is_some(),
+            sign_up,
         };
         AppState {
             chat: Arc::new(Chat::new(
@@ -839,7 +849,10 @@ mod tests {
     async fn signup_creates_the_owner_once() {
         let app = api_only();
         let (_, _, body) = send_with(&app, Method::GET, "/api/auth", HOST, &[], None).await;
-        assert_eq!(json_of(&body), json!({ "needs_setup": true, "user": null }));
+        assert_eq!(
+            json_of(&body),
+            json!({ "needs_setup": true, "sign_up_open": true, "user": null })
+        );
 
         let (status, headers, body) = send_with(
             &app,
@@ -875,7 +888,7 @@ mod tests {
         let (_, _, body) = send_with(&app, Method::GET, "/api/auth", HOST, &[], None).await;
         assert_eq!(
             json_of(&body),
-            json!({ "needs_setup": false, "user": null })
+            json!({ "needs_setup": false, "sign_up_open": false, "user": null })
         );
 
         let (status, _, body) = send_with(
@@ -890,6 +903,50 @@ mod tests {
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         let (status, _) = sign_in_as(&app, "eve@example.com", PASSWORD).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    /// Where sign-up is open, anyone makes an account without an invite. The first is still the
+    /// operator; each one after it has its personal org alone and isn't. An email is still one
+    /// account's.
+    #[tokio::test]
+    async fn open_sign_up_makes_accounts_that_are_not_the_operator() {
+        let app = router(state_with(&[], None, SignUpRule::Open), None).unwrap();
+        let ann = sign_up_as(&app, EMAIL).await;
+        let (_, _, body) = send_with(&app, Method::GET, "/api/auth", HOST, &[], None).await;
+        assert_eq!(
+            json_of(&body),
+            json!({ "needs_setup": false, "sign_up_open": true, "user": null })
+        );
+        let bob = sign_up_as(&app, "bob@example.com").await;
+        let (status, _, body) = send_with(
+            &app,
+            Method::POST,
+            "/api/auth/signup",
+            HOST,
+            &[],
+            Some(json!({ "name": "Bob", "email": " Bob@Example.com", "password": PASSWORD })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(
+            json_of(&body)["error"]
+                .as_str()
+                .unwrap()
+                .ends_with("sign in instead"),
+            "{body}"
+        );
+
+        // This computer is the operator's: Ann's, not Bob's.
+        let (status, _) = as_account(&app, &ann, Method::GET, "/api/folders", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, body) = as_account(&app, &bob, Method::GET, "/api/folders", None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["error"], crate::teams::NOT_THE_OPERATOR);
+        let (_, orgs) = as_account(&app, &bob, Method::GET, "/api/orgs", None).await;
+        let orgs = orgs.as_array().unwrap();
+        assert_eq!(orgs.len(), 1, "{orgs:?}");
+        assert_eq!(orgs[0]["personal"], true);
+        assert_eq!(orgs[0]["members"].as_array().unwrap().len(), 1);
     }
 
     #[tokio::test]

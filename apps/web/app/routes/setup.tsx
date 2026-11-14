@@ -1,4 +1,4 @@
-import { Form, redirect, useNavigation } from "react-router";
+import { Form, Link, redirect, useNavigation } from "react-router";
 import { api, json } from "../api";
 import { formText, PASSWORD, refusal } from "../auth";
 import type { AuthState } from "../bindings/AuthState";
@@ -6,11 +6,15 @@ import type { SignUp } from "../bindings/SignUp";
 import type { User } from "../bindings/User";
 import type { Route } from "./+types/setup";
 
-/** Sign-up is open only until the first account exists; after that this page leaves. */
+/**
+ * Making an account without an invite: the owner's, before any account exists, and anyone's
+ * where sign-up is open (`DIRECTOR_SIGNUP=open`). Otherwise this page leaves.
+ */
 export async function clientLoader() {
   const auth = await api<AuthState>("/auth");
-  if (!auth.needs_setup) throw redirect(auth.user === null ? "/signin" : "/chat");
-  return null;
+  if (auth.user !== null) throw redirect("/chat");
+  if (!auth.sign_up_open) throw redirect("/signin");
+  return { owner: auth.needs_setup };
 }
 
 export async function clientAction({ request }: Route.ClientActionArgs) {
@@ -26,13 +30,16 @@ export async function clientAction({ request }: Route.ClientActionArgs) {
   return redirect("/chat");
 }
 
-export default function SetupPage({ actionData }: Route.ComponentProps) {
+export default function SetupPage({ loaderData, actionData }: Route.ComponentProps) {
   const busy = useNavigation().state !== "idle";
+  const { owner } = loaderData;
   return (
     <main className="auth">
       <Form method="post" className="card">
-        <h1>Welcome to Director</h1>
-        <p className="muted">Create the owner account. Nothing is emailed: the email is only your sign-in name.</p>
+        <h1>{owner ? "Welcome to Director" : "Create your Director account"}</h1>
+        <p className="muted">
+          {owner && "Create the owner account. "}Nothing is emailed: the email is only your sign-in name.
+        </p>
         <label>
           Name
           <input name="name" autoComplete="name" required autoFocus />
@@ -72,6 +79,7 @@ export default function SetupPage({ actionData }: Route.ComponentProps) {
         <button type="submit" className="primary" disabled={busy}>
           {busy ? "Creating…" : "Create account"}
         </button>
+        {!owner && <Link to="/signin">Have an account? Sign in</Link>}
       </Form>
     </main>
   );
