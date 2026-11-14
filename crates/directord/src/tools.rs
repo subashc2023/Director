@@ -341,12 +341,28 @@ pub fn specs() -> Vec<ToolSpec> {
 /// The tools that change state when they run. Every other tool only reads.
 const WRITING_TOOLS: [&str; 4] = ["create_project", "write_file", "edit_file", "shell"];
 
+/// The few words a client shows for each tool. The model reads the tool's `description`
+/// instead, which also carries the rules for calling it.
+const SUMMARIES: [(&str, &str); 10] = [
+    ("list_projects", "List all projects"),
+    ("create_project", "Create a project"),
+    ("get_budget", "Check credit balance and spend"),
+    ("calculate", "Do arithmetic"),
+    ("list_dir", "List folder contents"),
+    ("read_file", "Read a file"),
+    ("search", "Find text matching a pattern"),
+    ("write_file", "Create or overwrite a file"),
+    ("edit_file", "Replace text in a file"),
+    ("shell", "Run a command"),
+];
+
 /// What a client shows about a tool, in the order the model is offered them.
 #[derive(Debug, Serialize, TS)]
 #[ts(export)]
 pub struct ToolInfo {
     pub name: String,
-    pub description: String,
+    /// What it does, in a few words.
+    pub summary: String,
     /// Changes state when it runs.
     pub writes: bool,
 }
@@ -356,7 +372,11 @@ pub fn infos() -> Vec<ToolInfo> {
         .into_iter()
         .map(|spec| ToolInfo {
             name: spec.name.to_owned(),
-            description: spec.description.to_owned(),
+            summary: SUMMARIES
+                .iter()
+                .find(|(name, _)| *name == spec.name)
+                .map(|(_, summary)| (*summary).to_owned())
+                .expect("every tool has a summary"),
             writes: WRITING_TOOLS.contains(&spec.name),
         })
         .collect()
@@ -1012,11 +1032,19 @@ mod tests {
                 false, true, false, false, false, false, false, true, true, true
             ]
         );
-        assert!(infos.iter().all(|i| !i.description.is_empty()));
+        assert!(specs().iter().all(|s| !s.description.is_empty()));
         // The model sees the output's shape; descriptions don't spend tokens restating the format.
-        assert!(infos.iter().all(|i| !i.description.contains("JSON")));
-        // The writing list can't name a tool that doesn't exist.
-        for name in WRITING_TOOLS {
+        assert!(specs().iter().all(|s| !s.description.contains("JSON")));
+        // A summary is a few words, one short line in the sidebar; the description holds the rest.
+        for info in &infos {
+            let length = info.summary.chars().count();
+            assert!((1..=40).contains(&length), "{}: {length}", info.name);
+        }
+        // Neither list can name a tool that doesn't exist.
+        for name in WRITING_TOOLS
+            .into_iter()
+            .chain(SUMMARIES.map(|(name, _)| name))
+        {
             assert!(names.contains(&name), "{name}");
         }
     }

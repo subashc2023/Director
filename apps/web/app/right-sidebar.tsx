@@ -354,7 +354,7 @@ const POLICIES: { id: Policy; label: string }[] = [
 /**
  * Which toolsets the model is offered, and what each tool may do when called. The "All tools"
  * row and each toolset's row set everything below them at once; their policy shows no choice
- * while the tools below differ.
+ * while the tools below differ. A toolset of one tool has its picker on the toolset's row only.
  */
 function ToolsTab({ view }: { view: ChatView }) {
   const { tools, reloadTools } = useShell();
@@ -413,14 +413,16 @@ function ToolsTab({ view }: { view: ChatView }) {
                       <code>{tool.name}</code>
                       <span className="tag">{tool.writes ? "writes" : "reads"}</span>
                     </span>
-                    <PolicyPicker
-                      name={`policy-${tool.name}`}
-                      label={tool.name}
-                      value={policyOf(view.toolPolicies, tool.name)}
-                      onChange={(p) => setPolicy([tool.name], p)}
-                    />
+                    {toolset.tools.length > 1 && (
+                      <PolicyPicker
+                        name={`policy-${tool.name}`}
+                        label={tool.name}
+                        value={policyOf(view.toolPolicies, tool.name)}
+                        onChange={(p) => setPolicy([tool.name], p)}
+                      />
+                    )}
                   </div>
-                  <p className="muted small">{tool.description}</p>
+                  <p className="muted small">{tool.summary}</p>
                 </li>
               ))}
             </ul>

@@ -4795,7 +4795,7 @@ mod tests {
         assert!(
             tools
                 .iter()
-                .all(|t| !t["description"].as_str().unwrap().is_empty())
+                .all(|t| !t["summary"].as_str().unwrap().is_empty())
         );
     }
 

@@ -3,7 +3,11 @@
 /**
  * What a client shows about a tool, in the order the model is offered them.
  */
-export type ToolInfo = { name: string, description: string, 
+export type ToolInfo = { name: string, 
+/**
+ * What it does, in a few words.
+ */
+summary: string, 
 /**
  * Changes state when it runs.
  */
