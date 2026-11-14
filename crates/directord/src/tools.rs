@@ -6,6 +6,7 @@
 //! `DbTool::run` (database tools) or a function the chat calls (tools that only read elsewhere).
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -79,22 +80,44 @@ pub enum FileTool {
         offset: usize,
         limit: usize,
     },
+    /// `path` is "." (the first folder) when the model gave none.
+    Search {
+        path: String,
+        pattern: Pattern,
+        glob: Option<String>,
+    },
+}
+
+/// A `search` pattern, compiled when the call is parsed. Two are equal when their source is.
+#[derive(Debug, Clone)]
+pub struct Pattern(regex::bytes::Regex);
+
+impl PartialEq for Pattern {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.as_str() == other.0.as_str()
+    }
 }
 
 impl FileTool {
     /// The path as the model gave it.
     pub fn path(&self) -> &str {
         match self {
-            FileTool::ListDir { path } | FileTool::ReadFile { path, .. } => path,
+            FileTool::ListDir { path }
+            | FileTool::ReadFile { path, .. }
+            | FileTool::Search { path, .. } => path,
         }
     }
 
-    /// Runs the tool on `path`, which `fs_scope::resolve` allowed. Blocks.
-    pub fn run(&self, path: &ScopedPath) -> Outcome {
+    /// Runs the tool on `path`, which `fs_scope::resolve` allowed; `data_dir` is the daemon's,
+    /// resolved, which a tool that walks directories skips. Blocks.
+    pub fn run(&self, path: &ScopedPath, data_dir: &Path) -> Outcome {
         match self {
             FileTool::ListDir { .. } => file_tools::list_dir(path.path()),
             FileTool::ReadFile { offset, limit, .. } => {
                 file_tools::read_file(path.path(), *offset, *limit)
+            }
+            FileTool::Search { pattern, glob, .. } => {
+                file_tools::search(path.path(), &pattern.0, glob.as_deref(), data_dir)
             }
         }
     }
@@ -135,6 +158,17 @@ struct ReadFileArguments {
     offset: Option<usize>,
     limit: Option<usize>,
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SearchArguments {
+    pattern: String,
+    path: Option<String>,
+    glob: Option<String>,
+}
+
+/// Longest `search` pattern, in characters.
+const MAX_PATTERN_CHARS: usize = 1_000;
 
 /// What a session does when the model calls a tool. A new session allows every tool.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -182,7 +216,7 @@ const TOOLSETS: &[Toolset] = &[
     Toolset {
         id: "files",
         label: "Files",
-        tools: &["list_dir", "read_file"],
+        tools: &["list_dir", "read_file", "search"],
         needs_folder: true,
     },
 ];
@@ -296,6 +330,29 @@ pub fn specs() -> Vec<ToolSpec> {
                     }
                 },
                 "required": ["path"],
+                "additionalProperties": false,
+            }),
+        },
+        ToolSpec {
+            name: "search",
+            description: "Find the lines matching a regular expression in a file, or in every file under a directory, in the chat's folders. Shows each file's path, then its matching lines as `number: text`; at most 200 matches. Skips what .gitignore ignores, .git, binary files, files over 4 MB and names that usually hold secrets; links aren't followed.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "pattern": {
+                        "type": "string",
+                        "description": "Rust regex syntax, matched against each line. Case-sensitive; start with (?i) to ignore case."
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "A file or directory: absolute, or relative to the chat's first folder. Default: that folder."
+                    },
+                    "glob": {
+                        "type": "string",
+                        "description": "Search only files matching this glob, e.g. *.rs or src/**/*.ts."
+                    }
+                },
+                "required": ["pattern"],
                 "additionalProperties": false,
             }),
         },
@@ -470,6 +527,25 @@ impl Tool {
                     path: args.path,
                     offset,
                     limit,
+                }))
+            }
+            "search" => {
+                let args: SearchArguments = serde_json::from_str(arguments).map_err(invalid)?;
+                if args.pattern.is_empty() {
+                    return Err("the pattern is empty".to_owned());
+                }
+                if args.pattern.chars().count() > MAX_PATTERN_CHARS {
+                    return Err(format!(
+                        "the pattern is longer than {MAX_PATTERN_CHARS} characters"
+                    ));
+                }
+                // The crate's default size limit bounds what compiling it can take.
+                let pattern = regex::bytes::Regex::new(&args.pattern)
+                    .map_err(|err| format!("invalid pattern: {err}"))?;
+                Ok(Tool::File(FileTool::Search {
+                    path: args.path.unwrap_or_else(|| ".".to_owned()),
+                    pattern: Pattern(pattern),
+                    glob: args.glob,
                 }))
             }
             _ => Err(unknown_tool(name)),
@@ -984,11 +1060,12 @@ mod tests {
                 "get_budget",
                 "calculate",
                 "list_dir",
-                "read_file"
+                "read_file",
+                "search"
             ]
         );
         let writes: Vec<bool> = infos.iter().map(|i| i.writes).collect();
-        assert_eq!(writes, [false, true, false, false, false, false]);
+        assert_eq!(writes, [false, true, false, false, false, false, false]);
         assert!(infos.iter().all(|i| !i.description.is_empty()));
         // The model sees the output's shape; descriptions don't spend tokens restating the format.
         assert!(infos.iter().all(|i| !i.description.contains("JSON")));
@@ -1033,7 +1110,7 @@ mod tests {
         };
         let all = ["projects", "usage", "calculator"];
         assert!(offered(&all, false).is_empty());
-        assert_eq!(offered(&all, true), ["list_dir", "read_file"]);
+        assert_eq!(offered(&all, true), ["list_dir", "read_file", "search"]);
         assert!(offered(&["projects", "usage", "calculator", "files"], true).is_empty());
         assert!(needs_folder("files") && !needs_folder("projects"));
     }
@@ -1061,6 +1138,35 @@ mod tests {
             r#"{"path":"a","extra":1}"#,
         ] {
             assert!(Tool::parse("read_file", bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_search_pattern_is_compiled_when_parsed_and_the_path_defaults_to_the_first_folder() {
+        let Ok(Tool::File(FileTool::Search {
+            path,
+            pattern,
+            glob,
+        })) = Tool::parse("search", r#"{"pattern":"fn \\w+"}"#)
+        else {
+            panic!("search parses");
+        };
+        assert_eq!((path.as_str(), glob), (".", None));
+        assert!(pattern.0.is_match(b"pub fn run("));
+        assert_eq!(
+            Tool::parse("search", r#"{"pattern":"x","path":"src","glob":"*.rs"}"#).unwrap(),
+            Tool::parse("search", r#"{"glob":"*.rs","path":"src","pattern":"x"}"#).unwrap()
+        );
+        let long = json!({ "pattern": "a".repeat(MAX_PATTERN_CHARS + 1) }).to_string();
+        for (arguments, expected) in [
+            (r#"{"pattern":"("}"#, "invalid pattern"),
+            (r#"{"pattern":""}"#, "the pattern is empty"),
+            (r#"{"path":"."}"#, "missing field"),
+            (r#"{"pattern":"x","regex":true}"#, "unknown field"),
+            (long.as_str(), "longer than 1000"),
+        ] {
+            let err = Tool::parse("search", arguments).unwrap_err();
+            assert!(err.contains(expected), "{arguments}: {err}");
         }
     }
 
@@ -1128,6 +1234,7 @@ mod tests {
                 ("calculate".to_owned(), Policy::Allow),
                 ("list_dir".to_owned(), Policy::Allow),
                 ("read_file".to_owned(), Policy::Allow),
+                ("search".to_owned(), Policy::Allow),
             ])
         );
     }
@@ -1140,6 +1247,7 @@ mod tests {
                 "create_project" => r#"{"name":"x"}"#,
                 "calculate" => r#"{"expression":"1"}"#,
                 "list_dir" | "read_file" => r#"{"path":"."}"#,
+                "search" => r#"{"pattern":"x"}"#,
                 _ => "{}",
             };
             assert!(Tool::parse(spec.name, args).is_ok(), "{}", spec.name);

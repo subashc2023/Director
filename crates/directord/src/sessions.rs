@@ -712,6 +712,7 @@ pub mod tests {
                     ("calculate", Policy::Allow),
                     ("list_dir", Policy::Allow),
                     ("read_file", Policy::Allow),
+                    ("search", Policy::Allow),
                 ])
             );
 

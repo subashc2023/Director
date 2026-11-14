@@ -1294,8 +1294,9 @@ async fn run_tool(
     match tool {
         Tool::File(file) => {
             let scoped = scoped.expect("a file tool's path is resolved above");
+            let data_dir = Arc::clone(&env.data_dir);
             let started = Instant::now();
-            let outcome = tokio::task::spawn_blocking(move || file.run(&scoped))
+            let outcome = tokio::task::spawn_blocking(move || file.run(&scoped, &data_dir))
                 .await
                 .expect("a file tool panicked");
             let ran_for = started.elapsed();
@@ -3102,7 +3103,7 @@ mod tests {
         assert_eq!(session["hidden_toolsets"], json!(["usage"]));
         assert_eq!(
             session["tool_policies"],
-            json!({ "calculate": "allow", "create_project": "ask", "get_budget": "allow", "list_dir": "allow", "list_projects": "allow", "read_file": "allow" })
+            json!({ "calculate": "allow", "create_project": "ask", "get_budget": "allow", "list_dir": "allow", "list_projects": "allow", "read_file": "allow", "search": "allow" })
         );
         assert_eq!(session["awaiting_approval"], Value::Null);
         assert_eq!(session["running"], true);
@@ -3328,32 +3329,32 @@ mod tests {
         };
         assert_eq!(
             patch(json!({})).await,
-            json!({ "calculate": "allow", "create_project": "allow", "get_budget": "allow", "list_dir": "allow", "list_projects": "allow", "read_file": "allow" }),
+            json!({ "calculate": "allow", "create_project": "allow", "get_budget": "allow", "list_dir": "allow", "list_projects": "allow", "read_file": "allow", "search": "allow" }),
             "every tool shows, allow by default"
         );
         assert_eq!(
             patch(json!({ "tool_policies": { "create_project": "ask" } })).await,
-            json!({ "calculate": "allow", "create_project": "ask", "get_budget": "allow", "list_dir": "allow", "list_projects": "allow", "read_file": "allow" })
+            json!({ "calculate": "allow", "create_project": "ask", "get_budget": "allow", "list_dir": "allow", "list_projects": "allow", "read_file": "allow", "search": "allow" })
         );
         // The next PATCH names other tools: create_project keeps its policy.
         assert_eq!(
             patch(json!({ "tool_policies": { "get_budget": "deny", "list_projects": "ask" } }))
                 .await,
-            json!({ "calculate": "allow", "create_project": "ask", "get_budget": "deny", "list_dir": "allow", "list_projects": "ask", "read_file": "allow" })
+            json!({ "calculate": "allow", "create_project": "ask", "get_budget": "deny", "list_dir": "allow", "list_projects": "ask", "read_file": "allow", "search": "allow" })
         );
         // Naming a tool sets it, allow included, and the others stay.
         assert_eq!(
             patch(json!({ "tool_policies": { "create_project": "allow" } })).await,
-            json!({ "calculate": "allow", "create_project": "allow", "get_budget": "deny", "list_dir": "allow", "list_projects": "ask", "read_file": "allow" })
+            json!({ "calculate": "allow", "create_project": "allow", "get_budget": "deny", "list_dir": "allow", "list_projects": "ask", "read_file": "allow", "search": "allow" })
         );
         // Other fields, and an empty map, leave them be.
         assert_eq!(
             patch(json!({ "model": "a/b", "hidden_toolsets": ["usage"] })).await,
-            json!({ "calculate": "allow", "create_project": "allow", "get_budget": "deny", "list_dir": "allow", "list_projects": "ask", "read_file": "allow" })
+            json!({ "calculate": "allow", "create_project": "allow", "get_budget": "deny", "list_dir": "allow", "list_projects": "ask", "read_file": "allow", "search": "allow" })
         );
         assert_eq!(
             patch(json!({ "tool_policies": {} })).await,
-            json!({ "calculate": "allow", "create_project": "allow", "get_budget": "deny", "list_dir": "allow", "list_projects": "ask", "read_file": "allow" })
+            json!({ "calculate": "allow", "create_project": "allow", "get_budget": "deny", "list_dir": "allow", "list_projects": "ask", "read_file": "allow", "search": "allow" })
         );
     }
 
@@ -4169,7 +4170,8 @@ mod tests {
                 ("get_budget", false),
                 ("calculate", false),
                 ("list_dir", false),
-                ("read_file", false)
+                ("read_file", false),
+                ("search", false)
             ]
         );
         assert_eq!(body[0]["tools"].as_array().unwrap().len(), 2);
@@ -4465,7 +4467,8 @@ mod tests {
                 ("c2", "list_dir", r#"{"path":"."}"#),
                 ("c3", "read_file", r#"{"path":"notes.md","offset":2}"#),
                 ("c4", "read_file", r#"{"path":"../data/secret.key"}"#),
-                ("c5", "read_file", r#"{"path":".env"}"#),
+                ("c5", "search", r#"{"pattern":"first|TOKEN"}"#),
+                ("c6", "read_file", r#"{"path":".env"}"#),
             ]),
             text_reply("done"),
         ])
@@ -4501,13 +4504,18 @@ mod tests {
         .await
         .unwrap();
 
-        // With one: they're offered and read inside it; the data directory is refused, and a
-        // protected name waits for the user although read_file is allowed.
+        // With one: they're offered and read inside it; the data directory is refused, a search
+        // passes over a protected name, and reading one waits for the user although read_file
+        // is allowed.
         let entries = h.say("now?").await;
         let offered = h.request_tools(2).unwrap();
-        assert!(offered.ends_with(&["list_dir".to_owned(), "read_file".to_owned()]));
+        assert!(offered.ends_with(&[
+            "list_dir".to_owned(),
+            "read_file".to_owned(),
+            "search".to_owned()
+        ]));
         let got = results(&entries);
-        assert_eq!(got.len(), 4, "c1 to c4 answered, c5 waiting: {got:?}");
+        assert_eq!(got.len(), 5, "c1 to c5 answered, c6 waiting: {got:?}");
         let (_, listing, failed) = &got[1];
         assert!(!failed);
         assert!(
@@ -4520,14 +4528,22 @@ mod tests {
         );
         let (_, why, failed) = &got[3];
         assert!(*failed && why.contains("data directory"), "{why}");
-        assert_eq!(awaiting(&h).await.as_deref(), Some("c5"));
+        let (_, found, failed) = &got[4];
+        assert!(!failed);
+        assert!(
+            found.contains("notes.md\n1: first\n")
+                && found.contains("[not searched: 1 file whose name usually holds secrets")
+                && !found.contains("TOKEN"),
+            "{found}"
+        );
+        assert_eq!(awaiting(&h).await.as_deref(), Some("c6"));
 
         h.chat
             .decide(
                 h.user,
                 SESSION,
                 Decision {
-                    call_id: "c5".into(),
+                    call_id: "c6".into(),
                     allow: true,
                 },
             )
@@ -4536,8 +4552,8 @@ mod tests {
         h.chat.wait_for_turn(SESSION).await;
         let got = results(&h.transcript().await);
         assert_eq!(
-            got[4],
-            ("c5".to_owned(), "     1\tTOKEN=x\n".to_owned(), false)
+            got[5],
+            ("c6".to_owned(), "     1\tTOKEN=x\n".to_owned(), false)
         );
     }
 

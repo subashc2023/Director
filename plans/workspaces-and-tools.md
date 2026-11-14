@@ -2,9 +2,10 @@
 
 Status: approved 2026-11-13 ("then we can continue with the workspace plan"), with the picks for
 open questions 1 to 3. Revised the same day at your direction: workspaces are gone, and each chat
-holds its own folders ("A chat holds its folders" below). Still waiting on you: the `ignore`
-crate for `search`, and the paid eval (step 9). Progress is under "Steps". (The file keeps its
-old name so links to it still work.)
+holds its own folders ("A chat holds its folders" below). The `ignore` crate for `search` was
+approved the same day ("Go ahead with the search tool with the ignore crate, and do the step 5
+stuff"). Still waiting on you: the paid eval (step 9). Progress is under "Steps". (The file keeps
+its old name so links to it still work.)
 
 ## Goal
 
@@ -205,7 +206,7 @@ cut.
 |---|---|---|---|
 | `list_dir` | `path` | Entries, sorted, `d name/` or `f name size`; at most 1,000 | allow |
 | `read_file` | `path`, `offset?`, `limit?` (lines, default 2,000) | Numbered lines; a binary file (NUL in its first 8 KB) is an error | allow |
-| `search` | `pattern` (regex), `path?`, `glob?` | `path:line: text`, at most 200 matches, skipping what `.gitignore` ignores | allow |
+| `search` | `pattern` (regex), `path?`, `glob?` | Each file's path, then its matching lines as `number: text`; at most 200 matches, skipping what `.gitignore` ignores | allow |
 | `write_file` | `path`, `content` | Creates or replaces a file, crash-safely (temp file, then rename) | allow |
 | `edit_file` | `path`, `old_text`, `new_text`, `replace_all?` | Exact-text replacement; an error unless `old_text` matches exactly once (or `replace_all`) | allow |
 | `shell` | `command`, `cwd?` (in one of the chat's folders), `timeout_seconds?` (default 120, at most 600) | Runs the command; returns the exit code and output, keeping the head and tail when cut | ask, until the sentinel ships (step 7), then allow |
@@ -429,8 +430,20 @@ Each leaves `pnpm check` green; the structural step is separate.
    chat's folders with the session's settings, so a change applies from the next call. `read_file` stops
    before the 20,000-character cap and says which offset to read next, rather than being cut.
    The tools' outside needs (OpenRouter, the data directory) travel as one `ToolEnv`, which
-   keeps the turn functions under clippy's argument limit. **`search` waits** on the `ignore`
-   decision above.
+   keeps the turn functions under clippy's argument limit. **`search` done** after you approved
+   `ignore` (pinned `=0.4.34`; `regex` `=1.13.1` made direct, already built). What it settled:
+   - Matches are grouped under each file's absolute path (ripgrep's heading style), so a long
+     path is written once per file, not once per line.
+   - Under a directory it skips what `.gitignore` and `.ignore` ignore (ripgrep's rules, so
+     `.gitignore` counts only inside a git repository), `.git`, the data directory, links (never
+     followed, junctions included), binary files, files over 4 MB, and protected names. A
+     protected file's content shows only through `read_file`, which asks; the output counts what
+     was skipped. Hidden files are searched, unlike ripgrep's default: `.github` and the like
+     are code.
+   - It can't be stopped, so it ends soon: at 200 matches, before passing 20,000 characters, or
+     after reading 256 MB, saying which.
+   - The pattern is compiled when the call is parsed (the `regex` crate matches in linear time,
+     and its default size limit bounds compiling); a bad glob is an error when it runs.
 5. **Daemon:** `write_file` and `edit_file`; protected names ask; `running_call_id` and the
    "outcome unknown" repair.
 6. **Daemon:** `shell` (policy ask by default): scrubbed environment, timeout, tree kill on Stop

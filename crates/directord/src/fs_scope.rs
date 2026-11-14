@@ -111,7 +111,7 @@ fn resolve_path(path: &Path) -> Result<PathBuf, String> {
 
 /// Whether `inside` (relative to its root) names a protected file or anything under a
 /// protected directory, or `.git/config`. Case-insensitive: a false match only asks the user.
-fn is_protected(inside: &Path) -> bool {
+pub fn is_protected(inside: &Path) -> bool {
     let names: Vec<String> = inside
         .components()
         .filter_map(|part| match part {
