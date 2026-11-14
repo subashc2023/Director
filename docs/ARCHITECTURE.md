@@ -275,6 +275,8 @@ it), with its tables in `db.rs` migrations and its types in `bindings/`.
   instead of redoing paid work.
 - **Channels.** Discord, Telegram, SMS and email adapters each map an incoming message to the
   one Director conversation, after checking that the sender is an authorized user.
-- **More machines.** A node mode connects outbound to the Director and offers that machine's
-  harnesses and local models as supply. Nodes never need inbound ports.
+- **More machines.** Started: `director-machine` connects outbound to the daemon (an HTTPS long
+  poll, needing no inbound port) and runs chats' file tools in the folders shared on it
+  (`plans/organizations-and-machines.md`). Next it runs the shell there, and later it could
+  offer that machine's harnesses and local models as supply.
 - **TUI.** Another HTTP client, in its own crate.

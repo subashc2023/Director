@@ -4827,11 +4827,16 @@ mod tests {
             .await
             .unwrap();
         let machines = Arc::clone(&h.chat.env.machines);
-        let remote_data: Arc<std::path::Path> =
-            dunce::canonicalize(remote.join("data")).unwrap().into();
+        // It shares `remote/` only.
+        let shared = director_machine::protocol::Shared {
+            data_dir: dunce::canonicalize(remote.join("data")).unwrap(),
+            roots: director_machine::folders::Roots::Under(vec![
+                dunce::canonicalize(&remote).unwrap(),
+            ]),
+        };
         let laptop_task = tokio::spawn({
             let machines = Arc::clone(&machines);
-            async move { machines.serve_in_process(laptop, remote_data).await }
+            async move { machines.serve_in_process(laptop, shared).await }
         });
         while !machines.is_online(laptop) {
             tokio::task::yield_now().await;
@@ -4856,6 +4861,17 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(
             body["error"].as_str().unwrap().contains("does not exist"),
+            "{body}"
+        );
+        // So does one it doesn't share, though it exists there.
+        let unshared = dunce::canonicalize(h.files.path().join("ws")).unwrap();
+        let (status, body) = patch(json!({ "folders": [unshared] })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap()
+                .contains("isn't shared on this machine"),
             "{body}"
         );
         // Someone else's machine is refused before it is asked anything.

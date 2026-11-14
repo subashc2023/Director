@@ -26,6 +26,7 @@ product goes.
 | Path                     | What it is                                                                   |
 | ------------------------ | ---------------------------------------------------------------------------- |
 | `crates/directord`       | The daemon (Rust, axum, SQLite). Owns all state; serves the API and web UI. |
+| `crates/director-machine`| What touches a computer's disk (file tools, folder checks), and the `director-machine` program that serves it to a daemon elsewhere. |
 | `apps/web`               | The UI (React Router 8 in SPA mode, React 19, TypeScript).                   |
 | `apps/web/app/bindings`  | TypeScript types generated from the daemon's Rust API types. Don't edit.     |
 | `apps/desktop/src-tauri` | The desktop app (Tauri 2): a native window around the same UI.               |
@@ -109,6 +110,38 @@ four characters.
 
 The daemon computes the UI's Content-Security-Policy from the `index.html` it finds at startup, so
 restart it after rebuilding the UI.
+
+## Machines
+
+A chat's folders can be on the daemon's own disk ("This computer") or on another computer
+running `director-machine`. That program connects out to the daemon, so the computer needs no
+open port, and it serves only the folders shared on it.
+
+```bash
+cargo build --release -p director-machine
+```
+
+Then, on that computer:
+
+1. Make a join code with `POST /api/machines/join-codes` (the web app's Machines page will show it). It works once, for 10 minutes.
+2. Run `director-machine join <server> <code>`, optionally with `--name <name>`. It shares the home folder.
+3. Change what it shares with `director-machine share <folder>` and `unshare <folder>`; `status` lists them.
+4. Run `director-machine run` to serve. Stop it with Ctrl+C; it finishes answering what it started.
+
+The server must be `https://`, or plain `http://` to the same computer. Removing the machine
+(`DELETE /api/machines/:id`) stops its token at once; the program then exits saying so.
+
+Its config, holding the machine's token, is `machine.json`:
+
+- **Where:** `%APPDATA%\Director` on Windows; `$XDG_CONFIG_HOME/director` or `~/.config/director` elsewhere; or the file `DIRECTOR_MACHINE_CONFIG` names.
+- **Access:** only its owner can read it on Unix, and `%APPDATA%` is the user's own on Windows.
+- **Served:** nothing in that folder is ever served.
+
+To start it at login, the program doesn't install itself yet. Use the OS's own way:
+
+- **Windows:** a shortcut to `director-machine.exe run` in the Startup folder (`shell:startup`).
+- **macOS:** a launchd agent in `~/Library/LaunchAgents` with `RunAtLoad`.
+- **Linux:** a systemd user unit with `ExecStart=/path/to/director-machine run` and `Restart=on-failure`, enabled with `systemctl --user enable --now`.
 
 ## Check
 

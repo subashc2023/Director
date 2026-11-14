@@ -15,8 +15,8 @@ use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::routing::{get, patch, post};
 use axum::{Extension, Json, Router};
-use director_machine::folders::FolderListing;
-use director_machine::protocol::{self, Answer, Join, Joined, Op, Polled, Reply};
+use director_machine::folders::{FolderListing, Roots};
+use director_machine::protocol::{self, Answer, Join, Joined, Op, Polled, Reply, Shared};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -43,9 +43,8 @@ const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
 pub struct Machines {
     db: Db,
     relay: Relay,
-    /// The daemon's data directory, resolved (`dunce::canonicalize`): "This computer" never
-    /// lets a chat hold it or a tool reach it.
-    data_dir: Arc<Path>,
+    /// What "This computer" serves: any local folder, but never the daemon's data directory.
+    this_computer: Arc<Shared>,
 }
 
 /// A machine a session's folders are on.
@@ -91,11 +90,15 @@ struct ListQuery {
 }
 
 impl Machines {
+    /// `data_dir` is the daemon's, resolved (`dunce::canonicalize`).
     pub fn new(db: Db, data_dir: Arc<Path>) -> Self {
         Self {
             db,
             relay: Relay::default(),
-            data_dir,
+            this_computer: Arc::new(Shared {
+                data_dir: data_dir.to_path_buf(),
+                roots: Roots::All,
+            }),
         }
     }
 
@@ -109,9 +112,9 @@ impl Machines {
     ) -> Result<Answer, RelayError> {
         match machine {
             None => {
-                let data_dir = Arc::clone(&self.data_dir);
+                let shared = Arc::clone(&self.this_computer);
                 Ok(
-                    tokio::task::spawn_blocking(move || protocol::serve(op, &data_dir))
+                    tokio::task::spawn_blocking(move || protocol::serve(op, &shared))
                         .await
                         .expect("serving a request panicked"),
                 )
@@ -136,14 +139,15 @@ impl Machines {
     }
 
     /// Stands in for `director-machine` on machine `id`: answers its requests in process with
-    /// `serve`, on this disk, keeping `data_dir` out of reach, until the task is dropped.
+    /// `serve`, on this disk, from `shared`, until the task is dropped.
     #[cfg(test)]
-    pub async fn serve_in_process(&self, id: i64, data_dir: Arc<Path>) {
+    pub async fn serve_in_process(&self, id: i64, shared: Shared) {
+        let shared = Arc::new(shared);
         while let Some(requests) = self.relay.take(id, POLL_WAIT).await {
             for request in requests {
-                let data_dir = Arc::clone(&data_dir);
+                let shared = Arc::clone(&shared);
                 let answer =
-                    tokio::task::spawn_blocking(move || protocol::serve(request.op, &data_dir))
+                    tokio::task::spawn_blocking(move || protocol::serve(request.op, &shared))
                         .await
                         .unwrap();
                 let reply = Reply {

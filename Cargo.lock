@@ -795,9 +795,11 @@ dependencies = [
  "getrandom 0.4.3",
  "ignore",
  "regex",
+ "reqwest",
  "serde",
  "serde_json",
  "tempfile",
+ "tokio",
  "ts-rs",
  "windows-sys 0.61.2",
 ]

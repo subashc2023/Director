@@ -372,7 +372,24 @@ Each leaves `pnpm check` green; the structural ones change no behavior.
      comes with the shell (step 6).
    - Not yet: a machine's shared roots in `GET /api/machines` (step 4 or 5).
 4. **The `director-machine` binary:** join, share, the poll loop, then service installation per
-   OS. End-to-end check above.
+   OS. End-to-end check above. *Done*, except service installation:
+   - Shared roots (`folders::Roots`) are enforced in `serve`: listing, folder checks, and every
+     `Run`, whose folders come from the server.
+   - The program refuses plain http except to the same computer, so a token never crosses a
+     network unencrypted.
+   - A request it can't parse (an op from a newer server) is answered `Refused`. A request whose
+     serving panicked gets no answer, so the server reports "outcome unknown".
+   - Polls back off exponentially with jitter, up to 30 s. A reply is retried, since the server
+     takes only its first.
+   - Installation as a service isn't built. The README gives each OS's own way: it can't be
+     tested here for macOS and Linux, and registering one on this PC would change your
+     system. It's a follow-up.
+   - End to end (free, scratchpad `e2e-machines.mjs`): a QA daemon, the fake Ollama and a real
+     `director-machine` join with a code, share one folder, and list, write, search, edit, read
+     and (after Allow) write in `.git` there. Stopped, its calls say it's offline and nothing
+     runs; removed while running, it exits saying so and the chat loses its folders. Not
+     covered end to end: killing it mid-write (a write takes milliseconds), which the relay's
+     tests cover.
 5. **Web:** the Machines page (join command, rename, revoke, online), the machine row in the
    folder menu, the machine in the chat bar.
 6. **The shell**, on machines (folders plan step 6, with `Cancel`).

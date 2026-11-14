@@ -24,20 +24,66 @@ pub struct FolderListing {
     pub truncated: bool,
 }
 
-/// The folder's subfolders, to pick a chat's folders from; without `raw`, the home folder's.
-/// Refused, with a message for the client: a relative path, a network share or device path, a
-/// missing folder or not a folder, and a folder that can't be read. Reads the filesystem.
-pub(crate) fn list_folder(raw: Option<&str>) -> Result<FolderListing, String> {
+/// Which folders a machine serves.
+#[derive(Debug, Clone)]
+pub enum Roots {
+    /// Any local folder: the server's own disk.
+    All,
+    /// Only folders under these, which the machine's owner shared (`director-machine share`),
+    /// each as the OS resolved it.
+    Under(Vec<PathBuf>),
+}
+
+impl Roots {
+    /// Whether `path`, resolved, is served. A refusal is `not_shared`.
+    pub(crate) fn allows(&self, path: &Path) -> bool {
+        match self {
+            Roots::All => true,
+            Roots::Under(roots) => roots.iter().any(|root| path.starts_with(root)),
+        }
+    }
+}
+
+/// Why `path` isn't served, for the client or the model.
+pub(crate) fn not_shared(path: &str) -> String {
+    format!(
+        "{path} isn't shared on this machine; share it there with `director-machine share <folder>`"
+    )
+}
+
+/// The folder's subfolders, to pick a chat's folders from; without `raw`, the home folder's (or
+/// the first shared root's, when the home folder isn't shared). Refused, with a message for the
+/// client: a relative path, a network share or device path, a missing folder or not a folder, a
+/// folder `roots` doesn't serve, and a folder that can't be read. Reads the filesystem.
+pub(crate) fn list_folder(raw: Option<&str>, roots: &Roots) -> Result<FolderListing, String> {
     let home;
     let raw = match raw {
         Some(raw) => raw,
         None => {
-            home = std::env::home_dir().ok_or("the daemon's user has no home folder")?;
-            home.to_str()
-                .ok_or("the home folder's path isn't valid Unicode")?
+            let found = std::env::home_dir().ok_or("the daemon's user has no home folder")?;
+            home = match roots {
+                Roots::All => found,
+                Roots::Under(shared) => {
+                    let home_shared = path_str(&found)
+                        .and_then(resolve_folder)
+                        .is_ok_and(|home| roots.allows(&home));
+                    if home_shared {
+                        found
+                    } else {
+                        shared.first().cloned().ok_or(
+                            "this machine shares no folders; share one there with \
+                             `director-machine share <folder>`",
+                        )?
+                    }
+                }
+            };
+            path_str(&home)?
         }
     };
     let path = resolve_folder(raw)?;
+    if !roots.allows(&path) {
+        return Err(not_shared(raw));
+    }
     let cant_read = |err: std::io::Error| format!("{} can't be read: {err}", path.display());
     let mut folders = Vec::new();
     for entry in std::fs::read_dir(&path).map_err(cant_read)? {
@@ -64,10 +110,11 @@ pub(crate) fn list_folder(raw: Option<&str>) -> Result<FolderListing, String> {
 
 /// The folders to store for a chat asked to hold `raw`, or why they can't be (a message for
 /// the client): each as the OS resolves it, in the order given. Refused: more than 16, a
-/// relative path, a network share or device path, a missing folder or not a folder, a
-/// filesystem root, the same folder twice, one inside another, and the daemon's `data_dir`
-/// (resolved), anything inside it or anything holding it. Reads the filesystem.
-pub(crate) fn check(raw: &[String], data_dir: &Path) -> Result<Vec<String>, String> {
+/// relative path, a network share or device path, a missing folder or not a folder, a folder
+/// `roots` doesn't serve, a filesystem root, the same folder twice, one inside another, and the
+/// daemon's `data_dir` (resolved), anything inside it or anything holding it. Reads the
+/// filesystem.
+pub(crate) fn check(raw: &[String], data_dir: &Path, roots: &Roots) -> Result<Vec<String>, String> {
     if raw.len() > MAX_FOLDERS {
         return Err(format!(
             "a chat holds at most {MAX_FOLDERS} folders, not {}",
@@ -77,6 +124,9 @@ pub(crate) fn check(raw: &[String], data_dir: &Path) -> Result<Vec<String>, Stri
     let mut resolved: Vec<PathBuf> = Vec::with_capacity(raw.len());
     for given in raw {
         let path = resolve_folder(given)?;
+        if !roots.allows(&path) {
+            return Err(not_shared(given));
+        }
         if path.parent().is_none() {
             return Err(format!("{given} is a filesystem root"));
         }
@@ -107,8 +157,15 @@ pub(crate) fn check(raw: &[String], data_dir: &Path) -> Result<Vec<String>, Stri
         .collect()
 }
 
-/// `raw` as the OS resolves it, if it is an existing local folder; otherwise why not.
-fn resolve_folder(raw: &str) -> Result<PathBuf, String> {
+/// `path` as a `&str`, or why it can't be one.
+fn path_str(path: &Path) -> Result<&str, String> {
+    path.to_str()
+        .ok_or_else(|| format!("{} isn't valid Unicode", path.display()))
+}
+
+/// `raw` as the OS resolves it, if it is an existing local folder; otherwise why not (a
+/// message for the client). `director-machine share` resolves a root with it.
+pub fn resolve_folder(raw: &str) -> Result<PathBuf, String> {
     let given = Path::new(raw);
     if !given.is_absolute() {
         return Err(format!("{raw} is not an absolute path"));
@@ -187,7 +244,7 @@ mod tests {
         }
 
         fn check(&self, folders: &[String]) -> Result<Vec<String>, String> {
-            check(folders, &self.data)
+            check(folders, &self.data, &Roots::All)
         }
     }
 
@@ -298,13 +355,14 @@ mod tests {
             fs::create_dir(tree.root.path().join(dir)).unwrap();
         }
         fs::write(tree.root.path().join("b/file.txt"), "not a folder").unwrap();
-        let listing = list_folder(Some(&format!("{}/../b", tree.given("a")))).unwrap();
+        let roundabout = format!("{}/../b", tree.given("a"));
+        let listing = list_folder(Some(&roundabout), &Roots::All).unwrap();
         assert_eq!(listing.path, tree.resolved("b"));
         assert_eq!(listing.folders, ["alpha", "Beta", "Zeta"]);
         assert!(!listing.truncated);
         // A root can be listed, though a chat can't hold it.
         let root = tree.root.path().ancestors().last().unwrap();
-        assert!(list_folder(Some(root.to_str().unwrap())).is_ok());
+        assert!(list_folder(Some(root.to_str().unwrap()), &Roots::All).is_ok());
     }
 
     #[test]
@@ -313,7 +371,7 @@ mod tests {
         for i in 0..=MAX_LISTED {
             fs::create_dir(tree.root.path().join(format!("b/{i:04}"))).unwrap();
         }
-        let listing = list_folder(Some(&tree.given("b"))).unwrap();
+        let listing = list_folder(Some(&tree.given("b")), &Roots::All).unwrap();
         assert_eq!(listing.folders.len(), MAX_LISTED);
         assert_eq!(listing.folders.last().map(String::as_str), Some("0999"));
         assert!(listing.truncated);
@@ -323,9 +381,48 @@ mod tests {
     fn without_a_path_the_home_folder_is_listed() {
         let home = dunce::canonicalize(std::env::home_dir().unwrap()).unwrap();
         assert_eq!(
-            list_folder(None).unwrap().path,
+            list_folder(None, &Roots::All).unwrap().path,
             home.to_str().unwrap().to_owned()
         );
+    }
+
+    #[test]
+    fn a_machine_serves_only_the_folders_its_owner_shared() {
+        let tree = Tree::new();
+        let shared = Roots::Under(vec![
+            dunce::canonicalize(tree.root.path().join("a")).unwrap(),
+        ]);
+        // Inside a shared root: listed and checked as usual.
+        let inner = tree.given("a/inner");
+        assert_eq!(
+            list_folder(Some(&tree.given("a")), &shared)
+                .unwrap()
+                .folders,
+            ["inner"]
+        );
+        assert_eq!(
+            check(std::slice::from_ref(&inner), &tree.data, &shared),
+            Ok(vec![tree.resolved("a/inner")])
+        );
+        // Outside, or reached from inside with `..`: refused, saying how to share it.
+        let outside = [tree.given("b"), format!("{inner}/../../b")];
+        for path in &outside {
+            let err = list_folder(Some(path), &shared).unwrap_err();
+            assert!(
+                err.contains("isn't shared on this machine"),
+                "{path}: {err}"
+            );
+            let err = check(std::slice::from_ref(path), &tree.data, &shared).unwrap_err();
+            assert!(
+                err.contains("isn't shared on this machine"),
+                "{path}: {err}"
+            );
+        }
+        // With no path, the home folder isn't shared here, so the first root is listed; a
+        // machine sharing nothing says so.
+        assert_eq!(list_folder(None, &shared).unwrap().path, tree.resolved("a"));
+        let err = list_folder(None, &Roots::Under(vec![])).unwrap_err();
+        assert!(err.contains("shares no folders"), "{err}");
     }
 
     #[test]
@@ -340,7 +437,7 @@ mod tests {
             refused.push((r"\\server\share".to_owned(), "network share"));
         }
         for (path, says) in refused {
-            let err = list_folder(Some(&path)).unwrap_err();
+            let err = list_folder(Some(&path), &Roots::All).unwrap_err();
             assert!(err.contains(says), "{path}: {err}");
         }
     }

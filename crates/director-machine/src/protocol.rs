@@ -4,12 +4,12 @@
 //! the two exchange `Request` and `Reply` as JSON. Each side parses what the other sends: neither
 //! trusts the other's checks.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::file_tools::FileTool;
-use crate::folders::{self, FolderListing};
+use crate::folders::{self, FolderListing, Roots};
 use crate::{Outcome, fs_scope};
 
 /// `POST /api/machines/join`: a machine joins its owner's account with a code from the web app's
@@ -91,12 +91,29 @@ pub enum Answer {
     Refused(String),
 }
 
-/// Answers `op`. `data_dir` is the serving program's own directory, resolved: no folder may hold
-/// it or be inside it, and no tool reaches it. Blocks: call it on a blocking thread.
-pub fn serve(op: Op, data_dir: &Path) -> Answer {
+/// What a machine serves from.
+#[derive(Debug, Clone)]
+pub struct Shared {
+    /// The serving program's own directory (the server's data directory, or the machine's
+    /// config directory), resolved: no chat folder holds it or is inside it, and no tool
+    /// reaches it.
+    pub data_dir: PathBuf,
+    /// The folders chats may choose and work in.
+    pub roots: Roots,
+}
+
+/// Answers `op` from `shared`. A `Run`'s folders, which the server sends with every call, must
+/// still be shared: a server can't widen what this machine serves. Blocks: call it on a
+/// blocking thread.
+pub fn serve(op: Op, shared: &Shared) -> Answer {
+    let data_dir = shared.data_dir.as_path();
     match op {
-        Op::ListFolder { path } => Answer::Folders(folders::list_folder(path.as_deref())),
-        Op::CheckFolders { folders } => Answer::Checked(folders::check(&folders, data_dir)),
+        Op::ListFolder { path } => {
+            Answer::Folders(folders::list_folder(path.as_deref(), &shared.roots))
+        }
+        Op::CheckFolders { folders } => {
+            Answer::Checked(folders::check(&folders, data_dir, &shared.roots))
+        }
         Op::Run {
             folders,
             tool,
@@ -113,6 +130,12 @@ pub fn serve(op: Op, data_dir: &Path) -> Answer {
                 }
                 Err(why) => return Answer::Refused(why),
             };
+            if let Some(folder) = folders
+                .iter()
+                .find(|folder| !shared.roots.allows(Path::new(folder)))
+            {
+                return Answer::Refused(folders::not_shared(folder));
+            }
             let resolved = if file.writes() {
                 fs_scope::resolve_for_writing(&folders, data_dir, file.path())
             } else {
@@ -133,17 +156,20 @@ pub fn serve(op: Op, data_dir: &Path) -> Answer {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::path::PathBuf;
 
     use super::*;
 
-    /// A chat folder `ws` and the serving program's `data` directory beside it, both resolved.
-    fn tree() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    /// A chat folder `ws`, resolved, and what serves it: any folder, keeping the serving
+    /// program's `data` directory beside it out of reach.
+    fn tree() -> (tempfile::TempDir, PathBuf, Shared) {
         let root = tempfile::tempdir().unwrap();
         fs::create_dir_all(root.path().join("ws")).unwrap();
         fs::create_dir_all(root.path().join("data")).unwrap();
         let ws = dunce::canonicalize(root.path().join("ws")).unwrap();
-        let data = dunce::canonicalize(root.path().join("data")).unwrap();
+        let data = Shared {
+            data_dir: dunce::canonicalize(root.path().join("data")).unwrap(),
+            roots: Roots::All,
+        };
         (root, ws, data)
     }
 
@@ -214,6 +240,15 @@ mod tests {
             *tool = "format_disk".to_owned();
         }
         assert!(refused(serve(unknown, &data)).contains("update director-machine"));
+
+        // A folder the machine doesn't share is refused, whatever the server sends with the call.
+        let elsewhere = Shared {
+            roots: Roots::Under(vec![data.data_dir.parent().unwrap().join("other")]),
+            ..data
+        };
+        let why = refused(serve(write(&ws, "c.txt", false, true), &elsewhere));
+        assert!(why.contains("isn't shared on this machine"), "{why}");
+        assert!(!ws.join("c.txt").exists());
     }
 
     #[test]
@@ -292,7 +327,7 @@ mod tests {
         assert_eq!(listing.folders, ["src"]);
         let Answer::Checked(checked) = serve(
             Op::CheckFolders {
-                folders: vec![ws_str, data.to_str().unwrap().to_owned()],
+                folders: vec![ws_str, data.data_dir.to_str().unwrap().to_owned()],
             },
             &data,
         ) else {
