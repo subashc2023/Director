@@ -25,6 +25,9 @@ use crate::tools::Outcome;
 pub const PAGE_LIMIT: usize = 500;
 /// How many characters of history the model is sent, at most (the current turn aside).
 pub const HISTORY_CHAR_BUDGET: usize = 200_000;
+/// The result `repair` gives a call that was running when the turn died (`running_call_id`).
+const OUTCOME_UNKNOWN: &str = "outcome unknown: the Director stopped while this was running, so \
+     it may have run in part or in full; check before trying again";
 
 /// One transcript entry, as the API shows it. Ids ascend in the order entries happened.
 #[derive(Debug, Serialize, TS)]
@@ -386,16 +389,27 @@ pub fn unanswered_calls(
 ///
 /// The model API requires a result for every tool call. Only the newest assistant entry that has
 /// tool calls can be missing results (`unanswered_calls`); it gets "not run" results (errors) for
-/// them. If the session was waiting for the user to approve a call (`awaiting_call_id`), the wait
-/// ends, the results say the user didn't approve, and no notice is written: the new message is
-/// the answer. Otherwise, if the transcript ends in a user message or a tool result, or anything
-/// was repaired, a notice records the interruption.
+/// them, except the call marked running (`running_call_id`: one that changes the disk), which
+/// may have run in part or in full and gets "outcome unknown". If the session was waiting for
+/// the user to approve a call (`awaiting_call_id`), the wait ends, the results say the user
+/// didn't approve, and no notice is written: the new message is the answer. Otherwise, if the
+/// transcript ends in a user message or a tool result, or anything was repaired, a notice
+/// records the interruption.
 pub fn repair(conn: &Connection, session: i64) -> rusqlite::Result<()> {
     let was_waiting = conn.execute(
         "UPDATE chat_sessions SET awaiting_call_id = NULL
              WHERE id = ?1 AND awaiting_call_id IS NOT NULL",
         [session],
     )? > 0;
+    let running: Option<String> = conn.query_row(
+        "SELECT running_call_id FROM chat_sessions WHERE id = ?1",
+        [session],
+        |row| row.get(0),
+    )?;
+    conn.execute(
+        "UPDATE chat_sessions SET running_call_id = NULL WHERE id = ?1",
+        [session],
+    )?;
     let reason = if was_waiting {
         "not run: the user sent a message instead of approving it"
     } else {
@@ -403,6 +417,11 @@ pub fn repair(conn: &Connection, session: i64) -> rusqlite::Result<()> {
     };
     let mut repaired = false;
     for (_, call) in unanswered_calls(conn, session)? {
+        let reason = if running.as_deref() == Some(call.id.as_str()) {
+            OUTCOME_UNKNOWN
+        } else {
+            reason
+        };
         insert_tool_result(conn, session, &call, &Outcome::error(reason), None)?;
         repaired = true;
     }
@@ -1120,6 +1139,60 @@ mod tests {
                 .len(),
             6
         );
+    }
+
+    #[tokio::test]
+    async fn repair_answers_the_call_that_was_running_outcome_unknown() {
+        let db = open().await;
+        let outputs = db
+            .call(|conn| {
+                insert_user(conn, S, "go", None)?;
+                insert_assistant(
+                    conn,
+                    S,
+                    "openrouter",
+                    &reply(None, vec![call("a"), call("b"), call("c")]),
+                )?;
+                insert_tool_result(conn, S, &call("a"), &Outcome::ok("ok".into()), None)?;
+                conn.execute("UPDATE chat_sessions SET running_call_id = 'b'", [])?;
+                repair(conn, S)?;
+                let running: Option<String> =
+                    conn.query_row("SELECT running_call_id FROM chat_sessions", [], |r| {
+                        r.get(0)
+                    })?;
+                assert_eq!(running, None);
+                Ok(results(&entries(conn, S, None)?))
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            outputs,
+            [
+                ("a".to_owned(), "ok".to_owned(), false),
+                ("b".to_owned(), OUTCOME_UNKNOWN.to_owned(), true),
+                (
+                    "c".to_owned(),
+                    "not run: the Director stopped before this ran".to_owned(),
+                    true
+                ),
+            ]
+        );
+    }
+
+    /// Each tool result as (call id, output, is_error), in order.
+    fn results(entries: &[ChatEntry]) -> Vec<(String, String, bool)> {
+        entries
+            .iter()
+            .filter_map(|entry| match entry {
+                ChatEntry::ToolResult {
+                    tool_call_id,
+                    output,
+                    is_error,
+                    ..
+                } => Some((tool_call_id.clone(), output.clone(), *is_error)),
+                _ => None,
+            })
+            .collect()
     }
 
     #[tokio::test]

@@ -181,9 +181,14 @@ How it decides:
 - **Relative paths** resolve against the first folder.
 - **The path is canonicalized** (symlinks and `..` resolved) and compared component by component
   with each canonical root. For a file that doesn't exist yet, it canonicalizes the parent.
-- **Writing** (step 5) adds an access mode whose path may not exist yet. It was built in
-  `0a8daf6` for read-only directories and left with them: nothing writes yet, and clippy refuses
-  an unused variant.
+- **Writing** (step 5, done) has its own entry point, `resolve_for_writing`: the path and its
+  parents may not exist yet. The deepest existing part is resolved; the parts after it must be
+  plain names, which the tool creates. On Windows a new name that the OS would change (a
+  trailing dot or space: `.env.` would become `.env`, slipping past the protected names) or
+  take as a device (`CON`, `NUL.txt`, `COM1`) is refused.
+- **Writing inside `.git`** asks, as a protected name does: its hooks and config run code the
+  next time you use git, which would get around the shell's ask. Reading there doesn't ask,
+  except `.git/config`.
 - **The data directory** is refused whatever the chat's folders say.
 - **On Windows:** the `\\?\` prefix is handled (`dunce` is already in the build at 1.0.5; adding
   it as a direct dependency needs no new crate), case-insensitive comparison, and UNC and device
@@ -252,12 +257,21 @@ database tools, which commit their effect and result together. It is not true fo
 `edit_file` or `shell`, which may have run. Following Pi Durable's replay policy:
 
 - **Before running** a write or shell call, the turn stores the call's id on the session
-  (`running_call_id`).
-- **Repair** then answers that call "outcome unknown: the daemon stopped while this was running;
-  check before trying again", not "not run".
+  (`running_call_id`, migration 18), and clears it in the transaction that stores the result.
+- **Repair** then answers that call "outcome unknown: the Director stopped while this was
+  running, so it may have run in part or in full; check before trying again", not "not run".
 - **Read-only tools** keep "not run", since running them again is harmless.
 
 Nothing re-runs automatically, as before.
+
+**A replaced file is never half written** (ENGINEERING.md's crash-safe file rule): the new
+content goes to a temp file beside it, which is flushed, given the old file's permissions (Unix;
+Windows has only read-only, which is refused with a plain message), then renamed over it with
+`MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)` on Windows, or `rename` and a
+directory sync elsewhere. `windows-sys` 0.61.2, already built, becomes a direct dependency for
+that call, the crate's first `unsafe` block. `edit_file` keeps a UTF-8 byte-order mark, and
+when every line ends in CRLF, the model's LF text matches and lands as CRLF (Pi does the same);
+a file with mixed endings is matched exactly as given.
 
 ### The sentinel: rules, then a cheap model, then a reasoning model
 
@@ -444,12 +458,15 @@ Each leaves `pnpm check` green; the structural step is separate.
      after reading 256 MB, saying which.
    - The pattern is compiled when the call is parsed (the `regex` crate matches in linear time,
      and its default size limit bounds compiling); a bad glob is an error when it runs.
-5. **Daemon:** `write_file` and `edit_file`; protected names ask; `running_call_id` and the
-   "outcome unknown" repair.
+5. **Done. Daemon:** `write_file` and `edit_file`; protected names ask, and so does writing
+   inside `.git`; `running_call_id` (migration 18) and the "outcome unknown" repair; the
+   crash-safe replace above. Checked on a QA daemon with a scripted fake Ollama (no keys, no
+   paid calls): a reply's write, search, edit and read ran in a picked folder, and a write to
+   `.git/hooks` waited for Allow, then ran.
 6. **Daemon:** `shell` (policy ask by default): scrubbed environment, timeout, tree kill on Stop
    and timeout, the concurrency cap.
 7. **Daemon:** `sentinel.rs`: rules, the stage-2 and stage-3 clients (in `openrouter.rs`, the one
-   module for OpenRouter), `tool_reviews` (migration 18), the flow, the circuit breaker. `shell`
+   module for OpenRouter), `tool_reviews` (migration 19), the flow, the circuit breaker. `shell`
    then defaults to allow, under review.
 8. **Web:** verdicts on tool rows, the denial with Run anyway, the summary in the approval prompt.
 9. **The eval** (paid, your go), the thresholds, then the docs: README, ARCHITECTURE (the
@@ -470,9 +487,10 @@ Each leaves `pnpm check` green; the structural step is separate.
   sees file contents, so it judges the command, not the persuasion. A command that looks benign
   but isn't can still pass.
 - **Rollback:**
-  - Migration 17 drops the `workspaces` table and `workspace_id` after copying what they held,
-    and the sentinel's reviews take migration 18. An older build refuses a newer database, as
-    with every migration. Copy `director.db` and its `-wal` file before the first start.
+  - Migration 17 drops the `workspaces` table and `workspace_id` after copying what they held;
+    migration 18 adds `running_call_id`; the sentinel's reviews take migration 19. An older
+    build refuses a newer database, as with every migration. Copy `director.db` and its `-wal`
+    file before the first start.
   - Each toolset can be hidden per chat, and a chat without folders has none of these tools.
 - **The folder listing** shows the signed-in account the names of folders anywhere the daemon's
   OS user can read. That is the owner's own disk while there are no other accounts.

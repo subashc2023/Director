@@ -464,6 +464,17 @@ pub fn set_awaiting(conn: &Connection, id: i64, call_id: &str) -> rusqlite::Resu
     Ok(())
 }
 
+/// Records the tool call the session's turn is about to run whose effect is outside the
+/// database (`Some`), or that it has stored that call's result (`None`, in the same
+/// transaction). `chat_store::repair` reads it after a crash.
+pub fn set_running(conn: &Connection, id: i64, call_id: Option<&str>) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE chat_sessions SET running_call_id = ?2 WHERE id = ?1",
+        params![id, call_id],
+    )?;
+    Ok(())
+}
+
 /// Clears the wait if the session is waiting on `call_id`; whether it was.
 pub fn clear_awaiting(conn: &Connection, id: i64, call_id: &str) -> rusqlite::Result<bool> {
     let changed = conn.execute(
@@ -713,6 +724,8 @@ pub mod tests {
                     ("list_dir", Policy::Allow),
                     ("read_file", Policy::Allow),
                     ("search", Policy::Allow),
+                    ("write_file", Policy::Allow),
+                    ("edit_file", Policy::Allow),
                 ])
             );
 

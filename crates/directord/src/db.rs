@@ -302,6 +302,10 @@ const MIGRATIONS: &[&str] = &[
     DROP INDEX chat_sessions_by_workspace;
     ALTER TABLE chat_sessions DROP COLUMN workspace_id;
     DROP TABLE workspaces;",
+    // 18: the tool call a turn is running whose effect is outside the database (a file write),
+    // set just before it runs and cleared with its result: after a crash, `chat_store::repair`
+    // answers it "outcome unknown", not "not run".
+    "ALTER TABLE chat_sessions ADD COLUMN running_call_id TEXT;",
 ];
 
 /// The schema version this build writes: the number of migrations.

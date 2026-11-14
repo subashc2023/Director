@@ -1228,9 +1228,11 @@ enum CallStep {
 /// the tool runs. An approved call skips only the deny and ask checks.
 /// A database tool's effects and its result row commit in one transaction: after a crash such a
 /// call either has its result or never ran. `get_budget` and the read-only file tools change
-/// nothing, so they run first and their result is stored after. A tool that runs is timed around
-/// its run alone: not the wait for approval, for the database connection, or for storing the
-/// result.
+/// nothing, so they run first and their result is stored after. A file tool that writes can't
+/// share a transaction with the disk, so the session marks it running first (`running_call_id`)
+/// and clears the mark with its result: a crash between the two leaves "outcome unknown"
+/// (`chat_store::repair`). A tool that runs is timed around its run alone: not the wait for
+/// approval, for the database connection, or for storing the result.
 async fn run_tool(
     db: &Db,
     env: &ToolEnv,
@@ -1273,7 +1275,11 @@ async fn run_tool(
             let folders = settings.folders.clone();
             let data_dir = Arc::clone(&env.data_dir);
             let resolved = tokio::task::spawn_blocking(move || {
-                fs_scope::resolve(&folders, &data_dir, file.path())
+                if file.writes() {
+                    fs_scope::resolve_for_writing(&folders, &data_dir, file.path())
+                } else {
+                    fs_scope::resolve(&folders, &data_dir, file.path())
+                }
             })
             .await
             .expect("the path check panicked");
@@ -1294,13 +1300,28 @@ async fn run_tool(
     match tool {
         Tool::File(file) => {
             let scoped = scoped.expect("a file tool's path is resolved above");
+            let writes = file.writes();
+            if writes {
+                let call_id = call.id.clone();
+                db.call(move |conn| sessions::set_running(conn, session, Some(&call_id)))
+                    .await?;
+            }
             let data_dir = Arc::clone(&env.data_dir);
             let started = Instant::now();
             let outcome = tokio::task::spawn_blocking(move || file.run(&scoped, &data_dir))
                 .await
                 .expect("a file tool panicked");
             let ran_for = started.elapsed();
-            store_result(db, session, call, outcome, Some(ran_for)).await?;
+            let call = call.clone();
+            db.call(move |conn| {
+                let tx = conn.transaction()?;
+                chat_store::insert_tool_result(&tx, session, &call, &outcome, Some(ran_for))?;
+                if writes {
+                    sessions::set_running(&tx, session, None)?;
+                }
+                tx.commit()
+            })
+            .await?;
         }
         Tool::GetBudget => {
             let started = Instant::now();
@@ -3103,7 +3124,7 @@ mod tests {
         assert_eq!(session["hidden_toolsets"], json!(["usage"]));
         assert_eq!(
             session["tool_policies"],
-            json!({ "calculate": "allow", "create_project": "ask", "get_budget": "allow", "list_dir": "allow", "list_projects": "allow", "read_file": "allow", "search": "allow" })
+            json!({ "calculate": "allow", "create_project": "ask", "get_budget": "allow", "list_dir": "allow", "list_projects": "allow", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow" })
         );
         assert_eq!(session["awaiting_approval"], Value::Null);
         assert_eq!(session["running"], true);
@@ -3329,32 +3350,32 @@ mod tests {
         };
         assert_eq!(
             patch(json!({})).await,
-            json!({ "calculate": "allow", "create_project": "allow", "get_budget": "allow", "list_dir": "allow", "list_projects": "allow", "read_file": "allow", "search": "allow" }),
+            json!({ "calculate": "allow", "create_project": "allow", "get_budget": "allow", "list_dir": "allow", "list_projects": "allow", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow" }),
             "every tool shows, allow by default"
         );
         assert_eq!(
             patch(json!({ "tool_policies": { "create_project": "ask" } })).await,
-            json!({ "calculate": "allow", "create_project": "ask", "get_budget": "allow", "list_dir": "allow", "list_projects": "allow", "read_file": "allow", "search": "allow" })
+            json!({ "calculate": "allow", "create_project": "ask", "get_budget": "allow", "list_dir": "allow", "list_projects": "allow", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow" })
         );
         // The next PATCH names other tools: create_project keeps its policy.
         assert_eq!(
             patch(json!({ "tool_policies": { "get_budget": "deny", "list_projects": "ask" } }))
                 .await,
-            json!({ "calculate": "allow", "create_project": "ask", "get_budget": "deny", "list_dir": "allow", "list_projects": "ask", "read_file": "allow", "search": "allow" })
+            json!({ "calculate": "allow", "create_project": "ask", "get_budget": "deny", "list_dir": "allow", "list_projects": "ask", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow" })
         );
         // Naming a tool sets it, allow included, and the others stay.
         assert_eq!(
             patch(json!({ "tool_policies": { "create_project": "allow" } })).await,
-            json!({ "calculate": "allow", "create_project": "allow", "get_budget": "deny", "list_dir": "allow", "list_projects": "ask", "read_file": "allow", "search": "allow" })
+            json!({ "calculate": "allow", "create_project": "allow", "get_budget": "deny", "list_dir": "allow", "list_projects": "ask", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow" })
         );
         // Other fields, and an empty map, leave them be.
         assert_eq!(
             patch(json!({ "model": "a/b", "hidden_toolsets": ["usage"] })).await,
-            json!({ "calculate": "allow", "create_project": "allow", "get_budget": "deny", "list_dir": "allow", "list_projects": "ask", "read_file": "allow", "search": "allow" })
+            json!({ "calculate": "allow", "create_project": "allow", "get_budget": "deny", "list_dir": "allow", "list_projects": "ask", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow" })
         );
         assert_eq!(
             patch(json!({ "tool_policies": {} })).await,
-            json!({ "calculate": "allow", "create_project": "allow", "get_budget": "deny", "list_dir": "allow", "list_projects": "ask", "read_file": "allow", "search": "allow" })
+            json!({ "calculate": "allow", "create_project": "allow", "get_budget": "deny", "list_dir": "allow", "list_projects": "ask", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow" })
         );
     }
 
@@ -4171,7 +4192,9 @@ mod tests {
                 ("calculate", false),
                 ("list_dir", false),
                 ("read_file", false),
-                ("search", false)
+                ("search", false),
+                ("write_file", true),
+                ("edit_file", true)
             ]
         );
         assert_eq!(body[0]["tools"].as_array().unwrap().len(), 2);
@@ -4512,7 +4535,9 @@ mod tests {
         assert!(offered.ends_with(&[
             "list_dir".to_owned(),
             "read_file".to_owned(),
-            "search".to_owned()
+            "search".to_owned(),
+            "write_file".to_owned(),
+            "edit_file".to_owned()
         ]));
         let got = results(&entries);
         assert_eq!(got.len(), 5, "c1 to c5 answered, c6 waiting: {got:?}");
@@ -4555,6 +4580,82 @@ mod tests {
             got[5],
             ("c6".to_owned(), "     1\tTOKEN=x\n".to_owned(), false)
         );
+    }
+
+    #[tokio::test]
+    async fn the_writing_tools_change_files_in_the_folders_and_ask_inside_git() {
+        let h = harness(vec![
+            calls_reply(&[
+                (
+                    "w1",
+                    "write_file",
+                    r#"{"path":"src/new.rs","content":"fn a() {}\n"}"#,
+                ),
+                (
+                    "w2",
+                    "edit_file",
+                    r#"{"path":"src/new.rs","old_text":"a()","new_text":"b()"}"#,
+                ),
+                ("w3", "write_file", r#"{"path":"../out.txt","content":"x"}"#),
+                (
+                    "w4",
+                    "write_file",
+                    r#"{"path":".git/hooks/pre-commit","content":"echo hi"}"#,
+                ),
+            ]),
+            text_reply("done"),
+        ])
+        .await;
+        let ws = h.files.path().join("ws");
+        let folders = json!([dunce::canonicalize(&ws).unwrap()]).to_string();
+        h.db.call(move |conn| {
+            conn.execute(
+                "UPDATE chat_sessions SET folders = ?1 WHERE id = ?2",
+                rusqlite::params![folders, SESSION],
+            )
+        })
+        .await
+        .unwrap();
+
+        let got = results(&h.say("write some code").await);
+        assert_eq!(got.len(), 3, "w1 to w3 answered, w4 waiting: {got:?}");
+        assert!(
+            got[0].1.starts_with("created ") && !got[0].2,
+            "{:?}",
+            got[0]
+        );
+        assert!(
+            got[1].1.ends_with("replaced 1 occurrence, at line 1") && !got[1].2,
+            "{:?}",
+            got[1]
+        );
+        assert!(
+            got[2].2 && got[2].1.contains("outside the chat's folders"),
+            "{:?}",
+            got[2]
+        );
+        let new = ws.join("src").join("new.rs");
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), "fn b() {}\n");
+        assert!(!h.files.path().join("out.txt").exists());
+        // Writing inside .git waits for the user, although write_file is allowed.
+        assert_eq!(awaiting(&h).await.as_deref(), Some("w4"));
+        assert!(!ws.join(".git").exists());
+        assert_eq!(running(&h).await, None, "cleared with each result");
+
+        decide_call(&h, "w4", true).await;
+        let hook = ws.join(".git").join("hooks").join("pre-commit");
+        assert_eq!(std::fs::read_to_string(hook).unwrap(), "echo hi");
+        assert_eq!(running(&h).await, None);
+    }
+
+    async fn running(h: &Harness) -> Option<String> {
+        h.db.call(|conn| {
+            conn.query_row("SELECT running_call_id FROM chat_sessions", [], |r| {
+                r.get(0)
+            })
+        })
+        .await
+        .unwrap()
     }
 
     /// The tool results of a transcript as (call id, whether it has a duration), in order.

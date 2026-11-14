@@ -10,12 +10,13 @@
 //! Known limit: a link swapped in between this check and the tool's open could escape. Accepted
 //! for a single-user machine; an OS sandbox is the real fix.
 
+use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 
 use crate::folders::is_local;
 
-/// An existing path inside one of the chat's folders. (Only reading tools exist yet; a path for
-/// writing, which may not exist, comes with them: see plans/workspaces-and-tools.md, step 5.)
+/// A path inside one of the chat's folders: an existing one (`resolve`), or one a tool may
+/// create or replace (`resolve_for_writing`).
 #[derive(Debug, PartialEq, Eq)]
 pub struct ScopedPath {
     path: PathBuf,
@@ -23,13 +24,15 @@ pub struct ScopedPath {
 }
 
 impl ScopedPath {
-    /// Resolved: absolute, links and `..` followed.
+    /// Resolved: absolute, links and `..` followed; for writing, the parts that don't exist yet
+    /// are as given.
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// Whether it names a file that usually holds secrets (`PROTECTED_NAMES`, `PROTECTED_DIRS`):
-    /// the tool then asks the user even where its policy allows it.
+    /// Whether the tool asks the user even where its policy allows it: the path names a file
+    /// that usually holds secrets (`PROTECTED_NAMES`, `PROTECTED_DIRS`), or, for writing, is
+    /// inside a `.git` directory, whose hooks and config run code.
     pub fn is_protected(&self) -> bool {
         self.protected
     }
@@ -55,6 +58,35 @@ const PROTECTED_DIRS: &[&str] = &[".ssh", ".aws", ".gnupg"];
 /// the model. `data_dir`, as the OS resolves it, is refused whatever the folders say, as is
 /// anything holding it. Reads the filesystem.
 pub fn resolve(folders: &[String], data_dir: &Path, requested: &str) -> Result<ScopedPath, String> {
+    let joined = joined(folders, requested)?;
+    let path = resolve_existing(&joined).map_err(|why| format!("{requested} {why}"))?;
+    let inside = inside_folders(folders, data_dir, requested, &path)?;
+    let protected = is_protected(&inside);
+    Ok(ScopedPath { path, protected })
+}
+
+/// Like `resolve`, for a tool that creates or replaces a file: the path, and any of its parent
+/// directories, may not exist yet. The deepest part that exists is resolved; the parts after it
+/// must be plain names (no `..`), which the tool creates. Anything inside a `.git` directory is
+/// protected as well.
+pub fn resolve_for_writing(
+    folders: &[String],
+    data_dir: &Path,
+    requested: &str,
+) -> Result<ScopedPath, String> {
+    let joined = joined(folders, requested)?;
+    let path = resolve_writable(&joined).map_err(|why| format!("{requested} {why}"))?;
+    let inside = inside_folders(folders, data_dir, requested, &path)?;
+    let in_git = inside
+        .components()
+        .any(|part| part.as_os_str().eq_ignore_ascii_case(".git"));
+    let protected = in_git || is_protected(&inside);
+    Ok(ScopedPath { path, protected })
+}
+
+/// `requested` as an absolute path, relative ones joined to the first folder; refused if the
+/// chat has no folders, or it is empty, a share or a device path.
+fn joined(folders: &[String], requested: &str) -> Result<PathBuf, String> {
     let Some(first) = folders.first() else {
         return Err("this chat has no folders, so it has no files".to_owned());
     };
@@ -65,18 +97,27 @@ pub fn resolve(folders: &[String], data_dir: &Path, requested: &str) -> Result<S
     if !is_local(given) {
         return Err(format!("{requested} is a network share or device path"));
     }
-    let joined = if given.is_absolute() {
+    Ok(if given.is_absolute() {
         given.to_path_buf()
     } else {
         Path::new(first).join(given)
-    };
-    let path = resolve_path(&joined).map_err(|why| format!("{requested} {why}"))?;
-    if !is_local(&path) {
+    })
+}
+
+/// `path` (resolved) relative to the folder it is in. Refused if it leads to a share or device,
+/// is or holds `data_dir`, or is in none of `folders`.
+fn inside_folders(
+    folders: &[String],
+    data_dir: &Path,
+    requested: &str,
+    path: &Path,
+) -> Result<PathBuf, String> {
+    if !is_local(path) {
         return Err(format!(
             "{requested} leads to a network share or device path"
         ));
     }
-    if path.starts_with(data_dir) || data_dir.starts_with(&path) {
+    if path.starts_with(data_dir) || data_dir.starts_with(path) {
         return Err(format!(
             "{requested} is or holds the daemon's data directory, which no tool may touch"
         ));
@@ -91,14 +132,15 @@ pub fn resolve(folders: &[String], data_dir: &Path, requested: &str) -> Result<S
             folders.join(", ")
         ));
     };
-    let inside = path.strip_prefix(root).expect("starts_with checked it");
-    let protected = is_protected(inside);
-    Ok(ScopedPath { path, protected })
+    Ok(path
+        .strip_prefix(root)
+        .expect("starts_with checked it")
+        .to_path_buf())
 }
 
 /// `path` (absolute) as the OS resolves it; it must exist. The error completes a sentence that
 /// starts with the path.
-fn resolve_path(path: &Path) -> Result<PathBuf, String> {
+fn resolve_existing(path: &Path) -> Result<PathBuf, String> {
     // Without following links: a link that leads nowhere exists itself.
     if path.symlink_metadata().is_err() {
         return Err("does not exist".to_owned());
@@ -107,6 +149,58 @@ fn resolve_path(path: &Path) -> Result<PathBuf, String> {
         std::io::ErrorKind::NotFound => "goes through a link that leads nowhere".to_owned(),
         _ => format!("can't be resolved: {err}"),
     })
+}
+
+/// `path` (absolute) with its deepest existing part resolved and the plain names after it
+/// appended as given. The error completes a sentence that starts with the path.
+fn resolve_writable(path: &Path) -> Result<PathBuf, String> {
+    let mut existing = path;
+    let mut missing: Vec<&OsStr> = Vec::new();
+    // Without following links, as in `resolve_existing`: a link that leads nowhere must not be
+    // written through, since its target could be anywhere.
+    while existing.symlink_metadata().is_err() {
+        match existing.components().next_back() {
+            Some(Component::Normal(name)) if is_creatable(name) => missing.push(name),
+            Some(Component::Normal(name)) => {
+                return Err(format!(
+                    "has a part, {}, that isn't a name the OS can create as given",
+                    name.to_string_lossy()
+                ));
+            }
+            _ => return Err("goes up (..) from a directory that doesn't exist".to_owned()),
+        }
+        existing = existing
+            .parent()
+            .ok_or_else(|| "does not exist".to_owned())?;
+    }
+    let mut full = resolve_existing(existing)?;
+    full.extend(missing.iter().rev());
+    Ok(full)
+}
+
+/// Whether the OS creates a file or directory named `name` under that name. Windows would drop
+/// a trailing dot or space (so `.env.` becomes `.env`, slipping past the protected names), takes
+/// `CON`, `NUL`, `COM1` and the like, with any extension, as devices, and reads `name:stream` as
+/// a hidden stream of the file `name`.
+fn is_creatable(name: &OsStr) -> bool {
+    if !cfg!(windows) {
+        return true;
+    }
+    let name = name.to_string_lossy();
+    let stem = name.split('.').next().unwrap_or_default().trim_end();
+    let device = ["CON", "PRN", "AUX", "NUL"]
+        .iter()
+        .any(|device| stem.eq_ignore_ascii_case(device))
+        || ["COM", "LPT"].iter().any(|port| {
+            stem.len() > port.len()
+                && stem.is_char_boundary(port.len())
+                && stem[..port.len()].eq_ignore_ascii_case(port)
+                && matches!(
+                    &stem[port.len()..],
+                    "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+        });
+    !(device || name.ends_with('.') || name.ends_with(' ') || name.contains(':'))
 }
 
 /// Whether `inside` (relative to its root) names a protected file or anything under a
@@ -345,6 +439,126 @@ mod tests {
             make(name);
             let scoped = tree.resolve(name).unwrap();
             assert!(!scoped.is_protected(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_path_for_writing_may_be_new_along_with_its_parents() {
+        let tree = Tree::new();
+        let write = |requested: &str| resolve_for_writing(&tree.folders, &tree.data, requested);
+        let one = tree.resolved("one");
+        assert_eq!(
+            write("src/new.rs").unwrap().path(),
+            one.join("src").join("new.rs")
+        );
+        assert_eq!(
+            write("docs/api/index.md").unwrap().path(),
+            one.join("docs").join("api").join("index.md")
+        );
+        assert_eq!(
+            write("src/main.rs").unwrap().path(),
+            tree.resolved("one/src/main.rs"),
+            "an existing file"
+        );
+        assert_eq!(
+            write(&tree.given("two/new.md")).unwrap().path(),
+            tree.resolved("two").join("new.md")
+        );
+        for requested in ["../out/new.txt", "../new.txt", &tree.given("out/new/x")] {
+            let why = write(requested).unwrap_err();
+            assert!(
+                why.contains("outside the chat's folders"),
+                "{requested}: {why}"
+            );
+        }
+        // A `..` after a missing part can't climb back out. (Windows resolves `..` before it
+        // looks at the disk, so there the path is simply outside.)
+        let why = write("src/new/../../../out/x").unwrap_err();
+        assert!(
+            why.contains("goes up (..)") || why.contains("outside the chat's folders"),
+            "{why}"
+        );
+        // A link that leads nowhere isn't written through.
+        tree.link_dir("one/nowhere", &tree.root.path().join("gone"));
+        let why = write("nowhere/x.txt").unwrap_err();
+        assert!(why.contains("link that leads nowhere"), "{why}");
+        // Nor is the data directory written into, nor are files in no folder.
+        let why =
+            resolve_for_writing(&tree.folders, &tree.resolved("one/src"), "src/x").unwrap_err();
+        assert!(why.contains("data directory"), "{why}");
+        assert!(
+            resolve_for_writing(&[], &tree.data, "x")
+                .unwrap_err()
+                .contains("no folders")
+        );
+    }
+
+    #[test]
+    fn writing_protects_secret_names_and_anything_in_git() {
+        let tree = Tree::new();
+        let write =
+            |requested: &str| resolve_for_writing(&tree.folders, &tree.data, requested).unwrap();
+        for name in [
+            ".env",
+            "config/.env.local",
+            "id_rsa",
+            ".ssh/authorized_keys",
+            ".git/hooks/pre-commit",
+            ".git/config",
+            ".GIT/HEAD",
+            "sub/.git/info/attributes",
+            ".git",
+        ] {
+            assert!(write(name).is_protected(), "{name}");
+        }
+        for name in [
+            "src/new.rs",
+            ".github/workflows/ci.yml",
+            ".gitignore",
+            "git/notes.md",
+        ] {
+            assert!(!write(name).is_protected(), "{name}");
+        }
+        // Reading inside .git asks only for its config.
+        fs::create_dir_all(tree.root.path().join("one/.git")).unwrap();
+        fs::write(tree.root.path().join("one/.git/HEAD"), "ref").unwrap();
+        assert!(!tree.resolve(".git/HEAD").unwrap().is_protected());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn writing_refuses_names_windows_would_change_or_take_as_devices() {
+        let tree = Tree::new();
+        for name in [
+            ".env.",
+            "notes.md ",
+            "con",
+            "NUL.txt",
+            "src/com1",
+            "Lpt9.log",
+            "aux.tar.gz",
+            "COM\u{b9}",
+            "notes.md:hidden",
+            "src/new.rs::$DATA",
+        ] {
+            let why = resolve_for_writing(&tree.folders, &tree.data, name).unwrap_err();
+            assert!(
+                why.contains("isn't a name the OS can create"),
+                "{name}: {why}"
+            );
+        }
+        for name in [
+            "console.log",
+            "com10",
+            "nul_file",
+            "auxiliary.rs",
+            "lpt",
+            ".env.local",
+        ] {
+            assert!(
+                resolve_for_writing(&tree.folders, &tree.data, name).is_ok(),
+                "{name}"
+            );
         }
     }
 

@@ -1,8 +1,8 @@
 //! What the file tools do once `fs_scope` has allowed their path. Each runs on a blocking thread
 //! and reads no more of the disk than its output can show.
 
-use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Read};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::Path;
 
 use ignore::WalkBuilder;
@@ -153,6 +153,238 @@ fn continue_note(offset: usize, next: usize) -> String {
         "[lines {offset} to {} shown; the file goes on: read again with offset {next}]\n",
         next - 1
     )
+}
+
+/// Largest file `edit_file` changes, in bytes: it holds the file in memory twice.
+const MAX_EDITED_BYTES: u64 = 16 << 20;
+
+/// `write_file`: makes `content` the whole of the file at `path`, creating any missing parent
+/// directories, or replacing the file crash-safely (`replace_file`), keeping its permissions.
+/// A directory at `path` is an error.
+pub fn write_file(path: &Path, content: &str) -> Outcome {
+    let existing = match fs::metadata(path) {
+        Ok(meta) if meta.is_dir() => {
+            return Outcome::error(format!(
+                "{} is a directory; write_file writes a file",
+                path.display()
+            ));
+        }
+        Ok(meta) => Some(meta.permissions()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => return Outcome::error(format!("{}: {err}", path.display())),
+    };
+    let parent = path.parent().expect("a resolved file path has a parent");
+    let written = fs::create_dir_all(parent)
+        .and_then(|()| replace_file(path, content.as_bytes(), existing.clone()));
+    if let Err(err) = written {
+        return Outcome::error(format!("{}: {err}", path.display()));
+    }
+    let lines = content.lines().count();
+    Outcome::ok(format!(
+        "{} {} ({lines} {}, {} bytes)",
+        if existing.is_some() {
+            "replaced"
+        } else {
+            "created"
+        },
+        path.display(),
+        if lines == 1 { "line" } else { "lines" },
+        content.len()
+    ))
+}
+
+/// `edit_file`: replaces `old` with `new` in the text file at `path`, once (it must occur
+/// exactly once) or, with `replace_all`, everywhere (at least once). The file is replaced
+/// crash-safely, keeping its permissions, a UTF-8 byte-order mark, and CRLF line endings: when
+/// every line of the file ends in CRLF, `old` and `new` match and land with CRLF whichever
+/// ending they were written with. `old` must not be empty or equal `new` (`Tool::parse` checks).
+pub fn edit_file(path: &Path, old: &str, new: &str, replace_all: bool) -> Outcome {
+    match edit(path, old, new, replace_all) {
+        Ok(Ok(done)) => Outcome::ok(done),
+        Ok(Err(why)) => Outcome::error(why),
+        Err(err) => Outcome::error(format!("{}: {err}", path.display())),
+    }
+}
+
+fn edit(
+    path: &Path,
+    old: &str,
+    new: &str,
+    replace_all: bool,
+) -> io::Result<Result<String, String>> {
+    let shown = path.display();
+    let meta = fs::metadata(path)?;
+    if meta.is_dir() {
+        return Ok(Err(format!(
+            "{shown} is a directory; edit_file edits a file"
+        )));
+    }
+    if meta.len() > MAX_EDITED_BYTES {
+        return Ok(Err(format!(
+            "{shown} is over {} MB, too big for edit_file; write_file replaces a file whole",
+            MAX_EDITED_BYTES >> 20
+        )));
+    }
+    let bytes = fs::read(path)?;
+    if bytes[..bytes.len().min(SNIFF_BYTES)].contains(&0) {
+        return Ok(Err(format!(
+            "{shown} looks binary (it has NUL bytes); edit_file edits text"
+        )));
+    }
+    let Ok(text) = String::from_utf8(bytes) else {
+        return Ok(Err(format!(
+            "{shown} isn't UTF-8 text, which edit_file needs"
+        )));
+    };
+    let (bom, body) = match text.strip_prefix('\u{feff}') {
+        Some(body) => ("\u{feff}", body),
+        None => ("", text.as_str()),
+    };
+    let crlf = body.contains("\r\n") && body.matches("\r\n").count() == body.matches('\n').count();
+    let lf = |s: &str| {
+        if crlf {
+            s.replace("\r\n", "\n")
+        } else {
+            s.to_owned()
+        }
+    };
+    let (body, old, new) = (lf(body), lf(old), lf(new));
+
+    let count = body.matches(old.as_str()).count();
+    if count == 0 {
+        return Ok(Err(format!(
+            "old_text isn't in {shown}; read the file again and copy the text exactly, with its \
+             whitespace and indentation"
+        )));
+    }
+    if count > 1 && !replace_all {
+        return Ok(Err(format!(
+            "old_text is in {shown} {count} times; give more of the text around it so it \
+             matches once, or set replace_all"
+        )));
+    }
+    let first = body.find(old.as_str()).expect("counted above");
+    let line = body[..first].matches('\n').count() + 1;
+    let edited = if replace_all {
+        body.replace(old.as_str(), &new)
+    } else {
+        body.replacen(old.as_str(), &new, 1)
+    };
+    let edited = if crlf {
+        edited.replace('\n', "\r\n")
+    } else {
+        edited
+    };
+    replace_file(
+        path,
+        format!("{bom}{edited}").as_bytes(),
+        Some(meta.permissions()),
+    )?;
+    let replaced = if count == 1 {
+        format!("replaced 1 occurrence, at line {line}")
+    } else {
+        format!("replaced {count} occurrences, the first at line {line}")
+    };
+    Ok(Ok(format!("edited {shown}: {replaced}")))
+}
+
+/// Makes `bytes` the content of the file at `path` so that a crash leaves either the old file
+/// or the new one, never a mix: a temp file beside it is written, given `permissions` (the old
+/// file's, if any; Unix only), flushed to disk, then renamed over it durably. On failure the
+/// temp file is removed, and the error says if that failed too.
+fn replace_file(path: &Path, bytes: &[u8], permissions: Option<fs::Permissions>) -> io::Result<()> {
+    let dir = path.parent().expect("a resolved file path has a parent");
+    let name = path.file_name().expect("a resolved file path has a name");
+    let mut tag = [0u8; 8];
+    getrandom::fill(&mut tag).map_err(|err| io::Error::other(err.to_string()))?;
+    let temp = dir.join(format!(
+        ".{}.{:016x}.director-tmp",
+        name.to_string_lossy(),
+        u64::from_le_bytes(tag)
+    ));
+    // Windows's one permission, read-only, is one the rename would refuse: say so plainly.
+    #[cfg(windows)]
+    if permissions.as_ref().is_some_and(fs::Permissions::readonly) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the file is read-only",
+        ));
+    }
+    let written = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        file.write_all(bytes)?;
+        #[cfg(unix)]
+        if let Some(permissions) = permissions {
+            file.set_permissions(permissions)?;
+        }
+        file.sync_all()?;
+        drop(file);
+        rename_durably(&temp, path)
+    })();
+    written.map_err(|err| match fs::remove_file(&temp) {
+        Ok(()) => err,
+        Err(left) if left.kind() == io::ErrorKind::NotFound => err,
+        Err(left) => io::Error::new(
+            err.kind(),
+            format!(
+                "{err} (and the temp file {} is left: {left})",
+                temp.display()
+            ),
+        ),
+    })
+}
+
+/// Renames `from` over `to` and returns once the rename is on disk: on Windows with
+/// `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)`, elsewhere by syncing the
+/// directory after `rename`.
+#[cfg(windows)]
+fn rename_durably(from: &Path, to: &Path) -> io::Result<()> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+    // Both paths are resolved drive paths; the `\\?\` form lifts the 260-character limit.
+    let wide = |path: &Path| -> Vec<u16> {
+        let verbatim = path
+            .as_os_str()
+            .encode_wide()
+            .take(2)
+            .eq("\\\\".encode_utf16());
+        let prefix: &OsStr = if verbatim {
+            "".as_ref()
+        } else {
+            r"\\?\".as_ref()
+        };
+        prefix
+            .encode_wide()
+            .chain(path.as_os_str().encode_wide())
+            .chain([0])
+            .collect()
+    };
+    let (from, to) = (wide(from), wide(to));
+    // SAFETY: both are NUL-terminated UTF-16 strings that outlive the call, which only reads them.
+    let moved = unsafe {
+        MoveFileExW(
+            from.as_ptr(),
+            to.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if moved == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn rename_durably(from: &Path, to: &Path) -> io::Result<()> {
+    fs::rename(from, to)?;
+    File::open(to.parent().expect("a resolved file path has a parent"))?.sync_all()
 }
 
 /// Most matching lines one `search` shows.
@@ -450,6 +682,197 @@ mod tests {
             .unwrap();
         assert!(next > 100 && next < 1_000, "{note}");
         assert_eq!(out.output.lines().count(), next);
+    }
+
+    /// The names in `dir`, sorted: a replaced file must leave no temp file behind.
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn write_file_creates_with_parents_or_replaces_and_leaves_no_temp_file() {
+        let (_dir, root) = tree(&[("old.txt", b"old\n")]);
+        let new = root.join("a").join("b").join("new.txt");
+        let out = write_file(&new, "one\ntwo\n");
+        assert!(!out.is_error, "{}", out.output);
+        assert_eq!(
+            out.output,
+            format!("created {} (2 lines, 8 bytes)", new.display())
+        );
+        assert_eq!(fs::read_to_string(&new).unwrap(), "one\ntwo\n");
+
+        let old = root.join("old.txt");
+        let out = write_file(&old, "é");
+        assert_eq!(
+            out.output,
+            format!("replaced {} (1 line, 2 bytes)", old.display())
+        );
+        assert_eq!(fs::read_to_string(&old).unwrap(), "é");
+        assert!(write_file(&old, "").output.contains("(0 lines, 0 bytes)"));
+        assert_eq!(names_in(&root), ["a", "old.txt"]);
+
+        let out = write_file(&root.join("a"), "x");
+        assert!(
+            out.is_error && out.output.contains("is a directory"),
+            "{}",
+            out.output
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_file_keeps_its_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_dir, root) = tree(&[("run.sh", b"echo old\n")]);
+        let script = root.join("run.sh");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!write_file(&script, "echo new\n").is_error);
+        assert!(!edit_file(&script, "new", "newer", false).is_error);
+        assert_eq!(
+            fs::metadata(&script).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_read_only_or_locked_file_is_left_as_it_was() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (_dir, root) = tree(&[("readonly.txt", b"old\n"), ("locked.txt", b"old\n")]);
+        let readonly = root.join("readonly.txt");
+        let writable = fs::metadata(&readonly).unwrap().permissions();
+        let mut permissions = writable.clone();
+        permissions.set_readonly(true);
+        fs::set_permissions(&readonly, permissions).unwrap();
+        let out = write_file(&readonly, "new\n");
+        assert!(
+            out.is_error && out.output.ends_with("the file is read-only"),
+            "{}",
+            out.output
+        );
+        assert_eq!(fs::read_to_string(&readonly).unwrap(), "old\n");
+        fs::set_permissions(&readonly, writable).unwrap();
+
+        // Held open sharing only reads (FILE_SHARE_READ, 1), the file reads but the rename over
+        // it fails, and the temp file goes.
+        let locked = root.join("locked.txt");
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&locked)
+            .unwrap();
+        let out = edit_file(&locked, "old", "new", false);
+        assert!(out.is_error, "{}", out.output);
+        drop(held);
+        assert_eq!(fs::read_to_string(&locked).unwrap(), "old\n");
+        assert_eq!(names_in(&root), ["locked.txt", "readonly.txt"]);
+    }
+
+    #[test]
+    fn edit_file_replaces_exact_text_once_or_everywhere_and_says_where() {
+        let (_dir, root) = tree(&[("f.rs", b"fn a() {}\nfn b() {}\n\nfn a2() {}\n")]);
+        let f = root.join("f.rs");
+        let read = || fs::read_to_string(&f).unwrap();
+
+        let out = edit_file(&f, "fn b() {}", "fn b() { todo!() }", false);
+        assert_eq!(
+            out.output,
+            format!("edited {}: replaced 1 occurrence, at line 2", f.display())
+        );
+        assert_eq!(read(), "fn a() {}\nfn b() { todo!() }\n\nfn a2() {}\n");
+
+        let out = edit_file(&f, "fn a", "fn x", false);
+        assert!(
+            out.is_error && out.output.contains("2 times"),
+            "{}",
+            out.output
+        );
+        let out = edit_file(&f, "fn a", "fn x", true);
+        assert_eq!(
+            out.output,
+            format!(
+                "edited {}: replaced 2 occurrences, the first at line 1",
+                f.display()
+            )
+        );
+        assert_eq!(read(), "fn x() {}\nfn b() { todo!() }\n\nfn x2() {}\n");
+
+        let out = edit_file(&f, "fn  b", "fn c", false);
+        assert!(
+            out.is_error && out.output.contains("isn't in"),
+            "{}",
+            out.output
+        );
+        let out = edit_file(&f, "fn zz", "fn c", true);
+        assert!(
+            out.is_error && out.output.contains("isn't in"),
+            "{}",
+            out.output
+        );
+        assert_eq!(names_in(&root), ["f.rs"]);
+    }
+
+    #[test]
+    fn edit_file_keeps_crlf_endings_and_a_byte_order_mark() {
+        let (_dir, root) = tree(&[
+            ("crlf.txt", b"\xef\xbb\xbfone\r\ntwo\r\nthree\r\n"),
+            ("mixed.txt", b"one\r\ntwo\nthree\n"),
+        ]);
+        let crlf = root.join("crlf.txt");
+        // Written with LF, as models do; it matches and lands as CRLF.
+        let out = edit_file(&crlf, "one\ntwo\n", "one\n1.5\ntwo\n", false);
+        assert!(!out.is_error, "{}", out.output);
+        assert_eq!(
+            fs::read(&crlf).unwrap(),
+            b"\xef\xbb\xbfone\r\n1.5\r\ntwo\r\nthree\r\n"
+        );
+        // Written with CRLF works too.
+        assert!(!edit_file(&crlf, "1.5\r\n", "", false).is_error);
+        assert_eq!(
+            fs::read(&crlf).unwrap(),
+            b"\xef\xbb\xbfone\r\ntwo\r\nthree\r\n"
+        );
+
+        // Mixed endings are matched exactly as given, and the rest is left alone.
+        let mixed = root.join("mixed.txt");
+        assert!(
+            edit_file(&mixed, "one\ntwo", "x", false)
+                .output
+                .contains("isn't in")
+        );
+        assert!(!edit_file(&mixed, "two\nthree", "2\n3", false).is_error);
+        assert_eq!(fs::read(&mixed).unwrap(), b"one\r\n2\n3\n");
+    }
+
+    #[test]
+    fn edit_file_refuses_what_isnt_a_text_file() {
+        let (_dir, root) = tree(&[("b.bin", b"x\x00y"), ("latin1.txt", b"caf\xe9\n")]);
+        let out = edit_file(&root.join("b.bin"), "x", "z", false);
+        assert!(
+            out.is_error && out.output.contains("binary"),
+            "{}",
+            out.output
+        );
+        let out = edit_file(&root.join("latin1.txt"), "caf", "cafe", false);
+        assert!(
+            out.is_error && out.output.contains("isn't UTF-8"),
+            "{}",
+            out.output
+        );
+        let out = edit_file(&root, "x", "z", false);
+        assert!(
+            out.is_error && out.output.contains("is a directory"),
+            "{}",
+            out.output
+        );
+        let out = edit_file(&root.join("missing.txt"), "x", "z", false);
+        assert!(out.is_error, "{}", out.output);
+        assert_eq!(fs::read(root.join("latin1.txt")).unwrap(), b"caf\xe9\n");
     }
 
     /// A temp directory, resolved, with `files` (path, content) written under it.

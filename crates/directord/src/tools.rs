@@ -86,6 +86,17 @@ pub enum FileTool {
         pattern: Pattern,
         glob: Option<String>,
     },
+    WriteFile {
+        path: String,
+        content: String,
+    },
+    /// `old_text` is not empty and differs from `new_text` (`Tool::parse` checks).
+    EditFile {
+        path: String,
+        old_text: String,
+        new_text: String,
+        replace_all: bool,
+    },
 }
 
 /// A `search` pattern, compiled when the call is parsed. Two are equal when their source is.
@@ -104,12 +115,24 @@ impl FileTool {
         match self {
             FileTool::ListDir { path }
             | FileTool::ReadFile { path, .. }
-            | FileTool::Search { path, .. } => path,
+            | FileTool::Search { path, .. }
+            | FileTool::WriteFile { path, .. }
+            | FileTool::EditFile { path, .. } => path,
         }
     }
 
-    /// Runs the tool on `path`, which `fs_scope::resolve` allowed; `data_dir` is the daemon's,
-    /// resolved, which a tool that walks directories skips. Blocks.
+    /// Whether it changes the disk: its path then goes through `fs_scope::resolve_for_writing`,
+    /// and the turn marks it running (`sessions::set_running`), since after a crash it may or
+    /// may not have run.
+    pub fn writes(&self) -> bool {
+        match self {
+            FileTool::ListDir { .. } | FileTool::ReadFile { .. } | FileTool::Search { .. } => false,
+            FileTool::WriteFile { .. } | FileTool::EditFile { .. } => true,
+        }
+    }
+
+    /// Runs the tool on `path`, which `fs_scope` allowed; `data_dir` is the daemon's, resolved,
+    /// which a tool that walks directories skips. Blocks.
     pub fn run(&self, path: &ScopedPath, data_dir: &Path) -> Outcome {
         match self {
             FileTool::ListDir { .. } => file_tools::list_dir(path.path()),
@@ -119,6 +142,13 @@ impl FileTool {
             FileTool::Search { pattern, glob, .. } => {
                 file_tools::search(path.path(), &pattern.0, glob.as_deref(), data_dir)
             }
+            FileTool::WriteFile { content, .. } => file_tools::write_file(path.path(), content),
+            FileTool::EditFile {
+                old_text,
+                new_text,
+                replace_all,
+                ..
+            } => file_tools::edit_file(path.path(), old_text, new_text, *replace_all),
         }
     }
 }
@@ -170,6 +200,23 @@ struct SearchArguments {
 /// Longest `search` pattern, in characters.
 const MAX_PATTERN_CHARS: usize = 1_000;
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WriteFileArguments {
+    path: String,
+    content: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditFileArguments {
+    path: String,
+    old_text: String,
+    new_text: String,
+    #[serde(default)]
+    replace_all: bool,
+}
+
 /// What a session does when the model calls a tool. A new session allows every tool.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
@@ -216,7 +263,7 @@ const TOOLSETS: &[Toolset] = &[
     Toolset {
         id: "files",
         label: "Files",
-        tools: &["list_dir", "read_file", "search"],
+        tools: &["list_dir", "read_file", "search", "write_file", "edit_file"],
         needs_folder: true,
     },
 ];
@@ -356,11 +403,57 @@ pub fn specs() -> Vec<ToolSpec> {
                 "additionalProperties": false,
             }),
         },
+        ToolSpec {
+            name: "write_file",
+            description: "Create a file in the chat's folders, or replace one whole, with the given text. Missing parent directories are created. To change part of a file, use edit_file.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Absolute, or relative to the chat's first folder."
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "The file's whole new content."
+                    }
+                },
+                "required": ["path", "content"],
+                "additionalProperties": false,
+            }),
+        },
+        ToolSpec {
+            name: "edit_file",
+            description: "Replace exact text in a text file in the chat's folders. old_text must match the file exactly, whitespace and indentation included, and only once unless replace_all is set: read the file first. Line endings follow the file's.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Absolute, or relative to the chat's first folder."
+                    },
+                    "old_text": {
+                        "type": "string",
+                        "description": "The text to replace, as it is in the file. Include enough around it to match once."
+                    },
+                    "new_text": {
+                        "type": "string",
+                        "description": "The text to put in its place."
+                    },
+                    "replace_all": {
+                        "type": "boolean",
+                        "description": "Replace every occurrence instead of exactly one. Default false."
+                    }
+                },
+                "required": ["path", "old_text", "new_text"],
+                "additionalProperties": false,
+            }),
+        },
     ]
 }
 
 /// The tools that change state when they run. Every other tool only reads.
-const WRITING_TOOLS: [&str; 1] = ["create_project"];
+const WRITING_TOOLS: [&str; 3] = ["create_project", "write_file", "edit_file"];
 
 /// What a client shows about a tool, in the order the model is offered them.
 #[derive(Debug, Serialize, TS)]
@@ -546,6 +639,32 @@ impl Tool {
                     path: args.path.unwrap_or_else(|| ".".to_owned()),
                     pattern: Pattern(pattern),
                     glob: args.glob,
+                }))
+            }
+            "write_file" => {
+                let args: WriteFileArguments = serde_json::from_str(arguments).map_err(invalid)?;
+                Ok(Tool::File(FileTool::WriteFile {
+                    path: args.path,
+                    content: args.content,
+                }))
+            }
+            "edit_file" => {
+                let args: EditFileArguments = serde_json::from_str(arguments).map_err(invalid)?;
+                if args.old_text.is_empty() {
+                    return Err(
+                        "old_text is empty; to write a whole file, use write_file".to_owned()
+                    );
+                }
+                if args.old_text == args.new_text {
+                    return Err(
+                        "old_text and new_text are the same: nothing would change".to_owned()
+                    );
+                }
+                Ok(Tool::File(FileTool::EditFile {
+                    path: args.path,
+                    old_text: args.old_text,
+                    new_text: args.new_text,
+                    replace_all: args.replace_all,
                 }))
             }
             _ => Err(unknown_tool(name)),
@@ -1049,7 +1168,7 @@ mod tests {
     }
 
     #[test]
-    fn infos_follow_the_specs_and_only_create_project_writes() {
+    fn infos_follow_the_specs_and_say_which_tools_write() {
         let infos = infos();
         let names: Vec<&str> = infos.iter().map(|i| i.name.as_str()).collect();
         assert_eq!(
@@ -1061,11 +1180,16 @@ mod tests {
                 "calculate",
                 "list_dir",
                 "read_file",
-                "search"
+                "search",
+                "write_file",
+                "edit_file"
             ]
         );
         let writes: Vec<bool> = infos.iter().map(|i| i.writes).collect();
-        assert_eq!(writes, [false, true, false, false, false, false, false]);
+        assert_eq!(
+            writes,
+            [false, true, false, false, false, false, false, true, true]
+        );
         assert!(infos.iter().all(|i| !i.description.is_empty()));
         // The model sees the output's shape; descriptions don't spend tokens restating the format.
         assert!(infos.iter().all(|i| !i.description.contains("JSON")));
@@ -1110,7 +1234,10 @@ mod tests {
         };
         let all = ["projects", "usage", "calculator"];
         assert!(offered(&all, false).is_empty());
-        assert_eq!(offered(&all, true), ["list_dir", "read_file", "search"]);
+        assert_eq!(
+            offered(&all, true),
+            ["list_dir", "read_file", "search", "write_file", "edit_file"]
+        );
         assert!(offered(&["projects", "usage", "calculator", "files"], true).is_empty());
         assert!(needs_folder("files") && !needs_folder("projects"));
     }
@@ -1138,6 +1265,61 @@ mod tests {
             r#"{"path":"a","extra":1}"#,
         ] {
             assert!(Tool::parse("read_file", bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn writing_tools_are_checked_when_parsed_and_say_they_write() {
+        let write = Tool::parse("write_file", r#"{"path":"a.txt","content":"hi\n"}"#).unwrap();
+        assert_eq!(
+            write,
+            Tool::File(FileTool::WriteFile {
+                path: "a.txt".into(),
+                content: "hi\n".into()
+            })
+        );
+        let edit = Tool::parse(
+            "edit_file",
+            r#"{"path":"a.txt","old_text":"hi","new_text":"bye"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            edit,
+            Tool::File(FileTool::EditFile {
+                path: "a.txt".into(),
+                old_text: "hi".into(),
+                new_text: "bye".into(),
+                replace_all: false
+            })
+        );
+        for tool in [write, edit] {
+            let Tool::File(file) = tool else { panic!() };
+            assert!(file.writes());
+        }
+        let read = Tool::parse("read_file", r#"{"path":"a"}"#).unwrap();
+        let Tool::File(read) = read else { panic!() };
+        assert!(!read.writes());
+
+        for (name, arguments, expected) in [
+            ("write_file", r#"{"path":"a"}"#, "missing field"),
+            (
+                "edit_file",
+                r#"{"path":"a","old_text":"","new_text":"x"}"#,
+                "old_text is empty",
+            ),
+            (
+                "edit_file",
+                r#"{"path":"a","old_text":"x","new_text":"x"}"#,
+                "the same",
+            ),
+            (
+                "edit_file",
+                r#"{"path":"a","old_text":"x","new_text":"y","all":true}"#,
+                "unknown field",
+            ),
+        ] {
+            let err = Tool::parse(name, arguments).unwrap_err();
+            assert!(err.contains(expected), "{arguments}: {err}");
         }
     }
 
@@ -1235,6 +1417,8 @@ mod tests {
                 ("list_dir".to_owned(), Policy::Allow),
                 ("read_file".to_owned(), Policy::Allow),
                 ("search".to_owned(), Policy::Allow),
+                ("write_file".to_owned(), Policy::Allow),
+                ("edit_file".to_owned(), Policy::Allow),
             ])
         );
     }
@@ -1248,6 +1432,8 @@ mod tests {
                 "calculate" => r#"{"expression":"1"}"#,
                 "list_dir" | "read_file" => r#"{"path":"."}"#,
                 "search" => r#"{"pattern":"x"}"#,
+                "write_file" => r#"{"path":"a","content":""}"#,
+                "edit_file" => r#"{"path":"a","old_text":"x","new_text":"y"}"#,
                 _ => "{}",
             };
             assert!(Tool::parse(spec.name, args).is_ok(), "{}", spec.name);
