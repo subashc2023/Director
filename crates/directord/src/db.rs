@@ -267,6 +267,13 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE chat_entries ADD COLUMN duration_ms INTEGER
         CHECK (duration_ms IS NULL
                OR (kind = 'tool_result' AND duration_ms BETWEEN 0 AND 4294967295));",
+    // 15: the models an account pinned to the top of its model dropdown (`pins`). `pins` is the
+    // account's whole list as a JSON array, replaced as one; no row means no pins.
+    "CREATE TABLE model_pins (
+        user_id    INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        pins       TEXT NOT NULL CHECK (json_valid(pins) AND json_type(pins) = 'array'),
+        updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    ) STRICT;",
 ];
 
 /// The schema version this build writes: the number of migrations.
@@ -916,6 +923,54 @@ mod tests {
         assert!(set("tool_result", 4_294_967_296).is_err());
         // Only a tool result has a duration.
         assert!(set("user", 5).is_err());
+    }
+
+    #[test]
+    fn migration_15_adds_per_account_model_pins_that_follow_the_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("director.db");
+        let conn = Connection::open(&path).unwrap();
+        for sql in &MIGRATIONS[..14] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 14).unwrap();
+        conn.execute_batch(
+            "INSERT INTO users (id, email, name, password_hash) VALUES (1, 'a@x', 'A', 'x');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let db = Db::open(&path).unwrap();
+
+        assert_eq!(
+            query::<i64>(&db, "SELECT user_version FROM pragma_user_version"),
+            [SCHEMA_VERSION]
+        );
+        assert!(query::<i64>(&db, "SELECT user_id FROM model_pins").is_empty());
+        let conn = db.0.lock().unwrap();
+        let save = |user: i64, pins: &str| {
+            conn.execute(
+                "INSERT INTO model_pins (user_id, pins) VALUES (?1, ?2)",
+                rusqlite::params![user, pins],
+            )
+        };
+        assert!(save(1, "[]").is_ok());
+        // One row per account, a list and not anything else, and only for an account.
+        assert!(save(1, "[]").is_err());
+        assert!(
+            conn.execute("UPDATE model_pins SET pins = '{}'", [])
+                .is_err()
+        );
+        assert!(
+            conn.execute("UPDATE model_pins SET pins = 'nope'", [])
+                .is_err()
+        );
+        assert!(save(2, "[]").is_err());
+        conn.execute("DELETE FROM users", []).unwrap();
+        let left: i64 = conn
+            .query_row("SELECT count(*) FROM model_pins", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0);
     }
 
     #[test]

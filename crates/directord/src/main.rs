@@ -14,6 +14,7 @@ mod keys;
 mod money;
 mod openai;
 mod openrouter;
+mod pins;
 mod pricing;
 mod projects;
 mod providers;

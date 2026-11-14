@@ -25,7 +25,7 @@ pub const DEFAULT_PROVIDER: &str = "openrouter";
 /// Longest API key accepted, in characters.
 const KEY_MAX_CHARS: usize = 1_000;
 /// Longest model id accepted for a provider whose ids aren't `author/slug`, in characters.
-const MODEL_MAX_CHARS: usize = 200;
+pub(crate) const MODEL_MAX_CHARS: usize = 200;
 
 pub struct ProviderDef {
     pub id: &'static str,
