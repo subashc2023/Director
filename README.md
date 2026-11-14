@@ -186,7 +186,12 @@ the computer needs no open port, and it serves only the folders shared on it.
 
 The chat's file tools and its `shell` run on that computer.
 
-- **Asking:** the shell asks before each command unless the chat's tool settings allow it.
+- **Reviewing:** the sentinel reviews each command before it runs. Rules deny the worst outright
+  (recursive deletes of a root or home folder, formatting or writing to a raw disk, fork bombs).
+  Then a model (`google/gemini-3.8-flash` on OpenRouter, with the chat team's key) allows the
+  command, denies it (the chat shows why, with **Run anyway**), or leaves it to you. With no
+  OpenRouter key, or when a review fails, you decide. Reviews count in the chat's spend. Set the
+  shell to ask in a chat's tool settings to be asked every time.
 - **Environment:** a command gets only an allowlisted environment, so the computer's API keys don't reach it.
 - **Stopping:** Stop, its timeout or the command ending kills it with everything it started.
 

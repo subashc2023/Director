@@ -2,8 +2,8 @@
 import type { PeriodSpend } from "./PeriodSpend";
 
 /**
- * What a team paid for: the model calls of chats while they were in it, by when the calls were
- * made, in UTC.
+ * What a team paid for: the model calls of chats while they were in it, the sentinel's reviews
+ * of their tool calls included, by when the calls were made, in UTC.
  */
 export type TeamSpend = { 
 /**

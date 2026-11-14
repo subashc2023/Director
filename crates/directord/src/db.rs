@@ -449,6 +449,40 @@ const MIGRATIONS: &[&str] = &[
         SELECT s.team_id FROM chat_sessions s WHERE s.id = chat_entries.session_id)
     WHERE kind = 'assistant';
     CREATE INDEX chat_entries_by_team ON chat_entries(team_id);",
+    // 23: the sentinel's reviews of tool calls (`sentinel`), one row each. `stage` is what decided
+    // it: a `rule`, the cheap `screen` model, the reasoning `review` model, `unreviewed` (no review
+    // could be made, so the user decides), or an `allowance` (the user's Run anyway on an earlier
+    // denial). Its model calls count in the spend of its chat and of the team that paid
+    // (`team_id`), like an assistant entry's. `arguments` is the call's, for matching an
+    // allowance; `allowed_at` is set by Run anyway on a denial, and `used_by` names the call that
+    // then ran on it. A tool result points at the review its call had (`review_id`).
+    "CREATE TABLE tool_reviews (
+        id             INTEGER PRIMARY KEY,
+        session_id     INTEGER NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE,
+        call_id        TEXT NOT NULL,
+        tool_name      TEXT NOT NULL,
+        arguments      TEXT NOT NULL,
+        team_id        INTEGER REFERENCES teams(id) ON DELETE SET NULL,
+        stage          TEXT NOT NULL
+            CHECK (stage IN ('rule', 'screen', 'review', 'unreviewed', 'allowance')),
+        verdict        TEXT NOT NULL CHECK (verdict IN ('allow', 'deny', 'ask_user')),
+        risk           TEXT CHECK (risk IN ('low', 'medium', 'high', 'critical')),
+        summary        TEXT,
+        reason         TEXT NOT NULL,
+        screen_p       REAL CHECK (screen_p BETWEEN 0 AND 1),
+        model          TEXT,
+        cost_nanos     INTEGER NOT NULL DEFAULT 0 CHECK (cost_nanos >= 0),
+        model_calls    INTEGER NOT NULL DEFAULT 0 CHECK (model_calls >= 0),
+        unpriced_calls INTEGER NOT NULL DEFAULT 0
+            CHECK (unpriced_calls BETWEEN 0 AND model_calls),
+        ms             INTEGER NOT NULL CHECK (ms >= 0),
+        allowed_at     TEXT,
+        used_by        TEXT,
+        created_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    ) STRICT;
+    CREATE INDEX tool_reviews_by_call ON tool_reviews(session_id, call_id);
+    CREATE INDEX tool_reviews_by_team ON tool_reviews(team_id);
+    ALTER TABLE chat_entries ADD COLUMN review_id INTEGER REFERENCES tool_reviews(id);",
 ];
 
 /// The schema version this build writes: the number of migrations.

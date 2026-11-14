@@ -466,9 +466,39 @@ Each leaves `pnpm check` green; the structural step is separate.
 6. **Daemon:** `shell` (policy ask by default): scrubbed environment, timeout, tree kill on Stop
    and timeout, the concurrency cap. **Done**, on machines (see `organizations-and-machines.md`,
    step 6): the cap is per machine, and the command ending kills what it started as well.
-7. **Daemon:** `sentinel.rs`: rules, the stage-2 and stage-3 clients (in `openrouter.rs`, the one
-   module for OpenRouter), `tool_reviews` (migration 19), the flow, the circuit breaker. `shell`
-   then defaults to allow, under review.
+7. **Done. Daemon:** `sentinel.rs`: rules, the stage-2 and stage-3 clients, `tool_reviews`, the
+   flow, the circuit breaker; `shell` defaults to allow (`tools::DEFAULT_POLICY`), under review.
+   A chat that never set the shell's policy now has its shell calls reviewed instead of asked
+   about. What differs from the text above:
+   - `tool_reviews` is migration 23: 19 to 22 went to machines, tenancy and organizations. It
+     also adds `chat_entries.review_id`, the review a tool result points at.
+   - The clients live in `sentinel.rs` over `chat_completions::structured` (no streaming, a
+     strict `json_schema`, `provider.require_parameters`, effort low), not in `openrouter.rs`:
+     they are chat completions, and that module sends them.
+   - **The cheap stage isn't in the flow yet.** Both candidates are built (`screen_with_jev`, on
+     OpenRouter's Decisions API, and `screen_with_safeguard`) for the eval to choose between;
+     until step 9 every call the rules pass goes to the reviewer. So `Rule::Escalate` changes
+     nothing yet: it marks what will skip the cheap stage.
+   - **Run anyway** is `POST /api/sessions/:id/run-anyway {call_id}`: on the reviewer's denial of
+     a call on the branch on screen, it marks the denial allowed, stores a user message asking
+     the model to make the call again, and starts that turn. The next call with the same tool and
+     the same arguments (as JSON values) runs once, as an `allowance` review. A rule's denial has
+     nothing to approve, and a denial can be run anyway once.
+   - A review that fails after it was sent counts as one unpriced call. Reviews count in the
+     chat's spend and in the spend of the team that paid, not in the context view's list of
+     calls.
+   - A user's Allow after the reviewer left a call to them runs it without another review; its
+     result keeps that review.
+   - A review can take seconds. A call stopped meanwhile is never sent to its machine (a remote
+     one could start it before the Cancel arrived); the review still counts in the spend.
+   - **Not built: reviews of writes to protected names.** They still ask, without a summary.
+   - Tests: the rules table, the judgment parser, and the flow against the fake endpoint (allow
+     and what the reviewer is sent; deny, Run anyway once; the rules and the breaker; a failed
+     and a critical review left to the user; a stop during a review; spend). The shell test's
+     second call is now allowed by a review, and its wait has a timeout: before, a call left
+     waiting hung the test run. 15 mutants of the flow (critical allowed, ask run, the breaker,
+     the rules off, Run anyway on a rule or twice, a reused allowance, unlinked results, spend),
+     all caught.
 8. **Web:** verdicts on tool rows, the denial with Run anyway, the summary in the approval prompt.
 9. **The eval** (paid, your go), the thresholds, then the docs: README, ARCHITECTURE (the
    decisions above, including the changed Stop rule) and this plan.
@@ -489,7 +519,7 @@ Each leaves `pnpm check` green; the structural step is separate.
   but isn't can still pass.
 - **Rollback:**
   - Migration 17 drops the `workspaces` table and `workspace_id` after copying what they held;
-    migration 18 adds `running_call_id`; the sentinel's reviews take migration 19. An older
+    migration 18 adds `running_call_id`; the sentinel's reviews took migration 23. An older
     build refuses a newer database, as with every migration. Copy `director.db` and its `-wal`
     file before the first start.
   - Each toolset can be hidden per chat, and a chat without folders has none of these tools.

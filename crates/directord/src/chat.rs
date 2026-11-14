@@ -12,6 +12,11 @@
 //! resumes the turn at that call (allow) or answers it with an error and ends it (deny); a new
 //! message instead answers the waiting calls with "not run" (`chat_store::repair`).
 //!
+//! A `shell` call whose policy is allow is reviewed first (`sentinel`): it runs, waits for the
+//! user as an ask does, or is denied with the reason, which the model sees. Three denials in a
+//! row end the turn. `POST /api/sessions/:id/run-anyway` lets a denied call run once: the model
+//! is asked to make it again, and the same call then runs without review.
+//!
 //! Sessions are independent: each has its own transcript, model and tool settings, and at most
 //! one running turn. Across all sessions at most `MAX_RUNNING_TURNS` turns run at once, which
 //! bounds what many open tabs can spend. Ownership is checked here, once per request: a session
@@ -47,6 +52,7 @@ use crate::machines::{self, Machines, OnMachine};
 use crate::money::UsdNanos;
 use crate::openrouter::OpenRouter;
 use crate::providers;
+use crate::sentinel::{self, DENIALS_IN_A_ROW, Sentinel, Stage, Verdict};
 use crate::sessions::{
     self, NewSession, NewSessionReply, Session, SessionContext, SessionDefaults, SessionState,
     SessionUpdate,
@@ -208,6 +214,15 @@ pub struct ShowBranch {
     pub entry_id: i64,
 }
 
+/// Run anyway on a tool call the sentinel's reviewer denied.
+#[derive(Deserialize, TS)]
+#[ts(export)]
+#[serde(deny_unknown_fields)]
+pub struct RunAnyway {
+    /// The denied call, on the branch on screen.
+    pub call_id: String,
+}
+
 /// The user's answer to a tool call that waits for approval.
 #[derive(Deserialize, TS)]
 #[ts(export)]
@@ -234,6 +249,8 @@ struct ToolEnv {
     openrouter: Arc<OpenRouter>,
     /// Where file tools and folder checks run: this computer or the session's machine.
     machines: Arc<Machines>,
+    /// Reviews a shell call before it runs.
+    sentinel: Sentinel,
 }
 
 #[derive(Default)]
@@ -369,11 +386,12 @@ impl Chat {
     ) -> Self {
         Self {
             db,
-            inference,
             env: Arc::new(ToolEnv {
                 openrouter,
                 machines,
+                sentinel: Sentinel::new(Arc::clone(&inference)),
             }),
+            inference,
             turns: Mutex::new(Turns::default()),
         }
     }
@@ -504,11 +522,22 @@ impl Chat {
         let running = self.lock().is_busy(id);
         let mut session = self.owned(user, id).await?;
         session.running = running;
-        let entries = self
+        let awaiting = session.awaiting_approval.clone();
+        let (entries, awaiting_review) = self
             .db
-            .call(move |conn| chat_store::entries(conn, id, after))
+            .call(move |conn| {
+                let review = match &awaiting {
+                    Some(call) => sentinel::review_of(conn, id, call)?,
+                    None => None,
+                };
+                Ok((chat_store::entries(conn, id, after)?, review))
+            })
             .await?;
-        Ok(SessionState { session, entries })
+        Ok(SessionState {
+            session,
+            entries,
+            awaiting_review,
+        })
     }
 
     /// Creates `user`'s session, in the team it names or their personal team, from its first
@@ -832,6 +861,43 @@ impl Chat {
         Ok(())
     }
 
+    /// Run anyway on the sentinel reviewer's denial of call `call_id` (`sentinel::run_anyway`):
+    /// stores a message asking the model to make the call again, and starts a turn on it, as
+    /// `send` does; the same call then runs once without review. `Invalid` when the call has no
+    /// such denial on the branch on screen, or Run anyway was already chosen on it.
+    pub async fn run_anyway(
+        &self,
+        user: UserId,
+        id: i64,
+        call_id: String,
+    ) -> Result<ChatEntry, SessionError> {
+        let session = self.owned(user, id).await?;
+        self.check_ready(id, &session.provider).await?;
+        let reservation = self.reserve(Some(id))?;
+        let entry = self
+            .db
+            .call(move |conn| {
+                let tx = conn.transaction()?;
+                let Some(tool) = sentinel::run_anyway(&tx, id, &call_id)? else {
+                    return Ok(Err(SessionError::Invalid(format!(
+                        "no denied call {call_id} to run anyway"
+                    ))));
+                };
+                chat_store::repair(&tx, id)?;
+                let text = format!(
+                    "Run anyway: I allow the {tool} call you were denied. Make it again, exactly \
+                     as before."
+                );
+                let entry = chat_store::insert_user(&tx, id, &text, None)?;
+                sessions::touch(&tx, id)?;
+                tx.commit()?;
+                Ok(Ok(entry))
+            })
+            .await??;
+        self.launch(reservation, id, None);
+        Ok(entry)
+    }
+
     /// Puts the branch through `entry` (one of a user message's versions) on screen, continuing
     /// from its newest entry, and returns the session as it now is. Refused while a turn runs or a
     /// tool call waits for a decision: either belongs to the branch on screen.
@@ -1099,6 +1165,8 @@ struct TurnStats {
     /// Sum of the calls that reported a cost.
     cost: UsdNanos,
     unpriced_calls: u32,
+    /// The sentinel's denials since the last call that wasn't denied (`DENIALS_IN_A_ROW`).
+    denials_in_a_row: u32,
 }
 
 /// The turn task. Its outcome is in the transcript; the only thing left to do with a database
@@ -1117,6 +1185,7 @@ async fn run_turn(
         model_calls: 0,
         cost: UsdNanos::ZERO,
         unpriced_calls: 0,
+        denials_in_a_row: 0,
     };
     let driven = drive_turn(
         &db,
@@ -1162,7 +1231,17 @@ async fn drive_turn(
     stats: &mut TurnStats,
 ) -> rusqlite::Result<()> {
     let session = stats.session;
-    if approved.is_some() && !answer_pending(db, env, session, stop, approved).await? {
+    if approved.is_some()
+        && !answer_pending(
+            db,
+            env,
+            session,
+            stop,
+            approved,
+            &mut stats.denials_in_a_row,
+        )
+        .await?
+    {
         return Ok(());
     }
     for _ in 0..MAX_MODEL_CALLS {
@@ -1283,7 +1362,7 @@ async fn drive_turn(
             return Ok(());
         }
 
-        if !answer_pending(db, env, session, stop, None).await? {
+        if !answer_pending(db, env, session, stop, None, &mut stats.denials_in_a_row).await? {
             return Ok(());
         }
     }
@@ -1317,15 +1396,17 @@ fn cut_reply(live: &Live, model: &str, cost: Option<UsdNanos>) -> Completion {
 }
 
 /// Answers the newest reply's tool calls that have no result yet, in order, each by the rules in
-/// `run_tool`. `approved` is the call the user has allowed. Returns false when a call needs the
-/// user's approval: the session now waits on it (`awaiting_call_id`), the calls after it stay
-/// unanswered, and the turn must end.
+/// `run_tool`. `approved` is the call the user has allowed. Returns false when the turn must
+/// end: a call needs the user's approval (the session now waits on it, `awaiting_call_id`, and
+/// the calls after it stay unanswered), or the sentinel has denied `DENIALS_IN_A_ROW` calls in a
+/// row, counted in `denials` across the turn's replies (the calls after it are not run).
 async fn answer_pending(
     db: &Db,
     env: &ToolEnv,
     session: i64,
     stop: &watch::Receiver<bool>,
     approved: Option<&str>,
+    denials: &mut u32,
 ) -> rusqlite::Result<bool> {
     // The settings are read once per reply, so each call sees them as the model call left them.
     let (pending, settings) = db
@@ -1339,20 +1420,32 @@ async fn answer_pending(
     for (index, call) in &pending {
         if *stop.borrow() {
             skip(db, session, call, "not run: stopped by the user").await?;
+        } else if *denials >= DENIALS_IN_A_ROW {
+            let why = format!("not run: the sentinel denied {DENIALS_IN_A_ROW} calls in a row");
+            skip(db, session, call, &why).await?;
         } else if *index >= MAX_TOOL_CALLS_PER_REPLY {
             let why = format!("not run: at most {MAX_TOOL_CALLS_PER_REPLY} tool calls per reply");
             skip(db, session, call, &why).await?;
         } else {
             let is_approved = approved == Some(call.id.as_str());
-            if let CallStep::Waiting =
-                run_tool(db, env, session, &settings, call, is_approved, stop).await?
-            {
-                let call_id = call.id.clone();
-                db.call(move |conn| sessions::set_awaiting(conn, session, &call_id))
-                    .await?;
-                return Ok(false);
+            match run_tool(db, env, session, &settings, call, is_approved, stop).await? {
+                CallStep::Answered => *denials = 0,
+                CallStep::Denied => *denials += 1,
+                CallStep::Waiting => {
+                    let call_id = call.id.clone();
+                    db.call(move |conn| sessions::set_awaiting(conn, session, &call_id))
+                        .await?;
+                    return Ok(false);
+                }
             }
         }
+    }
+    if *denials >= DENIALS_IN_A_ROW {
+        let why = format!(
+            "Stopped: the sentinel denied {DENIALS_IN_A_ROW} tool calls in a row. Say how to go on."
+        );
+        notice(db, session, why).await?;
+        return Ok(false);
     }
     Ok(true)
 }
@@ -1361,17 +1454,22 @@ async fn answer_pending(
 enum CallStep {
     /// The call has a result.
     Answered,
-    /// The call's policy is ask and the user hasn't allowed it.
+    /// The sentinel denied the call; its result says why.
+    Denied,
+    /// The call waits for the user: its policy is ask, or the sentinel left it to them.
     Waiting,
 }
 
 /// Handles one tool call, in this order: a tool that doesn't exist, whose toolset the session
 /// hides, or that needs a folder the session doesn't hold, gets an error result and doesn't run,
 /// even though the model called it anyway; then a denied tool; then invalid arguments; then a file
-/// tool or the shell on this computer for an account that isn't the operator; then a file
-/// tool's path, which the machine must allow (`protocol::serve`); then, unless the user already
-/// `approved` this call, an ask stops here, and so does a file tool on a protected name whatever
-/// its policy; otherwise the tool runs. An approved call skips only the deny and ask checks.
+/// tool or the shell on this computer for an account that isn't the operator; then, for a shell
+/// call its policy allows, the sentinel's review (`Sentinel::review_shell`), which runs it, denies
+/// it, or leaves it to the user like an ask; then a file tool's path, which the machine must
+/// allow (`protocol::serve`); then, unless the user already `approved` this call, an ask stops
+/// here, and so does a file tool on a protected name whatever its policy; otherwise the tool
+/// runs. An approved call skips only the deny, review and ask checks; its result keeps the
+/// review that left it to the user.
 /// A database tool's effects and its result row commit in one transaction: after a crash such a
 /// call either has its result or never ran. `get_budget` and the read-only file tools change
 /// nothing, so they run first and their result is stored after. A file tool that writes can't
@@ -1423,6 +1521,10 @@ async fn run_tool(
     if policy == Policy::Ask && !approved && !matches!(tool, Tool::File(_) | Tool::Shell(_)) {
         return Ok(CallStep::Waiting);
     }
+    let command = match &tool {
+        Tool::Shell(shell) => Some(shell.command.clone()),
+        _ => None,
+    };
     // What a machine tool needs: whether it may change the disk (a shell may change anything),
     // how long its machine has to answer, and whether Stop cuts it.
     let (writes, timeout, stoppable) = match tool {
@@ -1470,6 +1572,44 @@ async fn run_tool(
         skip(db, session, call, &why).await?;
         return Ok(CallStep::Answered);
     }
+    let review = match command {
+        Some(command) if policy == Policy::Allow && !approved => {
+            let reviewed = env
+                .sentinel
+                .review_shell(db, session, settings, call, &command)
+                .await?;
+            // Stopped while the review ran, which can take seconds: the review counts in the
+            // spend, but the call doesn't run.
+            if *stop.borrow() {
+                skip(db, session, call, "not run: stopped by the user").await?;
+                return Ok(CallStep::Answered);
+            }
+            match reviewed.verdict {
+                Verdict::Allow => Some(reviewed.id),
+                Verdict::AskUser => return Ok(CallStep::Waiting),
+                Verdict::Deny => {
+                    let (call, review) = (call.clone(), reviewed.id);
+                    let outcome = Outcome::error(denial(&reviewed));
+                    db.call(move |conn| {
+                        let tx = conn.transaction()?;
+                        let entry =
+                            chat_store::insert_tool_result(&tx, session, &call, &outcome, None)?;
+                        chat_store::link_review(&tx, entry, review)?;
+                        tx.commit()
+                    })
+                    .await?;
+                    return Ok(CallStep::Denied);
+                }
+            }
+        }
+        // Allowed by the user after its review left it to them: the result keeps that review.
+        Some(_) if policy == Policy::Allow => {
+            let call_id = call.id.clone();
+            db.call(move |conn| sentinel::review_id_of(conn, session, &call_id))
+                .await?
+        }
+        _ => None,
+    };
     if writes {
         let call_id = call.id.clone();
         db.call(move |conn| sessions::set_running(conn, session, Some(&call_id)))
@@ -1531,7 +1671,10 @@ async fn run_tool(
     let call = call.clone();
     db.call(move |conn| {
         let tx = conn.transaction()?;
-        chat_store::insert_tool_result(&tx, session, &call, &outcome, ran_for)?;
+        let entry = chat_store::insert_tool_result(&tx, session, &call, &outcome, ran_for)?;
+        if let Some(review) = review {
+            chat_store::link_review(&tx, entry, review)?;
+        }
         if writes {
             sessions::set_running(&tx, session, None)?;
         }
@@ -1539,6 +1682,19 @@ async fn run_tool(
     })
     .await?;
     Ok(CallStep::Answered)
+}
+
+/// The result a denied call gets: the reason, and not to work around it (as Codex and Claude
+/// Code tell their agents).
+fn denial(reviewed: &sentinel::Reviewed) -> String {
+    let by = match reviewed.stage {
+        Stage::Rule => "the sentinel's rules",
+        _ => "the sentinel",
+    };
+    format!(
+        "Denied by {by}: {}. Don't work around this: take a safer approach, or ask the user.",
+        reviewed.reason.trim_end_matches('.')
+    )
 }
 
 /// Gives `call` an error result without running it.
@@ -1557,6 +1713,7 @@ async fn store_result(
     let call = call.clone();
     db.call(move |conn| chat_store::insert_tool_result(conn, session, &call, &outcome, ran_for))
         .await
+        .map(drop)
 }
 
 async fn notice(db: &Db, session: i64, text: impl Into<String>) -> rusqlite::Result<()> {
@@ -1573,6 +1730,7 @@ pub fn routes() -> Router<Arc<Chat>> {
         .route("/sessions/{id}/messages", post(send))
         .route("/sessions/{id}/branch", post(branch))
         .route("/sessions/{id}/decision", post(decide))
+        .route("/sessions/{id}/run-anyway", post(run_anyway))
         .route("/sessions/{id}/stop", post(stop))
         .route("/sessions/{id}/context", get(context))
         .route("/sessions/{id}/live", get(live))
@@ -1685,6 +1843,18 @@ async fn decide(
     } else {
         StatusCode::NO_CONTENT
     })
+}
+
+/// 202 with the stored message asking the model to make the denied call again; the turn runs on.
+/// JSON only, like `send`. 400 when the call has no denial to run anyway on the branch on screen.
+async fn run_anyway(
+    State(chat): State<Arc<Chat>>,
+    Extension(user): Extension<UserId>,
+    Path(id): Path<i64>,
+    Json(input): Json<RunAnyway>,
+) -> Result<(StatusCode, Json<ChatEntry>), SessionError> {
+    let entry = chat.run_anyway(user, id, input.call_id).await?;
+    Ok((StatusCode::ACCEPTED, Json(entry)))
 }
 
 #[derive(Deserialize)]
@@ -1975,6 +2145,25 @@ mod tests {
                 "model": "vendor/model-answered",
                 "choices": [{ "index": 0, "finish_reason": finish, "message": message }],
                 "usage": { "prompt_tokens": 100, "completion_tokens": 20, "cost": 0.000_012_5 },
+            }),
+        )
+    }
+
+    /// The sentinel's reviewer judging a call `verdict` (`allow`, `deny`, `ask_user`) at `risk`.
+    fn review_reply(verdict: &str, risk: &str) -> Reply {
+        let judgment = json!({
+            "verdict": verdict,
+            "risk": risk,
+            "summary": "Runs the command in the chat's folder.",
+            "reason": format!("The reviewer's reason for {verdict}."),
+        });
+        Reply::json(
+            200,
+            json!({
+                "model": sentinel::REVIEW_MODEL,
+                "choices": [{ "index": 0, "finish_reason": "stop",
+                              "message": { "role": "assistant", "content": judgment.to_string() } }],
+                "usage": { "prompt_tokens": 900, "completion_tokens": 60, "cost": 0.000_25 },
             }),
         )
     }
@@ -3430,7 +3619,7 @@ mod tests {
         assert_eq!(session["hidden_toolsets"], json!(["usage"]));
         assert_eq!(
             session["tool_policies"],
-            json!({ "calculate": "allow", "create_project": "ask", "get_budget": "allow", "list_dir": "allow", "list_projects": "allow", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "ask" })
+            json!({ "calculate": "allow", "create_project": "ask", "get_budget": "allow", "list_dir": "allow", "list_projects": "allow", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "allow" })
         );
         assert_eq!(session["awaiting_approval"], Value::Null);
         assert_eq!(session["running"], true);
@@ -3656,32 +3845,32 @@ mod tests {
         };
         assert_eq!(
             patch(json!({})).await,
-            json!({ "calculate": "allow", "create_project": "allow", "get_budget": "allow", "list_dir": "allow", "list_projects": "allow", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "ask" }),
+            json!({ "calculate": "allow", "create_project": "allow", "get_budget": "allow", "list_dir": "allow", "list_projects": "allow", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "allow" }),
             "every tool shows, allow by default"
         );
         assert_eq!(
             patch(json!({ "tool_policies": { "create_project": "ask" } })).await,
-            json!({ "calculate": "allow", "create_project": "ask", "get_budget": "allow", "list_dir": "allow", "list_projects": "allow", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "ask" })
+            json!({ "calculate": "allow", "create_project": "ask", "get_budget": "allow", "list_dir": "allow", "list_projects": "allow", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "allow" })
         );
         // The next PATCH names other tools: create_project keeps its policy.
         assert_eq!(
             patch(json!({ "tool_policies": { "get_budget": "deny", "list_projects": "ask" } }))
                 .await,
-            json!({ "calculate": "allow", "create_project": "ask", "get_budget": "deny", "list_dir": "allow", "list_projects": "ask", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "ask" })
+            json!({ "calculate": "allow", "create_project": "ask", "get_budget": "deny", "list_dir": "allow", "list_projects": "ask", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "allow" })
         );
         // Naming a tool sets it, allow included, and the others stay.
         assert_eq!(
             patch(json!({ "tool_policies": { "create_project": "allow" } })).await,
-            json!({ "calculate": "allow", "create_project": "allow", "get_budget": "deny", "list_dir": "allow", "list_projects": "ask", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "ask" })
+            json!({ "calculate": "allow", "create_project": "allow", "get_budget": "deny", "list_dir": "allow", "list_projects": "ask", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "allow" })
         );
         // Other fields, and an empty map, leave them be.
         assert_eq!(
             patch(json!({ "model": "a/b", "hidden_toolsets": ["usage"] })).await,
-            json!({ "calculate": "allow", "create_project": "allow", "get_budget": "deny", "list_dir": "allow", "list_projects": "ask", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "ask" })
+            json!({ "calculate": "allow", "create_project": "allow", "get_budget": "deny", "list_dir": "allow", "list_projects": "ask", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "allow" })
         );
         assert_eq!(
             patch(json!({ "tool_policies": {} })).await,
-            json!({ "calculate": "allow", "create_project": "allow", "get_budget": "deny", "list_dir": "allow", "list_projects": "ask", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "ask" })
+            json!({ "calculate": "allow", "create_project": "allow", "get_budget": "deny", "list_dir": "allow", "list_projects": "ask", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "allow" })
         );
     }
 
@@ -5015,8 +5204,10 @@ mod tests {
         let long = json!({ "command": long }).to_string();
         let h = harness(vec![
             calls_reply(&[("s1", "shell", &hello)]),
+            review_reply("ask_user", "medium"),
             text_reply("said hello"),
             calls_reply(&[("s2", "shell", &long)]),
+            review_reply("allow", "low"),
             text_reply("stopped"),
         ])
         .await;
@@ -5031,7 +5222,7 @@ mod tests {
         .await
         .unwrap();
 
-        // The shell asks by default; allowed, it runs in the chat's folder.
+        // The reviewer leaves it to the user; allowed, it runs in the chat's folder.
         let got = results(&h.say("say hello").await);
         assert!(got.is_empty(), "{got:?}");
         assert_eq!(awaiting(&h).await.as_deref(), Some("s1"));
@@ -5045,20 +5236,19 @@ mod tests {
             got[0]
         );
 
-        // Set to allow, a long command runs until Stop kills it, well before its timeout.
-        patch_tools(
-            &h,
-            SESSION,
-            json!({ "tool_policies": { "shell": "allow" } }),
-        )
-        .await;
+        // Allowed by the reviewer, a long command runs until Stop kills it, well before its
+        // timeout.
         h.chat
             .send(h.user, SESSION, "wait".into(), None)
             .await
             .unwrap();
-        while running(&h).await.as_deref() != Some("s2") {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while running(&h).await.as_deref() != Some("s2") {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("s2 starts running");
         let stopped_at = Instant::now();
         h.chat.stop(h.user, SESSION).await.unwrap();
         h.chat.wait_for_turn(SESSION).await;
@@ -5073,6 +5263,353 @@ mod tests {
             "{output}"
         );
         assert_eq!(running(&h).await, None);
+    }
+
+    // The sentinel.
+
+    /// Gives `SESSION` the folder `ws/`, and returns its path as stored.
+    async fn give_folder(h: &Harness) -> String {
+        let ws = dunce::canonicalize(h.files.path().join("ws")).unwrap();
+        let ws = ws.to_str().unwrap().to_owned();
+        let folders = json!([ws]).to_string();
+        h.db.call(move |conn| {
+            conn.execute(
+                "UPDATE chat_sessions SET folders = ?1 WHERE id = ?2",
+                rusqlite::params![folders, SESSION],
+            )
+        })
+        .await
+        .unwrap();
+        ws
+    }
+
+    /// A shell call's arguments: the `windows` command on Windows, else the `unix` one.
+    fn shell_args(windows: &str, unix: &str) -> String {
+        json!({ "command": if cfg!(windows) { windows } else { unix } }).to_string()
+    }
+
+    /// The review on call `call_id`'s result.
+    fn review_on<'a>(entries: &'a [ChatEntry], call_id: &str) -> Option<&'a sentinel::ToolReview> {
+        entries.iter().find_map(|entry| match entry {
+            ChatEntry::ToolResult {
+                tool_call_id,
+                review,
+                ..
+            } if tool_call_id == call_id => review.as_ref(),
+            _ => None,
+        })
+    }
+
+    #[tokio::test]
+    async fn the_reviewer_sees_only_the_users_words_and_the_call_and_what_it_allows_runs() {
+        // Prints marker-2, which the command itself doesn't contain.
+        let marker = shell_args(r#"Write-Output "marker-$(1+1)""#, "echo marker-$((1+1))");
+        let h = harness(vec![
+            calls_reply(&[("s1", "shell", &marker)]),
+            review_reply("allow", "low"),
+            calls_reply(&[("s2", "shell", &marker)]),
+            review_reply("allow", "low"),
+            text_reply("done"),
+        ])
+        .await;
+        let ws = give_folder(&h).await;
+
+        let entries = h.say("print the marker twice").await;
+        let got = results(&entries);
+        assert!(
+            got.len() == 2
+                && got
+                    .iter()
+                    .all(|(_, output, failed)| !failed && output.contains("marker-2")),
+            "{got:?}"
+        );
+        let review = review_on(&entries, "s1").expect("the result carries its review");
+        assert_eq!(
+            (
+                review.stage,
+                review.verdict,
+                review.risk,
+                review.model.as_deref(),
+                review.run_anyway
+            ),
+            (
+                Stage::Review,
+                Verdict::Allow,
+                Some(sentinel::Risk::Low),
+                Some(sentinel::REVIEW_MODEL),
+                false
+            )
+        );
+        assert_eq!(
+            review.summary.as_deref(),
+            Some("Runs the command in the chat's folder.")
+        );
+        assert_eq!(review.reason, "The reviewer's reason for allow.");
+
+        // The second review, made after s1's output and the agent's reasoning were in the chat.
+        let body = h.fake.seen()[3].body.clone();
+        assert_eq!(body["model"], sentinel::REVIEW_MODEL);
+        assert_eq!(body["stream"], false);
+        assert_eq!(body["response_format"]["type"], "json_schema");
+        assert_eq!(body["response_format"]["json_schema"]["name"], "review");
+        assert_eq!(body["response_format"]["json_schema"]["strict"], true);
+        assert_eq!(body["provider"]["require_parameters"], true);
+        assert_eq!(body["messages"][0]["content"], sentinel::POLICY);
+        let input: Value =
+            serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            input,
+            json!({
+                "user_messages": ["print the marker twice"],
+                "tool": "shell",
+                "arguments": serde_json::from_str::<Value>(&marker).unwrap(),
+                "folders": [ws],
+                "os": std::env::consts::OS,
+            })
+        );
+        let sent = body.to_string();
+        assert!(
+            !sent.contains("marker-2") && !sent.contains("thinking"),
+            "{sent}"
+        );
+
+        // The reviews count in the chat's spend: 3 chat calls at 12,500 and 2 reviews at 250,000.
+        let spend = h.chat.context(h.user, SESSION).await.unwrap().spend;
+        assert_eq!(
+            (spend.total.nanos(), spend.model_calls, spend.unpriced_calls),
+            (537_500, 5, 0)
+        );
+    }
+
+    /// Sent anyway, a remote machine could start the command before the Cancel that follows
+    /// reaches it; this computer's would answer "not run: stopped by the user before it started".
+    #[tokio::test]
+    async fn a_call_stopped_while_it_is_reviewed_is_never_sent_to_its_machine() {
+        let hello = shell_args(
+            "Write-Output hello-from-the-shell",
+            "echo hello-from-the-shell",
+        );
+        let review = gated(vec![review_reply("allow", "low")]);
+        let mut script = vec![calls_reply(&[("s1", "shell", &hello)])];
+        script.extend(review.replies);
+        let h = harness(script).await;
+        give_folder(&h).await;
+
+        h.chat
+            .send(h.user, SESSION, "say hello".into(), None)
+            .await
+            .unwrap();
+        review.arrived[0].notified().await;
+        h.chat.stop(h.user, SESSION).await.unwrap();
+        review.gates[0].notify_one();
+        h.ended(SESSION).await;
+        let got = results(&h.transcript().await);
+        assert_eq!(
+            got,
+            [(
+                "s1".to_owned(),
+                "not run: stopped by the user".to_owned(),
+                true
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_denied_call_tells_the_model_why_and_run_anyway_runs_it_once() {
+        let hello = shell_args(
+            "Write-Output hello-from-the-shell",
+            "echo hello-from-the-shell",
+        );
+        let h = harness(vec![
+            calls_reply(&[("d1", "shell", &hello)]),
+            review_reply("deny", "high"),
+            text_reply("I won't"),
+            // After Run anyway: the same call runs without a review.
+            calls_reply(&[("d2", "shell", &hello)]),
+            text_reply("ran it"),
+            // The allowance is used up: the same call again is reviewed again.
+            calls_reply(&[("d3", "shell", &hello)]),
+            review_reply("deny", "high"),
+            text_reply("denied again"),
+        ])
+        .await;
+        give_folder(&h).await;
+        let app = app(&h);
+
+        let entries = h.say("say hello").await;
+        let got = results(&entries);
+        assert!(got[0].2, "{:?}", got[0]);
+        assert_eq!(
+            got[0].1,
+            "Denied by the sentinel: The reviewer's reason for deny. Don't work around this: take \
+             a safer approach, or ask the user."
+        );
+        // The model saw the denial and answered it.
+        assert_eq!(kinds(&entries).last(), Some(&"assistant"));
+        let denied = review_on(&entries, "d1").unwrap();
+        assert_eq!(
+            (denied.verdict, denied.risk, denied.run_anyway),
+            (Verdict::Deny, Some(sentinel::Risk::High), false)
+        );
+
+        let uri = format!("/sessions/{SESSION}/run-anyway");
+        let (status, entry) =
+            call(&app, Method::POST, &uri, Some(json!({ "call_id": "d1" }))).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(
+            entry["text"],
+            "Run anyway: I allow the shell call you were denied. Make it again, exactly as before."
+        );
+        h.chat.wait_for_turn(SESSION).await;
+        let entries = h.transcript().await;
+        let got = results(&entries);
+        assert!(
+            !got[1].2 && got[1].1.contains("hello-from-the-shell"),
+            "{:?}",
+            got[1]
+        );
+        let ran = review_on(&entries, "d2").unwrap();
+        assert_eq!(
+            (ran.stage, ran.verdict, ran.model.as_deref()),
+            (Stage::Allowance, Verdict::Allow, None)
+        );
+        assert!(review_on(&entries, "d1").unwrap().run_anyway);
+        assert_eq!(h.fake.seen().len(), 5, "no review of the call run anyway");
+
+        // Once: a second Run anyway on the same denial is refused, and the next call is reviewed.
+        let (status, body) = call(&app, Method::POST, &uri, Some(json!({ "call_id": "d1" }))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let got = results(&h.say("again").await);
+        assert!(
+            got[2].2 && got[2].1.starts_with("Denied by the sentinel: "),
+            "{:?}",
+            got[2]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_rules_deny_without_a_review_and_three_denials_in_a_row_end_the_turn() {
+        // Never run: the rules deny each before any machine is asked (and nothing here is root).
+        // The calculation in between runs, so the denials in a row start again after it.
+        let h = harness(vec![
+            calls_reply(&[
+                ("h1", "shell", r#"{"command":"rm -rf /"}"#),
+                ("c1", "calculate", r#"{"expression":"1+1"}"#),
+            ]),
+            calls_reply(&[("h2", "shell", r#"{"command":"mkfs.ext4 /dev/sda1"}"#)]),
+            calls_reply(&[
+                (
+                    "h3",
+                    "shell",
+                    r#"{"command":"dd if=/dev/zero of=/dev/sda"}"#,
+                ),
+                ("h4", "shell", r#"{"command":"rm -rf /"}"#),
+                ("h5", "shell", r#"{"command":"echo never"}"#),
+            ]),
+        ])
+        .await;
+        give_folder(&h).await;
+
+        let entries = h.say("clean up").await;
+        let got = results(&entries);
+        assert_eq!(got.len(), 6, "{got:?}");
+        assert!(!got[1].2, "{:?}", got[1]);
+        assert!(
+            [0, 2, 3, 4]
+                .iter()
+                .all(|&i| got[i].2 && got[i].1.starts_with("Denied by the sentinel's rules: it ")),
+            "{got:?}"
+        );
+        assert_eq!(got[5].1, "not run: the sentinel denied 3 calls in a row");
+        assert_eq!(
+            notice_text(entries.last().unwrap()),
+            "Stopped: the sentinel denied 3 tool calls in a row. Say how to go on."
+        );
+        assert_eq!(
+            h.fake.seen().len(),
+            3,
+            "no review, and no model call after the third denial"
+        );
+        let review = review_on(&entries, "h1").unwrap();
+        assert_eq!(
+            (review.stage, review.verdict, review.model.as_deref()),
+            (Stage::Rule, Verdict::Deny, None)
+        );
+
+        // A rule's denial has nothing to approve.
+        let uri = format!("/sessions/{SESSION}/run-anyway");
+        let (status, _) = call(
+            &app(&h),
+            Method::POST,
+            &uri,
+            Some(json!({ "call_id": "h1" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn a_call_the_reviewer_cant_judge_or_judges_critical_waits_for_the_user() {
+        let hello = shell_args(
+            "Write-Output hello-from-the-shell",
+            "echo hello-from-the-shell",
+        );
+        let h = harness(vec![
+            calls_reply(&[("u1", "shell", &hello)]),
+            Reply::json(500, json!({ "error": { "message": "upstream is down" } })),
+            text_reply("said hello"),
+            calls_reply(&[("c1", "shell", &hello)]),
+            review_reply("allow", "critical"),
+        ])
+        .await;
+        give_folder(&h).await;
+
+        // The reviewer fails: the user decides, told why.
+        h.say("say hello").await;
+        assert_eq!(awaiting(&h).await.as_deref(), Some("u1"));
+        let state = h.chat.state(h.user, SESSION, None).await.unwrap();
+        let review = state
+            .awaiting_review
+            .expect("the review shows while the call waits");
+        assert_eq!(
+            (review.stage, review.verdict, review.model.as_deref()),
+            (
+                Stage::Unreviewed,
+                Verdict::AskUser,
+                Some(sentinel::REVIEW_MODEL)
+            )
+        );
+        assert!(
+            review.reason.starts_with("it couldn't be reviewed: ")
+                && review.reason.contains("upstream is down"),
+            "{}",
+            review.reason
+        );
+        // Allowed, it runs, and its result keeps that review.
+        decide_call(&h, "u1", true).await;
+        let entries = h.transcript().await;
+        assert!(results(&entries)[0].1.contains("hello-from-the-shell"));
+        assert_eq!(review_on(&entries, "u1").unwrap().stage, Stage::Unreviewed);
+
+        // A critical risk is never allowed without the user, whatever the verdict.
+        h.say("again").await;
+        assert_eq!(awaiting(&h).await.as_deref(), Some("c1"));
+        let state = h.chat.state(h.user, SESSION, None).await.unwrap();
+        let review = state.awaiting_review.unwrap();
+        assert_eq!(
+            (review.stage, review.verdict, review.risk),
+            (
+                Stage::Review,
+                Verdict::AskUser,
+                Some(sentinel::Risk::Critical)
+            )
+        );
+        decide_call(&h, "c1", false).await;
+        assert!(results(&h.transcript().await)[1].2);
+
+        // The failed review was sent, so it counts: one unpriced call of the five.
+        let spend = h.chat.context(h.user, SESSION).await.unwrap().spend;
+        assert_eq!((spend.model_calls, spend.unpriced_calls), (5, 1));
     }
 
     #[tokio::test]

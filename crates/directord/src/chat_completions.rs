@@ -555,6 +555,56 @@ pub async fn list_models(http: &Client, endpoint: &Endpoint<'_>) -> Result<Vec<S
     Ok(list.data.into_iter().map(|entry| entry.id).collect())
 }
 
+/// A one-off question to a model on OpenRouter whose answer must be JSON of one shape: a
+/// system prompt, one user message, and the shape.
+pub struct Structured<'a> {
+    pub model: &'a str,
+    pub system: &'a str,
+    pub user: &'a str,
+    /// `response_format.json_schema`: `{"name", "strict", "schema"}`.
+    pub schema: &'a Value,
+    pub effort: Effort,
+    pub max_output_tokens: u32,
+    /// The whole call, from connecting to the last byte.
+    pub timeout: Duration,
+}
+
+/// Asks `question` at `endpoint` (OpenRouter) without streaming, and returns the reply, whose
+/// text is the JSON answer for the caller to parse, and its cost. OpenRouter is told to route
+/// only to providers that take every parameter, so the shape is enforced, not merely requested.
+/// One attempt, like `complete`.
+pub async fn structured(
+    http: &Client,
+    endpoint: &Endpoint<'_>,
+    question: &Structured<'_>,
+) -> Result<Completion, ChatError> {
+    let body = json!({
+        "model": question.model,
+        "messages": [
+            Message::System(question.system.to_owned()).to_json(Dialect::OpenRouter),
+            Message::User(question.user.to_owned()).to_json(Dialect::OpenRouter),
+        ],
+        "stream": false,
+        "max_completion_tokens": question.max_output_tokens,
+        "reasoning": { "effort": question.effort },
+        "response_format": { "type": "json_schema", "json_schema": question.schema },
+        "provider": { "require_parameters": true },
+    });
+    let request = http
+        .post(endpoint.url("chat/completions"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(body.to_string());
+    let (status, bytes) = send(endpoint.bearer(request)?, question.timeout).await?;
+    if !(200..300).contains(&status) {
+        return Err(error_for_status(
+            status,
+            error_message(&bytes),
+            endpoint.slot(),
+        ));
+    }
+    parse_completion(&bytes, question.model, Dialect::OpenRouter, endpoint.slot())
+}
+
 /// Sends `request`, which must finish within `timeout`; its status and body, read up to
 /// `MAX_BODY_BYTES`.
 pub(crate) async fn send(
@@ -761,19 +811,33 @@ struct WireCostDetails {
 }
 
 impl WireUsage {
-    /// What the call cost in total. On a BYOK call `cost` is only OpenRouter's fee and the
-    /// provider bills the user's own key `upstream_inference_cost` on top, so a BYOK call without
-    /// that figure is unpriced rather than understated. Negative or out-of-range figures are
-    /// unusable, so also `None`.
     fn total_cost(&self) -> Option<UsdNanos> {
-        let usd = |value: f64| UsdNanos::from_usd(value).ok().filter(|v| v.nanos() >= 0);
-        let charged = usd(self.cost?)?;
-        if self.is_byok != Some(true) {
-            return Some(charged);
-        }
-        let upstream = usd(self.cost_details.as_ref()?.upstream_inference_cost?)?;
-        charged.checked_add(upstream)
+        openrouter_cost(
+            self.cost,
+            self.is_byok,
+            self.cost_details
+                .as_ref()
+                .and_then(|details| details.upstream_inference_cost),
+        )
     }
+}
+
+/// What an OpenRouter call cost in total, from its `usage`: `cost`, `is_byok` and
+/// `cost_details.upstream_inference_cost`. On a BYOK call `cost` is only OpenRouter's fee and the
+/// provider bills the user's own key `upstream_inference_cost` on top, so a BYOK call without
+/// that figure is unpriced rather than understated. Negative or out-of-range figures are
+/// unusable, so also `None`.
+pub(crate) fn openrouter_cost(
+    cost: Option<f64>,
+    is_byok: Option<bool>,
+    upstream: Option<f64>,
+) -> Option<UsdNanos> {
+    let usd = |value: f64| UsdNanos::from_usd(value).ok().filter(|v| v.nanos() >= 0);
+    let charged = usd(cost?)?;
+    if is_byok != Some(true) {
+        return Some(charged);
+    }
+    charged.checked_add(usd(upstream?)?)
 }
 
 fn parse_completion(

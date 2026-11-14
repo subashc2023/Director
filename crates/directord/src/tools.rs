@@ -122,23 +122,17 @@ const TOOLSETS: &[Toolset] = &[
     },
 ];
 
-/// A tool's policy until a session sets another: allow, except `shell`, which asks until the
-/// sentinel reviews its commands (plans/workspaces-and-tools.md, step 7).
-pub fn default_policy(tool: &str) -> Policy {
-    if tool == "shell" {
-        Policy::Ask
-    } else {
-        Policy::Allow
-    }
-}
+/// Every tool's policy until a session sets another. `shell` is allowed too: the sentinel
+/// reviews each of its calls first (`sentinel`), and leaves any it can't review to the user.
+pub const DEFAULT_POLICY: Policy = Policy::Allow;
 
 /// A session's tool settings as stored: toolsets hidden from the model, and the policy of each
-/// tool that isn't its default.
+/// tool that isn't `DEFAULT_POLICY`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ToolSettings {
     /// Known toolset ids, sorted, unique.
     pub hidden_toolsets: Vec<String>,
-    /// Only tools whose policy isn't their `default_policy`; a tool that isn't here has that.
+    /// Only tools whose policy isn't `DEFAULT_POLICY`; a tool that isn't here has that.
     pub tool_policies: BTreeMap<String, Policy>,
 }
 
@@ -151,10 +145,10 @@ impl ToolSettings {
         self.tool_policies
             .get(tool)
             .copied()
-            .unwrap_or_else(|| default_policy(tool))
+            .unwrap_or(DEFAULT_POLICY)
     }
 
-    /// The policy of every known tool, unset ones as their default.
+    /// The policy of every known tool, unset ones as `DEFAULT_POLICY`.
     pub fn all_policies(&self) -> BTreeMap<String, Policy> {
         specs()
             .iter()
@@ -1136,8 +1130,8 @@ mod tests {
         };
         assert_eq!(settings.policy("get_budget"), Policy::Deny);
         assert_eq!(settings.policy("list_projects"), Policy::Allow);
-        // The shell asks until a session says otherwise; set to allow, it allows.
-        assert_eq!(settings.policy("shell"), Policy::Ask);
+        // The shell is allowed like every other tool: the sentinel reviews its calls.
+        assert_eq!(settings.policy("shell"), Policy::Allow);
         assert_eq!(
             settings.all_policies(),
             BTreeMap::from([
@@ -1150,14 +1144,9 @@ mod tests {
                 ("search".to_owned(), Policy::Allow),
                 ("write_file".to_owned(), Policy::Allow),
                 ("edit_file".to_owned(), Policy::Allow),
-                ("shell".to_owned(), Policy::Ask),
+                ("shell".to_owned(), Policy::Allow),
             ])
         );
-        let allowed = ToolSettings {
-            hidden_toolsets: vec![],
-            tool_policies: BTreeMap::from([("shell".to_owned(), Policy::Allow)]),
-        };
-        assert_eq!(allowed.policy("shell"), Policy::Allow);
     }
 
     #[test]

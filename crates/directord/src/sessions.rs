@@ -18,6 +18,7 @@ use crate::chat_completions::{CallOptions, Effort};
 use crate::chat_store::{self, ChatEntry, HISTORY_CHAR_BUDGET};
 use crate::machines::OnMachine;
 use crate::money::UsdNanos;
+use crate::sentinel::ToolReview;
 use crate::teams::{self, Team};
 use crate::tools::{self, Policy, ToolSettings};
 
@@ -75,6 +76,9 @@ pub struct SessionState {
     pub session: Session,
     /// Entries after the requested id, oldest first (see `GET /api/sessions/:id`).
     pub entries: Vec<ChatEntry>,
+    /// The sentinel's review of the call in `awaiting_approval`, when its review is what left it
+    /// to the user.
+    pub awaiting_review: Option<ToolReview>,
 }
 
 #[derive(Deserialize, TS)]
@@ -242,7 +246,9 @@ pub struct CallTokens {
 #[derive(Debug, PartialEq, Serialize, TS)]
 #[ts(export)]
 pub struct SessionSpend {
-    /// Sum of the calls that reported a cost, BYOK charges included.
+    /// Sum of the calls that reported a cost, BYOK charges included. The sentinel's reviews of
+    /// the chat's tool calls count here and in the two call counts; the token counts are the
+    /// chat's own calls'.
     pub total: UsdNanos,
     pub model_calls: u32,
     pub unpriced_calls: u32,
@@ -340,27 +346,22 @@ fn list_json(items: &[String]) -> String {
     serde_json::to_string(items).expect("strings always serialize")
 }
 
-/// The policies as stored: only the ones that aren't their tool's default.
+/// The policies as stored: only the ones that aren't `tools::DEFAULT_POLICY`.
 fn policies_json(policies: &BTreeMap<String, Policy>) -> String {
     let set: BTreeMap<&String, Policy> = policies
         .iter()
-        .filter(|(name, policy)| **policy != tools::default_policy(name))
+        .filter(|(_, policy)| **policy != tools::DEFAULT_POLICY)
         .map(|(name, policy)| (name, *policy))
         .collect();
     serde_json::to_string(&set).expect("strings always serialize")
 }
 
-/// `policies` as a JSON merge patch (RFC 7396) for the stored object: a tool's default removes
-/// its entry.
+/// `policies` as a JSON merge patch (RFC 7396) for the stored object: `tools::DEFAULT_POLICY`
+/// removes a tool's entry.
 fn policies_patch(policies: &BTreeMap<String, Policy>) -> String {
     let patch: BTreeMap<&String, Option<Policy>> = policies
         .iter()
-        .map(|(name, policy)| {
-            (
-                name,
-                (*policy != tools::default_policy(name)).then_some(*policy),
-            )
-        })
+        .map(|(name, policy)| (name, (*policy != tools::DEFAULT_POLICY).then_some(*policy)))
         .collect();
     serde_json::to_string(&patch).expect("strings always serialize")
 }
@@ -722,14 +723,23 @@ fn last_call(conn: &Connection, id: i64) -> rusqlite::Result<Option<CallTokens>>
     .optional()
 }
 
-/// What the session's model calls reported. Each assistant entry is one call.
+/// What the session's model calls reported: each assistant entry is one call, and each review
+/// (`tool_reviews`) its own count of them.
 fn spend(conn: &Connection, id: i64) -> rusqlite::Result<SessionSpend> {
     let (total, calls, unpriced, prompt, completion, cached): (i64, i64, i64, i64, i64, i64) = conn
         .query_row(
-            "SELECT COALESCE(SUM(cost_nanos), 0), COUNT(*), COALESCE(SUM(cost_nanos IS NULL), 0),
-                    COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0),
-                    COALESCE(SUM(cached_tokens), 0)
-             FROM chat_entries WHERE session_id = ?1 AND kind = 'assistant'",
+            "SELECT c.total + r.total, c.calls + r.calls, c.unpriced + r.unpriced,
+                    c.prompt, c.completion, c.cached
+             FROM (SELECT COALESCE(SUM(cost_nanos), 0) AS total, COUNT(*) AS calls,
+                          COALESCE(SUM(cost_nanos IS NULL), 0) AS unpriced,
+                          COALESCE(SUM(prompt_tokens), 0) AS prompt,
+                          COALESCE(SUM(completion_tokens), 0) AS completion,
+                          COALESCE(SUM(cached_tokens), 0) AS cached
+                   FROM chat_entries WHERE session_id = ?1 AND kind = 'assistant') c,
+                  (SELECT COALESCE(SUM(cost_nanos), 0) AS total,
+                          COALESCE(SUM(model_calls), 0) AS calls,
+                          COALESCE(SUM(unpriced_calls), 0) AS unpriced
+                   FROM tool_reviews WHERE session_id = ?1) r",
             [id],
             |row| {
                 Ok((
@@ -840,7 +850,7 @@ pub mod tests {
                     ("search", Policy::Allow),
                     ("write_file", Policy::Allow),
                     ("edit_file", Policy::Allow),
-                    ("shell", Policy::Ask),
+                    ("shell", Policy::Allow),
                 ])
             );
 
@@ -885,16 +895,6 @@ pub mod tests {
             };
             update(conn, ann, session.id, &model)?;
             assert_eq!(settings(conn, session.id)?.tools.tool_policies.len(), 2);
-            // The shell asks by default, so allowing it is what's stored, and asking again
-            // removes the entry.
-            let allow = policies(&[("shell", Policy::Allow)]);
-            let allowed = update(conn, ann, session.id, &merge(&allow))?.unwrap();
-            assert_eq!(allowed.tool_policies["shell"], Policy::Allow);
-            assert!(stored(conn)?.contains(r#""shell":"allow""#));
-            let ask = policies(&[("shell", Policy::Ask)]);
-            let asked = update(conn, ann, session.id, &merge(&ask))?.unwrap();
-            assert_eq!(asked.tool_policies["shell"], Policy::Ask);
-            assert!(!stored(conn)?.contains("shell"));
             Ok(())
         })
         .await

@@ -20,6 +20,7 @@ use ts_rs::TS;
 use crate::chat_completions::{Completion, Message, Native, ToolCall};
 use crate::money::UsdNanos;
 use crate::providers::{self, Dialect, Wire};
+use crate::sentinel::{self, ToolReview, review_json};
 
 /// Most entries one `GET /api/chat` returns.
 pub const PAGE_LIMIT: usize = 500;
@@ -74,6 +75,8 @@ pub enum ChatEntry {
         /// `None` when it didn't run (skipped, denied, unknown, not approved, interrupted) or the
         /// result is older than this field.
         duration_ms: Option<u32>,
+        /// The sentinel's review of the call, when it had one.
+        review: Option<ToolReview>,
         created_at: String,
     },
     /// Written by the daemon, never shown to the model: errors, stops, limits, interruptions.
@@ -86,14 +89,19 @@ pub enum ChatEntry {
 
 /// The columns `entry_from_row` reads, from `chat_entries` unaliased. `reasoning_details` is
 /// deliberately absent: the UI doesn't need it. `versions` is a user entry's siblings of its kind,
-/// as a JSON array.
-const ENTRY_COLUMNS: &str = "id, kind, text, thinking, tool_calls, tool_call_id, tool_name, \
+/// as a JSON array; `review` a tool result's review, as `sentinel::review_json!` reads it.
+const ENTRY_COLUMNS: &str = concat!(
+    "id, kind, text, thinking, tool_calls, tool_call_id, tool_name, \
     is_error, duration_ms, model, cost_nanos, prompt_tokens, completion_tokens, created_at, \
     CASE WHEN kind = 'user' THEN (
         SELECT json_group_array(v.id ORDER BY v.id) FROM chat_entries v
         WHERE v.session_id = chat_entries.session_id AND v.kind = 'user'
           AND v.parent_id IS chat_entries.parent_id
-    ) END AS versions";
+    ) END AS versions, \
+    (SELECT ",
+    review_json!(),
+    " FROM tool_reviews r WHERE r.id = chat_entries.review_id) AS review"
+);
 
 /// The session's transcript, as a CTE named `path` over `?1` (the session id): the ids from its
 /// head back to its first entry. An entry's id is always above its parent's, so ordering by id
@@ -147,6 +155,7 @@ fn entry_from_row(row: &Row) -> rusqlite::Result<ChatEntry> {
             output: row.get("text")?,
             is_error: row.get("is_error")?,
             duration_ms: row.get("duration_ms")?,
+            review: sentinel::parse_review(row.get("review")?)?,
             created_at,
         }),
         "notice" => Ok(ChatEntry::Notice {
@@ -295,15 +304,16 @@ pub fn tool_names(tool_calls_json: &str) -> rusqlite::Result<Vec<String>> {
         .collect())
 }
 
-/// Stores `call`'s result. `ran_for`: how long the tool ran; `None` when it didn't. It is kept in
-/// whole milliseconds, and anything past a `u32`'s (49 days) as that.
+/// Stores `call`'s result and returns its entry's id. `ran_for`: how long the tool ran; `None`
+/// when it didn't. It is kept in whole milliseconds, and anything past a `u32`'s (49 days) as
+/// that.
 pub fn insert_tool_result(
     conn: &Connection,
     session: i64,
     call: &ToolCall,
     outcome: &Outcome,
     ran_for: Option<Duration>,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<i64> {
     let duration_ms = ran_for.map(|ran_for| u32::try_from(ran_for.as_millis()).unwrap_or(u32::MAX));
     conn.execute(
         &format!(
@@ -320,6 +330,15 @@ pub fn insert_tool_result(
             outcome.is_error,
             duration_ms
         ],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// Points tool result `entry` at `review`, the sentinel's review of its call.
+pub fn link_review(conn: &Connection, entry: i64, review: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE chat_entries SET review_id = ?2 WHERE id = ?1 AND kind = 'tool_result'",
+        params![entry, review],
     )?;
     Ok(())
 }

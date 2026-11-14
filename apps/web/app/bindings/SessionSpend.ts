@@ -3,7 +3,9 @@ import type { UsdNanos } from "./UsdNanos";
 
 export type SessionSpend = { 
 /**
- * Sum of the calls that reported a cost, BYOK charges included.
+ * Sum of the calls that reported a cost, BYOK charges included. The sentinel's reviews of
+ * the chat's tool calls count here and in the two call counts; the token counts are the
+ * chat's own calls'.
  */
 total: UsdNanos, model_calls: number, unpriced_calls: number, 
 /**

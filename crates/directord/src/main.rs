@@ -22,6 +22,8 @@ mod projects;
 mod providers;
 mod relay;
 mod secret;
+mod sentinel;
+mod sentinel_eval;
 mod sessions;
 mod sse;
 mod teams;
@@ -50,9 +52,24 @@ const DEFAULT_WEB_DIR: &str = "apps/web/build/client";
 /// The model the Director thinks with unless `DIRECTOR_MODEL` names another.
 const DEFAULT_MODEL: &str = "anthropic/claude-haiku-5.5";
 
+/// The daemon takes no arguments; `sentinel-eval` is the one command, a paid measurement run by
+/// hand (`sentinel_eval`).
 #[tokio::main]
 async fn main() -> ExitCode {
-    match run().await {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let result = match args.split_first() {
+        None => run().await,
+        Some((command, rest)) if command == "sentinel-eval" => {
+            match load_dotenv(Path::new(DOTENV_PATH)) {
+                Ok(()) => sentinel_eval::run(rest).await,
+                Err(err) => Err(err),
+            }
+        }
+        Some(_) => {
+            Err("takes no arguments, or `sentinel-eval <cases.jsonl> [<results.jsonl>]`".into())
+        }
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("directord: {err}");

@@ -3055,8 +3055,8 @@ mod tests {
         let (_, user, bob) = sign_up_invited(&app, "bob@example.com", &token).await;
         let bob_id = user["id"].as_i64().unwrap();
         // Bob's chat in Everyone made calls now, just before midnight, and long ago, one of them
-        // unpriced; then it moved to Backend, which paid for one more. A user message costs
-        // nothing.
+        // unpriced; then it moved to Backend, which paid for one more and for two sentinel
+        // reviews, one of which failed unpriced. A user message costs nothing.
         db.call(move |conn| {
             let session: i64 = conn.query_row(
                 "INSERT INTO chat_sessions (user_id, team_id, title, model)
@@ -3082,6 +3082,15 @@ mod tests {
                          VALUES (?1, 'assistant', 'a/b', '[]', ?2, ?3, {at})"
                     ),
                     rusqlite::params![session, cost, team],
+                )?;
+            }
+            for (cost, unpriced) in [(10_000, 0), (0, 1)] {
+                conn.execute(
+                    "INSERT INTO tool_reviews (session_id, call_id, tool_name, arguments, team_id,
+                                               stage, verdict, reason, cost_nanos, model_calls,
+                                               unpriced_calls, ms)
+                     VALUES (?1, 'c', 'shell', '{}', ?2, 'review', 'allow', 'r', ?3, 1, ?4, 5)",
+                    rusqlite::params![session, backend, cost, unpriced],
                 )?;
             }
             conn.execute(
@@ -3113,7 +3122,14 @@ mod tests {
             (&json!(4), &json!(1))
         );
         let (_, reply) = as_account(&app, &ada, Method::GET, &spend(backend), None).await;
-        assert_eq!(reply["spend"]["all_time"], 1000);
+        assert_eq!(
+            (
+                &reply["spend"]["all_time"],
+                &reply["model_calls"],
+                &reply["unpriced_calls"]
+            ),
+            (&json!(11_000), &json!(3), &json!(1))
+        );
         // A member doesn't see it, and an account outside the org can't tell the team exists;
         // everyone sees their personal team's.
         let (status, _) = as_account(&app, &bob, Method::GET, &spend(everyone), None).await;

@@ -254,8 +254,16 @@ dependency plus a string type in the UI.
 - **Stop cuts the model call in flight.** It drops the request, which closes the connection, the
   provider's cue to stop generating. What had streamed is stored as the reply: its text and
   thinking, never tool calls or native content. The cost is unknown, so the spend counts the call
-  as unpriced. A tool call in progress runs to its end, and shutdown stops turns the same way
+  as unpriced. A tool call in progress runs to its end, except a shell command, which Stop kills
+  with everything it started. Shutdown stops turns the same way
   (`plans/stop-cancels-the-call.md`).
+- **A shell call is reviewed before it runs** (`sentinel.rs`). Hardline rules deny the worst
+  outright. Otherwise a reviewer model on OpenRouter, shown only the user's messages, the call,
+  the chat's folders and the OS (never tool output or the agent's text), allows it, denies it
+  (the model gets the reason; the user can Run anyway, once), or leaves it to the user. No key, a
+  failed review and a critical risk all leave it to the user, and three denials in a row end the
+  turn. Each review is a row (`tool_reviews`) counted in the spend
+  (`plans/workspaces-and-tools.md`).
 - **Hard limits:**
   - 10 model calls and 16 tool calls per reply;
   - per call, the session's reply length (8,192 output tokens unless it sets one) and 120 s per

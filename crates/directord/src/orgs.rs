@@ -195,8 +195,8 @@ pub struct InviteToken {
     pub token: String,
 }
 
-/// What a team paid for: the model calls of chats while they were in it, by when the calls were
-/// made, in UTC.
+/// What a team paid for: the model calls of chats while they were in it, the sentinel's reviews
+/// of their tool calls included, by when the calls were made, in UTC.
 #[derive(Debug, Serialize, TS)]
 #[ts(export)]
 pub struct TeamSpend {
@@ -925,8 +925,9 @@ const TODAY: &str = "date('now')";
 const THIS_WEEK: &str = "date('now', '-6 days', 'weekday 1')";
 const THIS_MONTH: &str = "date('now', 'start of month')";
 
-/// What team `team` paid for: its assistant entries (`chat_entries.team_id`), summed by when the
-/// calls were made, in UTC as the stored timestamps are.
+/// What team `team` paid for: its assistant entries (`chat_entries.team_id`) and the sentinel's
+/// reviews (`tool_reviews.team_id`, each its own count of calls), summed by when the calls were
+/// made, in UTC as the stored timestamps are.
 fn spend_of(conn: &Connection, team: i64) -> rusqlite::Result<TeamSpend> {
     let (today, week, month, ever, calls, unpriced): (i64, i64, i64, i64, i64, i64) = conn
         .query_row(
@@ -936,9 +937,13 @@ fn spend_of(conn: &Connection, team: i64) -> rusqlite::Result<TeamSpend> {
                      COALESCE(SUM(CASE WHEN created_at >= {THIS_WEEK} THEN cost_nanos END), 0),
                      COALESCE(SUM(CASE WHEN created_at >= {THIS_MONTH} THEN cost_nanos END), 0),
                      COALESCE(SUM(cost_nanos), 0),
-                     count(*),
-                     COALESCE(SUM(cost_nanos IS NULL), 0)
-                 FROM chat_entries WHERE team_id = ?1 AND kind = 'assistant'"
+                     COALESCE(SUM(calls), 0),
+                     COALESCE(SUM(unpriced), 0)
+                 FROM (SELECT created_at, cost_nanos, 1 AS calls, cost_nanos IS NULL AS unpriced
+                       FROM chat_entries WHERE team_id = ?1 AND kind = 'assistant'
+                       UNION ALL
+                       SELECT created_at, cost_nanos, model_calls, unpriced_calls
+                       FROM tool_reviews WHERE team_id = ?1)"
             ),
             [team],
             |row| {
