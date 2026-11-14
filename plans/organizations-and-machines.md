@@ -1,0 +1,399 @@
+# Organizations, teams, and your machines
+
+Status: **approved 2026-11-13** with the pick for every open question below. Progress is kept
+under "Steps".
+
+## Goal
+
+In your words (2026-11-13):
+
+1. "Make this a full multi-tenant website type thing. So new users sign in, and they can create
+   an organization, and/or get invited to an organization. If they are in an organization, they
+   can create a team(?) and each team has keys scoped to it."
+2. "A user with 4 or 5 computers will install some sort of daemon on each machine, and it will
+   allow the server (which can be on a VPS, or managed by me for a price) to choose directories
+   in each of the clients and agents created in chats in a folder to be able to send shell
+   commands and whatnot to that folder."
+3. "The sentinel though, should be on the server itself, along with the chat history and stuff
+   [...] The clients are browsers, or PWAs or tailscale phone website or phone app or whatever,
+   but they all connect to this server, and they can create a chat on any folder on any of their
+   machines, and start working."
+
+So three roles, where today one process does everything:
+
+| | Runs | Holds |
+|---|---|---|
+| **Server** (`directord`, today's daemon) | On a VPS, a managed host, or your own computer | Accounts, orgs, teams, team keys, chats, model calls, the sentinel |
+| **Machine daemon** (new, `director-machine`) | On each computer whose folders you work in | Nothing but its join token and which folders it shares; it runs file and shell tools when the server asks |
+| **Clients** | Browsers, the PWA, phones (over Tailscale or the public URL), the desktop app | Nothing; the web UI as today |
+
+Model API keys never reach a machine: the server makes every model call. Tool calls go the
+other way: the server sends them to the chat's machine, which runs them and sends back the
+result.
+
+**Not in this plan:** billing for a managed offering, email delivery, SSO/OAuth sign-in, chats
+shared within a team, and an OS sandbox for the shell. Each is noted under "Later".
+
+## Assumptions
+
+- A machine belongs to one account, and only that account's chats can use it. Org admins can't
+  use their members' machines.
+- A chat belongs to its account and is private to it, as today. It runs in one team (whose keys
+  pay for it) and on at most one machine.
+- One server process with SQLite, as today. That holds a few thousand accounts and machines on
+  one VPS; Postgres and several servers are a later plan if ever needed.
+- The server keeps refusing to serve plain HTTP beyond loopback. On the internet it sits behind a
+  TLS proxy (Caddy, as the old VPS deployment did) or `tailscale serve`, and is told its public
+  URL.
+- Projects (the left-sidebar page and the Director's project tools) belong to a team, like keys.
+  Today they belong to nobody, which is fine with one account and wrong with two.
+
+## Open questions (my pick first)
+
+1. **Accounts outside any org.** *Pick:* every account gets a personal org at sign-up, with one
+   team, so "keys belong to a team" holds everywhere and a person working alone never sees the
+   word "org". Creating an org makes a second one; an invite adds you to someone else's.
+   GitHub's personal accounts work this way. *Else:* an account outside every org can only chat
+   with free models (Ollama) until it creates or joins one.
+2. **Who owns keys.** *Pick:* a team, as you said; org admins add and remove them, and members
+   of the team use them without ever seeing them. A key for the whole org goes on a team
+   everyone is in (each org starts with one, "Everyone"). The earlier tenancy proposal
+   (`providers-and-tool-policy.md`) had org keys granted to teams instead; that is the same
+   thing with one more table, and nothing needs it yet.
+3. **How a machine reaches the server.** *Pick:* HTTPS long-polling: the machine asks the server
+   for work and the request waits up to 25 seconds for some; results go back in a POST. No new
+   dependency (`reqwest` and `axum` are already built), it passes any proxy or firewall that
+   allows HTTPS, and GitHub's self-hosted runners use the same model (50-second polls). The web
+   app's `/live` already works this way. *Else:* a WebSocket the machine keeps open, which
+   needs axum's `ws` feature and `tokio-tungstenite` on the machine (versions and evidence would
+   come back for approval). It would matter for streaming a shell's output live, which long
+   polling can also do by posting chunks.
+4. **What a machine shares.** *Pick:* the machine daemon serves only folders under the roots its
+   owner shares on that machine (`director-machine share C:\dev`); at join it shares the home
+   folder. A chat's folders are checked against them on the machine, so a compromised or
+   mistaken server can't reach the rest of the disk. *Else:* the server may pick any folder the
+   machine's OS user can read, as `GET /api/folders` does today on the server's own disk.
+5. **Machines per chat.** *Pick:* one: a chat's folders are all on one machine, and the shell
+   runs there. *Else:* folders from several machines in one chat, with every tool call naming
+   its machine; more power, more ways for a model to get it wrong.
+6. **Order.** *Pick:* machines first, then orgs and teams, then the hosting settings. Machines
+   are the newer, riskier piece, they let the shell (the folders plan's next step) be built
+   once in the right place, and they are useful to you alone across your own computers. *Else:*
+   orgs and teams first.
+7. **Invites.** *Pick:* an invite is a link you copy and send yourself. Email delivery needs a
+   provider (SMTP or an API such as Postmark), which is its own decision with its own costs.
+8. **"This computer".** *Pick:* a server on loopback with no public URL (your setup today) keeps
+   running tools on its own disk for its first account, as a built-in machine named "This
+   computer", so nothing changes for you until you install the daemon elsewhere. A server with a
+   public URL never offers its own disk to anyone.
+9. **Names.** *Pick:* "Machines" in the UI and API, and the program `director-machine`. You
+   called the browsers and phones "clients", so "client" stays theirs.
+
+## What others do
+
+From a search on 2026-11-13; *(third-party)* marks claims from articles, not the vendor's docs.
+
+| | Where tools run | How it connects | Joining |
+|---|---|---|---|
+| **Claude Code Remote Control** | On your machine; phone and browser are windows onto it | The local process registers with Anthropic's API over outbound HTTPS and waits; the cloud relays messages *(third-party)* | Run `claude remote-control`, get a URL and QR code |
+| **GitHub self-hosted runners** | On your machine | Outbound HTTPS long poll, 50 s, then a new poll; no inbound ports | `config.sh --url … --token …` with a registration token |
+| **Coder workspaces** | In the workspace | The workspace needs no inbound ports; its only outbound connection is to the control plane, over a Tailnet (DERP relay or direct) | An agent token per workspace |
+| **Hermes Agent** | Local, Docker, SSH, Singularity, Modal or Daytona "terminal backends" | SSH keeps a ControlMaster connection to the remote host, so the server needs inbound SSH access to it | SSH host, user and port in config |
+| **Pi 1.0** | Where Pi runs; no remote backend (isolation is left to Docker or a VM) | n/a | n/a |
+
+The pick follows Remote Control, runners and Coder: the machine dials out, so it needs no open
+port, no SSH server and no VPN, and the server never needs credentials for the machine. Hermes's
+SSH backend is the alternative we don't take: the server would hold SSH keys to every machine.
+
+## Decisions
+
+### The machine daemon
+
+A new workspace crate, `crates/director-machine`: a library and a small binary.
+
+- **The library** holds what touches a machine's disk, moved out of `directord` unchanged:
+  `fs_scope`, `file_tools`, the folder checks and listing from `folders.rs`, and (later) the
+  shell. One function serves a request: `serve(op, &Shared) -> Reply`. The server calls it in
+  process for "This computer"; the binary calls it for requests from the server. Same code, same
+  tests.
+- **The binary** joins a server once, then polls for work:
+  - `director-machine join https://director.example.com <code>`: the code comes from the web
+    app's Machines page, is single-use and expires after 10 minutes (the runner's registration
+    token). The server answers with the machine's id and a 256-bit token, stored in
+    `%APPDATA%\Director\machine.json` (Windows) or `~/.config/director/machine.json`, readable
+    only by the user.
+  - `director-machine share <folder>` / `unshare` / `status`.
+  - `director-machine run`: the poll loop. At first you start it yourself or from a startup
+    item; installing it as a service (Task Scheduler, launchd, systemd user unit) is step 4's
+    last part. The desktop app could later run the loop itself, so installing the app is
+    installing the daemon.
+- **It holds no secrets of the server's**, and its own environment never reaches tools (the
+  shell's scrubbed environment, as planned).
+
+### The protocol
+
+JSON over HTTPS. The machine authenticates every request with `Authorization: Bearer <token>`;
+the server keeps only the token's SHA-256, as it does for logins.
+
+```rust
+// director-machine::protocol, shared by both sides. Each side parses what the other sends.
+pub struct Request { pub id: u64, pub op: Op }
+
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Op {
+    /// The folder menu: a folder's subfolders (`FolderListing`); none: the home folder.
+    ListFolder { path: Option<String> },
+    /// Before a chat's folders are saved: each resolved, or why not (today's `folders::check`,
+    /// plus "is under a shared root").
+    CheckFolders { folders: Vec<String> },
+    /// A file tool (later the shell) in the chat's folders. Without `approved`, a protected name
+    /// answers `NeedsApproval` instead of running.
+    Run { folders: Vec<String>, call: ToolCall, approved: bool },
+}
+
+pub struct Reply { pub id: u64, pub result: Answer }
+pub enum Answer {
+    Folders(FolderListing),
+    Checked(Result<Vec<String>, String>),
+    Ran(Outcome),
+    NeedsApproval,
+    /// Not run: outside the shared roots, an unknown op from a newer server, a bad request.
+    Refused(String),
+}
+```
+
+Routes, all next to their permission check:
+
+```
+POST   /api/machines/join-codes          login     -> { code, expires_at }
+POST   /api/machines/join                code      -> { machine_id, token }
+GET    /api/machines                     login     -> Machine[] (id, name, os, online,
+                                                      last_seen_at, shared_roots)
+PATCH  /api/machines/:id                 login     rename
+DELETE /api/machines/:id                 login     revoke: its token stops working at once
+GET    /api/machines/:id/folders?path=   login     the folder menu, relayed (ListFolder)
+GET    /api/machine/requests             token     long poll: queued requests, waiting up to 25 s
+POST   /api/machine/replies              token     a request's answer
+```
+
+A machine's token works only on the two `/api/machine/` routes, and a login cookie never does;
+both are exempt from the browser Origin check (a daemon sends none) and from nothing else.
+
+### The relay: delivered or not decides "not run" or "outcome unknown"
+
+The server's side is a `Relay`: per machine, a bounded queue of requests and the waiters for
+their answers.
+
+```rust
+impl Relay {
+    /// Queues `op` for `machine` and waits for its answer, up to `timeout`.
+    pub async fn call(&self, machine: MachineId, op: Op, timeout: Duration)
+        -> Result<Answer, RelayError>;
+}
+pub enum RelayError {
+    /// Not polled for 40 s: the request was never handed over. Not run.
+    Offline,
+    /// 64 requests already waiting. Not run.
+    Busy,
+    /// Handed to the machine, then no answer in time or the machine was revoked: it may have
+    /// run. For a writing tool, "outcome unknown".
+    NoAnswer,
+}
+```
+
+This extends the crash rule from step 5 of the folders plan across the network (ENGINEERING.md:
+"a timeout or network error means the outcome is unknown"). Nothing is retried: a write that may
+have happened is reported, not repeated. An answer that arrives after its waiter gave up is
+logged and dropped.
+
+Timeouts: 10 s for `ListFolder` and `CheckFolders`, 60 s for file tools, and the shell's own
+timeout plus 10 s once it exists. A machine counts as online while it has polled in the last
+40 s.
+
+### Chats and the folder menu
+
+- `chat_sessions.machine_id` (nullable). `Session.machine: { id, name, online } | null`.
+  `POST /api/sessions` and `PATCH` gain `machine_id`; changing it empties the folders.
+- Folders are checked on the machine (`CheckFolders`) before they are saved; offline means the
+  change is refused with that reason.
+- The folder menu gains a first row, the machine: "On: Laptop ▾", listing your machines with an
+  offline dot. Browsing and Recent work as now, per machine. `GET /api/folders` becomes
+  `GET /api/machines/:id/folders`.
+- A tool call on an offline machine gets the error "Laptop is offline; start director-machine
+  there, or pick another machine", so the model can tell you.
+
+### Organizations, teams, members
+
+Tables (one migration, with the backfill below):
+
+```sql
+CREATE TABLE orgs (
+    id          INTEGER PRIMARY KEY,
+    name        TEXT NOT NULL,
+    -- The account whose personal org this is (open question 1); NULL for an org made on purpose.
+    personal_of INTEGER UNIQUE REFERENCES users(id) ON DELETE CASCADE,
+    created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+) STRICT;
+CREATE TABLE org_members (
+    org_id  INTEGER NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    role    TEXT NOT NULL CHECK (role IN ('owner', 'admin', 'member')),
+    PRIMARY KEY (org_id, user_id)
+) STRICT;
+CREATE TABLE teams (
+    id     INTEGER PRIMARY KEY,
+    org_id INTEGER NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
+    name   TEXT NOT NULL,
+    UNIQUE (org_id, name)
+) STRICT;
+CREATE TABLE team_members (
+    team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    PRIMARY KEY (team_id, user_id)
+) STRICT;
+CREATE TABLE invites (
+    id          INTEGER PRIMARY KEY,
+    org_id      INTEGER NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
+    role        TEXT NOT NULL CHECK (role IN ('admin', 'member')),
+    team_ids    TEXT NOT NULL CHECK (json_valid(team_ids)),  -- teams joined on accepting
+    token_hash  BLOB NOT NULL UNIQUE,
+    created_by  INTEGER NOT NULL REFERENCES users(id),
+    expires_at  TEXT NOT NULL,
+    accepted_by INTEGER REFERENCES users(id),
+    accepted_at TEXT
+) STRICT;
+-- Keys, projects and chats get a team; machines get an owner.
+-- provider_keys: (team_id, name) becomes the key.
+-- chat_sessions.team_id, projects.team_id; machines(id, user_id, name, os, token_hash, ...).
+```
+
+- **Roles.** Owner: deletes the org, makes and removes owners; an org always keeps one. Admin:
+  members, invites, teams, team keys. Member: uses the teams they are in.
+- **Every query that reads an owned row filters by the caller's membership**, through one
+  module per table, as `sessions.rs` does with `user_id` today. Someone else's row is a 404,
+  never a 403, as today.
+- **Choosing a team.** A chat runs in one of your teams (new chats: the last one you used). The
+  model menu lists what that team's keys reach. A chat's spend counts toward its team.
+- **Invites.** An admin makes a link (`/invite/<token>`, 7 days, single use) with a role and
+  teams. Opening it signed in joins; signed out, it offers sign-in or sign-up, and a valid
+  invite allows sign-up even where sign-up is closed.
+- **The deployment's own keys** (environment and `.env`) are used only by the first account's
+  personal team. On a managed host they are the operator's and no customer team ever uses them.
+
+**Backfill**, for your database:
+
+- each account gets a personal org, owner role, and a team ("Personal");
+- every chat goes to its account's team;
+- saved keys and projects go to the first account's team (they belonged to the only account);
+- the built-in "This computer" machine row goes to the first account, and chats with folders
+  point at it.
+
+### Hosting on the internet
+
+- `DIRECTOR_PUBLIC_URL=https://director.example.com` tells the server its public origin: the
+  Origin and Host checks (today loopback only, against DNS rebinding) accept it, cookies gain
+  `Secure`, and "This computer" is off. It still binds loopback; a proxy terminates TLS.
+- `DIRECTOR_SIGNUP=closed` (today's rule: closed after the first account, invites still work) or
+  `open` (anyone can make an account; for a managed host).
+- **For phones:** a web app manifest and icons, so "Add to Home Screen" gives an app window. No
+  service worker until something needs to work offline.
+- **Docs:** running behind Caddy, and privately with `tailscale serve`, which needs no public
+  exposure at all.
+
+### The shell and the sentinel, after this
+
+- The shell (folders plan step 6) is built in the machine library and runs on the chat's
+  machine. Stop sends a `Cancel { id }` op that kills the process tree there.
+- The sentinel (step 7) runs on the server, between a call's policy check and its relay, as you
+  said. It reviews with the chat team's OpenRouter key; without one, a call it would review asks
+  the user, as planned.
+
+## Tests
+
+- **Relay** (tokio's paused clock, so no real waiting): an undelivered request is `Offline` and
+  "not run"; a delivered one without an answer is `NoAnswer` and "outcome unknown" for a write;
+  a late answer is dropped; the queue cap; revoking a machine mid-poll ends its poll and fails
+  its waiters; answers for another machine's requests are refused.
+- **Machine library:** the existing `fs_scope` and `file_tools` tests move with the code;
+  shared roots refuse folders outside them, `..`, and links out; each `Op` round-trips through
+  serde; an unknown op from a newer server is `Refused`, not a crash.
+- **Auth:** a machine token works only on the machine routes; a revoked or wrong token is 401;
+  a login cookie is 401 there; a join code works once and not after 10 minutes; your machines
+  are a 404 to other accounts.
+- **Tenancy:** a table test with two orgs, where account B gets 404 on every route that names one
+  of A's sessions, teams, keys, projects, invites or machines; roles (a member can't add keys or
+  invite; the last owner can't leave); an invite is single-use and expires; the backfill on a
+  copy of a version-18 database with several accounts, chats, keys and projects.
+- **End to end, free** (QA server on port 7787, a scripted fake model, no keys):
+  - join a `director-machine` process with a code from the Machines page;
+  - pick a folder on it from the folder menu; the model lists, searches, writes and edits there;
+  - kill the machine daemon during a write: "outcome unknown"; stop it: the menu shows it
+    offline and a tool call says so;
+  - two accounts: make an org, invite the second account by link, add a team and a (fake) key,
+    and check the second account sees the team but never the key.
+
+## Steps
+
+Each leaves `pnpm check` green; the structural ones change no behavior.
+
+1. **Structural:** `crates/director-machine` as a library; move `fs_scope`, `file_tools` and the
+   folder checks into it; `directord` depends on it. Tests move unchanged.
+2. **Structural:** the protocol types and `serve`; `directord`'s file tools and folder routes
+   call `serve` in process.
+3. **Machines on the server:** the migration (`machines`, join codes, `chat_sessions.machine_id`,
+   "This computer"), the relay, the routes, machine tokens, revoking.
+4. **The `director-machine` binary:** join, share, the poll loop, then service installation per
+   OS. End-to-end check above.
+5. **Web:** the Machines page (join command, rename, revoke, online), the machine row in the
+   folder menu, the machine in the chat bar.
+6. **The shell**, on machines (folders plan step 6, with `Cancel`).
+7. **Tenancy schema and backfill**, every query scoped. No UI change for a single account.
+8. **Orgs, teams, invites:** routes and a Settings section; the team on chats; team keys; spend
+   per team.
+9. **Hosting:** the public URL, `Secure` cookies, the sign-up setting, the manifest, the docs.
+10. **The sentinel**, verdicts in the web app, and the paid eval (folders plan steps 7 to 9).
+
+## Risks, rollback, observable changes
+
+- **A compromised server can run code on every connected machine** once the shell exists: that
+  is what the feature is. What limits it: shared roots enforced on the machine, the shell's
+  ask-by-default policy and the sentinel, the scrubbed environment, revoking a machine from the
+  web app, and stopping the daemon on the machine itself. On a managed host your customers trust
+  the operator with this, and the docs must say so plainly. A later option: a machine setting
+  that asks on the machine itself before any shell command.
+- **One tenant seeing another's data** is the biggest risk of step 7. The two-org table test
+  covers every route; a route added later without a scoped query is what it would miss, so
+  scoped queries live in one module per table.
+- **A lost machine token** gives its holder that machine's role (answering the server's
+  requests), not the account. Revoking it ends that.
+- **Long polling at scale:** each online machine holds one waiting request. A thousand machines
+  is a thousand idle connections, which tokio handles; past that, the WebSocket alternative.
+- **Rollback:** each step reverts on its own until its migration has run. Migrations are
+  one-way, as always: copy `director.db` and its `-wal` file first.
+- **Observable changes:** a Machines page; `GET /api/folders` moves to
+  `/api/machines/:id/folders`; `machine` and `team` on sessions; new org, team, invite and
+  machine routes; keys and projects per team; a new binary; `DIRECTOR_PUBLIC_URL` and
+  `DIRECTOR_SIGNUP`.
+
+## New dependencies
+
+None with the picks. The machine crate uses what `directord` already builds (`tokio`,
+`reqwest`, `serde`, `serde_json`, `ignore`, `regex`, `dunce`, `getrandom`, `windows-sys`,
+`tracing`), from the same lockfile. The WebSocket alternative (question 3) and email delivery
+(question 7) would each come back with their crates, evidence and pinned versions.
+
+## Later
+
+- **Billing** for a managed host (Stripe or similar), with per-team budgets enforced from
+  recorded costs, as the tenancy proposal sketched.
+- **Email** for invites and password resets.
+- **Sign-in with GitHub or Google.**
+- **Team chats** others in the team can read.
+- **An OS sandbox** for the shell on each machine (the folders plan's Risks).
+
+Sources for "What others do":
+[Claude Code Remote Control (DataCamp)](https://www.datacamp.com/tutorial/claude-code-remote-control),
+[DevOps.com](https://devops.com/claude-code-remote-control-keeps-your-agent-local-and-puts-it-in-your-pocket/),
+[GitHub: communicating with self-hosted runners](https://docs.github.com/en/enterprise-server@3.13/actions/concepts/runners/communicating-with-self-hosted-runners),
+[Coder Agents architecture](https://coder.com/docs/ai-coder/agents/architecture),
+[Hermes Agent terminal backends](https://www.mintlify.com/NousResearch/hermes-agent/user-guide/features/terminal-backends).
