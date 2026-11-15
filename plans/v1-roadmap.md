@@ -1,6 +1,7 @@
 # The road to v1: review, hosting, harness, agents
 
-Status: **proposed 2026-11-14, waiting for your approval.** Nothing in it is built yet.
+Status: **approved 2026-11-14.** Phase A is built (`plans/harness-core.md`); phase B is being
+built (`plans/host-load-and-tenancy.md`).
 
 ## Goal
 

@@ -1,8 +1,9 @@
 # Phase B: host load and tenancy
 
-Status: **proposed 2026-11-14, waiting for your approval.** Nothing in it is built. Parent plan:
-`plans/v1-roadmap.md`, phase B. Follows phase A (`plans/harness-core.md`) and append-only requests
-(`plans/append-only-requests.md`), both built and pushed, not deployed.
+Status: **approved 2026-11-14 with the five picks, and step 5 changed: a server has no Ollama
+unless its owner points one at it** (see "Decisions after approval"). Building; progress at the
+end. Parent plan: `plans/v1-roadmap.md`, phase B. Follows phase A (`plans/harness-core.md`) and
+append-only requests (`plans/append-only-requests.md`), both built and pushed, not deployed.
 
 ## Goal
 
@@ -10,8 +11,8 @@ The floor a managed, multi-tenant server needs, without changing what the agent 
 
 - **Light on the host.** One open chat with a running turn costs one long-lived response, not 21
   requests a second. The UI is sent compressed, and once only.
-- **Fair between tenants.** One team can't take every turn slot, and nobody uses the server's own
-  Ollama except the server owner's teams.
+- **Fair between tenants.** One team can't take every turn slot. A server has no keyless model
+  server unless its owner configures one, and then only the owner's teams use it.
 - **Hard to abuse.** Public routes are limited per client address before any password hash.
 - **Nothing lost to a crash.** A turn cut off by a crash or restart is repaired at startup, and
   messages queued for it survive.
@@ -172,7 +173,10 @@ const PUBLIC_PER_MINUTE: u32 = 10;
 /// Requests waiting for an Argon2 hash beyond the 4 running; past it, 503.
 const MAX_WAITING_HASHES: usize = 32;
 
-// inference.rs: a provider with no key slot (Ollama) is the server's own supply.
+// providers.rs / main.rs: Ollama's `base_url` default goes. Without DIRECTOR_OLLAMA_URL the
+// provider is off: left out of GET /api/providers, and a session can't pick it ("Ollama isn't
+// set up on this server").
+// inference.rs: when it's set, it is the server owner's supply (a provider with no key slot).
 // `Inference::ready` and `endpoint` refuse it for a team without `deployment_keys`:
 //   "Ollama on this server is for the server owner's teams."
 // GET /api/providers leaves it out for those teams.
@@ -221,8 +225,10 @@ script, as in phase A):
   - Stop during the wait ends it with "Stopped." and no model call;
   - another team's turn isn't held up by a full team;
   - the server-wide limit holds across teams.
-- **Ollama:** a non-owner team's turn on it gets the message, and the fake Ollama receives
-  nothing. The provider list leaves it out for that team, and the owner's team works.
+- **Ollama:**
+  - without `DIRECTOR_OLLAMA_URL` it is in no team's provider list, and a session can't pick it;
+  - with it, a non-owner team's turn on it gets the message and the fake Ollama receives
+    nothing. The provider list leaves it out for that team, and the owner's team works.
 - **Abuse:**
   - the 11th sign-in in a minute from one address is a 429, and no hash ran;
   - another address still gets through;
@@ -265,7 +271,7 @@ Each leaves `cargo test --workspace`, fmt, clippy and `pnpm check` green, and ca
 3. **The web client moves to it;** `/live` and `LiveQuery` are removed.
 4. **Turn slots:** per team and server-wide, waiting instead of refusing, `waiting` in the stream
    and the UI.
-5. **Keyless providers** for the owner's teams only.
+5. **Ollama** only when `DIRECTOR_OLLAMA_URL` is set, and then for the owner's teams only.
 6. **Per-address limits** and the bound on waiting hashes; check what Caddy and `tailscale serve`
    send.
 7. **Migration 25, structural:** the queue moves to `chat_queue` with the same behavior; the
@@ -294,10 +300,37 @@ Each leaves `cargo test --workspace`, fmt, clippy and `pnpm check` green, and ca
   before it. Each step is otherwise one `git revert`.
 - **Observable changes:**
   - a fifth turn in a team waits instead of a 429;
-  - non-owner teams lose the server's Ollama;
+  - Ollama is off unless `DIRECTOR_OLLAMA_URL` is set (a local Ollama now needs the variable),
+    and non-owner teams never see it;
   - public routes answer 429 past 10 a minute per address, and 503 when hashing is backed up;
   - new routes and `DIRECTOR_MAX_TURNS`;
   - TS bindings: `LiveUpdate` changes, `QueuedMessage::id`, and new account types.
+
+## Decisions after approval
+
+- **2026-11-14, step 5: no Ollama by default.** A hosted server has no GPU, so a default of
+  `127.0.0.1:11434` only makes a provider that always fails. The owner can still point
+  `DIRECTOR_OLLAMA_URL` at a model server on their tailnet, such as a Qwen server: the provider
+  calls only `GET {base}/models` and `POST {base}/chat/completions`, which llama.cpp's server,
+  vLLM and LM Studio all serve. That needs no daemon, only the server on the same tailnet and the
+  model server listening on its tailnet address. The machine relay doesn't carry model calls, and
+  nothing needs it to. The label stays "Ollama" and the provider id stays `ollama` (stored in
+  chats); renaming the label is a follow-up if you want it.
+
+## Progress
+
+- [ ] 1. Static files
+- [ ] 2. Events stream
+- [ ] 3. Client on the stream, `/live` removed
+- [ ] 4. Turn slots
+- [ ] 5. Ollama only when set, owner's teams only
+- [ ] 6. Per-address limits
+- [ ] 7. Migration 25: queue table
+- [ ] 8. Startup repair
+- [ ] 9. Migration 26: reset links
+- [ ] 10. Account deletion
+- [ ] 11. Data export
+- [ ] 12. Load test and the read pool decision
 
 ## Not in this phase
 

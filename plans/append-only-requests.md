@@ -1,7 +1,7 @@
 # Append-only requests: the tools freeze with the system prompt
 
 Status: **approved, built** (2f9a85e, 98eb94e, dafd103) **and the paid check passed**, with both
-open questions answered as proposed. Not pushed or deployed. Follows phase A
+open questions answered as proposed. Pushed, not deployed. Follows phase A
 (`plans/harness-core.md`) and d125de3 (Claude's thinking goes back in every turn).
 
 ## Progress
