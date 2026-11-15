@@ -294,9 +294,10 @@ pub fn routes() -> Router<Arc<Machines>> {
 }
 
 /// `GET /api/folders?path=`: a folder's subfolders on this computer, to pick a chat's folders
-/// from; without `path`, the home folder's. 403 on a server with a public URL and for anyone but
-/// the operator (`Machines::this_computer_refusal`); 400 when the path is relative, a network
-/// share or device path, missing or not a folder, or when the folder can't be read.
+/// from; without `path`, the home folder's, which a `path` may also start with as `~`. 403 on a
+/// server with a public URL and for anyone but the operator (`Machines::this_computer_refusal`);
+/// 400 when the path is relative, a network share or device path, missing or not a folder, or
+/// when the folder can't be read.
 async fn list_local_folder(
     State(machines): State<Arc<Machines>>,
     Extension(user): Extension<UserId>,

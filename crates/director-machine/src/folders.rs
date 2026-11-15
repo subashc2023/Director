@@ -164,9 +164,20 @@ fn path_str(path: &Path) -> Result<&str, String> {
 }
 
 /// `raw` as the OS resolves it, if it is an existing local folder; otherwise why not (a
-/// message for the client). `director-machine share` resolves a root with it.
+/// message for the client). A `~` at its start, alone or before a separator, is the home folder
+/// of the user this runs as (`~name` stays a relative path). `director-machine share` resolves a
+/// root with it.
 pub fn resolve_folder(raw: &str) -> Result<PathBuf, String> {
-    let given = Path::new(raw);
+    let expanded;
+    let given = match raw.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with(std::path::is_separator) => {
+            let home = std::env::home_dir().ok_or("there is no home folder for ~ to stand for")?;
+            // Joining a path that starts with a separator would replace the home folder.
+            expanded = home.join(rest.trim_start_matches(std::path::is_separator));
+            expanded.as_path()
+        }
+        _ => Path::new(raw),
+    };
     if !given.is_absolute() {
         return Err(format!("{raw} is not an absolute path"));
     }
@@ -384,6 +395,29 @@ mod tests {
             list_folder(None, &Roots::All).unwrap().path,
             home.to_str().unwrap().to_owned()
         );
+    }
+
+    #[test]
+    fn a_tilde_at_the_start_is_the_home_folder() {
+        let home = dunce::canonicalize(std::env::home_dir().unwrap()).unwrap();
+        let mut typed = vec!["~", "~/", "~//"];
+        if cfg!(windows) {
+            typed.extend([r"~\", r"~\/"]);
+        }
+        for raw in typed {
+            assert_eq!(resolve_folder(raw), Ok(home.clone()), "{raw}");
+        }
+        let listing = list_folder(Some("~/"), &Roots::All).unwrap();
+        assert_eq!(listing.path, home.to_str().unwrap());
+        if let Some(name) = listing.folders.first() {
+            assert_eq!(
+                resolve_folder(&format!("~/{name}")),
+                Ok(dunce::canonicalize(home.join(name)).unwrap())
+            );
+        }
+        // `~` before a name isn't the home folder: `~name` stays a relative path.
+        let err = resolve_folder("~nope").unwrap_err();
+        assert!(err.contains("not an absolute path"), "{err}");
     }
 
     #[test]

@@ -4,13 +4,13 @@ import { api } from "./api";
 import type { FolderListing } from "./bindings/FolderListing";
 import {
   childPath,
+  enteredFolder,
   folderLabel,
   folderName,
   folderParent,
   recentFolders,
   splitTyped,
   toggleFolder,
-  typedFolder,
   withSeparator,
 } from "./folder-picker";
 import { errorText } from "./load";
@@ -25,12 +25,12 @@ type Listed = { status: "loading" } | { status: "ready"; data: FolderListing } |
  * changing it leaves the chat no folders. This computer is offered only to the account it serves
  * (`MachineList.this_computer`); for anyone else, a chat on no machine has no folders to pick
  * until a machine is picked. Then it lists recent folders on that machine (the
- * chat's own, then other chats', newest first) and, once the search box holds an absolute path,
- * that folder's subfolders as the name is typed (`GET /api/folders`, or
- * `/api/machines/:id/folders`). Choosing a folder adds or removes it and leaves the menu open for
- * more; a row's › lists that folder's own subfolders. Open folder… starts browsing from the
- * folder that holds the latest recent one, else from the home folder (on a machine that doesn't
- * share it, its first shared folder). Enter adds the typed path.
+ * chat's own, then other chats', newest first) and, once the search box holds an absolute path
+ * (or one under `~/`, the machine's home folder), that folder's subfolders as the name is typed
+ * (`GET /api/folders`, or `/api/machines/:id/folders`). Choosing a folder adds or removes it and
+ * leaves the menu open for more; a row's › lists that folder's own subfolders. Open folder…
+ * starts browsing from the folder that holds the latest recent one, else from the home folder (on
+ * a machine that doesn't share it, its first shared folder). Enter adds the typed path.
  */
 export function FolderMenu({ view }: { view: ChatView }) {
   const { sessions, machines, reloadMachines, setSettings } = useShell();
@@ -163,7 +163,8 @@ export function FolderMenu({ view }: { view: ChatView }) {
       browse(target.dataset.opens);
       event.preventDefault();
     } else if (event.key === "Enter" && typing) {
-      const folder = typedFolder(query);
+      const entry = listedKey === null ? undefined : listed.get(listedKey);
+      const folder = enteredFolder(query, entry?.status === "ready" ? entry.data.path : null);
       if (folder !== null && !chosen.includes(folder)) choose(folder);
       event.preventDefault();
     }

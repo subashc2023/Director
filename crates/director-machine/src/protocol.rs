@@ -58,7 +58,8 @@ pub struct Reply {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Op {
-    /// The folder menu: a folder's subfolders; without `path`, the home folder's.
+    /// The folder menu: a folder's subfolders; without `path`, the home folder's. Here and in
+    /// `CheckFolders`, a path may start with `~` for the home folder (`folders::resolve_folder`).
     ListFolder { path: Option<String> },
     /// Before a chat's folders are stored: each as the OS resolves it, or why they can't be.
     CheckFolders { folders: Vec<String> },

@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import {
   childPath,
+  enteredFolder,
   folderLabel,
   folderName,
   folderParent,
@@ -53,7 +54,11 @@ const tests = {
     assert.deepEqual(splitTyped("C:\\"), { dir: "C:\\", prefix: "" });
     assert.deepEqual(splitTyped("c:/dev/"), { dir: "c:/dev/", prefix: "" });
     assert.deepEqual(splitTyped("/home/me"), { dir: "/home/", prefix: "me" });
-    for (const text of ["", "Director", "dev\\Director", "C:", "C:dev", "\\\\server\\share", "//server/share"]) {
+    // `~` and a separator start a path under the machine's home folder, which the daemon expands.
+    assert.deepEqual(splitTyped("~/"), { dir: "~/", prefix: "" });
+    assert.deepEqual(splitTyped("~/dev/Di"), { dir: "~/dev/", prefix: "Di" });
+    assert.deepEqual(splitTyped("~\\Documents"), { dir: "~\\", prefix: "Documents" });
+    for (const text of ["", "Director", "dev\\Director", "C:", "C:dev", "\\\\server\\share", "//server/share", "~", "~me/x"]) {
       assert.equal(splitTyped(text), null, text);
     }
   },
@@ -63,7 +68,21 @@ const tests = {
     assert.equal(typedFolder("/home/me/"), "/home/me");
     assert.equal(typedFolder("C:\\"), "C:\\");
     assert.equal(typedFolder("/"), "/");
+    assert.equal(typedFolder("~/dev/"), "~/dev");
+    assert.equal(typedFolder("~/"), "~");
     assert.equal(typedFolder("Director"), null);
+  },
+
+  "Enter builds a ~ path on the folder the daemon listed for it, so it matches the rows"() {
+    assert.equal(enteredFolder("~/Documents", "C:\\Users\\me"), "C:\\Users\\me\\Documents");
+    assert.equal(enteredFolder(" ~/ ", "C:\\Users\\me"), "C:\\Users\\me");
+    assert.equal(enteredFolder("~/Documents/", "C:\\Users\\me\\Documents"), "C:\\Users\\me\\Documents");
+    assert.equal(enteredFolder("~/site", "/home/me"), "/home/me/site");
+    // Not listed yet: added as typed, and the daemon expands it when it stores the folder.
+    assert.equal(enteredFolder("~/Documents", null), "~/Documents");
+    // Other paths stay as typed.
+    assert.equal(enteredFolder("C:\\dev\\Director\\", "C:\\dev\\Director"), "C:\\dev\\Director");
+    assert.equal(enteredFolder("Director", null), null);
   },
 
   "choosing a folder adds it at the end, or takes it out"() {

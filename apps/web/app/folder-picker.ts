@@ -6,6 +6,8 @@
 const MAX_RECENT = 8;
 
 const DRIVE = /^[A-Za-z]:[\\/]/;
+/** `~` and a separator: the home folder of the machine listing it, which expands it. */
+const HOME = /^~[\\/]/;
 
 /** The separator `path` uses. */
 function separatorOf(path: string): string {
@@ -56,18 +58,19 @@ export function childPath(dir: string, name: string): string {
 
 /**
  * The search box's text as a path being typed: the folder to list (up to its last separator)
- * and the start of the subfolder's name after it. `null` when it isn't an absolute path: then
- * the text filters the recent folders. A share (`\\server`) isn't offered: the daemon refuses it.
+ * and the start of the subfolder's name after it. `null` when it is neither an absolute path nor
+ * one under `~/`: then the text filters the recent folders. A share (`\\server`) isn't offered:
+ * the daemon refuses it.
  */
 export function splitTyped(text: string): { dir: string; prefix: string } | null {
-  if (!DRIVE.test(text) && !(text.startsWith("/") && !text.startsWith("//"))) return null;
+  if (!DRIVE.test(text) && !HOME.test(text) && !(text.startsWith("/") && !text.startsWith("//"))) return null;
   const at = Math.max(text.lastIndexOf("\\"), text.lastIndexOf("/"));
   return { dir: text.slice(0, at + 1), prefix: text.slice(at + 1) };
 }
 
 /**
  * The folder the search box names, to add on Enter: separators at its end dropped, except a
- * root's. `null` when it isn't an absolute path.
+ * root's. `null` when `splitTyped` finds no path. The daemon stores a `~` path expanded.
  */
 export function typedFolder(text: string): string | null {
   const trimmed = text.trim();
@@ -75,6 +78,18 @@ export function typedFolder(text: string): string | null {
   const bare = trimmed.replace(/[\\/]+$/, "");
   if (bare === "") return "/";
   return /^[A-Za-z]:$/.test(bare) ? bare + "\\" : bare;
+}
+
+/**
+ * The folder Enter adds for the search box's `text`: `typedFolder`'s, except that a path under
+ * `~` is built on `listedDir`, the daemon's resolved path of the folder being typed in, so it
+ * matches that folder's rows. Until that folder is listed (`null`), it is added as typed.
+ */
+export function enteredFolder(text: string, listedDir: string | null): string | null {
+  const trimmed = text.trim();
+  const typed = splitTyped(trimmed);
+  if (typed === null || listedDir === null || !HOME.test(trimmed)) return typedFolder(trimmed);
+  return typed.prefix === "" ? listedDir : childPath(listedDir, typed.prefix);
 }
 
 /** `folders` with `path` added at the end, or removed if it is there. */
