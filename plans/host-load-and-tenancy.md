@@ -350,7 +350,17 @@ Each leaves `cargo test --workspace`, fmt, clippy and `pnpm check` green, and ca
   told "isn't set up"; set, the owner lists it and the other account is told it is the owner's.
   Two tests reached "This computer is the operator's" through Ollama because it needed no key:
   one now uses a key the account saved, the other makes Bob a member of the operator's org.
-- [ ] 6. Per-address limits
+- [x] 6. Per-address limits. `public_limit.rs`: a token bucket per client address (10 at once,
+  one every 6 s) in a middleware before the body is read, on sign-up, sign-in, an invite's lookup
+  and a machine's join; the rightmost `X-Forwarded-For` entry when there is a public URL (Caddy
+  replaces the header with the client's address unless told to trust a proxy before it, and
+  `tailscale serve` overwrites it), this computer otherwise; IPv6 by /64; 10,000 addresses, then
+  rested ones forgotten and new ones refused. At most 32 hashes wait beyond the 4 running, then a
+  503. Nine mutants caught. End to end on 7787 with a public URL (`e2e-limits.ps1`): ten sign-ins
+  from one address answered 401, the eleventh 429 with `Retry-After: 6` in 2 ms, another address
+  401; 300 at once from 300 addresses (curl's parallel transfers) gave 44 401s and 256 503s. The
+  invite test made 13 public requests from this computer, so it lets a minute pass on tokio's
+  paused clock (the limiter reads tokio's `Instant` for that reason).
 - [ ] 7. Migration 25: queue table
 - [ ] 8. Startup repair
 - [ ] 9. Migration 26: reset links

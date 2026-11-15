@@ -29,6 +29,7 @@ use crate::orgs::{self, Orgs};
 use crate::pins;
 use crate::projects;
 use crate::providers;
+use crate::public_limit::{Address, PublicLimit};
 use crate::visibility;
 
 /// The long-lived services the routes use. Each feature's routes get only the part they need.
@@ -135,9 +136,14 @@ pub fn router(state: AppState, web_dir: Option<&Path>) -> io::Result<Router> {
                 .fallback(index),
         );
     }
+    let limit = Arc::new(PublicLimit::default());
     // The last layer added runs first: headers wrap everything, so refusals carry them too.
     Ok(app
         .layer(middleware::from_fn_with_state(state.auth, authenticate))
+        .layer(middleware::from_fn_with_state(
+            (state.public_url.clone(), limit),
+            limit_public,
+        ))
         .layer(middleware::from_fn_with_state(
             state.public_url.clone(),
             require_known_origin,
@@ -320,6 +326,46 @@ fn is_public(method: &Method, path: &str) -> bool {
         "/api/machine/requests" => *method == Method::GET,
         _ => false,
     }
+}
+
+/// The public requests `PublicLimit` counts: those that cost a password hash (sign-up, sign-in)
+/// or test a secret (an invite's token, a machine's join code). A machine's own polls carry its
+/// token, which is checked by a SHA-256 alone.
+fn is_limited(method: &Method, path: &str) -> bool {
+    *method == Method::POST
+        && matches!(
+            path,
+            "/api/auth/signup" | "/api/auth/signin" | "/api/invites/lookup" | "/api/machines/join"
+        )
+}
+
+/// 429, with `Retry-After`, for an `is_limited` request past its client address's limit, before
+/// anything reads its body. The address is the one the proxy saw when the server has a public URL
+/// (`Address::forwarded`), else this computer: without a proxy, `X-Forwarded-For` is the client's
+/// to write.
+async fn limit_public(
+    State((public, limit)): State<(Option<Arc<PublicUrl>>, Arc<PublicLimit>)>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if !is_limited(req.method(), req.uri().path()) {
+        return next.run(req).await;
+    }
+    let address = match public {
+        Some(_) => Address::forwarded(req.headers()),
+        None => Address::ThisComputer,
+    };
+    let Err(wait) = limit.take(address, tokio::time::Instant::now()) else {
+        return next.run(req).await;
+    };
+    let secs = u64::try_from(wait.as_millis().div_ceil(1000))
+        .unwrap_or(u64::MAX)
+        .max(1);
+    let message = format!("too many requests from your address; try again in {secs} seconds");
+    let mut res = ApiError::new(StatusCode::TOO_MANY_REQUESTS, message).into_response();
+    res.headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from(secs));
+    res
 }
 
 /// The query parameter that picks the team a request works in.
@@ -1226,6 +1272,75 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert!(!headers.contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+    }
+
+    /// A POST of an unreadable body (each handler answers it 400, without a hash) from the client
+    /// address `forwarded` says, and the reply's status and `Retry-After`.
+    async fn post_unreadable(
+        app: &Router,
+        host: &str,
+        forwarded: &str,
+        uri: &str,
+    ) -> (StatusCode, Option<HeaderValue>) {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header(header::HOST, host)
+            .header("x-forwarded-for", forwarded)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from("{"))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        (
+            res.status(),
+            res.headers().get(header::RETRY_AFTER).cloned(),
+        )
+    }
+
+    /// Sign-up, sign-in, an invite's lookup and a machine's join share one limit per client
+    /// address, checked before the body is read. Behind the proxy the address is the rightmost
+    /// `X-Forwarded-For` entry; without a public URL, every request is this computer's whatever
+    /// the header says.
+    #[tokio::test]
+    async fn public_routes_are_limited_per_client_address_before_the_body_is_read() {
+        let app = router(hosted_state(), None).unwrap();
+        let limited = [
+            "/api/auth/signup",
+            "/api/auth/signin",
+            "/api/invites/lookup",
+            "/api/machines/join",
+        ];
+        let per_minute = crate::public_limit::PER_MINUTE as usize;
+        for uri in limited.iter().cycle().take(per_minute) {
+            let (status, _) = post_unreadable(&app, PUBLIC_HOST, "203.0.113.7", uri).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+        }
+        // The next from that address, on any of them, is refused before its body is read, and
+        // what the client wrote to the left of the proxy's entry doesn't change who it is.
+        for uri in limited {
+            let forwarded = "198.51.100.1, 203.0.113.7";
+            let (status, retry) = post_unreadable(&app, PUBLIC_HOST, forwarded, uri).await;
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{uri}");
+            assert_eq!(retry, Some(HeaderValue::from(6u64)), "{uri}");
+        }
+        // Another address isn't held up, nor is a route the limit doesn't count.
+        let (status, _) =
+            post_unreadable(&app, PUBLIC_HOST, "203.0.113.8", "/api/auth/signin").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let headers = [("x-forwarded-for", "203.0.113.7")];
+        let (status, _, _) =
+            send_with(&app, Method::GET, "/api/auth", PUBLIC_HOST, &headers, None).await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Without a public URL the header is the client's to write, so it counts for nothing.
+        let app = api_only();
+        for n in 0..per_minute {
+            let forwarded = format!("203.0.113.{n}");
+            let (status, _) = post_unreadable(&app, HOST, &forwarded, "/api/auth/signin").await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+        let (status, _) = post_unreadable(&app, HOST, "192.0.2.1", "/api/auth/signin").await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     }
 
     /// A server with a public URL answers to that name, through its proxy, and to loopback; its
@@ -2737,7 +2852,11 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
-        // A token that isn't one, and no login on accepting.
+        // A minute later, so this computer's ten public requests are back (`public_limit`): a
+        // token that isn't one, and no login on accepting.
+        tokio::time::pause();
+        tokio::time::advance(std::time::Duration::from_secs(60)).await;
+        tokio::time::resume();
         for token in ["", "not-a-token", &"ab".repeat(32)] {
             let (status, _) = as_account(
                 &app,

@@ -174,8 +174,12 @@ so make them from the public one.
 On a phone, open the public address and use Add to Home Screen (or Install): Director then opens
 in a window of its own, with its icon.
 
-Failed sign-ins are limited per email, not per client address. With `DIRECTOR_SIGNUP=open`, nothing
-limits how many accounts are made, and emails aren't verified.
+Sign-up, sign-in, invite links and machine joins share a limit of 10 a minute per client address
+(then a 429), and failed sign-ins are limited per email too. Behind a proxy the address is the last
+`X-Forwarded-For` entry, which Caddy and `tailscale serve` set to the client's; a proxy that doesn't
+set it puts every client on one shared limit. Without `DIRECTOR_PUBLIC_URL`, every request counts
+as this computer's. With `DIRECTOR_SIGNUP=open`, accounts are limited only by that, and emails
+aren't verified.
 
 To back up, stop the daemon, then copy `director.db`, its `-wal` file and `secret.key` from the
 data directory.

@@ -19,7 +19,7 @@ use axum::{Extension, Json, Router};
 use rusqlite::{Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, SemaphorePermit};
 use ts_rs::TS;
 
 use crate::db::Db;
@@ -45,6 +45,9 @@ const THROTTLE_MAX_FAILURES: u32 = 5;
 const THROTTLE_WINDOW: Duration = Duration::from_secs(15 * 60);
 /// Argon2 runs in 19 MiB each; this bounds the memory and threads a burst of sign-ins can take.
 const MAX_CONCURRENT_HASHES: usize = 4;
+/// Requests waiting for a hash while `MAX_CONCURRENT_HASHES` run; past it, 503. Many addresses,
+/// each within its own limit (`public_limit`), could otherwise queue minutes of hashing.
+const MAX_WAITING_HASHES: usize = 32;
 
 /// An Argon2id hash (default parameters) of a password nobody knows. An unknown email is
 /// verified against it, so a sign-in takes as long whether or not the account exists.
@@ -152,6 +155,8 @@ pub struct Auth {
     config: Config,
     throttle: Mutex<Throttle>,
     hashing: Semaphore,
+    /// The requests hashing or waiting to: `MAX_CONCURRENT_HASHES + MAX_WAITING_HASHES`.
+    admitted: Semaphore,
 }
 
 /// The server's settings for accounts.
@@ -204,6 +209,7 @@ impl Auth {
             config,
             throttle: Mutex::new(Throttle::default()),
             hashing: Semaphore::new(MAX_CONCURRENT_HASHES),
+            admitted: Semaphore::new(MAX_CONCURRENT_HASHES + MAX_WAITING_HASHES),
         }
     }
 
@@ -279,9 +285,22 @@ impl Auth {
         )
     }
 
+    /// A turn at hashing, in order. 503 at once when `MAX_WAITING_HASHES` already wait: a longer
+    /// queue would only keep sign-ins waiting past the point anyone still is.
+    async fn hashing_turn(&self) -> Result<(SemaphorePermit<'_>, SemaphorePermit<'_>), ApiError> {
+        let admitted = self.admitted.try_acquire().map_err(|_| {
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "the server is busy with other sign-ins; try again in a few seconds",
+            )
+        })?;
+        let hashing = self.hashing.acquire().await.expect("never closed");
+        Ok((admitted, hashing))
+    }
+
     /// Argon2id hash of `password` as a PHC string, on a blocking thread.
     async fn hash(&self, password: String) -> Result<String, ApiError> {
-        let _permit = self.hashing.acquire().await.expect("never closed");
+        let _turn = self.hashing_turn().await?;
         let hashed = tokio::task::spawn_blocking(move || {
             Argon2::default()
                 .hash_password(password.as_bytes())
@@ -295,7 +314,7 @@ impl Auth {
     /// Whether `password` matches the PHC string `hash`, on a blocking thread. A hash that
     /// can't be parsed or checked is a bug or a damaged database, not a wrong password.
     async fn verify(&self, password: String, hash: String) -> Result<bool, ApiError> {
-        let _permit = self.hashing.acquire().await.expect("never closed");
+        let _turn = self.hashing_turn().await?;
         let checked = tokio::task::spawn_blocking(move || {
             let parsed = PasswordHash::new(&hash)?;
             Argon2::default().verify_password(password.as_bytes(), &parsed)
@@ -336,8 +355,8 @@ fn internal(err: impl std::fmt::Display) -> ApiError {
 }
 
 /// Failed sign-ins per email, in memory (resets on restart). It limits guesses at one account;
-/// guesses spread over many emails are limited only by `MAX_CONCURRENT_HASHES`, which is the
-/// ceiling on a server with a public URL until there is a limit per client address. Windows are
+/// guesses spread over many emails are limited per client address (`public_limit`), and all
+/// together by `MAX_CONCURRENT_HASHES` and `MAX_WAITING_HASHES`. Windows are
 /// pruned as failures are recorded. Each recorded failure cost an Argon2 hash, so the map can't
 /// grow faster than a few entries a second.
 #[derive(Default)]
@@ -914,6 +933,51 @@ mod tests {
         );
         // A damaged stored hash is an error, not a wrong password.
         assert!(auth.verify("x".into(), "not a hash".into()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn past_the_hashes_that_may_wait_a_hash_is_refused_at_once() {
+        let auth = Arc::new(Auth::new(
+            Db::open_in_memory().unwrap(),
+            Keys::detached(&[]),
+            Config::default(),
+        ));
+        // Hashing held up, as by four slow hashes.
+        let held = auth
+            .hashing
+            .acquire_many(MAX_CONCURRENT_HASHES as u32)
+            .await
+            .unwrap();
+        let verify = |auth: Arc<Auth>| async move {
+            auth.verify("anything".into(), DUMMY_HASH.to_owned()).await
+        };
+        let waiting: Vec<_> = (0..MAX_CONCURRENT_HASHES + MAX_WAITING_HASHES)
+            .map(|_| tokio::spawn(verify(Arc::clone(&auth))))
+            .collect();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while auth.admitted.available_permits() > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("every one is let in to wait");
+
+        let refused = tokio::time::timeout(Duration::from_secs(1), verify(Arc::clone(&auth)))
+            .await
+            .expect("refused without waiting")
+            .unwrap_err();
+        let status = axum::response::IntoResponse::into_response(refused).status();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+        // Once the queue moves, hashes are let in again.
+        for task in &waiting {
+            task.abort();
+        }
+        for task in waiting {
+            assert!(task.await.unwrap_err().is_cancelled());
+        }
+        drop(held);
+        assert!(!verify(auth).await.unwrap());
     }
 
     #[test]

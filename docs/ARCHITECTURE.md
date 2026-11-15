@@ -260,6 +260,13 @@ How accounts work:
 
 - **Passwords** are hashed with Argon2id and are 15 to 256 characters.
 - **Failed sign-ins** are throttled per email, five per 15 minutes.
+- **Public requests** that cost a hash or test a secret (sign-up, sign-in, an invite's lookup, a
+  machine's join) get 10 a minute per client address, one more every 6 s, checked before the
+  body is read (`public_limit.rs`). The address is the last `X-Forwarded-For` entry when there is a
+  public URL (the one the proxy saw), with an IPv6 client counted by its /64; without one, every
+  request is this computer's. At most 10,000 addresses are tracked: those back to 10 are
+  forgotten first, and when none is, a new address is refused. At most four hashes run and 32
+  wait; past that, a 503.
 - **A login** expires 30 days after it was last used.
 - **The served UI** gets a strict Content-Security-Policy. The hashes of React Router's inline
   scripts are computed from `index.html` at startup.
