@@ -10,6 +10,11 @@ os: string,
  */
 online: boolean, 
 /**
+ * Whether it is online and offers a model server (`director-machine models`), whose models
+ * `GET /api/machines/:id/models` lists.
+ */
+offers_models: boolean, 
+/**
  * When its link last opened or closed. UTC, RFC 3339 with milliseconds.
  */
 last_seen_at: string, created_at: string, };

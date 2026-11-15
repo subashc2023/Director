@@ -66,6 +66,17 @@ pub struct ProviderModels {
     pub prices_error: Option<String>,
 }
 
+/// Where a session's model calls go: the team whose keys pay, the provider, and for
+/// `Base::Machine` the machine whose model server runs the model.
+#[derive(Clone)]
+pub struct Route {
+    pub team: Team,
+    pub provider: &'static ProviderDef,
+    /// The session's model machine (`Base::Machine`); `None` for any other provider, or once it
+    /// was removed.
+    pub machine: Option<OnMachine>,
+}
+
 /// How a model call that was started ended.
 #[derive(Debug)]
 pub enum Ended {
@@ -238,28 +249,41 @@ impl Inference {
         })
     }
 
-    /// Whether `team` can make `provider`'s calls now (`base_for`, then the key they need).
-    pub fn ready(&self, team: Team, provider: &ProviderDef) -> Result<(), NotReady> {
-        self.base_for(team, provider)?;
-        match provider.inference_key {
-            Some(slot) if self.keys.get(team, slot).is_none() => Err(NotReady::NoKey(slot)),
+    /// Whether `route`'s calls can be made now: for `Base::Machine`, whether it names a machine
+    /// (offline or not: an offline machine's call fails, and a turn tries it again); otherwise
+    /// `base_for`, then the key the provider needs.
+    pub fn ready(&self, route: &Route) -> Result<(), NotReady> {
+        if let Base::Machine = route.provider.base {
+            return route
+                .machine
+                .as_ref()
+                .map(|_| ())
+                .ok_or(NotReady::NoMachine);
+        }
+        self.base_for(route.team, route.provider)?;
+        match route.provider.inference_key {
+            Some(slot) if self.keys.get(route.team, slot).is_none() => Err(NotReady::NoKey(slot)),
             _ => Ok(()),
         }
     }
 
-    /// Makes `call` at `provider` with `team`'s key (see each wire's `complete`) unless `stop`
-    /// finishes first, and sets the reply's cost: as the provider reported it, estimated from
-    /// OpenRouter's prices, or zero for a local server. A reply that has arrived is priced and
-    /// returned whatever `stop` does. Without the key it is `NotConfigured` and nothing is sent.
+    /// Makes `call` on `route` (see each wire's `complete`, and `complete_on_machine`) unless
+    /// `stop` finishes first, and sets the reply's cost: as the provider reported it, estimated
+    /// from OpenRouter's prices, or zero for a local server. A reply that has arrived is priced
+    /// and returned whatever `stop` does. Without the key, or the machine, it is `NotConfigured`
+    /// and nothing is sent.
     pub async fn complete(
         &self,
-        team: Team,
-        provider: &ProviderDef,
+        route: &Route,
         call: &Call<'_>,
         stop: impl Future<Output = ()>,
     ) -> Result<Ended, ChatError> {
-        let endpoint = self.endpoint(team, provider)?;
+        let provider = route.provider;
         let reply = async {
+            if let Base::Machine = provider.base {
+                return self.complete_on_machine(route, call).await;
+            }
+            let endpoint = self.endpoint(route.team, provider)?;
             match provider.wire {
                 Wire::ChatCompletions(dialect) => {
                     chat_completions::complete(&self.http, &endpoint, dialect, call).await
@@ -301,16 +325,43 @@ impl Inference {
         Ok(Ended::Replied(completion))
     }
 
-    /// The body `complete` would send first for `call` at `provider`, as each wire's own builder
-    /// writes it, without the headers (the key never shows). What `GET
-    /// /api/sessions/:id/request` shows. `NotConfigured` without the key, as for a call.
-    pub async fn request_body(
+    /// `call` through the model server the session's machine offers, its body built and its
+    /// response read as a direct call's are. Its time limit is the call's own.
+    async fn complete_on_machine(
         &self,
-        team: Team,
-        provider: &ProviderDef,
+        route: &Route,
         call: &Call<'_>,
-    ) -> Result<Value, ChatError> {
-        let endpoint = self.endpoint(team, provider)?;
+    ) -> Result<Completion, ChatError> {
+        let machine = route
+            .machine
+            .as_ref()
+            .ok_or(ChatError::NotConfigured(NotReady::NoMachine))?;
+        let dialect = machine_dialect(route.provider);
+        let body = chat_completions::request_body(dialect, call).to_string();
+        let timeout = call.options.timeout();
+        let relayed = self
+            .on_machine(machine, ModelCall::Complete { body }, timeout)
+            .await?;
+        chat_completions::read_completion(relayed, dialect, call, None).await
+    }
+
+    /// The body `complete` would send first for `call` on `route`, as each wire's own builder
+    /// writes it, without the headers (the key never shows). What `GET
+    /// /api/sessions/:id/request` shows. `NotConfigured` without the key or the machine, as for a
+    /// call.
+    pub async fn request_body(&self, route: &Route, call: &Call<'_>) -> Result<Value, ChatError> {
+        let provider = route.provider;
+        if let Base::Machine = provider.base {
+            route
+                .machine
+                .as_ref()
+                .ok_or(ChatError::NotConfigured(NotReady::NoMachine))?;
+            return Ok(chat_completions::request_body(
+                machine_dialect(provider),
+                call,
+            ));
+        }
+        let endpoint = self.endpoint(route.team, provider)?;
         Ok(match provider.wire {
             Wire::ChatCompletions(dialect) => chat_completions::request_body(dialect, call),
             Wire::OpenAiResponses => {
@@ -455,19 +506,19 @@ impl Inference {
         Ok(Endpoint { base, key, headers })
     }
 
-    /// `model`'s context window at `provider`, in tokens, when it is known: OpenRouter's from its
+    /// `model`'s context window on `route`, in tokens, when it is known: OpenRouter's from its
     /// catalog, Anthropic's from its model list (`max_input_tokens`), OpenAI's from the catalog
-    /// entry it is priced as. `None` for Ollama, whose list doesn't say, and when the list or the
-    /// catalog can't be read now.
-    pub async fn context_window(
-        &self,
-        team: Team,
-        provider: &ProviderDef,
-        model: &str,
-    ) -> Option<u32> {
+    /// entry it is priced as, a machine's as its owner stated it (`--window`) while it is linked.
+    /// `None` for Ollama, whose list doesn't say, and when the list or the catalog can't be read
+    /// now.
+    pub async fn context_window(&self, route: &Route, model: &str) -> Option<u32> {
+        let provider = route.provider;
+        if let Base::Machine = provider.base {
+            return self.machines.offered(route.machine.as_ref()?.id)?.window;
+        }
         match (provider.wire, provider.pricing) {
             (Wire::AnthropicMessages, _) => {
-                let endpoint = self.endpoint(team, provider).ok()?;
+                let endpoint = self.endpoint(route.team, provider).ok()?;
                 self.anthropic_model(&endpoint, model).await.context_length
             }
             (Wire::ChatCompletions(Dialect::OpenRouter), _) => {
@@ -538,6 +589,20 @@ fn catalog_model(model: &PricedModel) -> ProviderModel {
         priced_as: None,
         efforts: summary.efforts.clone(),
         default_effort: summary.default_effort,
+    }
+}
+
+/// The dialect a machine's model server is spoken to in: its provider's, which the registry makes
+/// chat completions (`providers` checks it).
+fn machine_dialect(provider: &ProviderDef) -> Dialect {
+    match provider.wire {
+        Wire::ChatCompletions(dialect) => dialect,
+        Wire::OpenAiResponses | Wire::AnthropicMessages => {
+            panic!(
+                "{}: a machine's model server speaks chat completions",
+                provider.id
+            )
+        }
     }
 }
 
@@ -640,10 +705,19 @@ mod tests {
         providers::find(id).unwrap()
     }
 
+    /// `provider`'s calls, paid by `team`.
+    fn on(team: Team, provider: &'static ProviderDef) -> Route {
+        Route {
+            team,
+            provider,
+            machine: None,
+        }
+    }
+
     /// `model` at `provider` says "hi", with no tools.
     async fn call(
         inference: &Inference,
-        provider: &ProviderDef,
+        provider: &'static ProviderDef,
         model: &str,
         options: CallOptions,
     ) -> Result<Completion, ChatError> {
@@ -656,7 +730,7 @@ mod tests {
             on_delta: &ignore_delta,
         };
         match inference
-            .complete(Team::FIRST, provider, &call, std::future::pending())
+            .complete(&on(Team::FIRST, provider), &call, std::future::pending())
             .await?
         {
             Ended::Replied(completion) => Ok(completion),
@@ -978,13 +1052,9 @@ mod tests {
             tools: &[],
             on_delta: &ignore_delta,
         };
+        let route = on(Team::FIRST, provider("anthropic"));
         let (ended, ()) = tokio::join!(
-            inference.complete(
-                Team::FIRST,
-                provider("anthropic"),
-                &call,
-                stop_now.notified()
-            ),
+            inference.complete(&route, &call, stop_now.notified()),
             async {
                 tokio::time::timeout(Duration::from_secs(10), release_now.notified())
                     .await
@@ -1132,7 +1202,10 @@ mod tests {
             ("openai", OPENAI_KEY),
         ] {
             let missing = NotReady::NoKey(slot);
-            assert_eq!(inference.ready(Team::FIRST, provider(id)), Err(missing));
+            assert_eq!(
+                inference.ready(&on(Team::FIRST, provider(id))),
+                Err(missing)
+            );
             assert_eq!(
                 call(&inference, provider(id), "m", CallOptions::default())
                     .await
@@ -1152,7 +1225,10 @@ mod tests {
             );
         }
         // The owner's model server needs none.
-        assert_eq!(inference.ready(Team::FIRST, provider("ollama")), Ok(()));
+        assert_eq!(
+            inference.ready(&on(Team::FIRST, provider("ollama"))),
+            Ok(())
+        );
         // Only OpenRouter's catalog was asked for.
         assert_eq!(fake.seen().len(), 1);
         // The message names both ways to fix it.
@@ -1204,9 +1280,9 @@ mod tests {
             var: "DIRECTOR_OLLAMA_URL",
         };
         for team in [owners, other] {
-            assert_eq!(off.ready(team, ollama), Err(unset));
+            assert_eq!(off.ready(&on(team, ollama)), Err(unset));
             let refused = off
-                .complete(team, ollama, &call, std::future::pending())
+                .complete(&on(team, ollama), &call, std::future::pending())
                 .await;
             assert_eq!(refused.err(), Some(ChatError::NotConfigured(unset)));
             let list = off.models(team, ollama).await;
@@ -1220,11 +1296,11 @@ mod tests {
         // Set: the owner's teams use it, and another team gets nothing of it.
         let set = at(Some(fake.base.clone()));
         let theirs = NotReady::OwnersOnly { label: "Ollama" };
-        assert_eq!(set.ready(owners, ollama), Ok(()));
+        assert_eq!(set.ready(&on(owners, ollama)), Ok(()));
         assert_eq!(set.base_for(owners, ollama), Ok(&fake.base));
-        assert_eq!(set.ready(other, ollama), Err(theirs));
+        assert_eq!(set.ready(&on(other, ollama)), Err(theirs));
         let refused = set
-            .complete(other, ollama, &call, std::future::pending())
+            .complete(&on(other, ollama), &call, std::future::pending())
             .await;
         assert_eq!(refused.err(), Some(ChatError::NotConfigured(theirs)));
         let list = set.models(other, ollama).await;
@@ -1235,7 +1311,10 @@ mod tests {
         );
         // The other providers are any team's: its own keys decide.
         let openai = provider("openai");
-        assert_eq!(set.ready(other, openai), Err(NotReady::NoKey(OPENAI_KEY)));
+        assert_eq!(
+            set.ready(&on(other, openai)),
+            Err(NotReady::NoKey(OPENAI_KEY))
+        );
 
         // Nothing was sent anywhere.
         assert_eq!(fake.seen().len(), 0);
@@ -1247,19 +1326,19 @@ mod tests {
         let keys = Keys::detached(&[]);
         let inference = inference(&fake, Arc::clone(&keys));
         let openai = provider("openai");
-        assert!(inference.ready(Team::FIRST, openai).is_err());
+        assert!(inference.ready(&on(Team::FIRST, openai)).is_err());
 
         keys.save(Team::FIRST, OPENAI_KEY, "sk-saved-later")
             .await
             .unwrap();
-        assert_eq!(inference.ready(Team::FIRST, openai), Ok(()));
+        assert_eq!(inference.ready(&on(Team::FIRST, openai)), Ok(()));
         call(&inference, openai, "m", CallOptions::default())
             .await
             .unwrap();
         // Removing it takes effect at once too.
         keys.remove(Team::FIRST, OPENAI_KEY).await.unwrap();
         assert_eq!(
-            inference.ready(Team::FIRST, openai),
+            inference.ready(&on(Team::FIRST, openai)),
             Err(NotReady::NoKey(OPENAI_KEY))
         );
 

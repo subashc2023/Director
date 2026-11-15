@@ -24,6 +24,11 @@ tool_policies: { [key in string]: Policy },
  */
 provider: string | null, 
 /**
+ * Required with provider `machine`, and only then: one of the caller's machines, whose model
+ * server runs the model.
+ */
+model_machine_id?: number | null, 
+/**
  * `null` or left out: the model's default.
  */
 effort?: Effort | null, 

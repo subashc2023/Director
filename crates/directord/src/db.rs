@@ -618,6 +618,12 @@ const MIGRATIONS: &[&str] = &[
         expires_at TEXT NOT NULL
     ) STRICT;
     CREATE INDEX password_resets_by_creator ON password_resets(created_by);",
+    // 27: the machine a chat's model runs on, for provider `machine` (`plans/machines-as-supply.md`):
+    // one of the account's machines, whose model server it offers. It may be another machine than
+    // the one its folders are on (`machine_id`). NULL for every other provider, and once that
+    // machine is removed; the chat then makes no call until another model is picked.
+    "ALTER TABLE chat_sessions ADD COLUMN model_machine_id INTEGER REFERENCES machines(id)
+        CHECK (model_machine_id IS NULL OR provider = 'machine');",
 ];
 
 /// The schema version this build writes: the number of migrations.
@@ -1446,6 +1452,58 @@ mod tests {
         let next: i64 = conn.query_row(insert, [], |r| r.get(0)).unwrap();
         assert_eq!(next, 2);
         assert!(conn.query_row(insert, [], |r| r.get::<_, i64>(0)).is_err());
+    }
+
+    #[test]
+    fn migration_27_runs_earlier_chats_on_no_machine_and_ties_a_model_machine_to_its_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("director.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        for sql in &MIGRATIONS[..26] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 26).unwrap();
+        conn.execute_batch(
+            "INSERT INTO users (id, email, name, password_hash) VALUES (1, 'a@x', 'A', 'x');
+             INSERT INTO chat_sessions (id, title, model) VALUES (1, 'earlier', 'a/b');
+             INSERT INTO machines (id, user_id, name, os, token_hash)
+                 VALUES (1, 1, 'gufo', 'linux', 'h');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let db = Db::open(&path).unwrap();
+
+        assert_eq!(
+            query::<Option<i64>>(&db, "SELECT model_machine_id FROM chat_sessions"),
+            [None]
+        );
+        let conn = db.0.lock().unwrap();
+        // Only a chat on provider `machine` names one.
+        let on_gufo = "UPDATE chat_sessions SET model_machine_id = 1";
+        assert!(conn.execute(on_gufo, []).is_err());
+        conn.execute(
+            "UPDATE chat_sessions SET provider = 'machine', model_machine_id = 1",
+            [],
+        )
+        .unwrap();
+        assert!(
+            conn.execute("UPDATE chat_sessions SET provider = 'ollama'", [])
+                .is_err()
+        );
+        // The machine can't be deleted while a chat's model runs on it.
+        assert!(
+            conn.execute("DELETE FROM machines WHERE id = 1", [])
+                .is_err()
+        );
+        conn.execute("UPDATE chat_sessions SET model_machine_id = NULL", [])
+            .unwrap();
+        assert_eq!(
+            conn.execute("DELETE FROM machines WHERE id = 1", [])
+                .unwrap(),
+            1
+        );
     }
 
     /// A database as version 19 left it, with `inserts` run against it.

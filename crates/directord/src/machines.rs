@@ -90,6 +90,9 @@ pub struct Machine {
     pub os: String,
     /// Whether its link is open now, so requests reach it.
     pub online: bool,
+    /// Whether it is online and offers a model server (`director-machine models`), whose models
+    /// `GET /api/machines/:id/models` lists.
+    pub offers_models: bool,
     /// When its link last opened or closed. UTC, RFC 3339 with milliseconds.
     pub last_seen_at: String,
     pub created_at: String,
@@ -205,6 +208,15 @@ impl Machines {
     /// Ends every machine's link and fails every waiting call: the daemon is shutting down.
     pub fn close(&self) {
         self.relay.close();
+    }
+
+    /// `machine` as its link has it now: online or not, and offering models or not.
+    fn as_linked(&self, machine: Machine) -> Machine {
+        Machine {
+            online: self.is_online(machine.id),
+            offers_models: self.offered(machine.id).is_some(),
+            ..machine
+        }
     }
 
     /// What machine `id` offers, while its link is open.
@@ -630,6 +642,7 @@ async fn list(
                     name: row.get(1)?,
                     os: row.get(2)?,
                     online: false,
+                    offers_models: false,
                     last_seen_at: row.get(3)?,
                     created_at: row.get(4)?,
                 })
@@ -639,10 +652,7 @@ async fn list(
         .await?;
     let listed = rows
         .into_iter()
-        .map(|machine| Machine {
-            online: machines.is_online(machine.id),
-            ..machine
-        })
+        .map(|machine| machines.as_linked(machine))
         .collect();
     Ok(Json(MachineList {
         this_computer,
@@ -754,6 +764,7 @@ async fn rename(
                         name: row.get(1)?,
                         os: row.get(2)?,
                         online: false,
+                        offers_models: false,
                         last_seen_at: row.get(3)?,
                         created_at: row.get(4)?,
                     })
@@ -763,15 +774,12 @@ async fn rename(
         })
         .await?
         .ok_or_else(no_such_machine)?;
-    Ok(Json(Machine {
-        online: machines.is_online(renamed.id),
-        ..renamed
-    }))
+    Ok(Json(machines.as_linked(renamed)))
 }
 
 /// `DELETE /api/machines/:id`: removes one of the caller's machines. Its token stops working at
-/// once, its link closes, calls waiting on it fail, and the caller's chats on it lose their
-/// folders.
+/// once, its link closes, calls waiting on it fail, the caller's chats on it lose their folders,
+/// and those whose model ran on it lose their model machine.
 async fn remove(
     State(machines): State<Arc<Machines>>,
     Extension(user): Extension<UserId>,
@@ -784,6 +792,12 @@ async fn remove(
             tx.execute(
                 "UPDATE chat_sessions SET machine_id = NULL, folders = '[]'
                  WHERE machine_id = ?1 AND user_id = ?2",
+                params![id, user.0],
+            )?;
+            // They keep provider `machine`, so they make no call until another model is picked.
+            tx.execute(
+                "UPDATE chat_sessions SET model_machine_id = NULL
+                 WHERE model_machine_id = ?1 AND user_id = ?2",
                 params![id, user.0],
             )?;
             let removed = tx.execute(

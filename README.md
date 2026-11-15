@@ -245,7 +245,8 @@ Then, on that computer:
 
 A chat picks its machine at the top of the folder menu. The server must be `https://`, or plain
 `http://` to the same computer. Removing the machine (Settings → Machines) stops its token at
-once, and its chats lose their folders; the program then exits saying so.
+once, its chats lose their folders, and those whose model ran on it need another; the program
+then exits saying so.
 
 ### Models on a machine
 

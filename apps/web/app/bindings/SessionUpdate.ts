@@ -15,6 +15,11 @@ hidden_toolsets: Array<string> | null,
  */
 tool_policies: { [key in string]: Policy } | null, provider: string | null, 
 /**
+ * Left out: unchanged, and cleared when `provider` moves the session off `machine`. Moving
+ * it onto `machine` needs one of the caller's machines here; another provider takes `null`.
+ */
+model_machine_id?: number | null, 
+/**
  * Left out: unchanged. `null`: the model's default. The daemon doesn't check that the model
  * takes the level: a model call it can't take fails with the provider's message (OpenRouter
  * uses the nearest level the model has).

@@ -566,7 +566,12 @@ mod tests {
             match provider.base {
                 Base::Fixed(url) => assert!(url.starts_with("https://") || keyless, "{url}"),
                 Base::Variable(var) => assert!(keyless, "{var}"),
-                Base::Machine => assert!(keyless, "{}", provider.id),
+                // Reached through a machine, which forwards chat completions alone.
+                Base::Machine => assert!(
+                    keyless && matches!(provider.wire, Wire::ChatCompletions(_)),
+                    "{}",
+                    provider.id
+                ),
             }
         }
         let slots: Vec<&str> = all()

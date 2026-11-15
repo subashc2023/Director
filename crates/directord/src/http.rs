@@ -2465,6 +2465,31 @@ mod tests {
         while !(machines.is_online(mine) && machines.is_online(bare)) {
             tokio::task::yield_now().await;
         }
+        // The list says which offer models.
+        let (_, _, listed) = send_with(
+            &app,
+            Method::GET,
+            "/api/machines",
+            HOST,
+            &[("cookie", &cookie)],
+            None,
+        )
+        .await;
+        let offering: Vec<(String, bool)> = json_of(&listed)["machines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| {
+                (
+                    m["name"].as_str().unwrap().to_owned(),
+                    m["offers_models"] == true,
+                )
+            })
+            .collect();
+        assert_eq!(
+            offering,
+            [("gufo".to_owned(), true), ("Laptop".to_owned(), false)]
+        );
         let (status, body) = get(mine).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let models = body["models"].as_array().unwrap();

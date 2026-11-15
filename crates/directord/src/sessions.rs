@@ -47,6 +47,10 @@ pub struct Session {
     /// A `providers` id: where the session's model calls go and whose key pays. A change
     /// applies from the session's next model call.
     pub provider: String,
+    /// With provider `machine`: the machine (`GET /api/machines`) whose model server its model
+    /// runs on, which needn't be the one its folders are on. `null` for every other provider, and
+    /// once that machine was removed: the chat then makes no call until another model is picked.
+    pub model_machine_id: Option<i64>,
     /// The thinking level its model calls ask for; `null`: the model's default. A change applies
     /// from the session's next model call.
     pub effort: Option<Effort>,
@@ -110,6 +114,10 @@ pub struct NewSession {
     pub tool_policies: BTreeMap<String, Policy>,
     /// Defaults to `providers::DEFAULT_PROVIDER`.
     pub provider: Option<String>,
+    /// Required with provider `machine`, and only then: one of the caller's machines, whose model
+    /// server runs the model.
+    #[ts(optional = nullable)]
+    pub model_machine_id: Option<i64>,
     /// `null` or left out: the model's default.
     #[ts(optional = nullable)]
     pub effort: Option<Effort>,
@@ -156,6 +164,11 @@ pub struct SessionUpdate {
     /// Merged into the session's policies: tools left out keep theirs.
     pub tool_policies: Option<BTreeMap<String, Policy>>,
     pub provider: Option<String>,
+    /// Left out: unchanged, and cleared when `provider` moves the session off `machine`. Moving
+    /// it onto `machine` needs one of the caller's machines here; another provider takes `null`.
+    #[serde(default, with = "present")]
+    #[ts(optional, as = "Option<Option<i64>>")]
+    pub model_machine_id: Option<Option<i64>>,
     /// Left out: unchanged. `null`: the model's default. The daemon doesn't check that the model
     /// takes the level: a model call it can't take fails with the provider's message (OpenRouter
     /// uses the nearest level the model has).
@@ -291,6 +304,9 @@ pub struct Settings {
     pub folders: Vec<String>,
     /// The machine they are on; `None`: this computer.
     pub machine: Option<OnMachine>,
+    /// The machine its model runs on, for provider `machine`; `None` otherwise, or once it was
+    /// removed.
+    pub model_machine: Option<OnMachine>,
     /// Whose keys pay for its calls (`team`); `None` when its account is no longer in its team.
     pub team: Option<Team>,
     /// Whether its account is the operator, the one account this computer may serve
@@ -299,8 +315,8 @@ pub struct Settings {
 }
 
 const COLUMNS: &str = "id, title, model, hidden_toolsets, tool_policies, awaiting_call_id, \
-                       provider, effort, max_output_tokens, folders, machine_id, team_id, \
-                       created_at, updated_at";
+                       provider, model_machine_id, effort, max_output_tokens, folders, \
+                       machine_id, team_id, created_at, updated_at";
 
 fn session_from_row(row: &rusqlite::Row) -> rusqlite::Result<Session> {
     let tools = tool_settings_from_row(row)?;
@@ -312,6 +328,7 @@ fn session_from_row(row: &rusqlite::Row) -> rusqlite::Result<Session> {
         hidden_toolsets: tools.hidden_toolsets,
         awaiting_approval: row.get("awaiting_call_id")?,
         provider: row.get("provider")?,
+        model_machine_id: row.get("model_machine_id")?,
         effort: effort_from_row(row)?,
         max_output_tokens: row.get("max_output_tokens")?,
         folders: folders_from_row(row)?,
@@ -481,6 +498,10 @@ pub struct Changes<'a> {
     /// Merged into the stored policies. Checked by `tools::check_policies`.
     pub tool_policies: Option<&'a BTreeMap<String, Policy>>,
     pub provider: Option<&'a str>,
+    /// One of the session's account's machines, with provider `machine` as it will be (the table's
+    /// CHECK); `Some(None)` clears it. Left out, it is kept while the provider stays `machine` and
+    /// cleared when it moves off.
+    pub model_machine_id: Option<Option<i64>>,
     /// `Some(None)` sets the model's default.
     pub effort: Option<Option<Effort>>,
     /// `Some(None)` sets the default; a limit must have passed `check_max_output_tokens`.
@@ -521,6 +542,10 @@ pub fn update(
                  folders = COALESCE(?11, folders),
                  machine_id = CASE WHEN ?11 IS NULL THEN machine_id ELSE ?12 END,
                  team_id = COALESCE(?13, team_id),
+                 model_machine_id = CASE WHEN ?14 THEN ?15
+                                         WHEN COALESCE(?6, provider) = 'machine'
+                                             THEN model_machine_id
+                                         ELSE NULL END,
                  updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
              WHERE id = ?1 AND user_id = ?2 RETURNING {COLUMNS}"
         ),
@@ -537,7 +562,9 @@ pub fn update(
             changes.max_output_tokens.flatten(),
             changes.folders.map(|folders| list_json(folders.paths)),
             changes.folders.and_then(|folders| folders.machine_id),
-            changes.team_id
+            changes.team_id,
+            changes.model_machine_id.is_some(),
+            changes.model_machine_id.flatten()
         ],
         session_from_row,
     )
@@ -590,20 +617,25 @@ pub fn settings(conn: &Connection, id: i64) -> rusqlite::Result<Settings> {
     let (settings, user) = conn.query_row(
         "SELECT s.model, s.hidden_toolsets, s.tool_policies, s.provider, s.effort,
                 s.max_output_tokens, s.folders, s.machine_id, m.name AS machine_name,
-                m.os AS machine_os, s.user_id
+                m.os AS machine_os, s.model_machine_id, mm.name AS model_machine_name,
+                mm.os AS model_machine_os, s.user_id
          FROM chat_sessions s LEFT JOIN machines m ON m.id = s.machine_id
+              LEFT JOIN machines mm ON mm.id = s.model_machine_id
          WHERE s.id = ?1",
         [id],
         |row| {
-            let machine_id: Option<i64> = row.get("machine_id")?;
-            let machine = match machine_id {
-                Some(id) => Some(OnMachine {
-                    id,
-                    name: row.get("machine_name")?,
-                    os: row.get("machine_os")?,
-                }),
-                None => None,
+            let on_machine = |id: Option<i64>, prefix: &str| -> rusqlite::Result<_> {
+                id.map(|id| {
+                    Ok(OnMachine {
+                        id,
+                        name: row.get(format!("{prefix}_name").as_str())?,
+                        os: row.get(format!("{prefix}_os").as_str())?,
+                    })
+                })
+                .transpose()
             };
+            let machine = on_machine(row.get("machine_id")?, "machine")?;
+            let model_machine = on_machine(row.get("model_machine_id")?, "model_machine")?;
             let settings = Settings {
                 model: row.get("model")?,
                 tools: tool_settings_from_row(row)?,
@@ -615,6 +647,7 @@ pub fn settings(conn: &Connection, id: i64) -> rusqlite::Result<Settings> {
                 },
                 folders: folders_from_row(row)?,
                 machine,
+                model_machine,
                 team: None,
                 this_computer: false,
             };

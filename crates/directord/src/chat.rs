@@ -56,11 +56,11 @@ use crate::compaction;
 use crate::context::{self, ChatContext, ContextSnapshot, Skill};
 use crate::db::Db;
 use crate::http::{ApiError, ApiErrorBody};
-use crate::inference::{Ended, Inference};
+use crate::inference::{Ended, Inference, Route};
 use crate::machines::{self, Machines, OnMachine};
 use crate::money::UsdNanos;
 use crate::openrouter::OpenRouter;
-use crate::providers::{self, NotReady, ProviderDef};
+use crate::providers::{self, Base, NotReady, ProviderDef};
 use crate::sentinel::{self, DENIALS_IN_A_ROW, Sentinel, Stage, Verdict};
 use crate::sessions::{
     self, NewSession, NewSessionReply, QueuedMessage, Session, SessionContext, SessionDefaults,
@@ -100,6 +100,9 @@ const MAX_RETRY_WAIT: Duration = Duration::from_secs(60);
 /// Why a chat can't use its team's keys or projects. Only possible once an account can leave a
 /// team.
 const NOT_IN_TEAM: &str = "this chat's account is no longer in the team that pays for it";
+/// Why a session can't be on provider `machine` as asked.
+const NEEDS_MODEL_MACHINE: &str = "a session on provider machine needs model_machine_id: one of \
+                                   your machines, whose model server runs its model";
 /// Tool calls run from one model reply; the rest get a "not run" result.
 const MAX_TOOL_CALLS_PER_REPLY: usize = 64;
 /// The result of a call the user denied.
@@ -671,20 +674,28 @@ impl Chat {
         self
     }
 
-    /// `NotConfigured` when session `id`'s team can't use `provider` now, and `Invalid` when its
-    /// account is no longer in that team. A provider this build doesn't know passes: the turn
-    /// says so in the transcript.
+    /// `NotConfigured` when session `id`'s team can't use `provider` now (or, on provider
+    /// `machine`, its model's machine was removed), and `Invalid` when its account is no longer in
+    /// that team. A provider this build doesn't know passes: the turn says so in the transcript.
     async fn check_ready(&self, id: i64, provider: &str) -> Result<(), SessionError> {
-        let team = self
+        let settings = self
             .db
-            .call(move |conn| sessions::team(conn, id))
-            .await?
+            .call(move |conn| sessions::settings(conn, id))
+            .await?;
+        let team = settings
+            .team
             .ok_or_else(|| SessionError::Invalid(NOT_IN_TEAM.to_owned()))?;
         match providers::find(provider) {
-            Some(provider) => self
-                .inference
-                .ready(team, provider)
-                .map_err(SessionError::NotConfigured),
+            Some(provider) => {
+                let route = Route {
+                    team,
+                    provider,
+                    machine: settings.model_machine,
+                };
+                self.inference
+                    .ready(&route)
+                    .map_err(SessionError::NotConfigured)
+            }
             None => Ok(()),
         }
     }
@@ -704,6 +715,30 @@ impl Chat {
             // Every account has a personal team (`teams::ensure_personal`).
             None => SessionError::Db(rusqlite::Error::QueryReturnedNoRows),
         })
+    }
+
+    /// The machine a session of `user`'s on `provider` runs its model on, from `id`: one of their
+    /// machines for provider `machine`, which needs one, and none for any other provider, which
+    /// takes none. `Invalid` otherwise.
+    async fn model_machine(
+        &self,
+        user: UserId,
+        provider: &ProviderDef,
+        id: Option<i64>,
+    ) -> Result<Option<OnMachine>, SessionError> {
+        match (provider.base, id) {
+            (Base::Machine, Some(id)) => self.env.machines.find(user, id).await?.map_or_else(
+                || Err(SessionError::Invalid(format!("no machine {id}"))),
+                |machine| Ok(Some(machine)),
+            ),
+            (Base::Machine, None) => Err(SessionError::Invalid(NEEDS_MODEL_MACHINE.to_owned())),
+            (_, Some(_)) => Err(SessionError::Invalid(format!(
+                "model_machine_id is for provider {}, not {}",
+                providers::MACHINE_PROVIDER,
+                provider.id
+            ))),
+            (_, None) => Ok(None),
+        }
     }
 
     /// `user`'s machine `id` (`None`: this computer); `Invalid` when it isn't theirs.
@@ -934,8 +969,17 @@ impl Chat {
             sessions::check_max_output_tokens(tokens).map_err(SessionError::Invalid)?;
         }
         let team = self.team(user, input.team_id).await?;
+        let model_machine = self
+            .model_machine(user, provider, input.model_machine_id)
+            .await?;
+        let model_machine_id = model_machine.as_ref().map(|machine| machine.id);
+        let route = Route {
+            team,
+            provider,
+            machine: model_machine,
+        };
         self.inference
-            .ready(team, provider)
+            .ready(&route)
             .map_err(SessionError::NotConfigured)?;
         let machine = self.machine(user, input.machine_id).await?;
         let folders = match input.folders {
@@ -960,12 +1004,12 @@ impl Chat {
             .db
             .call(move |conn| {
                 let tx = conn.transaction()?;
-                if let Some(id) = machine_id
-                    && machines::find(&tx, user, id)?.is_none()
-                {
-                    return Ok(Err(SessionError::Invalid(format!(
-                        "machine {id} was removed"
-                    ))));
+                for id in [machine_id, model_machine_id].into_iter().flatten() {
+                    if machines::find(&tx, user, id)?.is_none() {
+                        return Ok(Err(SessionError::Invalid(format!(
+                            "machine {id} was removed"
+                        ))));
+                    }
                 }
                 if teams::usable(&tx, user, team.id)?.is_none() {
                     return Ok(Err(SessionError::Invalid(format!(
@@ -976,12 +1020,15 @@ impl Chat {
                 let owner = sessions::Owner { user, team };
                 let mut session =
                     sessions::create(&tx, owner, &title, &model, &tools, provider.id, options)?;
-                if !folders.is_empty() || machine_id.is_some() {
+                if !folders.is_empty() || machine_id.is_some() || model_machine_id.is_some() {
                     let changes = sessions::Changes {
-                        folders: Some(sessions::Folders {
-                            machine_id,
-                            paths: &folders,
-                        }),
+                        folders: (!folders.is_empty() || machine_id.is_some()).then_some(
+                            sessions::Folders {
+                                machine_id,
+                                paths: &folders,
+                            },
+                        ),
+                        model_machine_id: model_machine_id.map(Some),
                         ..Default::default()
                     };
                     session = sessions::update(&tx, user, session.id, &changes)?
@@ -1023,11 +1070,17 @@ impl Chat {
         }
         let tool_policies = update.tool_policies;
         let provider = update.provider;
+        let model_machine_id = update.model_machine_id;
         let effort = update.effort;
         let max_output_tokens = update.max_output_tokens;
         let team_id = update.team_id;
         if let Some(provider) = &provider {
             providers::check_provider(provider).map_err(SessionError::Invalid)?;
+        }
+        if let Some(Some(id)) = model_machine_id
+            && self.env.machines.find(user, id).await?.is_none()
+        {
+            return Err(SessionError::Invalid(format!("no machine {id}")));
         }
         if let Some(Some(tokens)) = max_output_tokens {
             sessions::check_max_output_tokens(tokens).map_err(SessionError::Invalid)?;
@@ -1076,11 +1129,32 @@ impl Chat {
                         return Ok(Err(why));
                     }
                 }
-                // Removed since its folders were checked: they can't be stored on it.
-                if let Some((Some(machine_id), _)) = &folders
-                    && machines::find(&tx, user, *machine_id)?.is_none()
-                {
-                    return Ok(Err(format!("machine {machine_id} was removed")));
+                // A session on provider `machine` names the machine its model runs on, and only
+                // such a session names one.
+                let next_provider = provider.as_deref().unwrap_or(&current.provider);
+                let on_machine = next_provider == providers::MACHINE_PROVIDER;
+                let joining = on_machine && current.provider != providers::MACHINE_PROVIDER;
+                match model_machine_id {
+                    Some(Some(_)) if !on_machine => {
+                        return Ok(Err(format!(
+                            "model_machine_id is for provider {}, not {next_provider}",
+                            providers::MACHINE_PROVIDER
+                        )));
+                    }
+                    Some(None) if on_machine => return Ok(Err(NEEDS_MODEL_MACHINE.to_owned())),
+                    None if joining => return Ok(Err(NEEDS_MODEL_MACHINE.to_owned())),
+                    _ => {}
+                }
+                // Removed since its folders or its model machine were checked: neither can be
+                // stored on it.
+                let checked = [
+                    folders.as_ref().and_then(|(machine_id, _)| *machine_id),
+                    model_machine_id.flatten(),
+                ];
+                for machine_id in checked.into_iter().flatten() {
+                    if machines::find(&tx, user, machine_id)?.is_none() {
+                        return Ok(Err(format!("machine {machine_id} was removed")));
+                    }
                 }
                 if let Some(team) = team_id
                     && teams::usable(&tx, user, team)?.is_none()
@@ -1088,8 +1162,13 @@ impl Chat {
                     return Ok(Err(format!("no team {team}")));
                 }
                 // A provider picked here is one the session's team, as it will be, may use at
-                // all. A key it lacks can still be added.
-                if let Some(picked) = provider.as_deref().and_then(providers::find) {
+                // all. A key it lacks can still be added. A machine's models are its owner's in
+                // any team.
+                if let Some(picked) = provider
+                    .as_deref()
+                    .and_then(providers::find)
+                    .filter(|picked| !matches!(picked.base, Base::Machine))
+                {
                     let team = match team_id {
                         Some(team) => teams::usable(&tx, user, team)?,
                         None => sessions::team(&tx, id)?,
@@ -1103,6 +1182,7 @@ impl Chat {
                     hidden_toolsets: hidden_toolsets.as_deref(),
                     tool_policies: tool_policies.as_ref(),
                     provider: provider.as_deref(),
+                    model_machine_id,
                     effort,
                     max_output_tokens,
                     folders: folders
@@ -1200,7 +1280,7 @@ impl Chat {
         self.owned(user, id).await?;
         let (system, specs, history, settings) =
             self.db.call(move |conn| read_request(conn, id)).await?;
-        let (provider, team) = callable(&settings).map_err(SessionError::Invalid)?;
+        let route = callable(&settings).map_err(SessionError::Invalid)?;
         let messages = request_messages(system, history);
         let call = Call {
             model: &settings.model,
@@ -1211,14 +1291,14 @@ impl Chat {
         };
         let body = self
             .inference
-            .request_body(team, provider, &call)
+            .request_body(&route, &call)
             .await
             .map_err(|err| match err {
                 ChatError::NotConfigured(why) => SessionError::NotConfigured(why),
                 other => SessionError::Invalid(other.to_string()),
             })?;
         Ok(NextRequest {
-            provider: provider.id.to_owned(),
+            provider: route.provider.id.to_owned(),
             model: settings.model.clone(),
             body,
         })
@@ -1598,11 +1678,7 @@ impl Chat {
             .call(move |conn| sessions::settings(conn, id))
             .await?;
         let window = match callable(&settings) {
-            Ok((provider, team)) => {
-                self.inference
-                    .context_window(team, provider, &settings.model)
-                    .await
-            }
+            Ok(route) => self.inference.context_window(&route, &settings.model).await,
             Err(_) => None,
         };
         let context = self
@@ -1998,21 +2074,14 @@ async fn drive_turn(
             let settings = db
                 .call(move |conn| sessions::settings(conn, session))
                 .await?;
-            let (provider, team) = match callable(&settings) {
-                Ok(callable) => callable,
+            let route = match callable(&settings) {
+                Ok(route) => route,
                 Err(why) => return notice(db, session, why).await,
             };
-            let window = window_of(inference, team, provider, &settings.model).await;
+            let window = window_of(inference, &route, &settings.model).await;
             let estimate = turn.estimate().await?;
             let compacted = turn
-                .compact(
-                    &settings,
-                    team,
-                    provider,
-                    window,
-                    focus.as_deref(),
-                    estimate,
-                )
+                .compact(&settings, &route, window, focus.as_deref(), estimate)
                 .await?;
             return match compacted {
                 Compacted::Done { cost } => {
@@ -2075,14 +2144,14 @@ async fn drive_turn(
         // during a turn applies from the next call: which tools run, not which are sent. The
         // system prompt and tools are the branch's own, as its system entry froze them; the
         // model learns of a change with the next user message.
-        let (system, history, settings, provider, team, specs, window, estimate) = loop {
+        let (system, history, settings, route, specs, window, estimate) = loop {
             let (system, specs, history, settings) =
                 db.call(move |conn| read_request(conn, session)).await?;
-            let (provider, team) = match callable(&settings) {
-                Ok(callable) => callable,
+            let route = match callable(&settings) {
+                Ok(route) => route,
                 Err(why) => return notice(db, session, why).await,
             };
-            let window = window_of(inference, team, provider, &settings.model).await;
+            let window = window_of(inference, &route, &settings.model).await;
             let fixed = compaction::tokens(system.chars().count())
                 .saturating_add(compaction::tokens(tool_chars(&specs)));
             let estimate = db
@@ -2090,9 +2159,7 @@ async fn drive_turn(
                 .await?;
             let limit = compaction::threshold(window, settings.options.output_limit());
             if estimate <= limit {
-                break (
-                    system, history, settings, provider, team, specs, window, estimate,
-                );
+                break (system, history, settings, route, specs, window, estimate);
             }
             if compacted {
                 let why = format!(
@@ -2105,7 +2172,7 @@ async fn drive_turn(
             }
             compacted = true;
             match turn
-                .compact(&settings, team, provider, window, None, estimate)
+                .compact(&settings, &route, window, None, estimate)
                 .await?
             {
                 Compacted::Done { cost } => stats.count(cost),
@@ -2143,7 +2210,7 @@ async fn drive_turn(
             tools: &specs,
             on_delta: &on_delta,
         };
-        let (reply, cut) = match turn.call_model(team, provider, &call).await? {
+        let (reply, cut) = match turn.call_model(&route, &call).await? {
             Called::Replied(reply) => (reply, false),
             Called::Cut { cost } => (cut_reply(&live.borrow(), &settings.model, cost), true),
             Called::Stopped => return Ok(()),
@@ -2153,7 +2220,7 @@ async fn drive_turn(
                 // Longer than the estimate said: compact, then make the call again.
                 overflowed = true;
                 match turn
-                    .compact(&settings, team, provider, window, None, estimate)
+                    .compact(&settings, &route, window, None, estimate)
                     .await?
                 {
                     Compacted::Done { cost } => {
@@ -2179,9 +2246,10 @@ async fn drive_turn(
 
         stats.count(reply.cost);
         let stored = reply.clone();
+        let (team, provider) = (route.team.id, route.provider.id);
         let entry = db
             .call(move |conn| {
-                chat_store::insert_assistant(conn, session, Some(team.id), provider.id, &stored)
+                chat_store::insert_assistant(conn, session, Some(team), provider, &stored)
             })
             .await?;
         live.send_modify(|live| live.entry = Some(entry));
@@ -2305,15 +2373,10 @@ enum Compacted {
 }
 
 impl Turn<'_> {
-    /// Makes `call` at `provider` with `team`'s key, trying again after a failure that passes
-    /// (`retry_wait`) with a notice each time. Each attempt has its own call number, so a client
-    /// drops what a failed one streamed.
-    async fn call_model(
-        &self,
-        team: Team,
-        provider: &ProviderDef,
-        call: &Call<'_>,
-    ) -> rusqlite::Result<Called> {
+    /// Makes `call` on `route`, trying again after a failure that passes (`retry_wait`) with a
+    /// notice each time. Each attempt has its own call number, so a client drops what a failed one
+    /// streamed.
+    async fn call_model(&self, route: &Route, call: &Call<'_>) -> rusqlite::Result<Called> {
         let next_call = || {
             self.live.send_replace(Live {
                 call: NEXT_CALL.fetch_add(1, Ordering::Relaxed),
@@ -2325,7 +2388,7 @@ impl Turn<'_> {
             next_call();
             let ended = self
                 .inference
-                .complete(team, provider, call, stopped(self.stop))
+                .complete(route, call, stopped(self.stop))
                 .await;
             let err = match ended {
                 Ok(Ended::Replied(reply)) => return Ok(Called::Replied(reply)),
@@ -2376,8 +2439,7 @@ impl Turn<'_> {
     async fn compact(
         &self,
         settings: &sessions::Settings,
-        team: Team,
-        provider: &'static ProviderDef,
+        route: &Route,
         window: u32,
         focus: Option<&str>,
         tokens_before: u32,
@@ -2418,7 +2480,7 @@ impl Turn<'_> {
             tools: &[],
             on_delta: &on_delta,
         };
-        let reply = match self.call_model(team, provider, &call).await? {
+        let reply = match self.call_model(route, &call).await? {
             Called::Replied(reply) => reply,
             Called::Cut { .. } => {
                 let why = "Stopped while compacting; nothing was compacted, and the summary \
@@ -2455,6 +2517,7 @@ impl Turn<'_> {
             tools: offered_tools(settings),
         };
         let cost = reply.cost;
+        let (team, provider) = (route.team.id, route.provider.id);
         let id = self
             .db
             .call(move |conn| {
@@ -2462,8 +2525,8 @@ impl Turn<'_> {
                 let id = chat_store::insert_compaction(
                     &tx,
                     session,
-                    Some(team.id),
-                    provider.id,
+                    Some(team),
+                    provider,
                     &reply,
                     &new,
                 )?;
@@ -2476,9 +2539,9 @@ impl Turn<'_> {
     }
 }
 
-/// The provider and the team a session's calls go to, or the notice that says why none can be
-/// made.
-fn callable(settings: &sessions::Settings) -> Result<(&'static ProviderDef, Team), String> {
+/// Where a session's calls go (its team, its provider and its model's machine), or the notice
+/// that says why none can be made.
+fn callable(settings: &sessions::Settings) -> Result<Route, String> {
     // Only a hand-edited database, or a provider a later build dropped, gets here: the API
     // refuses providers that aren't in the registry.
     let Some(provider) = providers::find(&settings.provider) else {
@@ -2490,13 +2553,17 @@ fn callable(settings: &sessions::Settings) -> Result<(&'static ProviderDef, Team
     let Some(team) = settings.team else {
         return Err(format!("The model call wasn't made: {NOT_IN_TEAM}."));
     };
-    Ok((provider, team))
+    Ok(Route {
+        team,
+        provider,
+        machine: settings.model_machine.clone(),
+    })
 }
 
-/// `model`'s window at `provider`, or `compaction::UNKNOWN_WINDOW` when it isn't known.
-async fn window_of(inference: &Inference, team: Team, provider: &ProviderDef, model: &str) -> u32 {
+/// `model`'s window on `route`, or `compaction::UNKNOWN_WINDOW` when it isn't known.
+async fn window_of(inference: &Inference, route: &Route, model: &str) -> u32 {
     inference
-        .context_window(team, provider, model)
+        .context_window(route, model)
         .await
         .unwrap_or(compaction::UNKNOWN_WINDOW)
 }
@@ -8791,6 +8858,221 @@ mod tests {
         assert!(!remote.join("ws/b.txt").exists());
         assert_eq!(running(&h).await, None);
         laptop_task.abort();
+    }
+
+    /// A chat whose model runs on one of its account's machines: chosen with the machine, which
+    /// must be the account's own; its turn streams through the machine's link at no cost, within
+    /// the window the machine stated; Stop ends the call on the machine. Offline, the call is
+    /// tried again and then fails saying so; removed, the chat asks for another model.
+    #[tokio::test]
+    async fn a_chat_on_a_machines_model_runs_there_free_and_says_when_it_cant() {
+        use director_machine::folders::Roots;
+        use director_machine::models::ModelServer;
+        use director_machine::protocol::{Offered, Shared};
+
+        use crate::chat_completions::fake::{Part, sse_bytes};
+
+        let h = harness(vec![]).await;
+        let rest = Arc::new(Notify::new());
+        let finish = json!({ "model": "qwen3:8b",
+                             "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }] });
+        let usage = json!({ "model": "qwen3:8b", "choices": [],
+                            "usage": { "prompt_tokens": 12, "completion_tokens": 2 } });
+        let model = FakeEndpoint::start(vec![
+            Reply::stream(vec![
+                Part::Bytes(sse_bytes(&[delta(json!({ "content": "Hel" }))])),
+                Part::Wait(Arc::clone(&rest)),
+                Part::Bytes(sse_bytes(&[
+                    delta(json!({ "content": "lo" })),
+                    finish,
+                    usage,
+                    json!("[DONE]"),
+                ])),
+            ]),
+            streams_then_holds(&[delta(json!({ "content": "Wai" }))]),
+        ])
+        .await;
+        let user = h.user;
+        let (gufo, theirs) =
+            h.db.call(move |conn| {
+                let other = insert_user(conn, "bo@example.com");
+                let add = |owner: UserId, name: &str| {
+                    conn.query_row(
+                        "INSERT INTO machines (user_id, name, os, token_hash)
+                         VALUES (?1, ?2, 'linux', ?2) RETURNING id",
+                        rusqlite::params![owner.0, name],
+                        |r| r.get::<_, i64>(0),
+                    )
+                };
+                Ok((add(user, "gufo")?, add(other, "Theirs")?))
+            })
+            .await
+            .unwrap();
+        let machines = Arc::clone(&h.chat.env.machines);
+        let data = dunce::canonicalize(h.files.path().join("data")).unwrap();
+        let server = Arc::new(ModelServer::new(
+            model.base.as_str().trim_end_matches('/').to_owned(),
+        ));
+        let offered = Offered {
+            window: Some(32_768),
+        };
+        let serving = tokio::spawn({
+            let machines = Arc::clone(&machines);
+            let shared = Shared::new(data, Roots::Under(Vec::new()));
+            async move {
+                machines
+                    .serve_in_process(gufo, shared, Some((server, offered)))
+                    .await;
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !machines.is_online(gufo) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("gufo links");
+        let uri = format!("/sessions/{SESSION}");
+        let patch = |fields: Value| {
+            let (app, uri) = (app(&h), uri.clone());
+            async move { call(&app, Method::PATCH, &uri, Some(fields)).await }
+        };
+
+        // Someone else's machine, no machine, and a machine beside another provider are refused.
+        for fields in [
+            json!({ "provider": "machine", "model": "qwen3:8b", "model_machine_id": theirs }),
+            json!({ "provider": "machine", "model": "qwen3:8b" }),
+            json!({ "provider": "anthropic", "model": "claude-haiku-5-5",
+                    "model_machine_id": gufo }),
+        ] {
+            let (status, body) = patch(fields.clone()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{fields}: {body}");
+        }
+        let theirs_new = json!({ "text": "hi", "provider": "machine", "model": "qwen3:8b",
+                                 "model_machine_id": theirs, "hidden_toolsets": [],
+                                 "tool_policies": {} });
+        let (status, body) = call(&app(&h), Method::POST, "/sessions", Some(theirs_new)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let (status, body) =
+            patch(json!({ "provider": "machine", "model": "qwen3:8b", "model_machine_id": gufo }))
+                .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            (&body["provider"], &body["model_machine_id"]),
+            (&json!("machine"), &json!(gufo))
+        );
+
+        // A turn streams its reply through gufo, and it costs nothing.
+        h.chat
+            .send(h.user, SESSION, "hi".into(), None)
+            .await
+            .unwrap();
+        h.streamed(SESSION, "Hel").await;
+        rest.notify_one();
+        h.ended(SESSION).await;
+        let entries = h.transcript().await;
+        let Some(ChatEntry::Assistant { text, cost, .. }) = entries.last() else {
+            panic!("{:?}", kinds(&entries));
+        };
+        assert_eq!(
+            (text.as_deref(), cost.map(UsdNanos::nanos)),
+            (Some("Hello"), Some(0))
+        );
+        {
+            let seen = model.seen();
+            assert_eq!(seen[0].path, "/chat/completions");
+            assert_eq!(seen[0].body["model"], "qwen3:8b");
+            assert!(seen[0].body["max_tokens"].is_u64(), "{}", seen[0].body);
+        }
+        let context = h.chat.context(h.user, SESSION).await.unwrap();
+        assert_eq!(
+            (context.window_tokens, context.window_known),
+            (32_768, true)
+        );
+        // Moved to another provider, the chat leaves its machine; back on gufo, it names it again.
+        let (status, body) =
+            patch(json!({ "provider": "openrouter", "model": "vendor/model" })).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["model_machine_id"], Value::Null);
+        let (status, body) =
+            patch(json!({ "provider": "machine", "model": "qwen3:8b", "model_machine_id": gufo }))
+                .await;
+        assert_eq!(
+            (status, &body["model_machine_id"]),
+            (StatusCode::OK, &json!(gufo))
+        );
+
+        // Stop ends the call on gufo, which closes its connection to the model server.
+        h.chat
+            .send(h.user, SESSION, "again".into(), None)
+            .await
+            .unwrap();
+        h.streamed(SESSION, "Wai").await;
+        h.chat.stop(h.user, SESSION).await.unwrap();
+        h.ended(SESSION).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while model.abandoned() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the model server sees its connection closed");
+
+        // Offline, the call is tried again, then fails saying why.
+        serving.abort();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while machines.is_online(gufo) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("gufo goes offline");
+        let entries = h.say("once more").await;
+        let notices: Vec<&str> = entries
+            .iter()
+            .filter(|entry| matches!(entry, ChatEntry::Notice { .. }))
+            .map(notice_text)
+            .collect();
+        let tail = &notices[notices.len() - MODEL_ATTEMPTS as usize..];
+        assert!(
+            tail[..3]
+                .iter()
+                .all(|notice| notice.starts_with("Trying the model call again")),
+            "{tail:?}"
+        );
+        assert_eq!(
+            tail[3],
+            "The model call failed: the model is unavailable: gufo is offline; start \
+             director-machine there, or pick another machine"
+        );
+
+        // Removed, the chat keeps its provider but needs another model.
+        let app_machines = crate::machines::routes()
+            .layer(axum::Extension(user))
+            .with_state(Arc::clone(&machines));
+        let removed = app_machines
+            .oneshot(
+                Request::delete(format!("/machines/{gufo}"))
+                    .header(header::HOST, "127.0.0.1:7777")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(removed.status(), StatusCode::NO_CONTENT);
+        let (status, body) = call(&app(&h), Method::GET, &uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            (
+                &body["session"]["provider"],
+                &body["session"]["model_machine_id"]
+            ),
+            (&json!("machine"), &Value::Null)
+        );
+        match h.chat.send(h.user, SESSION, "and now?".into(), None).await {
+            Err(SessionError::NotConfigured(NotReady::NoMachine)) => {}
+            other => panic!("{other:?}"),
+        }
     }
 
     async fn running(h: &Harness) -> Option<String> {

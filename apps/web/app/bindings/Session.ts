@@ -33,6 +33,12 @@ awaiting_approval: string | null,
  */
 provider: string, 
 /**
+ * With provider `machine`: the machine (`GET /api/machines`) whose model server its model
+ * runs on, which needn't be the one its folders are on. `null` for every other provider, and
+ * once that machine was removed: the chat then makes no call until another model is picked.
+ */
+model_machine_id: number | null, 
+/**
  * The thinking level its model calls ask for; `null`: the model's default. A change applies
  * from the session's next model call.
  */

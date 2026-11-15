@@ -486,3 +486,11 @@ subscriptions later.
      waits, which slows the model server's connection rather than buffering the reply.
    - The machine checks only that a completion's body is a JSON object, and follows no
      redirect.
+4. **Done.** Chats run on a machine's model.
+   - `Route` owns its `OnMachine` (a clone of the session's) rather than borrowing it, so a turn
+     can carry it beside the settings it came from.
+   - A machine's models are its owner's in any team, so picking provider `machine` skips the
+     server-provider check (`base_for`); readiness is having a machine. An offline machine is
+     still ready: its call fails `Unavailable`, which a turn tries again.
+   - Removal clears `model_machine_id` and keeps provider `machine`, so the chat answers "pick
+     another model" (503) instead of moving anywhere on its own.
