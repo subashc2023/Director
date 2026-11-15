@@ -623,8 +623,8 @@ pub fn repair(conn: &Connection, session: i64) -> rusqlite::Result<()> {
 
 /// Characters an entry adds to a request, as SQL: what a context's size is estimated from
 /// (`context_estimate`, `compaction_source`). A Claude or OpenAI reply counts its text and calls
-/// twice, since its native content repeats them (and a Claude reply's earlier-turn thinking isn't
-/// sent): the estimate errs long, so compaction comes a little early rather than too late.
+/// twice, since its native content repeats them: the estimate errs long, so compaction comes a
+/// little early rather than too late.
 const ENTRY_CHARS: &str = "length(COALESCE(text, '')) + length(COALESCE(tool_calls, ''))
                            + length(COALESCE(reasoning_details, ''))";
 
@@ -904,7 +904,8 @@ pub struct History {
 
 /// The branch's history as the model should see it. After a compaction, it starts with the
 /// summary, then the request the cut fell inside of (`kept_request`), then the entries from the
-/// first one kept. Notices are left out, and so are replies that said nothing and called nothing.
+/// first one kept, whose replies' native content is as `Native::after_compaction` leaves it.
+/// Notices are left out, and so are replies that said nothing and called nothing.
 /// A context entry goes at the start of the user message it follows, unless a newer system
 /// entry already holds what it says.
 pub fn history(conn: &Connection, session: i64) -> rusqlite::Result<History> {
@@ -921,15 +922,15 @@ pub fn history(conn: &Connection, session: i64) -> rusqlite::Result<History> {
     let system_id = newest_system.as_ref().map_or(0, |(id, _)| *id);
     let system = newest_system.map(|(_, text)| text);
     let mut messages = Vec::new();
-    let start = match newest_compaction(conn, session)? {
+    let (start, compaction_id) = match newest_compaction(conn, session)? {
         Some(compacted) => {
             messages.push(Message::User(compaction::summary_message(
                 &compacted.summary,
             )));
             messages.extend(kept_request(conn, session, compacted.first_kept)?.map(Message::User));
-            compacted.first_kept
+            (compacted.first_kept, compacted.id)
         }
-        None => 0,
+        None => (0, 0),
     };
 
     let mut rows = conn.prepare_cached(&format!(
@@ -939,12 +940,18 @@ pub fn history(conn: &Connection, session: i64) -> rusqlite::Result<History> {
     ))?;
     let mut found = rows.query(params![session, start])?;
     while let Some(row) = found.next()? {
+        let id: i64 = row.get("id")?;
         let kind: String = row.get("kind")?;
         if kind != "context" {
-            messages.extend(message_from_row(row, &kind)?);
+            let mut message = message_from_row(row, &kind)?;
+            if id < compaction_id
+                && let Some(Message::Assistant { native, .. }) = &mut message
+            {
+                *native = native.take().map(Native::after_compaction);
+            }
+            messages.extend(message);
             continue;
         }
-        let id: i64 = row.get("id")?;
         if id < system_id {
             continue;
         }
@@ -1968,6 +1975,65 @@ mod tests {
         // No call since the compaction: the estimate is what is now sent, the kept reply most of
         // it.
         assert!((25_000..26_000).contains(&estimate), "{estimate}");
+    }
+
+    #[tokio::test]
+    async fn claudes_thinking_goes_back_only_from_replies_since_the_compaction() {
+        let db = open().await;
+        let claude = |thought: &str, rest: Value, calls| Completion {
+            native: Some(Native::Anthropic(vec![
+                json!({ "type": "thinking", "thinking": thought, "signature": "sig" }),
+                rest,
+            ])),
+            ..reply(None, calls)
+        };
+        let tool_use =
+            json!({ "type": "tool_use", "id": "c", "name": "list_projects", "input": {} });
+        let answer = json!({ "type": "text", "text": "done" });
+        let history = db
+            .call(move |conn| {
+                insert_user(conn, S, "q", None)?; // 1
+                refresh_context(conn, S, chat_context(&["/w"]), None)?; // 2: system
+                let calling = claude("before", tool_use.clone(), vec![call("c")]);
+                insert_assistant(conn, S, None, "anthropic", &calling)?; // 3
+                insert_tool_result(conn, S, &call("c"), &Outcome::ok("r".into()), None)?; // 4
+                // Compacted in the middle of the turn, keeping the reply that made the call.
+                let new = NewCompaction {
+                    text: "Summary.".into(),
+                    first_kept: 3,
+                    tokens_before: 1,
+                };
+                insert_compaction(conn, S, None, "anthropic", &reply(None, vec![]), &new)?; // 5, 6
+                let answered = Completion {
+                    text: Some("done".into()),
+                    ..claude("after", answer, vec![])
+                };
+                insert_assistant(conn, S, None, "anthropic", &answered)?; // 7
+                history(conn, S)
+            })
+            .await
+            .unwrap();
+
+        let natives: Vec<&Native> = history
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::Assistant { native, .. } => native.as_ref(),
+                _ => None,
+            })
+            .collect();
+        let tool_use =
+            json!({ "type": "tool_use", "id": "c", "name": "list_projects", "input": {} });
+        assert_eq!(
+            natives,
+            [
+                &Native::Anthropic(vec![tool_use]),
+                &Native::Anthropic(vec![
+                    json!({ "type": "thinking", "thinking": "after", "signature": "sig" }),
+                    json!({ "type": "text", "text": "done" }),
+                ]),
+            ]
+        );
     }
 
     #[tokio::test]

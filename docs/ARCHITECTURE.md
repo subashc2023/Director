@@ -88,9 +88,10 @@ features:
     - **Cost.** OpenRouter reports it. Anthropic and OpenAI calls are estimated from OpenRouter's
       price list (`pricing.rs`, read at most hourly), cache and long-prompt prices included; a
       model it doesn't list is unpriced. Ollama calls cost nothing.
-    - **Claude's thinking** is replayed verbatim within a turn and dropped from earlier turns,
-      which the API always accepts. If a signature still stops matching mid-turn (the history
-      window moved, a tool was switched), the call is sent once more without thinking. A model
+    - **Claude's thinking** is replayed verbatim in every turn, so the history only grows and each
+      call reads the one before it from the cache. Only the replies a compaction kept lose theirs,
+      since their signatures are bound to what the summary replaced. If a signature still stops
+      matching (a tool was switched), the call is sent once more without thinking. A model
       whose list entry takes adaptive thinking is asked for it with summaries (`thinking: {type:
       "adaptive", display: "summarized"}`). Claude 5 models otherwise think without showing it, and
       Opus/Sonnet 4.6 to Opus 4.8 don't think. Older models refuse `adaptive` and get no

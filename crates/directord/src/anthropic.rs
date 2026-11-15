@@ -5,17 +5,19 @@
 //! and that is parsed as one.
 //!
 //! Thinking. Claude may think before it answers, and each thinking block carries a signature
-//! bound to the conversation before it. While a turn is in progress (the replies and tool results
-//! after the last user message), Claude needs its own blocks back exactly as it sent them, so
-//! every reply's whole `content` is kept as `Native::Anthropic` and replayed verbatim within the
-//! turn. Earlier turns are sent without their thinking blocks: the API accepts a history whose
-//! leading thinking blocks are gone. Replies from other providers are rebuilt as text and
-//! `tool_use` blocks.
+//! bound to what came before it: the system prompt, the tools and every earlier message. Every
+//! reply's whole `content` is kept as `Native::Anthropic` and replayed verbatim on every later
+//! call, earlier turns included: the history only grows, so the blocks stay valid, models that
+//! preserve thinking keep their reasoning (the API leaves it out for older ones), and each call
+//! reads the one before it from the prompt cache. Stripping earlier turns' blocks instead cost a
+//! cache write of the whole previous turn on every new one. A compaction replaces what came
+//! before the replies it keeps, so theirs go (`Native::after_compaction`). Replies from other
+//! providers are rebuilt as text and `tool_use` blocks.
 //!
-//! A signature stops matching when what came before it changes mid-turn: a compaction putting
-//! its summary in place of earlier entries, a tool switched on or off. Claude then refuses the
-//! request with a 400 before generating anything, so it is sent once more without any thinking
-//! blocks, which the API always accepts.
+//! A signature still stops matching when the tools offered change. Claude then refuses the
+//! request with a 400 before generating anything, on accounts that enforce the check (those
+//! created from 2026-08-31; older ones let the block through), so it is sent once more without
+//! any thinking blocks, which the API always accepts.
 //!
 //! A model that takes adaptive thinking (its model list says so) is asked for it with summaries:
 //! Claude 5 models think by default but leave the text out, and Opus/Sonnet 4.6 to Opus 4.8
@@ -356,8 +358,8 @@ fn is_stale_thinking(err: &ChatError) -> bool {
         if message.contains("signature") && message.contains("thinking"))
 }
 
-/// The request body, and whether it carries any thinking block. `keep_thinking` keeps the
-/// current turn's (the module comment says why); earlier turns never have any.
+/// The request body, and whether it carries any thinking block. `keep_thinking` sends every
+/// thinking block the replies hold; without it, none goes (the module comment says why).
 pub(crate) fn request_body(
     call: &Call<'_>,
     adaptive_thinking: bool,
@@ -370,16 +372,12 @@ pub(crate) fn request_body(
         tools,
         ..
     } = *call;
-    let turn_start = messages
-        .iter()
-        .rposition(|message| matches!(message, Message::User(_)))
-        .map_or(0, |i| i + 1);
     let mut system: Vec<&str> = Vec::new();
     // Consecutive messages of one role are merged: the API wants roles to alternate, and tool
     // results (one `Message::Tool` each) go back together in one user message.
     let mut turns: Vec<(&str, Vec<Value>)> = Vec::new();
     let mut sent_thinking = false;
-    for (i, message) in messages.iter().enumerate() {
+    for message in messages {
         let (role, blocks) = match message {
             Message::System(text) => {
                 system.push(text);
@@ -392,11 +390,8 @@ pub(crate) fn request_body(
                 native,
             } => {
                 let blocks = match native {
-                    Some(Native::Anthropic(content)) => content
-                        .iter()
-                        .filter(|block| (keep_thinking && i >= turn_start) || !is_thinking(block))
-                        .cloned()
-                        .collect(),
+                    Some(Native::Anthropic(content)) if keep_thinking => content.clone(),
+                    Some(Native::Anthropic(content)) => without_thinking(content.clone()),
                     _ => rebuilt(text.as_deref(), tool_calls),
                 };
                 sent_thinking |= blocks.iter().any(is_thinking);
@@ -464,6 +459,14 @@ fn is_thinking(block: &Value) -> bool {
         block["type"].as_str(),
         Some("thinking" | "redacted_thinking")
     )
+}
+
+/// A reply's `content` without its thinking blocks.
+pub(crate) fn without_thinking(content: Vec<Value>) -> Vec<Value> {
+    content
+        .into_iter()
+        .filter(|block| !is_thinking(block))
+        .collect()
 }
 
 /// Another provider's reply as Anthropic blocks: its text, then its tool calls.
@@ -788,7 +791,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn thinking_goes_back_verbatim_within_the_turn_and_is_dropped_before_it() {
+    async fn thinking_goes_back_verbatim_in_every_turn() {
         let fake = FakeEndpoint::start(vec![done()]).await;
         let history = vec![
             Message::User("first".into()),
@@ -801,16 +804,18 @@ mod tests {
         call(&fake, &history).await.unwrap();
 
         let messages = &fake.seen()[0].body["messages"];
-        // The earlier turn keeps its tool call but not its thinking.
-        assert_eq!(
-            messages[1]["content"],
-            json!([{ "type": "tool_use", "id": "toolu_a", "name": "list_projects", "input": {} }])
-        );
+        // Each reply goes back exactly as Claude sent it, the earlier turn's too.
+        for (i, (id, thought)) in [(1, ("toolu_a", "old")), (3, ("toolu_b", "new"))] {
+            assert_eq!(
+                messages[i]["content"],
+                json!([
+                    thinking(thought),
+                    { "type": "tool_use", "id": id, "name": "list_projects", "input": {} },
+                ])
+            );
+        }
         // The first tool result and the next user message share one user message.
         assert_eq!(messages[2]["content"][1]["text"], "second");
-        // The current turn's reply goes back exactly as Claude sent it.
-        assert_eq!(messages[3]["content"][0], thinking("new"));
-        assert_eq!(messages[3]["content"].as_array().unwrap().len(), 2);
     }
 
     #[tokio::test]

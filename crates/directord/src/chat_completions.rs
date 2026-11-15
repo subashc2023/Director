@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use ts_rs::TS;
 
+use crate::anthropic;
 use crate::money::UsdNanos;
 use crate::providers::{self, Dialect};
 use crate::secret::Secret;
@@ -188,6 +189,19 @@ pub enum Native {
     Anthropic(Vec<Value>),
     /// OpenAI's whole `output` array, encrypted reasoning included (see `openai`).
     OpenAi(Vec<Value>),
+}
+
+impl Native {
+    /// The content of a reply a compaction kept, as it may go back: Claude's thinking blocks are
+    /// bound to the conversation before them, which the summary replaced, so they go. OpenAI's
+    /// reasoning isn't bound that way (the paid check sent it back after a compaction), and
+    /// OpenRouter's is left as it was.
+    pub fn after_compaction(self) -> Native {
+        match self {
+            Native::Anthropic(content) => Native::Anthropic(anthropic::without_thinking(content)),
+            other => other,
+        }
+    }
 }
 
 /// A message of the conversation sent to the model.
