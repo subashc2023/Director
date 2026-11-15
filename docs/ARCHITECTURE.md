@@ -257,6 +257,11 @@ dependency plus a string type in the UI.
   as unpriced. A tool call in progress runs to its end, except a shell command, which Stop kills
   with everything it started. Shutdown stops turns the same way
   (`plans/stop-cancels-the-call.md`).
+- **A failed model call is tried again, visibly.** A network failure, rate limit, 5xx or
+  overloaded provider gets up to three retries, after 2, 4 and 8 s, or the provider's
+  `Retry-After` (at most 60 s). Each retry writes a notice, and Stop cuts the wait. The wire
+  modules never retry on their own, so no attempt is billed unseen. A timeout, refusal or
+  missing key ends the turn at once.
 - **A shell call is reviewed before it runs** (`sentinel.rs`). Hardline rules deny the worst
   outright. Two models on OpenRouter follow, each shown only the user's messages, the call, the
   chat's folders and the OS (never tool output or the agent's text). First a cheap stage (Jev, on

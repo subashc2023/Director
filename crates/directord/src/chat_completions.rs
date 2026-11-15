@@ -17,7 +17,7 @@
 use std::fmt;
 use std::time::Duration;
 
-use reqwest::header::HeaderValue;
+use reqwest::header::{HeaderMap, HeaderValue};
 use reqwest::{Client, RequestBuilder, Response, Url, header, redirect};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -315,8 +315,14 @@ pub enum ChatError {
     },
     /// 402: out of credits, or a spending limit of the key or account is reached.
     PaymentRequired(String),
-    /// Network failure, 408, 429, 5xx, or an error the model's provider reported.
+    /// Network failure, 408, 5xx, or an error the model's provider reported.
     Unavailable(String),
+    /// 429: the provider is limiting the key's rate. `retry_after`: how long it asked callers to
+    /// wait (its `Retry-After` header), when it said.
+    RateLimited {
+        message: String,
+        retry_after: Option<Duration>,
+    },
     /// The call did not finish within this time (`CallOptions::timeout`, or `LIST_TIMEOUT` for a
     /// model list).
     Timeout(Duration),
@@ -344,6 +350,9 @@ impl fmt::Display for ChatError {
                 write!(f, "out of credits or over a spending limit: {message}")
             }
             ChatError::Unavailable(message) => write!(f, "the model is unavailable: {message}"),
+            ChatError::RateLimited { message, .. } => {
+                write!(f, "the provider is limiting this key's rate: {message}")
+            }
             ChatError::Timeout(limit) => write!(
                 f,
                 "the model did not answer within {} seconds",
@@ -472,12 +481,13 @@ pub async fn complete(
         .await?;
     match answer {
         Answer::Streamed => assembly.finish(call.model, dialect, endpoint.slot()),
-        Answer::Whole(bytes) if (200..300).contains(&status) => {
-            parse_completion(&bytes, call.model, dialect, endpoint.slot())
+        Answer::Whole { body, .. } if (200..300).contains(&status) => {
+            parse_completion(&body, call.model, dialect, endpoint.slot())
         }
-        Answer::Whole(bytes) => Err(error_for_status(
+        Answer::Whole { body, retry_after } => Err(error_for_answer(
             status,
-            error_message(&bytes),
+            &body,
+            retry_after,
             endpoint.slot(),
         )),
     }
@@ -621,7 +631,11 @@ pub(crate) async fn send(
 /// or in one piece (an endpoint that didn't stream). Anything else is `Whole`, read for its error.
 pub(crate) enum Answer {
     Streamed,
-    Whole(Vec<u8>),
+    Whole {
+        body: Vec<u8>,
+        /// The response's `Retry-After`, when it gave one in seconds.
+        retry_after: Option<Duration>,
+    },
 }
 
 /// Sends `request`, which asked for a stream and must finish within `timeout`. A 2xx event stream
@@ -641,7 +655,9 @@ pub(crate) async fn send_streaming(
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.to_ascii_lowercase().starts_with("text/event-stream"));
     if !(200..300).contains(&status) || !is_stream {
-        return Ok((status, Answer::Whole(read_capped(response, timeout).await?)));
+        let retry_after = retry_after(response.headers());
+        let body = read_capped(response, timeout).await?;
+        return Ok((status, Answer::Whole { body, retry_after }));
     }
     let bad = ChatError::BadResponse;
     let mut parser = sse::Parser::default();
@@ -659,6 +675,19 @@ pub(crate) async fn send_streaming(
         on_event(event)?;
     }
     Ok((status, Answer::Streamed))
+}
+
+/// The `Retry-After` header as a wait, when it is a number of seconds, the form the providers
+/// send. An HTTP date, or anything else, is ignored.
+fn retry_after(headers: &HeaderMap) -> Option<Duration> {
+    let seconds: f64 = headers
+        .get(header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    (seconds.is_finite() && seconds >= 0.0).then(|| Duration::from_secs_f64(seconds.min(86_400.0)))
 }
 
 /// Reads the body, failing once it exceeds `MAX_BODY_BYTES`.
@@ -704,9 +733,30 @@ pub(crate) fn error_for_status(
     match status {
         401 | 403 => ChatError::Rejected { key, message },
         402 => ChatError::PaymentRequired(message),
-        408 | 429 | 500..=599 => ChatError::Unavailable(message),
+        429 => ChatError::RateLimited {
+            message,
+            retry_after: None,
+        },
+        408 | 500..=599 => ChatError::Unavailable(message),
         400..=499 => ChatError::Refused { status, message },
         _ => ChatError::BadResponse(format!("unexpected status {status}")),
+    }
+}
+
+/// The error for a model call's non-2xx `Answer::Whole`: as `error_for_status`, with the
+/// endpoint's message from `body` and, for a 429, the wait it asked for.
+pub(crate) fn error_for_answer(
+    status: u16,
+    body: &[u8],
+    retry_after: Option<Duration>,
+    key: Option<&'static str>,
+) -> ChatError {
+    match error_for_status(status, error_message(body), key) {
+        ChatError::RateLimited { message, .. } => ChatError::RateLimited {
+            message,
+            retry_after,
+        },
+        other => other,
     }
 }
 
@@ -1202,6 +1252,8 @@ pub mod fake {
         pub on_request: Option<Box<dyn FnOnce() + Send>>,
         /// The reply waits for `notify_one` on this before it is sent.
         pub gate: Option<Arc<Notify>>,
+        /// Headers sent besides its content type.
+        pub headers: Vec<(&'static str, &'static str)>,
     }
 
     impl Reply {
@@ -1216,7 +1268,13 @@ pub mod fake {
                 stream: None,
                 on_request: None,
                 gate: None,
+                headers: Vec::new(),
             }
+        }
+
+        pub fn header(mut self, name: &'static str, value: &'static str) -> Self {
+            self.headers.push((name, value));
+            self
         }
 
         /// A 200 event stream, one `data:` event per value, sent in one go.
@@ -1362,9 +1420,14 @@ pub mod fake {
                     gate.notified().await;
                 }
                 let status = StatusCode::from_u16(reply.status).unwrap();
+                let mut extra = HeaderMap::new();
+                for (name, value) in reply.headers {
+                    extra.insert(name, value.parse().unwrap());
+                }
                 let Some(parts) = reply.stream else {
                     return (
                         status,
+                        extra,
                         [(header::CONTENT_TYPE, "application/json")],
                         reply.body,
                     )
@@ -1397,6 +1460,7 @@ pub mod fake {
                 });
                 (
                     status,
+                    extra,
                     [(header::CONTENT_TYPE, "text/event-stream")],
                     Body::new(body),
                 )
@@ -2009,7 +2073,10 @@ mod tests {
         );
         assert_eq!(
             errors[2],
-            ChatError::Unavailable("Rate limit exceeded".into())
+            ChatError::RateLimited {
+                message: "Rate limit exceeded".into(),
+                retry_after: None
+            }
         );
         assert_eq!(errors[3], ChatError::Unavailable("boom".into()));
         assert_eq!(
@@ -2022,6 +2089,34 @@ mod tests {
         assert_eq!(
             errors[5],
             ChatError::Unavailable("<html>bad gateway</html>".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rate_limit_carries_the_wait_its_retry_after_header_asks_for() {
+        let limited = || Reply::json(429, json!({ "error": { "message": "slow down" } }));
+        let fake = FakeEndpoint::start(vec![
+            limited().header("retry-after", "7"),
+            limited().header("retry-after", "1.5"),
+            limited().header("retry-after", "Wed, 21 Oct 2015 07:28:00 GMT"),
+        ])
+        .await;
+        let client = TestClient::new(&fake);
+        let mut waits = Vec::new();
+        for _ in 0..3 {
+            match client.complete("vendor/model", &user("x"), &[]).await {
+                Err(ChatError::RateLimited { retry_after, .. }) => waits.push(retry_after),
+                other => panic!("expected a rate limit, got {other:?}"),
+            }
+        }
+        // A date isn't a number of seconds: the caller falls back to its own waits.
+        assert_eq!(
+            waits,
+            [
+                Some(Duration::from_secs(7)),
+                Some(Duration::from_millis(1_500)),
+                None
+            ]
         );
     }
 

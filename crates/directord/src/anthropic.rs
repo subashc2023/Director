@@ -28,8 +28,8 @@ use serde_json::{Map, Value, json};
 
 use crate::chat_completions::{
     self, Answer, Call, ChatError, Completion, Delta, Effort, Endpoint, FinishReason, LIST_TIMEOUT,
-    Message, Native, OnDelta, ToolCall, arguments_object, error_for_status, error_message, tokens,
-    truncate_chars,
+    Message, Native, OnDelta, ToolCall, arguments_object, error_for_answer, error_for_status,
+    error_message, tokens, truncate_chars,
 };
 
 /// Anthropic's API root.
@@ -191,10 +191,13 @@ async fn post_message(
         .await?;
     match answer {
         Answer::Streamed => assembly.finish(call.model),
-        Answer::Whole(bytes) if (200..300).contains(&status) => parse_message(&bytes, call.model),
-        Answer::Whole(bytes) => Err(error_for_status(
+        Answer::Whole { body, .. } if (200..300).contains(&status) => {
+            parse_message(&body, call.model)
+        }
+        Answer::Whole { body, retry_after } => Err(error_for_answer(
             status,
-            error_message(&bytes),
+            &body,
+            retry_after,
             endpoint.slot(),
         )),
     }

@@ -389,6 +389,9 @@ pub fn list_failure(source: &str, err: &ChatError) -> String {
         ChatError::PaymentRequired(message) | ChatError::Unavailable(message) => {
             format!("{source} is unavailable: {message}")
         }
+        ChatError::RateLimited { message, .. } => {
+            format!("{source} is limiting this key's rate: {message}")
+        }
         ChatError::Timeout(limit) => {
             format!("{source} didn't answer within {} seconds", limit.as_secs())
         }

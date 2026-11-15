@@ -29,7 +29,7 @@ use serde_json::{Value, json};
 
 use crate::chat_completions::{
     self, Answer, Call, CallOptions, ChatError, Completion, Delta, Endpoint, FinishReason, Message,
-    Native, OnDelta, ToolCall, ToolSpec, arguments_object, conversation_key, error_for_status,
+    Native, OnDelta, ToolCall, ToolSpec, arguments_object, conversation_key, error_for_answer,
     error_message, tokens, truncate_chars,
 };
 
@@ -63,7 +63,7 @@ pub async fn complete(
         call.on_delta,
     )
     .await?;
-    if let Answer::Whole(bytes) = &answer
+    if let Answer::Whole { body: bytes, .. } = &answer
         && refuses_summaries(status, bytes)
     {
         tracing::warn!(
@@ -83,10 +83,13 @@ pub async fn complete(
     }
     match answer {
         Answer::Streamed => assembly.finish(call.model),
-        Answer::Whole(bytes) if (200..300).contains(&status) => parse_response(&bytes, call.model),
-        Answer::Whole(bytes) => Err(error_for_status(
+        Answer::Whole { body, .. } if (200..300).contains(&status) => {
+            parse_response(&body, call.model)
+        }
+        Answer::Whole { body, retry_after } => Err(error_for_answer(
             status,
-            error_message(&bytes),
+            &body,
+            retry_after,
             endpoint.slot(),
         )),
     }
@@ -901,7 +904,10 @@ mod tests {
         );
         assert_eq!(
             call(&fake, &hi).await.unwrap_err(),
-            ChatError::Unavailable("Rate limit reached".into())
+            ChatError::RateLimited {
+                message: "Rate limit reached".into(),
+                retry_after: None
+            }
         );
         assert_eq!(
             call(&fake, &hi).await.unwrap_err(),

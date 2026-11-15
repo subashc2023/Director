@@ -3,9 +3,10 @@
 //! `POST /api/sessions/:id/messages` stores the user's message and starts a turn on a background
 //! task, then answers at once. The turn is a loop: send the session's conversation to its model,
 //! store the reply, run the tool calls it asked for, repeat until it answers in plain text or a
-//! limit is hit. Every step is appended to SQLite as it happens (`chat_store`), so clients just
-//! poll and a restart loses nothing but the call in flight. A turn is never resumed after a
-//! crash: that would spend money with nobody watching.
+//! limit is hit (`TurnLimits`). A model call that fails in a way that passes is tried again after
+//! a wait, with a notice each time (`retry_wait`). Every step is appended to SQLite as it happens
+//! (`chat_store`), so clients just poll and a restart loses nothing but the call in flight. A turn
+//! is never resumed after a crash: that would spend money with nobody watching.
 //!
 //! A tool whose policy is `ask` ends the turn instead: the session stores the call's id
 //! (`awaiting_call_id`) and nothing waits in memory. `POST /api/sessions/:id/decision` then
@@ -42,7 +43,8 @@ use ts_rs::TS;
 
 use crate::auth::UserId;
 use crate::chat_completions::{
-    Call, CallOptions, Completion, Delta, FinishReason, Message, ToolCall, ToolSpec, tools_json,
+    Call, CallOptions, ChatError, Completion, Delta, FinishReason, Message, ToolCall, ToolSpec,
+    tools_json,
 };
 use crate::chat_store::{self, ChatEntry, HISTORY_CHAR_BUDGET};
 use crate::db::Db;
@@ -60,22 +62,34 @@ use crate::sessions::{
 use crate::teams::{self, Team};
 use crate::tools::{self, Policy, Tool, ToolSettings, ToolsetInfo};
 
-/// How far one turn may go before it stops and says so. A new message starts a new turn with
-/// fresh limits, as does a resumed one.
+/// How far one turn may go before it stops and says so, and how long it waits to retry a failed
+/// model call. A new message starts a new turn with fresh limits, as does a resumed one.
 #[derive(Clone, Copy, Debug)]
 struct TurnLimits {
-    /// Model calls in one turn, however the turn goes.
+    /// Model calls in one turn that got a reply, however the turn goes. Failed attempts don't
+    /// count: there are at most `MODEL_ATTEMPTS` per call.
     model_calls: usize,
     /// Checked before each model call: a model call or tool call already running finishes.
     time: Duration,
+    /// The wait before the first retry of a failed model call; each later one doubles
+    /// (`retry_wait`).
+    first_retry_wait: Duration,
 }
 
 /// 200 calls is the long end of a real coding task (pi, Claude Code and Codex set no cap); the
-/// 2 hours bound what a turn nobody is watching can spend.
+/// 2 hours bound what a turn nobody is watching can spend. Retries wait 2, 4, then 8 s, as pi's.
 const TURN_LIMITS: TurnLimits = TurnLimits {
     model_calls: 200,
     time: Duration::from_secs(2 * 60 * 60),
+    first_retry_wait: Duration::from_secs(2),
 };
+/// Attempts at one model call: the first and up to three retries, for errors that pass (a
+/// network failure, a rate limit, a 5xx, an overloaded provider). A failed call is never retried
+/// inside the wire modules, where a retry could be billed twice unseen; here each retry writes a
+/// notice and Stop cuts the wait.
+const MODEL_ATTEMPTS: u32 = 4;
+/// The longest wait before a retry, whatever a provider's `Retry-After` asks.
+const MAX_RETRY_WAIT: Duration = Duration::from_secs(60);
 /// Why a chat can't use its team's keys or projects. Only possible once an account can leave a
 /// team.
 const NOT_IN_TEAM: &str = "this chat's account is no longer in the team that pays for it";
@@ -1329,10 +1343,6 @@ async fn drive_turn(
         );
         let mut messages = vec![Message::System(system_prompt(&date, &specs))];
         messages.extend(history);
-        live.send_replace(Live {
-            call: NEXT_CALL.fetch_add(1, Ordering::Relaxed),
-            ..Live::default()
-        });
         let on_delta = |delta: Delta<'_>| {
             live.send_modify(|live| match delta {
                 Delta::Thinking(more) => live.thinking.push_str(more),
@@ -1349,18 +1359,40 @@ async fn drive_turn(
             tools: &specs,
             on_delta: &on_delta,
         };
-        let mut stopping = stop.clone();
-        let stopped = async move {
-            // An error means the sender is gone (`shutdown` drops it after setting it): a stop
-            // either way.
-            let _ = stopping.wait_for(|stop| *stop).await;
+        // A new call number for each attempt, so a client drops what a failed one streamed.
+        let next_call = || {
+            live.send_replace(Live {
+                call: NEXT_CALL.fetch_add(1, Ordering::Relaxed),
+                ..Live::default()
+            })
         };
-        let (reply, cut) = match inference.complete(team, provider, &call, stopped).await {
-            Ok(Ended::Replied(reply)) => (reply, false),
-            Ok(Ended::Stopped { cost }) => (cut_reply(&live.borrow(), &settings.model, cost), true),
-            Err(err) => {
-                tracing::warn!(session, error = %err, "model call failed");
-                return notice(db, session, format!("The model call failed: {err}")).await;
+        let mut attempt = 1;
+        let (reply, cut) = loop {
+            next_call();
+            match inference
+                .complete(team, provider, &call, stopped(stop))
+                .await
+            {
+                Ok(Ended::Replied(reply)) => break (reply, false),
+                Ok(Ended::Stopped { cost }) => {
+                    break (cut_reply(&live.borrow(), &settings.model, cost), true);
+                }
+                Err(err) => {
+                    tracing::warn!(session, attempt, error = %err, "model call failed");
+                    let Some(wait) = retry_wait(&err, attempt, limits.first_retry_wait) else {
+                        return notice(db, session, format!("The model call failed: {err}")).await;
+                    };
+                    let streamed = {
+                        let live = live.borrow();
+                        !live.text.is_empty() || !live.thinking.is_empty()
+                    };
+                    next_call();
+                    notice(db, session, retry_notice(&err, wait, attempt, streamed)).await?;
+                    tokio::select! {
+                        () = tokio::time::sleep(wait) => attempt += 1,
+                        () = stopped(stop) => return notice(db, session, "Stopped.").await,
+                    }
+                }
             }
         };
 
@@ -1421,6 +1453,51 @@ async fn drive_turn(
         limits.model_calls
     );
     notice(db, session, why).await
+}
+
+/// Finishes once the turn is stopped. An error means the sender is gone (`shutdown` drops it
+/// after setting it): a stop either way.
+async fn stopped(stop: &watch::Receiver<bool>) {
+    let mut stopping = stop.clone();
+    let _ = stopping.wait_for(|stop| *stop).await;
+}
+
+/// How long to wait before trying failed attempt `attempt` (from 1) of a model call again, or
+/// `None` when it isn't tried again: it was the last of `MODEL_ATTEMPTS`, or its error isn't one
+/// that passes (a timeout already took up to 30 minutes; a refusal or a missing key would only
+/// repeat). A rate limit's own `Retry-After` wins; otherwise the wait doubles from `first`. Never
+/// longer than `MAX_RETRY_WAIT`.
+fn retry_wait(err: &ChatError, attempt: u32, first: Duration) -> Option<Duration> {
+    if attempt >= MODEL_ATTEMPTS {
+        return None;
+    }
+    let wait = match err {
+        ChatError::RateLimited {
+            retry_after: Some(asked),
+            ..
+        } => *asked,
+        ChatError::RateLimited { .. } | ChatError::Unavailable(_) => {
+            first.saturating_mul(1 << (attempt - 1))
+        }
+        _ => return None,
+    };
+    Some(wait.min(MAX_RETRY_WAIT))
+}
+
+/// The notice before a retry. `streamed`: the failed attempt had sent some of its reply, which
+/// is dropped; the provider may bill it, and its cost isn't known.
+fn retry_notice(err: &ChatError, wait: Duration, attempt: u32, streamed: bool) -> String {
+    let seconds = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+    let dropped = if streamed {
+        " What it had sent is dropped; the provider may still bill it."
+    } else {
+        ""
+    };
+    format!(
+        "Trying the model call again in {seconds} s (attempt {} of {MODEL_ATTEMPTS}).{dropped} \
+         It failed: {err}",
+        attempt + 1
+    )
 }
 
 /// `time` in words: whole hours as hours, anything else in minutes.
@@ -2017,8 +2094,10 @@ mod tests {
         files: tempfile::TempDir,
     }
 
+    /// Retries don't wait, so a test whose fake runs out of replies (a 500) doesn't sit through
+    /// them.
     async fn harness(script: Vec<Reply>) -> Harness {
-        harness_limited(script, TURN_LIMITS).await
+        harness_limited(script, retrying_after(Duration::ZERO)).await
     }
 
     /// `harness`, with turns limited by `limits`.
@@ -2654,6 +2733,154 @@ mod tests {
             "Stopped after 200 model calls without a final answer. Send a message to continue."
         );
         assert_valid(&entries);
+    }
+
+    /// A 4xx/5xx answer with an OpenRouter-shaped error message.
+    fn failure(status: u16, message: &str) -> Reply {
+        Reply::json(status, json!({ "error": { "message": message } }))
+    }
+
+    /// `TURN_LIMITS`, retrying after `wait` and then double it each time.
+    fn retrying_after(wait: Duration) -> TurnLimits {
+        TurnLimits {
+            first_retry_wait: wait,
+            ..TURN_LIMITS
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rate_limited_call_is_tried_again_after_the_wait_it_asks_for() {
+        // Retry-After wins over the turn's own wait, which would outlast the test.
+        let limited = failure(429, "slow down").header("retry-after", "0");
+        let limits = retrying_after(Duration::from_secs(600));
+        let h = harness_limited(vec![limited, text_reply("done")], limits).await;
+        let entries = h.say("go").await;
+
+        assert_eq!(kinds(&entries), ["user", "notice", "assistant"]);
+        assert_eq!(
+            notice_text(&entries[1]),
+            "Trying the model call again in 0 s (attempt 2 of 4). It failed: the provider is \
+             limiting this key's rate: slow down"
+        );
+        assert_eq!(h.fake.seen().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_call_that_keeps_failing_ends_the_turn_after_four_attempts() {
+        let script = vec![
+            failure(503, "busy"),
+            failure(502, "busy"),
+            failure(429, "busy"),
+            failure(503, "still busy"),
+            text_reply("never sent"),
+        ];
+        let h = harness_limited(script, retrying_after(Duration::from_millis(1))).await;
+        let entries = h.say("go").await;
+
+        assert_eq!(h.fake.seen().len(), MODEL_ATTEMPTS as usize);
+        let notices: Vec<&str> = entries[1..].iter().map(notice_text).collect();
+        assert_eq!(
+            notices,
+            [
+                "Trying the model call again in 1 s (attempt 2 of 4). It failed: the model is \
+                 unavailable: busy",
+                "Trying the model call again in 1 s (attempt 3 of 4). It failed: the model is \
+                 unavailable: busy",
+                "Trying the model call again in 1 s (attempt 4 of 4). It failed: the provider \
+                 is limiting this key's rate: busy",
+                "The model call failed: the model is unavailable: still busy",
+            ]
+        );
+    }
+
+    #[test]
+    fn retries_wait_longer_each_time_up_to_a_minute_and_only_for_errors_that_pass() {
+        let first = Duration::from_secs(2);
+        let down = ChatError::Unavailable("down".into());
+        let waits: Vec<Option<Duration>> = (1..=4).map(|n| retry_wait(&down, n, first)).collect();
+        let secs = |s| Some(Duration::from_secs(s));
+        assert_eq!(waits, [secs(2), secs(4), secs(8), None]);
+        let asked = |s| ChatError::RateLimited {
+            message: "slow".into(),
+            retry_after: Some(Duration::from_secs(s)),
+        };
+        assert_eq!(retry_wait(&asked(5), 3, first), secs(5));
+        assert_eq!(retry_wait(&asked(3_600), 1, first), Some(MAX_RETRY_WAIT));
+        let unasked = ChatError::RateLimited {
+            message: "slow".into(),
+            retry_after: None,
+        };
+        assert_eq!(retry_wait(&unasked, 2, first), secs(4));
+        for lasting in [
+            ChatError::Timeout(Duration::from_secs(120)),
+            ChatError::Refused {
+                status: 400,
+                message: "bad".into(),
+            },
+            ChatError::BadResponse("junk".into()),
+            ChatError::PaymentRequired("broke".into()),
+            ChatError::NotConfigured("KEY"),
+        ] {
+            assert_eq!(retry_wait(&lasting, 1, first), None, "{lasting:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_call_is_not_tried_again() {
+        let script = vec![failure(400, "bad request"), text_reply("never sent")];
+        let h = harness_limited(script, retrying_after(Duration::ZERO)).await;
+        let entries = h.say("go").await;
+
+        assert_eq!(kinds(&entries), ["user", "notice"]);
+        assert_eq!(h.fake.seen().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_fails_mid_stream_is_dropped_and_tried_again() {
+        let failed = Reply::sse(&[
+            delta(json!({ "role": "assistant", "content": "Hal" })),
+            json!({ "error": { "code": 502, "message": "Provider disconnected" },
+                    "choices": [{ "index": 0, "delta": { "content": "" }, "finish_reason": "error" }] }),
+        ]);
+        let script = vec![failed, text_reply("Whole.")];
+        let h = harness_limited(script, retrying_after(Duration::ZERO)).await;
+        let entries = h.say("go").await;
+
+        assert_eq!(kinds(&entries), ["user", "notice", "assistant"]);
+        assert_eq!(
+            notice_text(&entries[1]),
+            "Trying the model call again in 0 s (attempt 2 of 4). What it had sent is dropped; \
+             the provider may still bill it. It failed: the model is unavailable: Provider \
+             disconnected"
+        );
+        let ChatEntry::Assistant { text, .. } = &entries[2] else {
+            panic!("expected the reply");
+        };
+        assert_eq!(text.as_deref(), Some("Whole."));
+    }
+
+    #[tokio::test]
+    async fn stop_during_a_retry_wait_ends_the_turn_without_another_call() {
+        let script = vec![failure(503, "busy"), text_reply("never sent")];
+        let h = harness_limited(script, retrying_after(Duration::from_secs(600))).await;
+        h.chat
+            .send(h.user, SESSION, "go".into(), None)
+            .await
+            .expect("turn starts");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while h.transcript().await.len() < 2 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the retry notice comes within 10 s");
+        h.chat.stop(h.user, SESSION).await.unwrap();
+        h.ended(SESSION).await;
+
+        let entries = h.transcript().await;
+        assert_eq!(kinds(&entries), ["user", "notice", "notice"]);
+        assert_eq!(notice_text(&entries[2]), "Stopped.");
+        assert_eq!(h.fake.seen().len(), 1);
     }
 
     #[tokio::test]
@@ -3326,7 +3553,7 @@ mod tests {
 
     #[tokio::test]
     async fn blank_and_oversized_messages_are_400_and_store_nothing() {
-        let h = harness(vec![]).await;
+        let h = harness(vec![text_reply("ok")]).await;
         let app = app(&h);
         for text in ["", "  \n\t", &"x".repeat(MAX_USER_CHARS + 1)] {
             let (status, body) = call(
@@ -3349,9 +3576,9 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::ACCEPTED);
         h.chat.wait_for_turn(SESSION).await;
-        // The three rejected messages stored nothing: the accepted one and the notice for the
-        // fake endpoint's empty script are all there is.
-        assert_eq!(kinds(&h.transcript().await), ["user", "notice"]);
+        // The three rejected messages stored nothing: the accepted one and its reply are all
+        // there is.
+        assert_eq!(kinds(&h.transcript().await), ["user", "assistant"]);
     }
 
     #[tokio::test]
