@@ -521,8 +521,12 @@ Each step leaves `cargo test --workspace`, fmt, clippy and `pnpm check` green, a
      are still made only by hand (in tests) until 5b. `AgentBudget` has no list of agents: a
      client finds them by `Session::parent_id`. *Built:* 627 tests (563 in directord); each of 7
      mutants fails one.
-   - **Step 4,** then **5b:** `delegate` and `overview`, with depth; **5c:** briefs, reports and
-     waking; **5d:** agent slots.
+   - **Step 4** *built:* a review reads the user's own messages (no `from_session_id`) in the chat
+     and every chat above it, newest first across them by entry id; the reviewer's policy says
+     so. Each of 3 mutants fails its test.
+   - **5b:** `delegate` and `overview`, with depth, briefs, reports and waking, in one commit:
+     `delegate` says the report comes back, so it can't land before reports do. **5c:** agent
+     slots.
 6. **Stop, pausing and the unattended count,** with migration 31, plus restart and shutdown
    reports.
 7. **The session list stream.**

@@ -386,7 +386,10 @@ dependency plus a string type in the UI.
   missing key ends the turn at once.
 - **A shell call is reviewed before it runs** (`sentinel.rs`). Hardline rules deny the worst
   outright. Two models on OpenRouter follow, each shown only the user's messages, the call, the
-  chat's folders and the OS (never tool output or the agent's text). First a cheap stage (Jev, on
+  chat's folders and the OS (never tool output or the agent's text). For a hired agent, the
+  user's messages are the ones the user wrote in its chat and in every chat above it, never a
+  brief or a report: an agent misled into a harmful brief can't grant its worker anything, and
+  the worker's folders are the ones its parent chose. First a cheap stage (Jev, on
   the Decisions API) rates the call; below 0.3 it runs. A call rated at or above that, one the
   rules mark as possibly dumping secrets or reaching the network, and one the cheap stage
   failed on go to the reviewer. The reviewer allows the call, denies it (the model gets the
