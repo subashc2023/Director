@@ -313,7 +313,7 @@ fn is_api_path(path: &str) -> bool {
 }
 
 /// The only `/api` requests that work without a login. Anything not listed here, including
-/// paths that match no route, needs one. A machine's routes check its token instead
+/// paths that match no route, needs one. A machine's link checks its token instead
 /// (`machines`), and joining checks the join code. An invite's preview shows its link's holder
 /// what it offers before they sign in or up.
 fn is_public(method: &Method, path: &str) -> bool {
@@ -322,17 +322,15 @@ fn is_public(method: &Method, path: &str) -> bool {
         "/api/auth/signup" | "/api/auth/signin" | "/api/auth/signout" | "/api/auth/reset" => {
             *method == Method::POST
         }
-        "/api/machines/join" | "/api/machine/replies" | "/api/invites/lookup" => {
-            *method == Method::POST
-        }
-        "/api/machine/requests" => *method == Method::GET,
+        "/api/machines/join" | "/api/invites/lookup" => *method == Method::POST,
+        "/api/machine/link" => *method == Method::GET,
         _ => false,
     }
 }
 
 /// The public requests `PublicLimit` counts: those that cost a password hash (sign-up, sign-in, a
 /// reset) or test a secret (a reset's or an invite's token, a machine's join code). A machine's
-/// own polls carry its token, which is checked by a SHA-256 alone.
+/// link carries its token, which is checked by a SHA-256 alone.
 fn is_limited(method: &Method, path: &str) -> bool {
     *method == Method::POST
         && matches!(
@@ -2162,11 +2160,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_machine_joins_once_and_answers_requests_with_its_token_alone() {
+    async fn a_machine_joins_once_and_links_with_its_token_alone() {
+        use director_machine::protocol::{FromMachine, Op, Reply, ToMachine};
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
+
         let state = test_state();
         let db = state.db.clone();
         // No cookie layer: the owner's requests carry the login, a machine's never do.
         let app = router(state, None).unwrap();
+        // Served on a real socket too: a link is a WebSocket, which needs a connection to upgrade.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(axum::serve(listener, app.clone()).into_future());
         let cookie = sign_up_as(&app, EMAIL).await;
         async fn as_owner(
             app: &Router,
@@ -2239,36 +2245,39 @@ mod tests {
             "expired"
         );
 
-        // A machine's routes take its token and nothing else: not a login, not a wrong token.
+        // A link takes the machine's token and nothing else, checked before any upgrade: not a
+        // login, not a wrong token.
         let bearer = format!("Bearer {token}");
         let wrong = format!("Bearer {}", "ab".repeat(32));
         let machine = [("authorization", bearer.as_str())];
+        let open = |headers: Vec<(&'static str, String)>| async move {
+            let mut request = format!("ws://{addr}/api/machine/link")
+                .into_client_request()
+                .unwrap();
+            for (name, value) in headers {
+                request.headers_mut().insert(name, value.parse().unwrap());
+            }
+            tokio_tungstenite::connect_async(request).await
+        };
         for headers in [
             vec![],
-            vec![("authorization", wrong.as_str())],
-            vec![("cookie", cookie.as_str())],
+            vec![("authorization", wrong.clone())],
+            vec![("cookie", cookie.clone())],
         ] {
-            let uri = "/api/machine/requests";
-            let (status, _) = as_machine(&app, &headers, Method::GET, uri, None).await;
-            assert_eq!(status, StatusCode::UNAUTHORIZED, "{headers:?}");
-            let reply = json!({ "id": 1, "answer": "needs_approval" });
-            let uri = "/api/machine/replies";
-            let (status, _) = as_machine(&app, &headers, Method::POST, uri, Some(reply)).await;
-            assert_eq!(status, StatusCode::UNAUTHORIZED, "{headers:?}");
+            match open(headers.clone()).await {
+                Err(tungstenite::Error::Http(response)) => {
+                    assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{headers:?}");
+                }
+                other => panic!("{headers:?}: {:?}", other.map(|(_, response)| response)),
+            }
         }
         // And its token opens nothing an owner's login does.
         let (status, _) = as_machine(&app, &machine, Method::GET, "/api/machines", None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
 
-        // Once it polls it is online, and the folder menu's request reaches it and comes back
-        // with its answer.
-        let poll = tokio::spawn({
-            let (app, bearer) = (app.clone(), bearer.clone());
-            async move {
-                let headers = [("authorization", bearer.as_str())];
-                as_machine(&app, &headers, Method::GET, "/api/machine/requests", None).await
-            }
-        });
+        // Linked, it is online, and the folder menu's request reaches it and comes back with its
+        // answer.
+        let (mut link, _) = open(vec![("authorization", bearer.clone())]).await.unwrap();
         for _ in 0..500 {
             if listed(&app, &cookie).await[0]["online"] == true {
                 break;
@@ -2282,36 +2291,30 @@ mod tests {
                 as_owner(&app, &cookie, Method::GET, &uri, None).await
             }
         });
-        let (status, body) = poll.await.unwrap();
-        assert_eq!(status, StatusCode::OK, "{body}");
-        let polled: director_machine::protocol::Polled = serde_json::from_str(&body).unwrap();
-        let [request] = &polled.requests[..] else {
-            panic!("one request: {body}");
+        let request = loop {
+            match link.next().await.unwrap().unwrap() {
+                tungstenite::Message::Text(text) => {
+                    let ToMachine::Request(request) = serde_json::from_str(&text).unwrap();
+                    break request;
+                }
+                tungstenite::Message::Ping(_) | tungstenite::Message::Pong(_) => {}
+                other => panic!("{other:?}"),
+            }
         };
         assert!(
-            matches!(&request.op, director_machine::protocol::Op::ListFolder { path: Some(p) } if p == "/w"),
-            "{body}"
+            matches!(&request.op, Op::ListFolder { path: Some(p) } if p == "/w"),
+            "{request:?}"
         );
         let reply = |id: u64| {
-            json!({ "id": id, "answer": "folders",
-                    "value": { "Ok": { "path": "/w", "folders": ["src"], "truncated": false } } })
+            let reply: Reply = serde_json::from_value(json!({ "id": id, "answer": "folders",
+                "value": { "Ok": { "path": "/w", "folders": ["src"], "truncated": false } } }))
+            .unwrap();
+            let json = serde_json::to_string(&FromMachine::Reply(reply)).unwrap();
+            tungstenite::Message::text(json)
         };
-        let uri = "/api/machine/replies";
-        let (status, _) = as_machine(
-            &app,
-            &machine,
-            Method::POST,
-            uri,
-            Some(reply(request.id + 1)),
-        )
-        .await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "no such request");
-        let (status, _) =
-            as_machine(&app, &machine, Method::POST, uri, Some(reply(request.id))).await;
-        assert_eq!(status, StatusCode::NO_CONTENT);
-        let (status, _) =
-            as_machine(&app, &machine, Method::POST, uri, Some(reply(request.id))).await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "answered once");
+        // An answer to a request the machine wasn't sent is skipped, and the link stays open.
+        link.send(reply(request.id + 1)).await.unwrap();
+        link.send(reply(request.id)).await.unwrap();
         let (status, body) = listing.await.unwrap();
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(json_of(&body)["folders"], json!(["src"]));
@@ -2357,27 +2360,24 @@ mod tests {
             assert_eq!(status, StatusCode::NOT_FOUND, "{method} {uri}");
         }
 
-        // Removed, its waiting poll ends and its token stops working at once.
-        let poll = tokio::spawn({
-            let (app, bearer) = (app.clone(), bearer.clone());
-            async move {
-                let headers = [("authorization", bearer.as_str())];
-                as_machine(&app, &headers, Method::GET, "/api/machine/requests", None).await
-            }
-        });
-        // Time for the poll to start waiting; if it hasn't, it is refused below instead.
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        // Removed, its link is closed and its token stops working at once.
         let (status, _) = as_owner(&app, &cookie, Method::DELETE, &uri, None).await;
         assert_eq!(status, StatusCode::NO_CONTENT);
-        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), poll).await;
-        let status = ended.expect("the poll ends before its 25 s").unwrap().0;
-        assert!(
-            [StatusCode::SERVICE_UNAVAILABLE, StatusCode::UNAUTHORIZED].contains(&status),
-            "{status}"
-        );
-        let uri = "/api/machine/requests";
-        let (status, _) = as_machine(&app, &machine, Method::GET, uri, None).await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match link.next().await {
+                    Some(Ok(tungstenite::Message::Close(_))) | Some(Err(_)) | None => break,
+                    Some(Ok(_)) => {}
+                }
+            }
+        });
+        closed.await.expect("the link is closed");
+        match open(vec![("authorization", bearer.clone())]).await {
+            Err(tungstenite::Error::Http(response)) => {
+                assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            }
+            other => panic!("{:?}", other.map(|(_, response)| response)),
+        }
         assert_eq!(listed(&app, &cookie).await, json!([]));
     }
 

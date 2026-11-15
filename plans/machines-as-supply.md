@@ -452,3 +452,25 @@ the protocol. `cargo tree` before and after goes in the commit message.
 - **Recording which machine served each reply,** for the ledger: phase D.
 - **Renaming the "Ollama" label** for `DIRECTOR_OLLAMA_URL`.
 - **Windows `install`,** unless you pick one of the ways in question 2.
+
+## Progress
+
+Approved 2026-11-15 with the four picks: a WebSocket, `install` for Linux and macOS, `--window`,
+subscriptions later.
+
+1. **Done (5ee3450).** `chat_completions` reads any `Incoming` (status, event stream or not,
+   `Retry-After`, body pieces): `read_completion`, `read_model_list`, `read_answer`,
+   `read_capped`. `Direct` is the endpoint's own response. Tests unchanged, 596 pass.
+2. **Done.** The link replaces the poll. Decisions made while building it:
+   - A request counts as taken once the link's writer takes it, before it is on the wire: a
+     write that then fails reports "may have run" for it, the cautious side.
+   - A newer link takes over the requests the older hadn't taken; those it had taken fail
+     `NoAnswer`.
+   - The daemon's timings are fields on `Machines` that a test shortens
+     (`with_link_times`, as `Chat::with_limits`), so silence is tested on a real socket in
+     under a second.
+   - On Ctrl+C the program stops reading, stops shells, and closes the link once the answers
+     are written, as the poll version's "finishes answering what it started" did.
+   - New crates (lockfile): tokio-tungstenite and tungstenite 0.29.0, sha1, data-encoding,
+     base64 0.22.1, rand 0.9.5 with rand_core, rand_chacha and ppv-lite86, zerocopy and its
+     derive. Ten, as estimated, plus zerocopy-derive.

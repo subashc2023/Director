@@ -154,11 +154,25 @@ own keys. So create it before the proxy is running, for example over an SSH tunn
 public address.
 
 **Caddy** gets and renews the certificate itself. It passes the browser's `Host` header on, which
-the daemon checks, and streams replies as they arrive:
+the daemon checks, streams replies as they arrive, and passes machines' links (WebSockets) on by
+itself:
 
 ```
 director.example.com {
 	reverse_proxy 127.0.0.1:7777
+}
+```
+
+**nginx** passes a WebSocket on only when told to. Besides its usual `proxy_pass` and
+`Host` lines, give machines' links a location of their own:
+
+```
+location /api/machine/link {
+	proxy_pass http://127.0.0.1:7777;
+	proxy_set_header Host $host;
+	proxy_http_version 1.1;
+	proxy_set_header Upgrade $http_upgrade;
+	proxy_set_header Connection "upgrade";
 }
 ```
 
@@ -190,8 +204,10 @@ data directory.
 ## Machines
 
 A chat's folders can be on the daemon's own disk ("This computer": for the first account only, and
-only on a server without a public URL) or on another computer running `director-machine`. That program connects out to the daemon, so
-the computer needs no open port, and it serves only the folders shared on it.
+only on a server without a public URL) or on another computer running `director-machine`. That
+program keeps a link open to the daemon (a WebSocket it opens itself), so the computer needs no
+open port, and it serves only the folders shared on it. While the link is open the machine shows
+as online; a link that drops is opened again, waiting up to 30 s between tries.
 
 The chat's file tools and its `shell` run on that computer.
 

@@ -1,8 +1,9 @@
 //! What a Director server asks of a machine (`Op`), what the machine answers (`Answer`), and
 //! `serve`, which answers one on the disk of the machine it runs on. The server calls `serve` in
-//! process for its own disk; the `director-machine` program calls it for a server elsewhere, and
-//! the two exchange `Request` and `Reply` as JSON. Each side parses what the other sends: neither
-//! trusts the other's checks.
+//! process for its own disk; the `director-machine` program calls it for a server elsewhere, over
+//! the link it keeps open to that server (a WebSocket, `GET /api/machine/link`), where the two
+//! exchange `ToMachine` and `FromMachine`, one JSON text message each. Each side parses what the
+//! other sends: neither trusts the other's checks.
 
 use std::path::{Path, PathBuf};
 
@@ -27,19 +28,26 @@ pub struct Join {
     pub os: String,
 }
 
-/// The answer to `Join`: the machine's id, and the token it polls with, which is never shown
-/// again (the server keeps only its SHA-256).
+/// The answer to `Join`: the machine's id, and the token it opens its link with, which is never
+/// shown again (the server keeps only its SHA-256).
 #[derive(Serialize, Deserialize)]
 pub struct Joined {
     pub machine_id: i64,
     pub token: String,
 }
 
-/// The answer to `GET /api/machine/requests`: requests for the machine, oldest first, handed
-/// over now; empty when none came during the poll's wait.
+/// What a server writes to a machine's link.
 #[derive(Debug, Serialize, Deserialize)]
-pub struct Polled {
-    pub requests: Vec<Request>,
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ToMachine {
+    Request(Request),
+}
+
+/// What a machine writes to its link.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum FromMachine {
+    Reply(Reply),
 }
 
 /// An `Op` as a server sends it, with the id its `Reply` names.
@@ -347,6 +355,20 @@ mod tests {
         }
         let unknown = serde_json::json!({ "id": 2, "op": "format_disk" });
         assert!(serde_json::from_value::<Request>(unknown).is_err());
+        // On the link, each is one message, tagged with its type.
+        let written = ToMachine::Request(Request {
+            id: 3,
+            op: Op::ListFolder { path: None },
+        });
+        let json = serde_json::to_value(&written).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({ "type": "request", "id": 3, "op": "list_folder", "path": null })
+        );
+        let ToMachine::Request(back) = serde_json::from_value(json).unwrap();
+        assert!(back.id == 3 && matches!(back.op, Op::ListFolder { path: None }));
+        let unknown = serde_json::json!({ "type": "format", "id": 2 });
+        assert!(serde_json::from_value::<ToMachine>(unknown).is_err());
 
         let reply = Reply {
             id: 7,
@@ -357,6 +379,10 @@ mod tests {
             serde_json::json!({ "id": 7, "answer": "ran",
                                 "value": { "output": "hi", "is_error": false } })
         );
+        let json = serde_json::to_string(&FromMachine::Reply(reply)).unwrap();
+        let FromMachine::Reply(reply) = serde_json::from_str(&json).unwrap();
+        assert_eq!(reply.id, 7);
+        assert!(matches!(&reply.answer, Answer::Ran(outcome) if outcome.output == "hi"));
         let listing = FolderListing {
             path: "/w".to_owned(),
             folders: vec!["src".to_owned()],

@@ -1,8 +1,8 @@
 //! director-machine: lets a Director server work in this computer's folders. It joins the
-//! server once with a code from the web app's Machines page, then polls the server for requests
-//! (list a folder, check a chat's folders, run a file tool) and answers each with
-//! `protocol::serve`, held to the folders shared here. It makes every connection itself, so the
-//! computer needs no open port.
+//! server once with a code from the web app's Machines page, then keeps a link open to the server
+//! (a WebSocket) that requests come over (list a folder, check a chat's folders, run a file tool)
+//! and answers each with `protocol::serve`, held to the folders shared here. It makes every
+//! connection itself, so the computer needs no open port.
 //!
 //!     director-machine join <server> <code> [--name <name>]
 //!     director-machine share <folder>
@@ -20,23 +20,37 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use director_machine::folders::{self, Roots};
-use director_machine::protocol::{self, Answer, Join, Joined, Op, Reply, Request, Shared};
+use director_machine::protocol::{
+    self, Answer, FromMachine, Join, Joined, Op, Reply, Shared, ToMachine,
+};
+use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::net::TcpStream;
+use tokio::sync::mpsc;
 use tokio::task::JoinSet;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode, header};
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::tungstenite::{self, Message};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
-/// A poll waits up to 25 s on the server; this leaves room for a slow network.
-const POLL_TIMEOUT: Duration = Duration::from_secs(40);
-/// Joining, and each reply.
+/// Joining, and opening the link.
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// Longest wait between polls after failures.
+/// Longest wait before opening the link again after failures.
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
-/// Most bytes read from one answer of the server's. A poll carries at most 64 requests, and a
-/// write's content is what a model wrote.
+/// The server pings the link every 30 s. A link nothing has come over for this long is taken to
+/// be dead (a network that dropped it without a word), and opened again.
+const SILENT_FOR: Duration = Duration::from_secs(75);
+/// Most bytes read from one answer of the server's, or one message on the link. A write's content
+/// is what a model wrote.
 const MAX_BODY_BYTES: usize = 64 << 20;
-/// Times a reply is sent before giving up on it (the server stops waiting after 60 s anyway).
-const REPLY_ATTEMPTS: u32 = 3;
+/// Answers waiting to be written to the link; a task with one to write waits for room.
+const OUTGOING: usize = 64;
+
+/// The link: a WebSocket over TLS, or over plain TCP to this computer.
+type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 const USAGE: &str = "usage:
   director-machine join <server> <code> [--name <name>]
@@ -285,30 +299,38 @@ fn status() -> Result<(), String> {
     Ok(())
 }
 
-/// `run`: polls the server until Ctrl+C, answering each request on its own task.
+/// `run`: keeps a link open to the server until Ctrl+C, answering each request on its own task,
+/// and opens it again whenever it drops.
 fn run() -> Result<(), String> {
     let path = config_path()?;
     let config = load(&path)?;
+    // Checked again: the file may have been edited since `join`, and the token goes there.
+    let link = link_url(&server_origin(&config.server)?);
     let dir = path.parent().ok_or("the config file has no folder")?;
     let data_dir =
         dunce::canonicalize(dir).map_err(|err| format!("resolving {}: {err}", dir.display()))?;
     let shared = Arc::new(Shared::new(data_dir, Roots::Under(config.roots.clone())));
-    runtime()?.block_on(serve_server(config, shared))
+    runtime()?.block_on(serve_server(config, &link, shared))
 }
 
-/// Why a poll failed.
-enum PollError {
-    /// The token was refused: the machine was removed. Polling again won't help.
+/// The link's address: the server's origin, with `ws` for `http` and `wss` for `https`.
+fn link_url(origin: &str) -> String {
+    let address = match origin.strip_prefix("http") {
+        Some(rest) => format!("ws{rest}"),
+        None => origin.to_owned(),
+    };
+    format!("{address}/api/machine/link")
+}
+
+/// Why the link couldn't be opened.
+enum LinkError {
+    /// The token was refused: the machine was removed. Trying again won't help.
     Refused,
-    /// Anything else: wait, then poll again.
+    /// Anything else: wait, then try again.
     Retry(String),
 }
 
-async fn serve_server(config: Config, shared: Arc<Shared>) -> Result<(), String> {
-    let client = client()?;
-    let polls = format!("{}/api/machine/requests", config.server);
-    let replies: Arc<str> = format!("{}/api/machine/replies", config.server).into();
-    let token: Arc<str> = config.token.into();
+async fn serve_server(config: Config, link: &str, shared: Arc<Shared>) -> Result<(), String> {
     let shares: Vec<String> = config
         .roots
         .iter()
@@ -324,60 +346,177 @@ async fn serve_server(config: Config, shared: Arc<Shared>) -> Result<(), String>
     let mut backoff = Duration::from_secs(1);
     let mut reachable = true;
     let stopped = loop {
-        while let Some(done) = answering.try_join_next() {
-            if let Err(err) = done {
-                eprintln!("director-machine: answering a request failed: {err}");
-            }
-        }
-        let polled = tokio::select! {
-            polled = poll(&client, &polls, &token) => polled,
+        let opened = tokio::select! {
+            opened = open_link(link, &config.token) => opened,
             _ = tokio::signal::ctrl_c() => break Ok(()),
         };
-        match polled {
-            Ok(requests) => {
-                if !reachable {
-                    eprintln!("director-machine: reached {} again", config.server);
-                    reachable = true;
+        match opened {
+            Ok(socket) => {
+                eprintln!("director-machine: linked to {}", config.server);
+                reachable = true;
+                let opened_at = Instant::now();
+                match serve_link(socket, &shared, &mut answering).await {
+                    Ended::Stopped => break Ok(()),
+                    Ended::Lost(why) => {
+                        eprintln!("director-machine: the link dropped ({why}); opening it again");
+                    }
                 }
-                backoff = Duration::from_secs(1);
-                for raw in requests {
-                    let (client, replies, token, shared) = (
-                        client.clone(),
-                        Arc::clone(&replies),
-                        Arc::clone(&token),
-                        Arc::clone(&shared),
-                    );
-                    answering.spawn(async move {
-                        answer(&client, &replies, &token, shared, raw).await;
-                    });
+                // A link that drops soon after it opened waits as a failure does, so a server
+                // that keeps closing it isn't asked again at once.
+                if opened_at.elapsed() >= MAX_BACKOFF {
+                    backoff = Duration::from_secs(1);
                 }
             }
-            Err(PollError::Refused) => {
+            Err(LinkError::Refused) => {
                 break Err(format!(
                     "{} refused this machine's token: it was removed on the Machines page. Join \
                      again with a new code.",
                     config.server
                 ));
             }
-            Err(PollError::Retry(why)) => {
+            Err(LinkError::Retry(why)) => {
                 if reachable {
                     eprintln!("director-machine: {why}; retrying, up to every 30 s");
                     reachable = false;
                 }
-                let wait = jittered(backoff);
-                tokio::select! {
-                    () = tokio::time::sleep(wait) => {}
-                    _ = tokio::signal::ctrl_c() => break Ok(()),
-                }
-                backoff = (backoff * 2).min(MAX_BACKOFF);
             }
         }
+        tokio::select! {
+            () = tokio::time::sleep(jittered(backoff)) => {}
+            _ = tokio::signal::ctrl_c() => break Ok(()),
+        }
+        backoff = (backoff * 2).min(MAX_BACKOFF);
     };
-    // Shells could run for minutes: stop them, so they answer "stopped". Let the rest finish and
-    // send their answers.
+    // What a link that dropped left running: shells could run for minutes, so stop them. The
+    // rest finish, and their answers go nowhere: the server has reported each as possibly run.
     shared.shells.cancel_all();
     while answering.join_next().await.is_some() {}
     stopped
+}
+
+/// How serving a link ended.
+enum Ended {
+    /// Ctrl+C: the answers to what was running are written, and the link is closed.
+    Stopped,
+    /// It dropped, for this reason.
+    Lost(String),
+}
+
+/// Opens the link with the machine's token, which goes in a header that is never logged.
+async fn open_link(url: &str, token: &str) -> Result<Socket, LinkError> {
+    let mut request = url
+        .into_client_request()
+        .map_err(|err| LinkError::Retry(format!("{url} isn't a link's address: {err}")))?;
+    let mut bearer = HeaderValue::from_str(&format!("Bearer {token}"))
+        .map_err(|_| LinkError::Retry("the token in the config file is malformed".to_owned()))?;
+    bearer.set_sensitive(true);
+    request.headers_mut().insert(header::AUTHORIZATION, bearer);
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(MAX_BODY_BYTES))
+        .max_frame_size(Some(MAX_BODY_BYTES));
+    // Without Nagle's delay: a model's reply comes in many small messages.
+    let opening =
+        tokio_tungstenite::connect_async_tls_with_config(request, Some(config), true, None);
+    match tokio::time::timeout(CALL_TIMEOUT, opening).await {
+        Ok(Ok((socket, _))) => Ok(socket),
+        Ok(Err(tungstenite::Error::Http(response)))
+            if response.status() == StatusCode::UNAUTHORIZED =>
+        {
+            Err(LinkError::Refused)
+        }
+        Ok(Err(tungstenite::Error::Http(response))) => {
+            let body = response.body().as_deref().unwrap_or_default();
+            Err(LinkError::Retry(format!(
+                "the server answered {}",
+                error_message(response.status(), body)
+            )))
+        }
+        Ok(Err(err)) => Err(LinkError::Retry(format!("can't reach the server: {err}"))),
+        Err(_) => Err(LinkError::Retry(format!(
+            "can't reach the server: no answer within {} s",
+            CALL_TIMEOUT.as_secs()
+        ))),
+    }
+}
+
+/// Serves an open link until it drops or Ctrl+C. Each request is answered on its own task, and
+/// answers are written as they are ready by a writer of their own, so reading never waits on
+/// writing. On Ctrl+C it reads no more, stops the shells running (they finish as "stopped"), and
+/// closes the link once every answer is written.
+async fn serve_link(socket: Socket, shared: &Arc<Shared>, answering: &mut JoinSet<()>) -> Ended {
+    let (mut sink, mut stream) = socket.split();
+    let (out, mut outgoing) = mpsc::channel::<Message>(OUTGOING);
+    // Ends when every sender is gone: `out`, and each answering task's copy.
+    let write = async move {
+        while let Some(message) = outgoing.recv().await {
+            if let Err(err) = sink.send(message).await {
+                return Ended::Lost(format!("writing to it failed: {err}"));
+            }
+        }
+        // Whether the server takes the close no longer matters.
+        let _ = sink.close().await;
+        Ended::Stopped
+    };
+    tokio::pin!(write);
+    // `None` on Ctrl+C; otherwise why the link dropped.
+    let read = async {
+        loop {
+            while let Some(done) = answering.try_join_next() {
+                if let Err(err) = done {
+                    eprintln!("director-machine: answering a request failed: {err}");
+                }
+            }
+            let next = tokio::select! {
+                next = tokio::time::timeout(SILENT_FOR, stream.next()) => next,
+                _ = tokio::signal::ctrl_c() => return None,
+            };
+            let message = match next {
+                Ok(None) | Ok(Some(Ok(Message::Close(_)))) => {
+                    return Some("the server closed it".to_owned());
+                }
+                Ok(Some(Ok(message))) => message,
+                Ok(Some(Err(err))) => return Some(err.to_string()),
+                Err(_) => {
+                    return Some(format!(
+                        "nothing came over it for {} s",
+                        SILENT_FOR.as_secs()
+                    ));
+                }
+            };
+            match message {
+                Message::Text(text) => {
+                    let (out, shared) = (out.clone(), Arc::clone(shared));
+                    answering.spawn(async move {
+                        let Some(reply) = answer(text.as_str(), shared).await else {
+                            return;
+                        };
+                        let json = serde_json::to_string(&FromMachine::Reply(reply))
+                            .expect("a reply always serializes");
+                        // An error means the link dropped: the server reports the request as
+                        // possibly run.
+                        let _ = out.send(Message::text(json)).await;
+                    });
+                }
+                Message::Binary(_) => {
+                    eprintln!("director-machine: skipped a binary message from the server");
+                }
+                // Pings are answered by the WebSocket library; any message shows the link is up.
+                Message::Ping(_) | Message::Pong(_) | Message::Frame(_) | Message::Close(_) => {}
+            }
+        }
+    };
+    let lost = tokio::select! {
+        lost = read => lost,
+        ended = &mut write => return ended,
+    };
+    if let Some(why) = lost {
+        return Ended::Lost(why);
+    }
+    shared.shells.cancel_all();
+    drop(out);
+    // If writing fails now, what is left finishes in `serve_server`, its answers going nowhere.
+    let _ = write.await;
+    Ended::Stopped
 }
 
 /// Between half and all of `wait`, so many machines that lost the server don't all come back
@@ -389,42 +528,22 @@ fn jittered(wait: Duration) -> Duration {
     wait / 2 + wait / 2 * half / 255
 }
 
-async fn poll(client: &reqwest::Client, url: &str, token: &str) -> Result<Vec<Value>, PollError> {
-    let response = client
-        .get(url)
-        .bearer_auth(token)
-        .timeout(POLL_TIMEOUT)
-        .send()
-        .await
-        .map_err(|err| PollError::Retry(format!("can't reach the server: {err}")))?;
-    let status = response.status();
-    if status == reqwest::StatusCode::UNAUTHORIZED {
-        return Err(PollError::Refused);
-    }
-    let body = read_capped(response).await.map_err(PollError::Retry)?;
-    if !status.is_success() {
-        return Err(PollError::Retry(format!(
-            "the server answered {}",
-            error_message(status, &body)
-        )));
-    }
-    // Each request is read on its own, so one this build doesn't know is refused, not fatal.
-    #[derive(Deserialize)]
-    struct Polled {
-        requests: Vec<Value>,
-    }
-    serde_json::from_slice::<Polled>(&body)
-        .map(|polled| polled.requests)
-        .map_err(|err| PollError::Retry(format!("the server's answer isn't a poll: {err}")))
-}
-
-/// Serves one request and sends its answer. A request this build can't read is answered
-/// `Refused`; a request whose serving panicked gets no answer, so the server reports that it
-/// may have run.
-async fn answer(client: &reqwest::Client, url: &str, token: &str, shared: Arc<Shared>, raw: Value) {
+/// Serves one message from the server and returns the answer to send back, if any. A request
+/// this build can't read is answered `Refused`; a request whose serving panicked gets no answer,
+/// so the server reports that it may have run. Any other message this build can't read is
+/// logged and skipped.
+async fn answer(text: &str, shared: Arc<Shared>) -> Option<Reply> {
+    let raw: Value = match serde_json::from_str(text) {
+        Ok(raw) => raw,
+        Err(err) => {
+            eprintln!("director-machine: skipped a message from the server that isn't JSON: {err}");
+            return None;
+        }
+    };
     let id = raw.get("id").and_then(Value::as_u64);
-    let (id, answer) = match (id, serde_json::from_value::<Request>(raw)) {
-        (_, Ok(request)) => {
+    let is_request = raw.get("type").and_then(Value::as_str) == Some("request");
+    match serde_json::from_value::<ToMachine>(raw) {
+        Ok(ToMachine::Request(request)) => {
             let what = describe(&request.op);
             let started = Instant::now();
             let served =
@@ -435,26 +554,30 @@ async fn answer(client: &reqwest::Client, url: &str, token: &str, shared: Arc<Sh
                         "director-machine: {what} ({} ms)",
                         started.elapsed().as_millis()
                     );
-                    (request.id, answer)
+                    Some(Reply {
+                        id: request.id,
+                        answer,
+                    })
                 }
                 Err(err) => {
                     eprintln!("director-machine: {what} failed: {err}");
-                    return;
+                    None
                 }
             }
         }
-        (Some(id), Err(err)) => (
-            id,
-            Answer::Refused(format!(
-                "this machine can't read that request ({err}); update director-machine there"
-            )),
-        ),
-        (None, Err(err)) => {
-            eprintln!("director-machine: a request without an id: {err}");
-            return;
-        }
-    };
-    send_reply(client, url, token, &Reply { id, answer }).await;
+        Err(err) => match id.filter(|_| is_request) {
+            Some(id) => Some(Reply {
+                id,
+                answer: Answer::Refused(format!(
+                    "this machine can't read that request ({err}); update director-machine there"
+                )),
+            }),
+            None => {
+                eprintln!("director-machine: skipped a message from the server: {err}");
+                None
+            }
+        },
+    }
 }
 
 /// What a request asked, for the log: never a path's contents.
@@ -465,54 +588,6 @@ fn describe(op: &Op) -> String {
         Op::Run { tool, .. } => format!("ran {tool}"),
         Op::Cancel { .. } => "stopped a shell".to_owned(),
         Op::LoadContext { folders } => format!("read context in {} folder(s)", folders.len()),
-    }
-}
-
-/// Sends `reply`, trying again after a network error. A reply is safe to repeat: the server
-/// takes the first and answers 404 to the rest, as it does once it has stopped waiting.
-async fn send_reply(client: &reqwest::Client, url: &str, token: &str, reply: &Reply) {
-    let mut wait = Duration::from_secs(1);
-    for attempt in 1..=REPLY_ATTEMPTS {
-        let sent = client
-            .post(url)
-            .bearer_auth(token)
-            .json_body(reply)
-            .timeout(CALL_TIMEOUT)
-            .send()
-            .await;
-        match sent {
-            Ok(response) if response.status().is_success() => return,
-            Ok(response) if response.status() == reqwest::StatusCode::NOT_FOUND => {
-                if attempt == 1 {
-                    eprintln!(
-                        "director-machine: the server had stopped waiting for request {}",
-                        reply.id
-                    );
-                }
-                return;
-            }
-            Ok(response) => {
-                let status = response.status();
-                let body = read_capped(response).await.unwrap_or_default();
-                eprintln!(
-                    "director-machine: the server refused the answer to request {}: {}",
-                    reply.id,
-                    error_message(status, &body)
-                );
-                return;
-            }
-            Err(err) if attempt < REPLY_ATTEMPTS => {
-                eprintln!("director-machine: sending an answer failed ({err}); retrying");
-                tokio::time::sleep(jittered(wait)).await;
-                wait *= 2;
-            }
-            Err(err) => {
-                eprintln!(
-                    "director-machine: gave up sending the answer to request {}: {err}",
-                    reply.id
-                );
-            }
-        }
     }
 }
 
@@ -536,7 +611,7 @@ async fn read_capped(mut response: reqwest::Response) -> Result<Vec<u8>, String>
 }
 
 /// `status`, with the server's `{ "error": ... }` message when it sent one.
-fn error_message(status: reqwest::StatusCode, body: &[u8]) -> String {
+fn error_message(status: StatusCode, body: &[u8]) -> String {
     let message = serde_json::from_slice::<Value>(body)
         .ok()
         .and_then(|json| json.get("error")?.as_str().map(str::to_owned));
@@ -589,6 +664,15 @@ mod tests {
             let err = server_origin(raw).unwrap_err();
             assert!(err.contains(says), "{raw}: {err}");
         }
+        // The link is encrypted where the server is.
+        assert_eq!(
+            link_url("https://director.example.com:8443"),
+            "wss://director.example.com:8443/api/machine/link"
+        );
+        assert_eq!(
+            link_url("http://127.0.0.1:7777"),
+            "ws://127.0.0.1:7777/api/machine/link"
+        );
     }
 
     #[test]

@@ -9,16 +9,19 @@ publish.workspace = true
 argon2 = "=0.6.0"
 # AES-256-GCM for keys saved in the app. Already in the build through rustls, at this version.
 aws-lc-rs = { version = "=1.19.0", default-features = false, features = ["aws-lc-sys", "alloc"] }
-axum = "0.8.9"
+# `ws`: the link each machine keeps open (`machines`), a WebSocket. It brings tokio-tungstenite,
+# the WebSocket library director-machine's end uses too.
+axum = { version = "0.8.9", features = ["ws"] }
 base64 = "=0.23.1"
 director-machine = { path = "../director-machine" }
 dotenvy = "=0.15.7"
 # Paths as the OS resolves them, without Windows' `\\?\` prefix where it isn't needed (the data
 # directory). Already in the build through aws-lc-sys, at this version.
 dunce = "=1.0.5"
-# The stream of a chat's server-sent events (`unfold`). Already in the build through axum, at this
-# version.
-futures-util = { version = "=0.3.34", default-features = false }
+# The stream of a chat's server-sent events (`unfold`), and a machine's link split into its read
+# and write halves (`sink`). Already in the build through axum and tokio-tungstenite, at this
+# version and with these features.
+futures-util = { version = "=0.3.34", default-features = false, features = ["sink"] }
 getrandom = "=0.4.3"
 # rustls (aws-lc-rs) with the OS trust store; no system proxy lookup, no implicit JSON or
 # decompression. We read bodies ourselves, with a size cap, and parse them with serde_json.
@@ -41,4 +44,6 @@ http-body-util = { version = "0.1.5", features = ["channel"] }
 tempfile = "3"
 # `test-util`: the relay's tests run on tokio's paused clock, so its timeouts take no real time.
 tokio = { version = "1.54.1", features = ["test-util"] }
+# A machine's end of a link, in the link's tests. The version axum's `ws` uses, so nothing new.
+tokio-tungstenite = { version = "=0.29.0", default-features = false, features = ["connect"] }
 tower = { version = "0.5.3", features = ["util"] }

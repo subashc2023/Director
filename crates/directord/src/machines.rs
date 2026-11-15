@@ -1,23 +1,26 @@
 //! Machines: the computers running `director-machine` whose folders an account's chats work in.
-//! A machine joins with a single-use code from its owner's Machines page, gets a token, and
-//! polls this daemon for requests (`relay`); only its owner's chats use it. A chat on the
-//! daemon's own disk names no machine: that is "This computer", served in process, and only on a
-//! server without a public URL.
+//! A machine joins with a single-use code from its owner's Machines page, gets a token, and keeps
+//! a link open to this daemon that requests go out on and answers come back on (`relay`); only its
+//! owner's chats use it. A chat on the daemon's own disk names no machine: that is "This
+//! computer", served in process, and only on a server without a public URL.
 //!
-//! The two routes a machine calls (`/api/machine/...`) take only its token, never a login; every
+//! The route a machine calls (`/api/machine/link`) takes only its token, never a login; every
 //! other route here takes only a login. `/api/machines/join` takes the join code.
 
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::body::Bytes;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::Response;
 use axum::routing::{get, patch, post};
 use axum::{Extension, Json, Router};
 use director_machine::folders::{FolderListing, Roots};
-use director_machine::protocol::{self, Answer, Join, Joined, Op, Polled, Reply, Shared};
+use director_machine::protocol::{self, Answer, FromMachine, Join, Joined, Op, Shared, ToMachine};
+use futures_util::stream::{SplitSink, SplitStream};
+use futures_util::{SinkExt, StreamExt};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -25,11 +28,20 @@ use ts_rs::TS;
 use crate::auth::{self, UserId};
 use crate::db::Db;
 use crate::http::ApiError;
-use crate::relay::{Relay, RelayError};
+use crate::relay::{Link, Relay, RelayError};
 use crate::teams;
 
-/// How long a machine's poll waits for a request before it comes back empty.
-const POLL_WAIT: Duration = Duration::from_secs(25);
+/// How often the daemon pings a machine's link: the traffic keeps it open through NATs and
+/// proxies, and the answers show the machine is still there.
+const PING_EVERY: Duration = Duration::from_secs(30);
+/// A link nothing has come over for this long (two pings unanswered) is closed, and its machine
+/// is offline.
+const SILENT_FOR: Duration = Duration::from_secs(75);
+/// Most bytes in one message from a machine. An answer is a tool's output (cut to 20,000
+/// characters), a folder listing, or a chat's instruction files.
+const MAX_FROM_MACHINE: usize = 2 << 20;
+/// How long a link that is ending waits for the machine to take its close.
+const CLOSE_WAIT: Duration = Duration::from_secs(5);
 /// How long the folder menu and a folder change wait for a machine to list or check folders.
 pub const FOLDER_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a chat waits for a machine to run a file tool.
@@ -53,6 +65,9 @@ pub struct Machines {
     /// What "This computer" serves: any local folder, but never the daemon's data directory.
     /// `None` on a server with a public URL, which never offers its own disk.
     this_computer: Option<Arc<Shared>>,
+    /// `PING_EVERY` and `SILENT_FOR`, which tests shorten.
+    ping_every: Duration,
+    silent_for: Duration,
 }
 
 /// A machine a session's folders are on.
@@ -71,9 +86,9 @@ pub struct Machine {
     pub name: String,
     /// As the machine reported it when it joined: `windows`, `macos`, `linux`, ...
     pub os: String,
-    /// Whether it has polled in the last 40 seconds, so requests reach it.
+    /// Whether its link is open now, so requests reach it.
     pub online: bool,
-    /// When it last polled, to the minute. UTC, RFC 3339 with milliseconds.
+    /// When its link last opened or closed. UTC, RFC 3339 with milliseconds.
     pub last_seen_at: String,
     pub created_at: String,
 }
@@ -119,6 +134,19 @@ impl Machines {
             relay: Relay::default(),
             this_computer: this_computer
                 .map(|data_dir| Arc::new(Shared::new(data_dir.to_path_buf(), Roots::All))),
+            ping_every: PING_EVERY,
+            silent_for: SILENT_FOR,
+        }
+    }
+
+    /// The same, with a link pinged every `ping_every` and closed once silent for `silent_for`,
+    /// so a test sees a silent link closed quickly.
+    #[cfg(test)]
+    fn with_link_times(self, ping_every: Duration, silent_for: Duration) -> Self {
+        Self {
+            ping_every,
+            silent_for,
+            ..self
         }
     }
 
@@ -167,29 +195,30 @@ impl Machines {
         self.db.call(move |conn| find(conn, user, id)).await
     }
 
-    /// Whether machine `id` has polled in the last 40 seconds, so requests reach it.
+    /// Whether machine `id` has its link open, so requests reach it.
     pub fn is_online(&self, id: i64) -> bool {
         self.relay.is_online(id)
     }
 
-    /// Ends every machine's poll and fails every waiting call: the daemon is shutting down.
+    /// Ends every machine's link and fails every waiting call: the daemon is shutting down.
     pub fn close(&self) {
         self.relay.close();
     }
 
-    /// Stands in for `director-machine` on machine `id`: answers its requests in process with
-    /// `serve`, on this disk, from `shared`, until the task is dropped.
+    /// Stands in for `director-machine` on machine `id`: holds its link open and answers its
+    /// requests in process with `serve`, on this disk, from `shared`, until the task is dropped.
     #[cfg(test)]
     pub async fn serve_in_process(&self, id: i64, shared: Shared) {
         let shared = Arc::new(shared);
-        while let Some(requests) = self.relay.take(id, POLL_WAIT).await {
+        let link = self.relay.open(id);
+        while let Some(requests) = link.next().await {
             for request in requests {
                 let shared = Arc::clone(&shared);
                 let answer =
                     tokio::task::spawn_blocking(move || protocol::serve(request.op, &shared))
                         .await
                         .unwrap();
-                let reply = Reply {
+                let reply = protocol::Reply {
                     id: request.id,
                     answer,
                 };
@@ -198,8 +227,37 @@ impl Machines {
         }
     }
 
+    /// Serves machine `machine`'s link until it closes, goes silent for `SILENT_FOR`, or the link
+    /// ends here (the machine was removed, or the daemon is stopping): requests go out as the
+    /// relay hands them over, with a ping every `PING_EVERY`, and the machine's answers are read
+    /// on their own task, so neither direction waits on the other. The machine is marked seen
+    /// when its link closes.
+    async fn serve_link(&self, machine: i64, socket: WebSocket) {
+        let link = self.relay.open(machine);
+        tracing::info!(machine_id = machine, "machine linked");
+        let (sink, stream) = socket.split();
+        tokio::select! {
+            () = write_link(&link, sink, self.ping_every) => {}
+            () = read_link(&self.relay, machine, stream, self.silent_for) => {}
+        }
+        drop(link);
+        let seen = self
+            .db
+            .call(move |conn| {
+                conn.execute(
+                    &format!("UPDATE machines SET last_seen_at = {NOW} WHERE id = ?1"),
+                    [machine],
+                )
+            })
+            .await;
+        if let Err(err) = seen {
+            tracing::error!(machine_id = machine, error = %err, "marking a machine seen failed");
+        }
+        tracing::info!(machine_id = machine, "machine's link closed");
+    }
+
     /// The machine whose token the request carries (`Authorization: Bearer <token>`). Marks it
-    /// seen, at most once a minute.
+    /// seen: its link is opening.
     async fn authenticate(&self, headers: &HeaderMap) -> Result<i64, ApiError> {
         let token = headers
             .get(header::AUTHORIZATION)
@@ -222,11 +280,7 @@ impl Machines {
                     .optional()?;
                 if let Some(id) = id {
                     conn.execute(
-                        &format!(
-                            "UPDATE machines SET last_seen_at = {NOW}
-                             WHERE id = ?1
-                               AND last_seen_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-1 minute')"
-                        ),
+                        &format!("UPDATE machines SET last_seen_at = {NOW} WHERE id = ?1"),
                         [id],
                     )?;
                 }
@@ -234,6 +288,99 @@ impl Machines {
             })
             .await?;
         machine.ok_or_else(unauthorized)
+    }
+}
+
+/// Writes what `link` takes to the machine, and a ping every `ping_every`, until the link ends
+/// here or a write fails. A link that ends here (the machine was removed, or the daemon is
+/// stopping) is closed with a close message.
+async fn write_link(
+    link: &Link<'_>,
+    mut sink: SplitSink<WebSocket, Message>,
+    ping_every: Duration,
+) {
+    let start = tokio::time::Instant::now() + ping_every;
+    let mut ping = tokio::time::interval_at(start, ping_every);
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        let messages = tokio::select! {
+            taken = link.next() => match taken {
+                Some(requests) => requests
+                    .into_iter()
+                    .map(|request| {
+                        let json = serde_json::to_string(&ToMachine::Request(request))
+                            .expect("a request always serializes");
+                        Message::text(json)
+                    })
+                    .collect(),
+                None => break,
+            },
+            _ = ping.tick() => vec![Message::Ping(Default::default())],
+        };
+        for message in messages {
+            if let Err(err) = sink.send(message).await {
+                tracing::info!(error = %err, "writing to a machine's link failed");
+                return;
+            }
+        }
+    }
+    // Waiting on a machine that doesn't read would hold up removing it.
+    let _ = tokio::time::timeout(CLOSE_WAIT, sink.close()).await;
+}
+
+/// Reads what machine `machine` writes to its link until it closes, fails (a message over
+/// `MAX_FROM_MACHINE` among the reasons), or nothing has come for `silent_for`. Answers go to the
+/// calls waiting for them. A message this build can't read is logged and skipped, so a newer
+/// machine keeps its link.
+async fn read_link(
+    relay: &Relay,
+    machine: i64,
+    mut stream: SplitStream<WebSocket>,
+    silent_for: Duration,
+) {
+    loop {
+        let message = match tokio::time::timeout(silent_for, stream.next()).await {
+            Ok(Some(Ok(message))) => message,
+            Ok(Some(Err(err))) => {
+                tracing::info!(machine_id = machine, error = %err, "a machine's link failed");
+                return;
+            }
+            Ok(None) => return,
+            Err(_) => {
+                tracing::warn!(
+                    machine_id = machine,
+                    "nothing came over a machine's link for {} s; closing it",
+                    silent_for.as_secs()
+                );
+                return;
+            }
+        };
+        match message {
+            Message::Text(text) => match serde_json::from_str::<FromMachine>(text.as_str()) {
+                Ok(FromMachine::Reply(reply)) => {
+                    let id = reply.id;
+                    if !relay.answer(machine, reply) {
+                        tracing::info!(
+                            machine_id = machine,
+                            request = id,
+                            "an answer no call waits for: answered already, or given up on"
+                        );
+                    }
+                }
+                Err(err) => tracing::warn!(
+                    machine_id = machine,
+                    error = %err,
+                    "skipped a message from a machine that this build can't read"
+                ),
+            },
+            Message::Binary(_) => tracing::warn!(
+                machine_id = machine,
+                "skipped a binary message from a machine: none is expected"
+            ),
+            // Pings are answered by the WebSocket library; either kind shows the link is alive.
+            Message::Ping(_) | Message::Pong(_) => {}
+            Message::Close(_) => return,
+        }
     }
 }
 
@@ -292,8 +439,7 @@ pub fn routes() -> Router<Arc<Machines>> {
         .route("/machines/join", post(join))
         .route("/machines/{id}", patch(rename).delete(remove))
         .route("/machines/{id}/folders", get(list_machine_folder))
-        .route("/machine/requests", get(poll))
-        .route("/machine/replies", post(reply))
+        .route("/machine/link", get(link))
 }
 
 /// `GET /api/folders?path=`: a folder's subfolders on this computer, to pick a chat's folders
@@ -512,7 +658,7 @@ async fn rename(
 }
 
 /// `DELETE /api/machines/:id`: removes one of the caller's machines. Its token stops working at
-/// once, its poll ends, calls waiting on it fail, and the caller's chats on it lose their
+/// once, its link closes, calls waiting on it fail, and the caller's chats on it lose their
 /// folders.
 async fn remove(
     State(machines): State<Arc<Machines>>,
@@ -544,42 +690,22 @@ async fn remove(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `GET /api/machine/requests`, with the machine's token: requests for it, waiting up to 25 s
-/// for one. 503 when its poll was ended (the machine was removed, or the daemon is stopping):
-/// poll again after a pause, and a removed machine's next poll gets 401.
-async fn poll(
+/// `GET /api/machine/link`, with the machine's token (`Authorization: Bearer`), checked before the
+/// upgrade: then a WebSocket the machine keeps open while it runs (`Machines::serve_link`). The
+/// daemon writes requests to it and the machine writes their answers (`protocol::ToMachine`,
+/// `FromMachine`). It takes no login cookie, so a web page can't open it for a signed-in user (a
+/// browser can't set this header on a WebSocket). A newer link replaces the machine's older one.
+/// 401 for a token that is wrong or whose machine was removed.
+async fn link(
     State(machines): State<Arc<Machines>>,
     headers: HeaderMap,
-) -> Result<Json<Polled>, ApiError> {
+    upgrade: WebSocketUpgrade,
+) -> Result<Response, ApiError> {
     let machine = machines.authenticate(&headers).await?;
-    match machines.relay.take(machine, POLL_WAIT).await {
-        Some(requests) => Ok(Json(Polled { requests })),
-        None => Err(ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "this poll was ended; poll again shortly",
-        )),
-    }
-}
-
-/// `POST /api/machine/replies`, with the machine's token: the answer to one of its requests.
-/// 404 when none of its requests waits for that id (answered already, or given up on). The body
-/// is read only after the token is checked.
-async fn reply(
-    State(machines): State<Arc<Machines>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Result<StatusCode, ApiError> {
-    let machine = machines.authenticate(&headers).await?;
-    let reply: Reply = serde_json::from_slice(&body)
-        .map_err(|err| ApiError::bad_request(format!("invalid reply: {err}")))?;
-    if machines.relay.answer(machine, reply) {
-        Ok(StatusCode::NO_CONTENT)
-    } else {
-        Err(ApiError::new(
-            StatusCode::NOT_FOUND,
-            "no request with that id waits for this machine's answer",
-        ))
-    }
+    Ok(upgrade
+        .max_message_size(MAX_FROM_MACHINE)
+        .max_frame_size(MAX_FROM_MACHINE)
+        .on_upgrade(move |socket| async move { machines.serve_link(machine, socket).await }))
 }
 
 fn check_name(name: &str) -> Result<String, ApiError> {
@@ -712,6 +838,95 @@ mod tests {
             }
         }
         assert!(!ws.join("a.txt").exists());
+    }
+
+    /// A link stays open while the machine answers pings, and closes, putting its machine offline,
+    /// when it goes silent or sends a message over `MAX_FROM_MACHINE`. On a real socket, with a
+    /// ping every 100 ms and silence ending a link after 400 ms.
+    #[tokio::test]
+    async fn a_link_that_goes_silent_or_sends_too_much_is_closed() {
+        use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
+
+        let db = Db::open_in_memory().unwrap();
+        let token = "ab".repeat(32);
+        let token_hash = auth::hash_token(&token);
+        let id = db
+            .call(move |conn| {
+                let user = insert_user(conn, "ann@example.com");
+                conn.query_row(
+                    "INSERT INTO machines (user_id, name, os, token_hash)
+                     VALUES (?1, 'Laptop', 'linux', ?2) RETURNING id",
+                    params![user.0, token_hash],
+                    |row| row.get::<_, i64>(0),
+                )
+            })
+            .await
+            .unwrap();
+        let silent_for = Duration::from_millis(400);
+        let machines = Arc::new(
+            Machines::new(db, None).with_link_times(Duration::from_millis(100), silent_for),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = routes().with_state(Arc::clone(&machines));
+        tokio::spawn(axum::serve(listener, app).into_future());
+        let open = || async {
+            let mut request = format!("ws://{addr}/machine/link")
+                .into_client_request()
+                .unwrap();
+            let bearer = format!("Bearer {token}").parse().unwrap();
+            request.headers_mut().insert(header::AUTHORIZATION, bearer);
+            tokio_tungstenite::connect_async(request).await.unwrap().0
+        };
+        let until = |online: bool| {
+            let machines = Arc::clone(&machines);
+            async move {
+                let waited = tokio::time::timeout(Duration::from_secs(10), async {
+                    while machines.is_online(id) != online {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                });
+                waited
+                    .await
+                    .unwrap_or_else(|_| panic!("online is never {online}"));
+            }
+        };
+
+        // A machine that reads its link answers the pings, and stays online past the silence.
+        let mut socket = open().await;
+        until(true).await;
+        let reading = tokio::spawn(async move { while let Some(Ok(_)) = socket.next().await {} });
+        tokio::time::sleep(silent_for * 3).await;
+        assert!(machines.is_online(id));
+        reading.abort();
+        until(false).await;
+
+        // One that doesn't read never answers them: its link is closed once silent.
+        let quiet = open().await;
+        until(true).await;
+        let started = tokio::time::Instant::now();
+        until(false).await;
+        assert!(
+            started.elapsed() >= silent_for / 2,
+            "{:?}",
+            started.elapsed()
+        );
+        drop(quiet);
+
+        // A message over the limit closes the link, though the machine answers its pings.
+        let (mut sink, mut stream) = open().await.split();
+        until(true).await;
+        let reading = tokio::spawn(async move { while let Some(Ok(_)) = stream.next().await {} });
+        // The most a message may hold is taken, and the link stays.
+        let skipped = tungstenite::Message::text("x".repeat(MAX_FROM_MACHINE));
+        sink.send(skipped).await.unwrap();
+        tokio::time::sleep(silent_for * 2).await;
+        assert!(machines.is_online(id));
+        let big = "x".repeat(MAX_FROM_MACHINE + 1);
+        // Whether the write itself fails depends on when the daemon closes.
+        let _ = sink.send(tungstenite::Message::text(big)).await;
+        until(false).await;
+        reading.abort();
     }
 
     #[test]

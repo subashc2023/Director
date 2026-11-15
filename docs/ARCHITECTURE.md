@@ -416,8 +416,9 @@ it), with its tables in `db.rs` migrations and its types in `bindings/`.
   instead of redoing paid work.
 - **Channels.** Discord, Telegram, SMS and email adapters each map an incoming message to the
   one Director conversation, after checking that the sender is an authorized user.
-- **More machines.** Started: `director-machine` connects outbound to the daemon (an HTTPS long
-  poll, needing no inbound port) and runs chats' file tools and shell in the folders shared on
-  it (`plans/organizations-and-machines.md`). Later it could offer that machine's harnesses and
-  local models as supply.
+- **More machines.** Started: `director-machine` keeps a link open to the daemon (a WebSocket it
+  opens itself, so it needs no inbound port; the daemon pings it every 30 s and closes it after
+  75 s of silence) and runs chats' file tools and shell in the folders shared on it
+  (`plans/organizations-and-machines.md`). Phase C (`plans/machines-as-supply.md`) has it offer a
+  model server it reaches as supply; later, its harnesses.
 - **TUI.** Another HTTP client, in its own crate.

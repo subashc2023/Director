@@ -6,10 +6,10 @@ export type Machine = { id: number, name: string,
  */
 os: string, 
 /**
- * Whether it has polled in the last 40 seconds, so requests reach it.
+ * Whether its link is open now, so requests reach it.
  */
 online: boolean, 
 /**
- * When it last polled, to the minute. UTC, RFC 3339 with milliseconds.
+ * When its link last opened or closed. UTC, RFC 3339 with milliseconds.
  */
 last_seen_at: string, created_at: string, };

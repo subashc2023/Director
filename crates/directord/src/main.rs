@@ -222,7 +222,7 @@ async fn run() -> Result<(), BoxError> {
             tokio::signal::ctrl_c()
                 .await
                 .expect("failed to listen for Ctrl+C");
-            // Machines' polls wait 25 s; end them so the server isn't kept waiting.
+            // Machines' links stay open until closed; close them, and fail the calls waiting.
             machines.close();
         })
         .await?;
