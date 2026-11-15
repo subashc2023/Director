@@ -19,7 +19,9 @@ import type { LiveUpdate } from "./bindings/LiveUpdate";
 import type { NewChatMessage } from "./bindings/NewChatMessage";
 import type { NewSession } from "./bindings/NewSession";
 import type { NewSessionReply } from "./bindings/NewSessionReply";
+import type { QueuedMessage } from "./bindings/QueuedMessage";
 import type { RunAnyway } from "./bindings/RunAnyway";
+import type { SendReply } from "./bindings/SendReply";
 import type { Session } from "./bindings/Session";
 import type { SessionState } from "./bindings/SessionState";
 import type { SessionUpdate } from "./bindings/SessionUpdate";
@@ -92,6 +94,8 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
   const [running, setRunning] = useState(initial?.session.running ?? false);
   /** The sentinel's review of the call waiting for approval, when its review left it to the user. */
   const [awaitingReview, setAwaitingReview] = useState(initial?.awaiting_review ?? null);
+  /** Messages sent while the turn ran, waiting for its next step (or for the next message). */
+  const [queued, setQueued] = useState<QueuedMessage[]>(initial?.queued ?? []);
   const [draft, setDraft] = useState<ConfigPatch>({});
   const [deciding, setDeciding] = useState(false);
   /** An edit, retry or version switch is on its way to the daemon. */
@@ -167,6 +171,7 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
         setEntries((current) => append(current, state.entries));
         setSession(state.session);
         setAwaitingReview(state.awaiting_review);
+        setQueued(state.queued);
         setRunning(state.session.running);
         setPollError(null);
       } catch (cause) {
@@ -380,6 +385,7 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
         setEntries((current) => append(current, state.entries));
         setSession(state.session);
         setAwaitingReview(state.awaiting_review);
+        setQueued(state.queued);
       }
       refreshSessions();
     } catch (cause) {
@@ -389,8 +395,9 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
     }
   }
 
+  /** Sends the message box's text; while a turn runs, the daemon queues it for the turn. */
   async function send() {
-    if (text.trim() === "" || running || sending) return;
+    if (text.trim() === "" || sending) return;
     setSending(true);
     setError(null);
     try {
@@ -416,10 +423,16 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
         return;
       }
       const input: NewChatMessage = { text, version_of: null };
-      const entry = await api<ChatEntry>(`/sessions/${session.id}/messages`, json("POST", input));
-      setEntries((current) => append(current, [entry]));
+      const reply = await api<SendReply>(`/sessions/${session.id}/messages`, json("POST", input));
       setText("");
-      setRunning(true);
+      if (reply.kind === "queued") {
+        setQueued((current) => [...current, reply.message]);
+      } else {
+        setEntries((current) => append(current, [reply.entry]));
+        // Any messages left queued were stored ahead of it: the poll brings them.
+        setQueued([]);
+        setRunning(true);
+      }
     } catch (cause) {
       setError(errorText(cause));
       // Another client's turn is running in this session; follow it.
@@ -427,6 +440,21 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
     } finally {
       setSending(false);
     }
+  }
+
+  /** Takes queued message `id` back; one its turn already took is just dropped from the list. */
+  async function unqueue(id: number) {
+    if (session === null) return;
+    setError(null);
+    try {
+      await api<void>(`/sessions/${session.id}/queue/${id}`, { method: "DELETE" });
+    } catch (cause) {
+      if (!(cause instanceof ApiError && cause.status === 404)) {
+        setError(errorText(cause));
+        return;
+      }
+    }
+    setQueued((current) => current.filter((message) => message.id !== id));
   }
 
   /** Puts the branch of `entryId`, one of a message's versions, on screen. */
@@ -440,6 +468,7 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
       setEntries(state.entries);
       setSession(state.session);
       setAwaitingReview(state.awaiting_review);
+      setQueued(state.queued);
       setRunning(state.session.running);
     } catch (cause) {
       setError(errorText(cause));
@@ -458,12 +487,13 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
     setError(null);
     try {
       const input: NewChatMessage = { text, version_of: versionOf };
-      await api<ChatEntry>(`/sessions/${session.id}/messages`, json("POST", input));
+      await api<SendReply>(`/sessions/${session.id}/messages`, json("POST", input));
       // The transcript now ends on another branch, so it is loaded whole, not appended to.
       const state = await api<SessionState>(`/sessions/${session.id}`);
       setEntries(state.entries);
       setSession(state.session);
       setAwaitingReview(state.awaiting_review);
+      setQueued(state.queued);
       setRunning(state.session.running);
       refreshSessions();
       return true;
@@ -492,6 +522,7 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
       setEntries(state.entries);
       setSession(state.session);
       setAwaitingReview(state.awaiting_review);
+      setQueued(state.queued);
       setRunning(state.session.running);
       refreshSessions();
     } catch (cause) {
@@ -560,6 +591,8 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
       onText={setText}
       onSend={() => void send()}
       onStop={() => void stop()}
+      queued={queued}
+      onUnqueue={(id) => void unqueue(id)}
       sending={sending}
       stopping={stopping}
       error={error}

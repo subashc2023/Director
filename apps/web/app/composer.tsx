@@ -1,5 +1,6 @@
-import { ArrowUp, Square } from "lucide-react";
+import { ArrowUp, Square, X } from "lucide-react";
 import { createPortal } from "react-dom";
+import type { QueuedMessage } from "./bindings/QueuedMessage";
 import { FolderMenu } from "./folder-menu";
 import { ModelMenu } from "./model-menu";
 import { useShell, type ChatView } from "./shell-state";
@@ -10,7 +11,9 @@ const KEYS_ID = "composer-keys";
 /**
  * The message box and its config line. On a draft it's a card floating mid-page, with the line
  * under the text. Once there is a session it docks: the textarea sits on the bottom bar and the
- * line moves into the bar, through a portal, so both share the chat width.
+ * line moves into the bar, through a portal, so both share the chat width. While a turn runs,
+ * Enter still sends: the message is queued for the turn's next step, and shows above the box
+ * until then.
  */
 export function Composer({
   docked,
@@ -19,6 +22,8 @@ export function Composer({
   onText,
   onSend,
   onStop,
+  queued,
+  onUnqueue,
   sending,
   stopping,
   error,
@@ -29,6 +34,8 @@ export function Composer({
   onText: (text: string) => void;
   onSend: () => void;
   onStop: () => void;
+  queued: QueuedMessage[];
+  onUnqueue: (id: number) => void;
   sending: boolean;
   stopping: boolean;
   error: string | null;
@@ -45,6 +52,25 @@ export function Composer({
   return (
     <>
       <div className={docked ? "composer docked" : "composer card"}>
+        {queued.length > 0 && (
+          <ul className="queued" aria-label="Queued messages">
+            {queued.map((message) => (
+              <li key={message.id}>
+                <span className="muted small">Queued</span>
+                <span className="queued-text">{message.text}</span>
+                <button
+                  type="button"
+                  className="icon-button"
+                  aria-label="Take back"
+                  title="Take back"
+                  onClick={() => onUnqueue(message.id)}
+                >
+                  <X size={14} aria-hidden="true" />
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
         <form
           id={FORM_ID}
           onSubmit={(event) => {
@@ -58,7 +84,7 @@ export function Composer({
           <textarea
             aria-label="Message to the Director"
             aria-describedby={KEYS_ID}
-            placeholder="Send a message"
+            placeholder={view.running ? "Add to the running turn" : "Send a message"}
             rows={3}
             maxLength={20000}
             value={text}

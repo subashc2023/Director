@@ -131,6 +131,11 @@ features:
       that call. Deny answers it and ends the turn. A new message instead answers it "not run".
   - **Turns.** A turn runs as a background task that appends every step to `chat_entries` as it
     happens, and the UI polls for new entries. One turn runs per session, at most four at once.
+    A message sent while a session's turn runs is queued for it (steering): the turn stores
+    what is queued before its next model call, and a turn that would end with an answer takes
+    what is queued and goes on, with fresh limits. A turn that ends otherwise leaves its queue for
+    the next message, which stores it first; `DELETE /api/sessions/:id/queue/:id` takes one back.
+    The queue is in memory, so a restart loses it.
     The call in flight is held in memory as it streams in, and `GET /api/sessions/:id/live` is a
     long poll on it: it answers once there is more than the client's offsets say it has, the
     call changes, or the turn ends (or after 8 s), and names the reply's entry once stored so

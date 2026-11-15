@@ -80,6 +80,20 @@ pub struct SessionState {
     /// The sentinel's review of the call in `awaiting_approval`, when its review is what left it
     /// to the user.
     pub awaiting_review: Option<ToolReview>,
+    /// Messages sent while a turn ran, oldest first: waiting for its next step, or, after a turn
+    /// that ended without taking them (Stop, a limit, an error, an approval), for the next
+    /// message, which stores them first.
+    pub queued: Vec<QueuedMessage>,
+}
+
+/// A message sent while the session's turn ran (`POST /api/sessions/:id/messages`), not stored
+/// yet. Held in memory: a restart loses it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
+#[ts(export)]
+pub struct QueuedMessage {
+    /// What `DELETE /api/sessions/:id/queue/:id` takes; not an entry's id.
+    pub id: u64,
+    pub text: String,
 }
 
 #[derive(Deserialize, TS)]
