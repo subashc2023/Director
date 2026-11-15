@@ -324,6 +324,13 @@ function AccountSettings({ user, serverOwner }: { user: User; serverOwner: boole
         <h3>Sign-ins</h3>
         <Logins />
       </section>
+      <section>
+        <h3>Your data</h3>
+        <p className="muted small">Your account, organizations and chats, as one file.</p>
+        <a href="/api/me/export" download>
+          Export my data
+        </a>
+      </section>
       {/* The server's owner can't: their org marks which teams use the server's own keys. */}
       {!serverOwner && (
         <section>

@@ -477,6 +477,35 @@ enum ExportLine<'a> {
     },
 }
 
+/// A line of an account's export (`Chat::export_account`) ahead of its chats', which are
+/// `ExportLine`s.
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum AccountLine {
+    /// The first line: whose account, and the format of what follows (`EXPORT_FORMAT`).
+    Account {
+        format: u32,
+        id: i64,
+        name: String,
+        email: String,
+        created_at: String,
+    },
+    /// An org the account is in, with its role there and the org's teams it is in.
+    Org {
+        id: i64,
+        name: String,
+        personal: bool,
+        role: String,
+        teams: Vec<TeamLine>,
+    },
+}
+
+#[derive(Serialize)]
+struct TeamLine {
+    id: i64,
+    name: String,
+}
+
 /// What `POST /api/sessions/:id/messages` did with a message.
 #[derive(Debug, Serialize, TS)]
 #[ts(export)]
@@ -1222,6 +1251,82 @@ impl Chat {
             .map(|line| serde_json::to_string(line).expect("an export line always serializes"))
             .collect();
         Ok(lines.join("\n") + "\n")
+    }
+
+    /// Everything `user` has here, as JSON Lines, to take elsewhere (`GET /api/me/export`): the
+    /// account, then each org it is in with its role and the teams it is in (`AccountLine`), then
+    /// each of its chats, oldest first, as `export` writes it. Nothing secret is in it: no password
+    /// hash, login, saved key or token, and no machine (a machine is its token).
+    pub async fn export_account(&self, user: UserId) -> Result<String, SessionError> {
+        let (head, chats) = self
+            .db
+            .call(move |conn| {
+                let mut head = vec![conn.query_row(
+                    "SELECT id, name, email, created_at FROM users WHERE id = ?1",
+                    [user.0],
+                    |row| {
+                        Ok(AccountLine::Account {
+                            format: EXPORT_FORMAT,
+                            id: row.get(0)?,
+                            name: row.get(1)?,
+                            email: row.get(2)?,
+                            created_at: row.get(3)?,
+                        })
+                    },
+                )?];
+                let orgs: Vec<(i64, String, bool, String)> = conn
+                    .prepare(
+                        "SELECT o.id, o.name, o.personal_of IS NOT NULL, m.role
+                         FROM orgs o JOIN org_members m ON m.org_id = o.id
+                         WHERE m.user_id = ?1 ORDER BY o.id",
+                    )?
+                    .query_map([user.0], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                    })?
+                    .collect::<rusqlite::Result<_>>()?;
+                for (id, name, personal, role) in orgs {
+                    let teams = conn
+                        .prepare(
+                            "SELECT t.id, t.name FROM teams t
+                             JOIN team_members m ON m.team_id = t.id AND m.user_id = ?2
+                             WHERE t.org_id = ?1 ORDER BY t.id",
+                        )?
+                        .query_map([id, user.0], |row| {
+                            Ok(TeamLine {
+                                id: row.get(0)?,
+                                name: row.get(1)?,
+                            })
+                        })?
+                        .collect::<rusqlite::Result<_>>()?;
+                    head.push(AccountLine::Org {
+                        id,
+                        name,
+                        personal,
+                        role,
+                        teams,
+                    });
+                }
+                let chats: Vec<i64> = conn
+                    .prepare("SELECT id FROM chat_sessions WHERE user_id = ?1 ORDER BY id")?
+                    .query_map([user.0], |row| row.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                Ok((head, chats))
+            })
+            .await?;
+        let mut out = String::new();
+        for line in &head {
+            out.push_str(&serde_json::to_string(line).expect("an export line always serializes"));
+            out.push('\n');
+        }
+        for id in chats {
+            match self.export(user, id).await {
+                Ok(lines) => out.push_str(&lines),
+                // Deleted since it was listed.
+                Err(SessionError::NotFound) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(out)
     }
 
     /// Takes queued message `queued` back before its turn stores it; `NotQueued` when it is no
@@ -2852,6 +2957,7 @@ pub fn routes() -> Router<Arc<Chat>> {
         .route("/sessions/{id}/queue/{queued}", delete(unqueue))
         .route("/sessions/{id}/request", get(next_request))
         .route("/sessions/{id}/export", get(export))
+        .route("/me/export", get(export_account))
         .route("/sessions/{id}/context", get(context))
         .route("/sessions/{id}/events", get(events))
         .route("/tools", get(list_tools))
@@ -2971,6 +3077,22 @@ async fn export(
         (
             header::CONTENT_DISPOSITION,
             format!("attachment; filename=\"director-chat-{id}.jsonl\""),
+        ),
+    ];
+    Ok((headers, lines).into_response())
+}
+
+/// Everything the account has here, as a JSON Lines download (`Chat::export_account`).
+async fn export_account(
+    State(chat): State<Arc<Chat>>,
+    Extension(user): Extension<UserId>,
+) -> Result<Response, SessionError> {
+    let lines = chat.export_account(user).await?;
+    let headers = [
+        (header::CONTENT_TYPE, "application/x-ndjson".to_owned()),
+        (
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"director-account-{}.jsonl\"", user.0),
         ),
     ];
     Ok((headers, lines).into_response())

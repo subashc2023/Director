@@ -3708,6 +3708,145 @@ mod tests {
         assert_eq!(adas_team, ada_home);
     }
 
+    /// The export is the account, the orgs it is in with its role and its teams there, then its
+    /// chats as each chat's own export writes them, and nobody else's chat. No stored secret is in
+    /// it: searched for the password hash, every login's token hash, the machine's token hash, and
+    /// the saved key both as written and as stored.
+    #[tokio::test]
+    async fn an_accounts_export_has_its_orgs_and_chats_and_no_secret() {
+        let state = test_state();
+        let (db, inference) = (state.db.clone(), Arc::clone(&state.inference));
+        let keys = inference.keys();
+        let app = router(state, None).unwrap();
+        let ada = sign_up_as(&app, EMAIL).await;
+        // Ada makes Acme's Backend team without being in it.
+        let (acme, [everyone, _], token) = acme_with_invite(&app, &ada, "member").await;
+        let (_, user, _) = sign_up_invited(&app, "bob@example.com", &token).await;
+        let bob = UserId(user["id"].as_i64().unwrap());
+        let team = |id| crate::teams::Team {
+            id,
+            deployment_keys: false,
+            manages: false,
+        };
+        let ada_home = db
+            .call(|conn| crate::teams::personal(conn, UserId(1)))
+            .await
+            .unwrap()
+            .unwrap()
+            .id;
+        let key = "sk-ada-secret-key-5678";
+        keys.save(team(ada_home), "OPENAI_API_KEY", key)
+            .await
+            .unwrap();
+        let chat = db
+            .call(move |conn| {
+                let mut chats = Vec::new();
+                for (user, team_id, text) in [
+                    (UserId(1), everyone, "hello from the export"),
+                    (bob, everyone, "bob's private words"),
+                ] {
+                    let owner = crate::sessions::Owner {
+                        user,
+                        team: team(team_id),
+                    };
+                    let chat = crate::sessions::create(
+                        conn,
+                        owner,
+                        "a chat",
+                        "test/model",
+                        &Default::default(),
+                        "openrouter",
+                        Default::default(),
+                    )?;
+                    crate::chat_store::insert_user(conn, chat.id, text, None)?;
+                    chats.push(chat.id);
+                }
+                conn.execute(
+                    "INSERT INTO machines (user_id, name, os, token_hash)
+                     VALUES (1, 'M', 'linux', 'machine-token-hash-0123456789')",
+                    [],
+                )?;
+                Ok(chats[0])
+            })
+            .await
+            .unwrap();
+
+        let (status, headers, body) = send_with(
+            &app,
+            Method::GET,
+            "/api/me/export",
+            HOST,
+            &[("cookie", &ada)],
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CONTENT_TYPE], "application/x-ndjson");
+        assert_eq!(
+            headers[header::CONTENT_DISPOSITION],
+            "attachment; filename=\"director-account-1.jsonl\""
+        );
+        let lines: Vec<Value> = body.lines().map(json_of).collect();
+        assert_eq!(
+            (&lines[0]["type"], &lines[0]["format"], &lines[0]["email"]),
+            (&json!("account"), &json!(1), &json!(EMAIL))
+        );
+        let orgs: Vec<(Value, Value, Vec<Value>)> = lines
+            .iter()
+            .filter(|line| line["type"] == "org")
+            .map(|org| {
+                let teams = org["teams"].as_array().unwrap();
+                (
+                    org["personal"].clone(),
+                    org["role"].clone(),
+                    teams.iter().map(|team| team["id"].clone()).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            orgs,
+            [
+                (json!(true), json!("owner"), vec![json!(ada_home)]),
+                (json!(false), json!("owner"), vec![json!(everyone)]),
+            ]
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line["type"] == "org" && line["id"] == acme)
+        );
+        let sessions: Vec<&Value> = lines
+            .iter()
+            .filter(|line| line["type"] == "session")
+            .collect();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0]["id"], chat);
+        assert!(body.contains("hello from the export"));
+        assert!(!body.contains("bob's private words"));
+
+        let secrets: Vec<String> = db
+            .call(|conn| {
+                let mut secrets: Vec<String> = conn
+                    .prepare(
+                        "SELECT password_hash FROM users WHERE id = 1
+                         UNION ALL SELECT token_hash FROM logins WHERE user_id = 1
+                         UNION ALL SELECT token_hash FROM machines WHERE user_id = 1
+                         UNION ALL SELECT hex(sealed) FROM provider_keys",
+                    )?
+                    .query_map([], |row| row.get(0))?
+                    .collect::<Result<_, _>>()?;
+                secrets.retain(|secret| !secret.is_empty());
+                Ok(secrets)
+            })
+            .await
+            .unwrap();
+        assert!(secrets.len() >= 4, "{secrets:?}");
+        for secret in secrets.iter().map(String::as_str).chain([key]) {
+            assert!(!body.contains(secret), "the export holds {secret}");
+            assert!(!body.to_lowercase().contains(&secret.to_lowercase()));
+        }
+    }
+
     #[tokio::test]
     async fn deleting_a_team_moves_its_chats_home_and_takes_its_keys_and_projects() {
         let state = test_state();

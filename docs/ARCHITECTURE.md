@@ -279,6 +279,9 @@ How accounts work:
   memberships, in one transaction; the key store is reloaded after. Refused for the server's
   owner (403), while a chat of its runs a turn (the stored `turn`), and while it is the only
   owner of an org others are in (409, naming it).
+- **The export** (`GET /api/me/export`, Settings → Account) is JSON Lines: the account, each org
+  it is in with its role and the teams it is in, then each of its chats as that chat's own export
+  writes it. No secret is in it: no password hash, login, saved key, token or machine.
 - **Public requests** that cost a hash or test a secret (sign-up, sign-in, a reset, an invite's
   lookup, a machine's join) get 10 a minute per client address, one more every 6 s, checked before the
   body is read (`public_limit.rs`). The address is the last `X-Forwarded-For` entry when there is a

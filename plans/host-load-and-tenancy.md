@@ -396,7 +396,14 @@ Each leaves `cargo test --workspace`, fmt, clippy and `pnpm check` green, and ca
   In the browser on the QA daemon: a wrong password showed "the password is wrong"; the right one
   deleted the account and landed on sign-in, after which it can't sign in (401); the owner's
   Settings has no Delete section.
-- [ ] 11. Data export
+- [x] 11. Data export. `Chat::export_account` behind `GET /api/me/export`: the account line, an
+  org line per org it is in (its role, the teams it is in), then each chat as `/export` writes
+  it; a chat deleted while the export runs is left out rather than failing it. The test searches
+  the export for the password hash, every login's token hash, the machine's token hash and the
+  saved key, as written and as stored; three mutants caught. End to end on the QA daemon with the
+  fake Ollama (`e2e-export.ps1`): one chat, then the download is `application/x-ndjson`, an
+  attachment named `director-account-1.jsonl`, with the account, its personal org and the chat's
+  three entries, and the words "password" and "token" appear nowhere in it.
 - [ ] 12. Load test and the read pool decision
 
 ## Not in this phase
