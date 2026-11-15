@@ -135,7 +135,10 @@ features:
       that call. Deny answers it and ends the turn. A new message instead answers it "not run".
   - **Turns.** A turn runs as a background task that appends every step to `chat_entries` as it
     happens, and the UI follows it over the session's events stream (below). One turn runs per
-    session, at most four at once.
+    session, at most four per team, and at most `DIRECTOR_MAX_TURNS` (16) across the server. A
+    turn beyond them is started anyway and waits in its own task for its team's slot, then the
+    server's, in the order turns asked (tokio's fair semaphores), saying so in its events
+    stream; Stop ends the wait. So one team can't take every slot, and nothing is refused.
     A message sent while a session's turn runs is queued for it (steering): the turn stores
     what is queued before its next model call, and a turn that would end with an answer takes
     what is queued and goes on, with fresh limits. A turn that ends otherwise leaves its queue for

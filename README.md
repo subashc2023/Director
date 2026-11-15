@@ -86,6 +86,7 @@ Daemon settings are environment variables:
 | `DIRECTOR_SIGNUP`           | `closed`                     | `closed`: after the first account, only invites make accounts. `open`: anyone can.      |
 | `DIRECTOR_DATA_DIR`         | `data`                       | Directory for `director.db`.                                                            |
 | `DIRECTOR_WEB_DIR`          | `apps/web/build/client`      | Built UI to serve; when unset and absent, API only.                                     |
+| `DIRECTOR_MAX_TURNS`        | `16`                         | Chat turns that run at once across all teams (1 to 1,000), four at most per team.       |
 | `RUST_LOG`                  | `info`                       | Log filter, e.g. `info,tower_http=debug` for requests.                                  |
 | `OPENROUTER_API_KEY`        | unset                        | OpenRouter inference key: model calls and the Usage page's key section. Or Settings.    |
 | `OPENROUTER_MANAGEMENT_KEY` | unset                        | OpenRouter management key, read-only: balance, 30-day activity, BYOK keys. Or Settings. |

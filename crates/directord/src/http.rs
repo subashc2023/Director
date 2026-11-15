@@ -587,6 +587,7 @@ mod tests {
                 Arc::clone(&inference),
                 Arc::clone(&openrouter),
                 Arc::clone(&machines),
+                crate::chat::DEFAULT_MAX_TURNS,
             )),
             auth: Arc::new(Auth::new(db.clone(), Arc::clone(&keys), accounts)),
             orgs: Arc::new(Orgs::new(db.clone(), keys)),

@@ -19,4 +19,8 @@ thinking: string, text: string,
 /**
  * The call's reply entry, once stored: the client shows it in place of the live text.
  */
-entry: number | null, };
+entry: number | null, 
+/**
+ * The turn is waiting for a free slot (its team's or the server's); no call is made yet.
+ */
+waiting: boolean, };

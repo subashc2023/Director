@@ -61,6 +61,8 @@ interface LiveCall {
   text: string;
   /** The reply's entry once stored: the live copy shows until the entries include it. */
   entry: number | null;
+  /** The turn waits for a free slot (its team's or the server's) before its first call. */
+  waiting: boolean;
 }
 
 /** `entries` plus the `incoming` ones that are newer than its last. Ids only ever grow. */
@@ -186,6 +188,7 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
         thinking: before.thinking + update.thinking,
         text: before.text + update.text,
         entry: update.entry,
+        waiting: update.waiting,
       };
       setLive(current);
       setStreamError(null);
@@ -577,6 +580,11 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
                 // data-turn: the rail finds a user message's turn by the message's id.
                 <section key={id} className="turn" data-turn={id}>
                   {first.kind === "user" && <UserMessage entry={first} actions={actions} />}
+                  {answering && live?.waiting === true && (
+                    <p className="muted" role="status">
+                      Waiting for a free slot
+                    </p>
+                  )}
                   {/* Every model call of the turn in one column, its actions under the last. */}
                   {(reply.length > 0 || streamed !== null) && (
                     <div className="reply">

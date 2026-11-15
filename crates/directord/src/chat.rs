@@ -19,9 +19,10 @@
 //! is asked to make it again, and the same call then runs without review.
 //!
 //! Sessions are independent: each has its own transcript, model and tool settings, and at most
-//! one running turn. Across all sessions at most `MAX_RUNNING_TURNS` turns run at once, which
-//! bounds what many open tabs can spend. Ownership is checked here, once per request: a session
-//! that is someone else's is `NotFound`, the same as a missing one.
+//! one running turn. At most `MAX_TEAM_TURNS` turns of one team run at once, and the server's
+//! limit across all teams; a turn beyond them waits for a slot (`Slots`). That bounds what many
+//! open tabs can spend, and one team can't take every slot. Ownership is checked here, once per
+//! request: a session that is someone else's is `NotFound`, the same as a missing one.
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -37,10 +38,10 @@ use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
 use director_machine::Outcome;
 use director_machine::protocol::{Answer, Op};
-use futures_util::{StreamExt, stream};
+use futures_util::{FutureExt, StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::watch;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use ts_rs::TS;
@@ -103,8 +104,10 @@ const NOT_IN_TEAM: &str = "this chat's account is no longer in the team that pay
 const MAX_TOOL_CALLS_PER_REPLY: usize = 64;
 /// The result of a call the user denied.
 const DENIED_BY_USER: &str = "Denied by the user.";
-/// Turns running at once across all sessions; a start beyond it is refused.
-const MAX_RUNNING_TURNS: usize = 4;
+/// Turns of one team that run at once; another waits for a slot (`Slots`).
+const MAX_TEAM_TURNS: usize = 4;
+/// Turns that run at once across all teams, unless `DIRECTOR_MAX_TURNS` says otherwise.
+pub const DEFAULT_MAX_TURNS: usize = 16;
 /// Longest user message, in characters. The web UI's textarea `maxLength` mirrors it.
 pub const MAX_USER_CHARS: usize = 20_000;
 /// How long `shutdown` lets stopped turns end before aborting them. A model call is cut at once;
@@ -139,16 +142,19 @@ struct Live {
     text: String,
     /// The reply's entry, once it is stored.
     entry: Option<i64>,
+    /// The turn is waiting for a slot (`Slots`): it has made no call yet.
+    waiting: bool,
 }
 
 /// What an events stream has sent of the call in flight: its number, the lengths of its
-/// thinking and text (bytes), and whether its stored entry was named.
+/// thinking and text (bytes), whether its stored entry was named, and whether it was waiting.
 #[derive(Default)]
 struct LiveSent {
     call: u64,
     thinking: usize,
     text: usize,
     stored: bool,
+    waiting: bool,
 }
 
 impl Live {
@@ -158,6 +164,7 @@ impl Live {
             || self.thinking.len() != sent.thinking
             || self.text.len() != sent.text
             || (self.entry.is_some() && !sent.stored)
+            || self.waiting != sent.waiting
     }
 
     /// What is new since `sent`: the rest of the call, or all of it (`reset`) when `sent` was
@@ -178,6 +185,7 @@ impl Live {
             thinking,
             text,
             entry: self.entry,
+            waiting: self.waiting,
         }
     }
 
@@ -187,6 +195,7 @@ impl Live {
             thinking: self.thinking.len(),
             text: self.text.len(),
             stored: self.entry.is_some(),
+            waiting: self.waiting,
         }
     }
 }
@@ -204,6 +213,8 @@ pub struct LiveUpdate {
     pub text: String,
     /// The call's reply entry, once stored: the client shows it in place of the live text.
     pub entry: Option<i64>,
+    /// The turn is waiting for a free slot (its team's or the server's); no call is made yet.
+    pub waiting: bool,
 }
 
 /// The chat's context as its settings give it: where its tools run, its folders, and the tools
@@ -338,8 +349,8 @@ pub struct Decision {
     pub allow: bool,
 }
 
-/// The sessions' turns. One lock guards all turn state, so "is this session busy and are fewer
-/// than `MAX_RUNNING_TURNS` running" is one atomic check, and it is never held across an await.
+/// The sessions' turns. One lock guards all turn state, so "is this session busy" and claiming it
+/// are one atomic step, and the lock is never held across an await.
 pub struct Chat {
     db: Db,
     inference: Arc<Inference>,
@@ -359,6 +370,76 @@ struct ToolEnv {
     limits: TurnLimits,
     /// Messages sent while a turn runs.
     queue: Queue,
+    /// What a turn holds while it runs.
+    slots: Slots,
+}
+
+/// Turn slots: at most `MAX_TEAM_TURNS` turns of one team run at once, and at most the server's
+/// limit across all teams. A turn takes its team's slot, then the server's, always in that order,
+/// and holds both until it ends. Tokio's semaphores are fair, so turns start in the order they
+/// asked, and one team's backlog never takes the slots another team asks for after it.
+struct Slots {
+    server: Arc<Semaphore>,
+    /// One per team that has run a turn since startup, kept until the process ends: a few dozen
+    /// bytes each.
+    teams: Mutex<HashMap<i64, Arc<Semaphore>>>,
+}
+
+/// A turn's slots, released when dropped.
+struct Slot {
+    _team: OwnedSemaphorePermit,
+    _server: OwnedSemaphorePermit,
+}
+
+impl Slots {
+    fn new(server: usize) -> Self {
+        Slots {
+            server: Arc::new(Semaphore::new(server)),
+            teams: Mutex::default(),
+        }
+    }
+
+    /// Waits for `team`'s slot and the server's, showing `waiting` on the call in flight while it
+    /// does. `None` when `stop` comes first.
+    async fn take(
+        &self,
+        team: i64,
+        live: &watch::Sender<Live>,
+        stop: &watch::Receiver<bool>,
+    ) -> Option<Slot> {
+        let team = Arc::clone(
+            self.teams
+                .lock()
+                .expect("the slots' lock is never poisoned")
+                .entry(team)
+                .or_insert_with(|| Arc::new(Semaphore::new(MAX_TEAM_TURNS))),
+        );
+        let server = Arc::clone(&self.server);
+        let both = async move {
+            // Never closed: closing is the only way acquiring fails.
+            let team = team.acquire_owned().await.expect("slots are never closed");
+            let server = server
+                .acquire_owned()
+                .await
+                .expect("slots are never closed");
+            Slot {
+                _team: team,
+                _server: server,
+            }
+        };
+        let mut both = std::pin::pin!(both);
+        // A first poll takes free slots at once, or joins the queue for them.
+        if let Some(slot) = (&mut both).now_or_never() {
+            return Some(slot);
+        }
+        live.send_modify(|live| live.waiting = true);
+        let slot = tokio::select! {
+            slot = both => Some(slot),
+            () = stopped(stop) => None,
+        };
+        live.send_modify(|live| live.waiting = false);
+        slot
+    }
 }
 
 /// Numbers queued messages (`QueuedMessage::id`).
@@ -529,8 +610,6 @@ pub enum SendReply {
 struct Turns {
     /// Sessions with a turn starting or running. Finished turns are dropped on the next start.
     sessions: HashMap<i64, TurnState>,
-    /// New sessions whose first turn is starting: no id to key them by yet.
-    creating: usize,
 }
 
 enum TurnState {
@@ -559,8 +638,9 @@ impl Turns {
         self.sessions.get(&session).is_some_and(TurnState::is_busy)
     }
 
+    #[cfg(test)]
     fn running(&self) -> usize {
-        self.creating + self.sessions.values().filter(|turn| turn.is_busy()).count()
+        self.sessions.values().filter(|turn| turn.is_busy()).count()
     }
 }
 
@@ -582,8 +662,6 @@ pub enum SessionError {
     NotWaiting,
     /// The session is waiting for a decision on a tool call, which must come first.
     AwaitingDecision,
-    /// `MAX_RUNNING_TURNS` turns are already running.
-    TooManyTurns,
     /// The queued message was already stored by its turn, or taken back.
     NotQueued,
     /// The session's machine couldn't check its folders: offline, busy, no answer in time, or a
@@ -624,10 +702,6 @@ impl IntoResponse for SessionError {
                 StatusCode::CONFLICT,
                 "a tool call is waiting for your decision; allow or deny it first".to_owned(),
             ),
-            SessionError::TooManyTurns => (
-                StatusCode::TOO_MANY_REQUESTS,
-                format!("{MAX_RUNNING_TURNS} turns are already running; wait for one to finish"),
-            ),
             SessionError::NotQueued => (
                 StatusCode::NOT_FOUND,
                 "that message isn't queued any more: its turn took it, or it was taken back"
@@ -657,11 +731,13 @@ fn check_text(text: &str) -> Result<(), SessionError> {
 }
 
 impl Chat {
+    /// `max_turns`: the server's turn slots across all teams, at least 1.
     pub fn new(
         db: Db,
         inference: Arc<Inference>,
         openrouter: Arc<OpenRouter>,
         machines: Arc<Machines>,
+        max_turns: usize,
     ) -> Self {
         Self {
             db,
@@ -671,6 +747,7 @@ impl Chat {
                 sentinel: Sentinel::new(Arc::clone(&inference)),
                 limits: TURN_LIMITS,
                 queue: Queue::default(),
+                slots: Slots::new(max_turns),
             }),
             inference,
             turns: Mutex::new(Turns::default()),
@@ -963,7 +1040,6 @@ impl Chat {
             .await;
         let machine_id = machine.map(|machine| machine.id);
 
-        let mut reservation = self.reserve(None)?;
         let title = sessions::title_from(&input.text);
         let text = input.text;
         let options = CallOptions {
@@ -1008,7 +1084,8 @@ impl Chat {
                 Ok(Ok((session, entry)))
             })
             .await??;
-        reservation.bind(session.id);
+        // Nothing else knows the new session yet, so it can't be busy.
+        let reservation = self.reserve(session.id)?;
         self.launch(reservation, session.id, Start::Message);
         session.running = true;
         Ok(NewSessionReply { session, entry })
@@ -1160,7 +1237,7 @@ impl Chat {
         }
         self.check_ready(id, &session.provider).await?;
 
-        let reservation = self.reserve(Some(id))?;
+        let reservation = self.reserve(id)?;
         let (context, unread) = self.session_context(id).await?;
         let earlier = match version_of {
             None => self.env.queue.take(id),
@@ -1321,7 +1398,7 @@ impl Chat {
         }
 
         self.check_ready(id, &session.provider).await?;
-        let reservation = self.reserve(Some(id))?;
+        let reservation = self.reserve(id)?;
         let waiting = call_id.clone();
         let cleared = self
             .db
@@ -1346,7 +1423,7 @@ impl Chat {
     ) -> Result<ChatEntry, SessionError> {
         let session = self.owned(user, id).await?;
         self.check_ready(id, &session.provider).await?;
-        let reservation = self.reserve(Some(id))?;
+        let reservation = self.reserve(id)?;
         let (context, unread) = self.session_context(id).await?;
         let entry = self
             .db
@@ -1398,7 +1475,7 @@ impl Chat {
             return Err(SessionError::AwaitingDecision);
         }
         self.check_ready(id, &session.provider).await?;
-        let reservation = self.reserve(Some(id))?;
+        let reservation = self.reserve(id)?;
         self.db
             .call(move |conn| {
                 let tx = conn.transaction()?;
@@ -1421,7 +1498,7 @@ impl Chat {
         entry: i64,
     ) -> Result<SessionState, SessionError> {
         self.owned(user, id).await?;
-        let held = self.hold(id)?;
+        let held = self.reserve(id)?;
         let shown = self
             .db
             .call(move |conn| {
@@ -1533,38 +1610,10 @@ impl Chat {
         Ok(context)
     }
 
-    /// Claims a slot for a turn that is about to start: in `session`, or in a session that
-    /// doesn't exist yet (`None`; `bind` it once it does). Releases the slot when dropped unless
-    /// `launch` took it over.
-    fn reserve(&self, session: Option<i64>) -> Result<Reservation<'_>, SessionError> {
-        let mut turns = self.lock();
-        turns.sessions.retain(|_, turn| turn.is_busy());
-        if session.is_some_and(|id| turns.is_busy(id)) {
-            return Err(SessionError::Busy);
-        }
-        if turns.running() >= MAX_RUNNING_TURNS {
-            return Err(SessionError::TooManyTurns);
-        }
-        let held = match session {
-            Some(id) => {
-                turns.sessions.insert(id, TurnState::Starting);
-                Held::Session(id)
-            }
-            None => {
-                turns.creating += 1;
-                Held::NewSession
-            }
-        };
-        Ok(Reservation {
-            chat: self,
-            held: Some(held),
-        })
-    }
-
-    /// Holds the session like a starting turn, so no turn starts in it until the hold is dropped.
-    /// For a quick change to which branch is on screen; unlike `reserve` it isn't refused when
-    /// `MAX_RUNNING_TURNS` are running elsewhere (it counts toward them only while held).
-    fn hold(&self, id: i64) -> Result<Reservation<'_>, SessionError> {
+    /// Claims session `id` for a turn that is about to start, or for a quick change to which
+    /// branch is on screen: no other turn starts in it until the claim is dropped, or `launch`
+    /// takes it over. A turn waits for its slots later, in its own task (`Slots`).
+    fn reserve(&self, id: i64) -> Result<Reservation<'_>, SessionError> {
         let mut turns = self.lock();
         turns.sessions.retain(|_, turn| turn.is_busy());
         if turns.is_busy(id) {
@@ -1573,7 +1622,7 @@ impl Chat {
         turns.sessions.insert(id, TurnState::Starting);
         Ok(Reservation {
             chat: self,
-            held: Some(Held::Session(id)),
+            held: Some(id),
         })
     }
 
@@ -1793,40 +1842,17 @@ impl Follow {
 #[cfg(test)]
 const TEST_TURN_LIMIT: Duration = Duration::from_secs(60);
 
-enum Held {
-    /// A slot for a session being created.
-    NewSession,
-    Session(i64),
-}
-
-/// A claimed turn slot. Releases it on drop unless `launch` took it over: a start whose future
-/// is dropped while storing (the client went away) must not leave its slot held.
+/// A claimed session (`Chat::reserve`). Released on drop unless `launch` took it over: a start
+/// whose future is dropped while storing (the client went away) must not leave it claimed.
 struct Reservation<'a> {
     chat: &'a Chat,
-    held: Option<Held>,
-}
-
-impl Reservation<'_> {
-    /// The new session's id is known: hold the slot under it.
-    fn bind(&mut self, id: i64) {
-        let mut turns = self.chat.lock();
-        turns.creating -= 1;
-        turns.sessions.insert(id, TurnState::Starting);
-        self.held = Some(Held::Session(id));
-    }
+    held: Option<i64>,
 }
 
 impl Drop for Reservation<'_> {
     fn drop(&mut self) {
-        match self.held.take() {
-            Some(Held::NewSession) => {
-                let mut turns = self.chat.lock();
-                turns.creating = turns.creating.saturating_sub(1);
-            }
-            Some(Held::Session(id)) => {
-                self.chat.lock().sessions.remove(&id);
-            }
-            None => {}
+        if let Some(id) = self.held.take() {
+            self.chat.lock().sessions.remove(&id);
         }
     }
 }
@@ -1924,6 +1950,18 @@ async fn drive_turn(
 ) -> rusqlite::Result<()> {
     let session = stats.session;
     let limits = env.limits;
+    // Slots before anything that costs, and before the turn's time starts.
+    let Some(team) = db.call(move |conn| sessions::team(conn, session)).await? else {
+        return notice(
+            db,
+            session,
+            format!("The turn didn't start: {NOT_IN_TEAM}."),
+        )
+        .await;
+    };
+    let Some(_slot) = env.slots.take(team.id, live, stop).await else {
+        return notice(db, session, "Stopped.").await;
+    };
     let mut started = Instant::now();
     let turn = Turn {
         db,
@@ -3168,6 +3206,11 @@ mod tests {
 
     /// `harness`, with turns limited by `limits`.
     async fn harness_limited(script: Vec<Reply>, limits: TurnLimits) -> Harness {
+        harness_with(script, limits, DEFAULT_MAX_TURNS).await
+    }
+
+    /// `harness_limited`, with `max_turns` server-wide turn slots.
+    async fn harness_with(script: Vec<Reply>, limits: TurnLimits, max_turns: usize) -> Harness {
         let fake = FakeEndpoint::start(script).await;
         let keys = Keys::detached(&[
             (INFERENCE_KEY_VAR, "sk-test"),
@@ -3185,6 +3228,7 @@ mod tests {
                 inference_at(&fake, keys),
                 keyless_openrouter(),
                 Arc::new(Machines::new(db.clone(), Some(data_dir.into()))),
+                max_turns,
             )
             .with_limits(limits),
         );
@@ -4196,6 +4240,7 @@ mod tests {
             Arc::new(inference),
             keyless_openrouter(),
             Arc::clone(&h.chat.env.machines),
+            DEFAULT_MAX_TURNS,
         ));
         slot.set(Arc::clone(&h.chat)).ok().unwrap();
         let fields = json!({ "provider": "anthropic", "model": "claude-haiku-5-5" });
@@ -4260,7 +4305,7 @@ mod tests {
             call: 1,
             thinking: "Hm.".into(),
             text: "\n\n ".into(),
-            entry: None,
+            ..Live::default()
         };
         let cut = cut_reply(&live, "vendor/model", None);
         assert_eq!((cut.text, cut.thinking.as_deref()), (None, Some("Hm.")));
@@ -4756,6 +4801,7 @@ mod tests {
             inference_at(&fake, Keys::detached(&[])),
             keyless_openrouter(),
             Arc::new(Machines::new(db.clone(), Some(std::env::temp_dir().into()))),
+            DEFAULT_MAX_TURNS,
         ));
         let user = db
             .call(|conn| {
@@ -4834,6 +4880,8 @@ mod tests {
         assert_eq!(body["entry"]["kind"], "user");
         assert_eq!(body["entry"]["text"], "first");
 
+        // Sent once the first call is under way; sent before, it would go out with that call.
+        g.arrived.wait(0).await;
         let (status, body) = call(
             &app,
             Method::POST,
@@ -4857,7 +4905,6 @@ mod tests {
         assert_eq!(listed[0]["running"], true);
 
         // The first answer comes; the turn goes on with the queued message instead of ending.
-        g.arrived.wait(0).await;
         g.gates[0].notify_one();
         g.arrived.wait(1).await;
         assert_eq!(
@@ -4949,7 +4996,7 @@ mod tests {
             call: 7,
             thinking: "Greet é.".into(),
             text: "Hel".into(),
-            entry: None,
+            ..Live::default()
         };
         let first = live.update_for(&LiveSent::default());
         assert!(first.reset);
@@ -5362,13 +5409,14 @@ mod tests {
             .send(h.user, SESSION, "first".into(), None)
             .await
             .unwrap();
+        // Queued once the first call is under way; sent before, it would go out with that call.
+        g.arrived.wait(0).await;
         let message = queue(&h, "never mind").await;
         let uri = format!("/sessions/{SESSION}/queue/{}", message.id);
         let (status, _) = call(&app(&h), Method::DELETE, &uri, None).await;
         assert_eq!(status, StatusCode::NO_CONTENT);
         let (status, _) = call(&app(&h), Method::DELETE, &uri, None).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
-        g.arrived.wait(0).await;
         g.gates[0].notify_one();
         h.chat.wait_for_turn(SESSION).await;
 
@@ -5376,59 +5424,68 @@ mod tests {
         assert_eq!(texts(&h.transcript().await), ["first", "one"]);
     }
 
+    /// Starts a turn in each of `sessions` and waits until each holds its slots at the model.
+    async fn fill(h: &Harness, arrived: &Arrivals, sessions: &[i64]) {
+        for (i, &id) in sessions.iter().enumerate() {
+            h.chat
+                .send(h.user, id, format!("go {id}"), None)
+                .await
+                .unwrap();
+            arrived.wait(i).await;
+        }
+    }
+
+    /// Waits until session `id`'s turn is waiting for a slot.
+    async fn waiting(h: &Harness, id: i64) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !h
+                .chat
+                .live_receiver(id)
+                .is_some_and(|live| live.borrow().waiting)
+            {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the turn waits for a slot");
+    }
+
     #[tokio::test]
-    async fn a_message_to_a_running_session_is_queued_but_a_fifth_running_turn_anywhere_is_429() {
-        let g = gated(vec![
-            text_reply("one"),
-            text_reply("two"),
-            text_reply("three"),
-            text_reply("four"),
-            text_reply("five"),
-        ]);
+    async fn a_teams_fifth_turn_waits_for_a_slot_says_so_and_starts_when_one_ends() {
+        // The sixth answers the queued message.
+        let g = gated((0..6).map(|n| text_reply(&format!("reply {n}"))).collect());
         let h = harness(g.replies).await;
         let app = app(&h);
-
-        // Four sessions, each with a turn held open at the model.
-        let mut ids = Vec::new();
-        for n in 0..4 {
-            let (status, body) = call(
-                &app,
-                Method::POST,
-                "/sessions",
-                Some(json!({ "text": format!("go {n}"), "model": null, "hidden_toolsets": [], "tool_policies": {} })),
-            )
-            .await;
-            assert_eq!(status, StatusCode::ACCEPTED);
-            ids.push(body["session"]["id"].as_i64().unwrap());
+        let mut team = Vec::new();
+        for _ in 0..4 {
+            team.push(h.new_session("vendor/model").await);
         }
-        for i in 0..4 {
-            g.arrived.wait(i).await;
-        }
-        assert_eq!(h.chat.running_turns(), 4);
+        fill(&h, &g.arrived, &team).await;
 
-        // A fifth, whether it would make a new session or a message in an idle one.
+        // A fifth turn in the same team is taken, and waits for a slot without a call.
         let (status, body) = call(
-            &app,
-            Method::POST,
-            "/sessions",
-            Some(json!({ "text": "fifth", "model": null, "hidden_toolsets": [], "tool_policies": {} })),
-        )
-        .await;
-        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-        assert!(body["error"].as_str().unwrap().contains('4'));
-        let (status, _) = call(
             &app,
             Method::POST,
             &messages_uri(SESSION),
             Some(json!({ "text": "fifth" })),
         )
         .await;
-        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-        // A message to a session that is itself running needs no slot: it is queued for it.
+        assert_eq!(
+            (status, &body["kind"]),
+            (StatusCode::ACCEPTED, &json!("started"))
+        );
+        let mut stream = EventStream::open(&app, "?after=0", &[]).await;
+        assert_eq!(stream.next().await.unwrap().kind, "state");
+        let live = stream.next().await.unwrap();
+        assert_eq!(
+            (live.kind.as_str(), &live.data["waiting"]),
+            ("live", &json!(true))
+        );
+        // A message to a session whose turn runs needs no slot: it is queued for it.
         let (status, body) = call(
             &app,
             Method::POST,
-            &messages_uri(ids[0]),
+            &messages_uri(team[0]),
             Some(json!({ "text": "again" })),
         )
         .await;
@@ -5436,47 +5493,132 @@ mod tests {
             (status, body["kind"].clone()),
             (StatusCode::ACCEPTED, json!("queued"))
         );
-        // The refusals stored nothing: no fifth session, no entry in the idle one.
-        let (_, listed) = call(&app, Method::GET, "/sessions", None).await;
-        assert_eq!(listed.as_array().unwrap().len(), 1 + 4);
-        assert!(h.transcript().await.is_empty());
+        assert_eq!(h.fake.seen().len(), 4);
 
-        // Another session's turn finishing frees a slot. Requests reach the fake in no set
-        // order: a session's gate is the one its request came through.
-        let gate_of = |n: usize| {
-            (0..4)
-                .find(|&i| {
-                    let go = json!(format!("go {n}"));
-                    h.request_messages(i).iter().any(|m| m["content"] == go)
-                })
-                .expect("each session's request came")
+        // One of the team's turns ending frees its slot, and the fifth's call starts.
+        g.gates[1].notify_one();
+        g.arrived.wait(4).await;
+        let live = loop {
+            let event = stream.next().await.unwrap();
+            if event.kind == "live" {
+                break event;
+            }
         };
-        let other = gate_of(1);
-        g.gates[other].notify_one();
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while h.chat.running_turns() == 4 {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .expect("the released turn ends");
-        let (status, _) = call(
-            &app,
-            Method::POST,
-            &messages_uri(SESSION),
-            Some(json!({ "text": "now" })),
-        )
-        .await;
-        assert_eq!(status, StatusCode::ACCEPTED);
-        for (i, gate) in g.gates.iter().enumerate() {
-            if i != other {
-                gate.notify_one();
-            }
+        assert_eq!(live.data["waiting"], false, "{live:?}");
+        assert_ne!(live.data["call"], 0, "{live:?}");
+        assert!(
+            h.request_messages(4)
+                .iter()
+                .any(|m| m["content"] == "fifth"),
+            "the fifth's request came last"
+        );
+        for gate in &g.gates {
+            gate.notify_one();
+        }
+        drop(stream);
+        h.chat.wait_idle().await;
+        let texts = texts(&h.transcript_of(team[0]).await);
+        assert_eq!(texts[2], "again", "{texts:?}");
+    }
+
+    #[tokio::test]
+    async fn stop_while_waiting_for_a_slot_ends_the_turn_without_a_model_call() {
+        let g = gated((0..4).map(|n| text_reply(&format!("reply {n}"))).collect());
+        let h = harness(g.replies).await;
+        let mut team = Vec::new();
+        for _ in 0..4 {
+            team.push(h.new_session("vendor/model").await);
+        }
+        fill(&h, &g.arrived, &team).await;
+
+        h.chat
+            .send(h.user, SESSION, "fifth".into(), None)
+            .await
+            .unwrap();
+        waiting(&h, SESSION).await;
+        h.chat.stop(h.user, SESSION).await.unwrap();
+        h.ended(SESSION).await;
+        let entries = h.transcript().await;
+        assert_eq!(kinds(&entries), ["user", "notice"]);
+        assert_eq!(notice_text(&entries[1]), "Stopped.");
+        assert_eq!(h.fake.seen().len(), 4, "no model call for the stopped turn");
+
+        for gate in &g.gates {
+            gate.notify_one();
         }
         h.chat.wait_idle().await;
-        // The first session took its queued message once its answer came.
-        let texts = texts(&h.transcript_of(ids[0]).await);
-        assert_eq!((texts[0].as_str(), texts[2].as_str()), ("go 0", "again"));
+    }
+
+    #[tokio::test]
+    async fn another_teams_turn_runs_past_a_full_team_but_not_past_the_servers_limit() {
+        let g = gated((0..6).map(|n| text_reply(&format!("reply {n}"))).collect());
+        // Five server-wide: one more than a team takes.
+        let h = harness_with(g.replies, retrying_after(Duration::ZERO), 5).await;
+        let mut first = vec![SESSION];
+        for _ in 0..3 {
+            first.push(h.new_session("vendor/model").await);
+        }
+        let user = h.user;
+        let second: Vec<i64> =
+            h.db.call(move |conn| {
+                let personal = teams::personal(conn, user)?.expect("a personal team");
+                let org: i64 = conn.query_row(
+                    "SELECT org_id FROM teams WHERE id = ?1",
+                    [personal.id],
+                    |row| row.get(0),
+                )?;
+                let team: i64 = conn.query_row(
+                    "INSERT INTO teams (org_id, name) VALUES (?1, 'Second') RETURNING id",
+                    [org],
+                    |row| row.get(0),
+                )?;
+                conn.execute(
+                    "INSERT INTO team_members (team_id, user_id) VALUES (?1, ?2)",
+                    [team, user.0],
+                )?;
+                let team = teams::usable(conn, user, team)?.expect("its member may use it");
+                (0..2)
+                    .map(|_| {
+                        let owner = sessions::Owner { user, team };
+                        let options = CallOptions::default();
+                        let session = sessions::create(
+                            conn,
+                            owner,
+                            "second",
+                            "vendor/model",
+                            &Default::default(),
+                            "openrouter",
+                            options,
+                        )?;
+                        Ok(session.id)
+                    })
+                    .collect()
+            })
+            .await
+            .unwrap();
+        fill(&h, &g.arrived, &first).await;
+
+        // The first team is full; the second team's turn doesn't wait for it.
+        h.chat
+            .send(h.user, second[0], "next team".into(), None)
+            .await
+            .unwrap();
+        g.arrived.wait(4).await;
+        // Five run, the server's limit: the second team's next turn waits, though its team has
+        // room.
+        h.chat
+            .send(h.user, second[1], "one too many".into(), None)
+            .await
+            .unwrap();
+        waiting(&h, second[1]).await;
+        assert_eq!(h.fake.seen().len(), 5);
+        g.gates[0].notify_one();
+        g.arrived.wait(5).await;
+
+        for gate in &g.gates {
+            gate.notify_one();
+        }
+        h.chat.wait_idle().await;
     }
 
     #[tokio::test]
@@ -9016,6 +9158,7 @@ mod tests {
             inference_at(&fake, Keys::detached(&[])),
             keyless_openrouter(),
             Arc::new(Machines::new(db.clone(), Some(std::env::temp_dir().into()))),
+            DEFAULT_MAX_TURNS,
         ));
         let user = db
             .call(|conn| {
@@ -9070,24 +9213,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn allowing_at_the_turn_cap_is_429_and_keeps_the_wait_while_denying_still_works() {
-        let g = gated((0..4).map(|n| text_reply(&format!("t{n}"))).collect());
+    async fn allowing_when_the_team_is_full_runs_the_call_once_a_slot_frees() {
+        let g = gated((0..5).map(|n| text_reply(&format!("t{n}"))).collect());
         let h = harness(g.replies).await;
         let app = app(&h);
-        for n in 0..4 {
-            let (status, _) = call(
-                &app,
-                Method::POST,
-                "/sessions",
-                Some(json!({ "text": format!("go {n}"), "model": null,
-                             "hidden_toolsets": [], "tool_policies": {} })),
-            )
-            .await;
-            assert_eq!(status, StatusCode::ACCEPTED);
+        let mut team = Vec::new();
+        for _ in 0..4 {
+            team.push(h.new_session("vendor/model").await);
         }
-        for i in 0..4 {
-            g.arrived.wait(i).await;
-        }
+        fill(&h, &g.arrived, &team).await;
         h.db.call(|conn| {
             chat_store::insert_user(conn, SESSION, "go", None)?;
             conn.execute(
@@ -9101,26 +9235,25 @@ mod tests {
         .unwrap();
         wait_on(&h, SESSION, "a").await;
 
-        let (status, body) = call(
+        let (status, _) = call(
             &app,
             Method::POST,
             &decision_uri(SESSION),
             decision("a", true),
         )
         .await;
-        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-        assert!(body["error"].as_str().unwrap().contains('4'));
-        assert_eq!(awaiting(&h).await.as_deref(), Some("a"));
+        assert_eq!(status, StatusCode::ACCEPTED);
+        waiting(&h, SESSION).await;
+        let before = kinds(&h.transcript().await);
+        assert!(
+            !before.contains(&"tool_result"),
+            "the allowed call waits with its turn: {before:?}"
+        );
 
-        let (status, _) = call(
-            &app,
-            Method::POST,
-            &decision_uri(SESSION),
-            decision("a", false),
-        )
-        .await;
-        assert_eq!(status, StatusCode::NO_CONTENT);
-        assert_eq!(awaiting(&h).await, None);
+        g.gates[0].notify_one();
+        g.arrived.wait(4).await;
+        let after = kinds(&h.transcript().await);
+        assert_eq!(after.last(), Some(&"tool_result"), "{after:?}");
         for gate in &g.gates {
             gate.notify_one();
         }

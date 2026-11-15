@@ -161,11 +161,14 @@ async fn run() -> Result<(), BoxError> {
     // A server with a public URL never offers its own disk to anyone.
     let this_computer = public_url.is_none().then(|| Arc::clone(&data_dir));
     let machines = Arc::new(machines::Machines::new(db.clone(), this_computer));
+    let max_turns = max_turns(&env_or("DIRECTOR_MAX_TURNS", "")?)?;
+    tracing::info!(max_turns, "chat turns that run at once, across all teams");
     let chat = Arc::new(chat::Chat::new(
         db.clone(),
         Arc::clone(&inference),
         Arc::clone(&openrouter),
         Arc::clone(&machines),
+        max_turns,
     ));
 
     let web_dir = web_dir()?;
@@ -261,6 +264,25 @@ fn base_url(provider: &providers::ProviderDef) -> Result<Url, BoxError> {
     }
 }
 
+/// `DIRECTOR_MAX_TURNS`, as set: chat turns that run at once across all teams, 1 to
+/// `MAX_TURNS_LIMIT`. Empty is unset: `chat::DEFAULT_MAX_TURNS`.
+fn max_turns(raw: &str) -> Result<usize, BoxError> {
+    if raw.is_empty() {
+        return Ok(chat::DEFAULT_MAX_TURNS);
+    }
+    match raw.parse::<usize>() {
+        Ok(turns) if (1..=MAX_TURNS_LIMIT).contains(&turns) => Ok(turns),
+        _ => Err(format!(
+            "DIRECTOR_MAX_TURNS must be a whole number from 1 to {MAX_TURNS_LIMIT}, not {raw:?}"
+        )
+        .into()),
+    }
+}
+
+/// The most `DIRECTOR_MAX_TURNS` may be: far past what one process should run, and far under
+/// what a semaphore can count.
+const MAX_TURNS_LIMIT: usize = 1_000;
+
 /// The value of `name`, or `default` when it's unset. Set but not UTF-8 is an error.
 fn env_or(name: &str, default: &str) -> Result<String, BoxError> {
     match env::var(name) {
@@ -292,6 +314,16 @@ mod tests {
             env::var("DIRECTORD_TEST_DOTENV_NEW").unwrap(),
             "quoted value"
         );
+    }
+
+    #[test]
+    fn max_turns_is_a_whole_number_from_1_to_the_limit_and_unset_when_empty() {
+        assert_eq!(max_turns("").unwrap(), chat::DEFAULT_MAX_TURNS);
+        assert_eq!(max_turns("1").unwrap(), 1);
+        assert_eq!(max_turns("1000").unwrap(), MAX_TURNS_LIMIT);
+        for bad in ["0", "1001", "-1", "4.5", "many", " 4"] {
+            assert!(max_turns(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

@@ -337,7 +337,11 @@ Each leaves `cargo test --workspace`, fmt, clippy and `pnpm check` green, and ca
   touch with directord, retrying: the connection dropped", and the page recovers on its own
   when it's back. A stream refused with a 401 (the daemon restarted on an empty data folder)
   sends the page to sign-in.
-- [ ] 4. Turn slots
+- [x] 4. Turn slots. Six mutants (a team takes every slot, no server limit, one pool for every
+  team, waiting not shown, Stop not ending the wait, a change of waiting not sent) each caught
+  by the four new slot tests. The turn reads its team before its first call, so two queue tests
+  now queue once that call is under way (sent earlier, a message goes out with the first call,
+  as steering always did).
 - [ ] 5. Ollama only when set, owner's teams only
 - [ ] 6. Per-address limits
 - [ ] 7. Migration 25: queue table
