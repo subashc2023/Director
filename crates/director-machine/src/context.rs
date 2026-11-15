@@ -23,8 +23,9 @@ pub const MAX_DESCRIPTION_CHARS: usize = 1_024;
 
 /// Instruction file names, in the order tried in each directory: only the first found is read.
 const INSTRUCTION_NAMES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
-/// Where a chat folder keeps skills, each a directory holding a `SKILL.md`.
-const SKILL_DIRS: [&str; 2] = [".agents/skills", ".claude/skills"];
+/// Where a chat folder keeps skills, each a directory holding a `SKILL.md`. Joined a name at a
+/// time, so the paths reported use the OS's own separator throughout.
+const SKILL_DIRS: [[&str; 2]; 2] = [[".agents", "skills"], [".claude", "skills"]];
 /// A skill's frontmatter is read from this many bytes of its file; a longer one counts as unclosed.
 const MAX_FRONTMATTER_BYTES: usize = 64 * 1024;
 /// The byte order mark some editors put at the start of a UTF-8 file.
@@ -183,9 +184,9 @@ fn load_skills(
     let mut names = HashSet::new();
     for folder in folders {
         let mut found = Vec::new();
-        for skills_dir in SKILL_DIRS {
+        for [parent, skills_dir] in SKILL_DIRS {
             skills_in(
-                &Path::new(folder).join(skills_dir),
+                &Path::new(folder).join(parent).join(skills_dir),
                 data_dir,
                 roots,
                 &mut found,

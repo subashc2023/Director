@@ -8,6 +8,7 @@
 //! stays as it was until a compaction writes a fresh one.
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use ts_rs::TS;
 
 /// The start of every system prompt. It names no tool: the tools offered are in the request's
@@ -37,6 +38,28 @@ pub struct ChatContext {
     #[serde(flatten)]
     pub snapshot: ContextSnapshot,
     pub texts: Vec<String>,
+}
+
+impl ChatContext {
+    /// Adds an instruction file whose text, as sent, is `text`.
+    pub fn add_instructions(&mut self, path: String, text: String, cut: bool) {
+        self.snapshot.instructions.push(InstructionFile {
+            path,
+            chars: u32::try_from(text.chars().count()).unwrap_or(u32::MAX),
+            sha256: format!("{:x}", Sha256::digest(text.as_bytes())),
+            cut,
+        });
+        self.texts.push(text);
+    }
+
+    /// Takes `earlier`'s instruction files and skills in place of this one's, which couldn't be
+    /// read; `why` joins the problems, so a failed read never looks like files removed.
+    pub fn keep_files_of(&mut self, earlier: ChatContext, why: String) {
+        self.snapshot.instructions = earlier.snapshot.instructions;
+        self.texts = earlier.texts;
+        self.snapshot.skills = earlier.snapshot.skills;
+        self.snapshot.problems.push(why);
+    }
 }
 
 /// The whole system prompt for `context`.
@@ -196,22 +219,7 @@ pub struct Skill {
 
 #[cfg(test)]
 mod tests {
-    use sha2::{Digest, Sha256};
-
     use super::*;
-
-    impl ChatContext {
-        /// Adds an instruction file whose text, as sent, is `text`.
-        fn add_instructions(&mut self, path: String, text: String, cut: bool) {
-            self.snapshot.instructions.push(InstructionFile {
-                path,
-                chars: u32::try_from(text.chars().count()).unwrap_or(u32::MAX),
-                sha256: format!("{:x}", Sha256::digest(text.as_bytes())),
-                cut,
-            });
-            self.texts.push(text);
-        }
-    }
 
     fn context(folders: &[&str], tools: bool) -> ChatContext {
         ChatContext {

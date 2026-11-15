@@ -47,7 +47,7 @@ use crate::chat_completions::{
     tools_json,
 };
 use crate::chat_store::{self, ChatEntry, HISTORY_CHAR_BUDGET};
-use crate::context::{self, ChatContext, ContextSnapshot};
+use crate::context::{self, ChatContext, ContextSnapshot, Skill};
 use crate::db::Db;
 use crate::http::{ApiError, ApiErrorBody};
 use crate::inference::{Ended, Inference};
@@ -208,27 +208,28 @@ fn chat_context(machine: Option<&OnMachine>, folders: &[String], tools: bool) ->
 }
 
 /// The system prompt for a branch from before system entries, which only its next message
-/// writes: the one it would get now. Only a turn resumed by an approval needs it.
+/// writes: the one it would get now, without its folders' files (reading them would take a
+/// machine round trip). Only a turn resumed by an approval, and the context panel, need it.
 fn fallback_prompt(
     conn: &rusqlite::Connection,
     settings: &sessions::Settings,
 ) -> rusqlite::Result<String> {
-    let mut context = settings_context(settings);
+    let mut context = chat_context(
+        settings.machine.as_ref(),
+        &settings.folders,
+        offers_tools(settings),
+    );
     context.snapshot.date = chat_store::today(conn)?;
     Ok(context::system_text(&context))
 }
 
-/// `chat_context` for a session's settings as a turn reads them.
-fn settings_context(settings: &sessions::Settings) -> ChatContext {
-    let offered = tools::offered_specs(
+/// Whether a session with these settings is offered any tool.
+fn offers_tools(settings: &sessions::Settings) -> bool {
+    !tools::offered_specs(
         &settings.tools.hidden_toolsets,
         !settings.folders.is_empty(),
-    );
-    chat_context(
-        settings.machine.as_ref(),
-        &settings.folders,
-        !offered.is_empty(),
     )
+    .is_empty()
 }
 
 /// Characters of the `tools` array a request with `tools` carries; none is sent without tools.
@@ -546,6 +547,82 @@ impl Chat {
         }
     }
 
+    /// The chat's context as of now (`chat_context`), with its folders' instruction files and
+    /// skills as the computer holding them reads them (`Op::LoadContext`). When they can't be
+    /// read, the second value says why, and the branch keeps the ones it had
+    /// (`chat_store::refresh_context`). `this_computer`: whether the session's account may use
+    /// this computer's disk (`Settings::this_computer`).
+    async fn read_context(
+        &self,
+        machine: Option<&OnMachine>,
+        folders: &[String],
+        tools: bool,
+        this_computer: bool,
+    ) -> (ChatContext, Option<String>) {
+        let mut context = chat_context(machine, folders, tools);
+        if folders.is_empty() {
+            return (context, None);
+        }
+        let name = machine.map_or("this computer", |machine| &machine.name);
+        let unread = |why: &str| Some(format!("The folders' instructions weren't read: {why}"));
+        if machine.is_none() && !this_computer {
+            return (context, unread(teams::NOT_THE_OPERATOR));
+        }
+        let op = Op::LoadContext {
+            folders: folders.to_vec(),
+        };
+        let answer = self
+            .env
+            .machines
+            .ask(
+                machine.map(|machine| machine.id),
+                op,
+                machines::FOLDER_TIMEOUT,
+            )
+            .await;
+        let loaded = match answer {
+            Ok(Answer::Context(Ok(loaded))) => loaded,
+            Ok(Answer::Context(Err(why)) | Answer::Refused(why)) => {
+                return (context, unread(&format!("{name}: {why}")));
+            }
+            Ok(_) => return (context, unread(&format!("{name} answered something else"))),
+            Err(err) => return (context, unread(&machines::unavailable(name, &err))),
+        };
+        for file in loaded.instructions {
+            context.add_instructions(file.path, file.text, file.cut);
+        }
+        context.snapshot.skills = loaded
+            .skills
+            .into_iter()
+            .map(|skill| Skill {
+                name: skill.name,
+                description: skill.description,
+                path: skill.path,
+            })
+            .collect();
+        context.snapshot.problems = loaded.skipped;
+        (context, None)
+    }
+
+    /// `read_context` for session `id` as its settings are now.
+    async fn session_context(
+        &self,
+        id: i64,
+    ) -> Result<(ChatContext, Option<String>), SessionError> {
+        let settings = self
+            .db
+            .call(move |conn| sessions::settings(conn, id))
+            .await?;
+        Ok(self
+            .read_context(
+                settings.machine.as_ref(),
+                &settings.folders,
+                offers_tools(&settings),
+                settings.this_computer,
+            )
+            .await)
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Turns> {
         // Nothing runs while holding the lock that could panic.
         self.turns.lock().expect("chat turn lock poisoned")
@@ -649,7 +726,10 @@ impl Chat {
             None => Vec::new(),
         };
         let offered = tools::offered_specs(&tools.hidden_toolsets, !folders.is_empty());
-        let context = chat_context(machine.as_ref(), &folders, !offered.is_empty());
+        // Folders on this computer passed its check above, so the account may use it.
+        let (context, unread) = self
+            .read_context(machine.as_ref(), &folders, !offered.is_empty(), true)
+            .await;
         let machine_id = machine.map(|machine| machine.id);
 
         let mut reservation = self.reserve(None)?;
@@ -692,7 +772,7 @@ impl Chat {
                         .expect("the session was created in this transaction");
                 }
                 let entry = chat_store::insert_user(&tx, session.id, &text, None)?;
-                chat_store::refresh_context(&tx, session.id, context)?;
+                chat_store::refresh_context(&tx, session.id, context, unread)?;
                 tx.commit()?;
                 Ok(Ok((session, entry)))
             })
@@ -840,14 +920,14 @@ impl Chat {
         self.check_ready(id, &session.provider).await?;
 
         let reservation = self.reserve(Some(id))?;
+        let (context, unread) = self.session_context(id).await?;
         let entry = self
             .db
             .call(move |conn| {
                 let tx = conn.transaction()?;
                 chat_store::repair(&tx, id)?;
                 let entry = chat_store::insert_user(&tx, id, &text, version_of)?;
-                let context = settings_context(&sessions::settings(&tx, id)?);
-                chat_store::refresh_context(&tx, id, context)?;
+                chat_store::refresh_context(&tx, id, context, unread)?;
                 sessions::touch(&tx, id)?;
                 tx.commit()?;
                 Ok(entry)
@@ -938,6 +1018,7 @@ impl Chat {
         let session = self.owned(user, id).await?;
         self.check_ready(id, &session.provider).await?;
         let reservation = self.reserve(Some(id))?;
+        let (context, unread) = self.session_context(id).await?;
         let entry = self
             .db
             .call(move |conn| {
@@ -953,8 +1034,7 @@ impl Chat {
                      as before."
                 );
                 let entry = chat_store::insert_user(&tx, id, &text, None)?;
-                let context = settings_context(&sessions::settings(&tx, id)?);
-                chat_store::refresh_context(&tx, id, context)?;
+                chat_store::refresh_context(&tx, id, context, unread)?;
                 sessions::touch(&tx, id)?;
                 tx.commit()?;
                 Ok(Ok(entry))
@@ -5144,6 +5224,56 @@ mod tests {
                 "context",
                 "assistant"
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_folders_instructions_and_skills_are_in_the_prompt_and_a_change_comes_later() {
+        let h = harness(vec![text_reply("one"), text_reply("two")]).await;
+        let ws = give_folder(&h).await;
+        let agents = std::path::Path::new(&ws).join("AGENTS.md");
+        std::fs::write(&agents, "Use tabs.").unwrap();
+        let skill = std::path::Path::new(&ws)
+            .join(".agents")
+            .join("skills")
+            .join("release");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: release\ndescription: How to cut a release.\n---\nSteps.",
+        )
+        .unwrap();
+        h.say("first").await;
+
+        let prompt = h.system_prompt().await.unwrap();
+        let agents = agents.display().to_string();
+        assert!(
+            prompt.contains(&format!(
+                "<instructions path=\"{agents}\">\nUse tabs.\n</instructions>"
+            )),
+            "{prompt}"
+        );
+        let skill_md = skill.join("SKILL.md").display().to_string();
+        assert!(
+            prompt.ends_with(&format!(
+                "<skill name=\"release\" path=\"{skill_md}\">How to cut a release.</skill>"
+            )),
+            "{prompt}"
+        );
+        assert_eq!(h.request_messages(0)[0]["content"], prompt.as_str());
+
+        // The file changes: the next message brings its new text, and the prompt stays.
+        std::fs::write(&agents, "Use spaces.").unwrap();
+        h.say("second").await;
+        let second = h.request_messages(1);
+        assert_eq!(second[0]["content"], prompt.as_str());
+        assert_eq!(
+            second.last().unwrap()["content"],
+            format!(
+                "The chat's context changed:\n<instructions path=\"{agents}\">\nUse spaces.\n\
+                 </instructions>\n\nsecond"
+            )
+            .as_str()
         );
     }
 

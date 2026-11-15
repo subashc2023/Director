@@ -304,11 +304,13 @@ pub fn show_branch(conn: &Connection, session: i64, entry: i64) -> rusqlite::Res
 /// right after the transcript's newest entry, the user message it goes with: the whole system
 /// prompt when the branch has none yet, else what changed since the branch's newest system or
 /// context entry, if anything the model is told did. Never between a message and its parent, so
-/// a message's versions stay siblings.
+/// a message's versions stay siblings. `unread`: why the folders' instruction files and skills
+/// couldn't be read; the branch keeps the ones it had (`ChatContext::keep_files_of`).
 pub fn refresh_context(
     conn: &Connection,
     session: i64,
     mut now: ChatContext,
+    unread: Option<String>,
 ) -> rusqlite::Result<()> {
     now.snapshot.date = today(conn)?;
     let newest: Option<String> = conn
@@ -321,16 +323,22 @@ pub fn refresh_context(
             |row| row.get(0),
         )
         .optional()?;
-    let (kind, text) = match newest {
-        None => ("system", context::system_text(&now)),
-        Some(json) => {
-            let before: ContextSnapshot =
-                serde_json::from_str(&json).map_err(|err| corrupt("context_json", err))?;
-            match context::change_text(&before, &now) {
-                Some(text) => ("context", text),
-                None => return Ok(()),
-            }
+    let before: Option<ChatContext> = newest
+        .map(|json| serde_json::from_str(&json))
+        .transpose()
+        .map_err(|err| corrupt("context_json", err))?;
+    if let Some(why) = unread {
+        match &before {
+            Some(before) => now.keep_files_of(before.clone(), why),
+            None => now.snapshot.problems.push(why),
         }
+    }
+    let (kind, text) = match before {
+        None => ("system", context::system_text(&now)),
+        Some(before) => match context::change_text(&before.snapshot, &now) {
+            Some(text) => ("context", text),
+            None => return Ok(()),
+        },
     };
     let json = serde_json::to_string(&now).expect("a context always serializes");
     conn.execute(
@@ -1600,13 +1608,13 @@ mod tests {
         let history = db
             .call(|conn| {
                 insert_user(conn, S, "q1", None)?; // 1
-                refresh_context(conn, S, chat_context(&["/w"]))?; // 2: system
+                refresh_context(conn, S, chat_context(&["/w"]), None)?; // 2: system
                 insert_assistant(conn, S, None, "openrouter", &reply(Some("a1"), vec![]))?; // 3
                 insert_user(conn, S, "q2", None)?; // 4
-                refresh_context(conn, S, chat_context(&["/w"]))?; // nothing changed
+                refresh_context(conn, S, chat_context(&["/w"]), None)?; // nothing changed
                 insert_assistant(conn, S, None, "openrouter", &reply(Some("a2"), vec![]))?; // 5
                 insert_user(conn, S, "q3", None)?; // 6
-                refresh_context(conn, S, chat_context(&["/w", "/x"]))?; // 7: context
+                refresh_context(conn, S, chat_context(&["/w", "/x"]), None)?; // 7: context
                 assert_eq!(
                     kinds(&entries(conn, S, None)?),
                     [
@@ -1643,13 +1651,13 @@ mod tests {
         let db = open().await;
         db.call(|conn| {
             insert_user(conn, S, "q1", None)?; // 1
-            refresh_context(conn, S, chat_context(&["/w"]))?; // 2: system
+            refresh_context(conn, S, chat_context(&["/w"]), None)?; // 2: system
             let ChatEntry::User { id, versions, .. } = insert_user(conn, S, "q1'", Some(1))? else {
                 panic!("expected a user entry");
             };
             assert_eq!((id, versions), (3, vec![1, 3]));
             // The new branch has no system entry yet, so it gets one.
-            refresh_context(conn, S, chat_context(&["/w"]))?; // 4
+            refresh_context(conn, S, chat_context(&["/w"]), None)?; // 4
             assert_eq!(kinds(&entries(conn, S, None)?), ["user", "system"]);
             assert_eq!(shown(conn)?.0, [3, 4]);
             Ok(())
@@ -1659,14 +1667,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn files_that_couldnt_be_read_are_kept_as_the_branch_had_them() {
+        let db = open().await;
+        let (first, second) = db
+            .call(|conn| {
+                insert_user(conn, S, "q1", None)?;
+                // The first read finds nothing to read: the problem shows on the system entry.
+                refresh_context(
+                    conn,
+                    S,
+                    chat_context(&["/w"]),
+                    Some("TOWER is offline".into()),
+                )?;
+                insert_user(conn, S, "q2", None)?;
+                let mut with_file = chat_context(&["/w"]);
+                with_file.add_instructions("/w/AGENTS.md".into(), "Use tabs.".into(), false);
+                refresh_context(conn, S, with_file, None)?; // context: the file arrives
+                insert_user(conn, S, "q3", None)?;
+                // Now unreadable: no "removed", no entry at all.
+                refresh_context(
+                    conn,
+                    S,
+                    chat_context(&["/w"]),
+                    Some("TOWER is offline".into()),
+                )?;
+                Ok((entries(conn, S, None)?, history(conn, S, usize::MAX)?))
+            })
+            .await
+            .unwrap();
+        assert_eq!(kinds(&first), ["user", "system", "user", "context", "user"]);
+        let ChatEntry::System { snapshot, .. } = &first[1] else {
+            panic!("expected the system entry");
+        };
+        assert_eq!(snapshot.problems, ["TOWER is offline"]);
+        assert!(snapshot.instructions.is_empty());
+        assert_eq!(
+            second.messages.last(),
+            Some(&Message::User("q3".into())),
+            "nothing changed for the model"
+        );
+    }
+
+    #[tokio::test]
     async fn a_change_older_than_the_newest_system_prompt_is_not_sent_again() {
         let db = open().await;
         let history = db
             .call(|conn| {
                 insert_user(conn, S, "q1", None)?;
-                refresh_context(conn, S, chat_context(&["/w"]))?; // system
+                refresh_context(conn, S, chat_context(&["/w"]), None)?; // system
                 insert_user(conn, S, "q2", None)?;
-                refresh_context(conn, S, chat_context(&["/w", "/x"]))?; // context
+                refresh_context(conn, S, chat_context(&["/w", "/x"]), None)?; // context
                 // As a compaction does: a fresh system prompt that holds the change.
                 let fresh = ChatContext {
                     snapshot: ContextSnapshot {
@@ -1683,7 +1733,7 @@ mod tests {
                     params![S, serde_json::to_string(&fresh).unwrap()],
                 )?;
                 insert_user(conn, S, "q3", None)?;
-                refresh_context(conn, S, chat_context(&["/w", "/x"]))?; // nothing changed
+                refresh_context(conn, S, chat_context(&["/w", "/x"]), None)?; // nothing changed
                 history(conn, S, usize::MAX)
             })
             .await

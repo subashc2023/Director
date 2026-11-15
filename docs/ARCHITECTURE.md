@@ -145,10 +145,18 @@ features:
     with it; it is never sent back as text (the provider's own form is, see above).
   - **The system prompt is an entry** (`context.rs`, `plans/harness-core.md`). With a branch's
     first message comes a `system` entry: a short base prompt, then the chat's computer, OS,
-    folders and the date. Every call sends it as it was written, so the provider's cached prefix
-    holds. When any of those differ at a later message, a `context` entry saying what changed
-    comes with that message, and the model gets it ahead of the message's text. Both show in the
-    transcript, folded. A branch from before system entries gets one with its next message.
+    folders and the date, the folders' instruction files and its skills. Every call sends it as
+    it was written, so the provider's cached prefix holds. When any of those differ at a later
+    message, a `context` entry saying what changed comes with that message, and the model gets it
+    ahead of the message's text. Both show in the transcript, folded. A branch from before system
+    entries gets one with its next message.
+  - **Instruction files and skills** are read when a message is stored, in one round trip to the
+    computer holding the folders (`Op::LoadContext`, `director-machine/src/context.rs`): the
+    first of `AGENTS.md` or `CLAUDE.md` in each folder and its parents within what that computer
+    shares (32,000 characters each, 64,000 in all, cuts marked), and each folder's
+    `.agents/skills/*/SKILL.md` and `.claude/skills/*/SKILL.md`, of which the model sees the name,
+    description and path, as in pi. When they can't be read (an offline or older machine), the
+    branch keeps the ones it had and the system entry shows why.
   - **Context.** `GET /api/sessions/:id/context` returns three things:
     - the session's spend;
     - the context window, split into system prompt, tool definitions and messages. The total is
