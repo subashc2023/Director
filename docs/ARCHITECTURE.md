@@ -54,7 +54,11 @@ features:
   - Each user has many sessions with the Director, an LLM with tools.
   - **Provider and model.** Each session has its own, and can change both mid-conversation.
     - The provider (`providers.rs`, a static registry) is where calls go and whose key pays:
-      OpenRouter, Anthropic, OpenAI or a local Ollama.
+      OpenRouter, Anthropic, OpenAI or Ollama. Ollama is any OpenAI-compatible model server the
+      server's owner points `DIRECTOR_OLLAMA_URL` at (Ollama, llama.cpp, vLLM; it may sit on their
+      tailnet). Unset, it is off: no team lists it, and no session can pick it. Set, only the owner's
+      teams (`Team::deployment_keys`) list or use it; another team is told it is the owner's
+      (`Inference::base_for`). Its calls carry no key and cost the team nothing.
     - `inference.rs` makes each call over its provider's API: `chat_completions.rs`
       (OpenAI-compatible, in OpenRouter's or Ollama's dialect), `openai.rs` (OpenAI's Responses
       API, stateless) or `anthropic.rs` (Messages API). Each reply's provider-specific content

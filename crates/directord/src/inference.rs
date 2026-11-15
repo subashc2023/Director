@@ -17,7 +17,7 @@ use crate::money::UsdNanos;
 use crate::openai;
 use crate::openrouter::{Price, PricedModel, TokenPrices};
 use crate::pricing::{self, PriceBook};
-use crate::providers::{self, Dialect, Pricing, ProviderDef, Wire};
+use crate::providers::{self, Base, Dialect, NotReady, Pricing, ProviderDef, Wire};
 use crate::teams::Team;
 
 /// A model a provider offers, as the model picker shows it.
@@ -75,8 +75,8 @@ pub struct Inference {
     http: Client,
     /// Read on every call, so a key saved in Settings applies at once.
     keys: Arc<Keys>,
-    /// Each provider's API root, by provider id.
-    bases: Vec<(&'static str, Url)>,
+    /// Each provider's API root, by provider id; `None` when it is off on this server.
+    bases: Vec<(&'static str, Option<Url>)>,
     prices: PriceBook,
     default_model: String,
     /// Each model Anthropic's list named when last read, and what it said of it. Read again only
@@ -93,21 +93,30 @@ struct AnthropicModel {
 }
 
 impl Inference {
-    /// `base_url` gives each provider's API root: `main` reads the provider's `base_url_var`
-    /// where it has one; tests point every provider at a fake. `default_model` is the model a new
-    /// OpenRouter session gets when it names none.
+    /// `base_url` gives each provider's API root, or `None` for one that is off: `main` reads a
+    /// `Base::Variable` from the environment; tests point every provider at a fake.
+    /// `default_model` is the model a new OpenRouter session gets when it names none.
     pub fn new(
         keys: Arc<Keys>,
         prices: PriceBook,
         default_model: String,
-        base_url: impl Fn(&ProviderDef) -> Url,
+        base_url: impl Fn(&ProviderDef) -> Option<Url>,
     ) -> Self {
         Self {
             http: chat_completions::http_client(),
             keys,
             bases: providers::all()
                 .iter()
-                .map(|provider| (provider.id, base_url(provider)))
+                .map(|provider| {
+                    let base = base_url(provider);
+                    let fixed = matches!(provider.base, Base::Fixed(_));
+                    assert!(
+                        base.is_some() || !fixed,
+                        "{} has a fixed API root",
+                        provider.id
+                    );
+                    (provider.id, base)
+                })
                 .collect(),
             prices,
             default_model,
@@ -123,18 +132,34 @@ impl Inference {
         &self.keys
     }
 
-    pub fn base_url(&self, provider: &ProviderDef) -> &Url {
-        self.bases
+    /// Where `team`'s calls to `provider` go, whatever keys it has. `Off` when this server has no
+    /// URL for it; `OwnersOnly` when it is the owner's own model server (`Base::Variable`), which
+    /// only the owner's teams use: its calls are free to the caller and paid for by the owner.
+    pub fn base_for(&self, team: Team, provider: &ProviderDef) -> Result<&Url, NotReady> {
+        let base = self
+            .bases
             .iter()
             .find(|(id, _)| *id == provider.id)
             .map(|(_, base)| base)
-            .expect("every registered provider has a base URL")
+            .expect("every registered provider has an entry");
+        match (base, provider.base) {
+            (None, Base::Variable(var)) => Err(NotReady::Off {
+                label: provider.label,
+                var,
+            }),
+            (Some(_), Base::Variable(_)) if !team.deployment_keys => Err(NotReady::OwnersOnly {
+                label: provider.label,
+            }),
+            (Some(base), _) => Ok(base),
+            (None, Base::Fixed(_)) => unreachable!("checked in `new`"),
+        }
     }
 
-    /// Whether `team` can make `provider`'s calls now; `Err` names the empty key slot they need.
-    pub fn ready(&self, team: Team, provider: &ProviderDef) -> Result<(), &'static str> {
+    /// Whether `team` can make `provider`'s calls now (`base_for`, then the key they need).
+    pub fn ready(&self, team: Team, provider: &ProviderDef) -> Result<(), NotReady> {
+        self.base_for(team, provider)?;
         match provider.inference_key {
-            Some(slot) if self.keys.get(team, slot).is_none() => Err(slot),
+            Some(slot) if self.keys.get(team, slot).is_none() => Err(NotReady::NoKey(slot)),
             _ => Ok(()),
         }
     }
@@ -315,15 +340,18 @@ impl Inference {
     }
 
     /// Where `provider`'s requests go, with `team`'s key and any of its header slots that are
-    /// set. `NotConfigured` when the key it needs is missing.
+    /// set. `NotConfigured` when `team` can't use it (`base_for`) or the key it needs is missing.
     fn endpoint(&self, team: Team, provider: &ProviderDef) -> Result<Endpoint<'_>, ChatError> {
+        let base = self
+            .base_for(team, provider)
+            .map_err(ChatError::NotConfigured)?;
         let key = match provider.inference_key {
             Some(slot) => Some(ApiKey {
                 slot,
                 secret: self
                     .keys
                     .get(team, slot)
-                    .ok_or(ChatError::NotConfigured(slot))?,
+                    .ok_or(ChatError::NotConfigured(NotReady::NoKey(slot)))?,
             }),
             None => None,
         };
@@ -341,11 +369,7 @@ impl Inference {
                 ))
             })
             .collect();
-        Ok(Endpoint {
-            base: self.base_url(provider),
-            key,
-            headers,
-        })
+        Ok(Endpoint { base, key, headers })
     }
 
     /// `model`'s context window at `provider`, in tokens, when it is known: OpenRouter's from its
@@ -452,7 +476,7 @@ fn free() -> TokenPrices {
 /// failed with `err`. `ChatError`'s own text is written for a failed model call.
 pub fn list_failure(source: &str, err: &ChatError) -> String {
     match err {
-        ChatError::NotConfigured(slot) => providers::missing_key_message(slot),
+        ChatError::NotConfigured(why) => why.to_string(),
         ChatError::Rejected { .. } => err.to_string(),
         ChatError::PaymentRequired(message) | ChatError::Unavailable(message) => {
             format!("{source} is unavailable: {message}")
@@ -518,7 +542,7 @@ mod tests {
             keys,
             PriceBook::new(Arc::new(openrouter)),
             "vendor/model".into(),
-            |_| fake.base.clone(),
+            |_| Some(fake.base.clone()),
         )
     }
 
@@ -969,33 +993,112 @@ mod tests {
             ("anthropic", anthropic::KEY_VAR),
             ("openai", OPENAI_KEY),
         ] {
-            assert_eq!(inference.ready(Team::FIRST, provider(id)), Err(slot));
+            let missing = NotReady::NoKey(slot);
+            assert_eq!(inference.ready(Team::FIRST, provider(id)), Err(missing));
             assert_eq!(
                 call(&inference, provider(id), "m", CallOptions::default())
                     .await
                     .unwrap_err(),
-                ChatError::NotConfigured(slot)
+                ChatError::NotConfigured(missing)
             );
             // OpenRouter's list is its public catalog, which needs no key (and the fake has
             // nothing to answer with).
             let list_error = if id == "openrouter" {
                 ChatError::Unavailable("HTTP 500: fake endpoint: script exhausted".into())
             } else {
-                ChatError::NotConfigured(slot)
+                ChatError::NotConfigured(missing)
             };
             assert_eq!(
                 inference.models(Team::FIRST, provider(id)).await.err(),
                 Some(list_error)
             );
         }
-        // A local server needs none.
+        // The owner's model server needs none.
         assert_eq!(inference.ready(Team::FIRST, provider("ollama")), Ok(()));
         // Only OpenRouter's catalog was asked for.
         assert_eq!(fake.seen().len(), 1);
         // The message names both ways to fix it.
-        let message = ChatError::NotConfigured(anthropic::KEY_VAR).to_string();
+        let message = ChatError::NotConfigured(NotReady::NoKey(anthropic::KEY_VAR)).to_string();
         assert!(message.contains("Settings → Providers"), "{message}");
         assert!(message.contains("ANTHROPIC_API_KEY"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn the_owners_model_server_is_off_unless_set_and_then_only_the_owners_teams_use_it() {
+        let fake = FakeEndpoint::start(vec![]).await;
+        let keys = Keys::detached(&[]);
+        // OpenRouter, Anthropic and OpenAI at the fake; Ollama at `ollama`.
+        let at = |ollama: Option<Url>| {
+            let base = fake.base.clone();
+            let openrouter = OpenRouter::new(base.clone(), Arc::clone(&keys)).unwrap();
+            Inference::new(
+                Arc::clone(&keys),
+                PriceBook::new(Arc::new(openrouter)),
+                "vendor/model".into(),
+                move |provider| match provider.base {
+                    Base::Fixed(_) => Some(base.clone()),
+                    Base::Variable(_) => ollama.clone(),
+                },
+            )
+        };
+        let ollama = provider("ollama");
+        let owners = Team::FIRST;
+        let other = Team {
+            id: 2,
+            deployment_keys: false,
+            manages: true,
+        };
+        let messages = user();
+        let call = Call {
+            model: "m",
+            options: CallOptions::default(),
+            messages: &messages,
+            tools: &[],
+            on_delta: &ignore_delta,
+        };
+
+        // Unset: off for every team.
+        let off = at(None);
+        let unset = NotReady::Off {
+            label: "Ollama",
+            var: "DIRECTOR_OLLAMA_URL",
+        };
+        for team in [owners, other] {
+            assert_eq!(off.ready(team, ollama), Err(unset));
+            let refused = off
+                .complete(team, ollama, &call, std::future::pending())
+                .await;
+            assert_eq!(refused.err(), Some(ChatError::NotConfigured(unset)));
+            let list = off.models(team, ollama).await;
+            assert_eq!(list.err(), Some(ChatError::NotConfigured(unset)));
+        }
+        assert_eq!(
+            unset.to_string(),
+            "Ollama isn't set up on this server: DIRECTOR_OLLAMA_URL is unset"
+        );
+
+        // Set: the owner's teams use it, and another team gets nothing of it.
+        let set = at(Some(fake.base.clone()));
+        let theirs = NotReady::OwnersOnly { label: "Ollama" };
+        assert_eq!(set.ready(owners, ollama), Ok(()));
+        assert_eq!(set.base_for(owners, ollama), Ok(&fake.base));
+        assert_eq!(set.ready(other, ollama), Err(theirs));
+        let refused = set
+            .complete(other, ollama, &call, std::future::pending())
+            .await;
+        assert_eq!(refused.err(), Some(ChatError::NotConfigured(theirs)));
+        let list = set.models(other, ollama).await;
+        assert_eq!(list.err(), Some(ChatError::NotConfigured(theirs)));
+        assert_eq!(
+            theirs.to_string(),
+            "Ollama on this server is for the server owner's teams"
+        );
+        // The other providers are any team's: its own keys decide.
+        let openai = provider("openai");
+        assert_eq!(set.ready(other, openai), Err(NotReady::NoKey(OPENAI_KEY)));
+
+        // Nothing was sent anywhere.
+        assert_eq!(fake.seen().len(), 0);
     }
 
     #[tokio::test]
@@ -1015,7 +1118,10 @@ mod tests {
             .unwrap();
         // Removing it takes effect at once too.
         keys.remove(Team::FIRST, OPENAI_KEY).await.unwrap();
-        assert_eq!(inference.ready(Team::FIRST, openai), Err(OPENAI_KEY));
+        assert_eq!(
+            inference.ready(Team::FIRST, openai),
+            Err(NotReady::NoKey(OPENAI_KEY))
+        );
 
         // One model call (and the price list, read to price it).
         let seen = fake.seen();

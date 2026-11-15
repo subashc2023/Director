@@ -14,7 +14,7 @@ end to end. They support four features:
   its own saved keys, projects and spend. A chat stays private to whoever started it and runs in
   one team, whose keys pay for it.
 - **Chat with the Director:** many sessions, each with its own provider (OpenRouter, Anthropic,
-  OpenAI or a local Ollama), model (any the provider lists), thinking level (whichever levels the
+  OpenAI or the owner's Ollama), model (any the provider lists), thinking level (whichever levels the
   model has), replies as long as the model allows, tool settings (allow, ask or deny per tool), context and spend. Each one is an agent loop with tools, a persisted transcript, and the
   cost of every call. Replies stream in, thinking first. Any message can be copied (a reply's
   answer, or with its thinking too); editing or retrying a message keeps the earlier versions,
@@ -93,7 +93,7 @@ Daemon settings are environment variables:
 | `ANTHROPIC_API_KEY`         | unset                        | Anthropic key for sessions on Anthropic. Or Settings.                                   |
 | `ANTHROPIC_WORKSPACE_ID`    | unset                        | The workspace (`wrkspc_…`) Anthropic calls run in; needed with a key not scoped to one. |
 | `OPENAI_API_KEY`            | unset                        | OpenAI key for sessions on OpenAI. Or Settings.                                         |
-| `DIRECTOR_OLLAMA_URL`       | `http://127.0.0.1:11434/v1`  | Ollama's OpenAI-compatible API, for sessions on Ollama. Needs no key.                   |
+| `DIRECTOR_OLLAMA_URL`       | unset                        | An OpenAI-compatible model server's `/v1` root. Unset: off. Server owner's teams only.  |
 | `DIRECTOR_MODEL`            | `anthropic/claude-haiku-5.5` | The model new OpenRouter sessions start with. A `:free` model costs nothing.            |
 
 Other providers' base URLs are fixed. The daemon ignores the SDKs' variables such as

@@ -822,7 +822,10 @@ impl Sentinel {
         let openrouter =
             providers::find(providers::DEFAULT_PROVIDER).expect("OpenRouter is registered");
         let endpoint = Endpoint {
-            base: self.inference.base_url(openrouter),
+            base: self
+                .inference
+                .base_for(team, openrouter)
+                .expect("OpenRouter's API root is fixed, and any team's to use"),
             key: Some(ApiKey {
                 slot: INFERENCE_KEY_VAR,
                 secret,

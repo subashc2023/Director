@@ -342,7 +342,14 @@ Each leaves `cargo test --workspace`, fmt, clippy and `pnpm check` green, and ca
   by the four new slot tests. The turn reads its team before its first call, so two queue tests
   now queue once that call is under way (sent earlier, a message goes out with the first call,
   as steering always did).
-- [ ] 5. Ollama only when set, owner's teams only
+- [x] 5. Ollama only when set, owner's teams only. `providers::Base` (fixed, or set by a
+  variable) replaces `base_url` + `base_url_var`; `Inference::base_for` holds the rule for the
+  list, readiness and every call, and `NotConfigured` carries the reason (`NotReady`). Starting a
+  chat on it is a 503 with the reason, as for a missing key; moving one to it is a 400. Six
+  mutants caught. End to end on 7787 (`e2e-ollama.ps1`): unset, no account lists it and both are
+  told "isn't set up"; set, the owner lists it and the other account is told it is the owner's.
+  Two tests reached "This computer is the operator's" through Ollama because it needed no key:
+  one now uses a key the account saved, the other makes Bob a member of the operator's org.
 - [ ] 6. Per-address limits
 - [ ] 7. Migration 25: queue table
 - [ ] 8. Startup repair

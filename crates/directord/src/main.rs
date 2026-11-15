@@ -144,10 +144,12 @@ async fn run() -> Result<(), BoxError> {
 
     let mut bases = HashMap::new();
     for provider in providers::all() {
-        bases.insert(provider.id, base_url(provider)?);
+        bases.insert(provider.id, base_url(provider, |var| env_or(var, ""))?);
     }
     let openrouter = Arc::new(openrouter::OpenRouter::new(
-        bases[providers::DEFAULT_PROVIDER].clone(),
+        bases[providers::DEFAULT_PROVIDER]
+            .clone()
+            .expect("OpenRouter's API root is fixed"),
         Arc::clone(&keys),
     )?);
     let model = env_or("DIRECTOR_MODEL", DEFAULT_MODEL)?;
@@ -249,16 +251,32 @@ fn web_dir() -> Result<Option<PathBuf>, BoxError> {
     }
 }
 
-/// `provider`'s API root: its `base_url`, or what its `base_url_var` sets (local servers only;
-/// see `providers::ProviderDef`). It must be http(s).
-fn base_url(provider: &providers::ProviderDef) -> Result<Url, BoxError> {
-    let (raw, source) = match provider.base_url_var {
-        Some(var) => (env_or(var, provider.base_url)?, var),
-        None => (provider.base_url.to_owned(), provider.id),
+/// `provider`'s API root: a fixed one, or what its variable sets (`providers::Base`), as `read`
+/// gives it, empty when unset. `None`: the variable is unset or empty, so the provider is off. It
+/// must be http(s).
+fn base_url(
+    provider: &providers::ProviderDef,
+    read: impl FnOnce(&str) -> Result<String, BoxError>,
+) -> Result<Option<Url>, BoxError> {
+    let (raw, source) = match provider.base {
+        providers::Base::Fixed(url) => (url.to_owned(), provider.id),
+        providers::Base::Variable(var) => {
+            let raw = read(var)?;
+            // Whether it is set, never the value: a URL can carry credentials.
+            tracing::info!(
+                provider = provider.id,
+                var,
+                on = !raw.is_empty(),
+                "model server"
+            );
+            if raw.is_empty() {
+                return Ok(None);
+            }
+            (raw, var)
+        }
     };
-    // The value isn't repeated: a URL can carry credentials.
     match Url::parse(&raw) {
-        Ok(url) if matches!(url.scheme(), "http" | "https") => Ok(url),
+        Ok(url) if matches!(url.scheme(), "http" | "https") => Ok(Some(url)),
         Ok(_) => Err(format!("{source} is not an http(s) URL").into()),
         Err(err) => Err(format!("{source} is not a URL: {err}").into()),
     }
@@ -314,6 +332,27 @@ mod tests {
             env::var("DIRECTORD_TEST_DOTENV_NEW").unwrap(),
             "quoted value"
         );
+    }
+
+    #[test]
+    fn a_model_server_variable_unset_or_empty_turns_its_provider_off() {
+        let ollama = providers::find("ollama").unwrap();
+        let set = |value: &str| {
+            let value = value.to_owned();
+            move |_: &str| -> Result<String, BoxError> { Ok(value) }
+        };
+        assert_eq!(base_url(ollama, set("")).unwrap(), None);
+        let url = base_url(ollama, set("http://models.example:8080/v1")).unwrap();
+        assert_eq!(url.unwrap().as_str(), "http://models.example:8080/v1");
+        let refused = base_url(ollama, set("ftp://models.example/v1")).unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "DIRECTOR_OLLAMA_URL is not an http(s) URL"
+        );
+        // A fixed root never reads a variable.
+        let openai = providers::find("openai").unwrap();
+        let fixed = base_url(openai, |_| panic!("read")).unwrap().unwrap();
+        assert_eq!(fixed.as_str(), "https://api.openai.com/v1");
     }
 
     #[test]

@@ -322,8 +322,9 @@ pub struct Completion {
 /// billed.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ChatError {
-    /// No key in the slot this provider's calls need (named by its variable). Nothing was sent.
-    NotConfigured(&'static str),
+    /// The team can't make this provider's calls: no key in the slot they need, or the provider
+    /// is off or not the team's to use. Nothing was sent.
+    NotConfigured(providers::NotReady),
     /// 401 or 403: the key is wrong, disabled or not allowed. `key` is the slot it came from;
     /// `None` when the endpoint takes no key.
     Rejected {
@@ -352,7 +353,7 @@ pub enum ChatError {
 impl fmt::Display for ChatError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ChatError::NotConfigured(slot) => f.write_str(&providers::missing_key_message(slot)),
+            ChatError::NotConfigured(why) => write!(f, "{why}"),
             ChatError::Rejected {
                 key: Some(slot),
                 message,

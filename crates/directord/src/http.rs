@@ -572,7 +572,7 @@ mod tests {
             Arc::clone(&keys),
             PriceBook::new(Arc::clone(&openrouter)),
             "test/model".to_owned(),
-            |_| "http://127.0.0.1:9".parse().unwrap(),
+            |_| Some("http://127.0.0.1:9".parse().unwrap()),
         ));
         // As `main` builds them for a server with or without a public URL.
         let this_computer = public_url.is_none().then(|| std::env::temp_dir().into());
@@ -2160,7 +2160,7 @@ mod tests {
     /// Two accounts that share no org: the operator signed up, and another with a team of its
     /// own (made here directly; an invite would put it in one of the operator's orgs). Whatever the other account asks, it sees nothing of the
     /// operator's chats, projects, keys or machines, can change none of them, and spends none of
-    /// the deployment's keys.
+    /// the deployment's keys, nor uses the server's own model server.
     #[tokio::test]
     async fn another_account_sees_and_spends_nothing_of_the_operators() {
         let state = test_state_with_env(&[
@@ -2172,7 +2172,7 @@ mod tests {
         let operator = sign_up_as(&app, EMAIL).await;
         let other_token = "cd".repeat(32);
         let other = format!("director_login={other_token}");
-        let (session, machine) = db
+        let (session, machine, bob) = db
             .call(move |conn| {
                 let operator = UserId(1);
                 let session = crate::sessions::create(
@@ -2196,7 +2196,7 @@ mod tests {
                      VALUES (?1, ?2, '9999-01-01T00:00:00.000Z')",
                     rusqlite::params![bob.0, auth::hash_token(&other_token)],
                 )?;
-                Ok((session.id, machine))
+                Ok((session.id, machine, bob))
             })
             .await
             .unwrap();
@@ -2306,6 +2306,48 @@ mod tests {
                 assert_eq!(key["in_environment"], false, "{key}");
             }
         }
+        // Nor the server's own model server: it isn't listed, and no chat starts on it or moves
+        // to it.
+        let ids: Vec<&Value> = listing
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| &p["id"])
+            .collect();
+        assert_eq!(
+            ids,
+            [&json!("openrouter"), &json!("anthropic"), &json!("openai")]
+        );
+        let on_ollama = json!({
+            "text": "hi", "hidden_toolsets": [], "tool_policies": {},
+            "provider": "ollama", "model": "llama3.2:3b",
+        });
+        let (status, reply) =
+            as_user(&app, &other, Method::POST, "/api/sessions", Some(on_ollama)).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reply}");
+        assert!(reply.contains("for the server owner's teams"), "{reply}");
+        let theirs = db
+            .call(move |conn| {
+                let owner = crate::sessions::tests::owner(conn, bob);
+                let settings = Default::default();
+                crate::sessions::create(
+                    conn,
+                    owner,
+                    "its",
+                    "gpt-5.4-nano",
+                    &settings,
+                    "openai",
+                    Default::default(),
+                )
+            })
+            .await
+            .unwrap()
+            .id;
+        let to_ollama = Some(json!({ "provider": "ollama", "model": "llama3.2:3b" }));
+        let theirs_uri = format!("/api/sessions/{theirs}");
+        let (status, reply) = as_user(&app, &other, Method::PATCH, &theirs_uri, to_ollama).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+        assert!(reply.contains("for the server owner's teams"), "{reply}");
         // So it can't spend them: no chat on OpenRouter, and no OpenRouter account to read.
         let (status, reply) = as_user(
             &app,
@@ -2335,9 +2377,21 @@ mod tests {
         assert_eq!(status, StatusCode::FORBIDDEN);
         let (status, _) = as_user(&app, &operator, Method::GET, "/api/folders", None).await;
         assert_eq!(status, StatusCode::OK);
+
+        // What it saves and makes is its own, and changes nothing of the operator's.
+        let (status, _) = as_user(
+            &app,
+            &other,
+            Method::PUT,
+            saved_key,
+            Some(json!({ "key": "sk-other-saved-9999" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        // Even with a key of its own, a chat of its can't use this computer's folders.
         let on_this_computer = json!({
             "text": "hi", "hidden_toolsets": [], "tool_policies": {},
-            "provider": "ollama", "model": "llama3.2:3b",
+            "provider": "openai", "model": "gpt-5.4-nano",
             "folders": [std::env::temp_dir().to_str().unwrap()],
         });
         let (status, reply) = as_user(
@@ -2350,17 +2404,6 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
         assert!(reply.contains("first account"), "{reply}");
-
-        // What it saves and makes is its own, and changes nothing of the operator's.
-        let (status, _) = as_user(
-            &app,
-            &other,
-            Method::PUT,
-            saved_key,
-            Some(json!({ "key": "sk-other-saved-9999" })),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
         let (status, _) = as_user(
             &app,
             &other,
@@ -2384,6 +2427,15 @@ mod tests {
             (&openai["source"], &openai["last4"]),
             (&json!("saved"), &json!("5678"))
         );
+        // The operator's team has the server's own model server.
+        let listing = json_of(&reply);
+        let ids: Vec<&Value> = listing
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| &p["id"])
+            .collect();
+        assert!(ids.contains(&&json!("ollama")), "{ids:?}");
         let names = |reply: &str| -> Vec<String> {
             json_of(reply)
                 .as_array()

@@ -60,7 +60,7 @@ use crate::inference::{Ended, Inference};
 use crate::machines::{self, Machines, OnMachine};
 use crate::money::UsdNanos;
 use crate::openrouter::OpenRouter;
-use crate::providers::{self, ProviderDef};
+use crate::providers::{self, NotReady, ProviderDef};
 use crate::sentinel::{self, DENIALS_IN_A_ROW, Sentinel, Stage, Verdict};
 use crate::sessions::{
     self, NewSession, NewSessionReply, QueuedMessage, Session, SessionContext, SessionDefaults,
@@ -654,8 +654,9 @@ pub enum SessionError {
     /// The request names a provider, model, tool or toolset that doesn't exist; the message says
     /// which.
     Invalid(String),
-    /// The session's provider needs a key it doesn't have: the empty slot.
-    NotConfigured(&'static str),
+    /// The session's team can't make its provider's calls: no key, or the provider is off or not
+    /// the team's to use (providers::NotReady).
+    NotConfigured(NotReady),
     /// This session's turn is already running.
     Busy,
     /// The session isn't waiting for a decision on that tool call.
@@ -686,10 +687,7 @@ impl IntoResponse for SessionError {
                 format!("text must be at most {MAX_USER_CHARS} characters"),
             ),
             SessionError::Invalid(message) => (StatusCode::BAD_REQUEST, message),
-            SessionError::NotConfigured(slot) => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                providers::missing_key_message(slot),
-            ),
+            SessionError::NotConfigured(why) => (StatusCode::SERVICE_UNAVAILABLE, why.to_string()),
             SessionError::Busy => (
                 StatusCode::CONFLICT,
                 "the Director is still working on the previous message".to_owned(),
@@ -763,7 +761,7 @@ impl Chat {
         self
     }
 
-    /// `NotConfigured` when session `id`'s team has no key for `provider`, and `Invalid` when its
+    /// `NotConfigured` when session `id`'s team can't use `provider` now, and `Invalid` when its
     /// account is no longer in that team. A provider this build doesn't know passes: the turn
     /// says so in the transcript.
     async fn check_ready(&self, id: i64, provider: &str) -> Result<(), SessionError> {
@@ -1094,7 +1092,8 @@ impl Chat {
     /// Changes the session's provider, model, thinking level, reply limit, folders, team and/or
     /// tool settings; applies from its next model call. A new provider or model is checked against the other as
     /// they will be after the change: an OpenRouter session can't take `claude-haiku-5-5`, nor
-    /// move to OpenRouter while it keeps that model.
+    /// move to OpenRouter while it keeps that model. A new provider must be one the session's team
+    /// may use (`Inference::base_for`).
     pub async fn update(
         &self,
         user: UserId,
@@ -1143,6 +1142,7 @@ impl Chat {
         } else {
             None
         };
+        let inference = Arc::clone(&self.inference);
         let updated = self
             .db
             .call(move |conn| {
@@ -1174,6 +1174,17 @@ impl Chat {
                     && teams::usable(&tx, user, team)?.is_none()
                 {
                     return Ok(Err(format!("no team {team}")));
+                }
+                // A provider picked here is one the session's team, as it will be, may use at
+                // all. A key it lacks can still be added.
+                if let Some(picked) = provider.as_deref().and_then(providers::find) {
+                    let team = match team_id {
+                        Some(team) => teams::usable(&tx, user, team)?,
+                        None => sessions::team(&tx, id)?,
+                    };
+                    if let Some(Err(why)) = team.map(|team| inference.base_for(team, picked)) {
+                        return Ok(Err(why.to_string()));
+                    }
                 }
                 let changes = sessions::Changes {
                     model: model.as_deref(),
@@ -1274,7 +1285,7 @@ impl Chat {
 
     /// The exact body the session's next model call would send, built as the turn builds it
     /// (`read_request`, `Inference::request_body`), before any compaction that call finds it
-    /// needs. `NotConfigured` without the key the call needs, as for a message.
+    /// needs. `NotConfigured` when the team can't make the call, as for a message.
     pub async fn next_request(&self, user: UserId, id: i64) -> Result<NextRequest, SessionError> {
         self.owned(user, id).await?;
         let (system, specs, history, settings) =
@@ -1293,7 +1304,7 @@ impl Chat {
             .request_body(team, provider, &call)
             .await
             .map_err(|err| match err {
-                ChatError::NotConfigured(slot) => SessionError::NotConfigured(slot),
+                ChatError::NotConfigured(why) => SessionError::NotConfigured(why),
                 other => SessionError::Invalid(other.to_string()),
             })?;
         Ok(NextRequest {
@@ -3277,7 +3288,7 @@ mod tests {
             keys,
             PriceBook::new(keyless_openrouter()),
             "vendor/model".into(),
-            |_| fake.base.clone(),
+            |_| Some(fake.base.clone()),
         ))
     }
 
@@ -3760,13 +3771,34 @@ mod tests {
         .await;
         let ws = dunce::canonicalize(h.files.path().join("ws")).unwrap();
         let folders = serde_json::to_string(&[ws.to_str().unwrap()]).unwrap();
-        // However they were stored: the check when they're set refuses them.
+        // However they were stored: the check when they're set refuses them. Bob is in a team of
+        // the operator's org, so his chat uses the server owner's Ollama, but he isn't the operator.
+        let ann = h.user;
         let (bob, session) =
             h.db.call(move |conn| {
                 let bob = insert_user(conn, "bob@example.com");
+                let org: i64 = conn.query_row(
+                    "SELECT org_id FROM teams WHERE id = ?1",
+                    [owner(conn, ann).team.id],
+                    |row| row.get(0),
+                )?;
+                let team: i64 = conn.query_row(
+                    "INSERT INTO teams (org_id, name) VALUES (?1, 'Everyone') RETURNING id",
+                    [org],
+                    |row| row.get(0),
+                )?;
+                conn.execute(
+                    "INSERT INTO org_members (org_id, user_id, role) VALUES (?1, ?2, 'member')",
+                    [org, bob.0],
+                )?;
+                conn.execute(
+                    "INSERT INTO team_members (team_id, user_id) VALUES (?1, ?2)",
+                    [team, bob.0],
+                )?;
+                let team = teams::usable(conn, bob, team)?.expect("its member may use it");
                 let session = sessions::create(
                     conn,
-                    owner(conn, bob),
+                    sessions::Owner { user: bob, team },
                     "bob's",
                     "llama3.2:3b",
                     &Default::default(),
@@ -3943,7 +3975,7 @@ mod tests {
             },
             ChatError::BadResponse("junk".into()),
             ChatError::PaymentRequired("broke".into()),
-            ChatError::NotConfigured("KEY"),
+            ChatError::NotConfigured(NotReady::NoKey("KEY")),
         ] {
             assert_eq!(retry_wait(&lasting, 1, first), None, "{lasting:?}");
         }
@@ -4233,7 +4265,7 @@ mod tests {
             keys,
             PriceBook::new(Arc::new(catalog_reader)),
             "vendor/model".into(),
-            move |_| base.clone(),
+            move |_| Some(base.clone()),
         );
         h.chat = Arc::new(Chat::new(
             h.db.clone(),

@@ -4,6 +4,7 @@
 //! Keys are held by `keys::Keys` and calls are made by `inference::Inference`; this module names
 //! the providers and their key slots, and checks what comes in.
 
+use std::fmt;
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
@@ -31,11 +32,8 @@ pub(crate) const MODEL_MAX_CHARS: usize = 200;
 pub struct ProviderDef {
     pub id: &'static str,
     pub label: &'static str,
-    /// The API root, e.g. `https://api.openai.com/v1`.
-    pub base_url: &'static str,
-    /// The environment variable that replaces `base_url`, if the provider has one. Only local
-    /// servers do: a key must never follow a variable to another host (see `inference`).
-    pub base_url_var: Option<&'static str>,
+    /// Where its API is.
+    pub base: Base,
     pub keys: &'static [KeyDef],
     /// The slot whose key pays for model calls (one of `keys`). `None`: calls need no key.
     pub inference_key: Option<&'static str>,
@@ -52,6 +50,45 @@ pub struct KeyDef {
     /// set. `None` for the inference key (each wire sends it its own way) and for keys that model
     /// calls don't use.
     pub header: Option<&'static str>,
+}
+
+/// Where a provider's API is.
+#[derive(Clone, Copy)]
+pub enum Base {
+    /// This API root, e.g. `https://api.openai.com/v1`.
+    Fixed(&'static str),
+    /// The API root this environment variable sets: a model server the server's owner runs. Unset,
+    /// the provider is off. When set, only the owner's teams use it (`Inference::base_for`). Only
+    /// a provider with no key has one: a key must never follow a variable to another host.
+    Variable(&'static str),
+}
+
+/// Why a team can't make a provider's calls now. `Display` says what would fix it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotReady {
+    /// The key slot its calls need is empty (named by its variable).
+    NoKey(&'static str),
+    /// Its `Base::Variable` is unset on this server: the provider is off.
+    Off {
+        label: &'static str,
+        var: &'static str,
+    },
+    /// It is the server owner's model server, and the team isn't one of the owner's.
+    OwnersOnly { label: &'static str },
+}
+
+impl fmt::Display for NotReady {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            NotReady::NoKey(slot) => f.write_str(&missing_key_message(slot)),
+            NotReady::Off { label, var } => {
+                write!(f, "{label} isn't set up on this server: {var} is unset")
+            }
+            NotReady::OwnersOnly { label } => {
+                write!(f, "{label} on this server is for the server owner's teams")
+            }
+        }
+    }
 }
 
 /// The API a provider's model calls use.
@@ -85,7 +122,7 @@ pub enum Pricing {
         author: &'static str,
         slug: fn(&str) -> String,
     },
-    /// Calls cost nothing: a server on this machine.
+    /// Calls cost nothing: a model server the server's owner runs.
     Free,
 }
 
@@ -93,8 +130,7 @@ const REGISTRY: &[ProviderDef] = &[
     ProviderDef {
         id: DEFAULT_PROVIDER,
         label: "OpenRouter",
-        base_url: openrouter::BASE_URL,
-        base_url_var: None,
+        base: Base::Fixed(openrouter::BASE_URL),
         keys: &[
             KeyDef {
                 name: openrouter::INFERENCE_KEY_VAR,
@@ -116,8 +152,7 @@ const REGISTRY: &[ProviderDef] = &[
     ProviderDef {
         id: "anthropic",
         label: "Anthropic",
-        base_url: anthropic::BASE_URL,
-        base_url_var: None,
+        base: Base::Fixed(anthropic::BASE_URL),
         keys: &[
             KeyDef {
                 name: anthropic::KEY_VAR,
@@ -143,8 +178,7 @@ const REGISTRY: &[ProviderDef] = &[
     ProviderDef {
         id: "openai",
         label: "OpenAI",
-        base_url: "https://api.openai.com/v1",
-        base_url_var: None,
+        base: Base::Fixed("https://api.openai.com/v1"),
         keys: &[KeyDef {
             name: OPENAI_KEY_VAR,
             label: "API key",
@@ -161,8 +195,7 @@ const REGISTRY: &[ProviderDef] = &[
     ProviderDef {
         id: "ollama",
         label: "Ollama",
-        base_url: "http://127.0.0.1:11434/v1",
-        base_url_var: Some("DIRECTOR_OLLAMA_URL"),
+        base: Base::Variable("DIRECTOR_OLLAMA_URL"),
         keys: &[],
         inference_key: None,
         wire: Wire::ChatCompletions(Dialect::Ollama),
@@ -220,8 +253,8 @@ pub struct ProviderInfo {
 }
 
 /// How a provider's calls get a cost: `reported` by the provider on each call (OpenRouter),
-/// `estimated` from OpenRouter's public price list (Anthropic, OpenAI), or `free` (a local
-/// server).
+/// `estimated` from OpenRouter's public price list (Anthropic, OpenAI), or `free` (a model server
+/// the server's owner runs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
 #[ts(export)]
 #[serde(rename_all = "snake_case")]
@@ -332,7 +365,8 @@ pub fn check_key(raw: &str) -> Result<&str, String> {
 /// The `/providers/*` routes, each about the team the request works in (`?team=`, else the
 /// caller's personal team): its keys, and the models they reach. Anyone who may use the team sees
 /// where each key comes from; only its org's owners and admins (`Team::managed`) save or remove
-/// one, or see its last four characters.
+/// one, or see its last four characters. A provider the team can't use whatever key it saves (off
+/// on this server, or the owner's own) isn't listed.
 pub fn routes() -> Router<Arc<Inference>> {
     Router::new()
         .route("/providers", get(list))
@@ -361,17 +395,19 @@ async fn list(State(inference): State<Arc<Inference>>, team: Team) -> Json<Vec<P
     Json(
         all()
             .iter()
-            .map(|provider| ProviderInfo {
-                id: provider.id.to_owned(),
-                label: provider.label.to_owned(),
-                base_url: inference.base_url(provider).to_string(),
-                inference_key: provider.inference_key.map(str::to_owned),
-                pricing: provider.pricing.kind(),
-                keys: provider
-                    .keys
-                    .iter()
-                    .map(|key| key_info(key, inference.keys(), team))
-                    .collect(),
+            .filter_map(|provider| {
+                Some(ProviderInfo {
+                    id: provider.id.to_owned(),
+                    label: provider.label.to_owned(),
+                    base_url: inference.base_for(team, provider).ok()?.to_string(),
+                    inference_key: provider.inference_key.map(str::to_owned),
+                    pricing: provider.pricing.kind(),
+                    keys: provider
+                        .keys
+                        .iter()
+                        .map(|key| key_info(key, inference.keys(), team))
+                        .collect(),
+                })
             })
             .collect(),
     )
@@ -467,9 +503,12 @@ mod tests {
             if let Some(slot) = provider.inference_key {
                 assert!(provider.keys.iter().any(|key| key.name == slot), "{slot}");
             }
-            // A base URL a variable can replace is only ever one that needs no key.
-            assert!(provider.base_url_var.is_none() || provider.inference_key.is_none());
-            assert!(provider.base_url.starts_with("https://") || provider.inference_key.is_none());
+            // A key only ever goes to a fixed https root, never where a variable points.
+            let keyless = provider.inference_key.is_none();
+            match provider.base {
+                Base::Fixed(url) => assert!(url.starts_with("https://") || keyless, "{url}"),
+                Base::Variable(var) => assert!(keyless, "{var}"),
+            }
         }
         let slots: Vec<&str> = all()
             .iter()
@@ -500,6 +539,41 @@ mod tests {
             assert!(err.contains("Anthropic"), "{err}");
         }
         assert!(check_model(provider("anthropic"), &"m".repeat(MODEL_MAX_CHARS)).is_ok());
+    }
+
+    #[tokio::test]
+    async fn the_owners_model_server_is_listed_only_when_set_and_only_to_the_owners_teams() {
+        let keys = crate::keys::Keys::detached(&[]);
+        let listed = |ollama: Option<reqwest::Url>, team: Team| {
+            let nowhere: reqwest::Url = "http://127.0.0.1:9".parse().unwrap();
+            let openrouter = openrouter::OpenRouter::new(nowhere.clone(), Arc::clone(&keys));
+            let inference = Inference::new(
+                Arc::clone(&keys),
+                pricing::PriceBook::new(Arc::new(openrouter.unwrap())),
+                "vendor/model".into(),
+                move |provider| match provider.base {
+                    Base::Fixed(_) => Some(nowhere.clone()),
+                    Base::Variable(_) => ollama.clone(),
+                },
+            );
+            async move {
+                let Json(listing) = list(State(Arc::new(inference)), team).await;
+                listing.into_iter().map(|info| info.id).collect::<Vec<_>>()
+            }
+        };
+        let other = Team {
+            id: 2,
+            deployment_keys: false,
+            manages: true,
+        };
+        let fixed = ["openrouter", "anthropic", "openai"];
+        for team in [Team::FIRST, other] {
+            assert_eq!(listed(None, team).await, fixed);
+        }
+        let set: reqwest::Url = "http://models.example:8080/v1".parse().unwrap();
+        let with_it = [&fixed[..], &["ollama"]].concat();
+        assert_eq!(listed(Some(set.clone()), Team::FIRST).await, with_it);
+        assert_eq!(listed(Some(set), other).await, fixed);
     }
 
     #[test]

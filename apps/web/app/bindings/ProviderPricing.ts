@@ -2,7 +2,7 @@
 
 /**
  * How a provider's calls get a cost: `reported` by the provider on each call (OpenRouter),
- * `estimated` from OpenRouter's public price list (Anthropic, OpenAI), or `free` (a local
- * server).
+ * `estimated` from OpenRouter's public price list (Anthropic, OpenAI), or `free` (a model server
+ * the server's owner runs).
  */
 export type ProviderPricing = "reported" | "estimated" | "free";
