@@ -589,15 +589,24 @@ pub fn repair(conn: &Connection, session: i64) -> rusqlite::Result<()> {
         repaired = true;
     }
 
+    // A compaction ends with a fresh system entry: the branch's state is the entry before the two.
     let newest_kind: Option<String> = conn
         .query_row(
-            &format!("SELECT kind FROM chat_entries WHERE id = {HEAD}"),
+            &format!(
+                "SELECT CASE WHEN e.kind = 'system' AND c.kind = 'compaction' THEN before.kind
+                             ELSE e.kind END
+                 FROM chat_entries e
+                 LEFT JOIN chat_entries c ON c.id = e.parent_id
+                 LEFT JOIN chat_entries before ON before.id = c.parent_id
+                 WHERE e.id = {HEAD}"
+            ),
             [session],
             |row| row.get(0),
         )
         .optional()?;
     // After repairs the newest entry is a tool result, so `repaired` alone covers that case. A
-    // system or context entry is written with the user message it follows, before any reply.
+    // system or context entry is otherwise written with the user message it follows, before any
+    // reply.
     let cut_short = matches!(
         newest_kind.as_deref(),
         Some("user" | "tool_result" | "system" | "context")
@@ -1626,6 +1635,50 @@ mod tests {
         .unwrap();
         let entries = db.call(|conn| entries(conn, S, None)).await.unwrap();
         assert_eq!(kinds(&entries)[4..], ["user", "notice"]);
+    }
+
+    #[tokio::test]
+    async fn repair_judges_a_compaction_by_the_turn_it_ended() {
+        let db = open().await;
+        let entries = db
+            .call(|conn| {
+                let compact = |first_kept| {
+                    let new = NewCompaction {
+                        text: "Summary.".into(),
+                        first_kept,
+                        tokens_before: 1,
+                    };
+                    let summary = reply(Some("Summary."), vec![]);
+                    insert_compaction(conn, S, None, "openrouter", &summary, &new)
+                };
+                insert_user(conn, S, "q", None)?; // 1
+                refresh_context(conn, S, chat_context(&["/w"]), None)?; // 2: system
+                insert_assistant(conn, S, None, "openrouter", &reply(Some("a"), vec![]))?; // 3
+                // Compacted by hand after the turn finished (4, and its system entry 5).
+                compact(3)?;
+                repair(conn, S)?;
+                // A turn cut off after the compaction made before its call (6; 7, 8).
+                insert_user(conn, S, "q2", None)?;
+                compact(6)?;
+                repair(conn, S)?;
+                entries(conn, S, None)
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            kinds(&entries),
+            [
+                "user",
+                "system",
+                "assistant",
+                "compaction",
+                "system",
+                "user",
+                "compaction",
+                "system",
+                "notice"
+            ]
+        );
     }
 
     #[tokio::test]

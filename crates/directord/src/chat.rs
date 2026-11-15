@@ -6408,6 +6408,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_message_after_compacting_by_hand_is_no_interruption() {
+        let long = "a".repeat(100_000);
+        let h = harness(vec![
+            text_reply(&long),
+            text_reply("ok"),
+            text_reply("Summary."),
+            text_reply("done"),
+        ])
+        .await;
+        h.say("first").await;
+        h.say("second").await;
+        let uri = format!("/sessions/{SESSION}/compact");
+        let (status, _) = call(&app(&h), Method::POST, &uri, Some(json!({}))).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        h.chat.wait_for_turn(SESSION).await;
+        h.say("third").await;
+
+        let kinds = kinds(&h.full_transcript_of(SESSION).await);
+        assert_eq!(
+            kinds[kinds.len() - 4..],
+            ["compaction", "system", "user", "assistant"]
+        );
+    }
+
+    #[tokio::test]
     async fn compacting_a_short_chat_says_there_is_nothing_to_compact() {
         let h = harness(vec![text_reply("hi")]).await;
         h.say("hello").await;
