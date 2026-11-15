@@ -249,6 +249,12 @@ How accounts work:
 - **A login** expires 30 days after it was last used.
 - **The served UI** gets a strict Content-Security-Policy. The hashes of React Router's inline
   scripts are computed from `index.html` at startup.
+- **The UI's files are compressed once, at build time.** `apps/web/scripts/compress.mjs` writes
+  a `.br` and a `.gz` copy beside each, which `ServeDir` sends to browsers that accept one. Files
+  under `/assets` are named by their content, so they're cached for a year (`immutable`), and a
+  missing one is a 404. `index.html` and the icons are checked on every load (`no-cache`, a 304
+  while unchanged), so a deploy shows at the next load. *Rejected:* compressing per response,
+  which redoes the same work on every load and adds the `brotli` crate.
 
 `directord` still binds only loopback addresses, because it serves plain HTTP. Other computers
 reach it through a proxy on the same server that terminates TLS (Caddy, or `tailscale serve` for

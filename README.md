@@ -58,7 +58,8 @@ Then pick a client:
 
 - **Web UI with hot reload:** `pnpm web`, then open http://localhost:7778 (Vite proxies `/api`).
 - **Web UI as deployed:** `pnpm --filter @director/web build`, restart the daemon, and open
-  http://127.0.0.1:7777. The daemon serves `apps/web/build/client` when it exists.
+  http://127.0.0.1:7777. The daemon serves `apps/web/build/client` when it exists, using the
+  compressed copies the build writes beside each file.
 - **Desktop app:** `pnpm desktop` (Tauri dev mode, hot reload, through Vite).
 - **Desktop app, packaged:** `pnpm --filter @director/desktop tauri build`. Installers land in
   `target/release/bundle/`.

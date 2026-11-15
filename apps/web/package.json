@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "dev": "react-router dev",
-    "build": "react-router build",
+    "build": "react-router build && node scripts/compress.mjs",
     "typecheck": "react-router typegen && tsc",
     "check:themes": "node scripts/check-themes.mjs",
     "check:visibility": "node scripts/check-model-visibility.mjs",

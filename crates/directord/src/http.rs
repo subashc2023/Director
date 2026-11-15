@@ -117,9 +117,23 @@ pub fn router(state: AppState, web_dir: Option<&Path>) -> io::Result<Router> {
 
     let mut app = Router::new().nest("/api", api);
     if let Some(dir) = web_dir {
+        // Each file goes out as the `.br` or `.gz` copy beside it when the browser accepts one
+        // (apps/web/scripts/compress.mjs writes them at build time). Vite names assets by their
+        // content, so a missing one is a 404 rather than index.html, which would then be cached
+        // as that asset (see `security_headers`).
+        let assets = ServeDir::new(dir.join("assets"))
+            .precompressed_br()
+            .precompressed_gzip();
         // Client-side routes such as /projects have no file on disk; index.html serves them.
-        app = app
-            .fallback_service(ServeDir::new(dir).fallback(ServeFile::new(dir.join("index.html"))));
+        let index = ServeFile::new(dir.join("index.html"))
+            .precompressed_br()
+            .precompressed_gzip();
+        app = app.nest_service("/assets", assets).fallback_service(
+            ServeDir::new(dir)
+                .precompressed_br()
+                .precompressed_gzip()
+                .fallback(index),
+        );
     }
     // The last layer added runs first: headers wrap everything, so refusals carry them too.
     Ok(app
@@ -368,17 +382,28 @@ async fn authenticate(State(auth): State<Arc<Auth>>, mut req: Request, next: Nex
     res
 }
 
-/// Headers every response gets: no content-type sniffing and no Referer. API responses are
-/// never cached, since they hold per-user data; everything else gets the page policy (when a
-/// web UI is served), which only matters for `index.html`.
+/// Headers every response gets: no content-type sniffing, no Referer, and how it may be cached.
+/// API responses never are, since they hold per-user data. A file under `/assets` is named by its
+/// content, so a copy is good for a year. Everything else (`index.html`, the icons) is checked
+/// with the server on each use (a 304 while unchanged), so a deploy shows at the next load.
+/// Non-API responses also get the page policy (when a web UI is served), which only matters for
+/// `index.html`.
 async fn security_headers(
     State(csp): State<Option<HeaderValue>>,
     req: Request,
     next: Next,
 ) -> Response {
     let api = is_api_path(req.uri().path());
+    let asset = req.uri().path().starts_with("/assets/");
     let mut res = next.run(req).await;
+    let found = res.status().is_success() || res.status() == StatusCode::NOT_MODIFIED;
+    let cache = match (api, asset && found) {
+        (true, _) => "no-store",
+        (false, true) => "public, max-age=31536000, immutable",
+        (false, false) => "no-cache",
+    };
     let headers = res.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
@@ -387,9 +412,7 @@ async fn security_headers(
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
-    if api {
-        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    } else if let Some(csp) = csp {
+    if !api && let Some(csp) = csp {
         headers.insert(header::CONTENT_SECURITY_POLICY, csp);
     }
     res
@@ -1658,16 +1681,84 @@ mod tests {
             );
             let is_api = uri.starts_with("/api");
             assert_eq!(
-                headers
-                    .get(header::CACHE_CONTROL)
-                    .map(|v| v.to_str().unwrap()),
-                is_api.then_some("no-store"),
+                headers[header::CACHE_CONTROL],
+                if is_api { "no-store" } else { "no-cache" },
                 "{uri} {host}"
             );
             assert_eq!(
                 headers.contains_key(header::CONTENT_SECURITY_POLICY),
                 !is_api,
                 "{uri} {host}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ui_files_go_out_precompressed_and_only_assets_are_kept_for_good() {
+        let web = tempfile::tempdir().unwrap();
+        std::fs::create_dir(web.path().join("assets")).unwrap();
+        for (name, body) in [
+            ("index.html", "<script>1</script>"),
+            ("index.html.br", "index, as brotli"),
+            ("assets/app-1a2b.js", "plain js"),
+            ("assets/app-1a2b.js.br", "js, as brotli"),
+            ("assets/app-1a2b.js.gz", "js, as gzip"),
+        ] {
+            std::fs::write(web.path().join(name), body).unwrap();
+        }
+        let app = router(test_state(), Some(web.path())).unwrap();
+        let get = |uri: &'static str, headers: Vec<(&'static str, String)>| {
+            let app = app.clone();
+            async move {
+                let headers: Vec<_> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                send_with(&app, Method::GET, uri, HOST, &headers, None).await
+            }
+        };
+        let accepting = |encodings: &str| vec![("accept-encoding", encodings.to_owned())];
+
+        let (status, headers, body) = get("/assets/app-1a2b.js", accepting("gzip, br")).await;
+        assert_eq!((status, body.as_str()), (StatusCode::OK, "js, as brotli"));
+        assert_eq!(headers[header::CONTENT_ENCODING], "br");
+        assert!(
+            headers[header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .contains("javascript")
+        );
+        assert_eq!(headers[header::VARY], "accept-encoding");
+        assert_eq!(
+            headers[header::CACHE_CONTROL],
+            "public, max-age=31536000, immutable"
+        );
+        let (_, headers, body) = get("/assets/app-1a2b.js", accepting("gzip")).await;
+        assert_eq!(body, "js, as gzip");
+        assert_eq!(headers[header::CONTENT_ENCODING], "gzip");
+        let (_, headers, body) = get("/assets/app-1a2b.js", vec![]).await;
+        assert_eq!(body, "plain js");
+        assert!(!headers.contains_key(header::CONTENT_ENCODING));
+
+        // A missing asset isn't index.html, which a browser would then keep for a year.
+        let (status, headers, _) = get("/assets/gone-9z.js", accepting("br")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(headers[header::CACHE_CONTROL], "no-cache");
+
+        // index.html, at / and at a client route, is checked on every load: 304 while unchanged.
+        for uri in ["/", "/projects"] {
+            let (status, headers, body) = get(uri, accepting("br")).await;
+            assert_eq!(
+                (status, body.as_str()),
+                (StatusCode::OK, "index, as brotli"),
+                "{uri}"
+            );
+            assert_eq!(headers[header::CACHE_CONTROL], "no-cache", "{uri}");
+            let etag = headers[header::ETAG].to_str().unwrap().to_owned();
+            let mut again = accepting("br");
+            again.push(("if-none-match", etag));
+            let (status, _, body) = get(uri, again).await;
+            assert_eq!(
+                (status, body.as_str()),
+                (StatusCode::NOT_MODIFIED, ""),
+                "{uri}"
             );
         }
     }

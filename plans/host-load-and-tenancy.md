@@ -319,7 +319,10 @@ Each leaves `cargo test --workspace`, fmt, clippy and `pnpm check` green, and ca
 
 ## Progress
 
-- [ ] 1. Static files
+- [x] 1. Static files. The entry script went from 219,358 bytes on the wire to 59,116 (brotli;
+  68,045 gzip), the whole UI from 569 KB to 173 KB. A second load in a browser took all 23
+  assets from its cache and revalidated `index.html` (300 bytes). `react-router build` empties
+  `build/client`, so no compressed copy outlives its file.
 - [ ] 2. Events stream
 - [ ] 3. Client on the stream, `/live` removed
 - [ ] 4. Turn slots
