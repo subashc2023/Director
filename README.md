@@ -269,6 +269,10 @@ director-machine models http://127.0.0.1:11434/v1 --window 32768
 - `director-machine models off` stops offering it; `status` shows it. A running
   `director-machine` picks up a change once restarted.
 
+A chat picks one of its models in the model dropdown, under More models → On \<machine\>; the
+model's chip then names the machine. The machine must be online for the chat's calls, and
+Settings → Machines shows which machines offer models.
+
 Its config, holding the machine's token, is `machine.json`:
 
 - **Where:** `%APPDATA%\Director` on Windows; `$XDG_CONFIG_HOME/director` or `~/.config/director` elsewhere; or the file `DIRECTOR_MACHINE_CONFIG` names.

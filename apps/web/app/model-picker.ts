@@ -4,6 +4,9 @@ import type { Effort } from "./bindings/Effort";
 import type { ModelPin } from "./bindings/ModelPin";
 import type { ProviderModel } from "./bindings/ProviderModel";
 
+/** The provider whose models run on one of the account's machines (`model_machine_id`). */
+export const MACHINE_PROVIDER = "machine";
+
 /** What choosing a model sets on the chat (`ConfigPatch`'s fields of the same names). */
 export interface Pick {
   provider: string;
@@ -12,6 +15,8 @@ export interface Pick {
   effort: Effort | null;
   /** null: the daemon's default (8,192), for a model whose provider doesn't say its limit. */
   maxOutputTokens: number | null;
+  /** The machine the model runs on, for `MACHINE_PROVIDER`; null for every other provider. */
+  modelMachineId: number | null;
 }
 
 /**
@@ -25,7 +30,27 @@ export function pickConfig(provider: string, model: ProviderModel, effort: Effor
     model: model.id,
     effort: effort !== null && model.efforts.includes(effort) ? effort : null,
     maxOutputTokens: model.max_output_tokens,
+    modelMachineId: null,
   };
+}
+
+/** What choosing `model` from machine `machineId`'s model server sends (`pickConfig`'s rules). */
+export function pickOnMachine(machineId: number, model: ProviderModel, effort: Effort | null): Pick {
+  return { ...pickConfig(MACHINE_PROVIDER, model, effort), modelMachineId: machineId };
+}
+
+/**
+ * Which model list a chat's model is in: its provider's, or for `MACHINE_PROVIDER` its machine's
+ * (`machine:<id>`; null once that machine was removed).
+ */
+export function modelSource(provider: string, machineId: number | null): string | null {
+  if (provider !== MACHINE_PROVIDER) return provider;
+  return machineId === null ? null : `machine:${machineId}`;
+}
+
+/** The machine a `modelSource` names, if it names one. */
+export function sourceMachine(source: string): number | null {
+  return source.startsWith("machine:") ? Number(source.slice("machine:".length)) : null;
 }
 
 export const EFFORT_LABELS: Record<Effort, string> = {

@@ -1,6 +1,16 @@
 // Tests for what the model dropdown lists and what choosing from it sets (app/model-picker.ts).
 import assert from "node:assert/strict";
-import { levelChoices, levelLabel, moreRows, pickConfig, pinnedList, togglePin } from "../app/model-picker.ts";
+import {
+  levelChoices,
+  levelLabel,
+  modelSource,
+  moreRows,
+  pickConfig,
+  pickOnMachine,
+  pinnedList,
+  sourceMachine,
+  togglePin,
+} from "../app/model-picker.ts";
 
 const model = (id, efforts, max_output_tokens, extra = {}) => ({
   id,
@@ -38,6 +48,23 @@ const tests = {
   "the pick names the model and its provider"() {
     const pick = pickConfig("openrouter", model("openai/gpt-6.1", [], null), null);
     assert.deepEqual([pick.provider, pick.model], ["openrouter", "openai/gpt-6.1"]);
+  },
+
+  "a provider's model runs on no machine, so picking one leaves the chat's machine model"() {
+    assert.equal(pickConfig("anthropic", model("claude-opus-5-5", [], 128_000), null).modelMachineId, null);
+  },
+
+  "a machine's model names the machine, under the machine provider"() {
+    const pick = pickOnMachine(3, model("qwen3:8b", [], null), "high");
+    assert.deepEqual([pick.provider, pick.model, pick.modelMachineId, pick.effort], ["machine", "qwen3:8b", 3, null]);
+  },
+
+  "a chat's model is listed by its provider, or by its machine"() {
+    assert.equal(modelSource("openrouter", null), "openrouter");
+    assert.equal(modelSource("machine", 3), "machine:3");
+    assert.equal(modelSource("machine", null), null);
+    assert.equal(sourceMachine("machine:3"), 3);
+    assert.equal(sourceMachine("ollama"), null);
   },
 
   "the level shown is the one picked, else the model's default, else Default"() {

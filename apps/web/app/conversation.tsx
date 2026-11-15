@@ -244,7 +244,8 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
         hidden_toolsets: patch.hiddenToolsets ?? null,
         tool_policies: patch.toolPolicies ?? null,
       };
-      // Left out keeps the level, limit or folders; null sets the default.
+      // Left out keeps the level, limit, folders or model machine; null sets the default.
+      if (patch.modelMachineId !== undefined) update.model_machine_id = patch.modelMachineId;
       if (patch.effort !== undefined) update.effort = patch.effort;
       if (patch.maxOutputTokens !== undefined) update.max_output_tokens = patch.maxOutputTokens;
       if (patch.folders !== undefined) update.folders = patch.folders;
@@ -276,6 +277,7 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
   const shown = defaults.status === "ready" ? defaults.data : null;
   const provider = session?.provider ?? draft.provider ?? shown?.provider ?? null;
   const model = session?.model ?? draft.model ?? shown?.model ?? null;
+  const modelMachineId = session !== null ? session.model_machine_id : (draft.modelMachineId ?? null);
   // A session's null is a choice (the model's default), not a gap to fill from the draft.
   const effort = session !== null ? session.effort : (draft.effort ?? null);
   const hiddenToolsets = session?.hidden_toolsets ?? draft.hiddenToolsets ?? NONE;
@@ -294,6 +296,7 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
       session,
       provider,
       model,
+      modelMachineId,
       effort,
       hiddenToolsets,
       toolPolicies,
@@ -310,6 +313,7 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
       session,
       provider,
       model,
+      modelMachineId,
       effort,
       hiddenToolsets,
       toolPolicies,
@@ -370,6 +374,7 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
           text,
           provider: draft.provider ?? null,
           model: draft.model ?? null,
+          model_machine_id: draft.modelMachineId ?? null,
           effort: draft.effort ?? null,
           max_output_tokens: draft.maxOutputTokens ?? listed?.max_output_tokens ?? null,
           hidden_toolsets: draft.hiddenToolsets ?? [],

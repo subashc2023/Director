@@ -12,8 +12,8 @@ const REFRESH_MS = 5000;
 
 /**
  * Settings → Machines: the computers running `director-machine` whose folders chats can work in,
- * whether each is online, and how to add one. Removing one stops its token at once, and its
- * chats lose their folders.
+ * whether each is online and offers models, and how to add one. Removing one stops its token at
+ * once, its chats lose their folders, and those whose model ran on it need another.
  */
 export function MachineSettings() {
   const { machines, reloadMachines } = useShell();
@@ -99,7 +99,7 @@ function MachineRow({ machine, onChange }: { machine: Machine; onChange: () => v
   }
 
   async function remove() {
-    const warning = `Remove ${machine.name}? Its token stops working now, and chats on it lose their folders.`;
+    const warning = `Remove ${machine.name}? Its token stops working now, chats on it lose their folders, and chats using its models need another.`;
     if (!window.confirm(warning)) return;
     setPending(true);
     setError(null);
@@ -131,7 +131,15 @@ function MachineRow({ machine, onChange }: { machine: Machine; onChange: () => v
         )}
       </td>
       <td>
-        {machine.online ? "Online" : <span className="muted">Offline · last seen {formatDateTime(machine.last_seen_at)}</span>}
+        {machine.online ? (
+          machine.offers_models ? (
+            "Online · offers models"
+          ) : (
+            "Online"
+          )
+        ) : (
+          <span className="muted">Offline · last seen {formatDateTime(machine.last_seen_at)}</span>
+        )}
       </td>
       <td>
         <button type="button" onClick={() => void remove()} disabled={pending}>
@@ -169,7 +177,8 @@ function JoinCommand() {
       <p className="muted small">
         Build <code>director-machine</code> on the other computer (see the README), then run the command below there.
         It shares the home folder; change that with <code>director-machine share</code> and <code>unshare</code>.
-        Start it with <code>director-machine run</code>.
+        To offer a model server it reaches to your chats, run <code>director-machine models &lt;url&gt;</code>. Start
+        it with <code>director-machine run</code>.
       </p>
       {command !== null && code !== null && (
         <>

@@ -10,6 +10,7 @@ import { contextUsage, meterRows, usageLabel } from "./context-usage";
 import { ESTIMATE_NOTE, EstimateInfo } from "./estimate-info";
 import { compactTokens } from "./format";
 import { errorText } from "./load";
+import { MACHINE_PROVIDER } from "./model-picker";
 import { formatCost } from "./money";
 import { openRight, setPrefs, usePrefs, type RightTab } from "./prefs";
 import { formatDateTime, formatPrice, formatTokens } from "./usage";
@@ -110,15 +111,20 @@ function Pending({ what, state, retry }: { what: string; state: Loadable<unknown
  * in the top bar.
  */
 function ConfigTab({ view }: { view: ChatView }) {
-  const { models, reloadModels, providers } = useShell();
+  const { models, reloadModels, providers, machines } = useShell();
   const provider = providers.status === "ready" ? providers.data.find((p) => p.id === view.provider) : undefined;
-  const providerLabel = provider?.label ?? view.provider ?? "";
+  const onMachine = view.provider === MACHINE_PROVIDER;
+  const machine =
+    onMachine && machines.status === "ready" ? machines.data.machines.find((m) => m.id === view.modelMachineId) : undefined;
+  const providerLabel = onMachine ? (machine?.name ?? "a removed machine") : (provider?.label ?? view.provider ?? "");
   const listed = models.status === "ready" ? models.data : null;
   const current = listed?.models.find((m) => m.id === view.model);
   return (
     <>
       <h2>Model</h2>
-      {current ? (
+      {onMachine && view.modelMachineId === null ? (
+        <p className="muted">This chat's model was on a machine that was removed; pick another.</p>
+      ) : current ? (
         <ModelFacts model={current} provider={providerLabel} estimated={provider?.pricing === "estimated"} />
       ) : listed !== null && view.model !== null ? (
         <p className="muted">

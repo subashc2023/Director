@@ -25,6 +25,7 @@ import type { ToolsetInfo } from "./bindings/ToolsetInfo";
 import type { User } from "./bindings/User";
 import type { VisibilityRule } from "./bindings/VisibilityRule";
 import { errorText } from "./load";
+import { modelSource, sourceMachine } from "./model-picker";
 import { usePrefs } from "./prefs";
 import type { SettingsTab } from "./settings-dialog";
 import { usableTeams, type UsableTeam } from "./teams";
@@ -77,6 +78,11 @@ export interface ChatView {
    */
   provider: string | null;
   model: string | null;
+  /**
+   * For provider "machine": the machine (`GET /api/machines`) its model runs on; null otherwise,
+   * or once that machine was removed.
+   */
+  modelMachineId: number | null;
   /** The thinking level picked; null: the model's default. */
   effort: Effort | null;
   /** Toolsets the model isn't offered. */
@@ -108,6 +114,8 @@ export type ToolPolicies = { [name in string]: Policy };
 export interface ConfigPatch {
   provider?: string;
   model?: string;
+  /** Set with the model: its machine for provider "machine", else null (`pickConfig`). */
+  modelMachineId?: number | null;
   /** null: back to the model's default. */
   effort?: Effort | null;
   /**
@@ -213,58 +221,81 @@ function usePins(): Pins {
   }, [saved, loaded, save, error]);
 }
 
-/** Each provider's model list, asked for when first wanted and then kept for the page. */
+/**
+ * Each provider's model list, and each machine's (`modelSource`: `machine:<id>`), asked for when
+ * first wanted and then kept for the page.
+ */
 export interface ModelLists {
   /** Loading until asked for and answered. */
-  get: (provider: string) => Loadable<ProviderModels>;
-  reload: (provider: string) => void;
-  /** Asks for every ready provider's list (the model dropdown does when it opens). */
+  get: (source: string) => Loadable<ProviderModels>;
+  reload: (source: string) => void;
+  /**
+   * Asks for every ready provider's list, and every online machine's that offers models (the
+   * model dropdown does when it opens).
+   */
   wantAll: () => void;
 }
 
 /**
- * The models `team`'s keys reach. The open chat's provider's list is always wanted; the others
- * once `wantAll` is called. A list is asked for again when its provider's readiness changes (a key
- * saved or removed) and on `reload`; until the answer comes, the last one for that team shows.
+ * The models `team`'s keys reach, and the account's machines offer. The open chat's list
+ * (`current`) is always wanted; the others once `wantAll` is called. A list is asked for again
+ * when its provider's readiness changes (a key saved or removed) or its machine comes online or
+ * starts offering models, and on `reload`; until the answer comes, the last one for that team
+ * shows.
  */
 function useModelLists(
   providers: Loadable<ProviderInfo[]>,
+  machines: Loadable<MachineList>,
   current: string | null,
   team: number | null,
 ): ModelLists {
   const [all, setAll] = useState(false);
-  /** By `team:provider`, so another team's list never stands in for this one's. */
+  /** By `team:source`, so another team's list never stands in for this one's. */
   const [lists, setLists] = useState<Record<string, Loadable<ProviderModels>>>({});
   const [ticks, setTicks] = useState<Record<string, number>>({});
-  /** The request last made for each team and provider; answers to earlier ones are dropped. */
+  /** The request last made for each team and source; answers to earlier ones are dropped. */
   const asked = useRef<Record<string, string>>({});
   const wanted = useMemo(() => {
     if (team === null) return [];
     const known = providers.status === "ready" ? providers.data : [];
-    const ids = new Set(all ? known.filter(providerReady).map((p) => p.id) : []);
+    const linked = machines.status === "ready" ? machines.data.machines : [];
+    const ids = new Set(
+      all
+        ? [
+            ...known.filter(providerReady).map((p) => p.id),
+            ...linked.filter((m) => m.online && m.offers_models).map((m) => `machine:${m.id}`),
+          ]
+        : [],
+    );
     if (current !== null) ids.add(current);
     return [...ids].map((id) => {
+      const machineId = sourceMachine(id);
+      const machine = linked.find((m) => m.id === machineId);
       const info = known.find((p) => p.id === id);
-      return {
-        id,
-        key: `${team}:${id}`,
-        request: `${info === undefined ? "unknown" : providerReady(info)}:${ticks[id] ?? 0}`,
-      };
+      const state =
+        machineId !== null
+          ? `${machine?.online ?? false}:${machine?.offers_models ?? false}`
+          : `${info === undefined ? "unknown" : providerReady(info)}`;
+      const path =
+        machineId !== null
+          ? `/machines/${machineId}/models`
+          : `/providers/${encodeURIComponent(id)}/models?team=${team}`;
+      return { key: `${team}:${id}`, path, request: `${state}:${ticks[id] ?? 0}` };
     });
-  }, [providers, current, all, ticks, team]);
+  }, [providers, machines, current, all, ticks, team]);
   useEffect(() => {
-    for (const { id, key, request } of wanted) {
+    for (const { key, path, request } of wanted) {
       if (asked.current[key] === request) continue;
       asked.current[key] = request;
       const answer = (value: Loadable<ProviderModels>) => {
         if (asked.current[key] === request) setLists((shown) => ({ ...shown, [key]: value }));
       };
-      api<ProviderModels>(`/providers/${encodeURIComponent(id)}/models?team=${team}`).then(
+      api<ProviderModels>(path).then(
         (data) => answer({ status: "ready", data }),
         (cause: unknown) => answer({ status: "error", message: errorText(cause) }),
       );
     }
-  }, [wanted, team]);
+  }, [wanted]);
   const reload = useCallback((id: string) => setTicks((t) => ({ ...t, [id]: (t[id] ?? 0) + 1 })), []);
   const wantAll = useCallback(() => setAll(true), []);
   return useMemo(
@@ -359,12 +390,12 @@ export function ShellProvider({ user, children }: { user: User; children: ReactN
   const visibility = useVisibility();
   const pins = usePins();
 
-  const providerId = view?.provider ?? null;
-  const modelLists = useModelLists(providers, providerId, team);
-  const models = providerId === null ? LOADING : modelLists.get(providerId);
+  const source = view?.provider == null ? null : modelSource(view.provider, view.modelMachineId);
+  const modelLists = useModelLists(providers, machines, source, team);
+  const models = source === null ? LOADING : modelLists.get(source);
   const reloadModels = useCallback(() => {
-    if (providerId !== null) modelLists.reload(providerId);
-  }, [modelLists, providerId]);
+    if (source !== null) modelLists.reload(source);
+  }, [modelLists, source]);
 
   // Refetched when the chat changes, when an entry arrives, when a turn starts or ends, when its
   // settings change (a change moves `updated_at`; the model, the reply limit and the tools offered

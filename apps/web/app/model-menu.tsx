@@ -1,18 +1,23 @@
 import { Building2, Check, ChevronLeft, ChevronRight, ChevronUp, Pin } from "lucide-react";
 import { useEffect, useId, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
 import type { Effort } from "./bindings/Effort";
+import type { Machine } from "./bindings/Machine";
 import type { ModelPin } from "./bindings/ModelPin";
 import type { ProviderInfo } from "./bindings/ProviderInfo";
 import type { ProviderModel } from "./bindings/ProviderModel";
 import {
   EFFORT_LABELS,
+  MACHINE_PROVIDER,
   levelChoices,
   levelLabel,
+  modelSource,
   moreRows,
   pickConfig,
+  pickOnMachine,
   pinnedList,
   samePin,
   togglePin,
+  type Pick,
 } from "./model-picker";
 import { pickable } from "./model-visibility";
 import { providerReady, useShell, type ChatView } from "./shell-state";
@@ -31,12 +36,13 @@ type Side = "thinking" | "more";
 /**
  * The bottom bar's model dropdown: the team whose keys pay (when there is a choice), the pinned
  * models (and the chat's own, always), the chat's thinking level in a side menu, and every
- * provider's models under More models, where they are pinned and unpinned. Plain buttons rather
+ * provider's models under More models, where they are pinned and unpinned, then the models each
+ * of the account's online machines offers (not pinned, in this version). Plain buttons rather
  * than ARIA menu roles, since a More models row holds a pin button; a row that opens a side menu
  * says so with `aria-expanded`.
  */
 export function ModelMenu({ view }: { view: ChatView }) {
-  const { providers, modelLists, pins, visibility, setSettings, teams } = useShell();
+  const { providers, modelLists, pins, visibility, setSettings, teams, machines, reloadMachines } = useShell();
   const teamChoices = teams.status === "ready" ? teams.data : [];
   // A chat whose team its account may no longer use shows it, so it can move.
   const teamGone = view.teamId !== null && teams.status === "ready" && !teamChoices.some((t) => t.id === view.teamId);
@@ -74,6 +80,8 @@ export function ModelMenu({ view }: { view: ChatView }) {
       setOpen(opened);
       if (opened) {
         wantAll();
+        // Which machines are online and offer models now.
+        reloadMachines();
         focusNext.current = ["[data-panel='main'] [aria-current='true']", "[data-panel='main'] [data-row]"];
       } else {
         setSide(null);
@@ -87,7 +95,7 @@ export function ModelMenu({ view }: { view: ChatView }) {
       element.removeEventListener("toggle", toggled);
       window.clearTimeout(closeTimer.current);
     };
-  }, [wantAll]);
+  }, [wantAll, reloadMachines]);
 
   useEffect(() => {
     const root = menu.current;
@@ -104,23 +112,30 @@ export function ModelMenu({ view }: { view: ChatView }) {
 
   const known = providers.status === "ready" ? providers.data : [];
   const labelOf = (provider: string) => known.find((p) => p.id === provider)?.label ?? provider;
-  const find = (provider: string, model: string): ProviderModel | undefined => {
-    const list = modelLists.get(provider);
-    return list.status === "ready" ? list.data.models.find((m) => m.id === model) : undefined;
+  /** `model` in the list of `source` (`modelSource`): a provider's, or a machine's. */
+  const find = (source: string | null, model: string): ProviderModel | undefined => {
+    const list = source === null ? null : modelLists.get(source);
+    return list?.status === "ready" ? list.data.models.find((m) => m.id === model) : undefined;
   };
+  const linked = machines.status === "ready" ? machines.data.machines : [];
+  const onMachine = view.provider === MACHINE_PROVIDER;
+  /** The machine the chat's model runs on; undefined for a provider's model, or once it was removed. */
+  const modelMachine = onMachine ? linked.find((m) => m.id === view.modelMachineId) : undefined;
   const current: ModelPin | null =
     view.provider !== null && view.model !== null ? { provider: view.provider, model: view.model } : null;
-  const currentModel = current === null ? undefined : find(current.provider, current.model);
+  const currentSource = view.provider === null ? null : modelSource(view.provider, view.modelMachineId);
+  const currentModel = current === null ? undefined : find(currentSource, current.model);
   const level = levelLabel(currentModel, view.effort);
   const name = currentModel?.name ?? view.model ?? "Model";
   const pinned = pins.pins.status === "ready" ? pins.pins.data : [];
   const rules = visibility.rules.status === "ready" ? visibility.rules.data : [];
 
   const close = () => menu.current?.hidePopover();
-  const pick = (provider: string, model: ProviderModel) => {
-    view.setConfig(pickConfig(provider, model, view.effort));
+  const choose = (picked: Pick) => {
+    view.setConfig(picked);
     close();
   };
+  const pick = (provider: string, model: ProviderModel) => choose(pickConfig(provider, model, view.effort));
   const setLevel = (effort: Effort | null) => {
     view.setConfig({ effort });
     close();
@@ -268,6 +283,52 @@ export function ModelMenu({ view }: { view: ChatView }) {
     );
   };
 
+  /** One machine's part of More models: the models its model server lists; nothing when a search leaves it empty. */
+  const machineSection = (machine: Machine): ReactNode => {
+    const list = modelLists.get(`machine:${machine.id}`);
+    const needle = query.trim().toLowerCase();
+    const rows = (list.status === "ready" ? list.data.models : [])
+      .filter((m) => needle === "" || m.name.toLowerCase().includes(needle) || m.id.toLowerCase().includes(needle))
+      .sort((a, b) => a.name.localeCompare(b.name));
+    let note: ReactNode = null;
+    if (list.status === "loading") {
+      note = <p className="menu-note muted small">Loading…</p>;
+    } else if (list.status === "error") {
+      note = (
+        <p className="menu-note error">
+          Couldn't load the models: {list.message}{" "}
+          <button type="button" className="link" onClick={() => modelLists.reload(`machine:${machine.id}`)}>
+            Retry
+          </button>
+        </p>
+      );
+    } else if (rows.length === 0 && needle === "") {
+      note = <p className="menu-note muted small">No models.</p>;
+    }
+    if (note === null && rows.length === 0) return null;
+    return (
+      <section key={`machine:${machine.id}`} aria-label={`Models on ${machine.name}`}>
+        <h3 className="menu-heading">On {machine.name}</h3>
+        {note}
+        {rows.map((model) => (
+          <button
+            key={model.id}
+            type="button"
+            className="menu-row"
+            data-row
+            aria-current={onMachine && view.modelMachineId === machine.id && view.model === model.id ? "true" : undefined}
+            title={model.id}
+            onClick={() => choose(pickOnMachine(machine.id, model, view.effort))}
+          >
+            <span className="row-name">{model.name}</span>
+            <Check className="tick" size={16} aria-hidden="true" />
+          </button>
+        ))}
+      </section>
+    );
+  };
+  const offering = linked.filter((m) => m.online && m.offers_models);
+
   return (
     <>
       <button
@@ -275,10 +336,17 @@ export function ModelMenu({ view }: { view: ChatView }) {
         ref={button}
         className="model-button"
         popoverTarget={`${id}-menu`}
-        aria-label={`Model: ${name}${level === null ? "" : `, thinking ${level}`}`}
-        title={current === null ? undefined : `${labelOf(current.provider)}: ${current.model}`}
+        aria-label={`Model: ${name}${modelMachine === undefined ? "" : ` on ${modelMachine.name}`}${level === null ? "" : `, thinking ${level}`}`}
+        title={
+          current === null
+            ? undefined
+            : onMachine
+              ? `${modelMachine?.name ?? "A removed machine"}: ${current.model}`
+              : `${labelOf(current.provider)}: ${current.model}`
+        }
       >
         <span className="model-name">{name}</span>
+        {modelMachine !== undefined && <span className="muted">· {modelMachine.name}</span>}
         {level !== null && <span className="muted">· {level}</span>}
         <ChevronUp size={14} aria-hidden="true" />
       </button>
@@ -314,26 +382,48 @@ export function ModelMenu({ view }: { view: ChatView }) {
                 </label>
               )}
               {pinnedList(pinned, current).map((pin) => {
-                const model = find(pin.provider, pin.model);
-                const unlisted = model === undefined && modelLists.get(pin.provider).status === "ready";
+                const isCurrent = current !== null && samePin(pin, current);
+                // The chat's own model may be a machine's, listed by its machine.
+                const source = isCurrent ? currentSource : pin.provider;
+                const model = find(source, pin.model);
+                const listed = source !== null && modelLists.get(source).status === "ready";
+                const label =
+                  isCurrent && onMachine
+                    ? (modelMachine?.name ?? (machines.status === "ready" ? "removed machine" : ""))
+                    : labelOf(pin.provider);
                 return (
                   <button
                     key={`${pin.provider} ${pin.model}`}
                     type="button"
                     className="menu-row"
                     data-row
-                    aria-current={current !== null && samePin(pin, current) ? "true" : undefined}
+                    aria-current={isCurrent ? "true" : undefined}
                     aria-disabled={model === undefined ? "true" : undefined}
                     title={pin.model}
-                    onClick={() => model !== undefined && pick(pin.provider, model)}
+                    onClick={() => {
+                      if (model === undefined) return;
+                      if (isCurrent && onMachine && view.modelMachineId !== null) {
+                        choose(pickOnMachine(view.modelMachineId, model, view.effort));
+                      } else {
+                        pick(pin.provider, model);
+                      }
+                    }}
                     onPointerEnter={hover(null)}
                   >
                     <span className="row-name">{model?.name ?? pin.model}</span>
-                    <span className="muted small">{unlisted ? "not listed" : labelOf(pin.provider)}</span>
+                    <span className="muted small">{model === undefined && listed ? "not listed" : label}</span>
                     <Check className="tick" size={16} aria-hidden="true" />
                   </button>
                 );
               })}
+              {onMachine && modelMachine === undefined && machines.status === "ready" && (
+                <p className="menu-note error">This chat's model was on a machine that was removed; pick another.</p>
+              )}
+              {modelMachine !== undefined && !modelMachine.online && (
+                <p className="menu-note muted small">
+                  {modelMachine.name} is offline: start <code>director-machine run</code> there.
+                </p>
+              )}
               {pins.pins.status === "error" && (
                 <p className="menu-note error">Couldn't load your pins: {pins.pins.message}</p>
               )}
@@ -431,7 +521,10 @@ export function ModelMenu({ view }: { view: ChatView }) {
                     Couldn't save your pins: {pins.error}
                   </p>
                 )}
-                <div className="menu-scroll">{known.map(moreSection)}</div>
+                <div className="menu-scroll">
+                  {known.map(moreSection)}
+                  {offering.map(machineSection)}
+                </div>
               </div>
             )}
           </>
