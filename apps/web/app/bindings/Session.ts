@@ -14,10 +14,14 @@ title: string,
  */
 role: AgentRole | null, 
 /**
- * What an agent may spend, in nanodollars; `null` on a plain chat. A model call that could
- * take it past this isn't made (`budget`).
+ * What an agent and every agent below it may spend, in nanodollars; `null` on a plain chat.
+ * A model call that could take it, or any budget above it, past this isn't made (`budget`).
  */
 budget: UsdNanos | null, 
+/**
+ * The agent that hired a manager or a worker; `null` for a foreman or a plain chat.
+ */
+parent_id: number | null, 
 /**
  * A model id of the session's provider (`providers::check_model`). A change applies from
  * the session's next model call.

@@ -1163,6 +1163,11 @@ impl Chat {
                         "only an agent has a budget, and this is a plain chat".into()
                     ));
                 }
+                if team_id.is_some() && current.parent_id.is_some() {
+                    return Ok(Err("a hired agent runs in its foreman's team: move the \
+                                   foreman, and its agents move with it"
+                        .into()));
+                }
                 if model.is_some() || provider.is_some() {
                     let pair =
                         providers::check_provider(provider.as_deref().unwrap_or(&current.provider))
@@ -1242,6 +1247,9 @@ impl Chat {
                     budget,
                 };
                 let session = sessions::update(&tx, user, id, &changes)?;
+                if let Some(team) = team_id {
+                    sessions::move_agents(&tx, id, team)?;
+                }
                 tx.commit()?;
                 Ok(Ok(session))
             })
@@ -2505,9 +2513,14 @@ impl Turn<'_> {
             })
             .await?;
         Ok(held.map_err(|short| {
+            let whose = if short.agent.id == session {
+                "this chat's budget".to_owned()
+            } else {
+                format!("the budget of {}", short.agent)
+            };
             format!(
-                "Stopped: the next call could cost up to ${worst}, and this chat's budget of ${} \
-                 has ${} left. Raise the budget, then send a message to go on.",
+                "Stopped: the next call could cost up to ${worst}, and {whose} of ${} has ${} \
+                 left. Raise the budget, then send a message to go on.",
                 short.budget, short.left
             )
         }))
@@ -9907,6 +9920,7 @@ mod tests {
                 spent: usd(6_000_000),
                 reserved: UsdNanos::ZERO,
                 left: usd(4_000_000),
+                capped_by: None,
             })
         );
 
@@ -9980,6 +9994,7 @@ mod tests {
                 spent: usd(12_500),
                 reserved: UsdNanos::ZERO,
                 left: usd(10_000_000 - 12_500),
+                capped_by: None,
             })
         );
     }
@@ -10062,6 +10077,171 @@ mod tests {
             "{notice}"
         );
         assert_eq!(h.fake.seen().len(), 3, "no summary call");
+    }
+
+    /// Hires an agent of `role` below `parent`, with a budget of `budget` nanodollars and a reply
+    /// limit of 1000 tokens, as `make_foreman` makes a foreman.
+    async fn hire(h: &Harness, parent: i64, role: &'static str, budget: i64) -> i64 {
+        let user = h.user;
+        h.db.call(move |conn| {
+            let session = sessions::create(
+                conn,
+                owner(conn, user),
+                "hired",
+                "vendor/model",
+                &Default::default(),
+                "openrouter",
+                CallOptions::default(),
+            )?;
+            conn.execute(
+                "UPDATE chat_sessions SET role = ?2, budget_nanos = ?3, parent_id = ?4,
+                                          max_output_tokens = 1000
+                 WHERE id = ?1",
+                rusqlite::params![session.id, role, budget, parent],
+            )?;
+            Ok(session.id)
+        })
+        .await
+        .unwrap()
+    }
+
+    /// A second team in the user's personal org, which the user may use.
+    async fn second_team(h: &Harness) -> i64 {
+        let user = h.user;
+        h.db.call(move |conn| {
+            let personal = teams::personal(conn, user)?.expect("a personal team");
+            let team: i64 = conn.query_row(
+                "INSERT INTO teams (org_id, name)
+                 SELECT org_id, 'Second' FROM teams WHERE id = ?1 RETURNING id",
+                [personal.id],
+                |row| row.get(0),
+            )?;
+            conn.execute(
+                "INSERT INTO team_members (team_id, user_id) VALUES (?1, ?2)",
+                [team, user.0],
+            )?;
+            Ok(team)
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_worker_stops_at_its_foremans_budget_when_that_has_less_left_than_its_own() {
+        let mut h = harness(vec![vendor_model_prices()]).await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 10_000_000).await;
+        let worker = hire(&h, SESSION, "worker", 50_000_000).await;
+        // The foreman's own calls have spent $0.006 of its $0.01.
+        h.db.call(|conn| {
+            conn.execute(
+                "INSERT INTO chat_entries
+                     (session_id, kind, model, provider, tool_calls, cost_nanos)
+                 VALUES (1, 'assistant', 'm', 'openrouter', '[]', 6000000)",
+                [],
+            )
+        })
+        .await
+        .unwrap();
+
+        let entries = h.say_in(worker, "go").await;
+        assert_eq!(kinds(&entries), ["user", "notice"]);
+        let notice = notice_text(&entries[1]);
+        assert!(
+            notice.ends_with(
+                "and the budget of foreman #1 (test) of $0.01 has $0.004 left. Raise the budget, \
+                 then send a message to go on."
+            ),
+            "{notice}"
+        );
+        assert_eq!(h.fake.seen().len(), 1, "only the price list");
+        let budget = agent_budget(&h, worker).await.unwrap();
+        assert_eq!(
+            (budget.left, budget.capped_by.map(|agent| agent.id)),
+            (usd(4_000_000), Some(SESSION))
+        );
+    }
+
+    #[tokio::test]
+    async fn of_two_workers_that_each_fit_alone_one_call_runs_and_the_other_stops() {
+        let g = gated(vec![text_reply("First.")]);
+        let mut script = vec![vendor_model_prices()];
+        script.extend(g.replies);
+        let mut h = harness(script).await;
+        read_prices_from_the_fake(&mut h);
+        // Each call can cost $0.005 to $0.007: one fits the foreman's $0.01, two don't.
+        make_foreman(&h, SESSION, 10_000_000).await;
+        let first = hire(&h, SESSION, "worker", 10_000_000).await;
+        let second = hire(&h, SESSION, "worker", 10_000_000).await;
+
+        h.chat.send(h.user, first, "go".into(), None).await.unwrap();
+        g.arrived.wait(0).await;
+        let entries = h.say_in(second, "go too").await;
+        assert_eq!(kinds(&entries), ["user", "notice"]);
+        let notice = notice_text(&entries[1]);
+        assert!(
+            notice.contains("and the budget of foreman #1 (test) of $0.01 has $0.00"),
+            "{notice}"
+        );
+
+        g.gates[0].notify_one();
+        h.chat.wait_for_turn(first).await;
+        assert_eq!(kinds(&h.transcript_of(first).await), ["user", "assistant"]);
+        // The first reply is stored, so its tree holds nothing.
+        let foreman = agent_budget(&h, SESSION).await.unwrap();
+        assert_eq!(
+            (foreman.spent, foreman.reserved),
+            (usd(12_500), UsdNanos::ZERO)
+        );
+    }
+
+    #[tokio::test]
+    async fn moving_a_foreman_moves_its_tree_and_a_hired_agent_cant_move_alone() {
+        let h = harness(vec![]).await;
+        make_foreman(&h, SESSION, 10_000_000).await;
+        let manager = hire(&h, SESSION, "manager", 5_000_000).await;
+        let worker = hire(&h, manager, "worker", 1_000_000).await;
+        let plain = h.new_session("vendor/model").await;
+        let team = second_team(&h).await;
+        let app = app(&h);
+        let to_team = Some(json!({ "team_id": team }));
+
+        let uri = format!("/sessions/{worker}");
+        let (status, body) = call(&app, Method::PATCH, &uri, to_team.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body["error"],
+            "a hired agent runs in its foreman's team: move the foreman, and its agents move \
+             with it"
+        );
+        let uri = format!("/sessions/{SESSION}");
+        let (status, _) = call(&app, Method::PATCH, &uri, to_team).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (_, listed) = call(&app, Method::GET, "/sessions", None).await;
+        let mut teams: Vec<(i64, Option<i64>, i64)> = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                (
+                    s["id"].as_i64().unwrap(),
+                    s["parent_id"].as_i64(),
+                    s["team_id"].as_i64().unwrap(),
+                )
+            })
+            .collect();
+        teams.sort_unstable();
+        let personal = teams.iter().find(|(id, ..)| *id == plain).unwrap().2;
+        assert_eq!(
+            teams,
+            [
+                (SESSION, None, team),
+                (manager, Some(SESSION), team),
+                (worker, Some(manager), team),
+                (plain, None, personal),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -10151,7 +10331,7 @@ mod tests {
         assert_eq!(
             context["agent"],
             json!({ "budget": 3_000_000_000_i64, "spent": 0, "reserved": 0,
-                    "left": 3_000_000_000_i64 })
+                    "left": 3_000_000_000_i64, "capped_by": null })
         );
         let (_, context) = call(
             &app,

@@ -1771,7 +1771,7 @@ mod tests {
             .call(|conn| {
                 conn.execute_batch(
                     "INSERT INTO chat_sessions (title, model) VALUES ('test', 'm');
-                     UPDATE chat_sessions SET role = 'worker', budget_nanos = 100,
+                     UPDATE chat_sessions SET role = 'foreman', budget_nanos = 100,
                                               reserved_nanos = 40;",
                 )?;
                 begin_turn(conn, 1, TurnKind::Messages)?;

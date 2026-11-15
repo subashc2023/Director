@@ -56,6 +56,38 @@ impl Role {
     }
 }
 
+/// An agent, as a budget, a brief or a report names it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
+#[ts(export)]
+pub struct AgentRef {
+    pub id: i64,
+    pub title: String,
+    pub role: Role,
+}
+
+/// "worker #12 (Fix the login form)".
+impl std::fmt::Display for AgentRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} #{} ({})", self.role.as_str(), self.id, self.title)
+    }
+}
+
+/// The agent a row's `id`, `title` and `role` columns name. The row must be an agent's.
+pub fn agent_from_row(row: &rusqlite::Row) -> rusqlite::Result<AgentRef> {
+    let role = role_from_row(row)?.ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Null,
+            "chat_sessions.role: not an agent".into(),
+        )
+    })?;
+    Ok(AgentRef {
+        id: row.get("id")?,
+        title: row.get("title")?,
+        role,
+    })
+}
+
 #[derive(Debug, Serialize, TS)]
 #[ts(export)]
 pub struct Session {
@@ -64,9 +96,11 @@ pub struct Session {
     pub title: String,
     /// `null`: a plain chat.
     pub role: Option<Role>,
-    /// What an agent may spend, in nanodollars; `null` on a plain chat. A model call that could
-    /// take it past this isn't made (`budget`).
+    /// What an agent and every agent below it may spend, in nanodollars; `null` on a plain chat.
+    /// A model call that could take it, or any budget above it, past this isn't made (`budget`).
     pub budget: Option<UsdNanos>,
+    /// The agent that hired a manager or a worker; `null` for a foreman or a plain chat.
+    pub parent_id: Option<i64>,
     /// A model id of the session's provider (`providers::check_model`). A change applies from
     /// the session's next model call.
     pub model: String,
@@ -237,7 +271,8 @@ pub struct SessionUpdate {
     #[ts(optional, as = "Option<Option<i64>>")]
     pub machine_id: Option<Option<i64>>,
     /// Left out: unchanged. Moves the session to another team the caller may use, whose keys pay
-    /// from its next model call; what it spent so far stays with the team that paid.
+    /// from its next model call; what it spent so far stays with the team that paid. A foreman's
+    /// agents move with it; a manager or a worker can't move on its own.
     #[ts(optional)]
     pub team_id: Option<i64>,
     /// Left out: unchanged. An agent's new budget: more than 0, in nanodollars. Refused on a
@@ -367,9 +402,9 @@ pub struct Settings {
     pub budget: Option<UsdNanos>,
 }
 
-const COLUMNS: &str = "id, title, role, budget_nanos, model, hidden_toolsets, tool_policies, \
-                       awaiting_call_id, provider, model_machine_id, effort, max_output_tokens, \
-                       folders, machine_id, team_id, created_at, updated_at";
+const COLUMNS: &str = "id, title, role, budget_nanos, parent_id, model, hidden_toolsets, \
+                       tool_policies, awaiting_call_id, provider, model_machine_id, effort, \
+                       max_output_tokens, folders, machine_id, team_id, created_at, updated_at";
 
 fn session_from_row(row: &rusqlite::Row) -> rusqlite::Result<Session> {
     let tools = tool_settings_from_row(row)?;
@@ -378,6 +413,7 @@ fn session_from_row(row: &rusqlite::Row) -> rusqlite::Result<Session> {
         title: row.get("title")?,
         role: role_from_row(row)?,
         budget: money_from_row(row, "budget_nanos")?,
+        parent_id: row.get("parent_id")?,
         model: row.get("model")?,
         tool_policies: tools.all_policies(),
         hidden_toolsets: tools.hidden_toolsets,
@@ -700,6 +736,21 @@ pub fn update(
     .optional()
 }
 
+/// Moves every agent below session `id` to team `team`, as its foreman moved: a tree runs in one
+/// team. Call it in the transaction that moves the foreman.
+pub fn move_agents(conn: &Connection, id: i64, team: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        "WITH RECURSIVE below(id) AS (
+             SELECT id FROM chat_sessions WHERE parent_id = ?1
+             UNION ALL
+             SELECT s.id FROM chat_sessions s JOIN below ON s.parent_id = below.id
+         )
+         UPDATE chat_sessions SET team_id = ?2 WHERE id IN below",
+        params![id, team],
+    )?;
+    Ok(())
+}
+
 /// Records that the session's stopped turn waits for the user to decide on call `call_id`.
 pub fn set_awaiting(conn: &Connection, id: i64, call_id: &str) -> rusqlite::Result<()> {
     conn.execute(
@@ -910,7 +961,7 @@ fn last_call(conn: &Connection, id: i64) -> rusqlite::Result<Option<CallTokens>>
 
 /// What the session's model calls reported: each assistant or compaction entry is one call, and
 /// each review (`tool_reviews`) its own count of them.
-pub fn spend(conn: &Connection, id: i64) -> rusqlite::Result<SessionSpend> {
+fn spend(conn: &Connection, id: i64) -> rusqlite::Result<SessionSpend> {
     let (total, calls, unpriced, prompt, completion, cached): (i64, i64, i64, i64, i64, i64) = conn
         .query_row(
             "SELECT c.total + r.total, c.calls + r.calls, c.unpriced + r.unpriced,

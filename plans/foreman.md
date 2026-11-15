@@ -512,6 +512,17 @@ Each step leaves `cargo test --workspace`, fmt, clippy and `pnpm check` green, a
    - agent slots;
    - depth;
    - moving a tree to another team.
+
+   *Built in parts,* each its own commit, and step 4 among them: it needs migration 30's
+   `parent_id` and `from_session_id`, so it comes after the first part.
+   - **5a:** migration 30, budgets over trees (each cap's spend and holds are its tree's, a hold
+     counts against every budget above it, the notice names the short one, and
+     `AgentBudget::capped_by` names a budget above that leaves less), and moving a tree. Agents
+     are still made only by hand (in tests) until 5b. `AgentBudget` has no list of agents: a
+     client finds them by `Session::parent_id`. *Built:* 627 tests (563 in directord); each of 7
+     mutants fails one.
+   - **Step 4,** then **5b:** `delegate` and `overview`, with depth; **5c:** briefs, reports and
+     waking; **5d:** agent slots.
 6. **Stop, pausing and the unattended count,** with migration 31, plus restart and shutdown
    reports.
 7. **The session list stream.**

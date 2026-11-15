@@ -1,26 +1,28 @@
-//! Agents' budgets (`plans/foreman.md`). An agent's budget caps what its model calls and their
-//! reviews spend. Before each model call, the most the call can cost (`Inference::worst_case`)
-//! is checked against what is left, and held (`chat_sessions.reserved_nanos`) until its reply is
-//! stored, whose real cost then takes its place. A plain chat has no budget, and nothing is
+//! Agents' budgets (`plans/foreman.md`). An agent's budget caps what its tree spends: its own
+//! model calls and their reviews, and every agent's below it. Before each model call, the most
+//! the call can cost (`Inference::worst_case`) is checked against what is left of the chat's
+//! budget and of every budget above it, and held (`chat_sessions.reserved_nanos`) until its reply
+//! is stored, whose real cost then takes its place. A plain chat has no budget, and nothing is
 //! checked.
 //!
 //! Unknown costs count as zero, as they do in the spend: a call cut by Stop, and an attempt that
 //! failed but may still be billed. A review counts once it has run. A budget can be passed by
 //! those amounts.
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 use serde::Serialize;
 use ts_rs::TS;
 
 use crate::money::UsdNanos;
-use crate::sessions;
+use crate::sessions::{self, AgentRef};
 
-/// A budget a call is checked against, with what is already spent and held from it.
-#[derive(Clone, Copy, Debug)]
+/// A budget a call is checked against: whose it is, and what its tree has spent and holds.
+#[derive(Clone, Debug)]
 pub struct Cap {
+    pub agent: AgentRef,
     pub budget: UsdNanos,
     pub spent: UsdNanos,
-    /// Held for calls in flight, other than the one being checked.
+    /// Held for calls in flight in its tree, other than the one being checked.
     pub reserved: UsdNanos,
 }
 
@@ -37,8 +39,9 @@ impl Cap {
 }
 
 /// The budget a call didn't fit, and what it has left.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Short {
+    pub agent: AgentRef,
     pub budget: UsdNanos,
     pub left: UsdNanos,
 }
@@ -53,6 +56,7 @@ pub fn decide(chain: &[Cap], worst: UsdNanos) -> Result<(), Short> {
             + i128::from(worst.nanos());
         if total > i128::from(cap.budget.nanos()) {
             return Err(Short {
+                agent: cap.agent.clone(),
                 budget: cap.budget,
                 left: cap.left(),
             });
@@ -62,18 +66,32 @@ pub fn decide(chain: &[Cap], worst: UsdNanos) -> Result<(), Short> {
 }
 
 /// Holds `worst` for session `id`'s next model call, in place of what it held, when the call fits
-/// its budget (`decide`); `Err` with the budget it doesn't fit, and then nothing changes. A chat
-/// with no budget fits, and holds nothing. Call it in a transaction: on the one writer connection
-/// the check and the hold are then one step, so two calls can't both take the last of a budget.
+/// its budget and every budget above it (`decide`); `Err` with the first it doesn't fit, and then
+/// nothing changes. A chat with no budget fits, and holds nothing. Call it in a transaction: on
+/// the one writer connection the check and the hold are then one step, so two calls can't both
+/// take the last of a budget.
 pub fn reserve(conn: &Connection, id: i64, worst: UsdNanos) -> rusqlite::Result<Result<(), Short>> {
-    let Some(cap) = cap(conn, id)? else {
+    let chain = chain(conn, id)?;
+    if chain.is_empty() {
         return Ok(Ok(()));
-    };
-    // The call takes the place of what the chat held: a chat has one call in flight at most.
-    let chain = [Cap {
-        reserved: UsdNanos::ZERO,
-        ..cap
-    }];
+    }
+    // The call takes the place of what the chat held, in every tree the chat is in: a chat has
+    // one call in flight at most.
+    let held = sessions::money_from_nanos(conn.query_row(
+        "SELECT reserved_nanos FROM chat_sessions WHERE id = ?1",
+        [id],
+        |row| row.get(0),
+    )?)?;
+    let chain: Vec<Cap> = chain
+        .into_iter()
+        .map(|cap| Cap {
+            reserved: cap
+                .reserved
+                .checked_sub(held)
+                .expect("a tree holds at least what one of its chats holds"),
+            ..cap
+        })
+        .collect();
     if let Err(short) = decide(&chain, worst) {
         return Ok(Err(short));
     }
@@ -99,54 +117,104 @@ pub fn release(conn: &Connection, id: i64) -> rusqlite::Result<()> {
 #[ts(export)]
 pub struct AgentBudget {
     pub budget: UsdNanos,
-    /// What its model calls and their reviews have cost (`SessionSpend::total`).
+    /// What its model calls and their reviews have cost, and every agent's below it.
     pub spent: UsdNanos,
-    /// The most its call in flight can cost, held until the reply is stored.
+    /// The most the calls in flight in its tree can cost, held until their replies are stored.
     pub reserved: UsdNanos,
-    /// What its next calls may spend: the budget less what is spent and held, never below 0.
+    /// What its next calls may spend: the least that its budget, or any budget above it, has
+    /// left once what is spent and held is taken off; never below 0.
     pub left: UsdNanos,
+    /// The agent above whose budget leaves less than its own, which `left` is then; `null` when
+    /// its own leaves the least.
+    pub capped_by: Option<AgentRef>,
 }
 
 /// Session `id`'s budget; `None` for a plain chat.
 pub fn of(conn: &Connection, id: i64) -> rusqlite::Result<Option<AgentBudget>> {
-    Ok(cap(conn, id)?.map(|cap| AgentBudget {
-        budget: cap.budget,
-        spent: cap.spent,
-        reserved: cap.reserved,
-        left: cap.left(),
+    let chain = chain(conn, id)?;
+    let Some(own) = chain.first() else {
+        return Ok(None);
+    };
+    let tightest = chain
+        .iter()
+        .skip(1)
+        .filter(|cap| cap.left() < own.left())
+        .min_by_key(|cap| cap.left());
+    Ok(Some(AgentBudget {
+        budget: own.budget,
+        spent: own.spent,
+        reserved: own.reserved,
+        left: tightest.unwrap_or(own).left(),
+        capped_by: tightest.map(|cap| cap.agent.clone()),
     }))
 }
 
-/// Session `id`'s budget with what is spent and held from it; `None` for a plain chat.
-fn cap(conn: &Connection, id: i64) -> rusqlite::Result<Option<Cap>> {
-    let row: Option<(i64, i64)> = conn
-        .query_row(
-            "SELECT budget_nanos, reserved_nanos FROM chat_sessions
-             WHERE id = ?1 AND budget_nanos IS NOT NULL",
-            [id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    let Some((budget, reserved)) = row else {
-        return Ok(None);
-    };
-    Ok(Some(Cap {
-        budget: sessions::money_from_nanos(budget)?,
-        spent: sessions::spend(conn, id)?.total,
-        reserved: sessions::money_from_nanos(reserved)?,
-    }))
+/// The budgets that cap session `id`'s calls: its own, then each above it, each with what its
+/// tree has spent and holds. Empty for a plain chat, which has no budget and no agent above it.
+fn chain(conn: &Connection, id: i64) -> rusqlite::Result<Vec<Cap>> {
+    let agents: Vec<(AgentRef, i64)> = conn
+        .prepare_cached(
+            "WITH RECURSIVE up(id, depth) AS (
+                 SELECT id, 0 FROM chat_sessions WHERE id = ?1 AND budget_nanos IS NOT NULL
+                 UNION ALL
+                 SELECT s.parent_id, up.depth + 1 FROM chat_sessions s JOIN up ON s.id = up.id
+                 WHERE s.parent_id IS NOT NULL
+             )
+             SELECT s.id, s.title, s.role, s.budget_nanos
+             FROM up JOIN chat_sessions s ON s.id = up.id ORDER BY up.depth",
+        )?
+        .query_map([id], |row| {
+            Ok((sessions::agent_from_row(row)?, row.get("budget_nanos")?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    agents
+        .into_iter()
+        .map(|(agent, budget)| {
+            let (spent, reserved): (i64, i64) = conn.query_row(
+                "WITH RECURSIVE tree(id) AS (
+                     SELECT ?1
+                     UNION ALL
+                     SELECT s.id FROM chat_sessions s JOIN tree ON s.parent_id = tree.id
+                 )
+                 SELECT (SELECT COALESCE(SUM(cost_nanos), 0) FROM chat_entries
+                         WHERE session_id IN tree AND kind IN ('assistant', 'compaction'))
+                        + (SELECT COALESCE(SUM(cost_nanos), 0) FROM tool_reviews
+                           WHERE session_id IN tree),
+                        (SELECT COALESCE(SUM(reserved_nanos), 0) FROM chat_sessions
+                         WHERE id IN tree)",
+                [agent.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            Ok(Cap {
+                agent,
+                budget: sessions::money_from_nanos(budget)?,
+                spent: sessions::money_from_nanos(spent)?,
+                reserved: sessions::money_from_nanos(reserved)?,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sessions::Role;
 
     fn usd(nanos: i64) -> UsdNanos {
         UsdNanos::from_nanos(nanos).unwrap()
     }
 
+    fn agent(id: i64) -> AgentRef {
+        AgentRef {
+            id,
+            title: format!("Agent {id}"),
+            role: Role::Manager,
+        }
+    }
+
     fn cap(budget: i64, spent: i64, reserved: i64) -> Cap {
         Cap {
+            agent: agent(budget * 100 + spent * 10 + reserved),
             budget: usd(budget),
             spent: usd(spent),
             reserved: usd(reserved),
@@ -173,12 +241,12 @@ mod tests {
         };
         let mut chains: Vec<Vec<Cap>> = vec![vec![]];
         for a in &caps {
-            chains.push(vec![*a]);
+            chains.push(vec![a.clone()]);
             // Longer chains on fewer caps, which keeps the run short.
             for b in caps.iter().step_by(7) {
-                chains.push(vec![*a, *b]);
+                chains.push(vec![a.clone(), b.clone()]);
                 for c in caps.iter().step_by(11) {
-                    chains.push(vec![*a, *b, *c]);
+                    chains.push(vec![a.clone(), b.clone(), c.clone()]);
                 }
             }
         }
@@ -186,6 +254,7 @@ mod tests {
             for worst in amounts {
                 let first_short = chain.iter().find(|cap| !fits(cap, worst));
                 let expected = first_short.map(|cap| Short {
+                    agent: cap.agent.clone(),
                     budget: cap.budget,
                     left: usd(
                         (cap.budget.nanos() - cap.spent.nanos() - cap.reserved.nanos()).max(0),
@@ -207,6 +276,7 @@ mod tests {
         assert_eq!(
             decide(&chain, usd(6)),
             Err(Short {
+                agent: chain[0].agent.clone(),
                 budget: usd(10),
                 left: usd(5),
             })
@@ -217,47 +287,102 @@ mod tests {
         assert_eq!(
             decide(&passed, usd(0)),
             Err(Short {
+                agent: passed[0].agent.clone(),
                 budget: usd(10),
                 left: usd(0),
             })
         );
     }
 
-    /// A chat's next hold takes the place of its last, which a call that failed or was refused as
-    /// too long leaves while the turn goes on.
+    /// A worker (budget 8) hired by a foreman (budget 10): each holds its call against its own
+    /// budget and every budget above it, a chat's next hold takes the place of its last (which a
+    /// call refused as too long leaves while the turn goes on), and a tree's spend counts in the
+    /// budget of every agent above it.
     #[tokio::test]
-    async fn a_chats_next_hold_takes_the_place_of_its_last() {
+    async fn a_hold_counts_against_every_budget_above_and_takes_the_place_of_the_last() {
         let db = crate::db::Db::open_in_memory().unwrap();
-        let (held, refused) = db
+        let read = db
             .call(|conn| {
+                conn.execute_batch(
+                    "INSERT INTO chat_sessions (id, title, model, role, budget_nanos)
+                         VALUES (1, 'Foreman', 'm', 'foreman', 10);
+                     INSERT INTO chat_sessions (id, title, model, role, budget_nanos, parent_id)
+                         VALUES (2, 'Worker', 'm', 'worker', 8, 1);",
+                )?;
+                reserve(conn, 2, usd(6))?.unwrap();
+                reserve(conn, 2, usd(7))?.unwrap();
+                let held = (of(conn, 2)?.unwrap(), of(conn, 1)?.unwrap());
+                // What it held doesn't count against the call that replaces it.
+                let past_its_own = reserve(conn, 2, usd(9))?;
                 conn.execute(
-                    "INSERT INTO chat_sessions (title, model, role, budget_nanos)
-                     VALUES ('test', 'm', 'foreman', 10)",
+                    "INSERT INTO chat_entries
+                         (session_id, kind, model, provider, tool_calls, cost_nanos)
+                     VALUES (1, 'assistant', 'm', 'openrouter', '[]', 5)",
                     [],
                 )?;
-                let id = conn.last_insert_rowid();
-                reserve(conn, id, usd(6))?.unwrap();
-                reserve(conn, id, usd(7))?.unwrap();
-                let held = of(conn, id)?.unwrap();
-                Ok((held, reserve(conn, id, usd(11))?))
+                let capped = of(conn, 2)?.unwrap();
+                let past_the_foremans = reserve(conn, 2, usd(6))?;
+                Ok((held, past_its_own, capped, past_the_foremans))
             })
             .await
             .unwrap();
+        let (held, past_its_own, capped, past_the_foremans) = read;
+        let (worker, foreman) = (
+            AgentRef {
+                id: 2,
+                title: "Worker".into(),
+                role: Role::Worker,
+            },
+            AgentRef {
+                id: 1,
+                title: "Foreman".into(),
+                role: Role::Foreman,
+            },
+        );
         assert_eq!(
             held,
+            (
+                AgentBudget {
+                    budget: usd(8),
+                    spent: usd(0),
+                    reserved: usd(7),
+                    left: usd(1),
+                    capped_by: None,
+                },
+                AgentBudget {
+                    budget: usd(10),
+                    spent: usd(0),
+                    reserved: usd(7),
+                    left: usd(3),
+                    capped_by: None,
+                }
+            )
+        );
+        assert_eq!(
+            past_its_own,
+            Err(Short {
+                agent: worker,
+                budget: usd(8),
+                left: usd(8),
+            })
+        );
+        // The foreman spent 5 of its 10, and the worker holds 7 of it.
+        assert_eq!(
+            capped,
             AgentBudget {
-                budget: usd(10),
+                budget: usd(8),
                 spent: usd(0),
                 reserved: usd(7),
-                left: usd(3),
+                left: usd(0),
+                capped_by: Some(foreman.clone()),
             }
         );
-        // What it held doesn't count against the call that replaces it.
         assert_eq!(
-            refused,
+            past_the_foremans,
             Err(Short {
+                agent: foreman,
                 budget: usd(10),
-                left: usd(10),
+                left: usd(5),
             })
         );
     }

@@ -648,6 +648,30 @@ const MIGRATIONS: &[&str] = &[
         CHECK (reserved_nanos >= 0);
     CREATE UNIQUE INDEX chat_sessions_one_foreman ON chat_sessions (user_id)
         WHERE role = 'foreman';",
+    // 30: agents' trees (`plans/foreman.md`). A manager or a worker names the agent that hired it,
+    // in the same account; a foreman and a plain chat name none. A brief or a report is a user
+    // entry, or a queued message, naming the agent that wrote it; the user's own name none.
+    "ALTER TABLE chat_sessions ADD COLUMN parent_id INTEGER
+        REFERENCES chat_sessions(id) ON DELETE CASCADE
+        CHECK ((parent_id IS NULL) = (role IS NULL OR role = 'foreman'));
+    ALTER TABLE chat_entries ADD COLUMN from_session_id INTEGER
+        REFERENCES chat_sessions(id) ON DELETE SET NULL;
+    ALTER TABLE chat_queue ADD COLUMN from_session_id INTEGER
+        REFERENCES chat_sessions(id) ON DELETE SET NULL;
+    CREATE INDEX chat_sessions_by_parent ON chat_sessions (parent_id);
+    CREATE TRIGGER chat_sessions_hired_in_the_account BEFORE INSERT ON chat_sessions
+        WHEN NEW.parent_id IS NOT NULL
+         AND NEW.user_id IS NOT (SELECT user_id FROM chat_sessions WHERE id = NEW.parent_id)
+    BEGIN
+        SELECT RAISE(ABORT, 'an agent is in the account of the agent that hired it');
+    END;
+    CREATE TRIGGER chat_sessions_stay_in_the_account BEFORE UPDATE OF parent_id, user_id
+        ON chat_sessions
+        WHEN NEW.parent_id IS NOT NULL
+         AND NEW.user_id IS NOT (SELECT user_id FROM chat_sessions WHERE id = NEW.parent_id)
+    BEGIN
+        SELECT RAISE(ABORT, 'an agent is in the account of the agent that hired it');
+    END;",
 ];
 
 /// The schema version this build writes: the number of migrations.
@@ -1653,12 +1677,105 @@ mod tests {
         // A second foreman for the same account, but another account may have its own.
         assert!(insert(1, "'foreman'", "2").is_err());
         insert(2, "'foreman'", "2").unwrap();
-        insert(1, "'manager'", "1").unwrap();
-        insert(1, "'worker'", "1").unwrap();
+        // Managers and workers, hired by the foreman (migration 30).
+        for role in ["manager", "worker"] {
+            conn.execute(
+                &format!(
+                    "INSERT INTO chat_sessions
+                         (user_id, team_id, title, model, role, budget_nanos, parent_id)
+                     SELECT 1, 1, 'New', 'a/b', '{role}', 1, id FROM chat_sessions
+                     WHERE user_id = 1 AND role = 'foreman'"
+                ),
+                [],
+            )
+            .unwrap();
+        }
         assert!(
             conn.execute("UPDATE chat_sessions SET reserved_nanos = -1", [])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn migration_30_ties_each_hired_agent_to_its_parent_in_its_account_and_marks_senders() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("director.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        for sql in &MIGRATIONS[..29] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 29).unwrap();
+        conn.execute_batch(
+            "INSERT INTO users (id, email, name, password_hash) VALUES (1, 'a@x', 'A', 'x');
+             INSERT INTO users (id, email, name, password_hash) VALUES (2, 'b@x', 'B', 'x');
+             INSERT INTO orgs (id, name, personal_of, operator) VALUES (1, 'Personal', 1, 1);
+             INSERT INTO orgs (id, name, personal_of) VALUES (2, 'Personal', 2);
+             INSERT INTO teams (id, org_id, name) VALUES (1, 1, 'Personal'), (2, 2, 'Personal');
+             INSERT INTO chat_sessions (id, user_id, team_id, title, model) VALUES (1, 1, 1, 'Old', 'a/b');
+             INSERT INTO chat_sessions (id, user_id, team_id, title, model, role, budget_nanos)
+                 VALUES (2, 1, 1, 'Foreman', 'a/b', 'foreman', 10);
+             INSERT INTO chat_entries (session_id, kind, text) VALUES (1, 'user', 'hi');
+             INSERT INTO chat_queue (session_id, text) VALUES (1, 'later');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let db = Db::open(&path).unwrap();
+
+        assert_eq!(
+            query::<Option<i64>>(
+                &db,
+                "SELECT parent_id FROM chat_sessions UNION ALL
+                 SELECT from_session_id FROM chat_entries UNION ALL
+                 SELECT from_session_id FROM chat_queue"
+            ),
+            [None, None, None, None]
+        );
+        let conn = db.0.lock().unwrap();
+        let hire = |id: i64, user: i64, role: &str, parent: &str| {
+            conn.execute(
+                &format!(
+                    "INSERT INTO chat_sessions
+                         (id, user_id, team_id, title, model, role, budget_nanos, parent_id)
+                     VALUES ({id}, {user}, {user}, 'Hired', 'a/b', '{role}', 5, {parent})"
+                ),
+                [],
+            )
+        };
+        // A manager or worker has a parent; a foreman and a plain chat don't.
+        assert!(hire(3, 1, "worker", "NULL").is_err());
+        assert!(hire(3, 1, "foreman", "2").is_err());
+        assert!(
+            conn.execute("UPDATE chat_sessions SET parent_id = 2 WHERE id = 1", [])
+                .is_err()
+        );
+        // In its parent's account, and only one that exists.
+        assert!(hire(3, 2, "worker", "2").is_err());
+        assert!(hire(3, 1, "worker", "99").is_err());
+        hire(3, 1, "manager", "2").unwrap();
+        hire(4, 1, "worker", "3").unwrap();
+        assert!(
+            conn.execute("UPDATE chat_sessions SET user_id = 2 WHERE id = 4", [])
+                .is_err()
+        );
+        conn.execute(
+            "INSERT INTO chat_entries (session_id, kind, text, from_session_id)
+             VALUES (4, 'user', 'a brief', 3)",
+            [],
+        )
+        .unwrap();
+        // A sender that goes leaves its messages; a parent that goes takes its tree.
+        conn.execute("DELETE FROM chat_sessions WHERE id = 2", [])
+            .unwrap();
+        let left: Vec<i64> = conn
+            .prepare("SELECT id FROM chat_sessions ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(left, [1]);
     }
 
     /// A database as version 19 left it, with `inserts` run against it.
