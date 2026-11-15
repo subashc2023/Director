@@ -125,6 +125,17 @@ pub fn estimate(model: &PricedModel, completion: &Completion) -> Option<UsdNanos
     UsdNanos::from_nanos(i64::try_from(nanos).ok()?).ok()
 }
 
+/// `model`'s prompt and completion prices per million tokens, for prompts below its first tier
+/// (`worst_case` adds the tiers and cache writes). `None` when either is variable.
+pub fn list_prices(model: &PricedModel) -> Option<(UsdNanos, UsdNanos)> {
+    let fixed = |price: Price| match price {
+        Price::PerMillionTokens { usd_nanos } => Some(usd_nanos),
+        Price::Variable => None,
+    };
+    let prices = &model.summary.prices;
+    Some((fixed(prices.prompt)?, fixed(prices.completion)?))
+}
+
 /// The most a call to `model` can cost when its prompt is about `prompt_tokens` and its reply at
 /// most `output_tokens`, at the tier that prompt size falls in: the prompt at the higher of the
 /// prompt and cache write prices (a call may write all of it to the cache), and the reply at the

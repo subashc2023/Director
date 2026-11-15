@@ -40,6 +40,9 @@ pub enum ChatEntry {
     User {
         id: i64,
         text: String,
+        /// The agent that wrote it, a brief or a report, whose text begins by naming it; `null`
+        /// for the user's own message.
+        from: Option<i64>,
         /// UTC, RFC 3339 with milliseconds, like every timestamp in the API.
         created_at: String,
         /// The ids of this message's versions (it, its edits and its retries: the user entries
@@ -139,7 +142,7 @@ impl ChatEntry {
 const ENTRY_COLUMNS: &str = concat!(
     "id, kind, text, thinking, tool_calls, tool_call_id, tool_name, \
     is_error, duration_ms, model, cost_nanos, prompt_tokens, completion_tokens, created_at, \
-    context_json, first_kept_id, tokens_before, \
+    context_json, first_kept_id, tokens_before, from_session_id, \
     CASE WHEN kind = 'user' THEN (
         SELECT json_group_array(v.id ORDER BY v.id) FROM chat_entries v
         WHERE v.session_id = chat_entries.session_id AND v.kind = 'user'
@@ -171,6 +174,7 @@ fn entry_from_row(row: &Row) -> rusqlite::Result<ChatEntry> {
             Ok(ChatEntry::User {
                 id,
                 text: row.get("text")?,
+                from: row.get("from_session_id")?,
                 created_at,
                 versions: serde_json::from_str(&versions)
                     .map_err(|err| corrupt("versions", err))?,
@@ -273,14 +277,35 @@ pub fn insert_user(
     text: &str,
     version_of: Option<i64>,
 ) -> rusqlite::Result<ChatEntry> {
+    insert_message(conn, session, text, version_of, None)
+}
+
+/// Stores a message an agent wrote (`from`), a brief or a report, at the end of the transcript,
+/// as `insert_user` stores the user's.
+pub fn insert_from(
+    conn: &Connection,
+    session: i64,
+    text: &str,
+    from: i64,
+) -> rusqlite::Result<ChatEntry> {
+    insert_message(conn, session, text, None, Some(from))
+}
+
+fn insert_message(
+    conn: &Connection,
+    session: i64,
+    text: &str,
+    version_of: Option<i64>,
+    from: Option<i64>,
+) -> rusqlite::Result<ChatEntry> {
     conn.execute(
         &format!(
-            "INSERT INTO chat_entries (session_id, kind, text, parent_id)
-             VALUES (?1, 'user', ?2, CASE WHEN ?3 IS NULL THEN {HEAD}
+            "INSERT INTO chat_entries (session_id, kind, text, from_session_id, parent_id)
+             VALUES (?1, 'user', ?2, ?4, CASE WHEN ?3 IS NULL THEN {HEAD}
                                           ELSE (SELECT parent_id FROM chat_entries WHERE id = ?3)
                                      END)"
         ),
-        params![session, text, version_of],
+        params![session, text, version_of, from],
     )?;
     conn.query_row(
         &format!("SELECT {ENTRY_COLUMNS} FROM chat_entries WHERE id = ?1"),
@@ -734,19 +759,35 @@ pub fn queue(
     Ok(id.map(|id| QueuedMessage {
         id,
         text: text.to_owned(),
+        from: None,
     }))
+}
+
+/// Queues `text`, written by agent `from` (a brief or a report), for the session, whatever runs
+/// there: a running turn takes it at its next step, and otherwise the wake that follows starts a
+/// turn on it (`Chat::wake`). Unlike the user's, an agent's message waits for no one to send
+/// another.
+pub fn queue_from(conn: &Connection, session: i64, from: i64, text: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO chat_queue (session_id, text, from_session_id) VALUES (?1, ?2, ?3)",
+        params![session, text, from],
+    )?;
+    Ok(())
 }
 
 /// What is queued for the session, oldest first.
 pub fn queued(conn: &Connection, session: i64) -> rusqlite::Result<Vec<QueuedMessage>> {
-    conn.prepare_cached("SELECT id, text FROM chat_queue WHERE session_id = ?1 ORDER BY id")?
-        .query_map([session], |row| {
-            Ok(QueuedMessage {
-                id: row.get(0)?,
-                text: row.get(1)?,
-            })
-        })?
-        .collect()
+    conn.prepare_cached(
+        "SELECT id, text, from_session_id FROM chat_queue WHERE session_id = ?1 ORDER BY id",
+    )?
+    .query_map([session], |row| {
+        Ok(QueuedMessage {
+            id: row.get(0)?,
+            text: row.get(1)?,
+            from: row.get(2)?,
+        })
+    })?
+    .collect()
 }
 
 /// Takes queued message `id` back; false when it isn't queued (a turn stored it, or it never
@@ -765,7 +806,7 @@ pub fn unqueue(conn: &Connection, session: i64, id: i64) -> rusqlite::Result<boo
 pub fn deliver_queued(conn: &Connection, session: i64) -> rusqlite::Result<usize> {
     let queued = queued(conn, session)?;
     for message in &queued {
-        insert_user(conn, session, &message.text, None)?;
+        insert_message(conn, session, &message.text, None, message.from)?;
     }
     if let Some(newest) = queued.last() {
         conn.execute(

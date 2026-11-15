@@ -8,4 +8,8 @@ export type ToolsetInfo = { id: string, label: string, tools: Array<ToolInfo>,
 /**
  * Offered only while the session holds a folder.
  */
-needs_folder: boolean, };
+needs_folder: boolean, 
+/**
+ * Offered only to a foreman or a manager, the agents that hire.
+ */
+hirers_only: boolean, };

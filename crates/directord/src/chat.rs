@@ -40,12 +40,13 @@ use director_machine::Outcome;
 use director_machine::protocol::{Answer, Op};
 use futures_util::{FutureExt, StreamExt, stream};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use ts_rs::TS;
 
+use crate::agents;
 use crate::auth::UserId;
 use crate::budget;
 use crate::chat_completions::{
@@ -61,14 +62,15 @@ use crate::inference::{Ended, Inference, Route};
 use crate::machines::{self, Machines, OnMachine};
 use crate::money::UsdNanos;
 use crate::openrouter::OpenRouter;
+use crate::pins;
 use crate::providers::{self, Base, NotReady, ProviderDef};
 use crate::sentinel::{self, DENIALS_IN_A_ROW, Sentinel, Stage, Verdict};
 use crate::sessions::{
-    self, NewSession, NewSessionReply, QueuedMessage, Role, Session, SessionContext,
+    self, AgentRef, NewSession, NewSessionReply, QueuedMessage, Role, Session, SessionContext,
     SessionDefaults, SessionState, SessionUpdate,
 };
 use crate::teams::{self, Team};
-use crate::tools::{self, Policy, Tool, ToolSettings, ToolsetInfo};
+use crate::tools::{self, Delegation, Hire, NewAgent, Policy, Tool, ToolSettings, ToolsetInfo};
 
 /// How far one turn may go before it stops and says so, and how long it waits to retry a failed
 /// model call. A new message starts a new turn with fresh limits, as does a resumed one.
@@ -220,11 +222,12 @@ pub struct LiveUpdate {
     pub waiting: bool,
 }
 
-/// The chat's context as its settings give it: its role, where its tools run, its folders, and
-/// the tools it is offered. The date is filled in when it is stored
+/// The chat's context as its settings give it: its role and the agent that hired it, where its
+/// tools run, its folders, and the tools it is offered. The date is filled in when it is stored
 /// (`chat_store::refresh_context`).
 fn chat_context(
     role: Option<Role>,
+    hired_by: Option<i64>,
     machine: Option<&OnMachine>,
     folders: &[String],
     offered: Vec<ToolSpec>,
@@ -239,6 +242,7 @@ fn chat_context(
     ChatContext {
         snapshot: ContextSnapshot {
             role,
+            hired_by,
             computer,
             os,
             folders: folders.to_vec(),
@@ -259,6 +263,7 @@ fn fallback_prompt(
 ) -> rusqlite::Result<String> {
     let mut context = chat_context(
         settings.role,
+        settings.parent,
         settings.machine.as_ref(),
         &settings.folders,
         offered_tools(settings),
@@ -273,6 +278,7 @@ fn offered_tools(settings: &sessions::Settings) -> Vec<ToolSpec> {
     tools::offered_specs(
         &settings.tools.hidden_toolsets,
         !settings.folders.is_empty(),
+        agents::hires(settings.role),
     )
 }
 
@@ -526,26 +532,30 @@ pub enum SendReply {
 
 #[derive(Default)]
 struct Turns {
-    /// Sessions with a turn starting or running. Finished turns are dropped on the next start.
+    /// Sessions with a turn starting or running. A turn takes itself out as it ends; one whose
+    /// task panicked is dropped on the next start.
     sessions: HashMap<i64, TurnState>,
 }
 
+/// `again` on either: an agent queued a message for the session meanwhile (`Chat::wake`), which
+/// the turn may have passed its last chance to take; when it ends, it wakes the session again.
 enum TurnState {
     /// A start is storing its user message. Held so a second start can't slip in.
-    Starting,
+    Starting { again: bool },
     Running {
         task: JoinHandle<()>,
         /// Set to true to stop the turn; the turn holds the receiver.
         stop: watch::Sender<bool>,
         /// The turn's call in flight; the turn holds the sender.
         live: watch::Receiver<Live>,
+        again: bool,
     },
 }
 
 impl TurnState {
     fn is_busy(&self) -> bool {
         match self {
-            TurnState::Starting => true,
+            TurnState::Starting { .. } => true,
             TurnState::Running { task, .. } => !task.is_finished(),
         }
     }
@@ -599,7 +609,19 @@ impl From<rusqlite::Error> for SessionError {
 
 impl IntoResponse for SessionError {
     fn into_response(self) -> Response {
-        let (status, message) = match self {
+        match self.status_and_message() {
+            Ok((status, message)) => {
+                (status, Json(ApiErrorBody { error: message })).into_response()
+            }
+            Err(err) => ApiError::from(err).into_response(),
+        }
+    }
+}
+
+impl SessionError {
+    /// What a client is told, with its status; a database error is the server's (`ApiError`).
+    fn status_and_message(self) -> rusqlite::Result<(StatusCode, String)> {
+        Ok(match self {
             SessionError::NotFound => (StatusCode::NOT_FOUND, "no such session".to_owned()),
             SessionError::Blank => (StatusCode::BAD_REQUEST, "text must not be blank".to_owned()),
             SessionError::TooLong => (
@@ -630,10 +652,15 @@ impl IntoResponse for SessionError {
                 format!("you have a foreman already: chat {id}"),
             ),
             SessionError::Machine(message) => (StatusCode::SERVICE_UNAVAILABLE, message),
-            SessionError::Db(err) => return ApiError::from(err).into_response(),
-        };
-        (status, Json(ApiErrorBody { error: message })).into_response()
+            SessionError::Db(err) => return Err(err),
+        })
     }
+}
+
+/// What a check that refused an agent's tool call tells the model: what a client would be told.
+/// A database error isn't the model's to read: the turn stops on it.
+fn told(err: SessionError) -> rusqlite::Result<String> {
+    err.status_and_message().map(|(_, message)| message)
 }
 
 /// `version_of` or `entry_id` names no user message of the session.
@@ -812,13 +839,13 @@ impl Chat {
     /// this computer's disk (`Settings::this_computer`).
     async fn read_context(
         &self,
-        role: Option<Role>,
+        (role, hired_by): (Option<Role>, Option<i64>),
         machine: Option<&OnMachine>,
         folders: &[String],
         offered: Vec<ToolSpec>,
         this_computer: bool,
     ) -> (ChatContext, Option<String>) {
-        let mut context = chat_context(role, machine, folders, offered);
+        let mut context = chat_context(role, hired_by, machine, folders, offered);
         if folders.is_empty() {
             return (context, None);
         }
@@ -864,17 +891,14 @@ impl Chat {
     }
 
     /// `read_context` for session `id` as its settings are now.
-    async fn session_context(
-        &self,
-        id: i64,
-    ) -> Result<(ChatContext, Option<String>), SessionError> {
+    async fn session_context(&self, id: i64) -> rusqlite::Result<(ChatContext, Option<String>)> {
         let settings = self
             .db
             .call(move |conn| sessions::settings(conn, id))
             .await?;
         Ok(self
             .read_context(
-                settings.role,
+                (settings.role, settings.parent),
                 settings.machine.as_ref(),
                 &settings.folders,
                 offered_tools(&settings),
@@ -1018,10 +1042,14 @@ impl Chat {
             Some(raw) => self.check_folders(user, machine.as_ref(), raw).await?,
             None => Vec::new(),
         };
-        let offered = tools::offered_specs(&tools.hidden_toolsets, !folders.is_empty());
+        let offered = tools::offered_specs(
+            &tools.hidden_toolsets,
+            !folders.is_empty(),
+            agents::hires(role),
+        );
         // Folders on this computer passed its check above, so the account may use it.
         let (context, unread) = self
-            .read_context(role, machine.as_ref(), &folders, offered, true)
+            .read_context((role, None), machine.as_ref(), &folders, offered, true)
             .await;
         let machine_id = machine.map(|machine| machine.id);
 
@@ -1641,7 +1669,7 @@ impl Chat {
     /// from its newest entry, and returns the session as it now is. Refused while a turn runs or a
     /// tool call waits for a decision: either belongs to the branch on screen.
     pub async fn show_branch(
-        &self,
+        self: &Arc<Self>,
         user: UserId,
         id: i64,
         entry: i64,
@@ -1758,31 +1786,586 @@ impl Chat {
     /// Claims session `id` for a turn that is about to start, or for a quick change to which
     /// branch is on screen: no other turn starts in it until the claim is dropped, or `launch`
     /// takes it over. A turn waits for its slots later, in its own task (`Slots`).
-    fn reserve(&self, id: i64) -> Result<Reservation<'_>, SessionError> {
+    fn reserve(self: &Arc<Self>, id: i64) -> Result<Reservation, SessionError> {
+        self.reserve_or_mark(id, false).ok_or(SessionError::Busy)
+    }
+
+    /// `reserve`; or, while a turn is starting or running in session `id` and `mark` is set,
+    /// marks it to wake the session again when it ends (`TurnState`), in the same lock hold, so
+    /// no wake is lost between a turn's last look at the queue and its end.
+    fn reserve_or_mark(self: &Arc<Self>, id: i64, mark: bool) -> Option<Reservation> {
         let mut turns = self.lock();
         turns.sessions.retain(|_, turn| turn.is_busy());
-        if turns.is_busy(id) {
-            return Err(SessionError::Busy);
+        match turns.sessions.get_mut(&id) {
+            Some(TurnState::Starting { again } | TurnState::Running { again, .. }) => {
+                *again |= mark;
+                None
+            }
+            None => {
+                turns
+                    .sessions
+                    .insert(id, TurnState::Starting { again: false });
+                Some(Reservation {
+                    chat: Arc::clone(self),
+                    held: Some(id),
+                })
+            }
         }
-        turns.sessions.insert(id, TurnState::Starting);
-        Ok(Reservation {
-            chat: self,
-            held: Some(id),
-        })
     }
 
     /// Spawns the turn in the session `reservation` holds a slot for, beginning with `start`. A
     /// call the user has just allowed (`Start::Approved`) runs without asking again.
-    fn launch(self: &Arc<Self>, mut reservation: Reservation<'_>, id: i64, start: Start) {
+    fn launch(self: &Arc<Self>, mut reservation: Reservation, id: i64, start: Start) {
         // Spawning and recording the task happen under one lock hold, with no await between.
         let mut turns = self.lock();
+        let again = matches!(
+            turns.sessions.get(&id),
+            Some(TurnState::Starting { again: true })
+        );
         let (stop, stopped) = watch::channel(false);
         let (sender, live) = watch::channel(Live::default());
         let task = tokio::spawn(run_turn(Arc::clone(self), id, stopped, sender, start));
-        turns
-            .sessions
-            .insert(id, TurnState::Running { task, stop, live });
+        let running = TurnState::Running {
+            task,
+            stop,
+            live,
+            again,
+        };
+        turns.sessions.insert(id, running);
         reservation.held = None;
+    }
+
+    /// Starts a turn in session `id` on what agents queued for it (`chat_store::queue_from`), or,
+    /// while a turn starts or runs there, marks it to wake the session again when it ends. Starts
+    /// nothing while the session waits for the user's decision on a tool call, which resumes a
+    /// turn that takes the queue, or when nothing is queued: a wake the running turn already
+    /// answered costs no model call.
+    pub(crate) async fn wake(self: &Arc<Self>, id: i64) -> rusqlite::Result<()> {
+        let Some(reservation) = self.reserve_or_mark(id, true) else {
+            return Ok(());
+        };
+        let due = self
+            .db
+            .call(move |conn| {
+                let awaiting: Option<String> = conn.query_row(
+                    "SELECT awaiting_call_id FROM chat_sessions WHERE id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )?;
+                Ok(awaiting.is_none() && !chat_store::queued(conn, id)?.is_empty())
+            })
+            .await?;
+        if !due {
+            return Ok(());
+        }
+        let (context, unread) = self.session_context(id).await?;
+        self.db
+            .call(move |conn| {
+                let tx = conn.transaction()?;
+                chat_store::repair(&tx, id)?;
+                chat_store::deliver_queued(&tx, id)?;
+                chat_store::refresh_context(&tx, id, context, unread)?;
+                chat_store::begin_turn(&tx, id, TurnKind::Messages)?;
+                tx.commit()
+            })
+            .await?;
+        self.launch(reservation, id, Start::Message);
+        Ok(())
+    }
+
+    /// When session `id` is a hired agent whose own agents have all stopped working: queues the
+    /// report of its turn that just ended for the agent that hired it (`agents::report`), and
+    /// returns that agent, to wake. While one of its agents works, it doesn't report: that
+    /// agent's report wakes it, and it reports when that turn ends.
+    async fn report(&self, id: i64) -> rusqlite::Result<Option<i64>> {
+        let found = self
+            .db
+            .call(move |conn| match agents::agent(conn, id)? {
+                Some((agent, Some(parent))) => {
+                    Ok(Some((agent, parent, agents::hired_by(conn, id)?)))
+                }
+                _ => Ok(None),
+            })
+            .await?;
+        let Some((agent, parent, hired)) = found else {
+            return Ok(None);
+        };
+        {
+            let turns = self.lock();
+            if hired.iter().any(|child| turns.is_busy(child.id)) {
+                return Ok(None);
+            }
+        }
+        let queued = self
+            .db
+            .call(move |conn| {
+                let Some(text) = agents::report(conn, &agent)? else {
+                    return Ok(false);
+                };
+                chat_store::queue_from(conn, parent, agent.id, &text)?;
+                Ok(true)
+            })
+            .await?;
+        Ok(queued.then_some(parent))
+    }
+
+    /// Runs `call`, a `delegate` of agent `session` (whose `settings` these are): hires a new
+    /// agent (`hire`) or briefs one the session hired (`brief`). Each stores the call's result
+    /// with its effect in one transaction, so after a crash the call either took effect or never
+    /// ran. What it names that can't be is an error result the model can read, and changes
+    /// nothing.
+    async fn delegate(
+        self: &Arc<Self>,
+        session: i64,
+        settings: &sessions::Settings,
+        call: &ToolCall,
+        delegation: Delegation,
+    ) -> rusqlite::Result<()> {
+        let done = match delegation.to {
+            Hire::New(new) => {
+                self.hire(session, settings, call, &delegation.brief, new)
+                    .await?
+            }
+            Hire::Agent { id, budget } => {
+                let brief = (id, budget, delegation.brief.as_str());
+                self.brief(session, settings, call, brief).await?
+            }
+        };
+        if let Err(why) = done {
+            store_result(&self.db, session, call, Outcome::error(why), None).await?;
+        }
+        Ok(())
+    }
+
+    /// Hires `new` for agent `parent`: a chat in its account and team, with its tool settings,
+    /// and its machine, folders and model unless `new` names others; the brief, naming `parent`,
+    /// is its first message, and its turn starts once the hire and the call's result are stored.
+    async fn hire(
+        self: &Arc<Self>,
+        parent: i64,
+        settings: &sessions::Settings,
+        call: &ToolCall,
+        brief: &str,
+        new: NewAgent,
+    ) -> rusqlite::Result<Result<(), String>> {
+        let started = Instant::now();
+        let (Some(user), Some(team), Some(own)) = (settings.user, settings.team, settings.budget)
+        else {
+            return Ok(Err(format!("not run: {NOT_IN_TEAM}")));
+        };
+        if new.budget > own {
+            return Ok(Err(format!(
+                "budget_usd is more than your own budget of ${own}"
+            )));
+        }
+        let (hirer, depth) = self
+            .db
+            .call(move |conn| {
+                Ok((
+                    agents::agent(conn, parent)?,
+                    agents::depth(conn, parent)? + 1,
+                ))
+            })
+            .await?;
+        let Some((hirer, _)) = hirer else {
+            return Ok(Err("only an agent hires".into()));
+        };
+        if let Err(why) = agents::check_depth(depth, new.role) {
+            return Ok(Err(why));
+        }
+        let machine = match new.machine {
+            None => settings.machine.clone(),
+            Some(name) if name == agents::THIS_COMPUTER => None,
+            Some(name) => match self.machine_named(user, &name).await? {
+                Some(machine) => Some(machine),
+                None => {
+                    return Ok(Err(format!(
+                        "no machine named {name:?}; overview lists them"
+                    )));
+                }
+            },
+        };
+        let same_machine =
+            machine.as_ref().map(|m| m.id) == settings.machine.as_ref().map(|m| m.id);
+        let folders = match new.folders {
+            Some(raw) => match self.check_folders(user, machine.as_ref(), raw).await {
+                Ok(folders) => folders,
+                Err(err) => return told(err).map(Err),
+            },
+            None if same_machine => settings.folders.clone(),
+            None => Vec::new(),
+        };
+        let (provider, model, model_machine) = match new.model {
+            None => (
+                settings.provider.clone(),
+                settings.model.clone(),
+                settings.model_machine.clone(),
+            ),
+            Some(choice) => {
+                let provider = match providers::check_provider(&choice.provider)
+                    .and_then(|p| providers::check_model(p, &choice.model).map(|()| p))
+                {
+                    Ok(provider) => provider,
+                    Err(why) => return Ok(Err(why)),
+                };
+                let on = match (provider.base, choice.on) {
+                    (Base::Machine, Some(name)) => match self.machine_named(user, &name).await? {
+                        Some(machine) => Some(machine),
+                        None => {
+                            return Ok(Err(format!(
+                                "no machine named {name:?}; overview lists them"
+                            )));
+                        }
+                    },
+                    (Base::Machine, None) => {
+                        return Ok(Err(
+                            "a machine's model needs on: its machine, as overview lists it".into(),
+                        ));
+                    }
+                    (_, Some(_)) => {
+                        return Ok(Err(format!(
+                            "on is for a machine's model, not {}'s",
+                            provider.label
+                        )));
+                    }
+                    (_, None) => None,
+                };
+                (provider.id.to_owned(), choice.model, on)
+            }
+        };
+        let Some(provider_def) = providers::find(&provider) else {
+            return Ok(Err(format!("provider {provider} is no longer available")));
+        };
+        let route = Route {
+            team,
+            provider: provider_def,
+            machine: model_machine.clone(),
+        };
+        if let Err(why) = self.inference.ready(&route) {
+            return Ok(Err(why.to_string()));
+        }
+        let same_model = provider == settings.provider
+            && model == settings.model
+            && model_machine.as_ref().map(|m| m.id)
+                == settings.model_machine.as_ref().map(|m| m.id);
+        // Its thinking level and reply limit are the hirer's, when it's on the hirer's model.
+        let options = if same_model {
+            settings.options
+        } else {
+            CallOptions::default()
+        };
+        let role = new.role;
+        let offered = tools::offered_specs(
+            &settings.tools.hidden_toolsets,
+            !folders.is_empty(),
+            agents::hires(Some(role)),
+        );
+        let (context, unread) = self
+            .read_context(
+                (Some(role), Some(parent)),
+                machine.as_ref(),
+                &folders,
+                offered,
+                settings.this_computer,
+            )
+            .await;
+        let place = format!(
+            "on {}{}, with {} {}{}",
+            machine.as_ref().map_or(agents::THIS_COMPUTER, |m| &m.name),
+            match folders.is_empty() {
+                true => " with no folders".to_owned(),
+                false => format!(" in {}", folders.join(", ")),
+            },
+            provider,
+            model,
+            model_machine
+                .as_ref()
+                .map(|m| format!(" on {}", m.name))
+                .unwrap_or_default(),
+        );
+        let title = sessions::title_from(new.title.as_deref().unwrap_or(brief));
+        let text = format!("Brief from {hirer}:\n\n{brief}");
+        let tools = settings.tools.clone();
+        let budget = new.budget;
+        let machine_id = machine.as_ref().map(|m| m.id);
+        let model_machine_id = model_machine.as_ref().map(|m| m.id);
+        let call = call.clone();
+        let child = self
+            .db
+            .call(move |conn| {
+                let tx = conn.transaction()?;
+                let owner = sessions::Owner { user, team };
+                let created =
+                    sessions::create(&tx, owner, &title, &model, &tools, &provider, options)?;
+                let mut child = sessions::make_hired(&tx, created.id, role, budget, parent)?;
+                if !folders.is_empty() || machine_id.is_some() || model_machine_id.is_some() {
+                    let changes = sessions::Changes {
+                        folders: (!folders.is_empty() || machine_id.is_some()).then_some(
+                            sessions::Folders {
+                                machine_id,
+                                paths: &folders,
+                            },
+                        ),
+                        model_machine_id: model_machine_id.map(Some),
+                        ..Default::default()
+                    };
+                    child = sessions::update(&tx, user, child.id, &changes)?
+                        .expect("the session was created in this transaction");
+                }
+                chat_store::insert_from(&tx, child.id, &text, parent)?;
+                chat_store::refresh_context(&tx, child.id, context, unread)?;
+                chat_store::begin_turn(&tx, child.id, TurnKind::Messages)?;
+                let agent = AgentRef {
+                    id: child.id,
+                    title: child.title,
+                    role,
+                };
+                let result = format!(
+                    "Hired {agent} {place}, and a budget of ${budget}. Its report comes back to \
+                     you as a message when its turn ends."
+                );
+                let outcome = Outcome::ok(result);
+                chat_store::insert_tool_result(
+                    &tx,
+                    parent,
+                    &call,
+                    &outcome,
+                    Some(started.elapsed()),
+                )?;
+                tx.commit()?;
+                Ok(child.id)
+            })
+            .await?;
+        let reservation = self
+            .reserve(child)
+            .expect("nothing else knows the new session yet, so it can't be busy");
+        self.launch(reservation, child, Start::Message);
+        Ok(Ok(()))
+    }
+
+    /// Briefs agent `id`, which agent `session` hired, with `brief` (naming `session`), and gives
+    /// it a new `budget` when one is given: queued for its running turn's next step, or a turn on
+    /// it starts (`wake`).
+    async fn brief(
+        self: &Arc<Self>,
+        session: i64,
+        settings: &sessions::Settings,
+        call: &ToolCall,
+        (id, budget, brief): (i64, Option<UsdNanos>, &str),
+    ) -> rusqlite::Result<Result<(), String>> {
+        let started = Instant::now();
+        let (Some(user), Some(own)) = (settings.user, settings.budget) else {
+            return Ok(Err(format!("not run: {NOT_IN_TEAM}")));
+        };
+        if budget.is_some_and(|budget| budget > own) {
+            return Ok(Err(format!(
+                "budget_usd is more than your own budget of ${own}"
+            )));
+        }
+        let brief = brief.to_owned();
+        let call = call.clone();
+        let briefed = self
+            .db
+            .call(move |conn| {
+                let tx = conn.transaction()?;
+                let (Some((agent, Some(parent))), Some((hirer, _))) =
+                    (agents::agent(&tx, id)?, agents::agent(&tx, session)?)
+                else {
+                    return Ok(false);
+                };
+                if parent != session {
+                    return Ok(false);
+                }
+                let changes = sessions::Changes {
+                    budget,
+                    ..Default::default()
+                };
+                sessions::update(&tx, user, id, &changes)?;
+                chat_store::queue_from(
+                    &tx,
+                    id,
+                    session,
+                    &format!("Brief from {hirer}:\n\n{brief}"),
+                )?;
+                let new_budget = budget
+                    .map(|budget| format!(", with a budget of ${budget}"))
+                    .unwrap_or_default();
+                let result = format!(
+                    "Briefed {agent}{new_budget}. Its report comes back to you as a message when \
+                     its turn ends."
+                );
+                let outcome = Outcome::ok(result);
+                chat_store::insert_tool_result(
+                    &tx,
+                    session,
+                    &call,
+                    &outcome,
+                    Some(started.elapsed()),
+                )?;
+                tx.commit()?;
+                Ok(true)
+            })
+            .await?;
+        if !briefed {
+            return Ok(Err(format!(
+                "agent {id} isn't one you hired; overview lists yours"
+            )));
+        }
+        self.wake(id).await?;
+        Ok(Ok(()))
+    }
+
+    /// `user`'s machine called `name`.
+    async fn machine_named(&self, user: UserId, name: &str) -> rusqlite::Result<Option<OnMachine>> {
+        let name = name.to_owned();
+        self.db
+            .call(move |conn| agents::machine_named(conn, user, &name))
+            .await
+    }
+
+    /// The `overview` of agent `session` (whose `settings` these are): its budget, the account's
+    /// machines, the models it may hire with (its own and the account's pinned ones) with their
+    /// prices and windows, and the agents it hired with what each is doing. Money in dollars.
+    async fn overview(
+        &self,
+        session: i64,
+        settings: &sessions::Settings,
+    ) -> rusqlite::Result<Outcome> {
+        let (Some(user), Some(team)) = (settings.user, settings.team) else {
+            return Ok(Outcome::error(format!("not run: {NOT_IN_TEAM}")));
+        };
+        let this_computer = self
+            .env
+            .machines
+            .this_computer_refusal(user)
+            .await?
+            .is_none();
+        let (own, machines, pins, hired) = self
+            .db
+            .call(move |conn| {
+                let machines: Vec<(i64, String, String)> = conn
+                    .prepare("SELECT id, name, os FROM machines WHERE user_id = ?1 ORDER BY name")?
+                    .query_map([user.0], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                    .collect::<rusqlite::Result<_>>()?;
+                let mut hired = Vec::new();
+                for agent in agents::hired_by(conn, session)? {
+                    let awaiting: Option<String> = conn.query_row(
+                        "SELECT awaiting_call_id FROM chat_sessions WHERE id = ?1",
+                        [agent.id],
+                        |row| row.get(0),
+                    )?;
+                    hired.push((budget::of(conn, agent.id)?, awaiting.is_some(), agent));
+                }
+                Ok((
+                    budget::of(conn, session)?,
+                    machines,
+                    pins::load(conn, user)?.pins,
+                    hired,
+                ))
+            })
+            .await?;
+        let dollars = |usd: UsdNanos| format!("${usd}");
+        let budget = own.map(|own| {
+            json!({
+                "budget": dollars(own.budget),
+                "spent": dollars(own.spent),
+                "held_for_calls_in_flight": dollars(own.reserved),
+                "left": dollars(own.left),
+                "capped_by": own.capped_by.map(|agent| agent.to_string()),
+            })
+        });
+        let mut listed = Vec::new();
+        if this_computer {
+            listed.push(
+                json!({ "name": agents::THIS_COMPUTER, "os": std::env::consts::OS,
+                                "online": true, "offers_models": false }),
+            );
+        }
+        for (id, name, os) in &machines {
+            listed.push(
+                json!({ "name": name, "os": os, "online": self.env.machines.is_online(*id),
+                                "offers_models": self.env.machines.offered(*id).is_some() }),
+            );
+        }
+        // Its own model first, then the account's pins, a machine's for each machine that offers
+        // models now.
+        let mut choices: Vec<(String, String, Option<OnMachine>)> = vec![(
+            settings.provider.clone(),
+            settings.model.clone(),
+            settings.model_machine.clone(),
+        )];
+        for pin in pins {
+            if pin.provider == providers::MACHINE_PROVIDER {
+                for (id, name, os) in &machines {
+                    if self.env.machines.offered(*id).is_some() {
+                        let on = OnMachine {
+                            id: *id,
+                            name: name.clone(),
+                            os: os.clone(),
+                        };
+                        choices.push((pin.provider.clone(), pin.model.clone(), Some(on)));
+                    }
+                }
+            } else {
+                choices.push((pin.provider, pin.model, None));
+            }
+        }
+        let mut listed_models = Vec::new();
+        for choice in choices {
+            if !listed_models.contains(&choice) {
+                listed_models.push(choice);
+            }
+        }
+        let mut models = Vec::new();
+        for (provider, model, on) in listed_models {
+            let Some(def) = providers::find(&provider) else {
+                continue;
+            };
+            let route = Route {
+                team,
+                provider: def,
+                machine: on.clone(),
+            };
+            let prices = self.inference.list_prices(&route, &model).await.ok();
+            models.push(json!({
+                "provider": provider,
+                "model": model,
+                "on": on.map(|machine| machine.name),
+                "usd_per_million_prompt_tokens": prices.map(|(prompt, _)| prompt.to_string()),
+                "usd_per_million_reply_tokens": prices.map(|(_, reply)| reply.to_string()),
+                "window_tokens": self.inference.context_window(&route, &model).await,
+            }));
+        }
+        let agents: Vec<Value> = {
+            let turns = self.lock();
+            hired
+                .into_iter()
+                .map(|(budget, awaiting, agent)| {
+                    let doing = if turns.is_busy(agent.id) {
+                        "working"
+                    } else if awaiting {
+                        "waiting for the user to decide on a tool call"
+                    } else {
+                        "idle"
+                    };
+                    json!({
+                        "id": agent.id,
+                        "role": agent.role,
+                        "title": agent.title,
+                        "doing": doing,
+                        "budget": budget.as_ref().map(|b| dollars(b.budget)),
+                        "spent": budget.as_ref().map(|b| dollars(b.spent)),
+                    })
+                })
+                .collect()
+        };
+        let overview = json!({
+            "your_budget": budget,
+            "machines": listed,
+            "models": models,
+            "your_agents": agents,
+        });
+        Ok(Outcome::ok(overview.to_string()))
     }
 
     /// Stops every running turn, as `stop` does, and waits up to `SHUTDOWN_GRACE` in total for
@@ -1976,16 +2559,26 @@ impl Follow {
 const TEST_TURN_LIMIT: Duration = Duration::from_secs(60);
 
 /// A claimed session (`Chat::reserve`). Released on drop unless `launch` took it over: a start
-/// whose future is dropped while storing (the client went away) must not leave it claimed.
-struct Reservation<'a> {
-    chat: &'a Chat,
+/// whose future is dropped while storing (the client went away) must not leave it claimed. A
+/// wake that came while it was held (`TurnState::Starting`) is passed on.
+struct Reservation {
+    chat: Arc<Chat>,
     held: Option<i64>,
 }
 
-impl Drop for Reservation<'_> {
+impl Drop for Reservation {
     fn drop(&mut self) {
-        if let Some(id) = self.held.take() {
-            self.chat.lock().sessions.remove(&id);
+        let Some(id) = self.held.take() else {
+            return;
+        };
+        let released = self.chat.lock().sessions.remove(&id);
+        if let Some(TurnState::Starting { again: true }) = released {
+            let chat = Arc::clone(&self.chat);
+            tokio::spawn(async move {
+                if let Err(err) = chat.wake(id).await {
+                    tracing::error!(session = id, error = %err, "couldn't wake a chat");
+                }
+            });
         }
     }
 }
@@ -2035,9 +2628,7 @@ async fn run_turn(
     live: watch::Sender<Live>,
     start: Start,
 ) {
-    let Chat {
-        db, inference, env, ..
-    } = &*chat;
+    let db = &chat.db;
     let mut stats = TurnStats {
         session,
         model_calls: 0,
@@ -2045,7 +2636,9 @@ async fn run_turn(
         unpriced_calls: 0,
         denials_in_a_row: 0,
     };
-    let driven = drive_turn(db, inference, env, &stop, &live, start, &mut stats).await;
+    // A compaction asked for by hand isn't work an agent reports on.
+    let reports = !matches!(start, Start::Compact(_));
+    let driven = drive_turn(&chat, &stop, &live, start, &mut stats).await;
     // However it ended; what is still queued waits for the next message. Left marked, the
     // session's next message still starts a turn (`Chat::send`).
     if let Err(err) = db
@@ -2059,6 +2652,27 @@ async fn run_turn(
         if let Err(err) = notice(db, session, "The turn stopped because of a database error.").await
         {
             tracing::error!(session, error = %err, "couldn't record the database error either");
+        }
+    }
+    let hirer = match reports {
+        true => chat.report(session).await.unwrap_or_else(|err| {
+            tracing::error!(session, error = %err, "couldn't report the agent's turn");
+            None
+        }),
+        false => None,
+    };
+    // The turn takes itself out, so another may start. `None`: shutdown took every turn, and
+    // nothing is woken while it stops them.
+    let again = match chat.lock().sessions.remove(&session) {
+        Some(TurnState::Running { again, .. }) => Some(again),
+        _ => None,
+    };
+    if let Some(again) = again {
+        let woken = hirer.into_iter().chain(again.then_some(session));
+        for id in woken {
+            if let Err(err) = chat.wake(id).await {
+                tracing::error!(session = id, error = %err, "couldn't wake a chat");
+            }
         }
     }
     tracing::info!(
@@ -2075,14 +2689,15 @@ async fn run_turn(
 /// then calls the model. Before each call, a conversation that would outgrow the model's window
 /// is compacted (`compaction`), and so is one the provider refuses as too long, once a turn.
 async fn drive_turn(
-    db: &Db,
-    inference: &Inference,
-    env: &ToolEnv,
+    chat: &Arc<Chat>,
     stop: &watch::Receiver<bool>,
     live: &watch::Sender<Live>,
     start: Start,
     stats: &mut TurnStats,
 ) -> rusqlite::Result<()> {
+    let Chat {
+        db, inference, env, ..
+    } = &**chat;
     let session = stats.session;
     let limits = env.limits;
     // Slots before anything that costs, and before the turn's time starts.
@@ -2110,7 +2725,7 @@ async fn drive_turn(
         Start::Message => {}
         Start::Approved(call) => {
             let denials = &mut stats.denials_in_a_row;
-            if !answer_pending(db, env, session, stop, Some(&call), denials).await? {
+            if !answer_pending(chat, session, stop, Some(&call), denials).await? {
                 return Ok(());
             }
         }
@@ -2355,7 +2970,7 @@ async fn drive_turn(
             continue;
         }
 
-        if !answer_pending(db, env, session, stop, None, &mut stats.denials_in_a_row).await? {
+        if !answer_pending(chat, session, stop, None, &mut stats.denials_in_a_row).await? {
             return Ok(());
         }
     }
@@ -2768,13 +3383,13 @@ fn cut_reply(live: &Live, model: &str, cost: Option<UsdNanos>) -> Completion {
 /// the calls after it stay unanswered), or the sentinel has denied `DENIALS_IN_A_ROW` calls in a
 /// row, counted in `denials` across the turn's replies (the calls after it are not run).
 async fn answer_pending(
-    db: &Db,
-    env: &ToolEnv,
+    chat: &Arc<Chat>,
     session: i64,
     stop: &watch::Receiver<bool>,
     approved: Option<&str>,
     denials: &mut u32,
 ) -> rusqlite::Result<bool> {
+    let db = &chat.db;
     // The settings are read once per reply, so each call sees them as the model call left them.
     let (pending, settings) = db
         .call(move |conn| {
@@ -2795,7 +3410,7 @@ async fn answer_pending(
             skip(db, session, call, &why).await?;
         } else {
             let is_approved = approved == Some(call.id.as_str());
-            match run_tool(db, env, session, &settings, call, is_approved, stop).await? {
+            match run_tool(chat, session, &settings, call, is_approved, stop).await? {
                 CallStep::Answered => *denials = 0,
                 CallStep::Denied => *denials += 1,
                 CallStep::Waiting => {
@@ -2848,14 +3463,14 @@ enum CallStep {
 /// timed around its run alone (a machine's tool: the machine's answer): not the wait for
 /// approval, for the database connection, or for storing the result.
 async fn run_tool(
-    db: &Db,
-    env: &ToolEnv,
+    chat: &Arc<Chat>,
     session: i64,
     settings: &sessions::Settings,
     call: &ToolCall,
     approved: bool,
     stop: &watch::Receiver<bool>,
 ) -> rusqlite::Result<CallStep> {
+    let Chat { db, env, .. } = &**chat;
     let Some(toolset) = tools::toolset_of(&call.name) else {
         let outcome = Outcome::error(tools::unknown_tool(&call.name));
         store_result(db, session, call, outcome, None).await?;
@@ -2869,6 +3484,14 @@ async fn run_tool(
     }
     if tools::needs_folder(toolset) && settings.folders.is_empty() {
         let why = format!("{} needs a folder, and the chat has none", call.name);
+        skip(db, session, call, &why).await?;
+        return Ok(CallStep::Answered);
+    }
+    if tools::hirers_only(toolset) && !agents::hires(settings.role) {
+        let why = format!(
+            "{} is for a foreman or a manager; a worker does its job itself",
+            call.name
+        );
         skip(db, session, call, &why).await?;
         return Ok(CallStep::Answered);
     }
@@ -2912,6 +3535,17 @@ async fn run_tool(
         Tool::Calculate { expression } => {
             let started = Instant::now();
             let outcome = tools::calculate(&expression);
+            let ran_for = started.elapsed();
+            store_result(db, session, call, outcome, Some(ran_for)).await?;
+            return Ok(CallStep::Answered);
+        }
+        Tool::Delegate(delegation) => {
+            chat.delegate(session, settings, call, delegation).await?;
+            return Ok(CallStep::Answered);
+        }
+        Tool::Overview => {
+            let started = Instant::now();
+            let outcome = chat.overview(session, settings).await?;
             let ran_for = started.elapsed();
             store_result(db, session, call, outcome, Some(ran_for)).await?;
             return Ok(CallStep::Answered);
@@ -5988,7 +6622,7 @@ mod tests {
         assert_eq!(session["hidden_toolsets"], json!(["usage"]));
         assert_eq!(
             session["tool_policies"],
-            json!({ "calculate": "allow", "get_budget": "allow", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "ask", "edit_file": "allow", "shell": "allow" })
+            json!({ "calculate": "allow", "get_budget": "allow", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "ask", "edit_file": "allow", "shell": "allow", "delegate": "allow", "overview": "allow" })
         );
         assert_eq!(session["awaiting_approval"], Value::Null);
         assert_eq!(session["running"], true);
@@ -6211,31 +6845,31 @@ mod tests {
         };
         assert_eq!(
             patch(json!({})).await,
-            json!({ "calculate": "allow", "get_budget": "allow", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "allow" }),
+            json!({ "calculate": "allow", "get_budget": "allow", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "allow", "delegate": "allow", "overview": "allow" }),
             "every tool shows, allow by default"
         );
         assert_eq!(
             patch(json!({ "tool_policies": { "write_file": "ask" } })).await,
-            json!({ "calculate": "allow", "get_budget": "allow", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "ask", "edit_file": "allow", "shell": "allow" })
+            json!({ "calculate": "allow", "get_budget": "allow", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "ask", "edit_file": "allow", "shell": "allow", "delegate": "allow", "overview": "allow" })
         );
         // The next PATCH names other tools: write_file keeps its policy.
         assert_eq!(
             patch(json!({ "tool_policies": { "get_budget": "deny", "calculate": "ask" } })).await,
-            json!({ "calculate": "ask", "get_budget": "deny", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "ask", "edit_file": "allow", "shell": "allow" })
+            json!({ "calculate": "ask", "get_budget": "deny", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "ask", "edit_file": "allow", "shell": "allow", "delegate": "allow", "overview": "allow" })
         );
         // Naming a tool sets it, allow included, and the others stay.
         assert_eq!(
             patch(json!({ "tool_policies": { "write_file": "allow" } })).await,
-            json!({ "calculate": "ask", "get_budget": "deny", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "allow" })
+            json!({ "calculate": "ask", "get_budget": "deny", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "allow", "delegate": "allow", "overview": "allow" })
         );
         // Other fields, and an empty map, leave them be.
         assert_eq!(
             patch(json!({ "model": "a/b", "hidden_toolsets": ["usage"] })).await,
-            json!({ "calculate": "ask", "get_budget": "deny", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "allow" })
+            json!({ "calculate": "ask", "get_budget": "deny", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "allow", "delegate": "allow", "overview": "allow" })
         );
         assert_eq!(
             patch(json!({ "tool_policies": {} })).await,
-            json!({ "calculate": "ask", "get_budget": "deny", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "allow" })
+            json!({ "calculate": "ask", "get_budget": "deny", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "allow", "delegate": "allow", "overview": "allow" })
         );
     }
 
@@ -7501,16 +8135,31 @@ mod tests {
                 ("usage", "Usage"),
                 ("calculator", "Calculator"),
                 ("files", "Files"),
-                ("shell", "Shell")
+                ("shell", "Shell"),
+                ("agents", "Agents")
             ]
         );
-        let needs_folder: Vec<bool> = body
+        let needs: Vec<(bool, bool)> = body
             .as_array()
             .unwrap()
             .iter()
-            .map(|s| s["needs_folder"].as_bool().unwrap())
+            .map(|s| {
+                (
+                    s["needs_folder"].as_bool().unwrap(),
+                    s["hirers_only"].as_bool().unwrap(),
+                )
+            })
             .collect();
-        assert_eq!(needs_folder, [false, false, true, true]);
+        assert_eq!(
+            needs,
+            [
+                (false, false),
+                (false, false),
+                (true, false),
+                (true, false),
+                (false, true)
+            ]
+        );
         let tools: Vec<&Value> = body
             .as_array()
             .unwrap()
@@ -7531,7 +8180,9 @@ mod tests {
                 ("search", false),
                 ("write_file", true),
                 ("edit_file", true),
-                ("shell", true)
+                ("shell", true),
+                ("delegate", true),
+                ("overview", false)
             ]
         );
         assert_eq!(body[2]["tools"].as_array().unwrap().len(), 5);
@@ -10167,6 +10818,7 @@ mod tests {
         let g = gated(vec![text_reply("First.")]);
         let mut script = vec![vendor_model_prices()];
         script.extend(g.replies);
+        script.push(text_reply("Noted."));
         let mut h = harness(script).await;
         read_prices_from_the_fake(&mut h);
         // Each call can cost $0.005 to $0.007: one fits the foreman's $0.01, two don't.
@@ -10183,15 +10835,519 @@ mod tests {
             notice.contains("and the budget of foreman #1 (test) of $0.01 has $0.00"),
             "{notice}"
         );
+        // Its report wakes the foreman, whose call doesn't fit either while the first holds.
+        until(&h, SESSION, &["user", "notice"]).await;
 
         g.gates[0].notify_one();
         h.chat.wait_for_turn(first).await;
         assert_eq!(kinds(&h.transcript_of(first).await), ["user", "assistant"]);
-        // The first reply is stored, so its tree holds nothing.
+        // The first's report wakes the foreman again, and now its call fits.
+        until(&h, SESSION, &["user", "notice", "user", "assistant"]).await;
+        h.chat.wait_idle().await;
         let foreman = agent_budget(&h, SESSION).await.unwrap();
         assert_eq!(
             (foreman.spent, foreman.reserved),
-            (usd(12_500), UsdNanos::ZERO)
+            (usd(25_000), UsdNanos::ZERO)
+        );
+    }
+
+    /// Waits until `session`'s transcript is `kinds` long and of those kinds, at most 10 s.
+    async fn until(h: &Harness, session: i64, expected: &[&str]) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let got = h.transcript_of(session).await;
+            if kinds(&got) == expected {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{session}: {:?}, not {expected:?}",
+                kinds(&got)
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// The ids of the agents `parent` hired.
+    async fn hired_by(h: &Harness, parent: i64) -> Vec<i64> {
+        h.db.call(move |conn| agents::hired_by(conn, parent))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|agent| agent.id)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_foreman_hires_a_worker_whose_turn_runs_and_whose_report_wakes_the_foreman() {
+        let brief = json!({ "brief": "Write the notes.\nKeep them short.", "budget_usd": 0.05 });
+        // After the hire, the foreman's and the worker's calls race to the fake, so every reply
+        // after it is the same.
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            calls_reply(&[("d1", "delegate", &brief.to_string())]),
+            text_reply("Done."),
+            text_reply("Done."),
+            text_reply("Done."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        h.say("Get the notes written.").await;
+        let foreman_tools = h.request_tools(1).unwrap();
+        assert!(foreman_tools.ends_with(&["delegate".to_owned(), "overview".to_owned()]));
+        let [worker] = hired_by(&h, SESSION).await[..] else {
+            panic!("one worker hired")
+        };
+        until(&h, worker, &["user", "assistant"]).await;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let foreman = loop {
+            let foreman = h.transcript().await;
+            let reported = foreman
+                .iter()
+                .any(|e| matches!(e, ChatEntry::User { from: Some(from), .. } if *from == worker));
+            if reported && kinds(&foreman).last() == Some(&"assistant") {
+                break foreman;
+            }
+            assert!(Instant::now() < deadline, "{:?}", kinds(&foreman));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        h.chat.wait_idle().await;
+
+        let (_, listed) = call(&app(&h), Method::GET, &format!("/sessions/{worker}"), None).await;
+        let session = &listed["session"];
+        assert_eq!(
+            (&session["role"], &session["budget"], &session["title"]),
+            (
+                &json!("worker"),
+                &json!(50_000_000),
+                &json!("Write the notes.")
+            )
+        );
+        // Its brief names who wrote it, and its prompt who hired it.
+        let entries = h.transcript_of(worker).await;
+        let ChatEntry::User { text, from, .. } = &entries[0] else {
+            panic!("{entries:?}")
+        };
+        assert_eq!(
+            (text.as_str(), *from),
+            (
+                "Brief from foreman #1 (test):\n\nWrite the notes.\nKeep them short.",
+                Some(SESSION)
+            )
+        );
+        let prompt = h.db.call(move |conn| chat_store::frozen(conn, worker));
+        let prompt = prompt.await.unwrap().unwrap().system;
+        assert!(
+            prompt.contains("You are a worker, hired by agent #1 for one job"),
+            "{prompt}"
+        );
+        // The foreman's call said whom it hired, and the worker's report came back to it.
+        let hired = &results(&foreman)[0].1;
+        assert_eq!(
+            hired,
+            &format!(
+                "Hired worker #{worker} (Write the notes.) on this computer with no folders, with \
+                 openrouter vendor/model, and a budget of $0.05. Its report comes back to you as \
+                 a message when its turn ends."
+            )
+        );
+        let report = foreman.iter().find_map(|e| match e {
+            ChatEntry::User {
+                text,
+                from: Some(from),
+                ..
+            } if *from == worker => Some(text.clone()),
+            _ => None,
+        });
+        assert_eq!(
+            report,
+            Some(format!(
+                "Report from worker #{worker} (Write the notes.):\n\nDone."
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_worker_isnt_offered_delegate_and_a_call_anyway_is_refused() {
+        let brief = json!({ "brief": "Help.", "budget_usd": 0.01 }).to_string();
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            calls_reply(&[("d1", "delegate", &brief)]),
+            text_reply("Alone."),
+            text_reply("Noted."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let worker = hire(&h, SESSION, "worker", 10_000_000).await;
+
+        let entries = h.say_in(worker, "go").await;
+        assert_eq!(
+            results(&entries)[0].1,
+            "delegate is for a foreman or a manager; a worker does its job itself"
+        );
+        let tools = h.request_tools(1).unwrap();
+        assert!(
+            !tools.iter().any(|t| t == "delegate" || t == "overview"),
+            "{tools:?}"
+        );
+        assert!(hired_by(&h, worker).await.is_empty());
+        // Its report wakes the foreman.
+        until(&h, SESSION, &["user", "assistant"]).await;
+    }
+
+    #[tokio::test]
+    async fn a_hire_that_cant_be_says_why_and_hires_no_one() {
+        let calls = [
+            ("a", json!({ "brief": "x", "budget_usd": 1 })),
+            (
+                "b",
+                json!({ "brief": "x", "budget_usd": 0.01, "machine": "nowhere" }),
+            ),
+            (
+                "c",
+                json!({ "brief": "x", "budget_usd": 0.01,
+                        "model": { "provider": "machine", "model": "qwen" } }),
+            ),
+            (
+                "d",
+                json!({ "brief": "x", "budget_usd": 0.01, "folders": ["relative"] }),
+            ),
+            ("e", json!({ "brief": "x", "agent": 99 })),
+        ]
+        .map(|(id, args)| (id, args.to_string()));
+        let refs: Vec<(&str, &str, &str)> = calls
+            .iter()
+            .map(|(id, args)| (*id, "delegate", args.as_str()))
+            .collect();
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            calls_reply(&refs),
+            text_reply("I couldn't."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+
+        let got = results(&h.say("hire").await);
+        assert!(got.iter().all(|(_, _, is_error)| *is_error), "{got:?}");
+        let said: Vec<&str> = got.iter().map(|(_, output, _)| output.as_str()).collect();
+        assert_eq!(said[0], "budget_usd is more than your own budget of $0.10");
+        assert_eq!(said[1], "no machine named \"nowhere\"; overview lists them");
+        assert_eq!(
+            said[2],
+            "a machine's model needs on: its machine, as overview lists it"
+        );
+        assert!(said[3].contains("relative"), "{}", said[3]);
+        assert_eq!(
+            said[4],
+            "agent 99 isn't one you hired; overview lists yours"
+        );
+        assert!(hired_by(&h, SESSION).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_hire_and_the_calls_result_are_stored_together_or_not_at_all() {
+        let brief = json!({ "brief": "x", "budget_usd": 0.01 }).to_string();
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            calls_reply(&[("d1", "delegate", &brief)]),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        // Storing the call's result fails, as a full disk would.
+        h.db.call(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER no_results BEFORE INSERT ON chat_entries
+                     WHEN NEW.kind = 'tool_result'
+                     BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+            )
+        })
+        .await
+        .unwrap();
+
+        let entries = h.say("hire").await;
+        assert_eq!(kinds(&entries), ["user", "assistant", "notice"]);
+        assert!(notice_text(&entries[2]).contains("database error"));
+        let sessions: i64 = h
+            .db
+            .call(|conn| conn.query_row("SELECT count(*) FROM chat_sessions", [], |r| r.get(0)))
+            .await
+            .unwrap();
+        assert_eq!(sessions, 1, "no hire without its result");
+    }
+
+    #[tokio::test]
+    async fn briefing_an_idle_agent_starts_its_turn_and_another_agents_is_refused() {
+        let mut h = harness(vec![]).await;
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let worker = hire(&h, SESSION, "worker", 10_000_000).await;
+        let manager = hire(&h, SESSION, "manager", 10_000_000).await;
+        let theirs = hire(&h, manager, "worker", 1_000_000).await;
+        let ours = json!({ "brief": "More, please.", "agent": worker, "budget_usd": 0.02 });
+        let not_ours = json!({ "brief": "You too.", "agent": theirs });
+        // After the brief, the foreman's and the worker's calls race to the fake.
+        let script = vec![
+            vendor_model_prices(),
+            calls_reply(&[
+                ("a", "delegate", &ours.to_string()),
+                ("b", "delegate", &not_ours.to_string()),
+            ]),
+            text_reply("Done."),
+            text_reply("Done."),
+            text_reply("Done."),
+        ];
+        h.fake = FakeEndpoint::start(script).await;
+        read_prices_from_the_fake(&mut h);
+
+        let got = results(&h.say("brief them").await);
+        assert_eq!(
+            got[0].1,
+            format!(
+                "Briefed worker #{worker} (hired), with a budget of $0.02. Its report comes back \
+                 to you as a message when its turn ends."
+            )
+        );
+        assert_eq!(
+            got[1].1,
+            format!("agent {theirs} isn't one you hired; overview lists yours")
+        );
+        until(&h, worker, &["user", "assistant"]).await;
+        let ChatEntry::User { text, from, .. } = &h.transcript_of(worker).await[0] else {
+            panic!()
+        };
+        assert_eq!(
+            (text.as_str(), *from),
+            (
+                "Brief from foreman #1 (test):\n\nMore, please.",
+                Some(SESSION)
+            )
+        );
+        assert_eq!(
+            agent_budget(&h, worker).await.unwrap().budget,
+            usd(20_000_000)
+        );
+        assert!(h.transcript_of(theirs).await.is_empty());
+        h.chat.wait_idle().await;
+    }
+
+    #[tokio::test]
+    async fn an_agents_message_queued_while_a_compaction_runs_starts_a_turn_after_it() {
+        let long = "a".repeat(100_000);
+        let g = gated(vec![text_reply("Summary.")]);
+        let mut script = vec![text_reply(&long), text_reply("ok")];
+        script.extend(g.replies);
+        script.push(text_reply("On it."));
+        let h = harness(script).await;
+        h.say("first").await;
+        h.say("second").await;
+        let sender = h.new_session("vendor/model").await;
+        let uri = format!("/sessions/{SESSION}/compact");
+        let (status, _) = call(&app(&h), Method::POST, &uri, Some(json!({}))).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        g.arrived.wait(0).await;
+
+        // A compaction takes no messages: this one waits for its end.
+        h.db.call(move |conn| chat_store::queue_from(conn, SESSION, sender, "Report: done."))
+            .await
+            .unwrap();
+        h.chat.wake(SESSION).await.unwrap();
+        g.gates[0].notify_one();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let entries = h.transcript().await;
+            if kinds(&entries).ends_with(&["compaction", "user", "assistant"]) {
+                let ChatEntry::User { text, from, .. } = &entries[entries.len() - 2] else {
+                    panic!()
+                };
+                assert_eq!((text.as_str(), *from), ("Report: done.", Some(sender)));
+                break;
+            }
+            assert!(Instant::now() < deadline, "{:?}", kinds(&entries));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        h.chat.wait_idle().await;
+        assert_eq!(
+            h.fake.seen().len(),
+            4,
+            "two messages, the summary, and the report's turn"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_wake_the_running_turn_already_answered_makes_no_model_call() {
+        let g = gated(vec![calls_reply(&[("c", "calculate", ONE)])]);
+        let mut script = g.replies;
+        script.push(text_reply("Both."));
+        let h = harness(script).await;
+        let sender = h.new_session("vendor/model").await;
+        h.chat
+            .send(h.user, SESSION, "go".into(), None)
+            .await
+            .unwrap();
+        g.arrived.wait(0).await;
+        h.db.call(move |conn| chat_store::queue_from(conn, SESSION, sender, "Report: done."))
+            .await
+            .unwrap();
+        h.chat.wake(SESSION).await.unwrap();
+        g.gates[0].notify_one();
+
+        h.chat.wait_for_turn(SESSION).await;
+        h.chat.wait_idle().await;
+        // The turn took the report at its next step; the wake it left found nothing queued.
+        assert_eq!(
+            kinds(&h.transcript().await),
+            ["user", "assistant", "tool_result", "user", "assistant"]
+        );
+        assert_eq!(h.fake.seen().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_wake_while_a_session_is_claimed_is_passed_on_when_the_claim_is_dropped() {
+        let h = harness(vec![text_reply("On it.")]).await;
+        let sender = h.new_session("vendor/model").await;
+        let held = h.chat.reserve(SESSION).unwrap();
+        h.db.call(move |conn| chat_store::queue_from(conn, SESSION, sender, "Report: done."))
+            .await
+            .unwrap();
+        h.chat.wake(SESSION).await.unwrap();
+        assert!(h.transcript().await.is_empty(), "the claim holds it off");
+
+        drop(held);
+        until(&h, SESSION, &["user", "assistant"]).await;
+        h.chat.wait_idle().await;
+    }
+
+    #[tokio::test]
+    async fn a_wake_while_a_turn_starts_wakes_the_session_again_when_that_turn_ends() {
+        let h = harness(vec![text_reply("On it.")]).await;
+        let sender = h.new_session("vendor/model").await;
+        let held = h.chat.reserve(SESSION).unwrap();
+        h.db.call(move |conn| chat_store::queue_from(conn, SESSION, sender, "Report: done."))
+            .await
+            .unwrap();
+        h.chat.wake(SESSION).await.unwrap();
+        // A turn that takes no messages: a compaction, with nothing to compact.
+        h.chat.launch(held, SESSION, Start::Compact(None));
+
+        until(&h, SESSION, &["notice", "user", "assistant"]).await;
+        h.chat.wait_idle().await;
+    }
+
+    #[tokio::test]
+    async fn a_manager_reports_only_once_its_workers_are_done() {
+        let g = gated(vec![text_reply("Worked.")]);
+        let mut script = vec![vendor_model_prices()];
+        script.extend(g.replies);
+        script.extend([
+            text_reply("Waiting for my worker."),
+            text_reply("Managed."),
+            text_reply("Thanks."),
+        ]);
+        let mut h = harness(script).await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let manager = hire(&h, SESSION, "manager", 50_000_000).await;
+        let worker = hire(&h, manager, "worker", 10_000_000).await;
+
+        h.chat
+            .send(h.user, worker, "work".into(), None)
+            .await
+            .unwrap();
+        g.arrived.wait(0).await;
+        h.say_in(manager, "manage").await;
+        // Its worker still works: no report, so the foreman isn't woken.
+        assert!(h.transcript().await.is_empty());
+
+        g.gates[0].notify_one();
+        // The worker's report wakes the manager, whose turn then reports to the foreman.
+        until(&h, manager, &["user", "assistant", "user", "assistant"]).await;
+        until(&h, SESSION, &["user", "assistant"]).await;
+        let ChatEntry::User { text, from, .. } = &h.transcript().await[0] else {
+            panic!()
+        };
+        assert_eq!(
+            (text.as_str(), *from),
+            (
+                format!("Report from manager #{manager} (hired):\n\nManaged.").as_str(),
+                Some(manager)
+            )
+        );
+        h.chat.wait_idle().await;
+    }
+
+    /// Each model shows once, at its list prices: not a cache write's price or a longer prompt's,
+    /// which the budget check counts (`pricing::worst_case`).
+    #[tokio::test]
+    async fn overview_shows_the_budget_machines_models_and_agents() {
+        // `vendor_model_prices`, plus a dearer cache write and a dearer tier above 100k tokens.
+        let prices = Reply::json(
+            200,
+            json!({ "data": [{
+                "id": "vendor/model",
+                "name": "Vendor Model",
+                "context_length": 200000,
+                "architecture": { "input_modalities": ["text"], "output_modalities": ["text"] },
+                "pricing": { "prompt": "0.000001", "completion": "0.000005",
+                             "input_cache_write": "0.00000125",
+                             "overrides": [{ "min_prompt_tokens": 100000, "prompt": "0.000002",
+                                             "completion": "0.00001" }] },
+                "supported_parameters": ["tools"],
+            }] }),
+        );
+        let mut h = harness(vec![
+            prices,
+            calls_reply(&[("o", "overview", "{}")]),
+            text_reply("Seen."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let worker = hire(&h, SESSION, "worker", 10_000_000).await;
+        // The chat's own model is pinned too, after another.
+        h.db.call(|conn| {
+            conn.execute(
+                "INSERT INTO model_pins (user_id, pins)
+                 SELECT user_id, ?2 FROM chat_sessions WHERE id = ?1",
+                rusqlite::params![
+                    SESSION,
+                    r#"[{"provider":"openrouter","model":"other/model"},
+                        {"provider":"openrouter","model":"vendor/model"}]"#
+                ],
+            )
+        })
+        .await
+        .unwrap();
+
+        let got = results(&h.say("look").await);
+        let seen: Value = serde_json::from_str(&got[0].1).unwrap();
+        // The call that asked for it cost $0.0000125.
+        assert_eq!(
+            seen["your_budget"],
+            json!({ "budget": "$0.10", "spent": "$0.0000125", "held_for_calls_in_flight": "$0.00",
+                    "left": "$0.0999875", "capped_by": null })
+        );
+        assert_eq!(
+            seen["machines"],
+            json!([{ "name": "this computer", "os": std::env::consts::OS, "online": true,
+                     "offers_models": false }])
+        );
+        assert_eq!(
+            seen["models"],
+            json!([{ "provider": "openrouter", "model": "vendor/model", "on": null,
+                     "usd_per_million_prompt_tokens": "1.00",
+                     "usd_per_million_reply_tokens": "5.00", "window_tokens": 200000 },
+                   { "provider": "openrouter", "model": "other/model", "on": null,
+                     "usd_per_million_prompt_tokens": null,
+                     "usd_per_million_reply_tokens": null, "window_tokens": null }])
+        );
+        assert_eq!(
+            seen["your_agents"],
+            json!([{ "id": worker, "role": "worker", "title": "hired", "doing": "idle",
+                     "budget": "$0.01", "spent": "$0.00" }])
         );
     }
 

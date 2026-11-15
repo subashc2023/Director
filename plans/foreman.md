@@ -527,6 +527,26 @@ Each step leaves `cargo test --workspace`, fmt, clippy and `pnpm check` green, a
    - **5b:** `delegate` and `overview`, with depth, briefs, reports and waking, in one commit:
      `delegate` says the report comes back, so it can't land before reports do. **5c:** agent
      slots.
+   - **5b** *built* (`agents.rs`): 643 tests (579 in directord); each of 13 mutants (who is
+     offered and may call `delegate`, depth, a hire's budget, when and whether a report is queued,
+     the brief's sender, briefing another's agent, and each way a wake can be lost or run empty)
+     fails one, and so do 2 more found reading the diff (`overview` listing the dearest prices,
+     and a model twice). Where it differs from the plan above, for now:
+     - **`from` is the sender's id** on `ChatEntry::User` and `QueuedMessage`, not an `AgentRef`:
+       the entry's text already begins by naming it ("Brief from foreman #1 (…):", "Report from
+       worker #12 (…):").
+     - **An agent's message is always queued** (`chat_store::queue_from`), whatever runs in its
+       chat, then wakes it (`Chat::wake`). A wake that finds a turn starting or running marks it
+       (`TurnState`'s `again`) under the turns lock; the turn takes itself out of the table under
+       that lock as it ends, and wakes the chat again if marked. A woken chat with nothing left
+       queued makes no call. A chat waiting for the user's decision isn't woken: the turn the
+       decision resumes takes the queue at its next step.
+     - **A hire on another model** gets that model's default thinking level and the default
+       reply limit (8,192), not "its own reply limit where the provider lists one".
+     - **Stop on an agent still reports and wakes its parent** until step 6 pauses.
+     - **`overview`** is JSON with `your_budget`, `machines`, `models` (each once, at its list
+       prices in dollars per million prompt and reply tokens: not a long prompt's tier or a cache
+       write's, which only the budget check counts) and `your_agents`.
 6. **Stop, pausing and the unattended count,** with migration 31, plus restart and shutdown
    reports.
 7. **The session list stream.**

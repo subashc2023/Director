@@ -125,7 +125,8 @@ features:
       it is at least 1. A call's timeout grows with its limit (`plans/reply-length.md`).
   - **Tools come in toolsets:**
     - `usage`: `get_budget`, which reads Usage;
-    - `calculator`: `calculate`, arithmetic in 64-bit floating point, for testing tool calls.
+    - `calculator`: `calculate`, arithmetic in 64-bit floating point, for testing tool calls;
+    - `agents`: `delegate` and `overview`, offered only to a foreman or a manager (below).
   - **Tool settings per session:**
     - A hidden toolset's tools aren't offered to a new chat or branch, and are refused if called
       anyway. A chat already under way keeps sending them until its next system entry (below),
@@ -159,6 +160,24 @@ features:
       agents then share what's left.
     - Unknown costs count as zero, as in the spend, and a review counts once it has run, so a
       budget can be passed by those.
+    - **Hiring** (`agents.rs`, the `agents` toolset, offered only to a foreman or a manager).
+      `delegate` hires a worker or a manager, with the hirer's tool settings and, unless the call
+      names others, its machine, folders and model (and on the same model its thinking level and
+      reply limit), and a budget no larger than the hirer's own; or it briefs one the hirer
+      hired. The hire, its brief (its first message) and the call's result are one transaction,
+      and its turn starts after. It returns at once. Each agent's prompt says its role and who
+      hired it. Managers go at most two levels below the foreman, workers three. `overview` shows
+      the hirer's budget, the account's machines, the models it may hire with (its own and the
+      account's pinned ones, each once, with list prices per million tokens and windows; the
+      budget check counts the dearer prices of long prompts and cache writes) and its agents.
+    - **Briefs and reports** are user entries naming the agent that wrote them
+      (`from_session_id`), and their text begins by naming it. When a manager's or a worker's
+      turn ends and none of its own agents still works, its final answer, or how it stopped
+      (20,000 characters at most), is queued for the agent that hired it. A message from an agent
+      is always queued, and wakes its chat: a running turn takes it at its next step, an idle
+      chat starts a turn on it, and one waiting for the user's decision on a tool call waits. A
+      wake that finds a turn starting or ending marks it, under the turns lock, to wake the chat
+      again when it ends; a wake that finds nothing left queued makes no model call.
   - **Turns.** A turn runs as a background task that appends every step to `chat_entries` as it
     happens, and the UI follows it over the session's events stream (below). One turn runs per
     session, at most four per team, and at most `DIRECTOR_MAX_TURNS` (16) across the server. A

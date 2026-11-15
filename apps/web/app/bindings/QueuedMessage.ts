@@ -8,4 +8,8 @@ export type QueuedMessage = {
 /**
  * What `DELETE /api/sessions/:id/queue/:id` takes; not an entry's id.
  */
-id: number, text: string, };
+id: number, text: string, 
+/**
+ * The agent that wrote it, a brief or a report; `null` for the user's own.
+ */
+from: number | null, };

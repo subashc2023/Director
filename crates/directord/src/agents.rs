@@ -1,0 +1,290 @@
+//! Agents that hire agents (`plans/foreman.md`): how deep an agent is, the machines it may name,
+//! the agents it hired, and the report a hired agent's turn sends the agent that hired it. The
+//! turns, and the briefs and reports that start them, are `chat`'s.
+
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::auth::UserId;
+use crate::chat_store::PATH;
+use crate::machines::OnMachine;
+use crate::sessions::{AgentRef, Role};
+
+/// Most levels of agents below a foreman: managers on the first two, workers on any of the three.
+pub const MAX_DEPTH: u32 = 3;
+/// Most levels a manager may be on: its workers need one more.
+pub const MAX_MANAGER_DEPTH: u32 = MAX_DEPTH - 1;
+/// Longest report, in characters; the rest is cut, saying how much.
+pub const MAX_REPORT_CHARS: usize = 20_000;
+/// What `overview` calls the server's own disk, and `delegate` takes for it.
+pub const THIS_COMPUTER: &str = "this computer";
+
+/// Whether an agent of `role` may hire: a foreman or a manager. A worker does its job itself.
+pub fn hires(role: Option<Role>) -> bool {
+    matches!(role, Some(Role::Foreman | Role::Manager))
+}
+
+/// Whether an agent of `role` may be hired on level `depth` below the foreman (1 for the
+/// foreman's own agents). The error is for the model that asked.
+pub fn check_depth(depth: u32, role: Role) -> Result<(), String> {
+    if depth > MAX_DEPTH {
+        return Err(format!(
+            "agents go at most {MAX_DEPTH} levels below the foreman, and this one would be on \
+             level {depth}: do the job yourself"
+        ));
+    }
+    if role == Role::Manager && depth > MAX_MANAGER_DEPTH {
+        return Err("a manager this deep couldn't hire workers of its own: hire a worker".into());
+    }
+    Ok(())
+}
+
+/// How many agents are above session `id`: 0 for a foreman or a plain chat.
+pub fn depth(conn: &Connection, id: i64) -> rusqlite::Result<u32> {
+    conn.query_row(
+        "WITH RECURSIVE up(id, depth) AS (
+             SELECT parent_id, 1 FROM chat_sessions WHERE id = ?1 AND parent_id IS NOT NULL
+             UNION ALL
+             SELECT s.parent_id, up.depth + 1 FROM chat_sessions s JOIN up ON s.id = up.id
+             WHERE s.parent_id IS NOT NULL
+         )
+         SELECT COALESCE(MAX(depth), 0) FROM up",
+        [id],
+        |row| row.get(0),
+    )
+}
+
+/// `user`'s machine called `name`, as `overview` lists it.
+pub fn machine_named(
+    conn: &Connection,
+    user: UserId,
+    name: &str,
+) -> rusqlite::Result<Option<OnMachine>> {
+    conn.query_row(
+        "SELECT id, name, os FROM machines WHERE user_id = ?1 AND name = ?2 ORDER BY id LIMIT 1",
+        params![user.0, name],
+        |row| {
+            Ok(OnMachine {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                os: row.get(2)?,
+            })
+        },
+    )
+    .optional()
+}
+
+/// Session `id` as an agent, and the agent that hired it; `None` for a plain chat.
+pub fn agent(conn: &Connection, id: i64) -> rusqlite::Result<Option<(AgentRef, Option<i64>)>> {
+    conn.query_row(
+        "SELECT id, title, role, parent_id FROM chat_sessions
+         WHERE id = ?1 AND role IS NOT NULL",
+        [id],
+        |row| Ok((crate::sessions::agent_from_row(row)?, row.get("parent_id")?)),
+    )
+    .optional()
+}
+
+/// The agents session `id` hired, oldest first.
+pub fn hired_by(conn: &Connection, id: i64) -> rusqlite::Result<Vec<AgentRef>> {
+    conn.prepare_cached(
+        "SELECT id, title, role FROM chat_sessions WHERE parent_id = ?1 ORDER BY id",
+    )?
+    .query_map([id], crate::sessions::agent_from_row)?
+    .collect()
+}
+
+/// An entry's id, text and tool calls, as `report` reads them.
+type Entry = (i64, Option<String>, Option<String>);
+
+/// What `agent`'s turn that just ended tells the agent that hired it: its final answer, or how
+/// it stopped, cut at `MAX_REPORT_CHARS`. `None` while it waits for the user to decide on a tool
+/// call: it reports when that turn ends.
+pub fn report(conn: &Connection, agent: &AgentRef) -> rusqlite::Result<Option<String>> {
+    let awaiting: Option<String> = conn.query_row(
+        "SELECT awaiting_call_id FROM chat_sessions WHERE id = ?1",
+        [agent.id],
+        |row| row.get(0),
+    )?;
+    if awaiting.is_some() {
+        return Ok(None);
+    }
+    let newest = |kind: &str| -> rusqlite::Result<Option<Entry>> {
+        conn.query_row(
+            &format!(
+                "{PATH} SELECT id, text, tool_calls FROM chat_entries
+                 WHERE id IN path AND kind = ?2 ORDER BY id DESC LIMIT 1"
+            ),
+            params![agent.id, kind],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+    };
+    let reply = newest("assistant")?;
+    let notice = newest("notice")?;
+    let answer = match (&reply, &notice) {
+        // A notice after the last reply says how the turn stopped.
+        (Some((reply, ..)), Some((notice, ..))) if notice > reply => None,
+        (Some((_, Some(text), calls)), _) if calls.as_deref() == Some("[]") => Some(text.clone()),
+        _ => None,
+    };
+    let text = match answer {
+        Some(text) => format!("Report from {agent}:\n\n{text}"),
+        None => {
+            let why = notice
+                .and_then(|(_, text, _)| text)
+                .unwrap_or_else(|| "its turn ended".to_owned());
+            format!(
+                "{} stopped without a final answer: {why}",
+                capitalized(agent)
+            )
+        }
+    };
+    Ok(Some(cut(&text, MAX_REPORT_CHARS)))
+}
+
+/// "Worker #12 (Fix the login form)".
+fn capitalized(agent: &AgentRef) -> String {
+    let named = agent.to_string();
+    let mut chars = named.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => named,
+    }
+}
+
+/// `text`, or its first `max` characters and how many were left out.
+fn cut(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((end, _)) => format!(
+            "{}… ({} more characters)",
+            &text[..end],
+            text[end..].chars().count()
+        ),
+        None => text.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chat_completions::{Completion, FinishReason, ToolCall};
+    use crate::chat_store;
+
+    #[test]
+    fn managers_go_two_levels_below_the_foreman_and_workers_three() {
+        for (depth, role, allowed) in [
+            (1, Role::Manager, true),
+            (2, Role::Manager, true),
+            (3, Role::Manager, false),
+            (3, Role::Worker, true),
+            (4, Role::Worker, false),
+        ] {
+            assert_eq!(
+                check_depth(depth, role).is_ok(),
+                allowed,
+                "{depth} {role:?}"
+            );
+        }
+    }
+
+    fn reply(text: Option<&str>, calls: Vec<ToolCall>) -> Completion {
+        Completion {
+            text: text.map(str::to_owned),
+            thinking: None,
+            tool_calls: calls,
+            native: None,
+            model: "m".into(),
+            cost: None,
+            prompt_tokens: None,
+            completion_tokens: None,
+            cached_tokens: None,
+            cache_write_tokens: None,
+            finish_reason: FinishReason::Stop,
+        }
+    }
+
+    /// A worker's report is its final answer, or says how it stopped; it waits while the worker
+    /// waits for a decision; and it is cut at `MAX_REPORT_CHARS`.
+    #[tokio::test]
+    async fn a_report_is_the_final_answer_or_how_the_turn_stopped() {
+        let db = crate::db::Db::open_in_memory().unwrap();
+        let reports = db
+            .call(|conn| {
+                conn.execute_batch(
+                    "INSERT INTO chat_sessions (id, title, model, role, budget_nanos)
+                         VALUES (1, 'Boss', 'm', 'foreman', 10);
+                     INSERT INTO chat_sessions (id, title, model, role, budget_nanos, parent_id)
+                         VALUES (2, 'Fix it', 'm', 'worker', 5, 1);",
+                )?;
+                let worker = AgentRef {
+                    id: 2,
+                    title: "Fix it".into(),
+                    role: Role::Worker,
+                };
+                let mut reports = Vec::new();
+                chat_store::insert_from(conn, 2, "Brief", 1)?;
+                chat_store::insert_assistant(
+                    conn,
+                    2,
+                    None,
+                    "openrouter",
+                    &reply(Some("Fixed."), vec![]),
+                )?;
+                reports.push(report(conn, &worker)?);
+                chat_store::insert_notice(conn, 2, "Stopped.")?;
+                reports.push(report(conn, &worker)?);
+                let call = ToolCall {
+                    id: "a".into(),
+                    name: "shell".into(),
+                    arguments: "{}".into(),
+                };
+                chat_store::insert_assistant(
+                    conn,
+                    2,
+                    None,
+                    "openrouter",
+                    &reply(None, vec![call]),
+                )?;
+                conn.execute(
+                    "UPDATE chat_sessions SET awaiting_call_id = 'a' WHERE id = 2",
+                    [],
+                )?;
+                reports.push(report(conn, &worker)?);
+                conn.execute(
+                    "UPDATE chat_sessions SET awaiting_call_id = NULL WHERE id = 2",
+                    [],
+                )?;
+                let long = "x".repeat(MAX_REPORT_CHARS + 5);
+                chat_store::insert_assistant(
+                    conn,
+                    2,
+                    None,
+                    "openrouter",
+                    &reply(Some(&long), vec![]),
+                )?;
+                reports.push(report(conn, &worker)?);
+                Ok(reports)
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            reports[0].as_deref(),
+            Some("Report from worker #2 (Fix it):\n\nFixed.")
+        );
+        assert_eq!(
+            reports[1].as_deref(),
+            Some("Worker #2 (Fix it) stopped without a final answer: Stopped.")
+        );
+        assert_eq!(reports[2], None);
+        let long = reports[3].as_deref().unwrap();
+        let heading = "Report from worker #2 (Fix it):\n\n";
+        assert!(long.starts_with(heading));
+        let left_out = heading.chars().count() + 5;
+        let tail = format!("… ({left_out} more characters)");
+        assert!(long.ends_with(&tail), "{}", &long[long.len() - 40..]);
+        assert_eq!(
+            long.chars().count(),
+            MAX_REPORT_CHARS + tail.chars().count()
+        );
+    }
+}

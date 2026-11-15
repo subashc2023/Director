@@ -557,9 +557,8 @@ impl Inference {
     }
 
     /// The most a call to `model` on `route` can cost, before it is made: `prompt_tokens` (an
-    /// estimate) and at most `output_tokens`, at its prices (`pricing::worst_case`). OpenRouter's
-    /// model is priced as its own catalog entry, Anthropic's and OpenAI's as the entry their
-    /// calls are priced as; a free provider's call costs nothing.
+    /// estimate) and at most `output_tokens`, at its prices (`pricing::worst_case`); a free
+    /// provider's call costs nothing.
     pub async fn worst_case(
         &self,
         route: &Route,
@@ -567,8 +566,35 @@ impl Inference {
         prompt_tokens: u32,
         output_tokens: u32,
     ) -> Result<UsdNanos, Unpriced> {
+        self.priced(route, model, UsdNanos::ZERO, |priced| {
+            pricing::worst_case(priced, prompt_tokens, output_tokens)
+        })
+        .await
+    }
+
+    /// `model`'s list prices on `route` per million prompt and reply tokens
+    /// (`pricing::list_prices`); a free provider's are zero.
+    pub async fn list_prices(
+        &self,
+        route: &Route,
+        model: &str,
+    ) -> Result<(UsdNanos, UsdNanos), Unpriced> {
+        let free = (UsdNanos::ZERO, UsdNanos::ZERO);
+        self.priced(route, model, free, pricing::list_prices).await
+    }
+
+    /// What `read` finds in the catalog entry `model` on `route` is priced as, or `free` for a
+    /// free provider. OpenRouter's model is priced as its own catalog entry, Anthropic's and
+    /// OpenAI's as the entry their calls are priced as.
+    async fn priced<T>(
+        &self,
+        route: &Route,
+        model: &str,
+        free: T,
+        read: impl FnOnce(&PricedModel) -> Option<T>,
+    ) -> Result<T, Unpriced> {
         let priced_as = match route.provider.pricing {
-            Pricing::Free => return Ok(UsdNanos::ZERO),
+            Pricing::Free => return Ok(free),
             Pricing::Reported => None,
             Pricing::Catalog { author, slug } => Some((author, slug)),
         };
@@ -577,9 +603,7 @@ impl Inference {
             Some((author, slug)) => pricing::find(&catalog, author, slug, model),
             None => catalog.iter().find(|listed| listed.summary.id == model),
         };
-        priced
-            .and_then(|priced| pricing::worst_case(priced, prompt_tokens, output_tokens))
-            .ok_or(Unpriced::NoPrice)
+        priced.and_then(read).ok_or(Unpriced::NoPrice)
     }
 
     /// What Anthropic's model list says of `model`, read when `anthropic_models` doesn't name it.

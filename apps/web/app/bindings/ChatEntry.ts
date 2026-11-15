@@ -9,6 +9,11 @@ import type { UsdNanos } from "./UsdNanos";
  */
 export type ChatEntry = { "kind": "user", id: number, text: string, 
 /**
+ * The agent that wrote it, a brief or a report, whose text begins by naming it; `null`
+ * for the user's own message.
+ */
+from: number | null, 
+/**
  * UTC, RFC 3339 with milliseconds, like every timestamp in the API.
  */
 created_at: string, 

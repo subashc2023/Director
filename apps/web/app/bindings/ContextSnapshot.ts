@@ -16,6 +16,10 @@ export type ContextSnapshot = {
  */
 role: AgentRole | null, 
 /**
+ * The agent that hired a manager or a worker, which its prompt names.
+ */
+hired_by: number | null, 
+/**
  * Where the chat's tools run: a machine's name, or the Director's own server.
  */
 computer: string, 

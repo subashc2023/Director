@@ -61,7 +61,8 @@ async fn replace(
     Ok(Json(db.call(move |conn| store(conn, user, input)).await?))
 }
 
-fn load(conn: &rusqlite::Connection, user: UserId) -> rusqlite::Result<ModelPins> {
+/// `user`'s pins; none until they save some.
+pub fn load(conn: &rusqlite::Connection, user: UserId) -> rusqlite::Result<ModelPins> {
     let stored: Option<String> = conn
         .query_row(
             "SELECT pins FROM model_pins WHERE user_id = ?1",

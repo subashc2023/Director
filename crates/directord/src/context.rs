@@ -32,8 +32,32 @@ returns an error, say so.
 
 /// What a foreman is told of its role, after `BASE_PROMPT`.
 pub const FOREMAN_PROMPT: &str = "\
-You are the user's foreman: the agent they hand their work to. Your model calls spend from a \
-budget the user set, so make each step worth its cost.";
+You are the user's foreman. You run their work across their computers by hiring agents with \
+delegate: a manager to own a folder for ongoing work, a worker for one job. See their machines, \
+the models you may use, your budget and your agents with overview. A brief must stand alone: the \
+agent sees nothing of this chat. Give parallel workers separate folders. Reports come back as \
+messages when an agent's turn ends, so you needn't wait in a turn. Use cheaper models for simple \
+jobs. Tell the user what you hired and why, and what came back.";
+
+/// What a manager hired by `hirer` ("agent #3") is told of its role.
+fn manager_prompt(hirer: &str) -> String {
+    format!(
+        "You are a manager, hired by {hirer}. You own this chat's folders across briefs. Do small \
+         jobs yourself, and hire workers with delegate for jobs that can run on their own or in \
+         parallel. Keep what later work here needs to know in .director/notes.md in your first \
+         folder, and read it when a brief arrives. End each turn with a short report for \
+         {hirer}: what was done, how it was checked, what is left."
+    )
+}
+
+/// What a worker hired by `hirer` is told of its role.
+fn worker_prompt(hirer: &str) -> String {
+    format!(
+        "You are a worker, hired by {hirer} for one job: the brief. You can't ask the user \
+         anything; if you're blocked or need a decision, stop and say so in your report. End \
+         with a short report: what you did, how you checked it, what is left."
+    )
+}
 
 /// What "Computer" says for a chat whose tools run on the server itself.
 pub const THIS_COMPUTER: &str = "the Director's own server";
@@ -87,10 +111,18 @@ pub fn system_text(context: &ChatContext) -> String {
     }
     lines.push(date_line(snapshot));
     let mut text = BASE_PROMPT.to_owned();
-    match snapshot.role {
-        Some(Role::Foreman) => text.push_str(&format!("\n\n{FOREMAN_PROMPT}")),
-        // Managers and workers are hired by agents, which nothing does yet (`plans/foreman.md`).
-        Some(Role::Manager | Role::Worker) | None => {}
+    let hirer = match snapshot.hired_by {
+        Some(id) => format!("agent #{id}"),
+        None => "the agent that hired you".to_owned(),
+    };
+    let role = match snapshot.role {
+        Some(Role::Foreman) => Some(FOREMAN_PROMPT.to_owned()),
+        Some(Role::Manager) => Some(manager_prompt(&hirer)),
+        Some(Role::Worker) => Some(worker_prompt(&hirer)),
+        None => None,
+    };
+    if let Some(role) = role {
+        text.push_str(&format!("\n\n{role}"));
     }
     text.push_str(&format!("\n\nEnvironment:\n{}", lines.join("\n")));
     if !context.texts.is_empty() {
@@ -211,6 +243,9 @@ pub struct ContextSnapshot {
     /// chat. A chat's role never changes. (Left out of entries from before roles.)
     #[serde(default)]
     pub role: Option<Role>,
+    /// The agent that hired a manager or a worker, which its prompt names.
+    #[serde(default)]
+    pub hired_by: Option<i64>,
     /// Where the chat's tools run: a machine's name, or the Director's own server.
     pub computer: String,
     /// That computer's OS, as Rust names it (`windows`, `linux`, `macos`).
@@ -324,6 +359,22 @@ mod tests {
             "{prompt}"
         );
         assert!(!system_text(&context(&["C:\\w"], true)).contains(FOREMAN_PROMPT));
+        // A hired agent's names the agent that hired it.
+        let mut worker = context(&["C:\\w"], true);
+        worker.snapshot.role = Some(Role::Worker);
+        worker.snapshot.hired_by = Some(3);
+        let prompt = system_text(&worker);
+        assert!(
+            prompt.starts_with(&format!(
+                "{BASE_PROMPT}\n\nYou are a worker, hired by agent #3 for one job: the brief."
+            )),
+            "{prompt}"
+        );
+        worker.snapshot.role = Some(Role::Manager);
+        assert!(
+            system_text(&worker).contains("You are a manager, hired by agent #3."),
+            "{prompt}"
+        );
         // A snapshot stored before roles is a plain chat's.
         let old: ContextSnapshot = serde_json::from_str(
             r#"{"computer":"TOWER","os":"windows","folders":[],"tools":true,"date":"2026-11-14",

@@ -167,6 +167,8 @@ pub struct QueuedMessage {
     /// What `DELETE /api/sessions/:id/queue/:id` takes; not an entry's id.
     pub id: i64,
     pub text: String,
+    /// The agent that wrote it, a brief or a report; `null` for the user's own.
+    pub from: Option<i64>,
 }
 
 #[derive(Deserialize, TS)]
@@ -400,6 +402,10 @@ pub struct Settings {
     /// An agent's budget, which each model call is checked against (`budget`); `None` for a
     /// plain chat.
     pub budget: Option<UsdNanos>,
+    /// The account it belongs to; `None` for a session no account owns.
+    pub user: Option<UserId>,
+    /// The agent that hired it, for a manager or a worker.
+    pub parent: Option<i64>,
 }
 
 const COLUMNS: &str = "id, title, role, budget_nanos, parent_id, model, hidden_toolsets, \
@@ -603,6 +609,25 @@ pub fn make_foreman(
     .map(Ok)
 }
 
+/// Makes session `id`, just created in the account and team of agent `parent`, an agent of
+/// `role` that `parent` hired, with `budget` (more than 0, as `check_budget` asks).
+pub fn make_hired(
+    conn: &Connection,
+    id: i64,
+    role: Role,
+    budget: UsdNanos,
+    parent: i64,
+) -> rusqlite::Result<Session> {
+    conn.query_row(
+        &format!(
+            "UPDATE chat_sessions SET role = ?2, budget_nanos = ?3, parent_id = ?4
+             WHERE id = ?1 RETURNING {COLUMNS}"
+        ),
+        params![id, role.as_str(), budget.nanos(), parent],
+        session_from_row,
+    )
+}
+
 /// `user`'s foreman, if they have one.
 fn foreman_of(conn: &Connection, user: UserId) -> rusqlite::Result<Option<i64>> {
     conn.query_row(
@@ -798,7 +823,7 @@ pub fn settings(conn: &Connection, id: i64) -> rusqlite::Result<Settings> {
         "SELECT s.model, s.hidden_toolsets, s.tool_policies, s.provider, s.effort,
                 s.max_output_tokens, s.folders, s.machine_id, m.name AS machine_name,
                 m.os AS machine_os, s.model_machine_id, mm.name AS model_machine_name,
-                mm.os AS model_machine_os, s.user_id, s.role, s.budget_nanos
+                mm.os AS model_machine_os, s.user_id, s.role, s.budget_nanos, s.parent_id
          FROM chat_sessions s LEFT JOIN machines m ON m.id = s.machine_id
               LEFT JOIN machines mm ON mm.id = s.model_machine_id
          WHERE s.id = ?1",
@@ -832,6 +857,8 @@ pub fn settings(conn: &Connection, id: i64) -> rusqlite::Result<Settings> {
                 this_computer: false,
                 role: role_from_row(row)?,
                 budget: money_from_row(row, "budget_nanos")?,
+                user: None,
+                parent: row.get("parent_id")?,
             };
             Ok((settings, row.get::<_, Option<i64>>("user_id")?))
         },
@@ -843,6 +870,7 @@ pub fn settings(conn: &Connection, id: i64) -> rusqlite::Result<Settings> {
     Ok(Settings {
         team: team(conn, id)?,
         this_computer,
+        user: user.map(UserId),
         ..settings
     })
 }
@@ -1086,6 +1114,8 @@ pub mod tests {
                     ("write_file", Policy::Ask),
                     ("edit_file", Policy::Allow),
                     ("shell", Policy::Allow),
+                    ("delegate", Policy::Allow),
+                    ("overview", Policy::Allow),
                 ])
             );
 

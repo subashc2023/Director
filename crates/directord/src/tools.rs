@@ -17,6 +17,7 @@ use ts_rs::TS;
 use crate::chat_completions::ToolSpec;
 use crate::money::UsdNanos;
 use crate::openrouter::{Balance, Budget, KeyStatus, OpenRouter, OpenRouterError, PeriodSpend};
+use crate::sessions::Role;
 use crate::teams::Team;
 
 /// Longest unknown tool name echoed back to the model, in characters.
@@ -37,6 +38,119 @@ pub enum Tool {
     /// Runs a command in one of the session's folders, on the machine that holds them. Stop
     /// stops it (`Op::Cancel`).
     Shell(ShellCall),
+    /// Hires an agent, or briefs one the caller hired (`chat::Chat::delegate`). Its arguments are
+    /// checked here; what they name, there.
+    Delegate(Delegation),
+    /// Shows the caller's machines, models, budget and agents (`chat::Chat::overview`).
+    Overview,
+}
+
+/// Longest brief, in characters, as long as a user's message.
+const MAX_BRIEF_CHARS: usize = 20_000;
+
+/// A `delegate` call.
+#[derive(Debug, PartialEq)]
+pub struct Delegation {
+    /// What the agent is told: not blank, at most 20,000 characters, as written.
+    pub brief: String,
+    pub to: Hire,
+}
+
+/// Whom a `delegate` call briefs.
+#[derive(Debug, PartialEq)]
+pub enum Hire {
+    New(NewAgent),
+    /// One of the caller's agents, with a new budget when one is given.
+    Agent {
+        id: i64,
+        budget: Option<UsdNanos>,
+    },
+}
+
+/// A new agent, each choice left out being the caller's own.
+#[derive(Debug, PartialEq)]
+pub struct NewAgent {
+    pub role: Role,
+    pub title: Option<String>,
+    /// A machine's name, or `agents::THIS_COMPUTER`.
+    pub machine: Option<String>,
+    pub folders: Option<Vec<String>>,
+    pub model: Option<ModelChoice>,
+    pub budget: UsdNanos,
+}
+
+/// A model as `overview` lists it: its provider, its id, and for a machine's model the machine.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelChoice {
+    pub provider: String,
+    pub model: String,
+    #[serde(default)]
+    pub on: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DelegateArguments {
+    brief: String,
+    agent: Option<i64>,
+    role: Option<String>,
+    title: Option<String>,
+    machine: Option<String>,
+    folders: Option<Vec<String>>,
+    model: Option<ModelChoice>,
+    budget_usd: Option<f64>,
+}
+
+impl DelegateArguments {
+    fn check(self) -> Result<Delegation, String> {
+        if self.brief.trim().is_empty() {
+            return Err("brief must not be blank".into());
+        }
+        if self.brief.chars().count() > MAX_BRIEF_CHARS {
+            return Err(format!(
+                "brief must be at most {MAX_BRIEF_CHARS} characters"
+            ));
+        }
+        let budget = self
+            .budget_usd
+            .map(|usd| match UsdNanos::from_usd(usd) {
+                Ok(budget) if budget > UsdNanos::ZERO => Ok(budget),
+                _ => Err("budget_usd must be more than 0".to_owned()),
+            })
+            .transpose()?;
+        let to = match self.agent {
+            Some(id) => {
+                let new_only = [
+                    self.role.is_some(),
+                    self.title.is_some(),
+                    self.machine.is_some(),
+                    self.folders.is_some(),
+                    self.model.is_some(),
+                ];
+                if new_only.contains(&true) {
+                    return Err("with agent, give only brief and budget_usd".into());
+                }
+                Hire::Agent { id, budget }
+            }
+            None => Hire::New(NewAgent {
+                role: match self.role.as_deref() {
+                    None | Some("worker") => Role::Worker,
+                    Some("manager") => Role::Manager,
+                    Some(_) => return Err("role must be worker or manager".into()),
+                },
+                title: self.title.filter(|title| !title.trim().is_empty()),
+                machine: self.machine,
+                folders: self.folders,
+                model: self.model,
+                budget: budget.ok_or("budget_usd is needed to hire an agent")?,
+            }),
+        };
+        Ok(Delegation {
+            brief: self.brief,
+            to,
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -70,6 +184,8 @@ struct Toolset {
     tools: &'static [&'static str],
     /// Offered only while the session holds a folder.
     needs_folder: bool,
+    /// Offered only to an agent that hires: a foreman or a manager (`agents::hires`).
+    hirers_only: bool,
 }
 
 /// In offer order: `specs` lists the tools in the same order.
@@ -79,24 +195,35 @@ const TOOLSETS: &[Toolset] = &[
         label: "Usage",
         tools: &["get_budget"],
         needs_folder: false,
+        hirers_only: false,
     },
     Toolset {
         id: "calculator",
         label: "Calculator",
         tools: &["calculate"],
         needs_folder: false,
+        hirers_only: false,
     },
     Toolset {
         id: "files",
         label: "Files",
         tools: &["list_dir", "read_file", "search", "write_file", "edit_file"],
         needs_folder: true,
+        hirers_only: false,
     },
     Toolset {
         id: "shell",
         label: "Shell",
         tools: &["shell"],
         needs_folder: true,
+        hirers_only: false,
+    },
+    Toolset {
+        id: "agents",
+        label: "Agents",
+        tools: &["delegate", "overview"],
+        needs_folder: false,
+        hirers_only: true,
     },
 ];
 
@@ -293,15 +420,73 @@ pub fn specs() -> Vec<ToolSpec> {
                 "additionalProperties": false,
             }),
         },
+        ToolSpec {
+            name: "delegate".into(),
+            description: "Hire an agent to work on its own, or give one you hired more work. It returns at once, and the agent's report comes back to you as a message when its turn ends. The agent sees nothing of this chat: put everything it needs in the brief.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "brief": {
+                        "type": "string",
+                        "description": "Everything the agent needs: the job, where, how to check it, and what to report. 1 to 20,000 characters."
+                    },
+                    "agent": {
+                        "type": "integer",
+                        "description": "One of your agents, from overview, to brief instead of hiring a new one. Then give only brief and budget_usd."
+                    },
+                    "role": {
+                        "type": "string",
+                        "enum": ["worker", "manager"],
+                        "description": "A worker does one job. A manager owns its folders across briefs and may hire workers. Default worker."
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "A few words for your list of agents. Default: the brief's first line."
+                    },
+                    "machine": {
+                        "type": "string",
+                        "description": "A machine's name, from overview. Default: yours."
+                    },
+                    "folders": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Folders on that machine for it to work in. Default: yours, when it is on your machine."
+                    },
+                    "model": {
+                        "type": "object",
+                        "properties": {
+                            "provider": { "type": "string" },
+                            "model": { "type": "string" },
+                            "on": { "type": ["string", "null"] }
+                        },
+                        "required": ["provider", "model"],
+                        "additionalProperties": false,
+                        "description": "A model from overview, copied as it lists it. Default: yours."
+                    },
+                    "budget_usd": {
+                        "type": "number",
+                        "exclusiveMinimum": 0,
+                        "description": "What it and the agents it hires may spend, in dollars, at most your own budget. Needed to hire; with agent, its new budget."
+                    }
+                },
+                "required": ["brief"],
+                "additionalProperties": false,
+            }),
+        },
+        ToolSpec {
+            name: "overview".into(),
+            description: "See what you can hire with and whom you've hired: the user's machines, the models you may use with their prices and windows, your budget, and your agents with what each is doing.".into(),
+            parameters: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+        },
     ]
 }
 
 /// The tools that change state when they run. Every other tool only reads.
-const WRITING_TOOLS: [&str; 3] = ["write_file", "edit_file", "shell"];
+const WRITING_TOOLS: [&str; 4] = ["write_file", "edit_file", "shell", "delegate"];
 
 /// The few words a client shows for each tool. The model reads the tool's `description`
 /// instead, which also carries the rules for calling it.
-const SUMMARIES: [(&str, &str); 8] = [
+const SUMMARIES: [(&str, &str); 10] = [
     ("get_budget", "Check credit balance and spend"),
     ("calculate", "Do arithmetic"),
     ("list_dir", "List folder contents"),
@@ -310,6 +495,8 @@ const SUMMARIES: [(&str, &str); 8] = [
     ("write_file", "Create or overwrite a file"),
     ("edit_file", "Replace text in a file"),
     ("shell", "Run a command"),
+    ("delegate", "Hire or brief an agent"),
+    ("overview", "See machines, models and agents"),
 ];
 
 /// What a client shows about a tool, in the order the model is offered them.
@@ -347,6 +534,8 @@ pub struct ToolsetInfo {
     pub tools: Vec<ToolInfo>,
     /// Offered only while the session holds a folder.
     pub needs_folder: bool,
+    /// Offered only to a foreman or a manager, the agents that hire.
+    pub hirers_only: bool,
 }
 
 /// Every toolset with its tools, in offer order.
@@ -357,6 +546,7 @@ pub fn toolsets() -> Vec<ToolsetInfo> {
             id: set.id.to_owned(),
             label: set.label.to_owned(),
             needs_folder: set.needs_folder,
+            hirers_only: set.hirers_only,
             tools: infos()
                 .into_iter()
                 .filter(|info| set.tools.contains(&info.name.as_str()))
@@ -378,14 +568,21 @@ pub fn needs_folder(id: &str) -> bool {
     TOOLSETS.iter().any(|set| set.id == id && set.needs_folder)
 }
 
-/// The tools offered to a session that has hidden the toolsets `hidden`, and does or doesn't
-/// hold a folder (`has_folders`).
-pub fn offered_specs(hidden: &[String], has_folders: bool) -> Vec<ToolSpec> {
+/// Whether toolset `id` is offered only to an agent that hires.
+pub fn hirers_only(id: &str) -> bool {
+    TOOLSETS.iter().any(|set| set.id == id && set.hirers_only)
+}
+
+/// The tools offered to a session that has hidden the toolsets `hidden`, does or doesn't hold a
+/// folder (`has_folders`), and is or isn't an agent that hires (`hires`).
+pub fn offered_specs(hidden: &[String], has_folders: bool, hires: bool) -> Vec<ToolSpec> {
     specs()
         .into_iter()
         .filter(|spec| {
             toolset_of(&spec.name).is_some_and(|id| {
-                !hidden.iter().any(|hidden| hidden == id) && (has_folders || !needs_folder(id))
+                !hidden.iter().any(|hidden| hidden == id)
+                    && (has_folders || !needs_folder(id))
+                    && (hires || !hirers_only(id))
             })
         })
         .collect()
@@ -453,6 +650,14 @@ impl Tool {
                 Ok(Tool::Calculate {
                     expression: args.expression,
                 })
+            }
+            "delegate" => {
+                let args: DelegateArguments = serde_json::from_str(arguments).map_err(invalid)?;
+                Ok(Tool::Delegate(args.check()?))
+            }
+            "overview" => {
+                serde_json::from_str::<NoArguments>(arguments).map_err(invalid)?;
+                Ok(Tool::Overview)
             }
             _ => {
                 if let Some(file) = FileTool::parse(name, arguments)? {
@@ -940,13 +1145,17 @@ mod tests {
                 "search",
                 "write_file",
                 "edit_file",
-                "shell"
+                "shell",
+                "delegate",
+                "overview"
             ]
         );
         let writes: Vec<bool> = infos.iter().map(|i| i.writes).collect();
         assert_eq!(
             writes,
-            [false, false, false, false, false, true, true, true]
+            [
+                false, false, false, false, false, true, true, true, true, false
+            ]
         );
         assert!(specs().iter().all(|s| !s.description.is_empty()));
         // The model sees the output's shape; descriptions don't spend tokens restating the format.
@@ -972,7 +1181,7 @@ mod tests {
     #[test]
     fn hidden_toolsets_are_left_out_of_the_offer() {
         let offered = |hidden: &[&str]| -> Vec<String> {
-            offered_specs(&names(hidden), false)
+            offered_specs(&names(hidden), false, false)
                 .into_iter()
                 .map(|s| s.name)
                 .collect()
@@ -984,9 +1193,108 @@ mod tests {
     }
 
     #[test]
+    fn the_agents_tools_are_offered_only_to_an_agent_that_hires() {
+        let offered = |hidden: &[&str], hires: bool| -> Vec<String> {
+            offered_specs(&names(hidden), false, hires)
+                .into_iter()
+                .map(|s| s.name)
+                .collect()
+        };
+        assert_eq!(
+            offered(&[], true),
+            ["get_budget", "calculate", "delegate", "overview"]
+        );
+        assert_eq!(offered(&[], false), ["get_budget", "calculate"]);
+        assert_eq!(offered(&["agents"], true), ["get_budget", "calculate"]);
+        assert!(hirers_only("agents") && !hirers_only("files"));
+    }
+
+    #[test]
+    fn a_delegate_call_hires_with_defaults_or_briefs_an_agent_and_bad_ones_say_why() {
+        assert_eq!(
+            Tool::parse("delegate", r#"{"brief":"Fix it.","budget_usd":0.5}"#),
+            Ok(Tool::Delegate(Delegation {
+                brief: "Fix it.".into(),
+                to: Hire::New(NewAgent {
+                    role: Role::Worker,
+                    title: None,
+                    machine: None,
+                    folders: None,
+                    model: None,
+                    budget: UsdNanos::from_usd(0.5).unwrap(),
+                }),
+            }))
+        );
+        let manager = r#"{"brief":"Own it.","role":"manager","title":"Docs","machine":"TOWER",
+                         "folders":["C:\\w"],"budget_usd":2,
+                         "model":{"provider":"machine","model":"qwen","on":"TOWER"}}"#;
+        assert_eq!(
+            Tool::parse("delegate", manager),
+            Ok(Tool::Delegate(Delegation {
+                brief: "Own it.".into(),
+                to: Hire::New(NewAgent {
+                    role: Role::Manager,
+                    title: Some("Docs".into()),
+                    machine: Some("TOWER".into()),
+                    folders: Some(vec!["C:\\w".into()]),
+                    model: Some(ModelChoice {
+                        provider: "machine".into(),
+                        model: "qwen".into(),
+                        on: Some("TOWER".into()),
+                    }),
+                    budget: UsdNanos::from_usd(2.0).unwrap(),
+                }),
+            }))
+        );
+        assert_eq!(
+            Tool::parse("delegate", r#"{"brief":"More.","agent":7}"#),
+            Ok(Tool::Delegate(Delegation {
+                brief: "More.".into(),
+                to: Hire::Agent {
+                    id: 7,
+                    budget: None
+                },
+            }))
+        );
+        let long = json!({ "brief": "x".repeat(MAX_BRIEF_CHARS + 1), "budget_usd": 1 }).to_string();
+        for (arguments, expected) in [
+            (
+                r#"{"brief":"  ","budget_usd":1}"#,
+                "brief must not be blank",
+            ),
+            (long.as_str(), "brief must be at most 20000 characters"),
+            (
+                r#"{"brief":"x","budget_usd":0}"#,
+                "budget_usd must be more than 0",
+            ),
+            (
+                r#"{"brief":"x","budget_usd":-1}"#,
+                "budget_usd must be more than 0",
+            ),
+            (r#"{"brief":"x"}"#, "budget_usd is needed to hire an agent"),
+            (
+                r#"{"brief":"x","role":"foreman","budget_usd":1}"#,
+                "role must be worker or manager",
+            ),
+            (
+                r#"{"brief":"x","agent":7,"role":"worker"}"#,
+                "with agent, give only brief and budget_usd",
+            ),
+            (
+                r#"{"brief":"x","budget_usd":1,"boss":true}"#,
+                "unknown field",
+            ),
+        ] {
+            let err = Tool::parse("delegate", arguments).unwrap_err();
+            assert!(err.contains(expected), "{arguments}: {err}");
+        }
+        assert_eq!(Tool::parse("overview", ""), Ok(Tool::Overview));
+    }
+
+    #[test]
     fn the_file_tools_are_offered_only_with_a_folder() {
         let offered = |hidden: &[&str], has_folders: bool| -> Vec<String> {
-            offered_specs(&names(hidden), has_folders)
+            offered_specs(&names(hidden), has_folders, false)
                 .into_iter()
                 .map(|s| s.name)
                 .collect()
@@ -1077,6 +1385,8 @@ mod tests {
                 ("write_file".to_owned(), Policy::Allow),
                 ("edit_file".to_owned(), Policy::Allow),
                 ("shell".to_owned(), Policy::Allow),
+                ("delegate".to_owned(), Policy::Allow),
+                ("overview".to_owned(), Policy::Allow),
             ])
         );
     }
@@ -1092,6 +1402,7 @@ mod tests {
                 "write_file" => r#"{"path":"a","content":""}"#,
                 "edit_file" => r#"{"path":"a","old_text":"x","new_text":"y"}"#,
                 "shell" => r#"{"command":"git status"}"#,
+                "delegate" => r#"{"brief":"x","budget_usd":1}"#,
                 _ => "{}",
             };
             assert!(Tool::parse(&spec.name, args).is_ok(), "{}", spec.name);
