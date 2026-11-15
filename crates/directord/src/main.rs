@@ -129,7 +129,7 @@ async fn run() -> Result<(), BoxError> {
     let repaired = db
         .call(|conn| {
             let tx = conn.transaction()?;
-            let repaired = chat_store::repair_interrupted(&tx)?;
+            let repaired = agents::repair_interrupted(&tx)?;
             tx.commit()?;
             Ok(repaired)
         })
@@ -219,6 +219,9 @@ async fn run() -> Result<(), BoxError> {
         .await
         .map_err(|err| format!("binding {addr}: {err}"))?;
     tracing::info!(%addr, db = %db_path.display(), "directord listening");
+    chat.wake_agents()
+        .await
+        .map_err(|err| format!("waking the agents with messages waiting: {err}"))?;
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             tokio::signal::ctrl_c()

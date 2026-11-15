@@ -575,6 +575,13 @@ Each step leaves `cargo test --workspace`, fmt, clippy and `pnpm check` green, a
      your message not unpausing, or keeping the count; a brief not unpausing; one turn more, or
      none counted; a short budget not pausing, a held-up one pausing, and `held_up` counting the
      holds) fails one.
+   - **6d,** restarts: startup's repair queues each interrupted agent's report for its parent,
+     with the repair's own notice ("The previous turn was interrupted before it finished.") in
+     place of "interrupted by a restart", and once the server listens every chat an agent's
+     message waits in is woken (`Chat::wake_agents`). Known limits: a report queued by a worker
+     you stopped as the server died wakes its parent at the next start, and an agent woken
+     before its machines reconnect finds them offline. 652 tests (588 in directord); each of 2
+     mutants fails the restart test.
 7. **The session list stream.**
 8. **The web app.**
 9. **The ledger,** with migration 32, the Usage tab, and OpenRouter's pages moved.

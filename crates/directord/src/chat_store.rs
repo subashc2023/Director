@@ -833,9 +833,9 @@ pub fn end_turn(conn: &Connection, session: i64) -> rusqlite::Result<()> {
 /// when the last process ended, so its transcript says so without a message sent, and marks no
 /// session as running one or holding anything against its budget. A turn that had stopped to ask
 /// the user sets its question just before it ends, so such a session keeps its question. What is
-/// queued waits for the next message, as after any turn. How many were repaired. Call it in a
+/// queued waits for the next message, as after any turn. The sessions it repaired. Call it in a
 /// transaction.
-pub fn repair_interrupted(conn: &Connection) -> rusqlite::Result<usize> {
+pub fn repair_interrupted(conn: &Connection) -> rusqlite::Result<Vec<i64>> {
     let sessions: Vec<i64> = conn
         .prepare(
             "SELECT id FROM chat_sessions WHERE turn IS NOT NULL AND awaiting_call_id IS NULL",
@@ -854,7 +854,7 @@ pub fn repair_interrupted(conn: &Connection) -> rusqlite::Result<usize> {
         "UPDATE chat_sessions SET reserved_nanos = 0 WHERE reserved_nanos <> 0",
         [],
     )?;
-    Ok(sessions.len())
+    Ok(sessions)
 }
 
 /// Characters an entry adds to a request, as SQL: what a context's size is estimated from
@@ -1780,7 +1780,7 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(repaired, 1);
+        assert_eq!(repaired, [1]);
         assert_eq!(
             kinds_of,
             [

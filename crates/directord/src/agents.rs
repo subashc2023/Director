@@ -5,7 +5,7 @@
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::auth::UserId;
-use crate::chat_store::PATH;
+use crate::chat_store::{self, PATH};
 use crate::machines::OnMachine;
 use crate::sessions::{AgentRef, Role};
 
@@ -94,6 +94,24 @@ pub fn hired_by(conn: &Connection, id: i64) -> rusqlite::Result<Vec<AgentRef>> {
     )?
     .query_map([id], crate::sessions::agent_from_row)?
     .collect()
+}
+
+/// At startup, before anything is served: repairs every turn the last process left running
+/// (`chat_store::repair_interrupted`), and queues the report of each hired agent's among them for
+/// the agent that hired it, saying how its turn stopped. The agents with messages waiting wake
+/// once the server runs (`Chat::wake_agents`). How many turns were repaired. Call it in a
+/// transaction.
+pub fn repair_interrupted(conn: &Connection) -> rusqlite::Result<usize> {
+    let repaired = chat_store::repair_interrupted(conn)?;
+    for &id in &repaired {
+        let Some((agent, Some(parent))) = agent(conn, id)? else {
+            continue;
+        };
+        if let Some(text) = report(conn, &agent)? {
+            chat_store::queue_from(conn, parent, id, &text)?;
+        }
+    }
+    Ok(repaired.len())
 }
 
 /// An entry's id, text and tool calls, as `report` reads them.

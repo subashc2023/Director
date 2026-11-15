@@ -1982,6 +1982,27 @@ impl Chat {
         Ok(())
     }
 
+    /// At startup, once the server listens: wakes every chat an agent's message waits in, such as
+    /// a report `agents::repair_interrupted` or the last shutdown queued. As any wake, it starts
+    /// nothing in a paused chat or one waiting for the user's decision.
+    pub async fn wake_agents(self: &Arc<Self>) -> rusqlite::Result<()> {
+        let waiting: Vec<i64> = self
+            .db
+            .call(|conn| {
+                conn.prepare(
+                    "SELECT DISTINCT session_id FROM chat_queue
+                     WHERE from_session_id IS NOT NULL ORDER BY session_id",
+                )?
+                .query_map([], |row| row.get(0))?
+                .collect()
+            })
+            .await?;
+        for id in waiting {
+            self.wake(id).await?;
+        }
+        Ok(())
+    }
+
     /// When session `id` is a hired agent whose own agents have all stopped working: queues the
     /// report of its turn that just ended for the agent that hired it (`agents::report`), and
     /// returns that agent, to wake, unless the user stopped this one (`Paused::Stopped`): then
@@ -11052,6 +11073,47 @@ mod tests {
             2,
             "the price list and the worker's call"
         );
+    }
+
+    /// After a restart, the worker turn the crash cut off is repaired and its foreman gets the
+    /// report, whose turn starts once the server runs; the worker waits for a brief.
+    #[tokio::test]
+    async fn after_a_restart_an_interrupted_workers_foreman_gets_its_report_and_runs() {
+        let mut h = harness(vec![vendor_model_prices(), text_reply("Noted.")]).await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let worker = hire(&h, SESSION, "worker", 10_000_000).await;
+        // As a crash leaves it: the worker's brief stored, its turn still marked running.
+        h.db.call(move |conn| {
+            chat_store::queue_from(conn, worker, SESSION, "Go.")?;
+            chat_store::deliver_queued(conn, worker)?;
+            chat_store::begin_turn(conn, worker, TurnKind::Messages)
+        })
+        .await
+        .unwrap();
+
+        let repaired =
+            h.db.call(|conn| {
+                let tx = conn.transaction()?;
+                let repaired = agents::repair_interrupted(&tx)?;
+                tx.commit()?;
+                Ok(repaired)
+            })
+            .await
+            .unwrap();
+        assert_eq!(repaired, 1);
+        h.chat.wake_agents().await.unwrap();
+        until(&h, SESSION, &["user", "assistant"]).await;
+        let ChatEntry::User { text, from, .. } = &h.transcript().await[0] else {
+            panic!()
+        };
+        let report = format!(
+            "Worker #{worker} (hired) stopped without a final answer: The previous turn was \
+             interrupted before it finished."
+        );
+        assert_eq!((text, *from), (&report, Some(worker)));
+        assert_eq!(kinds(&h.transcript_of(worker).await), ["user", "notice"]);
+        h.chat.wait_idle().await;
     }
 
     async fn paused_of(h: &Harness, session: i64) -> Option<Paused> {

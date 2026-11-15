@@ -188,6 +188,10 @@ features:
       tree's root (`unattended_turns`), which the user's word anywhere in the tree sets back to
       0: past 100, the woken chat pauses with a notice (`unattended`), so free models can't loop
       unwatched.
+    - **Restarts.** Startup repairs the turns the last run left running, as for any chat, and a
+      hired agent among them queues its report ("…stopped without a final answer: The previous
+      turn was interrupted…") for its parent. A turn a shutdown stopped has queued its report
+      already. Once the server listens, every chat an agent's message waits in is woken.
   - **Turns.** A turn runs as a background task that appends every step to `chat_entries` as it
     happens, and the UI follows it over the session's events stream (below). One turn runs per
     session, at most four per team, and at most `DIRECTOR_MAX_TURNS` (16) across the server. Of
