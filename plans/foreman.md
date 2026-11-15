@@ -644,7 +644,25 @@ Each step leaves `cargo test --workspace`, fmt, clippy and `pnpm check` green, a
     - **The restart:** both interruption reports, and the foreman's turn on them; its transcript
       ends with 33 entries.
 
-    **The paid check** waits for your approval.
+    **The paid check,** approved and run on the same build, passed whole and cost $0.003281,
+    well under its $0.20 cap. Claude Haiku 5.5 was the foreman, on a QA daemon with only the
+    Anthropic key, and was asked to have two workers on its own model write `rivers.txt` (a
+    three-line poem) and `primes.txt` (the first ten primes), check them and report.
+    - **How it worked:** it called `overview` first. It then hired the two workers, one
+      `delegate` call each, giving each $0.05, the model as `overview` listed it, and a brief
+      that named the folder, the file, the content and the report it wanted. Both workers
+      wrote their file in one call and reported. The foreman read both files after the
+      reports, then answered. It took 21 s.
+    - **Costs:** 12 calls (8 by the foreman, 2 by each worker), none unpriced. The tree's spend
+      equals the sum of its three chats' spends, nothing was held once it was idle, and the
+      ledger's single tree row and its Anthropic row both show 12 calls and $0.003281. No
+      call came in the 30 s after. Prices are from OpenRouter's catalog, $0.10 and $0.50 per
+      million tokens; the first call's $0.000575 checks by hand, cache writes included.
+    - **Two things the model did:**
+      - **It tried `get_budget` to learn the cost.** That tool reads OpenRouter credits, so
+        with no OpenRouter key it errored, and the foreman then called `overview`.
+      - **It reported only the workers' cost.** It gave $0.0011, though `overview` showed the
+        tree's $0.0031 and the foreman's own calls were two thirds of it.
 
 Steps 5 and 6 go out together: step 5 alone has no Stop for a tree. Nothing is pushed or deployed
 without your approval. No new dependencies.
