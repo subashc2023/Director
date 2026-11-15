@@ -1,6 +1,7 @@
 # Phase C: machines as supply
 
-Status: **approved 2026-11-15 with the four picks below.** Parent plan: `plans/v1-roadmap.md`, phase C.
+Status: **approved 2026-11-15 with the four picks below; built 2026-11-15**, not pushed or
+deployed; progress at the end. Parent plan: `plans/v1-roadmap.md`, phase C.
 Follows phase B (`plans/host-load-and-tenancy.md`), built and pushed, not deployed.
 
 ## Goal
@@ -494,3 +495,29 @@ subscriptions later.
      still ready: its call fails `Unavailable`, which a turn tries again.
    - Removal clears `model_machine_id` and keeps provider `machine`, so the chat answers "pick
      another model" (503) instead of moving anywhere on its own.
+5. **Done (dda9a29).** The web app. Machine models sit at the end of More models, one section per
+   online machine that offers them ("On gufo"); the model lists are kept per source (a provider,
+   or `machine:<id>`), so the Config tab treats a machine's model like any other. Checked in the
+   browser: the chip ("fake-… · gufo"), the section with the chat's model ticked, the Config tab
+   (gufo, 33K tokens, free), Settings → Machines ("Online · offers models"), and the offline note.
+6. **Done (663885d).** `install` and `uninstall`; `run` exits 0 once removed. Checked on WSL's
+   Ubuntu with systemd (`wsl-install-check.sh`): the unit starts, runs again after a restart, exits
+   0 and stays stopped (0 restarts, 15 s on) once its server refuses the token, and uninstall
+   removes it. Its stand-in server had to speak HTTP/1.1: the WebSocket client refuses an HTTP/1.0
+   answer before reading its status, which directord never sends. macOS not checked.
+7. **Done.** The end-to-end check (`e2e-phase-c.mjs`, release builds, the QA daemon on 7787, a
+   real director-machine, the fake model server streaming 240 tokens over 6 s), run three times
+   with the same results:
+   - **Idle:** 0 requests from the machine over 60 s; its one request was the link's upgrade.
+     It stayed online throughout.
+   - **A chat on its model:** 120 to 121 live updates over 7.5 to 7.8 s; the whole reply stored;
+     cost 0; the context window 32,768, as stated.
+   - **Stop mid-reply:** the model server saw its connection closed 1 to 3 ms after the Stop
+     request.
+   - **Killing director-machine mid-reply:** the list showed it offline 62 to 66 ms later; the
+     turn noted the failure and tried again. Restarted, it linked again and the folder menu
+     worked.
+   - **Removal:** director-machine exited 0; the chat kept provider `machine`, lost its machine,
+     and sending answered 503 "pick another model". The machine's log never held its token.
+   - **Not checked:** `tailscale serve` passing the WebSocket (at the deploy, which needs your
+     approval), macOS's `install`.
