@@ -279,11 +279,23 @@ Its config, holding the machine's token, is `machine.json`:
 - **Access:** only its owner can read it on Unix, and `%APPDATA%` is the user's own on Windows.
 - **Served:** nothing in that folder is ever served.
 
-To start it at login, the program doesn't install itself yet. Use the OS's own way:
+To start it at login, with the config in use now:
 
-- **Windows:** a shortcut to `director-machine.exe run` in the Startup folder (`shell:startup`).
-- **macOS:** a launchd agent in `~/Library/LaunchAgents` with `RunAtLoad`.
-- **Linux:** a systemd user unit with `ExecStart=/path/to/director-machine run` and `Restart=on-failure`, enabled with `systemctl --user enable --now`.
+```bash
+director-machine install
+```
+
+- **Linux:** a systemd user unit, `~/.config/systemd/user/director-machine.service`, started now
+  and at each login, and again 10 s after a failure. Its log: `journalctl --user -u
+  director-machine`. On a computer nobody signs in to, also run `loginctl enable-linger $USER`
+  once (it may need an admin).
+- **macOS:** a launchd agent, `~/Library/LaunchAgents/com.director.machine.plist`, started now and
+  at each login, and again after a failure. Its log: `~/Library/Logs/director-machine.log`.
+- **Windows:** not yet; put a shortcut to `director-machine.exe run` in the Startup folder
+  (`shell:startup`).
+
+`director-machine uninstall` stops it and removes the unit or agent. A removed machine's program
+exits without an error (0), so neither service manager starts it again.
 
 ## Check
 
