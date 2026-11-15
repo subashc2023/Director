@@ -1,7 +1,7 @@
 # Append-only requests: the tools freeze with the system prompt
 
-Status: **approved and built** (2f9a85e, 98eb94e, dafd103), with both open questions answered
-as proposed. Not pushed or deployed; the paid check below waits for approval. Follows phase A
+Status: **approved, built** (2f9a85e, 98eb94e, dafd103) **and the paid check passed**, with both
+open questions answered as proposed. Not pushed or deployed. Follows phase A
 (`plans/harness-core.md`) and d125de3 (Claude's thinking goes back in every turn).
 
 ## Progress
@@ -30,6 +30,13 @@ as proposed. Not pushed or deployed; the paid check below waits for approval. Fo
   - adding a first folder before call 4 wrote one fresh system entry, with the file tools and
     without `get_budget`;
   - call 4's messages differ from call 3's only where the fresh prompt now holds the change.
+- **Paid check, passed ($0.0018, session 5, Haiku 5.5 at effort high).** Session 4's turns 2 to 4
+  without its first turn and compaction (`paid-check.ps1 -Short`), to stay under $0.01:
+  - the call after hiding `calculator` read 11,669 tokens from the cache and wrote 51, where
+    session 4's wrote 12,798 and read none;
+  - the next request still sends `calculate`, and both earlier replies keep their thinking;
+  - no warnings in the daemon log. The account doesn't enforce Claude's thinking check, so this
+    shows the cache, not the check.
 
 ## Goal
 
