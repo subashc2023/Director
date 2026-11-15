@@ -330,7 +330,13 @@ Each leaves `cargo test --workspace`, fmt, clippy and `pnpm check` green, and ca
 - [x] 2. Events stream, beside `/live`. Eight mutants caught by three new tests and the 404
   test. "Live news after the final state" is caught by timing (the test sees it when the turn
   has ended by the stream's last read), not by construction.
-- [ ] 3. Client on the stream, `/live` removed
+- [x] 3. Client on the stream, `/live` removed. Measured in the browser against the fake
+  Ollama (240 tokens over 6 s), from a loaded page: **6 requests for one streamed reply**
+  (the send, one events stream held 7.5 s, two context reads at the start, the chat list and
+  context at the end), against 141 in 9 s before. Killing the daemon mid-reply shows "Lost
+  touch with directord, retrying: the connection dropped", and the page recovers on its own
+  when it's back. A stream refused with a 401 (the daemon restarted on an empty data folder)
+  sends the page to sign-in.
 - [ ] 4. Turn slots
 - [ ] 5. Ollama only when set, owner's teams only
 - [ ] 6. Per-address limits

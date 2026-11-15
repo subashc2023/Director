@@ -34,8 +34,8 @@ import { errorText } from "./load";
 import { MessageRail } from "./message-rail";
 import { useShell, type ChatView, type ConfigPatch, type ToolPolicies } from "./shell-state";
 
-/** How often a running turn is polled for new entries. */
-const POLL_MS = 1000;
+/** How long after a refused events stream a new one opens, while the turn runs. */
+const RECONNECT_MS = 1000;
 /** A draft's defaults, kept stable so the published view only changes when something does. */
 const NONE: string[] = [];
 const NO_POLICIES: ToolPolicies = {};
@@ -54,7 +54,7 @@ const HOLD_MS = 500;
 /** How far (px) a touch can drift and still count as holding still rather than scrolling. */
 const HOLD_SLOP = 10;
 
-/** The model call in flight, as far as it has streamed in (from `/live`). */
+/** The model call in flight, as far as it has streamed in (from the events stream). */
 interface LiveCall {
   call: number;
   thinking: string;
@@ -68,6 +68,11 @@ function append(entries: ChatEntry[], incoming: ChatEntry[]): ChatEntry[] {
   const last = entries.at(-1)?.id ?? 0;
   const fresh = incoming.filter((entry) => entry.id > last);
   return fresh.length === 0 ? entries : [...entries, ...fresh];
+}
+
+/** An events stream event's data. Unchecked, as in `api`: T comes from bindings/. */
+function parsed<T>(event: MessageEvent<string>): T {
+  return JSON.parse(event.data) as T;
 }
 
 /** A turn is a user message and everything the Director did in answer to it. */
@@ -104,17 +109,18 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
   const [sending, setSending] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [pollError, setPollError] = useState<string | null>(null);
+  /** Why the events stream is down, while it is. */
+  const [streamError, setStreamError] = useState<string | null>(null);
   const [configError, setConfigError] = useState<string | null>(null);
   /** The finished turn whose reply's actions are open in a sheet: its first entry's id. */
   const [replySheet, setReplySheet] = useState<number | null>(null);
   const [live, setLive] = useState<LiveCall | null>(null);
+  /** Counts the events streams opened again after one was refused, to open the next. */
+  const [reconnects, setReconnects] = useState(0);
   const lastId = useRef(0);
   const wasRunning = useRef(running);
   const end = useRef<HTMLDivElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
-  /** Runs the entries poll now instead of at its next tick; a no-op while no turn runs. */
-  const pollNow = useRef(() => {});
   const sessionId = session?.id ?? null;
 
   useEffect(() => {
@@ -146,117 +152,69 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
     return () => observer.disconnect();
   }, [hasTranscript]);
 
-  // While a turn runs, ask only for what's new. Each request starts after the previous one
-  // finished, so a slow daemon is never hit with overlapping polls; one asked for meanwhile runs
-  // right after.
+  // While a turn runs, follow the session's events: a `state` whenever the session changes (its
+  // new entries, the queue, the title), and a `live` update as the call in flight streams. The
+  // daemon sends a stored reply's entry before the next call replaces its live copy. The stream
+  // ends with the turn, and EventSource reconnects by itself from the newest entry it was sent.
   useEffect(() => {
     if (!running || sessionId === null) {
       setStopping(false);
-      return;
-    }
-    let cancelled = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let inFlight = false;
-    let again = false;
-    const poll = async () => {
-      clearTimeout(timer);
-      if (inFlight) {
-        again = true;
-        return;
-      }
-      inFlight = true;
-      try {
-        const state = await api<SessionState>(`/sessions/${sessionId}?after=${lastId.current}`);
-        if (cancelled) return;
-        setEntries((current) => append(current, state.entries));
-        setSession(state.session);
-        setAwaitingReview(state.awaiting_review);
-        setQueued(state.queued);
-        setRunning(state.session.running);
-        setPollError(null);
-      } catch (cause) {
-        if (cancelled) return;
-        setPollError(errorText(cause));
-      } finally {
-        inFlight = false;
-      }
-      if (again) {
-        again = false;
-        void poll();
-      } else {
-        timer = setTimeout(poll, POLL_MS);
-      }
-    };
-    pollNow.current = () => void poll();
-    timer = setTimeout(poll, POLL_MS);
-    return () => {
-      cancelled = true;
-      clearTimeout(timer);
-      pollNow.current = () => {};
-    };
-  }, [running, sessionId]);
-
-  // While a turn runs, follow its call in flight as it streams in: each request waits on the
-  // daemon until there is more than this page has (a long poll), then this asks again from where
-  // that answer ended.
-  useEffect(() => {
-    if (!running || sessionId === null) {
       setLive(null);
       return;
     }
     let cancelled = false;
-    void (async () => {
-      let current: LiveCall | null = null;
-      let have = "call=0&thinking=0&text=0&stored=false";
-      while (!cancelled) {
-        let update: LiveUpdate;
-        try {
-          update = await api<LiveUpdate>(`/sessions/${sessionId}/live?${have}`);
-        } catch {
-          // The entries poll says so when the daemon is out of reach; try again at its pace.
-          await new Promise((resolve) => setTimeout(resolve, POLL_MS));
-          continue;
-        }
-        if (cancelled) return;
-        // Asked after the turn ended: no call in flight. Keep showing the last one until the
-        // entries poll brings its stored reply.
-        if (!update.running && update.call === 0) {
-          pollNow.current();
-          return;
-        }
-        // The daemon stores a call's reply before it starts the next call. When the next call
-        // starts within one answer, the reply's entry never shows here: fetch the entries before
-        // the live copy goes, so the reply doesn't leave the screen until the poll's next tick.
-        // Both state changes land in one render.
-        const stored = current?.entry ?? null;
-        if (current !== null && update.call !== current.call && (stored === null || lastId.current < stored)) {
-          try {
-            const state = await api<SessionState>(`/sessions/${sessionId}?after=${lastId.current}`);
-            if (!cancelled) setEntries((entries) => append(entries, state.entries));
-          } catch {
-            // The entries poll says so when the daemon is out of reach, and brings the reply.
-          }
-          if (cancelled) return;
-        }
-        const before: Pick<LiveCall, "thinking" | "text"> =
-          update.reset || current === null ? { thinking: "", text: "" } : current;
-        current = {
-          call: update.call,
-          thinking: before.thinking + update.thinking,
-          text: before.text + update.text,
-          entry: update.entry,
-        };
-        setLive(current);
-        have = `call=${update.call}&thinking=${update.thinking_end}&text=${update.text_end}&stored=${update.entry !== null}`;
-        // The reply is stored, or the turn is over: fetch the entries now, not at the next tick.
-        if (update.entry !== null || !update.running) pollNow.current();
-        if (!update.running) return;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    let current: LiveCall | null = null;
+    const source = new EventSource(`/api/sessions/${sessionId}/events?after=${lastId.current}`);
+    const apply = (state: SessionState) => {
+      setEntries((entries) => append(entries, state.entries));
+      setSession(state.session);
+      setAwaitingReview(state.awaiting_review);
+      setQueued(state.queued);
+      setStreamError(null);
+      if (!state.session.running) {
+        source.close();
+        setRunning(false);
       }
-    })();
+    };
+    source.addEventListener("state", (event: MessageEvent<string>) => apply(parsed<SessionState>(event)));
+    source.addEventListener("live", (event: MessageEvent<string>) => {
+      const update = parsed<LiveUpdate>(event);
+      const before = update.reset || current === null ? { thinking: "", text: "" } : current;
+      current = {
+        call: update.call,
+        thinking: before.thinking + update.thinking,
+        text: before.text + update.text,
+        entry: update.entry,
+      };
+      setLive(current);
+      setStreamError(null);
+    });
+    source.onerror = () => {
+      if (source.readyState !== EventSource.CLOSED) {
+        setStreamError("the connection dropped");
+        return;
+      }
+      // Refused rather than dropped: signed out, the session gone, or a proxy whose daemon is
+      // down, none of which EventSource retries. A plain request says which (a 401 goes to sign
+      // in), and a new stream follows a second later while the turn still runs.
+      api<SessionState>(`/sessions/${sessionId}?after=${lastId.current}`).then(
+        (state) => {
+          if (!cancelled) apply(state);
+        },
+        (cause: unknown) => {
+          if (!cancelled) setStreamError(errorText(cause));
+        },
+      ).finally(() => {
+        if (!cancelled) retry = setTimeout(() => setReconnects((n) => n + 1), RECONNECT_MS);
+      });
+    };
     return () => {
       cancelled = true;
+      clearTimeout(retry);
+      source.close();
     };
-  }, [running, sessionId]);
+  }, [running, sessionId, reconnects]);
 
   // The chat list shows when each session was last updated and whether it is running.
   useEffect(() => {
@@ -364,7 +322,7 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
   );
   useEffect(() => setView(view), [view, setView]);
   useEffect(() => () => setView(null), [setView]);
-  // Kept stable between polls that bring nothing, so the rail doesn't re-measure for no reason.
+  // Kept stable while the entries don't change, so the rail doesn't re-measure for no reason.
   const userMessages = useMemo(() => entries.filter((entry): entry is UserEntry => entry.kind === "user"), [entries]);
 
   /** Answers the call the turn stopped at; allowing it resumes the turn. */
@@ -429,7 +387,7 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
         setQueued((current) => [...current, reply.message]);
       } else {
         setEntries((current) => append(current, [reply.entry]));
-        // Any messages left queued were stored ahead of it: the poll brings them.
+        // Any messages left queued were stored ahead of it: the events stream brings them.
         setQueued([]);
         setRunning(true);
       }
@@ -650,9 +608,9 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
                 </section>
               );
             })}
-            {pollError && (
+            {streamError && (
               <p role="alert" className="error">
-                Lost touch with directord, retrying: {pollError}
+                Lost touch with directord, retrying: {streamError}
               </p>
             )}
             <div ref={end} />

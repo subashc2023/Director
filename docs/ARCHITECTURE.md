@@ -134,22 +134,23 @@ features:
     - The user's decision goes to `POST /api/sessions/:id/decision`. Allow resumes the turn with
       that call. Deny answers it and ends the turn. A new message instead answers it "not run".
   - **Turns.** A turn runs as a background task that appends every step to `chat_entries` as it
-    happens, and the UI polls for new entries. One turn runs per session, at most four at once.
+    happens, and the UI follows it over the session's events stream (below). One turn runs per
+    session, at most four at once.
     A message sent while a session's turn runs is queued for it (steering): the turn stores
     what is queued before its next model call, and a turn that would end with an answer takes
     what is queued and goes on, with fresh limits. A turn that ends otherwise leaves its queue for
     the next message, which stores it first; `DELETE /api/sessions/:id/queue/:id` takes one back.
     The queue is in memory, so a restart loses it.
-    The call in flight is held in memory as it streams in, and `GET /api/sessions/:id/live` is a
-    long poll on it: it answers once there is more than the client's offsets say it has, the
-    call changes, or the turn ends (or after 8 s), and names the reply's entry once stored so
-    the client swaps the streamed copy for it (`plans/streaming-and-parity.md`).
-    `GET /api/sessions/:id/events` serves both as one response of server-sent events while the
-    turn runs: a `state` (the session and its new entries) whenever it changes, and a `live`
-    update as the call streams. The call in flight wakes it when it streams, stores its reply or
-    the next call starts; a read every second covers the rest (tool results, notices, the
-    queue). It ends after the turn, and a reconnect resumes from `Last-Event-ID`, the newest
-    entry sent (`plans/host-load-and-tenancy.md`).
+    The call in flight is held in memory as it streams in. `GET /api/sessions/:id/events` is one
+    response of server-sent events while the turn runs: a `state` (the session and its new
+    entries) whenever it changes, and a `live` update as the call streams, naming the reply's
+    entry once stored so the client swaps the streamed copy for it. The call in flight wakes the
+    stream when it streams, stores its reply or the next call starts, and a stored reply goes
+    out before the next call replaces its live copy; a read every second covers the rest (tool
+    results, notices, the queue). It ends after the turn, and a reconnect resumes from
+    `Last-Event-ID`, the newest entry sent (`plans/host-load-and-tenancy.md`). *Replaced:* an
+    entries poll every second plus a `/live` long poll, about 21 requests a second per open
+    chat while a model streamed.
   - **Versions and branches.** A session's entries form a tree (`parent_id`). Editing or retrying
     a user message stores a new version of it (`version_of`), which follows the same entry, and
     the turn continues from there. The session's `head_id` is the newest entry of the branch on

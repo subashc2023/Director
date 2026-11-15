@@ -2264,7 +2264,7 @@ mod tests {
                 format!("/api/sessions/{session}/context"),
                 None,
             ),
-            (Method::GET, format!("/api/sessions/{session}/live"), None),
+            (Method::GET, format!("/api/sessions/{session}/events"), None),
             (
                 Method::GET,
                 format!("/api/machines/{machine}/folders"),

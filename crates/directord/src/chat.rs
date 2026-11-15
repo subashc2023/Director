@@ -113,11 +113,8 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 /// The notice after a call cut by Stop whose provider reports costs.
 const STOPPED_UNPRICED: &str =
     "Stopped while the model was replying; the call's cost wasn't reported.";
-/// How long `/live` waits for something new before answering with nothing: under the web
-/// client's own 10-second request timeout.
-const LIVE_WAIT: Duration = Duration::from_secs(8);
-/// Once something new arrives, how long `/live` (and an events stream) lets more gather before it
-/// answers, so a fast model's tokens go out a few at a time rather than one each.
+/// Once the call in flight changes, how long an events stream lets more gather before it sends
+/// it, so a fast model's tokens go out a few at a time rather than one each.
 const LIVE_BATCH: Duration = Duration::from_millis(40);
 /// How often an events stream reads its session for what the call in flight doesn't announce:
 /// tool results, notices, the queue, the title.
@@ -128,12 +125,12 @@ const EVENTS_ENDED_WAIT: Duration = Duration::from_millis(5);
 /// How often an idle events stream sends a comment, so proxies keep its connection open.
 const EVENTS_KEEPALIVE: Duration = Duration::from_secs(15);
 
-/// Numbers each model call, so a client's offsets into one call's text are never applied to
-/// another's, in this session or the next turn.
+/// Numbers each model call, so an update for one call is never taken as more of another's, in
+/// this session or the next turn.
 static NEXT_CALL: AtomicU64 = AtomicU64::new(1);
 
-/// The model call a turn has in flight, as far as it has streamed in: what `/live` serves. The
-/// turn writes it; each `/live` request reads it.
+/// The model call a turn has in flight, as far as it has streamed in: what an events stream's
+/// `live` updates carry. The turn writes it; each stream reads it.
 #[derive(Clone, Debug, Default)]
 struct Live {
     /// From `NEXT_CALL`; 0 before the turn's first call.
@@ -144,57 +141,68 @@ struct Live {
     entry: Option<i64>,
 }
 
+/// What an events stream has sent of the call in flight: its number, the lengths of its
+/// thinking and text (bytes), and whether its stored entry was named.
+#[derive(Default)]
+struct LiveSent {
+    call: u64,
+    thinking: usize,
+    text: usize,
+    stored: bool,
+}
+
 impl Live {
-    /// Whether this is more than a client with `have` holds, or doesn't fit what it holds.
-    fn is_news_for(&self, have: &LiveQuery) -> bool {
-        self.call != have.call
-            || self.thinking.len() != have.thinking
-            || self.text.len() != have.text
-            || (self.entry.is_some() && !have.stored)
+    /// Whether this is more than `sent`.
+    fn is_news_for(&self, sent: &LiveSent) -> bool {
+        self.call != sent.call
+            || self.thinking.len() != sent.thinking
+            || self.text.len() != sent.text
+            || (self.entry.is_some() && !sent.stored)
     }
 
-    /// What a client with `have` is missing. Offsets that don't fit this call (another call's, or
-    /// not where a character starts) get everything, marked `reset`.
-    fn update_for(&self, have: &LiveQuery, running: bool) -> LiveUpdate {
-        let reset = have.call != self.call
-            || !self.thinking.is_char_boundary(have.thinking)
-            || !self.text.is_char_boundary(have.text);
-        let (thinking, text) = if reset {
-            (0, 0)
-        } else {
-            (have.thinking, have.text)
+    /// What is new since `sent`: the rest of the call, or all of it (`reset`) when `sent` was
+    /// another call.
+    fn update_for(&self, sent: &LiveSent) -> LiveUpdate {
+        let rest = |all: &str, from: usize| all.get(from..).map(str::to_owned);
+        let (reset, thinking, text) = match (
+            self.call == sent.call,
+            rest(&self.thinking, sent.thinking),
+            rest(&self.text, sent.text),
+        ) {
+            (true, Some(thinking), Some(text)) => (false, thinking, text),
+            _ => (true, self.thinking.clone(), self.text.clone()),
         };
         LiveUpdate {
-            running,
             call: self.call,
             reset,
-            thinking: self.thinking[thinking..].to_owned(),
-            text: self.text[text..].to_owned(),
-            thinking_end: self.thinking.len(),
-            text_end: self.text.len(),
+            thinking,
+            text,
             entry: self.entry,
+        }
+    }
+
+    fn sent(&self) -> LiveSent {
+        LiveSent {
+            call: self.call,
+            thinking: self.thinking.len(),
+            text: self.text.len(),
+            stored: self.entry.is_some(),
         }
     }
 }
 
-/// The call in flight, as `/live` answers.
+/// The call in flight, as far as it has streamed since the last `live` event.
 #[derive(Debug, Serialize, TS)]
 #[ts(export)]
 pub struct LiveUpdate {
-    /// The session's turn is still running. Once false, everything it did is in the entries and
-    /// there is nothing more to wait for.
-    pub running: bool,
-    /// The call in flight, or the turn's last one; 0 before its first. Echo it back.
+    /// The call in flight, or the turn's last one.
     pub call: u64,
-    /// `thinking` and `text` are the call's whole, not a continuation of what the client has.
+    /// `thinking` and `text` are the call's whole: a new call, or the stream's first update.
     pub reset: bool,
     /// What's new of the call's thinking and text.
     pub thinking: String,
     pub text: String,
-    /// Where they now end, as offsets to echo back (bytes; opaque to the client).
-    pub thinking_end: usize,
-    pub text_end: usize,
-    /// The call's reply entry, once stored: the client reads the entries and drops the live text.
+    /// The call's reply entry, once stored: the client shows it in place of the live text.
     pub entry: Option<i64>,
 }
 
@@ -1457,38 +1465,6 @@ impl Chat {
         }
     }
 
-    /// What a client with `have` is missing of the session's call in flight (see `live`).
-    async fn live_update(
-        &self,
-        user: UserId,
-        id: i64,
-        have: LiveQuery,
-    ) -> Result<LiveUpdate, SessionError> {
-        self.owned(user, id).await?;
-        let receiver = match self.lock().sessions.get(&id) {
-            Some(TurnState::Running { task, live, .. }) if !task.is_finished() => {
-                Some(live.clone())
-            }
-            _ => None,
-        };
-        let Some(mut live) = receiver else {
-            return Ok(Live::default().update_for(&have, false));
-        };
-        let deadline = Instant::now() + LIVE_WAIT;
-        let mut running = true;
-        if !live.borrow_and_update().is_news_for(&have) {
-            match tokio::time::timeout_at(deadline, live.changed()).await {
-                Ok(Ok(())) => tokio::time::sleep(LIVE_BATCH).await,
-                // The turn dropped its sender: it has ended, its entries all stored.
-                Ok(Err(_)) => running = false,
-                // Nothing new in the time: answer so, and the client asks again.
-                Err(_) => {}
-            }
-        }
-        let update = live.borrow().update_for(&have, running);
-        Ok(update)
-    }
-
     /// The call in flight of the session's running turn, unless it has none: no turn, one still
     /// starting, or one that has just dropped it on ending.
     fn live_receiver(&self, id: i64) -> Option<watch::Receiver<Live>> {
@@ -1517,7 +1493,7 @@ impl Chat {
             session: id,
             after,
             sent_state: None,
-            sent_live: LiveQuery::default(),
+            sent_live: LiveSent::default(),
             live: None,
             next_check: Instant::now(),
             done: false,
@@ -1692,7 +1668,7 @@ struct Follow {
     /// The last `state` sent, without its entries: another goes out when it changes.
     sent_state: Option<String>,
     /// What has been sent of the call in flight.
-    sent_live: LiveQuery,
+    sent_live: LiveSent,
     /// The running turn's call in flight; `None` while no turn runs, or one is still starting.
     live: Option<watch::Receiver<Live>>,
     /// When the session is read next, whatever the call in flight does.
@@ -1753,13 +1729,8 @@ impl Follow {
                 && !self.done
                 && live.is_news_for(&self.sent_live)
             {
-                let update = live.update_for(&self.sent_live, true);
-                self.sent_live = LiveQuery {
-                    call: update.call,
-                    thinking: update.thinking_end,
-                    text: update.text_end,
-                    stored: update.entry.is_some(),
-                };
+                let update = live.update_for(&self.sent_live);
+                self.sent_live = live.sent();
                 let event = Event::default().event("live").json_data(&update);
                 events.push(event.expect("a live update serializes"));
             }
@@ -2940,7 +2911,6 @@ pub fn routes() -> Router<Arc<Chat>> {
         .route("/sessions/{id}/request", get(next_request))
         .route("/sessions/{id}/export", get(export))
         .route("/sessions/{id}/context", get(context))
-        .route("/sessions/{id}/live", get(live))
         .route("/sessions/{id}/events", get(events))
         .route("/tools", get(list_tools))
 }
@@ -2981,32 +2951,6 @@ async fn events(
     Ok(Sse::new(events)
         .keep_alive(KeepAlive::new().interval(EVENTS_KEEPALIVE))
         .into_response())
-}
-
-/// What a client already has of the call in flight: the `call` and offsets the last answer gave
-/// (all 0 at first), and whether that answer named the call's stored entry.
-#[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LiveQuery {
-    #[serde(default)]
-    call: u64,
-    #[serde(default)]
-    thinking: usize,
-    #[serde(default)]
-    text: usize,
-    #[serde(default)]
-    stored: bool,
-}
-
-/// The model call in flight as it streams in. Answers as soon as there is more than the client
-/// has, or when the turn ends, or after `LIVE_WAIT` with nothing new: a long poll.
-async fn live(
-    State(chat): State<Arc<Chat>>,
-    Extension(user): Extension<UserId>,
-    Path(id): Path<i64>,
-    Query(have): Query<LiveQuery>,
-) -> Result<Json<LiveUpdate>, SessionError> {
-    Ok(Json(chat.live_update(user, id, have).await?))
 }
 
 async fn list(
@@ -4999,112 +4943,42 @@ mod tests {
         assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
 
-    #[tokio::test]
-    async fn a_reply_shows_live_as_it_streams_then_names_its_stored_entry() {
-        use crate::chat_completions::fake::{Part, sse_bytes};
-        let chunk = |delta: Value, finish: Option<&str>| json!({ "model": "vendor/model", "choices": [{ "index": 0, "delta": delta, "finish_reason": finish }] });
-        let halfway = Arc::new(Notify::new());
-        let reply = Reply::stream(vec![
-            Part::Bytes(sse_bytes(&[
-                chunk(json!({ "reasoning": "Greet é." }), None),
-                chunk(json!({ "content": "Hel" }), None),
-            ])),
-            Part::Wait(Arc::clone(&halfway)),
-            Part::Bytes(sse_bytes(&[
-                chunk(json!({ "content": "lo!" }), None),
-                json!({ "model": "vendor/model", "usage": { "prompt_tokens": 5, "completion_tokens": 2, "cost": 0.000_001 },
-                        "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }] }),
-                json!("[DONE]"),
-            ])),
-        ]);
-        let h = harness(vec![reply]).await;
-        let app = app(&h);
-        let live = |query: String| {
-            let app = app.clone();
-            async move {
-                let (status, update) = call(
-                    &app,
-                    Method::GET,
-                    &format!("/sessions/{SESSION}/live?{query}"),
-                    None,
-                )
-                .await;
-                assert_eq!(status, StatusCode::OK);
-                update
-            }
+    #[test]
+    fn a_live_update_continues_what_was_sent_or_sends_the_call_whole() {
+        let mut live = Live {
+            call: 7,
+            thinking: "Greet é.".into(),
+            text: "Hel".into(),
+            entry: None,
         };
-        // No turn: nothing to wait for.
-        let idle = live(String::new()).await;
+        let first = live.update_for(&LiveSent::default());
+        assert!(first.reset);
         assert_eq!(
-            (idle["running"].clone(), idle["call"].clone()),
-            (json!(false), json!(0))
+            (first.thinking.as_str(), first.text.as_str()),
+            ("Greet é.", "Hel")
         );
+        let sent = live.sent();
+        assert!(!live.is_news_for(&sent));
 
-        h.chat
-            .send(h.user, SESSION, "hi".into(), None)
-            .await
-            .unwrap();
-        // The first answer holds what has streamed so far: everything, as the client has nothing.
-        let first = tokio::time::timeout(Duration::from_secs(10), async {
-            let mut first = live(String::new()).await;
-            while first["text"] != "Hel" {
-                first = live(String::new()).await;
-            }
-            first
-        })
-        .await
-        .expect("the first part streams");
-        assert_eq!(first["running"], true);
-        assert_eq!(first["reset"], true);
-        assert_eq!(first["thinking"], "Greet é.");
-        assert_eq!(first["entry"], Value::Null);
-        let call_id = first["call"].as_u64().unwrap();
-        assert!(call_id > 0);
-        let at = |update: &Value| {
-            format!(
-                "call={}&thinking={}&text={}",
-                update["call"], update["thinking_end"], update["text_end"]
-            )
-        };
-        // Thinking is counted in bytes: "é" is two.
+        live.text.push_str("lo!");
+        live.entry = Some(3);
+        assert!(live.is_news_for(&sent));
+        let next = live.update_for(&sent);
         assert_eq!(
-            (first["thinking_end"].as_u64(), first["text_end"].as_u64()),
-            (Some(9), Some(3))
+            (next.reset, next.thinking.as_str(), next.text.as_str()),
+            (false, "", "lo!")
         );
+        assert_eq!(next.entry, Some(3));
 
-        // Asked again with those offsets, it waits for more; the rest is released meanwhile.
-        let waiting = tokio::spawn(live(at(&first)));
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(!waiting.is_finished(), "nothing new yet, so it waits");
-        halfway.notify_one();
-        let mut next = waiting.await.unwrap();
-        let mut text = first["text"].as_str().unwrap().to_owned();
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while next["entry"].is_null() && next["running"] == true {
-                assert_eq!(next["reset"], false);
-                text.push_str(next["text"].as_str().unwrap());
-                next = live(at(&next)).await;
-            }
-        })
-        .await
-        .expect("the reply finishes streaming");
-        text.push_str(next["text"].as_str().unwrap());
-        assert_eq!(text, "Hello!");
-        assert_eq!(next["call"].as_u64(), Some(call_id));
-
-        h.chat.wait_for_turn(SESSION).await;
-        let entries = h.transcript().await;
-        let ChatEntry::Assistant { id, text, .. } = &entries[1] else {
-            panic!("{entries:?}")
+        // What was sent of another call doesn't apply, even where its lengths would fit.
+        let other = Live {
+            call: 8,
+            text: "Hello, again".into(),
+            ..Live::default()
         };
-        assert_eq!(text.as_deref(), Some("Hello!"));
-        if next["running"] == true {
-            assert_eq!(next["entry"].as_i64(), Some(*id));
-        }
-        // Offsets that don't fit (another call's) get the call whole; once the turn is over,
-        // there is nothing left to wait for.
-        let after = live(format!("call={call_id}&thinking=999&text=1&stored=true")).await;
-        assert_eq!(after["running"], false);
+        let update = other.update_for(&live.sent());
+        assert!(update.reset);
+        assert_eq!(update.text, "Hello, again");
     }
 
     /// One server-sent event, as `EventStream` reads it.
@@ -5389,7 +5263,6 @@ mod tests {
             ),
             (Method::POST, format!("{uri}/stop"), Some(json!({}))),
             (Method::GET, format!("{uri}/context"), None),
-            (Method::GET, format!("{uri}/live"), None),
             (Method::GET, format!("{uri}/events"), None),
             // A session that doesn't exist at all answers the same way.
             (Method::GET, "/sessions/999".to_owned(), None),
