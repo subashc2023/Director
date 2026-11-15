@@ -51,7 +51,7 @@ use crate::chat_completions::{
     Call, CallOptions, ChatError, Completion, Delta, FinishReason, Message, ToolCall, ToolSpec,
     tools_json,
 };
-use crate::chat_store::{self, ChatEntry, NewCompaction};
+use crate::chat_store::{self, ChatEntry, NewCompaction, TurnKind};
 use crate::compaction;
 use crate::context::{self, ChatContext, ContextSnapshot, Skill};
 use crate::db::Db;
@@ -368,8 +368,6 @@ struct ToolEnv {
     sentinel: Sentinel,
     /// `TURN_LIMITS`, except in tests.
     limits: TurnLimits,
-    /// Messages sent while a turn runs.
-    queue: Queue,
     /// What a turn holds while it runs.
     slots: Slots,
 }
@@ -439,122 +437,6 @@ impl Slots {
         };
         live.send_modify(|live| live.waiting = false);
         slot
-    }
-}
-
-/// Numbers queued messages (`QueuedMessage::id`).
-static NEXT_QUEUED: AtomicU64 = AtomicU64::new(1);
-
-/// Messages sent while a session's turn runs, waiting for it to take them: steering. A turn
-/// opens its session's line as it starts and takes what is there before each model call; when it
-/// would end with an answer it takes what is there and goes on, or, with nothing, closes the line
-/// under the same lock, so no message is queued for a turn that won't take it. A turn that ends
-/// otherwise closes the line and leaves its messages for the next one sent. In memory only: a
-/// restart loses them (`plans/harness-core.md`; phase B makes turn state durable).
-#[derive(Default)]
-struct Queue(Mutex<HashMap<i64, Line>>);
-
-#[derive(Default)]
-struct Line {
-    /// A turn is running that takes what is queued.
-    open: bool,
-    messages: Vec<QueuedMessage>,
-}
-
-impl Queue {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<i64, Line>> {
-        // Nothing runs while holding the lock that could panic.
-        self.0.lock().expect("the queue's lock is never poisoned")
-    }
-
-    /// Queues `text` for the session's running turn; gives it back when no turn is taking
-    /// messages.
-    fn push(&self, session: i64, text: String) -> Result<QueuedMessage, String> {
-        let mut lines = self.lock();
-        match lines.get_mut(&session) {
-            Some(line) if line.open => {
-                let message = QueuedMessage {
-                    id: NEXT_QUEUED.fetch_add(1, Ordering::Relaxed),
-                    text,
-                };
-                line.messages.push(message.clone());
-                Ok(message)
-            }
-            _ => Err(text),
-        }
-    }
-
-    /// A turn starts in the session: it takes what is queued from now on.
-    fn open(&self, session: i64) {
-        self.lock().entry(session).or_default().open = true;
-    }
-
-    /// The turn has ended: nothing more is queued for it. What is there waits for the next
-    /// message.
-    fn close(&self, session: i64) {
-        let mut lines = self.lock();
-        if let Some(line) = lines.get_mut(&session) {
-            line.open = false;
-            if line.messages.is_empty() {
-                lines.remove(&session);
-            }
-        }
-    }
-
-    /// Everything queued, oldest first, emptying the line.
-    fn take(&self, session: i64) -> Vec<QueuedMessage> {
-        self.lock()
-            .get_mut(&session)
-            .map(|line| std::mem::take(&mut line.messages))
-            .unwrap_or_default()
-    }
-
-    /// What a turn does when it would end: takes what is queued, or, with nothing there, closes
-    /// the line, both under one lock hold.
-    fn take_or_close(&self, session: i64) -> Vec<QueuedMessage> {
-        let mut lines = self.lock();
-        let Some(line) = lines.get_mut(&session) else {
-            return Vec::new();
-        };
-        if line.messages.is_empty() {
-            lines.remove(&session);
-            return Vec::new();
-        }
-        std::mem::take(&mut line.messages)
-    }
-
-    /// Puts `messages`, taken but not stored, back ahead of anything queued since.
-    fn restore(&self, session: i64, mut messages: Vec<QueuedMessage>) {
-        if messages.is_empty() {
-            return;
-        }
-        let mut lines = self.lock();
-        let line = lines.entry(session).or_default();
-        messages.append(&mut line.messages);
-        line.messages = messages;
-    }
-
-    /// What is queued, oldest first.
-    fn list(&self, session: i64) -> Vec<QueuedMessage> {
-        self.lock()
-            .get(&session)
-            .map(|line| line.messages.clone())
-            .unwrap_or_default()
-    }
-
-    /// Takes queued message `id` back; false when it isn't queued (taken, or never was).
-    fn remove(&self, session: i64, id: u64) -> bool {
-        let mut lines = self.lock();
-        let Some(line) = lines.get_mut(&session) else {
-            return false;
-        };
-        let before = line.messages.len();
-        line.messages.retain(|message| message.id != id);
-        let removed = line.messages.len() < before;
-        if !line.open && line.messages.is_empty() {
-            lines.remove(&session);
-        }
-        removed
     }
 }
 
@@ -744,7 +626,6 @@ impl Chat {
                 machines,
                 sentinel: Sentinel::new(Arc::clone(&inference)),
                 limits: TURN_LIMITS,
-                queue: Queue::default(),
                 slots: Slots::new(max_turns),
             }),
             inference,
@@ -964,21 +845,22 @@ impl Chat {
         let mut session = self.owned(user, id).await?;
         session.running = running;
         let awaiting = session.awaiting_approval.clone();
-        let (entries, awaiting_review) = self
+        let (entries, awaiting_review, queued) = self
             .db
             .call(move |conn| {
                 let review = match &awaiting {
                     Some(call) => sentinel::review_of(conn, id, call)?,
                     None => None,
                 };
-                Ok((chat_store::entries(conn, id, after)?, review))
+                let entries = chat_store::entries(conn, id, after)?;
+                Ok((entries, review, chat_store::queued(conn, id)?))
             })
             .await?;
         Ok(SessionState {
             session,
             entries,
             awaiting_review,
-            queued: self.env.queue.list(id),
+            queued,
         })
     }
 
@@ -1078,6 +960,7 @@ impl Chat {
                 }
                 let entry = chat_store::insert_user(&tx, session.id, &text, None)?;
                 chat_store::refresh_context(&tx, session.id, context, unread)?;
+                chat_store::begin_turn(&tx, session.id, TurnKind::Messages)?;
                 tx.commit()?;
                 Ok(Ok((session, entry)))
             })
@@ -1216,10 +1099,11 @@ impl Chat {
     /// Stores `text` as the user's message in the session and starts a turn on it; returns the
     /// stored entry without waiting for the turn. An interrupted earlier turn is repaired first,
     /// and messages queued for a turn that ended without taking them are stored ahead of it.
-    /// While a turn runs, the message is queued for it instead (`Queue`). With `version_of` (a
-    /// user message of the session), the message is a new version of that one, and the turn
-    /// continues the conversation from there (see `chat_store::insert_user`); an edit is never
-    /// queued, since it forks what a running turn works on.
+    /// While a turn runs that takes messages, the message is queued for it instead
+    /// (`chat_store::queue`). With `version_of` (a user message of the session), the message is a
+    /// new version of that one, and the turn continues the conversation from there (see
+    /// `chat_store::insert_user`); an edit is never queued, since it forks what a running turn
+    /// works on.
     pub async fn send(
         &self,
         user: UserId,
@@ -1230,11 +1114,19 @@ impl Chat {
         let session = self.owned(user, id).await?;
         check_text(&text)?;
         let text = match version_of {
-            None => match self.env.queue.push(id, text) {
-                Ok(message) => return Ok(SendReply::Queued { message }),
-                Err(text) => text,
-            },
-            Some(_) => text,
+            // Only while this process runs a turn there: a session still marked as running one
+            // after a crash, or after its end couldn't be stored, starts a turn as usual.
+            None if self.lock().is_busy(id) => {
+                let queued = self
+                    .db
+                    .call(move |conn| Ok(chat_store::queue(conn, id, &text)?.ok_or(text)))
+                    .await?;
+                match queued {
+                    Ok(message) => return Ok(SendReply::Queued { message }),
+                    Err(text) => text,
+                }
+            }
+            _ => text,
         };
         if let Some(entry) = version_of {
             // Entries are never deleted, so this stays true until the insert below.
@@ -1250,33 +1142,22 @@ impl Chat {
 
         let reservation = self.reserve(id)?;
         let (context, unread) = self.session_context(id).await?;
-        let earlier = match version_of {
-            None => self.env.queue.take(id),
-            Some(_) => Vec::new(),
-        };
-        let texts: Vec<String> = earlier.iter().map(|message| message.text.clone()).collect();
-        let stored = self
+        let entry = self
             .db
             .call(move |conn| {
                 let tx = conn.transaction()?;
                 chat_store::repair(&tx, id)?;
-                for text in &texts {
-                    chat_store::insert_user(&tx, id, text, None)?;
+                if version_of.is_none() {
+                    chat_store::deliver_queued(&tx, id)?;
                 }
                 let entry = chat_store::insert_user(&tx, id, &text, version_of)?;
                 chat_store::refresh_context(&tx, id, context, unread)?;
                 sessions::touch(&tx, id)?;
+                chat_store::begin_turn(&tx, id, TurnKind::Messages)?;
                 tx.commit()?;
                 Ok(entry)
             })
-            .await;
-        let entry = match stored {
-            Ok(entry) => entry,
-            Err(err) => {
-                self.env.queue.restore(id, earlier);
-                return Err(err.into());
-            }
-        };
+            .await?;
         self.launch(reservation, id, Start::Message);
         Ok(SendReply::Started {
             entry: Box::new(entry),
@@ -1345,9 +1226,13 @@ impl Chat {
 
     /// Takes queued message `queued` back before its turn stores it; `NotQueued` when it is no
     /// longer queued.
-    pub async fn unqueue(&self, user: UserId, id: i64, queued: u64) -> Result<(), SessionError> {
+    pub async fn unqueue(&self, user: UserId, id: i64, queued: i64) -> Result<(), SessionError> {
         self.owned(user, id).await?;
-        if self.env.queue.remove(id, queued) {
+        let removed = self
+            .db
+            .call(move |conn| chat_store::unqueue(conn, id, queued))
+            .await?;
+        if removed {
             Ok(())
         } else {
             Err(SessionError::NotQueued)
@@ -1413,7 +1298,15 @@ impl Chat {
         let waiting = call_id.clone();
         let cleared = self
             .db
-            .call(move |conn| sessions::clear_awaiting(conn, id, &waiting))
+            .call(move |conn| {
+                let tx = conn.transaction()?;
+                let cleared = sessions::clear_awaiting(&tx, id, &waiting)?;
+                if cleared {
+                    chat_store::begin_turn(&tx, id, TurnKind::Messages)?;
+                }
+                tx.commit()?;
+                Ok(cleared)
+            })
             .await?;
         if !cleared {
             return Err(SessionError::NotWaiting);
@@ -1453,6 +1346,7 @@ impl Chat {
                 let entry = chat_store::insert_user(&tx, id, &text, None)?;
                 chat_store::refresh_context(&tx, id, context, unread)?;
                 sessions::touch(&tx, id)?;
+                chat_store::begin_turn(&tx, id, TurnKind::Messages)?;
                 tx.commit()?;
                 Ok(Ok(entry))
             })
@@ -1492,6 +1386,9 @@ impl Chat {
                 let tx = conn.transaction()?;
                 chat_store::repair(&tx, id)?;
                 sessions::touch(&tx, id)?;
+                // A compaction alone takes no messages: one sent meanwhile starts its own turn
+                // after.
+                chat_store::begin_turn(&tx, id, TurnKind::Compaction)?;
                 tx.commit()
             })
             .await?;
@@ -1642,10 +1539,6 @@ impl Chat {
     fn launch(&self, mut reservation: Reservation<'_>, id: i64, start: Start) {
         // Spawning and recording the task happen under one lock hold, with no await between.
         let mut turns = self.lock();
-        // A compaction alone takes no messages: one sent meanwhile starts its own turn after.
-        if !matches!(start, Start::Compact(_)) {
-            self.env.queue.open(id);
-        }
         let (stop, stopped) = watch::channel(false);
         let (sender, live) = watch::channel(Live::default());
         let task = tokio::spawn(run_turn(
@@ -1923,8 +1816,14 @@ async fn run_turn(
         denials_in_a_row: 0,
     };
     let driven = drive_turn(&db, &inference, &env, &stop, &live, start, &mut stats).await;
-    // However it ended; what is still queued waits for the next message.
-    env.queue.close(session);
+    // However it ended; what is still queued waits for the next message. Left marked, the
+    // session's next message still starts a turn (`Chat::send`).
+    if let Err(err) = db
+        .call(move |conn| chat_store::end_turn(conn, session))
+        .await
+    {
+        tracing::error!(session, error = %err, "couldn't store that the chat turn ended");
+    }
     if let Err(err) = driven {
         tracing::error!(session, error = %err, "chat turn aborted by a database error");
         if let Err(err) = notice(
@@ -2058,8 +1957,14 @@ async fn drive_turn(
             );
             return notice(db, session, why).await;
         }
-        // Messages sent since the last step: the model gets them with this call.
-        deliver(db, session, env.queue.take(session)).await?;
+        // Messages sent since the last step: the model gets them with this call. Their folders
+        // aren't read again: that waits for a message sent when no turn runs.
+        db.call(move |conn| {
+            let tx = conn.transaction()?;
+            chat_store::deliver_queued(&tx, session)?;
+            tx.commit()
+        })
+        .await?;
 
         // The session's model and tool settings are read before every call, so a change made
         // during a turn applies from the next call: which tools run, not which are sent. The
@@ -2205,12 +2110,18 @@ async fn drive_turn(
                 .await?;
             }
             // Messages sent meanwhile begin the next round, as a new message would: with fresh
-            // limits. With none, the queue closes and the turn ends.
-            let more = env.queue.take_or_close(session);
-            if more.is_empty() {
+            // limits. With none, the turn ends, and nothing more is queued for it.
+            let more = db
+                .call(move |conn| {
+                    let tx = conn.transaction()?;
+                    let more = chat_store::deliver_or_end(&tx, session)?;
+                    tx.commit()?;
+                    Ok(more)
+                })
+                .await?;
+            if !more {
                 return Ok(());
             }
-            deliver(db, session, more).await?;
             calls = 0;
             started = Instant::now();
             continue;
@@ -2249,24 +2160,6 @@ fn call_options(session: i64, settings: &sessions::Settings) -> CallOptions {
         conversation: Some(session),
         ..settings.options
     }
-}
-
-/// Stores messages queued for the turn (`Queue`) as user messages, oldest first, so the model
-/// gets them with its next call. Their folders aren't read again: that waits for a message sent
-/// when no turn runs.
-async fn deliver(db: &Db, session: i64, messages: Vec<QueuedMessage>) -> rusqlite::Result<()> {
-    if messages.is_empty() {
-        return Ok(());
-    }
-    db.call(move |conn| {
-        let tx = conn.transaction()?;
-        for message in &messages {
-            chat_store::insert_user(&tx, session, &message.text, None)?;
-        }
-        sessions::touch(&tx, session)?;
-        tx.commit()
-    })
-    .await
 }
 
 /// What a turn's model calls work with: where they are stored, made and shown, and when they
@@ -3087,7 +2980,7 @@ async fn export(
 async fn unqueue(
     State(chat): State<Arc<Chat>>,
     Extension(user): Extension<UserId>,
-    Path((id, queued)): Path<(i64, u64)>,
+    Path((id, queued)): Path<(i64, i64)>,
 ) -> Result<StatusCode, SessionError> {
     chat.unqueue(user, id, queued).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -5431,6 +5324,172 @@ mod tests {
         assert_eq!(users, ["first", "later", "next"]);
         let state = h.chat.state(h.user, SESSION, None).await.unwrap();
         assert!(state.queued.is_empty());
+    }
+
+    /// The queue is stored: a message queued for a turn the process died in (its task aborted, so
+    /// nothing marked the turn ended) is there after a restart, a new `Chat` on the same database,
+    /// and goes to the model ahead of the next message, which starts a turn though the session is
+    /// still marked as running one.
+    #[tokio::test]
+    async fn a_message_queued_before_a_crash_reaches_the_model_with_the_next_message() {
+        let mut h = harness(vec![
+            streams_then_holds(&[delta(json!({ "content": "Wor" }))]),
+            text_reply("Both, then."),
+        ])
+        .await;
+        h.chat
+            .send(h.user, SESSION, "first".into(), None)
+            .await
+            .unwrap();
+        h.streamed(SESSION, "Wor").await;
+        queue(&h, "later").await;
+        let Some(TurnState::Running { task, .. }) = h.chat.lock().sessions.remove(&SESSION) else {
+            panic!("the turn is running");
+        };
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+
+        h.chat = Arc::new(
+            Chat::new(
+                h.db.clone(),
+                Arc::clone(&h.chat.inference),
+                keyless_openrouter(),
+                Arc::clone(&h.chat.env.machines),
+                DEFAULT_MAX_TURNS,
+            )
+            .with_limits(h.chat.env.limits),
+        );
+        let state = h.chat.state(h.user, SESSION, None).await.unwrap();
+        let queued: Vec<&str> = state.queued.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(queued, ["later"]);
+        let entries = h.say("next").await;
+
+        let messages = h.request_messages(1);
+        let users: Vec<&str> = messages
+            .iter()
+            .filter(|m| m["role"] == "user")
+            .map(|m| m["content"].as_str().unwrap())
+            .collect();
+        assert_eq!(users, ["first", "later", "next"]);
+        assert_eq!(
+            kinds(&entries),
+            ["user", "notice", "user", "user", "assistant"]
+        );
+        let state = h.chat.state(h.user, SESSION, None).await.unwrap();
+        assert!(state.queued.is_empty());
+    }
+
+    /// A compaction asked for by hand takes no messages: one sent while it runs is refused as a
+    /// busy chat, not queued where nothing would take it.
+    #[tokio::test]
+    async fn a_message_during_a_compaction_by_hand_is_not_queued_for_it() {
+        let long = "a".repeat(100_000);
+        let g = gated(vec![
+            text_reply(&long),
+            text_reply("ok"),
+            text_reply("Summary."),
+        ]);
+        g.gates[0].notify_one();
+        g.gates[1].notify_one();
+        let h = harness(g.replies).await;
+        h.say("first").await;
+        h.say("second").await;
+        h.chat.compact(h.user, SESSION, None).await.unwrap();
+        g.arrived.wait(2).await;
+
+        let sent = h.chat.send(h.user, SESSION, "meanwhile".into(), None).await;
+        assert!(matches!(sent, Err(SessionError::Busy)), "{sent:?}");
+        g.gates[2].notify_one();
+        h.chat.wait_for_turn(SESSION).await;
+        let state = h.chat.state(h.user, SESSION, None).await.unwrap();
+        assert!(state.queued.is_empty());
+    }
+
+    /// A new chat's first turn and a turn that runs an allowed call each take the messages sent
+    /// while they run, as a turn started by a message does: every start marks its turn.
+    #[tokio::test]
+    async fn a_new_chats_first_turn_and_an_allowed_calls_turn_take_queued_messages() {
+        let g = gated(vec![
+            text_reply("hi"),
+            text_reply("and hi again"),
+            calls_reply(&[("a", "create_project", r#"{"name":"One"}"#)]),
+            text_reply("Made."),
+            text_reply("Said so."),
+        ]);
+        for i in [1, 2, 4] {
+            g.gates[i].notify_one();
+        }
+        let h = harness(g.replies).await;
+        let queued = |id: i64, text: &'static str| {
+            let chat = Arc::clone(&h.chat);
+            let user = h.user;
+            async move {
+                match chat.send(user, id, text.into(), None).await {
+                    Ok(SendReply::Queued { .. }) => {}
+                    other => panic!("expected {text:?} queued, got {other:?}"),
+                }
+            }
+        };
+
+        let body =
+            json!({ "text": "hello", "model": null, "hidden_toolsets": [], "tool_policies": {} });
+        let (status, reply) = call(&app(&h), Method::POST, "/sessions", Some(body)).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+        let new = reply["session"]["id"].as_i64().unwrap();
+        g.arrived.wait(0).await;
+        queued(new, "hello again").await;
+        g.gates[0].notify_one();
+        h.chat.wait_for_turn(new).await;
+        assert_eq!(
+            texts(&h.transcript_of(new).await),
+            ["hello", "hi", "hello again", "and hi again"]
+        );
+
+        patch_tools(
+            &h,
+            SESSION,
+            json!({ "tool_policies": { "create_project": "ask" } }),
+        )
+        .await;
+        h.say("make one").await;
+        let allow = Decision {
+            call_id: "a".into(),
+            allow: true,
+        };
+        h.chat.decide(h.user, SESSION, allow).await.unwrap();
+        g.arrived.wait(3).await;
+        queued(SESSION, "and say so").await;
+        g.gates[3].notify_one();
+        h.chat.wait_for_turn(SESSION).await;
+        assert_eq!(
+            h.request_messages(4).last().unwrap(),
+            &json!({ "role": "user", "content": "and say so" })
+        );
+    }
+
+    /// A queued message is taken back only through its own session.
+    #[tokio::test]
+    async fn a_queued_message_is_taken_back_only_through_its_own_session() {
+        let g = gated(vec![text_reply("one"), text_reply("two")]);
+        let h = harness(g.replies).await;
+        let other = h.new_session("vendor/model").await;
+        h.chat
+            .send(h.user, SESSION, "first".into(), None)
+            .await
+            .unwrap();
+        g.arrived.wait(0).await;
+        let message = queue(&h, "then this").await;
+        let uri = format!("/sessions/{other}/queue/{}", message.id);
+        let (status, _) = call(&app(&h), Method::DELETE, &uri, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        g.gates[0].notify_one();
+        g.gates[1].notify_one();
+        h.chat.wait_for_turn(SESSION).await;
+
+        assert_eq!(
+            texts(&h.transcript().await),
+            ["first", "one", "then this", "two"]
+        );
     }
 
     #[tokio::test]

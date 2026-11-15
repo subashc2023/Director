@@ -87,12 +87,12 @@ pub struct SessionState {
 }
 
 /// A message sent while the session's turn ran (`POST /api/sessions/:id/messages`), not stored
-/// yet. Held in memory: a restart loses it.
+/// in the transcript yet: it waits in `chat_queue` (`chat_store::queue`), across restarts too.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
 #[ts(export)]
 pub struct QueuedMessage {
     /// What `DELETE /api/sessions/:id/queue/:id` takes; not an entry's id.
-    pub id: u64,
+    pub id: i64,
     pub text: String,
 }
 

@@ -23,6 +23,7 @@ use crate::context::{self, ChatContext, ContextSnapshot};
 use crate::money::UsdNanos;
 use crate::providers::{self, Dialect, Wire};
 use crate::sentinel::{self, ToolReview, review_json};
+use crate::sessions::{self, QueuedMessage};
 
 /// Most entries one `GET /api/chat` returns.
 pub const PAGE_LIMIT: usize = 500;
@@ -686,6 +687,113 @@ pub fn repair(conn: &Connection, session: i64) -> rusqlite::Result<()> {
             "The previous turn was interrupted before it finished.",
         )?;
     }
+    Ok(())
+}
+
+/// The kind of turn running in a session (`chat_sessions.turn`; NULL when none). Stored, so it
+/// outlives the process the turn ran in.
+#[derive(Clone, Copy, Debug)]
+pub enum TurnKind {
+    /// Takes the messages sent while it runs (steering).
+    Messages,
+    /// A compaction asked for by hand: takes none.
+    Compaction,
+}
+
+/// Marks a turn of `kind` as running in the session. Call it in the transaction that starts the
+/// turn.
+pub fn begin_turn(conn: &Connection, session: i64, kind: TurnKind) -> rusqlite::Result<()> {
+    let kind = match kind {
+        TurnKind::Messages => "messages",
+        TurnKind::Compaction => "compaction",
+    };
+    conn.execute(
+        "UPDATE chat_sessions SET turn = ?2 WHERE id = ?1",
+        params![session, kind],
+    )?;
+    Ok(())
+}
+
+/// Queues `text` for the session's turn when that turn takes messages; `None` when no turn does.
+/// One statement, so a message can't be queued after the turn's last look (`deliver_or_end`).
+pub fn queue(
+    conn: &Connection,
+    session: i64,
+    text: &str,
+) -> rusqlite::Result<Option<QueuedMessage>> {
+    let id = conn
+        .query_row(
+            "INSERT INTO chat_queue (session_id, text)
+             SELECT id, ?2 FROM chat_sessions WHERE id = ?1 AND turn = 'messages'
+             RETURNING id",
+            params![session, text],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(id.map(|id| QueuedMessage {
+        id,
+        text: text.to_owned(),
+    }))
+}
+
+/// What is queued for the session, oldest first.
+pub fn queued(conn: &Connection, session: i64) -> rusqlite::Result<Vec<QueuedMessage>> {
+    conn.prepare_cached("SELECT id, text FROM chat_queue WHERE session_id = ?1 ORDER BY id")?
+        .query_map([session], |row| {
+            Ok(QueuedMessage {
+                id: row.get(0)?,
+                text: row.get(1)?,
+            })
+        })?
+        .collect()
+}
+
+/// Takes queued message `id` back; false when it isn't queued (a turn stored it, or it never
+/// was).
+pub fn unqueue(conn: &Connection, session: i64, id: i64) -> rusqlite::Result<bool> {
+    let removed = conn.execute(
+        "DELETE FROM chat_queue WHERE id = ?2 AND session_id = ?1",
+        params![session, id],
+    )?;
+    Ok(removed > 0)
+}
+
+/// Stores what is queued as user messages at the end of the transcript, oldest first, empties the
+/// queue, and touches the session when there were any; how many. Call it in a transaction, so
+/// each is either stored or still queued.
+pub fn deliver_queued(conn: &Connection, session: i64) -> rusqlite::Result<usize> {
+    let queued = queued(conn, session)?;
+    for message in &queued {
+        insert_user(conn, session, &message.text, None)?;
+    }
+    if let Some(newest) = queued.last() {
+        conn.execute(
+            "DELETE FROM chat_queue WHERE session_id = ?1 AND id <= ?2",
+            params![session, newest.id],
+        )?;
+        sessions::touch(conn, session)?;
+    }
+    Ok(queued.len())
+}
+
+/// What a turn does when it would end with an answer: stores what is queued and goes on (true),
+/// or, with nothing queued, ends (false), so nothing more is queued for it. Call it in a
+/// transaction.
+pub fn deliver_or_end(conn: &Connection, session: i64) -> rusqlite::Result<bool> {
+    if deliver_queued(conn, session)? > 0 {
+        return Ok(true);
+    }
+    end_turn(conn, session)?;
+    Ok(false)
+}
+
+/// The session's turn has ended, however it did: nothing more is queued for it, and what is
+/// queued waits for the next message.
+pub fn end_turn(conn: &Connection, session: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE chat_sessions SET turn = NULL WHERE id = ?1",
+        [session],
+    )?;
     Ok(())
 }
 

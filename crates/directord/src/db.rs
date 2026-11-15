@@ -593,6 +593,20 @@ const MIGRATIONS: &[&str] = &[
     BEGIN
         UPDATE chat_sessions SET head_id = NEW.id WHERE id = NEW.session_id;
     END;",
+    // 25: turn state that outlives the process (`plans/host-load-and-tenancy.md`). `turn` is the
+    // kind of turn running in the session (`chat_store::TurnKind`), set in the transaction that
+    // starts it and cleared when it ends; NULL: none. `chat_queue` holds the messages sent while a
+    // turn runs (`chat_store::queue`) until a turn stores them. AUTOINCREMENT: an id is never
+    // reused, since `DELETE /api/sessions/:id/queue/:id` takes one back by it, and a page that
+    // hasn't seen its message stored must not take back a later one.
+    "ALTER TABLE chat_sessions ADD COLUMN turn TEXT CHECK (turn IN ('messages', 'compaction'));
+    CREATE TABLE chat_queue (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id INTEGER NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE,
+        text       TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    ) STRICT;
+    CREATE INDEX chat_queue_by_session ON chat_queue(session_id, id);",
 ];
 
 /// The schema version this build writes: the number of migrations.

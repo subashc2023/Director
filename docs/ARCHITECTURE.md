@@ -147,7 +147,11 @@ features:
     what is queued before its next model call, and a turn that would end with an answer takes
     what is queued and goes on, with fresh limits. A turn that ends otherwise leaves its queue for
     the next message, which stores it first; `DELETE /api/sessions/:id/queue/:id` takes one back.
-    The queue is in memory, so a restart loses it.
+    The queue is a table (`chat_queue`), so it outlives a restart, and the session's `turn` says
+    what kind of turn runs, set in the transaction that starts it. Queuing, and a turn's "store
+    what's queued or end", are each one transaction on the one connection, so no message is queued
+    for a turn that won't take it. Only a turn this process runs takes messages: a session still
+    marked as running after a crash starts a turn on its next message.
     The call in flight is held in memory as it streams in. `GET /api/sessions/:id/events` is one
     response of server-sent events while the turn runs: a `state` (the session and its new
     entries) whenever it changes, and a `live` update as the call streams, naming the reply's

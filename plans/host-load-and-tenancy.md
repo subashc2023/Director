@@ -361,7 +361,17 @@ Each leaves `cargo test --workspace`, fmt, clippy and `pnpm check` green, and ca
   401; 300 at once from 300 addresses (curl's parallel transfers) gave 44 401s and 256 503s. The
   invite test made 13 public requests from this computer, so it lets a minute pass on tokio's
   paused clock (the limiter reads tokio's `Instant` for that reason).
-- [ ] 7. Migration 25: queue table
+- [x] 7. Migration 25: queue table. `chat_sessions.turn` and `chat_queue`; `TurnKind`,
+  `begin_turn` and the queue functions live together in `chat_store` (the plan put `TurnKind` in
+  `sessions`). Each of the five turn starts marks its turn in its own transaction. A message is
+  queued only while this process runs a turn in the session, so a marker a crash left can't trap
+  messages before step 8 clears it at startup. Queued messages now outlive a restart, which a
+  stored queue can't avoid; the next message stores them first. The 525 tests passed unchanged;
+  four new ones (a message queued before a crash reaches the model after a restart, none queued
+  during a compaction by hand, a new chat's first turn and an allowed call's turn take messages,
+  taken back only through its own session). Nine mutants caught. Not covered by a test: a run
+  anyway turn's marker (same line as the others), and a message sent in the instant between a
+  turn's "nothing queued, end" and its task finishing, which is refused as busy as before.
 - [ ] 8. Startup repair
 - [ ] 9. Migration 26: reset links
 - [ ] 10. Account deletion
