@@ -223,11 +223,26 @@ async fn run() -> Result<(), BoxError> {
     chat.wake_agents()
         .await
         .map_err(|err| format!("waking the agents with messages waiting: {err}"))?;
+    let signal = async {
+        tokio::signal::ctrl_c()
+            .await
+            .expect("failed to listen for Ctrl+C");
+    };
+    serve(listener, app, chat, machines, signal).await?;
+    Ok(())
+}
+
+/// Serves `app` on `listener` until `signal`, then shuts down.
+async fn serve(
+    listener: tokio::net::TcpListener,
+    app: axum::Router,
+    chat: Arc<chat::Chat>,
+    machines: Arc<machines::Machines>,
+    signal: impl Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
-            tokio::signal::ctrl_c()
-                .await
-                .expect("failed to listen for Ctrl+C");
+            signal.await;
             // Machines' links stay open until closed; close them, and fail the calls waiting.
             machines.close();
         })
