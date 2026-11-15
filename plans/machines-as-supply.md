@@ -1,8 +1,8 @@
 # Phase C: machines as supply
 
-Status: **approved 2026-11-15 with the four picks below; built 2026-11-15**, not pushed or
-deployed; progress at the end. Parent plan: `plans/v1-roadmap.md`, phase C.
-Follows phase B (`plans/host-load-and-tenancy.md`), built and pushed, not deployed.
+Status: **approved 2026-11-15 with the four picks below; built 2026-11-15**, pushed, and
+deployed to TOWER's 7777 the same day; progress at the end. Parent plan: `plans/v1-roadmap.md`,
+phase C. Follows phase B (`plans/host-load-and-tenancy.md`).
 
 ## Goal
 

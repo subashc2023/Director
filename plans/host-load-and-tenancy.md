@@ -1,9 +1,10 @@
 # Phase B: host load and tenancy
 
 Status: **approved 2026-11-14 with the five picks, and step 5 changed: a server has no Ollama
-unless its owner points one at it** (see "Decisions after approval"). **Built 2026-11-15** and
-pushed, not deployed; progress at the end. Parent plan: `plans/v1-roadmap.md`, phase B. Follows phase A (`plans/harness-core.md`) and
-append-only requests (`plans/append-only-requests.md`), both built and pushed, not deployed.
+unless its owner points one at it** (see "Decisions after approval"). **Built 2026-11-15**,
+pushed, and deployed to TOWER's 7777 the same day; progress at the end. Parent plan:
+`plans/v1-roadmap.md`, phase B. Follows phase A (`plans/harness-core.md`) and append-only
+requests (`plans/append-only-requests.md`).
 
 ## Goal
 

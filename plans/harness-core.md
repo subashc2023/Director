@@ -1,6 +1,7 @@
 # Phase A: the harness core
 
-Status: **built 2026-11-14.** Approved the same day ("Approve the plan").
+Status: **built 2026-11-14.** Approved the same day ("Approve the plan"). Deployed to TOWER's
+7777 on 2026-11-15.
 
 | Step | Commit |
 |---|---|
