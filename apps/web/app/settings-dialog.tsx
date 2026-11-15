@@ -1,6 +1,7 @@
-import { Building2, KeyRound, ListChecks, Monitor, Palette as PaletteIcon, UserRound, X } from "lucide-react";
+import { Building2, KeyRound, ListChecks, Monitor, Palette as PaletteIcon, UserRound, Users, X } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useNavigate, useRevalidator } from "react-router";
+import { AccountsSettings } from "./accounts-settings";
 import { api, json } from "./api";
 import { PASSWORD } from "./auth";
 import type { ChangePassword } from "./bindings/ChangePassword";
@@ -18,7 +19,14 @@ import { ACCENTS, PALETTES, type Palette, type ThemeMode } from "./themes";
 import { formatDateTime } from "./usage";
 import { useLoad, useShell } from "./shell-state";
 
-export type SettingsTab = "account" | "organizations" | "providers" | "models" | "machines" | "appearance";
+export type SettingsTab =
+  | "account"
+  | "organizations"
+  | "providers"
+  | "models"
+  | "machines"
+  | "appearance"
+  | "accounts";
 
 const TABS: { id: SettingsTab; label: string; icon: typeof UserRound }[] = [
   { id: "account", label: "Account", icon: UserRound },
@@ -27,19 +35,24 @@ const TABS: { id: SettingsTab; label: string; icon: typeof UserRound }[] = [
   { id: "models", label: "Models", icon: ListChecks },
   { id: "machines", label: "Machines", icon: Monitor },
   { id: "appearance", label: "Appearance", icon: PaletteIcon },
+  // The server owner's alone (`serverOwner`).
+  { id: "accounts", label: "Accounts", icon: Users },
 ];
 
 /**
  * Settings, as a modal over whatever page is open: a native <dialog> shown with showModal(), so
  * focus stays inside, Esc closes it and the page behind is inert. Open while `tab` isn't null.
+ * `serverOwner`: the account owns this server (`AuthState::server_owner`), so it sees Accounts.
  */
 export function SettingsDialog({
   user,
+  serverOwner,
   tab,
   onTab,
   onClose,
 }: {
   user: User;
+  serverOwner: boolean;
   tab: SettingsTab | null;
   onTab: (tab: SettingsTab) => void;
   onClose: () => void;
@@ -78,7 +91,7 @@ export function SettingsDialog({
             </button>
           </header>
           <nav className="settings-nav" aria-label="Settings sections">
-            {TABS.map((item) => {
+            {TABS.filter((item) => item.id !== "accounts" || serverOwner).map((item) => {
               const Icon = item.icon;
               return (
                 <button
@@ -101,6 +114,7 @@ export function SettingsDialog({
             {tab === "models" && <ModelSettings />}
             {tab === "machines" && <MachineSettings />}
             {tab === "appearance" && <AppearanceSettings />}
+            {tab === "accounts" && serverOwner && <AccountsSettings user={user} />}
           </div>
         </div>
       )}

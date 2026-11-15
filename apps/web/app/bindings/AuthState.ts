@@ -14,4 +14,9 @@ sign_up_open: boolean,
 /**
  * The signed-in user, if this request has a valid login.
  */
-user: User | null, };
+user: User | null, 
+/**
+ * The signed-in user owns this server (its first account): they see every account and make
+ * reset links (`GET /api/accounts`).
+ */
+server_owner: boolean, };

@@ -58,6 +58,8 @@ const DUMMY_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$tXPKxNIkeLqFpjXpgA0Ojg$
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
 const IN_30_DAYS: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+30 days')";
 const AN_HOUR_AGO: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-1 hour')";
+/// How long a reset link works.
+const IN_24_HOURS: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+24 hours')";
 
 /// The signed-in user. The auth middleware puts it in request extensions; handlers take
 /// `Extension<UserId>`.
@@ -85,6 +87,9 @@ pub struct AuthState {
     pub sign_up_open: bool,
     /// The signed-in user, if this request has a valid login.
     pub user: Option<User>,
+    /// The signed-in user owns this server (its first account): they see every account and make
+    /// reset links (`GET /api/accounts`).
+    pub server_owner: bool,
 }
 
 #[derive(Serialize, TS)]
@@ -134,6 +139,25 @@ pub struct ChangePassword {
     pub current_password: String,
     /// 15 to 256 characters.
     pub new_password: String,
+}
+
+/// A reset link's secret (`POST /api/accounts/:id/reset-link`), shown once: the link is
+/// `/reset#<token>`.
+#[derive(Serialize, TS)]
+#[ts(export)]
+pub struct ResetLink {
+    pub token: String,
+    /// UTC timestamp, RFC 3339 with milliseconds: 24 hours after it was made.
+    pub expires_at: String,
+}
+
+#[derive(Deserialize, TS)]
+#[ts(export)]
+pub struct ResetPassword {
+    /// The reset link's token.
+    pub token: String,
+    /// 15 to 256 characters.
+    pub password: String,
 }
 
 #[derive(Serialize, TS)]
@@ -404,6 +428,9 @@ pub fn routes() -> Router<Arc<Auth>> {
         .route("/me/password", post(change_password))
         .route("/me/logins", get(list_logins))
         .route("/me/logins/{id}", delete(revoke_login))
+        .route("/auth/reset", post(reset_password))
+        .route("/accounts", get(list_accounts))
+        .route("/accounts/{id}/reset-link", post(make_reset_link))
 }
 
 async fn auth_state(
@@ -416,14 +443,18 @@ async fn auth_state(
         .call(move |conn| {
             let needs_setup =
                 conn.query_row("SELECT NOT EXISTS (SELECT 1 FROM users)", [], |r| r.get(0))?;
-            let user = match caller {
-                Some(login) => user_by_id(conn, login.user_id)?,
-                None => None,
+            let (user, server_owner) = match caller {
+                Some(login) => (
+                    user_by_id(conn, login.user_id)?,
+                    teams::is_operator(conn, UserId(login.user_id))?,
+                ),
+                None => (None, false),
             };
             Ok(AuthState {
                 needs_setup,
                 sign_up_open: needs_setup || open,
                 user,
+                server_owner,
             })
         })
         .await?;
@@ -756,6 +787,145 @@ async fn revoke_login(
         headers.insert(header::SET_COOKIE, clear);
     }
     Ok((StatusCode::NO_CONTENT, headers))
+}
+
+/// 403 unless `user` owns this server (`teams::is_operator`).
+async fn require_server_owner(db: &Db, user: UserId) -> Result<(), ApiError> {
+    if db.call(move |conn| teams::is_operator(conn, user)).await? {
+        Ok(())
+    } else {
+        Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "only the server's owner can do this",
+        ))
+    }
+}
+
+/// Every account on the server, oldest first: the server owner's alone to see.
+async fn list_accounts(
+    State(auth): State<Arc<Auth>>,
+    Extension(user_id): Extension<UserId>,
+) -> Result<Json<Vec<User>>, ApiError> {
+    require_server_owner(&auth.db, user_id).await?;
+    let accounts = auth
+        .db
+        .call(|conn| {
+            conn.prepare("SELECT id, email, name, created_at FROM users ORDER BY id")?
+                .query_map([], user_from_row)?
+                .collect()
+        })
+        .await?;
+    Ok(Json(accounts))
+}
+
+/// A link that sets a new password for account `id`, for the server's owner to hand over: it
+/// works once, for 24 hours, and replaces any earlier one. Not for the owner's own account, whose
+/// password they change knowing the current one (`/me/password`).
+async fn make_reset_link(
+    State(auth): State<Arc<Auth>>,
+    Extension(user_id): Extension<UserId>,
+    Path(id): Path<i64>,
+) -> Result<Json<ResetLink>, ApiError> {
+    require_server_owner(&auth.db, user_id).await?;
+    if id == user_id.0 {
+        return Err(ApiError::bad_request(
+            "change your own password under Settings, Account",
+        ));
+    }
+    let (token, token_hash) = new_token()?;
+    let expires_at = auth
+        .db
+        .call(move |conn| {
+            conn.query_row(
+                &format!(
+                    "INSERT INTO password_resets (user_id, token_hash, created_by, expires_at)
+                     SELECT id, ?2, ?3, {IN_24_HOURS} FROM users WHERE id = ?1
+                     ON CONFLICT (user_id) DO UPDATE SET token_hash = excluded.token_hash,
+                         created_by = excluded.created_by, expires_at = excluded.expires_at
+                     RETURNING expires_at"
+                ),
+                (id, &token_hash, user_id.0),
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+        })
+        .await?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such account"))?;
+    tracing::info!(account = id, "reset link made");
+    Ok(Json(ResetLink { token, expires_at }))
+}
+
+/// Sets a new password with a reset link's token, which then works no more, and signs this
+/// browser in and every other one out: whoever lost the password may not be the only one who has
+/// it. A token that isn't one, or was used, replaced or expired, is a 404 before any hash.
+async fn reset_password(
+    State(auth): State<Arc<Auth>>,
+    headers: HeaderMap,
+    Json(input): Json<ResetPassword>,
+) -> Result<([(header::HeaderName, String); 1], Json<User>), ApiError> {
+    parse_new_password(&input.password).map_err(ApiError::bad_request)?;
+    let gone = || {
+        ApiError::new(
+            StatusCode::NOT_FOUND,
+            "this reset link doesn't work any more; ask for a new one",
+        )
+    };
+    if !is_token_shaped(&input.token) {
+        return Err(gone());
+    }
+    let token_hash = hash_token(&input.token);
+    let lookup = token_hash.clone();
+    let valid: bool = auth
+        .db
+        .call(move |conn| {
+            conn.query_row(
+                &format!(
+                    "SELECT EXISTS (SELECT 1 FROM password_resets
+                                    WHERE token_hash = ?1 AND expires_at > {NOW})"
+                ),
+                [&lookup],
+                |row| row.get(0),
+            )
+        })
+        .await?;
+    if !valid {
+        return Err(gone());
+    }
+    let password_hash = auth.hash(input.password).await?;
+    let (token, login_hash) = new_token()?;
+    let user_agent = user_agent(&headers);
+    let user = auth
+        .db
+        .call(move |conn| {
+            let tx = conn.transaction()?;
+            // Taken by the statement that checks it, so of two uses only one counts.
+            let account: Option<i64> = tx
+                .query_row(
+                    &format!(
+                        "DELETE FROM password_resets WHERE token_hash = ?1 AND expires_at > {NOW}
+                         RETURNING user_id"
+                    ),
+                    [&token_hash],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(account) = account else {
+                return Ok(None);
+            };
+            tx.execute(
+                "UPDATE users SET password_hash = ?1 WHERE id = ?2",
+                (&password_hash, account),
+            )?;
+            tx.execute("DELETE FROM logins WHERE user_id = ?1", [account])?;
+            insert_login(&tx, account, &login_hash, user_agent.as_deref())?;
+            let user = user_by_id(&tx, account)?;
+            tx.commit()?;
+            Ok(user)
+        })
+        .await?
+        .ok_or_else(gone)?;
+    tracing::info!(user_id = user.id, "password set with a reset link");
+    Ok(([(header::SET_COOKIE, auth.set_cookie(&token))], Json(user)))
 }
 
 async fn current_user(db: &Db, user_id: UserId) -> Result<User, ApiError> {

@@ -1,5 +1,6 @@
 //! The limit on the requests that work without a login and cost a password hash or test a secret:
-//! sign-up, sign-in, an invite's lookup and a machine's join (`http::is_limited`). Each client
+//! sign-up, sign-in, a password reset, an invite's lookup and a machine's join
+//! (`http::is_limited`). Each client
 //! address gets `PER_MINUTE` of them at once and one more every `REFILL` (a token bucket), checked
 //! before the body is read. On a server with a public URL the address is the one its proxy saw
 //! (`Address::forwarded`); without one, every request comes over loopback from this computer.

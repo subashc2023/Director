@@ -381,7 +381,14 @@ Each leaves `cargo test --workspace`, fmt, clippy and `pnpm check` green, and ca
   on 7787, fake Ollama streaming): killed mid-reply with a message queued, the restarted daemon
   logged "repaired ... sessions=1", the chat showed the notice before any message was sent and
   still had the queued message, and the next message sent the model "first, second, third".
-- [ ] 9. Migration 26: reset links
+- [x] 9. Migration 26: reset links. As planned, plus `AuthState::server_owner` so the UI shows
+  Accounts to the owner alone (the two tests that compare `/api/auth`'s whole body now expect
+  it). A token is checked before the Argon2 hash and taken by the statement that checks it, so
+  it works once; `/api/auth/reset` shares the per-address limit. Nine mutants caught by the new
+  test and the per-address one. In the browser (Vite on 7779 against the QA daemon, sign-up open):
+  the owner's Settings has Accounts, with "Reset link" on the other account alone; the link opened
+  `/reset`, set the password and landed signed in as that account, whose Settings has no Accounts;
+  then the link answered 404, the old password 401, the new one signed in.
 - [ ] 10. Account deletion
 - [ ] 11. Data export
 - [ ] 12. Load test and the read pool decision

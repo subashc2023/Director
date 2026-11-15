@@ -319,7 +319,9 @@ fn is_api_path(path: &str) -> bool {
 fn is_public(method: &Method, path: &str) -> bool {
     match path {
         "/api/health" | "/api/auth" => matches!(*method, Method::GET | Method::HEAD),
-        "/api/auth/signup" | "/api/auth/signin" | "/api/auth/signout" => *method == Method::POST,
+        "/api/auth/signup" | "/api/auth/signin" | "/api/auth/signout" | "/api/auth/reset" => {
+            *method == Method::POST
+        }
         "/api/machines/join" | "/api/machine/replies" | "/api/invites/lookup" => {
             *method == Method::POST
         }
@@ -328,14 +330,18 @@ fn is_public(method: &Method, path: &str) -> bool {
     }
 }
 
-/// The public requests `PublicLimit` counts: those that cost a password hash (sign-up, sign-in)
-/// or test a secret (an invite's token, a machine's join code). A machine's own polls carry its
-/// token, which is checked by a SHA-256 alone.
+/// The public requests `PublicLimit` counts: those that cost a password hash (sign-up, sign-in, a
+/// reset) or test a secret (a reset's or an invite's token, a machine's join code). A machine's
+/// own polls carry its token, which is checked by a SHA-256 alone.
 fn is_limited(method: &Method, path: &str) -> bool {
     *method == Method::POST
         && matches!(
             path,
-            "/api/auth/signup" | "/api/auth/signin" | "/api/invites/lookup" | "/api/machines/join"
+            "/api/auth/signup"
+                | "/api/auth/signin"
+                | "/api/auth/reset"
+                | "/api/invites/lookup"
+                | "/api/machines/join"
         )
 }
 
@@ -921,7 +927,7 @@ mod tests {
         let (_, _, body) = send_with(&app, Method::GET, "/api/auth", HOST, &[], None).await;
         assert_eq!(
             json_of(&body),
-            json!({ "needs_setup": true, "sign_up_open": true, "user": null })
+            json!({ "needs_setup": true, "sign_up_open": true, "user": null, "server_owner": false })
         );
 
         let (status, headers, body) = send_with(
@@ -958,7 +964,7 @@ mod tests {
         let (_, _, body) = send_with(&app, Method::GET, "/api/auth", HOST, &[], None).await;
         assert_eq!(
             json_of(&body),
-            json!({ "needs_setup": false, "sign_up_open": false, "user": null })
+            json!({ "needs_setup": false, "sign_up_open": false, "user": null, "server_owner": false })
         );
 
         let (status, _, body) = send_with(
@@ -985,7 +991,7 @@ mod tests {
         let (_, _, body) = send_with(&app, Method::GET, "/api/auth", HOST, &[], None).await;
         assert_eq!(
             json_of(&body),
-            json!({ "needs_setup": false, "sign_up_open": true, "user": null })
+            json!({ "needs_setup": false, "sign_up_open": true, "user": null, "server_owner": false })
         );
         let bob = sign_up_as(&app, "bob@example.com").await;
         let (status, _, body) = send_with(
@@ -1307,6 +1313,7 @@ mod tests {
         let limited = [
             "/api/auth/signup",
             "/api/auth/signin",
+            "/api/auth/reset",
             "/api/invites/lookup",
             "/api/machines/join",
         ];
@@ -1607,6 +1614,108 @@ mod tests {
         assert_eq!(
             sign_in_as(&app, EMAIL, new_password).await.0,
             StatusCode::OK
+        );
+    }
+
+    /// Only the server's owner sees the accounts and makes reset links, never for their own. A
+    /// link sets the password once, before it expires, ends the account's other logins and signs
+    /// this browser in, and a newer link replaces it. (Ten public requests: all this computer gets
+    /// at once, `public_limit`.)
+    #[tokio::test]
+    async fn a_reset_link_from_the_servers_owner_sets_a_password_once() {
+        let state = state_with(&[], None, SignUpRule::Open);
+        let db = state.db.clone();
+        let app = router(state, None).unwrap();
+        let owner = sign_up_as(&app, EMAIL).await;
+        let bob = sign_up_as(&app, "bob@example.com").await;
+        let call = |cookie: &str, method: Method, uri: &str| {
+            let (app, cookie, uri) = (app.clone(), cookie.to_owned(), uri.to_owned());
+            async move { send_with(&app, method, &uri, HOST, &[("cookie", &cookie)], None).await }
+        };
+        let reset = |token: &str, password: &str| {
+            let body = json!({ "token": token, "password": password });
+            let app = app.clone();
+            async move { send_with(&app, Method::POST, "/api/auth/reset", HOST, &[], Some(body)).await }
+        };
+
+        let (status, _, body) = call(&owner, Method::GET, "/api/accounts").await;
+        assert_eq!(status, StatusCode::OK);
+        let emails: Vec<Value> = json_of(&body)
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|account| account["email"].clone())
+            .collect();
+        assert_eq!(emails, [json!(EMAIL), json!("bob@example.com")]);
+        let (_, _, body) = call(&owner, Method::GET, "/api/auth").await;
+        assert_eq!(json_of(&body)["server_owner"], true);
+        let (_, _, body) = call(&bob, Method::GET, "/api/auth").await;
+        assert_eq!(json_of(&body)["server_owner"], false);
+        for (cookie, uri, refused) in [
+            (&bob, "/api/accounts", StatusCode::FORBIDDEN),
+            (&bob, "/api/accounts/1/reset-link", StatusCode::FORBIDDEN),
+            (
+                &owner,
+                "/api/accounts/1/reset-link",
+                StatusCode::BAD_REQUEST,
+            ),
+            (&owner, "/api/accounts/99/reset-link", StatusCode::NOT_FOUND),
+        ] {
+            let method = if uri.ends_with("reset-link") {
+                Method::POST
+            } else {
+                Method::GET
+            };
+            assert_eq!(call(cookie, method, uri).await.0, refused, "{uri}");
+        }
+
+        let link = || async {
+            let (status, _, body) = call(&owner, Method::POST, "/api/accounts/2/reset-link").await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            json_of(&body)["token"].as_str().unwrap().to_owned()
+        };
+        let replaced = link().await;
+        let token = link().await;
+        let new_password = "a passphrase from the reset";
+        assert_eq!(
+            reset(&replaced, new_password).await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(reset(&token, "short").await.0, StatusCode::BAD_REQUEST);
+        let (status, headers, body) = reset(&token, new_password).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(json_of(&body)["email"], "bob@example.com");
+        assert_eq!(get_me(&app, &cookie_pair(&headers)).await.0, StatusCode::OK);
+        assert_eq!(get_me(&app, &bob).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            reset(&token, "yet another passphrase").await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            sign_in_as(&app, "bob@example.com", PASSWORD).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            sign_in_as(&app, "bob@example.com", new_password).await.0,
+            StatusCode::OK
+        );
+
+        let expired = link().await;
+        db.call(|conn| {
+            conn.execute(
+                "UPDATE password_resets SET expires_at = '2000-01-01T00:00:00.000Z'",
+                [],
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            reset(&expired, "yet another passphrase").await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            reset("not a token", "yet another passphrase").await.0,
+            StatusCode::NOT_FOUND
         );
     }
 

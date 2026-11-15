@@ -266,8 +266,15 @@ How accounts work:
 
 - **Passwords** are hashed with Argon2id and are 15 to 256 characters.
 - **Failed sign-ins** are throttled per email, five per 15 minutes.
-- **Public requests** that cost a hash or test a secret (sign-up, sign-in, an invite's lookup, a
-  machine's join) get 10 a minute per client address, one more every 6 s, checked before the
+- **Reset links.** The server's owner sees every account (Settings → Accounts, `GET
+  /api/accounts`) and makes a reset link for any but their own (`POST
+  /api/accounts/:id/reset-link`); nothing is emailed, so they hand it over. It is `/reset#<token>`
+  (the fragment never reaches a server log), stored as its SHA-256 in `password_resets`, one per
+  account, replaced by the next. `POST /api/auth/reset` takes it once, before it expires (24
+  hours): it sets the password, ends every login of the account and signs this browser in. A token
+  that doesn't work is a 404 before any hash.
+- **Public requests** that cost a hash or test a secret (sign-up, sign-in, a reset, an invite's
+  lookup, a machine's join) get 10 a minute per client address, one more every 6 s, checked before the
   body is read (`public_limit.rs`). The address is the last `X-Forwarded-For` entry when there is a
   public URL (the one the proxy saw), with an IPv6 client counted by its /64; without one, every
   request is this computer's. At most 10,000 addresses are tracked: those back to 10 are

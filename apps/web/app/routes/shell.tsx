@@ -47,7 +47,7 @@ export async function clientLoader({ request }: Route.ClientLoaderArgs) {
     throw redirect(`/signin?next=${encodeURIComponent(pathname + search)}`);
   }
   // Here, not in the sidebar, so creating a project (a route action) refreshes the list.
-  return { user: auth.user, projects: await settle(api<Project[]>("/projects")) };
+  return { user: auth.user, serverOwner: auth.server_owner, projects: await settle(api<Project[]>("/projects")) };
 }
 
 /**
@@ -61,7 +61,7 @@ export function shouldRevalidate() {
 export default function Shell({ loaderData }: Route.ComponentProps) {
   return (
     <ShellProvider user={loaderData.user}>
-      <Grid user={loaderData.user} projects={loaderData.projects} />
+      <Grid user={loaderData.user} serverOwner={loaderData.serverOwner} projects={loaderData.projects} />
     </ShellProvider>
   );
 }
@@ -71,7 +71,11 @@ export default function Shell({ loaderData }: Route.ComponentProps) {
  * right bars; expanding one widens its column, which turns its corners into rectangles, and
  * gives it an edge to drag. Behind the page, in the same grid area, is the animated backdrop.
  */
-function Grid({ user, projects }: Pick<Route.ComponentProps["loaderData"], "user" | "projects">) {
+function Grid({
+  user,
+  serverOwner,
+  projects,
+}: Pick<Route.ComponentProps["loaderData"], "user" | "serverOwner" | "projects">) {
   const { leftOpen, rightOpen } = usePrefs();
   const { view, setBottomSlot, settings, setSettings } = useShell();
   const matches = useMatches();
@@ -125,7 +129,13 @@ function Grid({ user, projects }: Pick<Route.ComponentProps["loaderData"], "user
       </footer>
       <div className="corner br" />
 
-      <SettingsDialog user={user} tab={settings} onTab={setSettings} onClose={() => setSettings(null)} />
+      <SettingsDialog
+        user={user}
+        serverOwner={serverOwner}
+        tab={settings}
+        onTab={setSettings}
+        onClose={() => setSettings(null)}
+      />
     </div>
   );
 }

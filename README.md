@@ -73,9 +73,10 @@ The first time you open the UI it asks you to create the owner account, with a p
 an organization, then an invite link, and send it yourself (nothing is emailed). With
 `DIRECTOR_SIGNUP=open`, anyone can also make an account from the sign-in page, with a personal
 team of its own; it isn't in any organization until invited, and never uses the deployment's keys. It works once,
-for 7 days. There is no password reset yet. If you lose the password, stop the daemon and delete
-the `users` row in `data/director.db`; when no account is left, the next visit offers sign-up
-again.
+for 7 days. When someone loses their password, the owner makes them a reset link in Settings →
+Accounts and hands it over; it works once, for 24 hours, and signs out their other devices. If the
+owner loses theirs, stop the daemon and delete the `users` row in `data/director.db`; when no
+account is left, the next visit offers sign-up again.
 
 Daemon settings are environment variables:
 
@@ -174,7 +175,7 @@ so make them from the public one.
 On a phone, open the public address and use Add to Home Screen (or Install): Director then opens
 in a window of its own, with its icon.
 
-Sign-up, sign-in, invite links and machine joins share a limit of 10 a minute per client address
+Sign-up, sign-in, reset links, invite links and machine joins share a limit of 10 a minute per client address
 (then a 429), and failed sign-ins are limited per email too. Behind a proxy the address is the last
 `X-Forwarded-For` entry, which Caddy and `tailscale serve` set to the client's; a proxy that doesn't
 set it puts every client on one shared limit. Without `DIRECTOR_PUBLIC_URL`, every request counts

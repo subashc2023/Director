@@ -607,6 +607,17 @@ const MIGRATIONS: &[&str] = &[
         created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
     ) STRICT;
     CREATE INDEX chat_queue_by_session ON chat_queue(session_id, id);",
+    // 26: password reset links (`auth`): the server's owner makes one for an account that lost its
+    // password and hands it over, since nothing is emailed. At most one per account, replaced by
+    // the next. The token is stored only as its hex SHA-256, like a login's, and works once,
+    // before `expires_at`. Deleting either account deletes the link.
+    "CREATE TABLE password_resets (
+        user_id    INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        token_hash TEXT NOT NULL UNIQUE,
+        created_by INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        expires_at TEXT NOT NULL
+    ) STRICT;
+    CREATE INDEX password_resets_by_creator ON password_resets(created_by);",
 ];
 
 /// The schema version this build writes: the number of migrations.
