@@ -1,7 +1,35 @@
 # Append-only requests: the tools freeze with the system prompt
 
-Status: **proposed 2026-11-15, awaiting approval.** Follows phase A (`plans/harness-core.md`)
-and d125de3 (Claude's thinking goes back in every turn).
+Status: **approved and built** (2f9a85e, 98eb94e, dafd103), with both open questions answered
+as proposed. Not pushed or deployed; the paid check below waits for approval. Follows phase A
+(`plans/harness-core.md`) and d125de3 (Claude's thinking goes back in every turn).
+
+## Progress
+
+- **Built as planned, with these differences:**
+  - `ToolSpec` owns `String`s, not `Cow`s: nothing measurable is saved by borrowing.
+  - `ToolSpec` itself serializes, so there is no separate `FrozenTool`; the stored JSON has the
+    same shape.
+  - The field is `ChatContext::tool_specs`: the flattened snapshot's `tools` flag already has
+    the `tools` key.
+  - `History` holds `frozen: Option<Frozen>` (`{ system, tools }`), and `chat_store::frozen`
+    replaces `system_prompt`. One helper, `chat.rs`'s `request_head`, applies the fallbacks for
+    the turn, the request view, the estimate and the context panel.
+  - The re-freeze test un-hides a toolset, and a second test adds a chat's first folder.
+  - A compaction's fresh system entry freezes this build's tools that are on, so it picks up a
+    deploy's new wording and drops the tools that are off.
+- **Steps:** 1 is 2f9a85e; 2 and 4 are 98eb94e, since freezing without the re-freeze would
+  break turning a tool on; 3 is dafd103. The docs went with each.
+- **Proof:** 510 tests pass; fmt and clippy are clean. Each of 8 mutants, one per part
+  (frozen tools sent, the fallback, re-freeze, the thinking boundary, the compaction's freeze,
+  tools off recorded, told, and cleared by a compaction), fails at least one test.
+- **End to end, free** (`e2e-append-only.ps1`, a fake Ollama logging bodies):
+  - calls 1 to 3 sent identical tools (1,023 characters) and system prompts, though `usage` was
+    hidden before call 2;
+  - call 2's message began "Tools off now, so calls to them are refused: get_budget";
+  - adding a first folder before call 4 wrote one fresh system entry, with the file tools and
+    without `get_budget`;
+  - call 4's messages differ from call 3's only where the fresh prompt now holds the change.
 
 ## Goal
 
