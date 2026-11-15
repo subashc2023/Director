@@ -1587,6 +1587,11 @@ tbody th {
   font-weight: 400;
 }
 
+tfoot :is(th, td) {
+  font-weight: 600;
+  border-bottom: 0;
+}
+
 .num {
   text-align: right;
   font-variant-numeric: tabular-nums;

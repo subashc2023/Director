@@ -21,8 +21,10 @@ end to end. They support three features:
   with arrows to switch between them. One chat per account can be its foreman ("Start your
   foreman" in the chat list), which hires managers and workers that report back to it, all within
   the budgets set above them. Stop on an agent stops and pauses everything below it too.
-- **Usage:** what a team's chats spent, and read-only OpenRouter balance, spend, usage, BYOK keys,
-  prices and providers.
+- **Usage:** the ledger, your chats' model calls over the last 30 days, by the team that paid and
+  where each went (a provider, a machine, the sentinel), and by agent tree or chat. Settings →
+  Providers shows what a team's keys spent, and links to OpenRouter's read-only balance, spend,
+  usage, BYOK keys, prices and providers.
 
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) has the decisions behind it and where the rest of the
 product goes.
@@ -92,7 +94,7 @@ Daemon settings are environment variables:
 | `DIRECTOR_WEB_DIR`          | `apps/web/build/client`      | Built UI to serve; when unset and absent, API only.                                     |
 | `DIRECTOR_MAX_TURNS`        | `16`                         | Chat turns that run at once across all teams (1 to 1,000), four at most per team.       |
 | `RUST_LOG`                  | `info`                       | Log filter, e.g. `info,tower_http=debug` for requests.                                  |
-| `OPENROUTER_API_KEY`        | unset                        | OpenRouter inference key: model calls and the Usage page's key section. Or Settings.    |
+| `OPENROUTER_API_KEY`        | unset                        | OpenRouter inference key: model calls and the OpenRouter page's key. Or Settings.       |
 | `OPENROUTER_MANAGEMENT_KEY` | unset                        | OpenRouter management key, read-only: balance, 30-day activity, BYOK keys. Or Settings. |
 | `ANTHROPIC_API_KEY`         | unset                        | Anthropic key for sessions on Anthropic. Or Settings.                                   |
 | `ANTHROPIC_WORKSPACE_ID`    | unset                        | The workspace (`wrkspc_…`) Anthropic calls run in; needed with a key not scoped to one. |

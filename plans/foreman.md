@@ -605,6 +605,31 @@ Each step leaves `cargo test --workspace`, fmt, clippy and `pnpm check` green, a
    and the restart (both interruption reports, and the foreman's turn on them). Step 10 runs it
    again after the ledger.
 9. **The ledger,** with migration 32, the Usage tab, and OpenRouter's pages moved.
+
+   *Built* in two commits, the API and then the web app:
+   - **The API** (`ledger.rs`): `GET /api/ledger` and migration 32 (`model_machine_id`, taken from
+     the turn's route). 659 tests (595 in directord); each of 12 mutants (a reply recording no
+     machine, a removed machine's calls blocking its removal, earlier calls naming none, the
+     window a day long or gone for entries or reviews, reviews with no model call counted,
+     compactions left out, every account's chats, each agent its own demand row, a personal
+     team named like an org's, a removed machine shown as a provider) fails one. Where it
+     differs from the plan above:
+     - **Demand rows count unpriced calls** too, as supply rows do: a cost alone would hide
+       calls that came without a price.
+     - **A supply row names its team** as the web app does ("Personal", or "Org · Team"), and
+       a removed machine's calls are a row of their own.
+     - **A review with no model call** (a rule's, an allowance) is no call, so it makes no row.
+     - Not covered by a test: that a compaction made on a machine records it, the same line as a
+       reply's.
+   - **The web app:** the Usage tab shows the ledger, a table by supply and one by chat, each with
+     its total. OpenRouter's account and catalog pages moved to `/providers/openrouter`, linked
+     from Settings → Providers → OpenRouter. A team's spend ("Spent in chats"), which sat on the
+     old Usage page beside them but isn't OpenRouter's, moved to the top of Settings → Providers.
+     The management key's description names the OpenRouter page. Checked in the browser on the
+     QA daemon after the free run: the ledger's two tables and totals (19 calls on Ollama, one
+     tree, $0), also at phone width; the team's spend in Settings → Providers; its link closing
+     Settings onto the OpenRouter page, then the catalog and a model's page. An old
+     `/usage/models` link gets the app's 404 page.
 10. **The end-to-end checks,** with their numbers recorded here, and the paid check if you approve
     it.
 

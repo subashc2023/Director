@@ -1,5 +1,6 @@
 import { Suspense, type ReactNode } from "react";
 import { Await, Link, useRevalidator } from "react-router";
+import type { PeriodSpend } from "./bindings/PeriodSpend";
 import type { Price } from "./bindings/Price";
 import type { TokenPrices } from "./bindings/TokenPrices";
 import type { UsdNanos } from "./bindings/UsdNanos";
@@ -40,8 +41,20 @@ export function priceNote(prices: TokenPrices): string | null {
 export function modelPath(id: string): string | null {
   const parts = id.split("/");
   return parts.length === 2 && parts.every((part) => part !== "")
-    ? `/usage/models/${parts.map(encodeURIComponent).join("/")}`
+    ? `/providers/openrouter/models/${parts.map(encodeURIComponent).join("/")}`
     : null;
+}
+
+/** A spend's four periods, as table cells: today, this week, this month, all time. */
+export function SpendCells({ spend }: { spend: PeriodSpend }) {
+  return (
+    <>
+      <td className="num">{formatUsd(spend.today)}</td>
+      <td className="num">{formatUsd(spend.this_week)}</td>
+      <td className="num">{formatUsd(spend.this_month)}</td>
+      <td className="num">{formatUsd(spend.all_time)}</td>
+    </>
+  );
 }
 
 export function formatPercent(value: number | null): string {

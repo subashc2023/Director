@@ -1,6 +1,6 @@
 import { Building2, KeyRound, ListChecks, Monitor, Palette as PaletteIcon, UserRound, Users, X } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { useNavigate, useRevalidator } from "react-router";
+import { Link, useNavigate, useRevalidator } from "react-router";
 import { AccountsSettings } from "./accounts-settings";
 import { api, json } from "./api";
 import { PASSWORD } from "./auth";
@@ -9,6 +9,7 @@ import type { DeleteAccount } from "./bindings/DeleteAccount";
 import type { KeyInfo } from "./bindings/KeyInfo";
 import type { Login } from "./bindings/Login";
 import type { ProviderInfo } from "./bindings/ProviderInfo";
+import type { TeamSpend } from "./bindings/TeamSpend";
 import type { UpdateProfile } from "./bindings/UpdateProfile";
 import type { User } from "./bindings/User";
 import { errorText } from "./load";
@@ -17,7 +18,7 @@ import { ModelSettings } from "./model-settings";
 import { OrgSettings } from "./org-settings";
 import { CHAT_WIDTH, setPrefs, shownMode, usePrefs, type Theme, type ToolStyle, type UserStyle } from "./prefs";
 import { ACCENTS, PALETTES, type Palette, type ThemeMode } from "./themes";
-import { formatDateTime } from "./usage";
+import { formatDateTime, SpendCells } from "./usage";
 import { useLoad, useShell } from "./shell-state";
 
 export type SettingsTab =
@@ -153,11 +154,12 @@ function value(form: HTMLFormElement, name: string): string {
 }
 
 /**
- * The keys of a team the account manages, its personal team first: where each key in use comes
- * from, and a form to save or remove one. Members of a team never see its keys.
+ * The keys of a team the account manages, its personal team first: what they paid for, where
+ * each key in use comes from, and a form to save or remove one; OpenRouter's links to its own
+ * account and catalog pages. Members of a team never see its keys.
  */
 function ProviderSettings() {
-  const { teams, reloadOrgs, reloadProviders, view } = useShell();
+  const { teams, reloadOrgs, reloadProviders, view, setSettings } = useShell();
   const managed = teams.status === "ready" ? teams.data.filter((team) => team.manages) : [];
   const [picked, setPicked] = useState<number | null>(null);
   // The open chat's team when it is one of them: the model menu sends you here for its keys.
@@ -208,9 +210,17 @@ function ProviderSettings() {
           </select>
         </label>
       )}
+      <TeamSpent team={team} />
       {providers.data.map((provider) => (
         <section key={provider.id}>
           <h3>{provider.label}</h3>
+          {provider.id === "openrouter" && (
+            <p className="small">
+              <Link to={`/providers/openrouter?team=${team}`} onClick={() => setSettings(null)}>
+                Account and models
+              </Link>
+            </p>
+          )}
           {provider.keys.length === 0 && (
             <p className="muted small">No key needed. Calls go to {provider.base_url}.</p>
           )}
@@ -220,6 +230,61 @@ function ProviderSettings() {
         </section>
       ))}
     </>
+  );
+}
+
+/** What `team`'s keys paid for in chats (`GET /api/teams/:id/spend`). */
+function TeamSpent({ team }: { team: number }) {
+  const [spent, reload] = useLoad<TeamSpend>(`/teams/${team}/spend`);
+  return (
+    <section>
+      <h3>Spent in chats</h3>
+      {spent.status === "loading" && <p className="muted">Loading…</p>}
+      {spent.status === "error" && (
+        <div className="row">
+          <p role="alert" className="error">
+            {spent.message}
+          </p>
+          <button type="button" onClick={reload}>
+            Retry
+          </button>
+        </div>
+      )}
+      {spent.status === "ready" && (
+        <>
+          <p className="muted small">
+            The model calls this team's keys paid for, as each call reported or was priced. A chat moved to another
+            team leaves what it spent here.
+          </p>
+          <div className="table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>Spend</th>
+                  <th className="num">Today</th>
+                  <th className="num">This week</th>
+                  <th className="num">This month</th>
+                  <th className="num">All time</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <th scope="row">
+                    {spent.data.model_calls.toLocaleString()} model {spent.data.model_calls === 1 ? "call" : "calls"}
+                  </th>
+                  <SpendCells spend={spent.data.spend} />
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          {spent.data.unpriced_calls > 0 && (
+            <p className="muted small">
+              {spent.data.unpriced_calls.toLocaleString()} of them came without a price and aren't counted.
+            </p>
+          )}
+        </>
+      )}
+    </section>
   );
 }
 

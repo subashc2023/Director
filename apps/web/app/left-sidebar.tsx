@@ -160,12 +160,7 @@ function UsageLinks() {
     <ul className="nav-list">
       <li>
         <NavLink to="/usage" end>
-          <span className="nav-title">Spend and keys</span>
-        </NavLink>
-      </li>
-      <li>
-        <NavLink to="/usage/models">
-          <span className="nav-title">Models</span>
+          <span className="nav-title">Ledger</span>
         </NavLink>
       </li>
     </ul>

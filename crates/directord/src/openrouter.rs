@@ -1178,7 +1178,7 @@ pub fn routes() -> Router<Arc<OpenRouter>> {
         )
 }
 
-// The Usage page's sections read the OpenRouter account behind the team's keys: its spend,
+// The OpenRouter page's sections read the OpenRouter account behind the team's keys: its spend,
 // balance and limits are for the team's org's owners and admins (`Team::managed`).
 
 async fn key(

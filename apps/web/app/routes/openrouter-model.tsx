@@ -3,9 +3,9 @@ import { api } from "../api";
 import type { ModelEndpoint } from "../bindings/ModelEndpoint";
 import { RouteError } from "../load";
 import { formatPercent, formatTokens, PriceCell, priceNote } from "../usage";
-import type { Route } from "./+types/usage-model";
+import type { Route } from "./+types/openrouter-model";
 
-export const handle = { title: "Usage · Model" };
+export const handle = { title: "OpenRouter · Model" };
 
 export async function clientLoader({ params }: Route.ClientLoaderArgs) {
   const id = `${params.author}/${params.slug}`;
@@ -13,7 +13,7 @@ export async function clientLoader({ params }: Route.ClientLoaderArgs) {
   return { id, endpoints: await api<ModelEndpoint[]>(path) };
 }
 
-export default function UsageModel({ loaderData }: Route.ComponentProps) {
+export default function OpenRouterModel({ loaderData }: Route.ComponentProps) {
   const { id, endpoints } = loaderData;
   const hasPerformance = endpoints.some((e) => e.latency_ms_p50 !== null || e.throughput_tps_p50 !== null);
   return (
@@ -21,7 +21,7 @@ export default function UsageModel({ loaderData }: Route.ComponentProps) {
       <h2>{id}</h2>
       <p className="muted">
         Providers serving this model. Prices are US dollars per million tokens.{" "}
-        <Link to="/usage/models">Back to models</Link>
+        <Link to="/providers/openrouter/models">Back to models</Link>
       </p>
       {endpoints.length === 0 ? (
         <p>No provider serves this model right now.</p>

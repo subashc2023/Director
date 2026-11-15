@@ -4,15 +4,15 @@ import { api } from "../api";
 import type { ModelCatalog } from "../bindings/ModelCatalog";
 import { RouteError } from "../load";
 import { formatTokens, modelPath, PriceCell, priceNote } from "../usage";
-import type { Route } from "./+types/usage-models";
+import type { Route } from "./+types/openrouter-models";
 
-export const handle = { title: "Usage · Models" };
+export const handle = { title: "OpenRouter · Models" };
 
 export function clientLoader(): Promise<ModelCatalog> {
   return api<ModelCatalog>("/openrouter/models");
 }
 
-export default function UsageModels({ loaderData }: Route.ComponentProps) {
+export default function OpenRouterModels({ loaderData }: Route.ComponentProps) {
   const [filter, setFilter] = useState("");
   const needle = filter.trim().toLowerCase();
   const models = loaderData.models.filter(
@@ -22,7 +22,7 @@ export default function UsageModels({ loaderData }: Route.ComponentProps) {
   return (
     <div className="wide">
       <p className="muted">
-        Prices are US dollars per million tokens. <Link to="/usage">Back to Usage</Link>
+        Prices are US dollars per million tokens. <Link to="/providers/openrouter">Back to OpenRouter</Link>
       </p>
       <div className="row">
         <input

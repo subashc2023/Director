@@ -159,7 +159,7 @@ const REGISTRY: &[ProviderDef] = &[
             KeyDef {
                 name: openrouter::MANAGEMENT_KEY_VAR,
                 label: "Management key",
-                used_for: "Balance, activity and provider keys on the Usage page. Read-only.",
+                used_for: "Balance, activity and provider keys on the OpenRouter page. Read-only.",
                 header: None,
             },
         ],
