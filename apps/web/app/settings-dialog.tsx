@@ -5,6 +5,7 @@ import { AccountsSettings } from "./accounts-settings";
 import { api, json } from "./api";
 import { PASSWORD } from "./auth";
 import type { ChangePassword } from "./bindings/ChangePassword";
+import type { DeleteAccount } from "./bindings/DeleteAccount";
 import type { KeyInfo } from "./bindings/KeyInfo";
 import type { Login } from "./bindings/Login";
 import type { ProviderInfo } from "./bindings/ProviderInfo";
@@ -108,7 +109,7 @@ export function SettingsDialog({
           </nav>
           {/* Keyed, so each tab opens scrolled to its top. */}
           <div className="settings-panel" key={tab}>
-            {tab === "account" && <AccountSettings user={user} />}
+            {tab === "account" && <AccountSettings user={user} serverOwner={serverOwner} />}
             {tab === "organizations" && <OrgSettings user={user} />}
             {tab === "providers" && <ProviderSettings />}
             {tab === "models" && <ModelSettings />}
@@ -308,7 +309,7 @@ function KeyForm({
   );
 }
 
-function AccountSettings({ user }: { user: User }) {
+function AccountSettings({ user, serverOwner }: { user: User; serverOwner: boolean }) {
   return (
     <>
       <section>
@@ -323,7 +324,45 @@ function AccountSettings({ user }: { user: User }) {
         <h3>Sign-ins</h3>
         <Logins />
       </section>
+      {/* The server's owner can't: their org marks which teams use the server's own keys. */}
+      {!serverOwner && (
+        <section>
+          <h3>Delete account</h3>
+          <DeleteAccountForm />
+        </section>
+      )}
     </>
+  );
+}
+
+/** Deletes the account for good, given its password, then leaves for the sign-in page. */
+function DeleteAccountForm() {
+  const { pending, error, onSubmit } = useSubmit(async (form) => {
+    const input: DeleteAccount = { password: value(form, "password") };
+    await api<void>("/me", json("DELETE", input));
+    window.location.assign("/signin");
+    return null;
+  });
+  return (
+    <form className="stack" onSubmit={(event) => void onSubmit(event)}>
+      <p className="muted small">
+        Your chats, machines and keys, and the organizations only you are in, are deleted. It can't be undone.
+      </p>
+      <label>
+        Password
+        <input name="password" type="password" autoComplete="current-password" required />
+      </label>
+      <div className="row">
+        <button type="submit" className="danger" disabled={pending}>
+          Delete account
+        </button>
+      </div>
+      {error && (
+        <p role="alert" className="error">
+          {error}
+        </p>
+      )}
+    </form>
   );
 }
 

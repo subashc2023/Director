@@ -153,6 +153,13 @@ pub struct ResetLink {
 
 #[derive(Deserialize, TS)]
 #[ts(export)]
+pub struct DeleteAccount {
+    /// The account's password.
+    pub password: String,
+}
+
+#[derive(Deserialize, TS)]
+#[ts(export)]
 pub struct ResetPassword {
     /// The reset link's token.
     pub token: String,
@@ -424,7 +431,7 @@ pub fn routes() -> Router<Arc<Auth>> {
         .route("/auth/signup", post(sign_up))
         .route("/auth/signin", post(sign_in))
         .route("/auth/signout", post(sign_out))
-        .route("/me", get(me).patch(update_me))
+        .route("/me", get(me).patch(update_me).delete(delete_me))
         .route("/me/password", post(change_password))
         .route("/me/logins", get(list_logins))
         .route("/me/logins/{id}", delete(revoke_login))
@@ -787,6 +794,122 @@ async fn revoke_login(
         headers.insert(header::SET_COOKIE, clear);
     }
     Ok((StatusCode::NO_CONTENT, headers))
+}
+
+/// Deletes the signed-in account, given its password (`delete_account`), and clears its cookie.
+/// The server's owner can't: their org marks which teams use the deployment's keys, and removing
+/// the server is how that account ends.
+async fn delete_me(
+    State(auth): State<Arc<Auth>>,
+    Extension(user_id): Extension<UserId>,
+    Json(input): Json<DeleteAccount>,
+) -> Result<(StatusCode, [(header::HeaderName, String); 1]), ApiError> {
+    let (email, hash, owner) = auth
+        .db
+        .call(move |conn| {
+            let (email, hash) = conn.query_row(
+                "SELECT email, password_hash FROM users WHERE id = ?1",
+                [user_id.0],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )?;
+            Ok((email, hash, teams::is_operator(conn, user_id)?))
+        })
+        .await?;
+    if owner {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "the server's owner can't delete their account",
+        ));
+    }
+    // As for a password change: a stolen login must not guess the password without limit.
+    auth.check_throttle(&email)?;
+    if input.password.chars().count() > PASSWORD_MAX_CHARS
+        || !auth.verify(input.password, hash).await?
+    {
+        auth.throttle().record_failure(&email, Instant::now());
+        return Err(ApiError::bad_request("the password is wrong"));
+    }
+    auth.throttle().clear(&email);
+    auth.db
+        .call(move |conn| {
+            let tx = conn.transaction()?;
+            let deleted = delete_account(&tx, user_id);
+            if deleted.is_ok() {
+                tx.commit()?;
+            }
+            Ok(deleted)
+        })
+        .await??;
+    // Its saved keys went with its teams.
+    auth.keys.reload().await?;
+    tracing::info!(user_id = user_id.0, "account deleted");
+    Ok((
+        StatusCode::NO_CONTENT,
+        [(header::SET_COOKIE, auth.clear_cookie())],
+    ))
+}
+
+/// Deletes `user`'s account, in the transaction `conn` holds: its chats everywhere (their spend
+/// goes with them), then the orgs it alone is in, with their teams, saved keys and projects
+/// (another account's chat still in one of those teams moves to that account's personal team, as
+/// when an org is deleted), then the account, which takes its logins, machines, memberships,
+/// invites and reset links with it. Refused (409) while a chat of its runs a turn, and while it is
+/// the only owner of an org that others are in, which are named.
+fn delete_account(conn: &Connection, user: UserId) -> Result<(), ApiError> {
+    let running: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM chat_sessions WHERE user_id = ?1 AND turn IS NOT NULL)",
+        [user.0],
+        |row| row.get(0),
+    )?;
+    if running {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "a chat of yours is running; stop it or let it finish first",
+        ));
+    }
+    let held: Vec<String> = conn
+        .prepare(
+            "SELECT o.name FROM orgs o JOIN org_members m ON m.org_id = o.id
+             WHERE m.user_id = ?1 AND m.role = 'owner'
+               AND NOT EXISTS (SELECT 1 FROM org_members x
+                               WHERE x.org_id = o.id AND x.role = 'owner' AND x.user_id <> ?1)
+               AND EXISTS (SELECT 1 FROM org_members x WHERE x.org_id = o.id AND x.user_id <> ?1)
+             ORDER BY o.name",
+        )?
+        .query_map([user.0], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    if !held.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            format!(
+                "you are the only owner of {}, which others are in: make one of them an owner, \
+                 or delete it, first",
+                held.join(", ")
+            ),
+        ));
+    }
+    conn.execute("DELETE FROM chat_sessions WHERE user_id = ?1", [user.0])?;
+    let alone: Vec<i64> = conn
+        .prepare(
+            "SELECT org_id FROM org_members m
+             WHERE user_id = ?1
+               AND NOT EXISTS (SELECT 1 FROM org_members x
+                               WHERE x.org_id = m.org_id AND x.user_id <> ?1)",
+        )?
+        .query_map([user.0], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for org in alone {
+        let team_ids: Vec<i64> = conn
+            .prepare("SELECT id FROM teams WHERE org_id = ?1")?
+            .query_map([org], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for team in team_ids {
+            teams::move_chats_home(conn, team)?;
+        }
+        conn.execute("DELETE FROM orgs WHERE id = ?1", [org])?;
+    }
+    conn.execute("DELETE FROM users WHERE id = ?1", [user.0])?;
+    Ok(())
 }
 
 /// 403 unless `user` owns this server (`teams::is_operator`).

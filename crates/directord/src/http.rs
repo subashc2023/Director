@@ -3514,6 +3514,200 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
+    /// Deleting an account needs its password, and is refused for the server's owner, while a chat
+    /// of the account runs a turn, and while it is an org's only owner with others in it. Then its
+    /// chats, machines and saved keys are gone, and the key store forgets them; an org it alone was
+    /// in goes, and another account's chat left in one of its teams moves home; an org it shared
+    /// stays.
+    #[tokio::test]
+    async fn deleting_an_account_takes_what_was_its_alone() {
+        let state = test_state();
+        let (db, inference) = (state.db.clone(), Arc::clone(&state.inference));
+        let keys = inference.keys();
+        let app = router(state, None).unwrap();
+        let ada = sign_up_as(&app, EMAIL).await;
+        let (acme, [acme_everyone, _], token) = acme_with_invite(&app, &ada, "member").await;
+        let (_, user, bob) = sign_up_invited(&app, "bob@example.com", &token).await;
+        let bob_id = UserId(user["id"].as_i64().unwrap());
+        let team = |id| crate::teams::Team {
+            id,
+            deployment_keys: false,
+            manages: false,
+        };
+        let new_org = |name: &'static str| {
+            let (app, bob) = (app.clone(), bob.clone());
+            async move {
+                let (status, org) = as_account(
+                    &app,
+                    &bob,
+                    Method::POST,
+                    "/api/orgs",
+                    Some(json!({ "name": name })),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "{org}");
+                let id = org["id"].as_i64().unwrap();
+                let (_, orgs) = as_account(&app, &bob, Method::GET, "/api/orgs", None).await;
+                (id, team_id(org_named(&orgs, name), "Everyone"))
+            }
+        };
+        // Bobco is Bob's alone; Shared he owns, and Ada is in it.
+        let (bobco, bobco_everyone) = new_org("Bobco").await;
+        let (shared, shared_everyone) = new_org("Shared").await;
+        let (status, invite) = as_account(
+            &app,
+            &bob,
+            Method::POST,
+            &format!("/api/orgs/{shared}/invites"),
+            Some(json!({ "role": "member", "team_ids": [shared_everyone] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{invite}");
+        let accept = json!({ "token": invite["token"] });
+        let (status, _) = as_account(
+            &app,
+            &ada,
+            Method::POST,
+            "/api/invites/accept",
+            Some(accept),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Bob's chats at home and in Acme, his machine and a saved key; and a chat of Ada's left
+        // in Bobco's team.
+        let bob_home = db
+            .call(move |conn| crate::teams::personal(conn, bob_id))
+            .await
+            .unwrap()
+            .unwrap()
+            .id;
+        let (bobs_chat, adas_chat) = db
+            .call(move |conn| {
+                let chat = |user, team_id| {
+                    crate::sessions::create(
+                        conn,
+                        crate::sessions::Owner {
+                            user,
+                            team: team(team_id),
+                        },
+                        "a chat",
+                        "test/model",
+                        &Default::default(),
+                        "openrouter",
+                        Default::default(),
+                    )
+                    .map(|session| session.id)
+                };
+                let bobs = chat(bob_id, bob_home)?;
+                chat(bob_id, acme_everyone)?;
+                let adas = chat(UserId(1), bobco_everyone)?;
+                conn.execute(
+                    "INSERT INTO machines (user_id, name, os, token_hash) VALUES (?1, 'M', 'linux', 'h')",
+                    [bob_id.0],
+                )?;
+                Ok((bobs, adas))
+            })
+            .await
+            .unwrap();
+        keys.save(team(bob_home), "OPENAI_API_KEY", "sk-bob-key-1234")
+            .await
+            .unwrap();
+        let delete = |cookie: &str, password: &str| {
+            let (app, cookie) = (app.clone(), cookie.to_owned());
+            let body = json!({ "password": password });
+            async move { as_account(&app, &cookie, Method::DELETE, "/api/me", Some(body)).await }
+        };
+
+        assert_eq!(delete(&ada, PASSWORD).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(
+            delete(&bob, "not the password at all").await.0,
+            StatusCode::BAD_REQUEST
+        );
+        let marking = db.clone();
+        let mark = move |turn: Option<&'static str>| {
+            let db = marking.clone();
+            async move {
+                db.call(move |conn| {
+                    conn.execute(
+                        "UPDATE chat_sessions SET turn = ?2 WHERE id = ?1",
+                        rusqlite::params![bobs_chat, turn],
+                    )
+                })
+                .await
+                .unwrap();
+            }
+        };
+        mark(Some("messages")).await;
+        let (status, refused) = delete(&bob, PASSWORD).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(
+            refused["error"].as_str().unwrap().contains("running"),
+            "{refused}"
+        );
+        mark(None).await;
+        let (status, refused) = delete(&bob, PASSWORD).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(
+            refused["error"].as_str().unwrap().contains("Shared"),
+            "{refused}"
+        );
+        let (status, _) = as_account(
+            &app,
+            &bob,
+            Method::PATCH,
+            &format!("/api/orgs/{shared}/members/1"),
+            Some(json!({ "role": "owner" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        let (status, headers, _) = send_with(
+            &app,
+            Method::DELETE,
+            "/api/me",
+            HOST,
+            &[("cookie", &bob)],
+            Some(json!({ "password": PASSWORD })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(
+            headers[header::SET_COOKIE]
+                .to_str()
+                .unwrap()
+                .contains("Max-Age=0")
+        );
+        assert_eq!(get_me(&app, &bob).await.0, StatusCode::UNAUTHORIZED);
+        assert!(keys.get(team(bob_home), "OPENAI_API_KEY").is_none());
+        let (left, orgs, adas_team, ada_home) = db
+            .call(move |conn| {
+                let count = |sql: &str| conn.query_row(sql, [bob_id.0], |r| r.get::<_, i64>(0));
+                let left = [
+                    count("SELECT count(*) FROM users WHERE id = ?1")?,
+                    count("SELECT count(*) FROM chat_sessions WHERE user_id = ?1")?,
+                    count("SELECT count(*) FROM machines WHERE user_id = ?1")?,
+                    count("SELECT count(*) FROM org_members WHERE user_id = ?1")?,
+                ];
+                let orgs: Vec<i64> = conn
+                    .prepare("SELECT id FROM orgs WHERE personal_of IS NULL ORDER BY id")?
+                    .query_map([], |r| r.get(0))?
+                    .collect::<Result<_, _>>()?;
+                let adas_team: i64 = conn.query_row(
+                    "SELECT team_id FROM chat_sessions WHERE id = ?1",
+                    [adas_chat],
+                    |r| r.get(0),
+                )?;
+                let ada_home = crate::teams::personal(conn, UserId(1))?.unwrap().id;
+                Ok((left, orgs, adas_team, ada_home))
+            })
+            .await
+            .unwrap();
+        assert_eq!(left, [0, 0, 0, 0]);
+        assert_eq!(orgs, [acme, shared], "Bobco ({bobco}) is gone");
+        assert_eq!(adas_team, ada_home);
+    }
+
     #[tokio::test]
     async fn deleting_a_team_moves_its_chats_home_and_takes_its_keys_and_projects() {
         let state = test_state();

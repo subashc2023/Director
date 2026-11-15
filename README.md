@@ -74,7 +74,8 @@ an organization, then an invite link, and send it yourself (nothing is emailed).
 `DIRECTOR_SIGNUP=open`, anyone can also make an account from the sign-in page, with a personal
 team of its own; it isn't in any organization until invited, and never uses the deployment's keys. It works once,
 for 7 days. When someone loses their password, the owner makes them a reset link in Settings →
-Accounts and hands it over; it works once, for 24 hours, and signs out their other devices. If the
+Accounts and hands it over; it works once, for 24 hours, and signs out their other devices. Anyone
+but the owner can delete their account in Settings → Account. If the
 owner loses theirs, stop the daemon and delete the `users` row in `data/director.db`; when no
 account is left, the next visit offers sign-up again.
 

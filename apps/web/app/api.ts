@@ -41,7 +41,7 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
 }
 
 /** POST/PATCH helper: a JSON body with the content type the daemon requires. */
-export function json(method: "POST" | "PUT" | "PATCH", body: unknown): RequestInit {
+export function json(method: "POST" | "PUT" | "PATCH" | "DELETE", body: unknown): RequestInit {
   return { method, headers: { "content-type": "application/json" }, body: JSON.stringify(body) };
 }
 

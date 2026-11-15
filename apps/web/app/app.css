@@ -197,6 +197,12 @@ button.primary {
   font-weight: 600;
 }
 
+/* What can't be undone, such as deleting an account. */
+button.danger {
+  color: var(--danger);
+  border-color: var(--danger);
+}
+
 textarea {
   display: block;
   width: 100%;

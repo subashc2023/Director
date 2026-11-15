@@ -273,6 +273,12 @@ How accounts work:
   account, replaced by the next. `POST /api/auth/reset` takes it once, before it expires (24
   hours): it sets the password, ends every login of the account and signs this browser in. A token
   that doesn't work is a 404 before any hash.
+- **Deleting an account** (`DELETE /api/me`, with the password) takes its chats everywhere,
+  shared teams too (chats are private, and their spend goes with them), then the orgs it alone
+  is in with their teams, keys and projects, then the account with its logins, machines and
+  memberships, in one transaction; the key store is reloaded after. Refused for the server's
+  owner (403), while a chat of its runs a turn (the stored `turn`), and while it is the only
+  owner of an org others are in (409, naming it).
 - **Public requests** that cost a hash or test a secret (sign-up, sign-in, a reset, an invite's
   lookup, a machine's join) get 10 a minute per client address, one more every 6 s, checked before the
   body is read (`public_limit.rs`). The address is the last `X-Forwarded-For` entry when there is a

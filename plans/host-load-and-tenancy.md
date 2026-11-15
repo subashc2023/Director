@@ -389,7 +389,13 @@ Each leaves `cargo test --workspace`, fmt, clippy and `pnpm check` green, and ca
   the owner's Settings has Accounts, with "Reset link" on the other account alone; the link opened
   `/reset`, set the password and landed signed in as that account, whose Settings has no Accounts;
   then the link answered 404, the old password 401, the new one signed in.
-- [ ] 10. Account deletion
+- [x] 10. Account deletion. `DELETE /api/me` with the password; one transaction (`delete_account`)
+  as planned, refusing on the stored turn marker so the check and the delete can't be split. A
+  first mutant run left one alive (the running-turn refusal): the test's 409 for it also came from
+  the only-owner rule, so the test now checks which refusal it got, and the mutant then failed it.
+  In the browser on the QA daemon: a wrong password showed "the password is wrong"; the right one
+  deleted the account and landed on sign-in, after which it can't sign in (401); the owner's
+  Settings has no Delete section.
 - [ ] 11. Data export
 - [ ] 12. Load test and the read pool decision
 
