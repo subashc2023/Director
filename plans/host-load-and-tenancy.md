@@ -1,0 +1,307 @@
+# Phase B: host load and tenancy
+
+Status: **proposed 2026-11-14, waiting for your approval.** Nothing in it is built. Parent plan:
+`plans/v1-roadmap.md`, phase B. Follows phase A (`plans/harness-core.md`) and append-only requests
+(`plans/append-only-requests.md`), both built and pushed, not deployed.
+
+## Goal
+
+The floor a managed, multi-tenant server needs, without changing what the agent does:
+
+- **Light on the host.** One open chat with a running turn costs one long-lived response, not 21
+  requests a second. The UI is sent compressed, and once only.
+- **Fair between tenants.** One team can't take every turn slot, and nobody uses the server's own
+  Ollama except the server owner's teams.
+- **Hard to abuse.** Public routes are limited per client address before any password hash.
+- **Nothing lost to a crash.** A turn cut off by a crash or restart is repaired at startup, and
+  messages queued for it survive.
+- **Accounts can be recovered, deleted and taken away.** A reset link from the server owner,
+  account deletion, and a data export.
+
+Baseline: `cargo test --workspace` passes 570 tests (510 in directord), run today.
+
+## What changed since the roadmap
+
+Re-checked in the code today. Two roadmap claims were wrong, and they change the work:
+
+- **T3 "no body-size limit" is wrong.** axum 0.8's `Json` and `Bytes` extractors refuse bodies
+  over 2 MB unless a route disables it (`axum-core-0.5.6/src/extract/default_body_limit.rs`),
+  and none does. So this phase adds no body limits.
+- **T6's "row with a heartbeat" isn't needed.** One process runs every turn, so the process is the
+  heartbeat: a marker set while a turn runs, and repaired at startup when the process died with
+  it set, covers every case. A heartbeat only matters once a second process could own a turn.
+- **Sign-in already has some limits:** five failures per email per 15 minutes, and at most four
+  Argon2 hashes at once (`auth.rs:44-47`). What's missing is a per-address limit and a bound on
+  requests waiting for a hash, which today wait without limit.
+- **L2 (one connection behind one mutex) has no measurement behind it.** Each `/live` request
+  costs two database reads (the login, then the session's owner), so L1's churn is most of what
+  queues on the lock today. Fixing L1 first may remove the need. See question 4.
+
+## Assumptions and open questions (my pick first)
+
+1. **Turn slots per team and server-wide, not per account.** A team is the tenant: it holds the
+   keys (so the provider's rate limits) and pays. An account's personal team already bounds one
+   person. Four turns per team (today's server-wide number, so one user sees no change) and 16
+   server-wide, the latter set by `DIRECTOR_MAX_TURNS`. A turn beyond either waits its turn
+   instead of failing with 429.
+   - *Else:* per account as well, a third limit.
+2. **Deleting an account deletes its chats everywhere,** including chats in other orgs' teams.
+   Chats are private to their account, so nobody else could read them anyway. Their model calls
+   then drop out of those teams' spend totals.
+   - *Else:* keep its chats in shared teams, ownerless, so the spend stays. That needs an
+     "ownerless chat" state that nothing else has.
+3. **The server owner's account can't be deleted in the app.** Its org marks which teams use the
+   deployment's keys, and only it may use "This computer". Removing the server is how that
+   account ends.
+4. **The read pool waits for a measurement.** After steps 1 to 4, a free load test (16 streaming
+   turns, a tab on each) records p50 and p99 of a cheap database-backed request. Under 20 ms at
+   p99, the pool isn't built and the roadmap's L2 closes. Over it, I amend this plan with the pool
+   and ask you again.
+   - *Else:* build the pool now, as the roadmap listed.
+5. **`/live` is removed in the same phase.** A tab left open across the deploy keeps its old code:
+   its live view retries once a second until reloaded, and its entries still update.
+
+Assumed, not asked:
+
+- **The proxy appends the client's address to `X-Forwarded-For`.** Caddy sets it, and Go's
+  reverse proxy (behind `tailscale serve`) appends it. I'll check both in step 6.
+- **A reset link lasts 24 hours and works once.** The owner hands it over by hand, as with
+  invites, so there's no email.
+- **No paid calls.** Every check below runs against a fake Ollama.
+
+## Options
+
+**Streaming (L1).**
+1. **One SSE response per turn (pick).** `GET /api/sessions/:id/events` streams the call in
+   flight and the entries as they're stored, and ends with the turn. `EventSource` is native in
+   browsers, sends the cookie, and reconnects by itself with `Last-Event-ID`. The client already
+   polls only while a turn runs, so an idle tab still makes no requests.
+2. **One SSE response per open chat, even when idle.** Turns started from another device would
+   show up without a reload. Rejected for now: it holds a connection per idle tab, and nothing
+   needs it before phase D.
+3. **WebSockets.** Two-way isn't needed here, and SSE goes through any HTTP proxy unchanged.
+   Rejected.
+
+**How the stream learns of new entries.**
+1. **The call in flight wakes it at once, and a one-second check covers the rest (pick).** It
+   reads the entries the moment a reply is stored or the next call starts. A tool result or a
+   notice shows within a second, as today. The check is one indexed read a second per open stream,
+   with no HTTP request and no login check, against about 42 database reads a second today.
+2. **Every write in a turn signals the stream.** That would be about 15 write sites in `chat.rs`
+   to keep in step. Missing one leaves an entry unseen until the next call. It's the upgrade path
+   if one read a second per stream ever shows up in a profile.
+
+**Static files (L3).**
+1. **Compress at build time, serve the precompressed files (pick).** A small Node script, using
+   the built-in `zlib`, writes `.br` and `.gz` beside each asset. `tower-http`'s `ServeDir` already
+   serves them (`precompressed_br`, `precompressed_gzip`), in the `fs` feature we have. There's no
+   CPU cost per request and no new dependency.
+2. **Compress per response** (`tower-http`'s `compression-br` feature). That adds the
+   `async-compression` and `brotli` crates, and redoes the same work on every load. Rejected.
+
+**Turn slots (T1).** Tokio's `Semaphore` is FIFO, so waiting turns start in the order they asked.
+There's one semaphore per team, made when first used, and one for the server, always taken in that
+order. The wait happens in the turn's own task, so a request never blocks on it.
+
+**Durable turn state and the queue (T6).**
+1. **The queue moves to a table, and a marker on the session says a turn is running (pick).**
+   Pushing, taking and closing are each one transaction on the single writer connection, so
+   phase A's guarantee ("no message is queued for a turn that won't take it") holds without the
+   in-memory lock.
+2. **Keep the in-memory queue and write through to a table.** That's a dual write: a push checked
+   against memory and stored after could land just as the turn closes its line. Rejected.
+
+## Interfaces
+
+```rust
+// chat.rs: GET /api/sessions/{id}/events?after=<entry id> (and Last-Event-ID on a reconnect).
+// `text/event-stream`, 15 s keepalive comments. Ownership checked once, at the start. Events:
+//   event: state  id: <newest entry id sent>  data: SessionState (entries after the last sent)
+//   event: live   data: LiveUpdate
+// It ends after a `state` whose `session.running` is false. Without a running turn, that's the
+// first and only event.
+
+/// The call in flight, as far as it has streamed since the last `live` event.
+pub struct LiveUpdate {
+    pub call: u64,
+    /// `thinking` and `text` are the call's whole: a new call, or the first event of a stream.
+    pub reset: bool,
+    pub thinking: String,
+    pub text: String,
+    /// The call's reply entry, once stored.
+    pub entry: Option<i64>,
+    /// The turn is waiting for a free slot (its team's or the server's); no call is made yet.
+    pub waiting: bool,
+}
+// Gone: `running`, `thinking_end` and `text_end` (the server tracks what each stream has sent),
+// the `/live` route and `LiveQuery`.
+
+const MAX_TEAM_TURNS: usize = 4;
+// main.rs: DIRECTOR_MAX_TURNS, default 16, at least 1. SessionError::TooManyTurns is removed.
+
+// sessions.rs: migration 25 adds `chat_sessions.turn TEXT CHECK (turn IN ('messages',
+// 'compaction'))`; NULL: no turn. Set in the transaction that starts a turn.
+pub enum TurnKind {
+    /// Takes the messages sent while it runs (steering).
+    Messages,
+    /// A compaction asked for by hand: takes none.
+    Compaction,
+}
+
+// chat_store.rs: migration 25 adds `chat_queue (id, session_id → chat_sessions ON DELETE
+// CASCADE, text, created_at)`. Each is one transaction.
+/// Queues `text` when the session's turn takes messages; `None` when no turn does.
+pub fn queue(conn: &Connection, session: i64, text: &str) -> rusqlite::Result<Option<QueuedMessage>>;
+/// Stores what is queued as user messages, oldest first, and empties the queue.
+pub fn deliver_queued(conn: &Connection, session: i64) -> rusqlite::Result<usize>;
+/// The turn would end with an answer: delivers what is queued (true), or ends the turn's line
+/// (false). Replaces `Queue::take_or_close` and `restore`.
+pub fn deliver_or_end(conn: &Connection, session: i64) -> rusqlite::Result<bool>;
+pub fn end_turn(conn: &Connection, session: i64) -> rusqlite::Result<()>;
+/// At startup, before serving: repairs every session whose `turn` is set (`repair`), and clears it.
+pub fn repair_interrupted(conn: &Connection) -> rusqlite::Result<usize>;
+// `QueuedMessage::id` becomes the row's id.
+
+// http.rs / auth.rs: per-address limits on the public routes, checked before the body is
+// parsed. The address is the rightmost `X-Forwarded-For` entry when DIRECTOR_PUBLIC_URL is set,
+// else "this computer" (every request then comes from loopback).
+/// sign-up, sign-in, reset, invite lookup, machine join: 10 a minute per address, refilled one
+/// every 6 s. At most 10,000 addresses are tracked; idle ones are dropped first, and when every
+/// tracked one is busy, an untracked address is refused (fails closed).
+const PUBLIC_PER_MINUTE: u32 = 10;
+/// Requests waiting for an Argon2 hash beyond the 4 running; past it, 503.
+const MAX_WAITING_HASHES: usize = 32;
+
+// inference.rs: a provider with no key slot (Ollama) is the server's own supply.
+// `Inference::ready` and `endpoint` refuse it for a team without `deployment_keys`:
+//   "Ollama on this server is for the server owner's teams."
+// GET /api/providers leaves it out for those teams.
+
+// auth.rs: account lifecycle. Migration 26 adds `password_resets (user_id PRIMARY KEY →
+// users ON DELETE CASCADE, token_hash UNIQUE, created_by → users ON DELETE CASCADE, expires_at)`.
+// GET    /api/accounts                    server owner only: id, name, email, created_at
+// POST   /api/accounts/{id}/reset-link    server owner only, not their own account (they use
+//                                         /me/password). { token, expires_at }; replaces any
+//                                         earlier link. The link is /reset#<token>.
+// POST   /api/auth/reset                  public. { token, password }: sets the password, ends
+//                                         every login of the account, signs this browser in.
+// DELETE /api/me                          { password }. 204 and the cookie cleared. 403 for the
+//                                         server owner; 409 while one of its turns runs, or when
+//                                         it is the only owner of an org with other members
+//                                         (named). Orgs where it's the only member go with it.
+// GET    /api/me/export                   JSONL download: the account, its orgs and teams, then
+//                                         each chat as /sessions/:id/export writes it. No password
+//                                         hash, login, key or token.
+```
+
+UI:
+- **The chat** follows one `EventSource` instead of its two loops, and shows "Waiting for a free
+  slot" while a turn waits.
+- **Settings → Account** gains "Export my data" and "Delete account" (asks for the password).
+- **Settings → Accounts**, for the server owner only, lists the accounts, each with "Reset link",
+  which shows the link to copy, as invites do.
+- **A `/reset` page** sets a new password and signs in.
+
+## Tests
+
+In the repo, beside their neighbors; each is watched failing with its step reverted (a mutant
+script, as in phase A):
+
+- **Static:** with `Accept-Encoding: br`, an asset comes back `Content-Encoding: br` with
+  `Cache-Control: public, max-age=31536000, immutable`. `index.html` gets `no-cache`, and `/api`
+  keeps `no-store`.
+- **Events:**
+  - over a streaming fake model, the stream carries the deltas in order, then a `state` with the
+    reply, then a final `state` with `running: false`, and ends;
+  - `after` and `Last-Event-ID` resume without repeats;
+  - a stream opened after the turn ended sends one `state` and ends;
+  - someone else's session is a 404.
+- **Slots:**
+  - a team's fifth turn waits, says `waiting`, and starts when one ends;
+  - Stop during the wait ends it with "Stopped." and no model call;
+  - another team's turn isn't held up by a full team;
+  - the server-wide limit holds across teams.
+- **Ollama:** a non-owner team's turn on it gets the message, and the fake Ollama receives
+  nothing. The provider list leaves it out for that team, and the owner's team works.
+- **Abuse:**
+  - the 11th sign-in in a minute from one address is a 429, and no hash ran;
+  - another address still gets through;
+  - the rightmost `X-Forwarded-For` entry is the address used;
+  - past 32 waiting hashes, a 503.
+- **Durable turn state:**
+  - a session left with `turn` set and a call without a result is repaired at startup, with the
+    notice;
+  - a message queued before a restart (a new `Chat` on the same database) reaches the model with
+    the next message;
+  - phase A's queue tests pass unchanged.
+- **Accounts:**
+  - a reset link works once, expires, and only the server owner can make one; using it ends the
+    account's other logins;
+  - deletion needs the password and is refused for the owner, during a turn, and for an org's
+    only owner. Otherwise its chats, machines and saved keys are gone, and the key store
+    forgets them;
+  - the export holds the account, orgs and chats, and no secret (checked by searching it for each
+    stored hash and key).
+
+**End to end, free** (a script in the scratchpad, QA daemon on 7787, the fake Ollama streaming 240
+tokens over 6 s as in the roadmap):
+- **Requests during one streamed reply:** 141 in 9 s before; after, the send, the stream, and the
+  context reads, under 10.
+- **The UI:** the entry script's bytes on the wire before and after. A second load fetches no
+  `/assets` file, and `index.html` answers 304.
+- **The load test** for question 4: 16 streaming turns in 4 teams with a tab each, p50 and p99 of
+  `GET /api/auth`.
+- **A crash:** killing the daemon mid-turn, then starting it again, shows the repair notice
+  without any message sent.
+
+## Steps
+
+Each leaves `cargo test --workspace`, fmt, clippy and `pnpm check` green, and carries its docs
+(`docs/ARCHITECTURE.md`, `README.md` for the new variable):
+
+1. **Static files:** the compress script runs after `react-router build`; `ServeDir` serves
+   precompressed files; cache headers by path.
+2. **The events stream** on the server, beside `/live`.
+3. **The web client moves to it;** `/live` and `LiveQuery` are removed.
+4. **Turn slots:** per team and server-wide, waiting instead of refusing, `waiting` in the stream
+   and the UI.
+5. **Keyless providers** for the owner's teams only.
+6. **Per-address limits** and the bound on waiting hashes; check what Caddy and `tailscale serve`
+   send.
+7. **Migration 25, structural:** the queue moves to `chat_queue` with the same behavior; the
+   existing queue tests pass unchanged.
+8. **Startup repair** of interrupted turns (`repair_interrupted`).
+9. **Migration 26: reset links,** with the Accounts list and the `/reset` page.
+10. **Account deletion.**
+11. **Data export.**
+12. **The load test,** with its numbers recorded here, and the read pool decided (question 4).
+
+## Risks, rollback, observable changes
+
+- **Proxies and SSE.** A proxy that buffers would hold the stream back. Caddy and Go's reverse
+  proxy flush `text/event-stream` as it arrives. Checking it through your `tailscale serve` waits
+  for the deploy, which needs your approval.
+- **Browsers allow 6 connections per origin over HTTP/1.1,** which is what loopback
+  (`http://127.0.0.1:7777`) uses. Each tab with a running turn holds one, as its long poll does
+  today. Over HTTPS through the proxy, HTTP/2 lifts that.
+- **A login signed out elsewhere keeps receiving its open stream** until that turn ends, at most
+  2 hours. A new stream needs a valid login.
+- **`X-Forwarded-For`:** if a proxy doesn't set it, every remote client shares one address and
+  one limit. That fails closed: slow, not open.
+- **Deletion is irreversible.** It needs the password, and the export comes first in the UI.
+- **Migrations 25 and 26 make the database unreadable to older builds,** as every migration does
+  (the build refuses a newer schema). Rolling back after a deploy means restoring the backup taken
+  before it. Each step is otherwise one `git revert`.
+- **Observable changes:**
+  - a fifth turn in a team waits instead of a 429;
+  - non-owner teams lose the server's Ollama;
+  - public routes answer 429 past 10 a minute per address, and 503 when hashing is backed up;
+  - new routes and `DIRECTOR_MAX_TURNS`;
+  - TS bindings: `LiveUpdate` changes, `QueuedMessage::id`, and new account types.
+
+## Not in this phase
+
+- Spend caps before the call (T4) and ops basics (T7): phases D and E.
+- Machines on WebSockets (L4): phase C.
+- Email delivery: reset links are handed over by the server owner.
+- Per-account turn limits, unless you pick that in question 1.
