@@ -271,7 +271,9 @@ dependency plus a string type in the UI.
   asked to run it, and the reviewer then sees it, skipping the cheap stage, so the question
   carries a summary; a denial stands.
 - **Hard limits:**
-  - 10 model calls and 16 tool calls per reply;
+  - per turn, 200 model calls and 2 hours (checked before each call); a message starts a new
+    turn with fresh limits;
+  - 64 tool calls per reply;
   - per call, the session's reply length (8,192 output tokens unless it sets one) and 120 s per
     8,192 tokens of it, at most 30 minutes;
   - a bounded history window.

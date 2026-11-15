@@ -60,13 +60,27 @@ use crate::sessions::{
 use crate::teams::{self, Team};
 use crate::tools::{self, Policy, Tool, ToolSettings, ToolsetInfo};
 
-/// Model calls in one turn, however the turn goes.
-const MAX_MODEL_CALLS: usize = 10;
+/// How far one turn may go before it stops and says so. A new message starts a new turn with
+/// fresh limits, as does a resumed one.
+#[derive(Clone, Copy, Debug)]
+struct TurnLimits {
+    /// Model calls in one turn, however the turn goes.
+    model_calls: usize,
+    /// Checked before each model call: a model call or tool call already running finishes.
+    time: Duration,
+}
+
+/// 200 calls is the long end of a real coding task (pi, Claude Code and Codex set no cap); the
+/// 2 hours bound what a turn nobody is watching can spend.
+const TURN_LIMITS: TurnLimits = TurnLimits {
+    model_calls: 200,
+    time: Duration::from_secs(2 * 60 * 60),
+};
 /// Why a chat can't use its team's keys or projects. Only possible once an account can leave a
 /// team.
 const NOT_IN_TEAM: &str = "this chat's account is no longer in the team that pays for it";
 /// Tool calls run from one model reply; the rest get a "not run" result.
-const MAX_TOOL_CALLS_PER_REPLY: usize = 16;
+const MAX_TOOL_CALLS_PER_REPLY: usize = 64;
 /// The result of a call the user denied.
 const DENIED_BY_USER: &str = "Denied by the user.";
 /// Turns running at once across all sessions; a start beyond it is refused.
@@ -243,7 +257,7 @@ pub struct Chat {
     turns: Mutex<Turns>,
 }
 
-/// What the tools need besides the database.
+/// What the tools and the turn loop need besides the database and the model.
 struct ToolEnv {
     /// For `get_budget`.
     openrouter: Arc<OpenRouter>,
@@ -251,6 +265,8 @@ struct ToolEnv {
     machines: Arc<Machines>,
     /// Reviews a shell call before it runs.
     sentinel: Sentinel,
+    /// `TURN_LIMITS`, except in tests.
+    limits: TurnLimits,
 }
 
 #[derive(Default)]
@@ -390,10 +406,20 @@ impl Chat {
                 openrouter,
                 machines,
                 sentinel: Sentinel::new(Arc::clone(&inference)),
+                limits: TURN_LIMITS,
             }),
             inference,
             turns: Mutex::new(Turns::default()),
         }
+    }
+
+    /// The same, with other turn limits, so a test can reach one quickly.
+    #[cfg(test)]
+    fn with_limits(mut self, limits: TurnLimits) -> Self {
+        Arc::get_mut(&mut self.env)
+            .expect("no turn has started")
+            .limits = limits;
+        self
     }
 
     /// `NotConfigured` when session `id`'s team has no key for `provider`, and `Invalid` when its
@@ -1244,6 +1270,8 @@ async fn drive_turn(
     stats: &mut TurnStats,
 ) -> rusqlite::Result<()> {
     let session = stats.session;
+    let limits = env.limits;
+    let started = Instant::now();
     if approved.is_some()
         && !answer_pending(
             db,
@@ -1257,9 +1285,17 @@ async fn drive_turn(
     {
         return Ok(());
     }
-    for _ in 0..MAX_MODEL_CALLS {
+    for _ in 0..limits.model_calls {
         if *stop.borrow() {
             return notice(db, session, "Stopped.").await;
+        }
+        if started.elapsed() >= limits.time {
+            let why = format!(
+                "Stopped after {} without a final answer: the turn's time limit. Send a message \
+                 to continue.",
+                hours_or_minutes(limits.time)
+            );
+            return notice(db, session, why).await;
         }
 
         // The session's model and tool settings are read before every call, so a change made
@@ -1331,7 +1367,8 @@ async fn drive_turn(
         stats.model_calls += 1;
         match reply.cost {
             Some(cost) => {
-                // Cannot overflow: each cost is at most $9M and a turn has at most 10 calls.
+                // Cannot overflow: each cost is at most $9M, and 200 calls of that is under the
+                // $9.2B a `UsdNanos` holds.
                 stats.cost = stats.cost.checked_add(cost).unwrap_or(stats.cost);
             }
             None => stats.unpriced_calls += 1,
@@ -1379,12 +1416,21 @@ async fn drive_turn(
             return Ok(());
         }
     }
-    notice(
-        db,
-        session,
-        format!("Stopped after {MAX_MODEL_CALLS} model calls without a final answer."),
-    )
-    .await
+    let why = format!(
+        "Stopped after {} model calls without a final answer. Send a message to continue.",
+        limits.model_calls
+    );
+    notice(db, session, why).await
+}
+
+/// `time` in words: whole hours as hours, anything else in minutes.
+fn hours_or_minutes(time: Duration) -> String {
+    let minutes = time.as_secs() / 60;
+    match (minutes / 60, minutes % 60) {
+        (1, 0) => "1 hour".to_owned(),
+        (hours, 0) if hours > 0 => format!("{hours} hours"),
+        _ => format!("{minutes} minutes"),
+    }
 }
 
 /// The reply a call cut by Stop leaves: the text and thinking that had streamed (blank is
@@ -1972,6 +2018,11 @@ mod tests {
     }
 
     async fn harness(script: Vec<Reply>) -> Harness {
+        harness_limited(script, TURN_LIMITS).await
+    }
+
+    /// `harness`, with turns limited by `limits`.
+    async fn harness_limited(script: Vec<Reply>, limits: TurnLimits) -> Harness {
         let fake = FakeEndpoint::start(script).await;
         let keys = Keys::detached(&[
             (INFERENCE_KEY_VAR, "sk-test"),
@@ -1983,12 +2034,15 @@ mod tests {
             std::fs::create_dir(files.path().join(dir)).unwrap();
         }
         let data_dir = dunce::canonicalize(files.path().join("data")).unwrap();
-        let chat = Arc::new(Chat::new(
-            db.clone(),
-            inference_at(&fake, keys),
-            keyless_openrouter(),
-            Arc::new(Machines::new(db.clone(), Some(data_dir.into()))),
-        ));
+        let chat = Arc::new(
+            Chat::new(
+                db.clone(),
+                inference_at(&fake, keys),
+                keyless_openrouter(),
+                Arc::new(Machines::new(db.clone(), Some(data_dir.into()))),
+            )
+            .with_limits(limits),
+        );
         let user = db
             .call(|conn| {
                 let user = insert_user(conn, "ann@example.com");
@@ -2585,17 +2639,42 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_tenth_model_call_is_the_last_and_a_notice_says_so() {
-        let script = (0..11)
+    async fn the_200th_model_call_is_the_last_and_a_notice_says_how_to_go_on() {
+        let calls = TURN_LIMITS.model_calls;
+        let script = (0..=calls)
             .map(|i| calls_reply(&[(&format!("c{i}"), "list_projects", "{}")]))
             .collect();
         let h = harness(script).await;
         let entries = h.say("loop forever").await;
 
-        assert_eq!(h.fake.seen().len(), MAX_MODEL_CALLS);
-        assert_eq!(entries.len(), 1 + 2 * MAX_MODEL_CALLS + 1);
-        assert!(notice_text(entries.last().unwrap()).contains("10 model calls"));
+        assert_eq!(h.fake.seen().len(), calls);
+        assert_eq!(entries.len(), 1 + 2 * calls + 1);
+        assert_eq!(
+            notice_text(entries.last().unwrap()),
+            "Stopped after 200 model calls without a final answer. Send a message to continue."
+        );
         assert_valid(&entries);
+    }
+
+    #[tokio::test]
+    async fn a_turn_past_its_time_limit_makes_no_more_model_calls() {
+        let limits = TurnLimits {
+            time: Duration::ZERO,
+            ..TURN_LIMITS
+        };
+        let h = harness_limited(vec![text_reply("never sent")], limits).await;
+        let entries = h.say("go").await;
+
+        assert!(h.fake.seen().is_empty());
+        assert_eq!(kinds(&entries), ["user", "notice"]);
+        assert_eq!(
+            notice_text(&entries[1]),
+            "Stopped after 0 minutes without a final answer: the turn's time limit. Send a \
+             message to continue."
+        );
+        assert_eq!(hours_or_minutes(TURN_LIMITS.time), "2 hours");
+        assert_eq!(hours_or_minutes(Duration::from_secs(3600)), "1 hour");
+        assert_eq!(hours_or_minutes(Duration::from_secs(90 * 60)), "90 minutes");
     }
 
     #[tokio::test]
@@ -6274,7 +6353,8 @@ mod tests {
         assert_eq!(awaiting(&h).await, None);
         let last = results(&entries).pop().unwrap();
         assert_eq!(last.0, "last");
-        assert!(last.1.starts_with("not run: at most 16"), "{}", last.1);
+        let capped = format!("not run: at most {MAX_TOOL_CALLS_PER_REPLY} tool calls per reply");
+        assert_eq!(last.1, capped);
         assert_valid(&entries);
     }
 
@@ -6360,7 +6440,7 @@ mod tests {
     async fn a_resumed_turn_gets_a_fresh_model_call_budget() {
         let mut script = vec![calls_reply(&[("ask", "create_project", r#"{"name":"p"}"#)])];
         script.extend(
-            (0..MAX_MODEL_CALLS + 1)
+            (0..=TURN_LIMITS.model_calls)
                 .map(|i| calls_reply(&[(&format!("g{i}"), "get_budget", "{}")])),
         );
         let h = harness(script).await;
@@ -6374,10 +6454,10 @@ mod tests {
         assert_eq!(h.fake.seen().len(), 1);
 
         decide_call(&h, "ask", true).await;
-        // The resumed turn made its own ten model calls before it gave up.
-        assert_eq!(h.fake.seen().len(), 1 + MAX_MODEL_CALLS);
+        // The resumed turn made its own 200 model calls before it gave up.
+        assert_eq!(h.fake.seen().len(), 1 + TURN_LIMITS.model_calls);
         let entries = h.transcript().await;
-        assert!(notice_text(entries.last().unwrap()).contains("10 model calls"));
+        assert!(notice_text(entries.last().unwrap()).contains("200 model calls"));
         assert_valid(&entries);
     }
 
