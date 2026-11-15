@@ -3,6 +3,7 @@
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::{Query, Request, State};
 use axum::http::{HeaderValue, Method, StatusCode, header};
@@ -103,7 +104,7 @@ pub fn router(state: AppState, web_dir: Option<&Path>) -> io::Result<Router> {
         .transpose()?
         .map(|policy| HeaderValue::from_str(&policy).expect("a policy built from ASCII parts"));
     let api = Router::new()
-        .route("/health", get(health))
+        .route("/health", get(health).with_state(state.db.clone()))
         .merge(auth::routes().with_state(Arc::clone(&state.auth)))
         .merge(visibility::routes().with_state(state.db.clone()))
         .merge(pins::routes().with_state(state.db.clone()))
@@ -163,10 +164,34 @@ pub struct Health {
     pub version: String,
 }
 
-async fn health() -> Json<Health> {
-    Json(Health {
-        version: env!("CARGO_PKG_VERSION").to_owned(),
-    })
+/// How long `/api/health` waits for the database.
+const HEALTH_DEADLINE: Duration = Duration::from_secs(1);
+
+/// 200 with the version once the database answers a query. 503 when it doesn't within
+/// `HEALTH_DEADLINE` (another call holds the connection that long, or the disk hangs), or the
+/// query fails, so an uptime check sees a stuck server as down.
+async fn health(State(db): State<Db>) -> Result<Json<Health>, ApiError> {
+    let answered = tokio::time::timeout(
+        HEALTH_DEADLINE,
+        db.call(|conn| conn.query_row("SELECT 1", [], |_| Ok(()))),
+    )
+    .await;
+    match answered {
+        Ok(Ok(())) => Ok(Json(Health {
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+        })),
+        Ok(Err(err)) => {
+            tracing::error!(error = %err, "the health check's query failed");
+            Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "the database failed a query",
+            ))
+        }
+        Err(_) => Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the database didn't answer within 1 s",
+        )),
+    }
 }
 
 /// An error response: `status` with the JSON body `ApiErrorBody`.
@@ -840,6 +865,51 @@ mod tests {
         }
         let (status, _) = send(&app, Method::GET, "/api/health", "localhost:7777", None).await;
         assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn health_answers_while_the_database_does_and_is_a_503_while_it_doesnt() {
+        let (app, db) = app_with_db();
+        let health = || async {
+            // Bounded, so a check that waits for the database for good fails instead of hanging.
+            tokio::time::timeout(
+                HEALTH_DEADLINE * 3,
+                send(&app, Method::GET, "/api/health", HOST, None),
+            )
+            .await
+            .expect("health answers within its deadline")
+        };
+        let (status, body) = health().await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(json_of(&body)["version"], env!("CARGO_PKG_VERSION"));
+
+        // Another call holds the connection past the deadline.
+        let (held, holding) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let holder = tokio::spawn({
+            let db = db.clone();
+            async move {
+                db.call(move |_| {
+                    held.send(()).unwrap();
+                    released.recv().unwrap();
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            }
+        });
+        holding.await.unwrap();
+        let (status, body) = health().await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(
+            json_of(&body),
+            json!({ "error": "the database didn't answer within 1 s" })
+        );
+
+        release.send(()).unwrap();
+        holder.await.unwrap();
+        let (status, body) = health().await;
+        assert_eq!(status, StatusCode::OK, "{body}");
     }
 
     #[tokio::test]

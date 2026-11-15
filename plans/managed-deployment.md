@@ -29,6 +29,11 @@ Follows phase D (`plans/foreman.md`), which is built, pushed and deployed to TOW
       shutting down is let through; a start reserved before the shutdown runs unstopped; only
       running turns are waited for; turns aren't stopped; the server waits for connections
       before the chat shuts down.
+- **Step 2, health checks the database: done.** As planned. A failed query is a 503 too ("the
+  database failed a query"), logged. The test holds the connection from another call: 200, then
+  503 after the 1 s deadline, then 200 once it's released. Two mutants each fail it: the check
+  skips the database (the old behavior), and the deadline is gone. The README's Hosting section
+  says what to point an uptime check at. 599 tests pass.
 
 ## Goal
 

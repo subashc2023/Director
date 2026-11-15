@@ -201,6 +201,9 @@ set it puts every client on one shared limit. Without `DIRECTOR_PUBLIC_URL`, eve
 as this computer's. With `DIRECTOR_SIGNUP=open`, accounts are limited only by that, and emails
 aren't verified.
 
+For an uptime check, `GET /api/health` needs no login. It answers 200 with the version once the
+database answers a query, and 503 when it doesn't within 1 s.
+
 To back up, stop the daemon, then copy `director.db`, its `-wal` file and `secret.key` from the
 data directory.
 
