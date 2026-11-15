@@ -10,16 +10,19 @@ use std::sync::Arc;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::{get, put};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::anthropic;
+use crate::auth::UserId;
 use crate::chat_completions::ChatError;
 use crate::http::ApiError;
 use crate::inference::{Inference, ProviderModels, list_failure};
+use crate::machines;
 use crate::openrouter::{self, ModelId};
 use crate::pricing;
+use crate::relay::RelayError;
 use crate::teams::Team;
 
 /// The provider a session starts on.
@@ -61,6 +64,9 @@ pub enum Base {
     /// the provider is off. When set, only the owner's teams use it (`Inference::base_for`). Only
     /// a provider with no key has one: a key must never follow a variable to another host.
     Variable(&'static str),
+    /// The model server one of the caller's machines offers (`director-machine models`), reached
+    /// through that machine's link; this server never learns its address. Keyless too.
+    Machine,
 }
 
 /// Why a team can't make a provider's calls now. `Display` says what would fix it.
@@ -75,6 +81,10 @@ pub enum NotReady {
     },
     /// It is the server owner's model server, and the team isn't one of the owner's.
     OwnersOnly { label: &'static str },
+    /// Provider `machine` with no machine: the one its model was on was removed.
+    NoMachine,
+    /// The machine is linked but offers no model server.
+    NoModels,
 }
 
 impl fmt::Display for NotReady {
@@ -87,6 +97,12 @@ impl fmt::Display for NotReady {
             NotReady::OwnersOnly { label } => {
                 write!(f, "{label} on this server is for the server owner's teams")
             }
+            NotReady::NoMachine => f.write_str(
+                "This chat's model was on a machine that was removed; pick another model",
+            ),
+            NotReady::NoModels => f.write_str(
+                "the machine offers no models; run `director-machine models <url>` on it",
+            ),
         }
     }
 }
@@ -107,7 +123,8 @@ pub enum Wire {
 pub enum Dialect {
     /// Reports each call's cost, and wants its `reasoning_details` passed back.
     OpenRouter,
-    /// Ollama's compatibility layer: `max_tokens` rather than `max_completion_tokens`, and no key.
+    /// Ollama's compatibility layer, which llama.cpp's server, vLLM and LM Studio also take:
+    /// `max_tokens` rather than `max_completion_tokens`, and no key.
     Ollama,
 }
 
@@ -122,7 +139,8 @@ pub enum Pricing {
         author: &'static str,
         slug: fn(&str) -> String,
     },
-    /// Calls cost nothing: a model server the server's owner runs.
+    /// Calls cost nothing here: a model server the server's owner runs, or one the caller's own
+    /// machine offers.
     Free,
 }
 
@@ -201,9 +219,20 @@ const REGISTRY: &[ProviderDef] = &[
         wire: Wire::ChatCompletions(Dialect::Ollama),
         pricing: Pricing::Free,
     },
+    ProviderDef {
+        id: MACHINE_PROVIDER,
+        label: "Machines",
+        base: Base::Machine,
+        keys: &[],
+        inference_key: None,
+        wire: Wire::ChatCompletions(Dialect::Ollama),
+        pricing: Pricing::Free,
+    },
 ];
 
 const OPENAI_KEY_VAR: &str = "OPENAI_API_KEY";
+/// The provider whose models run on one of the caller's machines (`Base::Machine`).
+pub const MACHINE_PROVIDER: &str = "machine";
 
 pub fn all() -> &'static [ProviderDef] {
     REGISTRY
@@ -372,6 +401,7 @@ pub fn routes() -> Router<Arc<Inference>> {
         .route("/providers", get(list))
         .route("/providers/{id}/models", get(models))
         .route("/providers/keys/{name}", put(save).delete(remove))
+        .route("/machines/{id}/models", get(machine_models))
 }
 
 fn key_info(def: &KeyDef, keys: &crate::keys::Keys, team: Team) -> KeyInfo {
@@ -413,26 +443,53 @@ async fn list(State(inference): State<Arc<Inference>>, team: Team) -> Json<Vec<P
     )
 }
 
-/// Every model the provider lists, with prices where known. 404 for an unknown provider, 503
-/// without the key the list needs, 504 when the provider doesn't answer in time, 502 for any
-/// other failure.
+/// Every model the provider lists, with prices where known. 404 for an unknown provider, and for
+/// `machine`, whose models are listed per machine; 503 without the key the list needs, 504 when
+/// the provider doesn't answer in time, 502 for any other failure.
 async fn models(
     State(inference): State<Arc<Inference>>,
     team: Team,
     Path(id): Path<String>,
 ) -> Result<Json<ProviderModels>, ApiError> {
-    let provider =
-        find(&id).ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such provider"))?;
-    Ok(Json(inference.models(team, provider).await.map_err(
-        |err| {
-            let status = match err {
-                ChatError::NotConfigured(_) => StatusCode::SERVICE_UNAVAILABLE,
-                ChatError::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
-                _ => StatusCode::BAD_GATEWAY,
-            };
-            ApiError::new(status, list_failure(provider.label, &err))
-        },
-    )?))
+    let provider = find(&id)
+        .filter(|provider| !matches!(provider.base, Base::Machine))
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such provider"))?;
+    let listed = inference.models(team, provider).await;
+    Ok(Json(
+        listed.map_err(|err| list_error(provider.label, &err))?,
+    ))
+}
+
+/// `GET /api/machines/:id/models`: the models one of the caller's machines offers (`director-machine
+/// models`), free, each with the window its owner stated. 404 when the machine isn't the caller's;
+/// 503 while it is offline or offers no models; 504 when it doesn't answer in 20 s; 502 for any
+/// other failure.
+async fn machine_models(
+    State(inference): State<Arc<Inference>>,
+    Extension(user): Extension<UserId>,
+    Path(id): Path<i64>,
+) -> Result<Json<ProviderModels>, ApiError> {
+    let machine = inference
+        .machines()
+        .find(user, id)
+        .await?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such machine"))?;
+    if !inference.machines().is_online(id) {
+        let why = machines::unavailable(&machine.name, &RelayError::Offline);
+        return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, why));
+    }
+    let listed = inference.machine_models(&machine).await;
+    Ok(Json(listed.map_err(|err| list_error(&machine.name, &err))?))
+}
+
+/// A failed model list as the API answers it, `source` being what was asked.
+fn list_error(source: &str, err: &ChatError) -> ApiError {
+    let status = match err {
+        ChatError::NotConfigured(_) => StatusCode::SERVICE_UNAVAILABLE,
+        ChatError::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
+        _ => StatusCode::BAD_GATEWAY,
+    };
+    ApiError::new(status, list_failure(source, err))
 }
 
 #[derive(Deserialize)]
@@ -503,11 +560,13 @@ mod tests {
             if let Some(slot) = provider.inference_key {
                 assert!(provider.keys.iter().any(|key| key.name == slot), "{slot}");
             }
-            // A key only ever goes to a fixed https root, never where a variable points.
-            let keyless = provider.inference_key.is_none();
+            // A key only ever goes to a fixed https root, never where a variable points nor to
+            // a machine.
+            let keyless = provider.inference_key.is_none() && provider.keys.is_empty();
             match provider.base {
                 Base::Fixed(url) => assert!(url.starts_with("https://") || keyless, "{url}"),
                 Base::Variable(var) => assert!(keyless, "{var}"),
+                Base::Machine => assert!(keyless, "{}", provider.id),
             }
         }
         let slots: Vec<&str> = all()
@@ -547,13 +606,17 @@ mod tests {
         let listed = |ollama: Option<reqwest::Url>, team: Team| {
             let nowhere: reqwest::Url = "http://127.0.0.1:9".parse().unwrap();
             let openrouter = openrouter::OpenRouter::new(nowhere.clone(), Arc::clone(&keys));
+            let machines =
+                crate::machines::Machines::new(crate::db::Db::open_in_memory().unwrap(), None);
             let inference = Inference::new(
                 Arc::clone(&keys),
                 pricing::PriceBook::new(Arc::new(openrouter.unwrap())),
                 "vendor/model".into(),
+                Arc::new(machines),
                 move |provider| match provider.base {
                     Base::Fixed(_) => Some(nowhere.clone()),
                     Base::Variable(_) => ollama.clone(),
+                    Base::Machine => None,
                 },
             );
             async move {

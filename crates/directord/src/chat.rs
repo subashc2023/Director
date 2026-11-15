@@ -3248,12 +3248,13 @@ mod tests {
             std::fs::create_dir(files.path().join(dir)).unwrap();
         }
         let data_dir = dunce::canonicalize(files.path().join("data")).unwrap();
+        let machines = Arc::new(Machines::new(db.clone(), Some(data_dir.into())));
         let chat = Arc::new(
             Chat::new(
                 db.clone(),
-                inference_at(&fake, keys),
+                inference_at(&fake, keys, Arc::clone(&machines)),
                 keyless_openrouter(),
-                Arc::new(Machines::new(db.clone(), Some(data_dir.into()))),
+                machines,
                 max_turns,
             )
             .with_limits(limits),
@@ -3296,15 +3297,26 @@ mod tests {
         )
     }
 
-    /// Every provider at `fake`, with `keys`. Prices can't be read (see `keyless_openrouter`),
-    /// so calls to providers that don't report costs are unpriced.
-    fn inference_at(fake: &FakeEndpoint, keys: Arc<Keys>) -> Arc<Inference> {
+    /// Every provider at `fake`, with `keys`, and machines' models through `machines`. Prices
+    /// can't be read (see `keyless_openrouter`), so calls to providers that don't report costs are
+    /// unpriced.
+    fn inference_at(
+        fake: &FakeEndpoint,
+        keys: Arc<Keys>,
+        machines: Arc<Machines>,
+    ) -> Arc<Inference> {
         Arc::new(Inference::new(
             keys,
             PriceBook::new(keyless_openrouter()),
             "vendor/model".into(),
+            machines,
             |_| Some(fake.base.clone()),
         ))
+    }
+
+    /// Machines for a test chat: this computer serves the system's temp folder.
+    fn temp_machines(db: &Db) -> Arc<Machines> {
+        Arc::new(Machines::new(db.clone(), Some(std::env::temp_dir().into())))
     }
 
     impl Harness {
@@ -4280,6 +4292,7 @@ mod tests {
             keys,
             PriceBook::new(Arc::new(catalog_reader)),
             "vendor/model".into(),
+            Arc::clone(&h.chat.env.machines),
             move |_| Some(base.clone()),
         );
         h.chat = Arc::new(Chat::new(
@@ -4843,11 +4856,12 @@ mod tests {
     async fn without_a_key_sending_and_creating_are_503_and_store_nothing() {
         let fake = FakeEndpoint::start(vec![]).await;
         let db = Db::open_in_memory().unwrap();
+        let machines = temp_machines(&db);
         let chat = Arc::new(Chat::new(
             db.clone(),
-            inference_at(&fake, Keys::detached(&[])),
+            inference_at(&fake, Keys::detached(&[]), Arc::clone(&machines)),
             keyless_openrouter(),
-            Arc::new(Machines::new(db.clone(), Some(std::env::temp_dir().into()))),
+            machines,
             DEFAULT_MAX_TURNS,
         ));
         let user = db
@@ -8639,7 +8653,7 @@ mod tests {
             text_reply("it's offline"),
         ])
         .await;
-        // The laptop is served in process from `remote/`; the desk never polls; the third
+        // The laptop is served in process from `remote/`; the desk never links; the third
         // machine is someone else's.
         let remote = h.files.path().join("remote");
         for dir in ["ws", "data"] {
@@ -8673,7 +8687,7 @@ mod tests {
         );
         let laptop_task = tokio::spawn({
             let machines = Arc::clone(&machines);
-            async move { machines.serve_in_process(laptop, shared).await }
+            async move { machines.serve_in_process(laptop, shared, None).await }
         });
         tokio::time::timeout(Duration::from_secs(10), async {
             while !machines.is_online(laptop) {
@@ -8732,7 +8746,7 @@ mod tests {
             "hi\n"
         );
 
-        // The desk never polled: folders can't be checked there, and moving to it without
+        // The desk never linked: folders can't be checked there, and moving to it without
         // folders leaves the chat none.
         let (status, body) = patch(json!({ "machine_id": desk, "folders": [ws] })).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
@@ -9376,11 +9390,12 @@ mod tests {
     async fn allowing_without_a_key_is_503_but_denying_needs_none() {
         let fake = FakeEndpoint::start(vec![]).await;
         let db = Db::open_in_memory().unwrap();
+        let machines = temp_machines(&db);
         let chat = Arc::new(Chat::new(
             db.clone(),
-            inference_at(&fake, Keys::detached(&[])),
+            inference_at(&fake, Keys::detached(&[]), Arc::clone(&machines)),
             keyless_openrouter(),
-            Arc::new(Machines::new(db.clone(), Some(std::env::temp_dir().into()))),
+            machines,
             DEFAULT_MAX_TURNS,
         ));
         let user = db

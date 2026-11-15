@@ -1,8 +1,9 @@
 //! The relay between chats and machines elsewhere. Each machine running `director-machine` keeps
 //! one link open to this daemon (`machines::serve_link`). A request for a machine waits here until
-//! its link takes it to write (`Link::next`), and its caller waits for the answer (`call`). Whether
-//! the link took the request decides what a missing answer means: not taken, it didn't run; taken,
-//! it may have run, in part or in full. Nothing is retried.
+//! its link takes it to write (`Link::next`), and its caller waits for the answer (`call`), or
+//! for a model call's response as the machine streams it from its model server (`stream`).
+//! Whether the link took the request decides what a missing answer means: not taken, it didn't
+//! run; taken, it may have run, in part or in full. Nothing is retried.
 //!
 //! In memory only: after a restart machines connect again, and a call that was waiting is answered
 //! by `chat_store::repair` ("outcome unknown" for a write).
@@ -11,11 +12,19 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use director_machine::protocol::{Answer, Op, Reply, Request};
-use tokio::sync::{Notify, oneshot};
+use axum::body::Bytes;
+use director_machine::protocol::{
+    Answer, FromMachine, ModelCall, Offered, Op, Reply, Request, Sent, ToMachine,
+};
+use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::time::Instant;
 
-/// Most requests one machine has waiting to be taken, or taken and unanswered.
+/// Most requests one machine has waiting to be taken, or taken and unanswered (a model call until
+/// its response ends).
 const MAX_PENDING: usize = 64;
+/// Pieces of a model call's response held for its reader. When they're all unread, reading the
+/// machine's link waits: its model server's connection is slowed rather than the reply held here.
+const BODY_PIECES: usize = 16;
 
 /// Why `call` has no answer.
 #[derive(Debug, PartialEq, Eq)]
@@ -30,7 +39,61 @@ pub enum RelayError {
     NoAnswer,
 }
 
-type Answered = oneshot::Sender<Result<Answer, RelayError>>;
+/// Why a model call through a machine (`stream`) has no response, or its body broke off.
+#[derive(Debug, PartialEq, Eq)]
+pub enum StreamError {
+    Relay(RelayError),
+    /// The machine answered instead of making the call: it offers no models, or couldn't read
+    /// the call.
+    Refused(String),
+    /// The call failed on the machine: its model server couldn't be reached, or the reply broke
+    /// off.
+    Failed(String),
+    /// The call's time ran out. It is ended on the machine.
+    Timeout,
+}
+
+/// A model call's response as it began on the machine: what `stream` waits for.
+struct Begun {
+    status: u16,
+    event_stream: bool,
+    retry_after: Option<Duration>,
+    body: mpsc::Receiver<Piece>,
+}
+
+/// Part of a model call's body, or its end. A body whose channel closes without `End` broke off:
+/// the machine's link closed.
+enum Piece {
+    Bytes(Bytes),
+    End(Option<String>),
+}
+
+/// What waits for a taken request.
+enum Waiter {
+    /// A call: its answer.
+    Answer(oneshot::Sender<Result<Answer, RelayError>>),
+    /// A model call whose response hasn't begun.
+    Head(oneshot::Sender<Result<Begun, StreamError>>),
+    /// A model call whose body is arriving.
+    Body(mpsc::Sender<Piece>),
+}
+
+impl Waiter {
+    /// Tells the caller its request won't be answered.
+    fn fail(self, err: RelayError) {
+        // An error means that caller is gone already.
+        match self {
+            Waiter::Answer(answered) => {
+                let _ = answered.send(Err(err));
+            }
+            Waiter::Head(started) => {
+                let _ = started.send(Err(StreamError::Relay(err)));
+            }
+            // Its reader sees the channel close without an end.
+            Waiter::Body(_) => {}
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct Relay {
@@ -53,11 +116,15 @@ struct State {
 /// A machine's open link and its requests.
 struct Line {
     link: u64,
+    /// What the machine said it offers when the link opened.
+    offered: Option<Offered>,
     /// Not taken yet, oldest first.
-    queued: VecDeque<(Request, Answered)>,
-    /// Taken, waiting for their answer.
-    handed: HashMap<u64, Answered>,
-    /// Wakes the link's writer: a request is queued, or the line is gone or replaced.
+    queued: VecDeque<(Request, Waiter)>,
+    /// Taken, waiting for their answer or the rest of their response.
+    handed: HashMap<u64, Waiter>,
+    /// Model calls to end on the machine: their callers stopped waiting.
+    aborts: Vec<u64>,
+    /// Wakes the link's writer: something to write, or the line is gone or replaced.
     wake: Arc<Notify>,
 }
 
@@ -69,6 +136,22 @@ pub struct Link<'a> {
     link: u64,
 }
 
+/// A model call's response from a machine, as `chat_completions::Incoming` reads it: the head,
+/// then the body in order. Dropped before its end, the call is ended on the machine.
+pub struct Streamed<'a> {
+    relay: &'a Relay,
+    machine: i64,
+    id: u64,
+    pub status: u16,
+    pub event_stream: bool,
+    pub retry_after: Option<Duration>,
+    body: mpsc::Receiver<Piece>,
+    /// When the call's time runs out.
+    deadline: Instant,
+    /// The machine said it is over, well or not: nothing to end on drop.
+    over: bool,
+}
+
 impl Relay {
     fn lock(&self) -> MutexGuard<'_, State> {
         // Nothing that could panic runs while the lock is held.
@@ -77,23 +160,25 @@ impl Relay {
             .expect("the relay's lock is never poisoned")
     }
 
-    /// Machine `machine`'s link opened. A link it had open already is replaced: requests that one
-    /// hadn't taken wait for this one, and those it had taken fail `NoAnswer`.
-    pub fn open(&self, machine: i64) -> Link<'_> {
+    /// Machine `machine`'s link opened, offering `offered`. A link it had open already is
+    /// replaced: requests that one hadn't taken wait for this one, and those it had taken fail
+    /// `NoAnswer`.
+    pub fn open(&self, machine: i64, offered: Option<Offered>) -> Link<'_> {
         let mut state = self.lock();
         state.next_link += 1;
         let link = state.next_link;
         let mut line = Line {
             link,
+            offered,
             queued: VecDeque::new(),
             handed: HashMap::new(),
+            aborts: Vec::new(),
             wake: Arc::new(Notify::new()),
         };
         if let Some(older) = state.lines.remove(&machine) {
             line.queued = older.queued;
-            for (_, answered) in older.handed {
-                // An error means that caller is gone already.
-                let _ = answered.send(Err(RelayError::NoAnswer));
+            for waiter in older.handed.into_values() {
+                waiter.fail(RelayError::NoAnswer);
             }
             older.wake.notify_waiters();
         }
@@ -107,6 +192,22 @@ impl Relay {
         }
     }
 
+    /// Queues `op` for `machine`'s link with `waiter`, under a new id.
+    fn queue(&self, machine: i64, op: Op, waiter: Waiter) -> Result<u64, RelayError> {
+        let mut state = self.lock();
+        state.next_id += 1;
+        let id = state.next_id;
+        let Some(line) = state.lines.get_mut(&machine) else {
+            return Err(RelayError::Offline);
+        };
+        if line.queued.len() + line.handed.len() >= MAX_PENDING {
+            return Err(RelayError::Busy);
+        }
+        line.queued.push_back((Request { id, op }, waiter));
+        line.wake.notify_waiters();
+        Ok(id)
+    }
+
     /// Sends `op` to `machine` and waits up to `timeout` for its answer.
     pub async fn call(
         &self,
@@ -115,55 +216,123 @@ impl Relay {
         timeout: Duration,
     ) -> Result<Answer, RelayError> {
         let (answered, mut answer) = oneshot::channel();
-        let id = {
-            let mut state = self.lock();
-            state.next_id += 1;
-            let id = state.next_id;
-            let Some(line) = state.lines.get_mut(&machine) else {
-                return Err(RelayError::Offline);
-            };
-            if line.queued.len() + line.handed.len() >= MAX_PENDING {
-                return Err(RelayError::Busy);
-            }
-            line.queued.push_back((Request { id, op }, answered));
-            line.wake.notify_waiters();
-            id
-        };
+        let id = self.queue(machine, op, Waiter::Answer(answered))?;
         match tokio::time::timeout(timeout, &mut answer).await {
             Ok(Ok(result)) => result,
             // Every sender answers before it is dropped, so this is the relay itself going away.
             Ok(Err(_)) => Err(RelayError::NoAnswer),
-            Err(_) => self.give_up(machine, id, answer),
+            // Answered, or failed by a line's end, between the timeout and the lock: both send
+            // under the lock, so the result is in the channel.
+            Err(_) => match self.withdraw(machine, id) {
+                Some(err) => Err(err),
+                None => answer.try_recv().unwrap_or(Err(RelayError::NoAnswer)),
+            },
         }
     }
 
-    /// A call's timeout: where its request is now decides what the caller learns.
-    fn give_up(
+    /// Asks `machine` to make model call `call` (`Op::Model`) and returns its response once it
+    /// begins. `timeout` covers the call to its last byte, as a direct call's does.
+    pub async fn stream(
         &self,
         machine: i64,
-        id: u64,
-        mut answer: oneshot::Receiver<Result<Answer, RelayError>>,
-    ) -> Result<Answer, RelayError> {
-        let mut state = self.lock();
-        if let Some(line) = state.lines.get_mut(&machine) {
-            if let Some(at) = line.queued.iter().position(|(request, _)| request.id == id) {
-                line.queued.remove(at);
-                return Err(RelayError::Offline);
+        call: ModelCall,
+        timeout: Duration,
+    ) -> Result<Streamed<'_>, StreamError> {
+        let deadline = Instant::now() + timeout;
+        let (started, mut start) = oneshot::channel();
+        let id = self
+            .queue(machine, Op::Model { call }, Waiter::Head(started))
+            .map_err(StreamError::Relay)?;
+        let begun = match tokio::time::timeout_at(deadline, &mut start).await {
+            Ok(Ok(begun)) => begun?,
+            Ok(Err(_)) => return Err(StreamError::Relay(RelayError::NoAnswer)),
+            Err(_) => {
+                return match self.withdraw(machine, id) {
+                    Some(RelayError::NoAnswer) => Err(StreamError::Timeout),
+                    Some(err) => Err(StreamError::Relay(err)),
+                    // It began, or failed, as time ran out.
+                    None => match start.try_recv() {
+                        Ok(Ok(_)) => {
+                            self.withdraw(machine, id);
+                            Err(StreamError::Timeout)
+                        }
+                        Ok(Err(err)) => Err(err),
+                        Err(_) => Err(StreamError::Relay(RelayError::NoAnswer)),
+                    },
+                };
             }
-            if line.handed.remove(&id).is_some() {
-                return Err(RelayError::NoAnswer);
-            }
-        }
-        // Answered, or failed by a line's end, between the timeout and the lock: both send under
-        // the lock, so the result is in the channel.
-        answer.try_recv().unwrap_or(Err(RelayError::NoAnswer))
+        };
+        Ok(Streamed {
+            relay: self,
+            machine,
+            id,
+            status: begun.status,
+            event_stream: begun.event_stream,
+            retry_after: begun.retry_after,
+            body: begun.body,
+            deadline,
+            over: false,
+        })
     }
 
-    /// Hands `reply` from `machine` to the call waiting for it. False when none of `machine`'s
-    /// taken requests has its id: answered already, given up on, or never this machine's.
-    pub fn answer(&self, machine: i64, reply: Reply) -> bool {
+    /// Takes request `id` back from `machine`, whose caller stopped waiting: `Offline` if its link
+    /// hadn't taken it, `NoAnswer` if it had (a model call is then ended on the machine). `None`
+    /// when it is in neither place: answered or failed meanwhile.
+    fn withdraw(&self, machine: i64, id: u64) -> Option<RelayError> {
         let mut state = self.lock();
-        let Some(answered) = state
+        let line = state.lines.get_mut(&machine)?;
+        if let Some(at) = line.queued.iter().position(|(request, _)| request.id == id) {
+            line.queued.remove(at);
+            return Some(RelayError::Offline);
+        }
+        match line.handed.remove(&id)? {
+            Waiter::Answer(_) => {}
+            Waiter::Head(_) | Waiter::Body(_) => {
+                line.aborts.push(id);
+                line.wake.notify_waiters();
+            }
+        }
+        Some(RelayError::NoAnswer)
+    }
+
+    /// Hands what `machine` sent over its link to the call waiting for it: an answer, or part of
+    /// a model call's response. False when nothing of `machine`'s waits for it: answered or given
+    /// up on already, never this machine's, or a `Hello` after the first message. Waits while the
+    /// response's reader has `BODY_PIECES` unread.
+    pub async fn receive(&self, machine: i64, sent: Sent) -> bool {
+        let (body, piece) = match sent {
+            Sent::Message(FromMachine::Reply(reply)) => return self.answer(machine, reply),
+            Sent::Message(FromMachine::Head {
+                id,
+                status,
+                event_stream,
+                retry_after_secs,
+            }) => {
+                let retry_after =
+                    retry_after_secs.map(|secs| Duration::from_secs(secs.min(86_400)));
+                return self.begin(machine, id, status, event_stream, retry_after);
+            }
+            Sent::Message(FromMachine::End { id, error }) => match self.end(machine, id, &error) {
+                Some(Some(body)) => (body, Piece::End(error)),
+                Some(None) => return true,
+                None => return false,
+            },
+            Sent::Body { id, bytes } => match self.body(machine, id) {
+                Some(body) => (body, Piece::Bytes(bytes.into())),
+                None => return false,
+            },
+            Sent::Message(FromMachine::Hello { .. }) => return false,
+        };
+        // An error means the reader is gone; dropping its response ended the call (`withdraw`).
+        let _ = body.send(piece).await;
+        true
+    }
+
+    /// Hands `reply` from `machine` to what waits for it: a call, or a model call the machine
+    /// wouldn't make.
+    fn answer(&self, machine: i64, reply: Reply) -> bool {
+        let mut state = self.lock();
+        let Some(waiter) = state
             .lines
             .get_mut(&machine)
             .and_then(|line| line.handed.remove(&reply.id))
@@ -171,13 +340,104 @@ impl Relay {
             return false;
         };
         // An error means the caller is gone (its turn was dropped): nobody wants the answer.
-        let _ = answered.send(Ok(reply.answer));
+        match waiter {
+            Waiter::Answer(answered) => {
+                let _ = answered.send(Ok(reply.answer));
+            }
+            Waiter::Head(started) => {
+                let why = match reply.answer {
+                    Answer::Refused(why) => why,
+                    _ => "its answer isn't a model's response".to_owned(),
+                };
+                let _ = started.send(Err(StreamError::Refused(why)));
+            }
+            // An answer in the middle of a response: the body breaks off.
+            Waiter::Body(_) => {}
+        }
         true
+    }
+
+    /// Model call `id`'s response began on `machine`.
+    fn begin(
+        &self,
+        machine: i64,
+        id: u64,
+        status: u16,
+        event_stream: bool,
+        retry_after: Option<Duration>,
+    ) -> bool {
+        let mut state = self.lock();
+        let Some(line) = state.lines.get_mut(&machine) else {
+            return false;
+        };
+        let started = match line.handed.remove(&id) {
+            Some(Waiter::Head(started)) => started,
+            Some(other) => {
+                line.handed.insert(id, other);
+                return false;
+            }
+            None => return false,
+        };
+        let (pieces, body) = mpsc::channel(BODY_PIECES);
+        let begun = Begun {
+            status,
+            event_stream,
+            retry_after,
+            body,
+        };
+        if started.send(Ok(begun)).is_ok() {
+            line.handed.insert(id, Waiter::Body(pieces));
+        } else {
+            // Its caller stopped waiting as it began.
+            line.aborts.push(id);
+            line.wake.notify_waiters();
+        }
+        true
+    }
+
+    /// Where the next piece of model call `id`'s body from `machine` goes.
+    fn body(&self, machine: i64, id: u64) -> Option<mpsc::Sender<Piece>> {
+        match self.lock().lines.get(&machine)?.handed.get(&id)? {
+            Waiter::Body(pieces) => Some(pieces.clone()),
+            Waiter::Answer(_) | Waiter::Head(_) => None,
+        }
+    }
+
+    /// Model call `id` on `machine` is over. `None` when nothing waits for it; `Some(None)` when
+    /// it failed before its response began, its caller told here; else its body's channel, for
+    /// the end to follow the pieces already sent.
+    fn end(
+        &self,
+        machine: i64,
+        id: u64,
+        error: &Option<String>,
+    ) -> Option<Option<mpsc::Sender<Piece>>> {
+        let mut state = self.lock();
+        let line = state.lines.get_mut(&machine)?;
+        match line.handed.remove(&id)? {
+            Waiter::Body(pieces) => Some(Some(pieces)),
+            Waiter::Head(started) => {
+                let why = error
+                    .clone()
+                    .unwrap_or_else(|| "it ended without a response".to_owned());
+                let _ = started.send(Err(StreamError::Failed(why)));
+                Some(None)
+            }
+            other @ Waiter::Answer(_) => {
+                line.handed.insert(id, other);
+                None
+            }
+        }
     }
 
     /// Whether `machine` has a link open, so requests reach it.
     pub fn is_online(&self, machine: i64) -> bool {
         self.lock().lines.contains_key(&machine)
+    }
+
+    /// What `machine` offers, while its link is open.
+    pub fn offered(&self, machine: i64) -> Option<Offered> {
+        self.lock().lines.get(&machine)?.offered
     }
 
     /// Forgets `machine`, which was removed: its link ends, requests it hadn't taken fail
@@ -202,10 +462,10 @@ impl Relay {
 }
 
 impl Link<'_> {
-    /// The requests waiting for the machine, oldest first, now taken: waits for one when there
-    /// are none. `None` once this link is no longer the machine's (removed, replaced, or the relay
-    /// closed). Cancel-safe: requests are taken only in the poll that returns them.
-    pub async fn next(&self) -> Option<Vec<Request>> {
+    /// What to write to the machine now, taken: model calls to end, then requests, oldest first.
+    /// Waits when there is nothing. `None` once this link is no longer the machine's (removed,
+    /// replaced, or the relay closed). Cancel-safe: it takes only in the poll that returns.
+    pub async fn next(&self) -> Option<Vec<ToMachine>> {
         let wake = {
             let state = self.relay.lock();
             let line = state.lines.get(&self.machine)?;
@@ -215,7 +475,7 @@ impl Link<'_> {
             Arc::clone(&line.wake)
         };
         loop {
-            // Registered before looking, so a request queued after the look still wakes it.
+            // Registered before looking, so something queued after the look still wakes it.
             let woken = wake.notified();
             tokio::pin!(woken);
             woken.as_mut().enable();
@@ -225,11 +485,15 @@ impl Link<'_> {
                     .lines
                     .get_mut(&self.machine)
                     .filter(|line| line.link == self.link)?;
-                if !line.queued.is_empty() {
-                    let mut taken = Vec::with_capacity(line.queued.len());
-                    for (request, answered) in line.queued.drain(..) {
-                        line.handed.insert(request.id, answered);
-                        taken.push(request);
+                if !line.aborts.is_empty() || !line.queued.is_empty() {
+                    let mut taken: Vec<ToMachine> = line
+                        .aborts
+                        .drain(..)
+                        .map(|id| ToMachine::Abort { id })
+                        .collect();
+                    for (request, waiter) in line.queued.drain(..) {
+                        line.handed.insert(request.id, waiter);
+                        taken.push(ToMachine::Request(request));
                     }
                     return Some(taken);
                 }
@@ -254,14 +518,48 @@ impl Drop for Link<'_> {
     }
 }
 
+impl Streamed<'_> {
+    /// The body's next piece; `None` once it has all arrived.
+    pub async fn chunk(&mut self) -> Result<Option<Bytes>, StreamError> {
+        if self.over {
+            return Ok(None);
+        }
+        let piece = match tokio::time::timeout_at(self.deadline, self.body.recv()).await {
+            Ok(piece) => piece,
+            Err(_) => return Err(StreamError::Timeout),
+        };
+        match piece {
+            Some(Piece::Bytes(bytes)) => Ok(Some(bytes)),
+            Some(Piece::End(error)) => {
+                self.over = true;
+                match error {
+                    None => Ok(None),
+                    Some(why) => Err(StreamError::Failed(why)),
+                }
+            }
+            None => {
+                self.over = true;
+                Err(StreamError::Relay(RelayError::NoAnswer))
+            }
+        }
+    }
+}
+
+impl Drop for Streamed<'_> {
+    fn drop(&mut self) {
+        if !self.over {
+            self.relay.withdraw(self.machine, self.id);
+        }
+    }
+}
+
 /// Fails a closed line's calls and wakes its link's writer, which then finds it gone.
 fn end(line: Line) {
-    // An error means that caller is gone already.
-    for (_, answered) in line.queued {
-        let _ = answered.send(Err(RelayError::Offline));
+    for (_, waiter) in line.queued {
+        waiter.fail(RelayError::Offline);
     }
-    for (_, answered) in line.handed {
-        let _ = answered.send(Err(RelayError::NoAnswer));
+    for waiter in line.handed.into_values() {
+        waiter.fail(RelayError::NoAnswer);
     }
     line.wake.notify_waiters();
 }
@@ -269,7 +567,6 @@ fn end(line: Line) {
 #[cfg(test)]
 mod tests {
     use director_machine::Outcome;
-    use tokio::time::Instant;
 
     use super::*;
 
@@ -290,6 +587,18 @@ mod tests {
             id,
             answer: ran(text),
         }
+    }
+
+    /// The requests in what a link took, which must be requests only.
+    fn requests(taken: Option<Vec<ToMachine>>) -> Vec<Request> {
+        taken
+            .expect("the link is open")
+            .into_iter()
+            .map(|written| match written {
+                ToMachine::Request(request) => request,
+                ToMachine::Abort { id } => panic!("abort {id}"),
+            })
+            .collect()
     }
 
     /// How many times the waits below let spawned tasks run before failing the test. A time
@@ -316,13 +625,13 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_request_taken_and_answered_returns_the_answer() {
         let relay = Arc::new(Relay::default());
-        let link = relay.open(LAPTOP);
+        let link = relay.open(LAPTOP, None);
         let call = tokio::spawn({
             let relay = Arc::clone(&relay);
             async move { relay.call(LAPTOP, list(), TOOL).await }
         });
         // A link waiting when the request arrives takes it at once.
-        let taken = link.next().await.unwrap();
+        let taken = requests(link.next().await);
         assert_eq!(taken.len(), 1);
         assert!(matches!(taken[0].op, Op::ListFolder { path: None }));
         assert!(relay.answer(LAPTOP, reply(taken[0].id, "done")));
@@ -341,7 +650,7 @@ mod tests {
             Some(RelayError::Offline)
         );
         assert_eq!(started.elapsed(), Duration::ZERO, "it didn't wait");
-        let link = relay.open(LAPTOP);
+        let link = relay.open(LAPTOP, None);
         assert!(relay.is_online(LAPTOP));
         drop(link);
         assert!(!relay.is_online(LAPTOP));
@@ -350,7 +659,7 @@ mod tests {
             Some(RelayError::Offline)
         );
         // Neither call left a request behind for the next link.
-        let link = relay.open(LAPTOP);
+        let link = relay.open(LAPTOP, None);
         let next = tokio::time::timeout(TOOL, link.next()).await;
         assert!(next.is_err(), "nothing to take: {next:?}");
     }
@@ -358,7 +667,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_request_never_taken_is_offline_and_one_taken_is_no_answer() {
         let relay = Arc::new(Relay::default());
-        let link = relay.open(LAPTOP);
+        let link = relay.open(LAPTOP, None);
         // Linked, but its link takes nothing in time: not taken, so not run, and not left queued.
         assert_eq!(
             relay.call(LAPTOP, list(), TOOL).await.err(),
@@ -368,7 +677,7 @@ mod tests {
 
         // Taken, never answered: it may have run. A late answer is refused.
         let (result, taken) = tokio::join!(relay.call(LAPTOP, list(), TOOL), async {
-            link.next().await.unwrap()
+            requests(link.next().await)
         });
         assert_eq!(result.err(), Some(RelayError::NoAnswer));
         assert!(!relay.answer(LAPTOP, reply(taken[0].id, "late")));
@@ -378,7 +687,7 @@ mod tests {
             let relay = Arc::clone(&relay);
             async move { relay.call(LAPTOP, list(), TOOL).await }
         });
-        assert_eq!(link.next().await.unwrap().len(), 1);
+        assert_eq!(requests(link.next().await).len(), 1);
         let queued_call = tokio::spawn({
             let relay = Arc::clone(&relay);
             async move { relay.call(LAPTOP, list(), TOOL).await }
@@ -394,35 +703,35 @@ mod tests {
     async fn a_newer_link_replaces_the_older_and_takes_what_it_hadnt() {
         let relay = Arc::new(Relay::default());
         // A writer waiting when its link is replaced finds it done.
-        let waiting = relay.open(LAPTOP);
+        let waiting = relay.open(LAPTOP, None);
         let (ended, replacing) = tokio::join!(tokio::time::timeout(TOOL, waiting.next()), async {
             tokio::task::yield_now().await;
-            relay.open(LAPTOP)
+            relay.open(LAPTOP, None)
         });
         assert!(matches!(ended, Ok(None)), "{ended:?}");
         drop(waiting);
         drop(replacing);
 
-        let older = relay.open(LAPTOP);
+        let older = relay.open(LAPTOP, None);
         let taken_call = tokio::spawn({
             let relay = Arc::clone(&relay);
             async move { relay.call(LAPTOP, list(), TOOL).await }
         });
-        let taken = older.next().await.unwrap();
+        let taken = requests(older.next().await);
         let queued_call = tokio::spawn({
             let relay = Arc::clone(&relay);
             async move { relay.call(LAPTOP, list(), TOOL).await }
         });
         until_queued(&relay, LAPTOP, 1).await;
 
-        let newer = relay.open(LAPTOP);
+        let newer = relay.open(LAPTOP, None);
         assert_eq!(taken_call.await.unwrap().err(), Some(RelayError::NoAnswer));
         assert!(!relay.answer(LAPTOP, reply(taken[0].id, "late")));
         assert!(older.next().await.is_none(), "the older link is done");
         // The older link's end leaves the newer one's line alone.
         drop(older);
         assert!(relay.is_online(LAPTOP));
-        let moved = newer.next().await.unwrap();
+        let moved = requests(newer.next().await);
         assert!(relay.answer(LAPTOP, reply(moved[0].id, "ok")));
         assert!(matches!(queued_call.await.unwrap(), Ok(Answer::Ran(_))));
         drop(newer);
@@ -432,8 +741,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_machine_takes_at_most_64_requests_and_only_answers_its_own() {
         let relay = Arc::new(Relay::default());
-        let laptop = relay.open(LAPTOP);
-        let desktop = relay.open(DESKTOP);
+        let laptop = relay.open(LAPTOP, None);
+        let desktop = relay.open(DESKTOP, None);
         let calls: Vec<_> = (0..MAX_PENDING)
             .map(|_| {
                 let relay = Arc::clone(&relay);
@@ -450,9 +759,9 @@ mod tests {
             let relay = Arc::clone(&relay);
             async move { relay.call(DESKTOP, list(), TOOL).await }
         });
-        let taken = laptop.next().await.unwrap();
+        let taken = requests(laptop.next().await);
         assert_eq!(taken.len(), MAX_PENDING);
-        let desks = desktop.next().await.unwrap();
+        let desks = requests(desktop.next().await);
         // The desktop can't answer the laptop's requests, nor the laptop the desktop's.
         assert!(!relay.answer(DESKTOP, reply(taken[0].id, "stolen")));
         assert!(!relay.answer(LAPTOP, reply(desks[0].id, "crossed")));
@@ -469,12 +778,12 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn removing_a_machine_ends_its_link_and_fails_its_calls_by_where_they_were() {
         let relay = Arc::new(Relay::default());
-        let link = relay.open(LAPTOP);
+        let link = relay.open(LAPTOP, None);
         let taken = tokio::spawn({
             let relay = Arc::clone(&relay);
             async move { relay.call(LAPTOP, list(), TOOL).await }
         });
-        assert_eq!(link.next().await.unwrap().len(), 1);
+        assert_eq!(requests(link.next().await).len(), 1);
         let queued = tokio::spawn({
             let relay = Arc::clone(&relay);
             async move { relay.call(LAPTOP, list(), TOOL).await }
@@ -484,7 +793,7 @@ mod tests {
         let waiting = tokio::spawn({
             let relay = Arc::clone(&relay);
             async move {
-                let link = relay.open(DESKTOP);
+                let link = relay.open(DESKTOP, None);
                 link.next().await
             }
         });
@@ -510,7 +819,7 @@ mod tests {
         let waiting = tokio::spawn({
             let relay = Arc::clone(&relay);
             async move {
-                let link = relay.open(LAPTOP);
+                let link = relay.open(LAPTOP, None);
                 link.next().await
             }
         });
@@ -522,12 +831,217 @@ mod tests {
         }
         relay.close();
         assert!(waiting.await.unwrap().is_none());
-        let late = relay.open(LAPTOP);
+        let late = relay.open(LAPTOP, None);
         assert!(!relay.is_online(LAPTOP));
         assert!(late.next().await.is_none());
         assert_eq!(
             relay.call(LAPTOP, list(), TOOL).await.err(),
             Some(RelayError::Offline)
+        );
+    }
+
+    const MODEL: Duration = Duration::from_secs(120);
+
+    fn complete() -> ModelCall {
+        ModelCall::Complete {
+            body: r#"{"model":"m"}"#.to_owned(),
+        }
+    }
+
+    /// The one request `link` takes next, which must be a model call.
+    async fn taken_model_call(link: &Link<'_>) -> u64 {
+        match &link.next().await.unwrap()[..] {
+            [
+                ToMachine::Request(Request {
+                    id,
+                    op: Op::Model { .. },
+                }),
+            ] => *id,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn head(id: u64, status: u16) -> Sent {
+        Sent::Message(FromMachine::Head {
+            id,
+            status,
+            event_stream: true,
+            retry_after_secs: Some(7),
+        })
+    }
+
+    fn piece(id: u64, text: &str) -> Sent {
+        Sent::Body {
+            id,
+            bytes: text.as_bytes().to_vec(),
+        }
+    }
+
+    fn end(id: u64, error: Option<&str>) -> Sent {
+        Sent::Message(FromMachine::End {
+            id,
+            error: error.map(str::to_owned),
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_model_call_streams_its_head_then_its_body_in_order_then_its_end() {
+        let relay = Relay::default();
+        let link = relay.open(
+            LAPTOP,
+            Some(Offered {
+                window: Some(32_768),
+            }),
+        );
+        assert_eq!(
+            relay.offered(LAPTOP),
+            Some(Offered {
+                window: Some(32_768)
+            })
+        );
+        let (streamed, ()) = tokio::join!(relay.stream(LAPTOP, complete(), MODEL), async {
+            let id = taken_model_call(&link).await;
+            // Another machine can't start, feed or end it.
+            assert!(!relay.receive(DESKTOP, head(id, 200)).await);
+            assert!(relay.receive(LAPTOP, head(id, 200)).await);
+            assert!(!relay.receive(DESKTOP, piece(id, "stolen")).await);
+            assert!(relay.receive(LAPTOP, piece(id, "one ")).await);
+            assert!(relay.receive(LAPTOP, piece(id, "two")).await);
+            assert!(relay.receive(LAPTOP, end(id, None)).await);
+        });
+        let mut streamed = streamed.unwrap();
+        assert_eq!(
+            (streamed.status, streamed.event_stream, streamed.retry_after),
+            (200, true, Some(Duration::from_secs(7)))
+        );
+        let mut body = Vec::new();
+        while let Some(bytes) = streamed.chunk().await.unwrap() {
+            body.extend_from_slice(&bytes);
+        }
+        assert_eq!(body, b"one two");
+        drop(streamed);
+        // Ended well, so nothing is aborted.
+        let next = tokio::time::timeout(TOOL, link.next()).await;
+        assert!(next.is_err(), "nothing to write: {next:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_model_call_dropped_before_its_end_is_aborted_on_the_machine() {
+        let relay = Relay::default();
+        let link = relay.open(LAPTOP, None);
+        let (streamed, id) = tokio::join!(relay.stream(LAPTOP, complete(), MODEL), async {
+            let id = taken_model_call(&link).await;
+            assert!(relay.receive(LAPTOP, head(id, 200)).await);
+            assert!(relay.receive(LAPTOP, piece(id, "par")).await);
+            id
+        });
+        let mut streamed = streamed.unwrap();
+        assert_eq!(streamed.chunk().await.unwrap().unwrap(), &b"par"[..]);
+        drop(streamed);
+        match &link.next().await.unwrap()[..] {
+            [ToMachine::Abort { id: aborted }] => assert_eq!(*aborted, id),
+            other => panic!("{other:?}"),
+        }
+        // What the machine sends after is nobody's.
+        assert!(!relay.receive(LAPTOP, piece(id, "tial")).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_model_call_refused_failed_cut_off_or_out_of_time_says_which() {
+        let relay = Arc::new(Relay::default());
+        let link = relay.open(LAPTOP, None);
+
+        // The machine won't make it.
+        let (refused, ()) = tokio::join!(relay.stream(LAPTOP, complete(), MODEL), async {
+            let id = taken_model_call(&link).await;
+            let refused = Reply {
+                id,
+                answer: Answer::Refused("this machine offers no models".to_owned()),
+            };
+            assert!(
+                relay
+                    .receive(LAPTOP, Sent::Message(FromMachine::Reply(refused)))
+                    .await
+            );
+        });
+        assert_eq!(
+            refused.err(),
+            Some(StreamError::Refused(
+                "this machine offers no models".to_owned()
+            ))
+        );
+
+        // Its model server can't be reached: an end with no head.
+        let (failed, ()) = tokio::join!(relay.stream(LAPTOP, complete(), MODEL), async {
+            let id = taken_model_call(&link).await;
+            assert!(
+                relay
+                    .receive(LAPTOP, end(id, Some("connection refused")))
+                    .await
+            );
+        });
+        assert_eq!(
+            failed.err(),
+            Some(StreamError::Failed("connection refused".to_owned()))
+        );
+
+        // Its reply breaks off.
+        let (broken, ()) = tokio::join!(relay.stream(LAPTOP, complete(), MODEL), async {
+            let id = taken_model_call(&link).await;
+            assert!(relay.receive(LAPTOP, head(id, 200)).await);
+            assert!(relay.receive(LAPTOP, piece(id, "a")).await);
+            assert!(relay.receive(LAPTOP, end(id, Some("reset"))).await);
+        });
+        let mut broken = broken.unwrap();
+        assert_eq!(broken.chunk().await.unwrap().unwrap(), &b"a"[..]);
+        assert_eq!(
+            broken.chunk().await.err(),
+            Some(StreamError::Failed("reset".to_owned()))
+        );
+
+        // No head in time: out of time, and ended on the machine.
+        let (late, id) = tokio::join!(relay.stream(LAPTOP, complete(), MODEL), async {
+            taken_model_call(&link).await
+        });
+        assert_eq!(late.err(), Some(StreamError::Timeout));
+        match &link.next().await.unwrap()[..] {
+            [ToMachine::Abort { id: aborted }] => assert_eq!(*aborted, id),
+            other => panic!("{other:?}"),
+        }
+
+        // A body that stops coming runs out of time too.
+        let (slow, ()) = tokio::join!(relay.stream(LAPTOP, complete(), MODEL), async {
+            let id = taken_model_call(&link).await;
+            assert!(relay.receive(LAPTOP, head(id, 200)).await);
+        });
+        let mut slow = slow.unwrap();
+        assert_eq!(slow.chunk().await.err(), Some(StreamError::Timeout));
+        drop(slow);
+
+        // The link closes mid-reply: what came is read, then the break.
+        let (cut, ()) = tokio::join!(relay.stream(LAPTOP, complete(), MODEL), async {
+            let taken = link.next().await.unwrap();
+            let id = taken
+                .iter()
+                .find_map(|written| match written {
+                    ToMachine::Request(request) => Some(request.id),
+                    ToMachine::Abort { .. } => None,
+                })
+                .unwrap();
+            assert!(relay.receive(LAPTOP, head(id, 200)).await);
+            assert!(relay.receive(LAPTOP, piece(id, "b")).await);
+        });
+        let mut cut = cut.unwrap();
+        drop(link);
+        assert_eq!(cut.chunk().await.unwrap().unwrap(), &b"b"[..]);
+        assert_eq!(
+            cut.chunk().await.err(),
+            Some(StreamError::Relay(RelayError::NoAnswer))
+        );
+        // And a machine with no link is offline at once.
+        assert_eq!(
+            relay.stream(LAPTOP, complete(), MODEL).await.err(),
+            Some(StreamError::Relay(RelayError::Offline))
         );
     }
 }

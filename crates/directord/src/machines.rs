@@ -18,7 +18,9 @@ use axum::response::Response;
 use axum::routing::{get, patch, post};
 use axum::{Extension, Json, Router};
 use director_machine::folders::{FolderListing, Roots};
-use director_machine::protocol::{self, Answer, FromMachine, Join, Joined, Op, Shared, ToMachine};
+use director_machine::protocol::{
+    self, Answer, FromMachine, Join, Joined, ModelCall, Offered, Op, Sent, Shared,
+};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -28,7 +30,7 @@ use ts_rs::TS;
 use crate::auth::{self, UserId};
 use crate::db::Db;
 use crate::http::ApiError;
-use crate::relay::{Link, Relay, RelayError};
+use crate::relay::{Link, Relay, RelayError, StreamError, Streamed};
 use crate::teams;
 
 /// How often the daemon pings a machine's link: the traffic keeps it open through NATs and
@@ -205,37 +207,105 @@ impl Machines {
         self.relay.close();
     }
 
-    /// Stands in for `director-machine` on machine `id`: holds its link open and answers its
-    /// requests in process with `serve`, on this disk, from `shared`, until the task is dropped.
+    /// What machine `id` offers, while its link is open.
+    pub fn offered(&self, id: i64) -> Option<Offered> {
+        self.relay.offered(id)
+    }
+
+    /// Model call `call` through the model server machine `id` offers, within `timeout`: its
+    /// response once it begins (`Relay::stream`).
+    pub async fn stream(
+        &self,
+        id: i64,
+        call: ModelCall,
+        timeout: Duration,
+    ) -> Result<Streamed<'_>, StreamError> {
+        self.relay.stream(id, call, timeout).await
+    }
+
+    /// Stands in for `director-machine` on machine `id`: holds its link open, answers its
+    /// requests in process with `serve`, on this disk, from `shared`, and makes its model calls
+    /// through `models` when it offers one, until the task is dropped. Each request is answered on
+    /// a task of its own, as the program does.
     #[cfg(test)]
-    pub async fn serve_in_process(&self, id: i64, shared: Shared) {
+    pub async fn serve_in_process(
+        &self,
+        id: i64,
+        shared: Shared,
+        models: Option<(Arc<director_machine::models::ModelServer>, Offered)>,
+    ) {
+        use protocol::{Request, ToMachine};
+
         let shared = Arc::new(shared);
-        let link = self.relay.open(id);
-        while let Some(requests) = link.next().await {
-            for request in requests {
-                let shared = Arc::clone(&shared);
-                let answer =
-                    tokio::task::spawn_blocking(move || protocol::serve(request.op, &shared))
-                        .await
-                        .unwrap();
-                let reply = protocol::Reply {
-                    id: request.id,
-                    answer,
-                };
-                assert!(self.relay.answer(id, reply));
+        let link = self
+            .relay
+            .open(id, models.as_ref().map(|(_, offered)| *offered));
+        let (out, mut sent) = tokio::sync::mpsc::channel(16);
+        let mut calls = std::collections::HashMap::new();
+        let mut tasks = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                taken = link.next() => {
+                    let Some(taken) = taken else { break };
+                    for written in taken {
+                        let out = out.clone();
+                        match written {
+                            ToMachine::Abort { id: call_id } => {
+                                if let Some(call) = calls.remove(&call_id) {
+                                    tokio::task::AbortHandle::abort(&call);
+                                }
+                            }
+                            ToMachine::Request(Request {
+                                id: call_id,
+                                op: Op::Model { call },
+                            }) if models.is_some() => {
+                                let server = Arc::clone(&models.as_ref().expect("checked").0);
+                                let task = tasks.spawn(async move {
+                                    server.forward(call_id, call, &out).await;
+                                });
+                                calls.insert(call_id, task);
+                            }
+                            ToMachine::Request(request) => {
+                                let shared = Arc::clone(&shared);
+                                tasks.spawn(async move {
+                                    let answer = tokio::task::spawn_blocking(move || {
+                                        protocol::serve(request.op, &shared)
+                                    })
+                                    .await
+                                    .unwrap();
+                                    let reply = protocol::Reply {
+                                        id: request.id,
+                                        answer,
+                                    };
+                                    let _ = out.send(Sent::Message(FromMachine::Reply(reply))).await;
+                                });
+                            }
+                        }
+                    }
+                }
+                Some(sent) = sent.recv() => {
+                    self.relay.receive(id, sent).await;
+                }
             }
         }
     }
 
     /// Serves machine `machine`'s link until it closes, goes silent for `SILENT_FOR`, or the link
-    /// ends here (the machine was removed, or the daemon is stopping): requests go out as the
-    /// relay hands them over, with a ping every `PING_EVERY`, and the machine's answers are read
-    /// on their own task, so neither direction waits on the other. The machine is marked seen
-    /// when its link closes.
+    /// ends here (the machine was removed, or the daemon is stopping). Its first message says
+    /// what it offers (`Hello`); only then is it online. Requests go out as the relay hands them
+    /// over, with a ping every `PING_EVERY`, and what the machine sends is read on its own task,
+    /// so neither direction waits on the other. The machine is marked seen when its link closes.
     async fn serve_link(&self, machine: i64, socket: WebSocket) {
-        let link = self.relay.open(machine);
-        tracing::info!(machine_id = machine, "machine linked");
-        let (sink, stream) = socket.split();
+        let (sink, mut stream) = socket.split();
+        let Some(offered) = read_hello(&mut stream, machine, self.silent_for).await else {
+            return;
+        };
+        let link = self.relay.open(machine, offered);
+        tracing::info!(
+            machine_id = machine,
+            offers_models = offered.is_some(),
+            "machine linked"
+        );
         tokio::select! {
             () = write_link(&link, sink, self.ping_every) => {}
             () = read_link(&self.relay, machine, stream, self.silent_for) => {}
@@ -305,11 +375,11 @@ async fn write_link(
     loop {
         let messages = tokio::select! {
             taken = link.next() => match taken {
-                Some(requests) => requests
-                    .into_iter()
-                    .map(|request| {
-                        let json = serde_json::to_string(&ToMachine::Request(request))
-                            .expect("a request always serializes");
+                Some(taken) => taken
+                    .iter()
+                    .map(|written| {
+                        let json = serde_json::to_string(written)
+                            .expect("a message to a machine always serializes");
                         Message::text(json)
                     })
                     .collect(),
@@ -328,58 +398,100 @@ async fn write_link(
     let _ = tokio::time::timeout(CLOSE_WAIT, sink.close()).await;
 }
 
-/// Reads what machine `machine` writes to its link until it closes, fails (a message over
-/// `MAX_FROM_MACHINE` among the reasons), or nothing has come for `silent_for`. Answers go to the
-/// calls waiting for them. A message this build can't read is logged and skipped, so a newer
-/// machine keeps its link.
+/// The next message from a machine's link: `None` when it closed, failed (a message over
+/// `MAX_FROM_MACHINE` among the reasons), or nothing came for `silent_for`.
+async fn next_message(
+    stream: &mut SplitStream<WebSocket>,
+    machine: i64,
+    silent_for: Duration,
+) -> Option<Message> {
+    match tokio::time::timeout(silent_for, stream.next()).await {
+        Ok(Some(Ok(Message::Close(_)))) | Ok(None) => None,
+        Ok(Some(Ok(message))) => Some(message),
+        Ok(Some(Err(err))) => {
+            tracing::info!(machine_id = machine, error = %err, "a machine's link failed");
+            None
+        }
+        Err(_) => {
+            tracing::warn!(
+                machine_id = machine,
+                "nothing came over a machine's link for {} s; closing it",
+                silent_for.as_secs()
+            );
+            None
+        }
+    }
+}
+
+/// What machine `machine` offers, from the `Hello` its link must begin with; `None` when it
+/// begins with anything else, or closes first.
+async fn read_hello(
+    stream: &mut SplitStream<WebSocket>,
+    machine: i64,
+    silent_for: Duration,
+) -> Option<Option<Offered>> {
+    let Message::Text(text) = next_message(stream, machine, silent_for).await? else {
+        tracing::warn!(
+            machine_id = machine,
+            "a machine's link didn't begin with its hello"
+        );
+        return None;
+    };
+    match serde_json::from_str(text.as_str()) {
+        Ok(FromMachine::Hello { models }) => Some(models),
+        _ => {
+            tracing::warn!(
+                machine_id = machine,
+                "a machine's link didn't begin with its hello"
+            );
+            None
+        }
+    }
+}
+
+/// Reads what machine `machine` writes to its link until it closes, fails, or goes silent
+/// (`next_message`), and hands it to the relay: answers, and model calls' responses. A message
+/// this build can't read is logged and skipped, so a newer machine keeps its link.
 async fn read_link(
     relay: &Relay,
     machine: i64,
     mut stream: SplitStream<WebSocket>,
     silent_for: Duration,
 ) {
-    loop {
-        let message = match tokio::time::timeout(silent_for, stream.next()).await {
-            Ok(Some(Ok(message))) => message,
-            Ok(Some(Err(err))) => {
-                tracing::info!(machine_id = machine, error = %err, "a machine's link failed");
-                return;
-            }
-            Ok(None) => return,
-            Err(_) => {
-                tracing::warn!(
-                    machine_id = machine,
-                    "nothing came over a machine's link for {} s; closing it",
-                    silent_for.as_secs()
-                );
-                return;
-            }
-        };
-        match message {
+    while let Some(message) = next_message(&mut stream, machine, silent_for).await {
+        let sent = match message {
             Message::Text(text) => match serde_json::from_str::<FromMachine>(text.as_str()) {
-                Ok(FromMachine::Reply(reply)) => {
-                    let id = reply.id;
-                    if !relay.answer(machine, reply) {
-                        tracing::info!(
-                            machine_id = machine,
-                            request = id,
-                            "an answer no call waits for: answered already, or given up on"
-                        );
-                    }
+                Ok(message) => Sent::Message(message),
+                Err(err) => {
+                    tracing::warn!(
+                        machine_id = machine,
+                        error = %err,
+                        "skipped a message from a machine that this build can't read"
+                    );
+                    continue;
                 }
-                Err(err) => tracing::warn!(
-                    machine_id = machine,
-                    error = %err,
-                    "skipped a message from a machine that this build can't read"
-                ),
             },
-            Message::Binary(_) => tracing::warn!(
-                machine_id = machine,
-                "skipped a binary message from a machine: none is expected"
-            ),
+            Message::Binary(frame) => match protocol::read_body_frame(&frame) {
+                Some((id, bytes)) => Sent::Body {
+                    id,
+                    bytes: bytes.to_vec(),
+                },
+                None => {
+                    tracing::warn!(
+                        machine_id = machine,
+                        "skipped a binary message from a machine too short to name its call"
+                    );
+                    continue;
+                }
+            },
             // Pings are answered by the WebSocket library; either kind shows the link is alive.
-            Message::Ping(_) | Message::Pong(_) => {}
-            Message::Close(_) => return,
+            Message::Ping(_) | Message::Pong(_) | Message::Close(_) => continue,
+        };
+        if !relay.receive(machine, sent).await {
+            tracing::info!(
+                machine_id = machine,
+                "a message from a machine no call waits for: answered already, or given up on"
+            );
         }
     }
 }
@@ -840,11 +952,13 @@ mod tests {
         assert!(!ws.join("a.txt").exists());
     }
 
-    /// A link stays open while the machine answers pings, and closes, putting its machine offline,
-    /// when it goes silent or sends a message over `MAX_FROM_MACHINE`. On a real socket, with a
-    /// ping every 100 ms and silence ending a link after 400 ms.
+    /// On a real socket, with a ping every 100 ms and silence ending a link after 400 ms: a link
+    /// opens with what its machine offers, and carries a model call's reply, its body in binary
+    /// messages. It stays open while the machine answers pings, and closes, putting its machine
+    /// offline, when it goes silent or sends a message over `MAX_FROM_MACHINE`.
     #[tokio::test]
-    async fn a_link_that_goes_silent_or_sends_too_much_is_closed() {
+    async fn a_link_carries_model_replies_and_closes_when_silent_or_too_big() {
+        use director_machine::protocol::{Request, ToMachine};
         use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
 
         let db = Db::open_in_memory().unwrap();
@@ -870,13 +984,24 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let app = routes().with_state(Arc::clone(&machines));
         tokio::spawn(axum::serve(listener, app).into_future());
-        let open = || async {
+        let token = token.as_str();
+        let open_offering = |models: Option<Offered>| async move {
             let mut request = format!("ws://{addr}/machine/link")
                 .into_client_request()
                 .unwrap();
             let bearer = format!("Bearer {token}").parse().unwrap();
             request.headers_mut().insert(header::AUTHORIZATION, bearer);
-            tokio_tungstenite::connect_async(request).await.unwrap().0
+            let mut socket = tokio_tungstenite::connect_async(request).await.unwrap().0;
+            let hello = serde_json::to_string(&FromMachine::Hello { models }).unwrap();
+            socket
+                .send(tungstenite::Message::text(hello))
+                .await
+                .unwrap();
+            socket
+        };
+        let open = || open_offering(None);
+        let text = |message: &FromMachine| {
+            tungstenite::Message::text(serde_json::to_string(message).unwrap())
         };
         let until = |online: bool| {
             let machines = Arc::clone(&machines);
@@ -892,9 +1017,58 @@ mod tests {
             }
         };
 
-        // A machine that reads its link answers the pings, and stays online past the silence.
-        let mut socket = open().await;
+        // Its hello says what it offers, and a model call's reply crosses the link.
+        let offered = Offered { window: Some(8192) };
+        let mut socket = open_offering(Some(offered)).await;
         until(true).await;
+        assert_eq!(machines.offered(id), Some(offered));
+        let call = tokio::spawn({
+            let machines = Arc::clone(&machines);
+            async move {
+                let call = ModelCall::List;
+                let mut streamed = machines.stream(id, call, Duration::from_secs(30)).await?;
+                let mut body = Vec::new();
+                while let Some(bytes) = streamed.chunk().await? {
+                    body.extend_from_slice(&bytes);
+                }
+                Ok::<_, StreamError>((streamed.status, body))
+            }
+        });
+        let request = loop {
+            match socket.next().await.unwrap().unwrap() {
+                tungstenite::Message::Text(json) => match serde_json::from_str(&json).unwrap() {
+                    ToMachine::Request(Request {
+                        id,
+                        op: Op::Model { .. },
+                    }) => break id,
+                    other => panic!("{other:?}"),
+                },
+                tungstenite::Message::Ping(_) => {}
+                other => panic!("{other:?}"),
+            }
+        };
+        let head = FromMachine::Head {
+            id: request,
+            status: 200,
+            event_stream: false,
+            retry_after_secs: None,
+        };
+        socket.send(text(&head)).await.unwrap();
+        for piece in [&b"{\"data\":"[..], b"[]}"] {
+            let frame = protocol::body_frame(request, piece);
+            socket
+                .send(tungstenite::Message::binary(frame))
+                .await
+                .unwrap();
+        }
+        let end = FromMachine::End {
+            id: request,
+            error: None,
+        };
+        socket.send(text(&end)).await.unwrap();
+        assert_eq!(call.await.unwrap(), Ok((200, b"{\"data\":[]}".to_vec())));
+
+        // A machine that reads its link answers the pings, and stays online past the silence.
         let reading = tokio::spawn(async move { while let Some(Ok(_)) = socket.next().await {} });
         tokio::time::sleep(silent_for * 3).await;
         assert!(machines.is_online(id));
@@ -927,6 +1101,146 @@ mod tests {
         let _ = sink.send(tungstenite::Message::text(big)).await;
         until(false).await;
         reading.abort();
+    }
+
+    /// A machine's model calls reach the model server it offers and come back as they arrive:
+    /// its list, and a completion whose body goes as the server built it. One dropped mid-reply
+    /// closes the model server's connection. A machine that offers none refuses them.
+    #[tokio::test]
+    async fn a_machines_model_calls_reach_its_model_server_and_stream_back() {
+        use director_machine::models::ModelServer;
+        use tokio::sync::Notify;
+
+        use crate::chat_completions::fake::{FakeEndpoint, Part, Reply as Scripted, sse_bytes};
+
+        const CALL: Duration = Duration::from_secs(30);
+        let more = Arc::new(Notify::new());
+        let never = Arc::new(Notify::new());
+        let fake = FakeEndpoint::start(vec![
+            Scripted::json(200, serde_json::json!({ "data": [{ "id": "qwen3:8b" }] })),
+            Scripted::stream(vec![
+                Part::Bytes(sse_bytes(&[serde_json::json!({ "n": 1 })])),
+                Part::Wait(Arc::clone(&more)),
+                Part::Bytes(sse_bytes(&[
+                    serde_json::json!({ "n": 2 }),
+                    serde_json::json!("[DONE]"),
+                ])),
+            ]),
+            Scripted::stream(vec![
+                Part::Bytes(sse_bytes(&[serde_json::json!({ "n": 1 })])),
+                Part::Wait(never),
+            ]),
+            Scripted::raw(302, Vec::new()).header("location", "/elsewhere"),
+        ])
+        .await;
+        let machines = Arc::new(Machines::new(Db::open_in_memory().unwrap(), None));
+        let root = tempfile::tempdir().unwrap();
+        let shared = || Shared::new(dunce::canonicalize(root.path()).unwrap(), Roots::All);
+        let server = Arc::new(ModelServer::new(
+            fake.base.as_str().trim_end_matches('/').to_owned(),
+        ));
+        let offered = Offered {
+            window: Some(32_768),
+        };
+        let serving = tokio::spawn({
+            let (machines, shared) = (Arc::clone(&machines), shared());
+            async move {
+                machines
+                    .serve_in_process(1, shared, Some((server, offered)))
+                    .await;
+            }
+        });
+        let bare = tokio::spawn({
+            let (machines, shared) = (Arc::clone(&machines), shared());
+            async move { machines.serve_in_process(2, shared, None).await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !(machines.is_online(1) && machines.is_online(2)) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("both link");
+        assert_eq!(
+            (machines.offered(1), machines.offered(2)),
+            (Some(offered), None)
+        );
+        async fn rest(streamed: &mut Streamed<'_>) -> String {
+            let mut body = Vec::new();
+            while let Some(bytes) = streamed.chunk().await.unwrap() {
+                body.extend_from_slice(&bytes);
+            }
+            String::from_utf8(body).unwrap()
+        }
+
+        let mut listed = machines.stream(1, ModelCall::List, CALL).await.unwrap();
+        assert_eq!((listed.status, listed.event_stream), (200, false));
+        assert!(rest(&mut listed).await.contains("qwen3:8b"));
+
+        let complete = || ModelCall::Complete {
+            body: r#"{"model":"qwen3:8b","stream":true}"#.to_owned(),
+        };
+        let mut streamed = machines.stream(1, complete(), CALL).await.unwrap();
+        assert_eq!((streamed.status, streamed.event_stream), (200, true));
+        let first = streamed.chunk().await.unwrap().unwrap();
+        assert!(String::from_utf8_lossy(&first).contains(r#""n":1"#));
+        // The rest comes only once the model server sends it: it streams through.
+        more.notify_one();
+        let tail = rest(&mut streamed).await;
+        assert!(
+            tail.contains(r#""n":2"#) && tail.contains("[DONE]"),
+            "{tail}"
+        );
+        {
+            let seen = fake.seen();
+            assert_eq!(
+                (seen[0].method.as_str(), seen[0].path.as_str()),
+                ("GET", "/models")
+            );
+            assert_eq!(
+                (seen[1].method.as_str(), seen[1].path.as_str()),
+                ("POST", "/chat/completions")
+            );
+            assert_eq!(
+                seen[1].body,
+                serde_json::json!({ "model": "qwen3:8b", "stream": true })
+            );
+        }
+
+        // Dropped mid-reply, the call ends on the machine, which closes its connection.
+        let mut dropped = machines.stream(1, complete(), CALL).await.unwrap();
+        dropped.chunk().await.unwrap().unwrap();
+        drop(dropped);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while fake.abandoned() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the model server sees its connection closed");
+
+        // A redirect isn't followed: it would take the call where the machine's owner didn't.
+        let redirected = machines.stream(1, ModelCall::List, CALL).await.unwrap();
+        assert_eq!(redirected.status, 302);
+        drop(redirected);
+        assert_eq!(fake.seen().len(), 4, "nothing asked of /elsewhere");
+        // A completion's body must be a JSON object; nothing is sent otherwise.
+        let not_an_object = ModelCall::Complete {
+            body: "[1]".to_owned(),
+        };
+        match machines.stream(1, not_an_object, CALL).await.err() {
+            Some(StreamError::Refused(why)) => assert!(why.contains("JSON object"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(fake.seen().len(), 4);
+
+        // A machine that offers no models refuses the call.
+        match machines.stream(2, ModelCall::List, CALL).await.err() {
+            Some(StreamError::Refused(why)) => assert!(why.contains("offers no models"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        serving.abort();
+        bare.abort();
     }
 
     #[test]

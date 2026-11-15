@@ -618,15 +618,16 @@ mod tests {
             )
             .unwrap(),
         );
+        // As `main` builds them for a server with or without a public URL.
+        let this_computer = public_url.is_none().then(|| std::env::temp_dir().into());
+        let machines = Arc::new(Machines::new(db.clone(), this_computer));
         let inference = Arc::new(Inference::new(
             Arc::clone(&keys),
             PriceBook::new(Arc::clone(&openrouter)),
             "test/model".to_owned(),
+            Arc::clone(&machines),
             |_| Some("http://127.0.0.1:9".parse().unwrap()),
         ));
-        // As `main` builds them for a server with or without a public URL.
-        let this_computer = public_url.is_none().then(|| std::env::temp_dir().into());
-        let machines = Arc::new(Machines::new(db.clone(), this_computer));
         let accounts = auth::Config {
             secure_cookies: public_url.is_some(),
             sign_up,
@@ -2278,6 +2279,9 @@ mod tests {
         // Linked, it is online, and the folder menu's request reaches it and comes back with its
         // answer.
         let (mut link, _) = open(vec![("authorization", bearer.clone())]).await.unwrap();
+        // Online once it has said what it offers, as its first message.
+        let hello = serde_json::to_string(&FromMachine::Hello { models: None }).unwrap();
+        link.send(tungstenite::Message::text(hello)).await.unwrap();
         for _ in 0..500 {
             if listed(&app, &cookie).await[0]["online"] == true {
                 break;
@@ -2293,10 +2297,10 @@ mod tests {
         });
         let request = loop {
             match link.next().await.unwrap().unwrap() {
-                tungstenite::Message::Text(text) => {
-                    let ToMachine::Request(request) = serde_json::from_str(&text).unwrap();
-                    break request;
-                }
+                tungstenite::Message::Text(text) => match serde_json::from_str(&text).unwrap() {
+                    ToMachine::Request(request) => break request,
+                    other => panic!("{other:?}"),
+                },
                 tungstenite::Message::Ping(_) | tungstenite::Message::Pong(_) => {}
                 other => panic!("{other:?}"),
             }
@@ -2379,6 +2383,106 @@ mod tests {
             other => panic!("{:?}", other.map(|(_, response)| response)),
         }
         assert_eq!(listed(&app, &cookie).await, json!([]));
+    }
+
+    /// A machine's models are listed to its owner alone: free, each with the window the machine's
+    /// owner stated, and without ids a session couldn't store. Offline, or linked with no model
+    /// server, it is a 503.
+    #[tokio::test]
+    async fn a_machines_models_are_listed_free_with_its_window_to_its_owner_alone() {
+        use director_machine::folders::Roots;
+        use director_machine::models::ModelServer;
+        use director_machine::protocol::{Offered, Shared};
+
+        use crate::chat_completions::fake::{FakeEndpoint, Reply as Scripted};
+
+        let list = json!({ "data": [{ "id": "qwen3:8b" }, { "id": "not an id" }] });
+        let fake = FakeEndpoint::start(vec![Scripted::json(200, list)]).await;
+        let state = test_state();
+        let (db, machines) = (state.db.clone(), Arc::clone(&state.machines));
+        let app = router(state, None).unwrap();
+        let cookie = sign_up_as(&app, EMAIL).await;
+        let (mine, bare, theirs) = db
+            .call(|conn| {
+                let me: i64 =
+                    conn.query_row("SELECT id FROM users WHERE email = ?1", [EMAIL], |r| r.get(0))?;
+                conn.execute(
+                    "INSERT INTO users (id, email, name, password_hash) VALUES (99, 'b@x', 'B', 'x')",
+                    [],
+                )?;
+                let add = |user: i64, name: &str| {
+                    conn.query_row(
+                        "INSERT INTO machines (user_id, name, os, token_hash)
+                         VALUES (?1, ?2, 'linux', ?2) RETURNING id",
+                        rusqlite::params![user, name],
+                        |r| r.get::<_, i64>(0),
+                    )
+                };
+                Ok((add(me, "gufo")?, add(me, "Laptop")?, add(99, "Theirs")?))
+            })
+            .await
+            .unwrap();
+        let get = |id: i64| {
+            let (app, cookie) = (app.clone(), cookie.clone());
+            async move {
+                let uri = format!("/api/machines/{id}/models");
+                let (status, _, body) =
+                    send_with(&app, Method::GET, &uri, HOST, &[("cookie", &cookie)], None).await;
+                (status, json_of(&body))
+            }
+        };
+
+        let (status, body) = get(mine).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert!(
+            body["error"].as_str().unwrap().contains("gufo is offline"),
+            "{body}"
+        );
+        assert_eq!(get(theirs).await.0, StatusCode::NOT_FOUND);
+
+        let root = tempfile::tempdir().unwrap();
+        let shared = || Shared::new(dunce::canonicalize(root.path()).unwrap(), Roots::All);
+        let server = Arc::new(ModelServer::new(
+            fake.base.as_str().trim_end_matches('/').to_owned(),
+        ));
+        let offered = Offered {
+            window: Some(32_768),
+        };
+        let serving = [
+            tokio::spawn({
+                let (machines, shared) = (Arc::clone(&machines), shared());
+                async move {
+                    machines
+                        .serve_in_process(mine, shared, Some((server, offered)))
+                        .await;
+                }
+            }),
+            tokio::spawn({
+                let (machines, shared) = (Arc::clone(&machines), shared());
+                async move { machines.serve_in_process(bare, shared, None).await }
+            }),
+        ];
+        while !(machines.is_online(mine) && machines.is_online(bare)) {
+            tokio::task::yield_now().await;
+        }
+        let (status, body) = get(mine).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let models = body["models"].as_array().unwrap();
+        assert_eq!(models.len(), 1, "{body}");
+        assert_eq!(
+            (&models[0]["id"], &models[0]["context_length"]),
+            (&json!("qwen3:8b"), &json!(32_768))
+        );
+        assert!(models[0]["prices"].is_object(), "{body}");
+        let (status, body) = get(bare).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert!(
+            body["error"].as_str().unwrap().contains("offers no models"),
+            "{body}"
+        );
+        for task in serving {
+            task.abort();
+        }
     }
 
     /// Two accounts that share no org: the operator signed up, and another with a team of its

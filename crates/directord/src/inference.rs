@@ -3,21 +3,28 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use axum::body::Bytes;
+use director_machine::protocol::ModelCall;
 use reqwest::{Client, Url};
 use serde::Serialize;
 use serde_json::Value;
 use ts_rs::TS;
 
 use crate::anthropic;
-use crate::chat_completions::{self, ApiKey, Call, ChatError, Completion, Effort, Endpoint};
+use crate::chat_completions::{
+    self, ApiKey, Call, ChatError, Completion, Effort, Endpoint, Incoming,
+};
 use crate::families;
 use crate::keys::Keys;
+use crate::machines::{self, Machines, OnMachine};
 use crate::money::UsdNanos;
 use crate::openai;
 use crate::openrouter::{Price, PricedModel, TokenPrices};
 use crate::pricing::{self, PriceBook};
 use crate::providers::{self, Base, Dialect, NotReady, Pricing, ProviderDef, Wire};
+use crate::relay::{RelayError, StreamError, Streamed};
 use crate::teams::Team;
 
 /// A model a provider offers, as the model picker shows it.
@@ -82,6 +89,8 @@ pub struct Inference {
     /// Each model Anthropic's list named when last read, and what it said of it. Read again only
     /// for a model it doesn't name yet: a model's capabilities don't change.
     anthropic_models: Mutex<HashMap<String, AnthropicModel>>,
+    /// Where `Base::Machine`'s calls go: through the links of the machines that offer models.
+    machines: Arc<Machines>,
 }
 
 /// What Anthropic's model list says of a model; the default for one it doesn't name.
@@ -94,12 +103,14 @@ struct AnthropicModel {
 
 impl Inference {
     /// `base_url` gives each provider's API root, or `None` for one that is off: `main` reads a
-    /// `Base::Variable` from the environment; tests point every provider at a fake.
-    /// `default_model` is the model a new OpenRouter session gets when it names none.
+    /// `Base::Variable` from the environment; tests point every provider at a fake. A
+    /// `Base::Machine` has none. `default_model` is the model a new OpenRouter session gets when
+    /// it names none.
     pub fn new(
         keys: Arc<Keys>,
         prices: PriceBook,
         default_model: String,
+        machines: Arc<Machines>,
         base_url: impl Fn(&ProviderDef) -> Option<Url>,
     ) -> Self {
         Self {
@@ -121,6 +132,7 @@ impl Inference {
             prices,
             default_model,
             anthropic_models: Mutex::default(),
+            machines,
         }
     }
 
@@ -132,9 +144,14 @@ impl Inference {
         &self.keys
     }
 
+    pub fn machines(&self) -> &Machines {
+        &self.machines
+    }
+
     /// Where `team`'s calls to `provider` go, whatever keys it has. `Off` when this server has no
     /// URL for it; `OwnersOnly` when it is the owner's own model server (`Base::Variable`), which
     /// only the owner's teams use: its calls are free to the caller and paid for by the owner.
+    /// `NoMachine` for `Base::Machine`, whose calls go to a session's machine instead.
     pub fn base_for(&self, team: Team, provider: &ProviderDef) -> Result<&Url, NotReady> {
         let base = self
             .bases
@@ -143,6 +160,7 @@ impl Inference {
             .map(|(_, base)| base)
             .expect("every registered provider has an entry");
         match (base, provider.base) {
+            (_, Base::Machine) => Err(NotReady::NoMachine),
             (None, Base::Variable(var)) => Err(NotReady::Off {
                 label: provider.label,
                 var,
@@ -153,6 +171,71 @@ impl Inference {
             (Some(base), _) => Ok(base),
             (None, Base::Fixed(_)) => unreachable!("checked in `new`"),
         }
+    }
+
+    /// The models `machine`'s model server lists, free, each with the window its owner stated.
+    /// `NotConfigured` when it offers none; ids a session couldn't store are left out.
+    pub async fn machine_models(&self, machine: &OnMachine) -> Result<ProviderModels, ChatError> {
+        let provider = providers::find(providers::MACHINE_PROVIDER).expect("registered");
+        let listed = self
+            .on_machine(machine, ModelCall::List, chat_completions::LIST_TIMEOUT)
+            .await?;
+        let window = self
+            .machines
+            .offered(machine.id)
+            .and_then(|offered| offered.window);
+        let models = chat_completions::read_model_list(listed, None)
+            .await?
+            .into_iter()
+            .filter(|id| match providers::check_model(provider, id) {
+                Ok(()) => true,
+                Err(why) => {
+                    tracing::warn!(machine_id = machine.id, %why, "leaving out a listed model");
+                    false
+                }
+            })
+            .map(|id| ProviderModel {
+                name: id.clone(),
+                group: None,
+                family: families::family(&id),
+                id,
+                context_length: window,
+                max_output_tokens: None,
+                prices: Some(free()),
+                supports_tools: None,
+                priced_as: None,
+                efforts: Vec::new(),
+                default_effort: None,
+            })
+            .collect();
+        Ok(ProviderModels {
+            models,
+            prices_error: None,
+        })
+    }
+
+    /// Makes model call `call` through `machine`'s model server, within `timeout`, and returns
+    /// its response once it begins. `NotConfigured` when the machine is linked but offers no
+    /// model server, so nothing is sent.
+    async fn on_machine<'a>(
+        &'a self,
+        machine: &'a OnMachine,
+        call: ModelCall,
+        timeout: Duration,
+    ) -> Result<Relayed<'a>, ChatError> {
+        if self.machines.is_online(machine.id) && self.machines.offered(machine.id).is_none() {
+            return Err(ChatError::NotConfigured(NotReady::NoModels));
+        }
+        let streamed = self
+            .machines
+            .stream(machine.id, call, timeout)
+            .await
+            .map_err(|err| relayed_error(&machine.name, err, timeout))?;
+        Ok(Relayed {
+            streamed,
+            machine: &machine.name,
+            timeout,
+        })
     }
 
     /// Whether `team` can make `provider`'s calls now (`base_for`, then the key they need).
@@ -472,6 +555,52 @@ fn free() -> TokenPrices {
     }
 }
 
+/// A model server's response as the machine offering it relays it, read like an endpoint's own
+/// (`chat_completions::Incoming`). `machine` is its name, for errors; `timeout` the call's.
+struct Relayed<'a> {
+    streamed: Streamed<'a>,
+    machine: &'a str,
+    timeout: Duration,
+}
+
+impl Incoming for Relayed<'_> {
+    fn status(&self) -> u16 {
+        self.streamed.status
+    }
+
+    fn is_event_stream(&self) -> bool {
+        self.streamed.event_stream
+    }
+
+    fn retry_after(&self) -> Option<Duration> {
+        self.streamed.retry_after
+    }
+
+    async fn chunk(&mut self) -> Result<Option<Bytes>, ChatError> {
+        let (machine, timeout) = (self.machine, self.timeout);
+        self.streamed
+            .chunk()
+            .await
+            .map_err(|err| relayed_error(machine, err, timeout))
+    }
+}
+
+/// A model call through machine `machine` that went wrong, as a model call's error. What can
+/// pass (offline, a broken link or reply) is `Unavailable`, which a turn tries again.
+fn relayed_error(machine: &str, err: StreamError, timeout: Duration) -> ChatError {
+    match err {
+        StreamError::Relay(RelayError::NoAnswer) => {
+            ChatError::Unavailable(format!("{machine}'s link closed during the call"))
+        }
+        StreamError::Relay(err) => ChatError::Unavailable(machines::unavailable(machine, &err)),
+        StreamError::Failed(why) => ChatError::Unavailable(format!("on {machine}, {why}")),
+        StreamError::Refused(why) => {
+            ChatError::BadResponse(format!("{machine} refused the call: {why}"))
+        }
+        StreamError::Timeout => ChatError::Timeout(timeout),
+    }
+}
+
 /// What to tell someone whose list from `source` (a provider's label, or what else was read)
 /// failed with `err`. `ChatError`'s own text is written for a failed model call.
 pub fn list_failure(source: &str, err: &ChatError) -> String {
@@ -542,8 +671,17 @@ mod tests {
             keys,
             PriceBook::new(Arc::new(openrouter)),
             "vendor/model".into(),
+            no_machines(),
             |_| Some(fake.base.clone()),
         )
+    }
+
+    /// Where no machine ever links.
+    fn no_machines() -> Arc<Machines> {
+        Arc::new(Machines::new(
+            crate::db::Db::open_in_memory().unwrap(),
+            None,
+        ))
     }
 
     fn all_keys() -> Arc<Keys> {
@@ -1035,9 +1173,11 @@ mod tests {
                 Arc::clone(&keys),
                 PriceBook::new(Arc::new(openrouter)),
                 "vendor/model".into(),
+                no_machines(),
                 move |provider| match provider.base {
                     Base::Fixed(_) => Some(base.clone()),
                     Base::Variable(_) => ollama.clone(),
+                    Base::Machine => None,
                 },
             )
         };

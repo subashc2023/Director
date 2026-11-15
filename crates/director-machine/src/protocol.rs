@@ -41,13 +41,78 @@ pub struct Joined {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ToMachine {
     Request(Request),
+    /// Drop model call `id` (`Op::Model`): closing its connection is the model server's cue to
+    /// stop generating. Nothing answers it.
+    Abort {
+        id: u64,
+    },
 }
 
-/// What a machine writes to its link.
+/// What a machine writes to its link as text. A model call's body goes in binary messages
+/// instead (`body_frame`).
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FromMachine {
+    /// The first message on each link: what the machine offers besides its folders.
+    Hello {
+        models: Option<Offered>,
+    },
     Reply(Reply),
+    /// Model call `id`'s response began: its HTTP status, whether it is an event stream, and its
+    /// `Retry-After` in seconds.
+    Head {
+        id: u64,
+        status: u16,
+        event_stream: bool,
+        retry_after_secs: Option<u64>,
+    },
+    /// Model call `id` is over. `error`: it failed first, because the model server couldn't be
+    /// reached (no `Head` came) or its reply broke off.
+    End {
+        id: u64,
+        error: Option<String>,
+    },
+}
+
+/// A model server a machine offers (`director-machine models`). Its address stays on the machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Offered {
+    /// Its context window in tokens, as `models --window` stated it; `None`: not stated.
+    pub window: Option<u32>,
+}
+
+/// One of the two calls a server makes through a machine's model server (`models`).
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelCall {
+    /// `GET {root}/models`.
+    List,
+    /// `POST {root}/chat/completions` with this JSON body, as the server built it. The machine
+    /// checks that it is a JSON object and nothing more.
+    Complete { body: String },
+}
+
+/// What a machine sends over its link, before it becomes a message: a `FromMachine` as text, or
+/// part of a model call's body as a binary message (`body_frame`).
+#[derive(Debug)]
+pub enum Sent {
+    Message(FromMachine),
+    Body { id: u64, bytes: Vec<u8> },
+}
+
+/// A binary message carrying part of model call `id`'s body: the id (8 bytes, big-endian), then
+/// the bytes.
+pub fn body_frame(id: u64, bytes: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(8 + bytes.len());
+    frame.extend_from_slice(&id.to_be_bytes());
+    frame.extend_from_slice(bytes);
+    frame
+}
+
+/// The id and bytes in a `body_frame`; `None` for one shorter than its id.
+pub fn read_body_frame(frame: &[u8]) -> Option<(u64, &[u8])> {
+    let (id, bytes) = frame.split_first_chunk::<8>()?;
+    Some((u64::from_be_bytes(*id), bytes))
 }
 
 /// An `Op` as a server sends it, with the id its `Reply` names.
@@ -95,6 +160,9 @@ pub enum Op {
     /// `CLAUDE.md`) in each of its `folders` (stored resolved) and their parents within what this
     /// machine shares, and the skills in the folders themselves (`context`).
     LoadContext { folders: Vec<String> },
+    /// A call to the model server the machine offers (`models`), answered with `Head`, body
+    /// frames and `End`, or with `Refused` when it offers none (`serve`'s answer).
+    Model { call: ModelCall },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -215,6 +283,10 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
         Op::LoadContext { folders } => {
             Answer::Context(context::load(&folders, data_dir, &shared.roots))
         }
+        // A machine that offers a model server answers these before they get here.
+        Op::Model { .. } => Answer::Refused(
+            "this machine offers no models; run `director-machine models <url>` there".to_owned(),
+        ),
     }
 }
 
@@ -365,10 +437,65 @@ mod tests {
             json,
             serde_json::json!({ "type": "request", "id": 3, "op": "list_folder", "path": null })
         );
-        let ToMachine::Request(back) = serde_json::from_value(json).unwrap();
+        let Ok(ToMachine::Request(back)) = serde_json::from_value(json) else {
+            panic!("a request");
+        };
         assert!(back.id == 3 && matches!(back.op, Op::ListFolder { path: None }));
         let unknown = serde_json::json!({ "type": "format", "id": 2 });
         assert!(serde_json::from_value::<ToMachine>(unknown).is_err());
+        let complete = ToMachine::Request(Request {
+            id: 4,
+            op: Op::Model {
+                call: ModelCall::Complete {
+                    body: r#"{"model":"m"}"#.to_owned(),
+                },
+            },
+        });
+        for written in [
+            complete,
+            ToMachine::Request(Request {
+                id: 5,
+                op: Op::Model {
+                    call: ModelCall::List,
+                },
+            }),
+            ToMachine::Abort { id: 4 },
+        ] {
+            let json = serde_json::to_string(&written).unwrap();
+            let back: ToMachine = serde_json::from_str(&json).unwrap();
+            assert_eq!(serde_json::to_string(&back).unwrap(), json);
+        }
+        for sent in [
+            FromMachine::Hello {
+                models: Some(Offered {
+                    window: Some(32_768),
+                }),
+            },
+            FromMachine::Hello { models: None },
+            FromMachine::Head {
+                id: 4,
+                status: 429,
+                event_stream: false,
+                retry_after_secs: Some(7),
+            },
+            FromMachine::End {
+                id: 4,
+                error: Some("reset".to_owned()),
+            },
+        ] {
+            let json = serde_json::to_string(&sent).unwrap();
+            let back: FromMachine = serde_json::from_str(&json).unwrap();
+            assert_eq!(serde_json::to_string(&back).unwrap(), json);
+        }
+        // A model call's body: its id, then its bytes; too short to hold an id, it is refused.
+        let frame = body_frame(0x0102_0304_0506_0708, b"data: {}\n\n");
+        assert_eq!(&frame[..8], &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(
+            read_body_frame(&frame),
+            Some((0x0102_0304_0506_0708, &b"data: {}\n\n"[..]))
+        );
+        assert_eq!(read_body_frame(&body_frame(9, b"")), Some((9, &b""[..])));
+        assert_eq!(read_body_frame(&[0; 7]), None);
 
         let reply = Reply {
             id: 7,
@@ -380,7 +507,9 @@ mod tests {
                                 "value": { "output": "hi", "is_error": false } })
         );
         let json = serde_json::to_string(&FromMachine::Reply(reply)).unwrap();
-        let FromMachine::Reply(reply) = serde_json::from_str(&json).unwrap();
+        let Ok(FromMachine::Reply(reply)) = serde_json::from_str(&json) else {
+            panic!("a reply");
+        };
         assert_eq!(reply.id, 7);
         assert!(matches!(&reply.answer, Answer::Ran(outcome) if outcome.output == "hi"));
         let listing = FolderListing {

@@ -31,7 +31,7 @@ product goes.
 | Path                     | What it is                                                                   |
 | ------------------------ | ---------------------------------------------------------------------------- |
 | `crates/directord`       | The daemon (Rust, axum, SQLite). Owns all state; serves the API and web UI. |
-| `crates/director-machine`| What touches a computer's disk (file tools, folder checks), and the `director-machine` program that serves it to a daemon elsewhere. |
+| `crates/director-machine`| What touches a computer's disk (file tools, folder checks), the model calls a machine forwards to its model server, and the `director-machine` program that serves both to a daemon elsewhere. |
 | `apps/web`               | The UI (React Router 8 in SPA mode, React 19, TypeScript).                   |
 | `apps/web/app/bindings`  | TypeScript types generated from the daemon's Rust API types. Don't edit.     |
 | `apps/desktop/src-tauri` | The desktop app (Tauri 2): a native window around the same UI.               |
@@ -246,6 +246,27 @@ Then, on that computer:
 A chat picks its machine at the top of the folder menu. The server must be `https://`, or plain
 `http://` to the same computer. Removing the machine (Settings → Machines) stops its token at
 once, and its chats lose their folders; the program then exits saying so.
+
+### Models on a machine
+
+A machine can also offer a model server it reaches to your chats: Ollama, llama.cpp's server,
+vLLM, LM Studio, or any other OpenAI-compatible server, on that computer or another one on its
+network. The server with Director needs no GPU and no route to it: calls go over the machine's
+link, and replies stream back as they're written.
+
+```bash
+director-machine models http://127.0.0.1:11434/v1 --window 32768
+```
+
+- **The address** is the API's root (Ollama's ends in `/v1`). It can't hold a user name or
+  password; plain `http` to another computer works, with a warning, since conversations then
+  cross the network unencrypted unless the network itself is encrypted (a VPN such as Tailscale).
+- **`--window`** is the context window the server runs the model with, in tokens. Director uses
+  it to compact the conversation in time; without it, 128k is assumed.
+- **What Director can ask of it:** its model list and chat completions, nothing else. The address
+  stays on the machine.
+- `director-machine models off` stops offering it; `status` shows it. A running
+  `director-machine` picks up a change once restarted.
 
 Its config, holding the machine's token, is `machine.json`:
 

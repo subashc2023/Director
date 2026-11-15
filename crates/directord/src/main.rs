@@ -171,15 +171,16 @@ async fn run() -> Result<(), BoxError> {
     )?);
     let model = env_or("DIRECTOR_MODEL", DEFAULT_MODEL)?;
     tracing::info!(%model, "the Director's model");
+    // A server with a public URL never offers its own disk to anyone.
+    let this_computer = public_url.is_none().then(|| Arc::clone(&data_dir));
+    let machines = Arc::new(machines::Machines::new(db.clone(), this_computer));
     let inference = Arc::new(inference::Inference::new(
         Arc::clone(&keys),
         pricing::PriceBook::new(Arc::clone(&openrouter)),
         model,
+        Arc::clone(&machines),
         |provider| bases[provider.id].clone(),
     ));
-    // A server with a public URL never offers its own disk to anyone.
-    let this_computer = public_url.is_none().then(|| Arc::clone(&data_dir));
-    let machines = Arc::new(machines::Machines::new(db.clone(), this_computer));
     let max_turns = max_turns(&env_or("DIRECTOR_MAX_TURNS", "")?)?;
     tracing::info!(max_turns, "chat turns that run at once, across all teams");
     let chat = Arc::new(chat::Chat::new(
@@ -276,6 +277,8 @@ fn base_url(
     read: impl FnOnce(&str) -> Result<String, BoxError>,
 ) -> Result<Option<Url>, BoxError> {
     let (raw, source) = match provider.base {
+        // Its calls go to each session's machine.
+        providers::Base::Machine => return Ok(None),
         providers::Base::Fixed(url) => (url.to_owned(), provider.id),
         providers::Base::Variable(var) => {
             let raw = read(var)?;

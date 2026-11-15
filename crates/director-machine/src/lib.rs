@@ -3,16 +3,17 @@
 //! folders (`fs_scope`), and the checks and listing for choosing those folders (`folders`), all
 //! reached through one function, `protocol::serve`.
 //!
-//! `context` reads a chat's instruction files and skills for its system prompt.
+//! `context` reads a chat's instruction files and skills for its system prompt, and `models`
+//! forwards a server's model calls to the model server a machine offers.
 //!
 //! The server, `directord`, calls `serve` in process for its own disk. The `director-machine`
-//! program will call it for requests from a server elsewhere (plans/organizations-and-machines.md),
-//! so both run the same code.
+//! program calls it for requests from a server elsewhere, so both run the same code.
 
 pub mod context;
 pub mod file_tools;
 pub mod folders;
 mod fs_scope;
+pub mod models;
 pub mod protocol;
 pub mod shell;
 

@@ -1,34 +1,41 @@
-//! director-machine: lets a Director server work in this computer's folders. It joins the
-//! server once with a code from the web app's Machines page, then keeps a link open to the server
-//! (a WebSocket) that requests come over (list a folder, check a chat's folders, run a file tool)
-//! and answers each with `protocol::serve`, held to the folders shared here. It makes every
-//! connection itself, so the computer needs no open port.
+//! director-machine: lets a Director server work in this computer's folders, and use a model
+//! server it reaches. It joins the server once with a code from the web app's Machines page, then
+//! keeps a link open to the server (a WebSocket) that requests come over (list a folder, check a
+//! chat's folders, run a file tool) and answers each with `protocol::serve`, held to the folders
+//! shared here. A model call goes to the model server it offers (`models`), its reply streamed
+//! back as it arrives. It makes every connection itself, so the computer needs no open port.
 //!
 //!     director-machine join <server> <code> [--name <name>]
 //!     director-machine share <folder>
 //!     director-machine unshare <folder>
+//!     director-machine models <url> [--window <tokens>]
+//!     director-machine models off
 //!     director-machine status
 //!     director-machine run
 //!
-//! Its config (the server, the machine's token and the shared folders) is `machine.json` in
-//! `%APPDATA%\Director` on Windows and `$XDG_CONFIG_HOME/director` or `~/.config/director`
-//! elsewhere, or the file `DIRECTOR_MACHINE_CONFIG` names. Nothing in that folder is ever served.
+//! Its config (the server, the machine's token, the shared folders and the model server) is
+//! `machine.json` in `%APPDATA%\Director` on Windows and `$XDG_CONFIG_HOME/director` or
+//! `~/.config/director` elsewhere, or the file `DIRECTOR_MACHINE_CONFIG` names. Nothing in that
+//! folder is ever served.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use director_machine::folders::{self, Roots};
+use director_machine::models::{self, ModelServer};
 use director_machine::protocol::{
-    self, Answer, FromMachine, Join, Joined, Op, Reply, Shared, ToMachine,
+    self, Answer, FromMachine, Join, Joined, ModelCall, Offered, Op, Reply, Request, Sent, Shared,
+    ToMachine,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
-use tokio::task::JoinSet;
+use tokio::task::{AbortHandle, JoinSet};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode, header};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
@@ -52,10 +59,15 @@ const OUTGOING: usize = 64;
 /// The link: a WebSocket over TLS, or over plain TCP to this computer.
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+/// The largest `--window` taken, in tokens: past any model's, so only a slip is refused.
+const MAX_WINDOW: u32 = 10_000_000;
+
 const USAGE: &str = "usage:
   director-machine join <server> <code> [--name <name>]
   director-machine share <folder>
   director-machine unshare <folder>
+  director-machine models <url> [--window <tokens>]
+  director-machine models off
   director-machine status
   director-machine run";
 
@@ -68,6 +80,19 @@ struct Config {
     token: String,
     /// Shared folders, each as the OS resolved it when it was shared.
     roots: Vec<PathBuf>,
+    /// The model server offered to the owner's chats; absent from a config written before there
+    /// was one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    models: Option<ModelsConfig>,
+}
+
+/// `director-machine models`.
+#[derive(Serialize, Deserialize)]
+struct ModelsConfig {
+    /// Its API root, as `models::check_root` stored it.
+    url: String,
+    /// Its context window in tokens, when the owner said (`--window`).
+    window: Option<u32>,
 }
 
 fn main() -> ExitCode {
@@ -77,6 +102,9 @@ fn main() -> ExitCode {
         ["join", server, code, "--name", name] => join(server, code, Some(name)),
         ["share", folder] => share(folder),
         ["unshare", folder] => unshare(folder),
+        ["models", "off"] => models_off(),
+        ["models", url] => models(url, None),
+        ["models", url, "--window", tokens] => models(url, Some(tokens)),
         ["status"] => status(),
         ["run"] => run(),
         _ => Err(USAGE.to_owned()),
@@ -240,6 +268,7 @@ fn join(server: &str, code: &str, name: Option<&str>) -> Result<(), String> {
         machine_id: joined.machine_id,
         token: joined.token,
         roots: vec![home.clone()],
+        models: None,
     };
     save(&path, &config)?;
     println!(
@@ -284,6 +313,53 @@ fn unshare(folder: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// `models <url> [--window <tokens>]`: offers the model server at `url` to the owner's chats.
+fn models(url: &str, window: Option<&str>) -> Result<(), String> {
+    let path = config_path()?;
+    let mut config = load(&path)?;
+    let (url, warning) = models::check_root(url)?;
+    let window = window.map(parse_window).transpose()?;
+    if let Some(warning) = warning {
+        eprintln!("director-machine: warning: {warning}");
+    }
+    config.models = Some(ModelsConfig {
+        url: url.clone(),
+        window,
+    });
+    save(&path, &config)?;
+    let stated = window.map_or_else(String::new, |tokens| {
+        format!(", with {tokens} tokens of context")
+    });
+    println!(
+        "Offering {url}{stated} to your chats; a running director-machine offers it once restarted."
+    );
+    Ok(())
+}
+
+/// `--window`'s tokens: a whole number from 1 to `MAX_WINDOW`.
+fn parse_window(raw: &str) -> Result<u32, String> {
+    match raw.parse::<u32>() {
+        Ok(tokens) if (1..=MAX_WINDOW).contains(&tokens) => Ok(tokens),
+        _ => Err(format!(
+            "--window takes a number of tokens from 1 to {MAX_WINDOW}, not {raw:?}"
+        )),
+    }
+}
+
+fn models_off() -> Result<(), String> {
+    let path = config_path()?;
+    let mut config = load(&path)?;
+    if config.models.take().is_none() {
+        println!("No model server is offered.");
+        return Ok(());
+    }
+    save(&path, &config)?;
+    println!(
+        "Offering no model server; a running director-machine stops offering it once restarted."
+    );
+    Ok(())
+}
+
 fn status() -> Result<(), String> {
     let path = config_path()?;
     let config = load(&path)?;
@@ -296,6 +372,16 @@ fn status() -> Result<(), String> {
     for root in &config.roots {
         println!("Shares:  {}", root.display());
     }
+    match &config.models {
+        Some(ModelsConfig { url, window }) => {
+            let stated = window.map_or_else(
+                || "context window not stated (--window)".to_owned(),
+                |tokens| format!("{tokens} tokens of context"),
+            );
+            println!("Models:  {url} ({stated})");
+        }
+        None => println!("Offers no models: director-machine models <url>"),
+    }
     Ok(())
 }
 
@@ -306,11 +392,28 @@ fn run() -> Result<(), String> {
     let config = load(&path)?;
     // Checked again: the file may have been edited since `join`, and the token goes there.
     let link = link_url(&server_origin(&config.server)?);
+    let offer = match &config.models {
+        Some(ModelsConfig { url, window }) => {
+            // Checked again too: `status` prints it, and it is where conversations go.
+            let (url, _) = models::check_root(url)?;
+            Some(Offer {
+                server: Arc::new(ModelServer::new(url)),
+                offered: Offered { window: *window },
+            })
+        }
+        None => None,
+    };
     let dir = path.parent().ok_or("the config file has no folder")?;
     let data_dir =
         dunce::canonicalize(dir).map_err(|err| format!("resolving {}: {err}", dir.display()))?;
     let shared = Arc::new(Shared::new(data_dir, Roots::Under(config.roots.clone())));
-    runtime()?.block_on(serve_server(config, &link, shared))
+    runtime()?.block_on(serve_server(config, &link, shared, offer))
+}
+
+/// The model server this machine offers, and what the server is told of it.
+struct Offer {
+    server: Arc<ModelServer>,
+    offered: Offered,
 }
 
 /// The link's address: the server's origin, with `ws` for `http` and `wss` for `https`.
@@ -330,7 +433,12 @@ enum LinkError {
     Retry(String),
 }
 
-async fn serve_server(config: Config, link: &str, shared: Arc<Shared>) -> Result<(), String> {
+async fn serve_server(
+    config: Config,
+    link: &str,
+    shared: Arc<Shared>,
+    offer: Option<Offer>,
+) -> Result<(), String> {
     let shares: Vec<String> = config
         .roots
         .iter()
@@ -342,6 +450,12 @@ async fn serve_server(config: Config, link: &str, shared: Arc<Shared>) -> Result
         config.server,
         config.machine_id
     );
+    if let Some(models) = &config.models {
+        eprintln!(
+            "director-machine: offering the model server at {}",
+            models.url
+        );
+    }
     let mut answering = JoinSet::new();
     let mut backoff = Duration::from_secs(1);
     let mut reachable = true;
@@ -355,7 +469,7 @@ async fn serve_server(config: Config, link: &str, shared: Arc<Shared>) -> Result
                 eprintln!("director-machine: linked to {}", config.server);
                 reachable = true;
                 let opened_at = Instant::now();
-                match serve_link(socket, &shared, &mut answering).await {
+                match serve_link(socket, &shared, offer.as_ref(), &mut answering).await {
                     Ended::Stopped => break Ok(()),
                     Ended::Lost(why) => {
                         eprintln!("director-machine: the link dropped ({why}); opening it again");
@@ -439,16 +553,29 @@ async fn open_link(url: &str, token: &str) -> Result<Socket, LinkError> {
     }
 }
 
-/// Serves an open link until it drops or Ctrl+C. Each request is answered on its own task, and
-/// answers are written as they are ready by a writer of their own, so reading never waits on
-/// writing. On Ctrl+C it reads no more, stops the shells running (they finish as "stopped"), and
-/// closes the link once every answer is written.
-async fn serve_link(socket: Socket, shared: &Arc<Shared>, answering: &mut JoinSet<()>) -> Ended {
+/// Serves an open link until it drops or Ctrl+C. It says first what this machine offers
+/// (`Hello`). Each request is answered on its own task, and what they send is written as it is
+/// ready by a writer of their own, so reading never waits on writing. A model call goes to the
+/// model server offered, if there is one, until `Abort` ends it. On Ctrl+C it reads no more, ends
+/// the model calls, stops the shells running (they finish as "stopped"), and closes the link
+/// once every answer is written.
+async fn serve_link(
+    socket: Socket,
+    shared: &Arc<Shared>,
+    offer: Option<&Offer>,
+    answering: &mut JoinSet<()>,
+) -> Ended {
     let (mut sink, mut stream) = socket.split();
-    let (out, mut outgoing) = mpsc::channel::<Message>(OUTGOING);
+    let (out, mut outgoing) = mpsc::channel::<Sent>(OUTGOING);
     // Ends when every sender is gone: `out`, and each answering task's copy.
     let write = async move {
-        while let Some(message) = outgoing.recv().await {
+        while let Some(sent) = outgoing.recv().await {
+            let message = match sent {
+                Sent::Message(message) => Message::text(
+                    serde_json::to_string(&message).expect("a message always serializes"),
+                ),
+                Sent::Body { id, bytes } => Message::binary(protocol::body_frame(id, &bytes)),
+            };
             if let Err(err) = sink.send(message).await {
                 return Ended::Lost(format!("writing to it failed: {err}"));
             }
@@ -458,14 +585,25 @@ async fn serve_link(socket: Socket, shared: &Arc<Shared>, answering: &mut JoinSe
         Ended::Stopped
     };
     tokio::pin!(write);
+    let hello = FromMachine::Hello {
+        models: offer.map(|offer| offer.offered),
+    };
+    // The writer has room: nothing else is queued yet.
+    let _ = out.send(Sent::Message(hello)).await;
+    // The model calls running, by request id, for `Abort`.
+    let mut calls: HashMap<u64, AbortHandle> = HashMap::new();
     // `None` on Ctrl+C; otherwise why the link dropped.
     let read = async {
         loop {
             while let Some(done) = answering.try_join_next() {
-                if let Err(err) = done {
+                // A model call ended by `Abort` is cancelled, not failed.
+                if let Err(err) = done
+                    && !err.is_cancelled()
+                {
                     eprintln!("director-machine: answering a request failed: {err}");
                 }
             }
+            calls.retain(|_, call| !call.is_finished());
             let next = tokio::select! {
                 next = tokio::time::timeout(SILENT_FOR, stream.next()) => next,
                 _ = tokio::signal::ctrl_c() => return None,
@@ -483,25 +621,58 @@ async fn serve_link(socket: Socket, shared: &Arc<Shared>, answering: &mut JoinSe
                     ));
                 }
             };
-            match message {
-                Message::Text(text) => {
-                    let (out, shared) = (out.clone(), Arc::clone(shared));
-                    answering.spawn(async move {
-                        let Some(reply) = answer(text.as_str(), shared).await else {
-                            return;
-                        };
-                        let json = serde_json::to_string(&FromMachine::Reply(reply))
-                            .expect("a reply always serializes");
-                        // An error means the link dropped: the server reports the request as
-                        // possibly run.
-                        let _ = out.send(Message::text(json)).await;
-                    });
-                }
+            let text = match message {
+                Message::Text(text) => text,
                 Message::Binary(_) => {
                     eprintln!("director-machine: skipped a binary message from the server");
+                    continue;
                 }
                 // Pings are answered by the WebSocket library; any message shows the link is up.
-                Message::Ping(_) | Message::Pong(_) | Message::Frame(_) | Message::Close(_) => {}
+                Message::Ping(_) | Message::Pong(_) | Message::Frame(_) | Message::Close(_) => {
+                    continue;
+                }
+            };
+            let out = out.clone();
+            match read_message(text.as_str()) {
+                Read::Request(Request {
+                    id,
+                    op: Op::Model { call },
+                }) if offer.is_some() => {
+                    let server = Arc::clone(&offer.expect("checked above").server);
+                    let what = describe_call(&call);
+                    let call = answering.spawn(async move {
+                        let started = Instant::now();
+                        server.forward(id, call, &out).await;
+                        eprintln!(
+                            "director-machine: {what} ({} ms)",
+                            started.elapsed().as_millis()
+                        );
+                    });
+                    calls.insert(id, call);
+                }
+                Read::Request(request) => {
+                    let shared = Arc::clone(shared);
+                    answering.spawn(async move {
+                        let Some(reply) = answer(request, shared).await else {
+                            return;
+                        };
+                        // An error means the link dropped: the server reports the request as
+                        // possibly run.
+                        let _ = out.send(Sent::Message(FromMachine::Reply(reply))).await;
+                    });
+                }
+                Read::Abort(id) => {
+                    if let Some(call) = calls.remove(&id) {
+                        call.abort();
+                        eprintln!("director-machine: ended a model call the server gave up on");
+                    }
+                }
+                Read::Refused(reply) => {
+                    answering.spawn(async move {
+                        let _ = out.send(Sent::Message(FromMachine::Reply(reply))).await;
+                    });
+                }
+                Read::Skipped => {}
             }
         }
     };
@@ -511,6 +682,9 @@ async fn serve_link(socket: Socket, shared: &Arc<Shared>, answering: &mut JoinSe
     };
     if let Some(why) = lost {
         return Ended::Lost(why);
+    }
+    for call in calls.values() {
+        call.abort();
     }
     shared.shells.cancel_all();
     drop(out);
@@ -528,45 +702,31 @@ fn jittered(wait: Duration) -> Duration {
     wait / 2 + wait / 2 * half / 255
 }
 
-/// Serves one message from the server and returns the answer to send back, if any. A request
-/// this build can't read is answered `Refused`; a request whose serving panicked gets no answer,
-/// so the server reports that it may have run. Any other message this build can't read is
-/// logged and skipped.
-async fn answer(text: &str, shared: Arc<Shared>) -> Option<Reply> {
+/// A message from the server, read.
+enum Read {
+    Request(Request),
+    Abort(u64),
+    /// A request this build can't read: the answer that says so.
+    Refused(Reply),
+    /// Anything else this build can't read, logged.
+    Skipped,
+}
+
+fn read_message(text: &str) -> Read {
     let raw: Value = match serde_json::from_str(text) {
         Ok(raw) => raw,
         Err(err) => {
             eprintln!("director-machine: skipped a message from the server that isn't JSON: {err}");
-            return None;
+            return Read::Skipped;
         }
     };
     let id = raw.get("id").and_then(Value::as_u64);
     let is_request = raw.get("type").and_then(Value::as_str) == Some("request");
     match serde_json::from_value::<ToMachine>(raw) {
-        Ok(ToMachine::Request(request)) => {
-            let what = describe(&request.op);
-            let started = Instant::now();
-            let served =
-                tokio::task::spawn_blocking(move || protocol::serve(request.op, &shared)).await;
-            match served {
-                Ok(answer) => {
-                    eprintln!(
-                        "director-machine: {what} ({} ms)",
-                        started.elapsed().as_millis()
-                    );
-                    Some(Reply {
-                        id: request.id,
-                        answer,
-                    })
-                }
-                Err(err) => {
-                    eprintln!("director-machine: {what} failed: {err}");
-                    None
-                }
-            }
-        }
+        Ok(ToMachine::Request(request)) => Read::Request(request),
+        Ok(ToMachine::Abort { id }) => Read::Abort(id),
         Err(err) => match id.filter(|_| is_request) {
-            Some(id) => Some(Reply {
+            Some(id) => Read::Refused(Reply {
                 id,
                 answer: Answer::Refused(format!(
                     "this machine can't read that request ({err}); update director-machine there"
@@ -574,9 +734,33 @@ async fn answer(text: &str, shared: Arc<Shared>) -> Option<Reply> {
             }),
             None => {
                 eprintln!("director-machine: skipped a message from the server: {err}");
-                None
+                Read::Skipped
             }
         },
+    }
+}
+
+/// Serves `request` on this disk and returns its answer. One whose serving panicked gets none,
+/// so the server reports that it may have run.
+async fn answer(request: Request, shared: Arc<Shared>) -> Option<Reply> {
+    let what = describe(&request.op);
+    let started = Instant::now();
+    let served = tokio::task::spawn_blocking(move || protocol::serve(request.op, &shared)).await;
+    match served {
+        Ok(answer) => {
+            eprintln!(
+                "director-machine: {what} ({} ms)",
+                started.elapsed().as_millis()
+            );
+            Some(Reply {
+                id: request.id,
+                answer,
+            })
+        }
+        Err(err) => {
+            eprintln!("director-machine: {what} failed: {err}");
+            None
+        }
     }
 }
 
@@ -588,6 +772,14 @@ fn describe(op: &Op) -> String {
         Op::Run { tool, .. } => format!("ran {tool}"),
         Op::Cancel { .. } => "stopped a shell".to_owned(),
         Op::LoadContext { folders } => format!("read context in {} folder(s)", folders.len()),
+        Op::Model { call } => describe_call(call),
+    }
+}
+
+fn describe_call(call: &ModelCall) -> String {
+    match call {
+        ModelCall::List => "listed the models".to_owned(),
+        ModelCall::Complete { .. } => "made a model call".to_owned(),
     }
 }
 
@@ -684,14 +876,30 @@ mod tests {
             machine_id: 3,
             token: "ab".repeat(32),
             roots: vec![dir.path().to_path_buf()],
+            models: Some(ModelsConfig {
+                url: "http://127.0.0.1:11434/v1".to_owned(),
+                window: Some(32_768),
+            }),
         };
         save(&path, &config).unwrap();
         let back = load(&path).unwrap();
+        let models = back.models.unwrap();
         assert_eq!(
             (back.server, back.machine_id, back.token, back.roots),
             (config.server, 3, config.token, config.roots)
         );
+        assert_eq!(
+            (models.url.as_str(), models.window),
+            ("http://127.0.0.1:11434/v1", Some(32_768))
+        );
         assert!(!path.with_extension("json.tmp").exists());
+        // A config written before there were model servers reads as offering none.
+        std::fs::write(
+            &path,
+            r#"{"server":"http://127.0.0.1:7777","machine_id":3,"token":"t","roots":[]}"#,
+        )
+        .unwrap();
+        assert!(load(&path).unwrap().models.is_none());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -703,6 +911,15 @@ mod tests {
         assert!(err.contains("is malformed"), "{err}");
         let err = load(&dir.path().join("none.json")).err().unwrap();
         assert!(err.contains("hasn't joined a server"), "{err}");
+    }
+
+    #[test]
+    fn a_window_is_a_whole_number_of_tokens_up_to_the_limit() {
+        assert_eq!(parse_window("32768"), Ok(32_768));
+        assert_eq!(parse_window("10000000"), Ok(MAX_WINDOW));
+        for bad in ["0", "10000001", "-1", "32k", "", " 8192"] {
+            assert!(parse_window(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

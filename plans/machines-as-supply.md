@@ -474,3 +474,15 @@ subscriptions later.
    - New crates (lockfile): tokio-tungstenite and tungstenite 0.29.0, sha1, data-encoding,
      base64 0.22.1, rand 0.9.5 with rand_core, rand_chacha and ppv-lite86, zerocopy and its
      derive. Ten, as estimated, plus zerocopy-derive.
+3. **Done.** The program offers a model server; the relay streams model calls.
+   - **Moved here from step 4:** `GET /api/machines/:id/models`, the provider `machine` in the
+     registry, and `Inference` holding the `Machines` handle. The relay's streaming had no caller
+     otherwise, and the build refuses dead code; no allow was added. A session still can't pick
+     provider `machine` (`base_for` answers `NoMachine`) until step 4.
+   - An `End` with no `Head` is a call that failed before any response (the model server
+     couldn't be reached); a body channel that closes without `End` is a broken one, never
+     read as complete.
+   - Each response holds at most 16 unread pieces (`BODY_PIECES`); past that, reading the link
+     waits, which slows the model server's connection rather than buffering the reply.
+   - The machine checks only that a completion's body is a JSON object, and follows no
+     redirect.
