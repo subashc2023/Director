@@ -124,6 +124,22 @@ async fn run() -> Result<(), BoxError> {
     let db_path = data_dir.join("director.db");
     let db =
         db::Db::open(&db_path).map_err(|err| format!("opening {}: {err}", db_path.display()))?;
+    // Before anything is served, so a chat the last run died in says so without a message sent.
+    let repaired = db
+        .call(|conn| {
+            let tx = conn.transaction()?;
+            let repaired = chat_store::repair_interrupted(&tx)?;
+            tx.commit()?;
+            Ok(repaired)
+        })
+        .await
+        .map_err(|err| format!("repairing the chat turns the last run left unfinished: {err}"))?;
+    if repaired > 0 {
+        tracing::warn!(
+            sessions = repaired,
+            "repaired the chat turns the last run left unfinished"
+        );
+    }
 
     let master_key_path = data_dir.join("secret.key");
     let master = keys::MasterKey::load_or_create(&master_key_path)?;

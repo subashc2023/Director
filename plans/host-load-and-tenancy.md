@@ -372,7 +372,15 @@ Each leaves `cargo test --workspace`, fmt, clippy and `pnpm check` green, and ca
   taken back only through its own session). Nine mutants caught. Not covered by a test: a run
   anyway turn's marker (same line as the others), and a message sent in the instant between a
   turn's "nothing queued, end" and its task finishing, which is refused as busy as before.
-- [ ] 8. Startup repair
+- [x] 8. Startup repair. `chat_store::repair_interrupted`, run in `main` before anything is
+  served: each session still marked gets `repair`, then none is marked. One marked and waiting
+  for a decision keeps its question (its turn set it just before it died), instead of having it
+  answered "not approved". A test of which sessions are repaired, and the compaction-by-hand test
+  now checks that a turn ending without "nothing queued, end" stores its end. Four mutants caught
+  by the tests, and a fifth (main doesn't call it) by the crash check (`e2e-crash.ps1`, QA daemon
+  on 7787, fake Ollama streaming): killed mid-reply with a message queued, the restarted daemon
+  logged "repaired ... sessions=1", the chat showed the notice before any message was sent and
+  still had the queued message, and the next message sent the model "first, second, third".
 - [ ] 9. Migration 26: reset links
 - [ ] 10. Account deletion
 - [ ] 11. Data export

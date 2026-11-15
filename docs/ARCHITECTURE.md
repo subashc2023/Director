@@ -150,8 +150,10 @@ features:
     The queue is a table (`chat_queue`), so it outlives a restart, and the session's `turn` says
     what kind of turn runs, set in the transaction that starts it. Queuing, and a turn's "store
     what's queued or end", are each one transaction on the one connection, so no message is queued
-    for a turn that won't take it. Only a turn this process runs takes messages: a session still
-    marked as running after a crash starts a turn on its next message.
+    for a turn that won't take it. Only a turn this process runs takes messages. At startup,
+    before serving, every session still marked as running is repaired (the repair below) and
+    unmarked, so a chat a crash or a restart cut off says so without a message sent; one whose
+    turn had just stopped to ask keeps its question.
     The call in flight is held in memory as it streams in. `GET /api/sessions/:id/events` is one
     response of server-sent events while the turn runs: a `state` (the session and its new
     entries) whenever it changes, and a `live` update as the call streams, naming the reply's
@@ -325,8 +327,8 @@ dependency plus a string type in the UI.
 - **Steps.** `POST /api/sessions/:id/messages` starts the turn and returns at once. Each model reply and tool
   result is committed as it happens.
 - **Exactly once.** A tool that writes commits its effect and its result in one transaction, so
-  after a crash a call either finished or never ran. The next turn's repair step marks unfinished
-  calls "not run".
+  after a crash a call either finished or never ran. The repair at the next startup (and before
+  each new turn) marks unfinished calls "not run".
 - **No automatic resume.** That would spend money with nobody watching. A turn stopped to ask
   about a tool call resumes only on the user's allow.
 - **Stop cuts the model call in flight.** It drops the request, which closes the connection, the

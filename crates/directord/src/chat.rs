@@ -5403,6 +5403,16 @@ mod tests {
         h.chat.wait_for_turn(SESSION).await;
         let state = h.chat.state(h.user, SESSION, None).await.unwrap();
         assert!(state.queued.is_empty());
+        // Its end is stored, so the next start doesn't repair a turn that finished.
+        let turn: Option<String> =
+            h.db.call(|conn| {
+                conn.query_row("SELECT turn FROM chat_sessions WHERE id = 1", [], |row| {
+                    row.get(0)
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(turn, None);
     }
 
     /// A new chat's first turn and a turn that runs an allowed call each take the messages sent

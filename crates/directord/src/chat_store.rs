@@ -797,6 +797,28 @@ pub fn end_turn(conn: &Connection, session: i64) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// At startup, before anything is served: repairs (`repair`) every session a turn was running in
+/// when the last process ended, so its transcript says so without a message sent, and marks no
+/// session as running one. A turn that had stopped to ask the user sets its question just before
+/// it ends, so such a session keeps its question. What is queued waits for the next message, as
+/// after any turn. How many were repaired. Call it in a transaction.
+pub fn repair_interrupted(conn: &Connection) -> rusqlite::Result<usize> {
+    let sessions: Vec<i64> = conn
+        .prepare(
+            "SELECT id FROM chat_sessions WHERE turn IS NOT NULL AND awaiting_call_id IS NULL",
+        )?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for &session in &sessions {
+        repair(conn, session)?;
+    }
+    conn.execute(
+        "UPDATE chat_sessions SET turn = NULL WHERE turn IS NOT NULL",
+        [],
+    )?;
+    Ok(sessions.len())
+}
+
 /// Characters an entry adds to a request, as SQL: what a context's size is estimated from
 /// (`context_estimate`, `compaction_source`). A Claude or OpenAI reply counts its text and calls
 /// twice, since its native content repeats them: the estimate errs long, so compaction comes a
@@ -1673,6 +1695,64 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    /// At startup only the sessions a turn was running in are repaired, and then none is marked:
+    /// one whose turn had just stopped to ask keeps its question, and one with no turn running is
+    /// left alone, though its calls have no results either (it waits for a decision).
+    #[tokio::test]
+    async fn repair_interrupted_repairs_the_sessions_left_running_and_no_others() {
+        let db = open().await;
+        let (repaired, kinds_of, turns, awaiting) = db
+            .call(|conn| {
+                for _ in 0..2 {
+                    conn.execute(
+                        "INSERT INTO chat_sessions (title, model) VALUES ('test', 'm')",
+                        [],
+                    )?;
+                }
+                for session in 1..=3 {
+                    insert_user(conn, session, "go", None)?;
+                    let calls = reply(None, vec![call("a")]);
+                    insert_assistant(conn, session, None, "openrouter", &calls)?;
+                }
+                // 1: cut off while its call ran; 2: waits for a decision, no turn running; 3: its
+                // turn set the question and died before it ended.
+                begin_turn(conn, 1, TurnKind::Messages)?;
+                begin_turn(conn, 3, TurnKind::Messages)?;
+                conn.execute(
+                    "UPDATE chat_sessions SET awaiting_call_id = 'a' WHERE id IN (2, 3)",
+                    [],
+                )?;
+                let repaired = repair_interrupted(conn)?;
+                let kinds_of = (1..=3)
+                    .map(|session| Ok(kinds(&entries(conn, session, None)?)))
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let column = |name: &str| {
+                    conn.prepare(&format!("SELECT {name} FROM chat_sessions ORDER BY id"))?
+                        .query_map([], |row| row.get(0))?
+                        .collect::<rusqlite::Result<Vec<Option<String>>>>()
+                };
+                Ok((
+                    repaired,
+                    kinds_of,
+                    column("turn")?,
+                    column("awaiting_call_id")?,
+                ))
+            })
+            .await
+            .unwrap();
+        assert_eq!(repaired, 1);
+        assert_eq!(
+            kinds_of,
+            [
+                vec!["user", "assistant", "tool_result", "notice"],
+                vec!["user", "assistant"],
+                vec!["user", "assistant"],
+            ]
+        );
+        assert_eq!(turns, [None, None, None]);
+        assert_eq!(awaiting, [None, Some("a".to_owned()), Some("a".to_owned())]);
     }
 
     /// Each tool result as (call id, output, is_error), in order.
