@@ -1,7 +1,7 @@
 # The road to v1: review, hosting, harness, agents
 
-Status: **approved 2026-11-14.** Phase A is built (`plans/harness-core.md`); phase B is being
-built (`plans/host-load-and-tenancy.md`).
+Status: **approved 2026-11-14.** Phases A and B are built (`plans/harness-core.md`,
+`plans/host-load-and-tenancy.md`); phase C is planned (`plans/machines-as-supply.md`).
 
 ## Goal
 
