@@ -2707,16 +2707,14 @@ enum CallStep {
 /// that its policy allows is reviewed before it stops: the sentinel may deny it instead, and Run
 /// anyway's allowance runs it. Otherwise the tool runs. An approved call skips only the deny,
 /// review and ask checks; its result keeps the review that left it to the user.
-/// A database tool's effects and its result row commit in one transaction: after a crash such a
-/// call either has its result or never ran. `get_budget` and the read-only file tools change
-/// nothing, so they run first and their result is stored after. A file tool that writes can't
-/// share a transaction with the disk, so the session marks it running before asking the machine
-/// (`running_call_id`) and clears the mark with its result, or when the machine asks for
-/// approval: a crash in between leaves "outcome unknown" (`chat_store::repair`). `shell` counts
-/// as writing, and is the one call `stop` cuts: the machine kills it (`Op::Cancel`) and answers
-/// that it was stopped. A tool that runs is timed around its run alone (a machine's tool: the
-/// machine's answer): not the wait for approval, for the database connection, or for storing the
-/// result.
+/// `get_budget`, `calculate` and the read-only file tools change nothing, so they run first and
+/// their result is stored after. A file tool that writes can't share a transaction with the disk,
+/// so the session marks it running before asking the machine (`running_call_id`) and clears the
+/// mark with its result, or when the machine asks for approval: a crash in between leaves
+/// "outcome unknown" (`chat_store::repair`). `shell` counts as writing, and is the one call `stop`
+/// cuts: the machine kills it (`Op::Cancel`) and answers that it was stopped. A tool that runs is
+/// timed around its run alone (a machine's tool: the machine's answer): not the wait for
+/// approval, for the database connection, or for storing the result.
 async fn run_tool(
     db: &Db,
     env: &ToolEnv,
@@ -2784,23 +2782,6 @@ async fn run_tool(
             let outcome = tools::calculate(&expression);
             let ran_for = started.elapsed();
             store_result(db, session, call, outcome, Some(ran_for)).await?;
-            return Ok(CallStep::Answered);
-        }
-        Tool::Db(tool) => {
-            let Some(team) = settings.team else {
-                skip(db, session, call, &format!("not run: {NOT_IN_TEAM}")).await?;
-                return Ok(CallStep::Answered);
-            };
-            let call = call.clone();
-            db.call(move |conn| {
-                let tx = conn.transaction()?;
-                let started = Instant::now();
-                let outcome = tool.run(&tx, team)?;
-                let ran_for = started.elapsed();
-                chat_store::insert_tool_result(&tx, session, &call, &outcome, Some(ran_for))?;
-                tx.commit()
-            })
-            .await?;
             return Ok(CallStep::Answered);
         }
     };
@@ -3261,11 +3242,14 @@ mod tests {
     use crate::keys::Keys;
     use crate::openrouter::INFERENCE_KEY_VAR;
     use crate::pricing::PriceBook;
-    use crate::projects;
     use crate::sessions::tests::{insert_user, owner};
 
     /// The id of the session `harness` creates for its user.
     const SESSION: i64 = 1;
+
+    /// The arguments of a `calculate` call that answers "1": a tool any chat may call, which needs
+    /// no folder and changes nothing.
+    const ONE: &str = r#"{"expression":"1"}"#;
 
     struct Harness {
         chat: Arc<Chat>,
@@ -3477,18 +3461,6 @@ mod tests {
                     .map(|t| t["function"]["name"].as_str().unwrap().to_owned())
                     .collect()
             })
-        }
-
-        /// The names of the projects in the user's team.
-        async fn project_names(&self) -> Vec<String> {
-            let team = team_of(&self.db, self.user);
-            self.db
-                .call(move |conn| projects::of_team(conn, team))
-                .await
-                .unwrap()
-                .into_iter()
-                .map(|p| p.name)
-                .collect()
         }
     }
 
@@ -3741,23 +3713,20 @@ mod tests {
         assert!(prompt.starts_with(context::BASE_PROMPT), "{prompt}");
         assert!(prompt.contains("\n- Folders: none; "), "{prompt}");
         assert_eq!(messages[1], json!({ "role": "user", "content": "hi" }));
-        assert_eq!(
-            h.request_tools(0).unwrap(),
-            ["list_projects", "create_project", "get_budget", "calculate"]
-        );
+        assert_eq!(h.request_tools(0).unwrap(), ["get_budget", "calculate"]);
     }
 
     #[tokio::test]
-    async fn create_project_call_runs_stores_its_result_and_the_model_answers() {
+    async fn a_tool_call_runs_stores_its_result_and_the_model_answers() {
         let h = harness(vec![
             calls_reply(&[
-                ("c1", "create_project", r#"{"name":"E2E check"}"#),
-                ("c2", "list_projects", "{}"),
+                ("c1", "calculate", r#"{"expression":"2 + 3"}"#),
+                ("c2", "calculate", r#"{"expression":"2 * 3"}"#),
             ]),
-            text_reply("Created it."),
+            text_reply("5 and 6."),
         ])
         .await;
-        let entries = h.say("make a project").await;
+        let entries = h.say("work it out").await;
 
         assert_eq!(
             kinds(&entries),
@@ -3770,7 +3739,6 @@ mod tests {
             ]
         );
         assert_valid(&entries);
-        assert_eq!(h.project_names().await, ["E2E check"]);
         let ChatEntry::ToolResult {
             tool_call_id,
             tool_name,
@@ -3782,15 +3750,23 @@ mod tests {
             panic!()
         };
         assert_eq!(
-            (tool_call_id.as_str(), tool_name.as_str(), *is_error),
-            ("c1", "create_project", false)
+            (
+                tool_call_id.as_str(),
+                tool_name.as_str(),
+                output.as_str(),
+                *is_error
+            ),
+            ("c1", "calculate", "5", false)
         );
-        assert!(output.contains("E2E check"));
-        // Calls run in order, so the listing sees the project the first call created.
-        let ChatEntry::ToolResult { output, .. } = &entries[3] else {
+        let ChatEntry::ToolResult {
+            tool_call_id,
+            output,
+            ..
+        } = &entries[3]
+        else {
             panic!()
         };
-        assert!(output.contains("E2E check"));
+        assert_eq!((tool_call_id.as_str(), output.as_str()), ("c2", "6"));
 
         // The second request carries the first reply (tool calls and reasoning, passed back
         // unchanged) and both results.
@@ -3801,45 +3777,6 @@ mod tests {
         assert_eq!(second[3]["role"], "tool");
         assert_eq!(second[3]["tool_call_id"], "c1");
         assert_eq!(second[4]["tool_call_id"], "c2");
-    }
-
-    #[tokio::test]
-    async fn the_directors_project_tools_work_in_the_chats_team_alone() {
-        let h = harness(vec![
-            calls_reply(&[
-                ("c1", "create_project", r#"{"name":"Mine"}"#),
-                ("c2", "list_projects", "{}"),
-            ]),
-            text_reply("Done."),
-        ])
-        .await;
-        let theirs =
-            h.db.call(|conn| {
-                let bob = insert_user(conn, "bob@example.com");
-                let team = owner(conn, bob).team;
-                projects::insert(conn, team, "Theirs")?;
-                Ok(team)
-            })
-            .await
-            .unwrap();
-        let entries = h.say("make a project").await;
-
-        let ChatEntry::ToolResult { output, .. } = &entries[3] else {
-            panic!("{entries:?}")
-        };
-        assert!(
-            output.contains("Mine") && !output.contains("Theirs"),
-            "{output}"
-        );
-        assert_eq!(h.project_names().await, ["Mine"]);
-        let still: Vec<String> =
-            h.db.call(move |conn| projects::of_team(conn, theirs))
-                .await
-                .unwrap()
-                .into_iter()
-                .map(|p| p.name)
-                .collect();
-        assert_eq!(still, ["Theirs"]);
     }
 
     #[tokio::test]
@@ -3919,9 +3856,9 @@ mod tests {
     async fn bad_arguments_and_unknown_tools_become_error_results_and_the_loop_goes_on() {
         let h = harness(vec![
             calls_reply(&[
-                ("a", "create_project", "{"),
+                ("a", "calculate", "{"),
                 ("b", "frobnicate", "{}"),
-                ("c", "create_project", r#"{"name":"  "}"#),
+                ("c", "calculate", r#"{"expression":1}"#),
             ]),
             text_reply("Sorry, that failed."),
         ])
@@ -3945,7 +3882,6 @@ mod tests {
             };
             assert!(is_error);
         }
-        assert!(h.project_names().await.is_empty());
         assert_eq!(
             h.fake.seen().len(),
             2,
@@ -3957,7 +3893,7 @@ mod tests {
     async fn the_200th_model_call_is_the_last_and_a_notice_says_how_to_go_on() {
         let calls = TURN_LIMITS.model_calls;
         let script = (0..=calls)
-            .map(|i| calls_reply(&[(&format!("c{i}"), "list_projects", "{}")]))
+            .map(|i| calls_reply(&[(&format!("c{i}"), "calculate", ONE)]))
             .collect();
         let h = harness(script).await;
         let entries = h.say("loop forever").await;
@@ -4143,7 +4079,7 @@ mod tests {
     #[tokio::test]
     async fn more_tool_calls_than_the_cap_get_not_run_results() {
         let calls: Vec<(String, &str, &str)> = (0..MAX_TOOL_CALLS_PER_REPLY + 1)
-            .map(|i| (format!("c{i}"), "list_projects", "{}"))
+            .map(|i| (format!("c{i}"), "calculate", ONE))
             .collect();
         let refs: Vec<(&str, &str, &str)> = calls
             .iter()
@@ -4171,12 +4107,9 @@ mod tests {
         let hook_slot = Arc::clone(&slot);
         let h = harness(vec![
             // Stopped as it arrives, and never answered.
-            calls_reply(&[
-                ("a", "create_project", r#"{"name":"never"}"#),
-                ("b", "list_projects", "{}"),
-            ])
-            .on_request(move || hook_slot.get().unwrap().stop_turn(SESSION))
-            .wait_for(Arc::new(Notify::new())),
+            calls_reply(&[("a", "calculate", ONE), ("b", "calculate", ONE)])
+                .on_request(move || hook_slot.get().unwrap().stop_turn(SESSION))
+                .wait_for(Arc::new(Notify::new())),
             text_reply("back again"),
         ])
         .await;
@@ -4203,7 +4136,6 @@ mod tests {
         assert_eq!((text, thinking, cost), (&None, &None, &None));
         assert!(tool_calls.is_empty());
         assert_eq!(notice_text(&entries[2]), STOPPED_UNPRICED);
-        assert!(h.project_names().await.is_empty());
         let spend = h.chat.context(h.user, SESSION).await.unwrap().spend;
         assert_eq!((spend.model_calls, spend.unpriced_calls), (1, 1));
 
@@ -4286,7 +4218,7 @@ mod tests {
         let h = harness(vec![streams_then_holds(&[
             delta(json!({ "content": "Let me check" })),
             delta(json!({ "tool_calls": [{ "index": 0, "id": "c1", "type": "function",
-                                           "function": { "name": "create_project", "arguments": "{\"name\":" } }] })),
+                                           "function": { "name": "calculate", "arguments": "{\"expression\":" } }] })),
             // Text after the call's first part, so the test knows that part has arrived.
             delta(json!({ "content": "." })),
         ])])
@@ -4309,7 +4241,6 @@ mod tests {
         };
         assert_eq!(text.as_deref(), Some("Let me check."));
         assert!(tool_calls.is_empty());
-        assert!(h.project_names().await.is_empty());
     }
 
     #[tokio::test]
@@ -4326,8 +4257,8 @@ mod tests {
                 "type": "message",
                 "model": "claude-haiku-5-5-20261007",
                 "content": [
-                    { "type": "tool_use", "id": "toolu_a", "name": "create_project", "input": { "name": "never" } },
-                    { "type": "tool_use", "id": "toolu_b", "name": "list_projects", "input": {} },
+                    { "type": "tool_use", "id": "toolu_a", "name": "calculate", "input": { "expression": "1" } },
+                    { "type": "tool_use", "id": "toolu_b", "name": "calculate", "input": { "expression": "1" } },
                 ],
                 "stop_reason": "tool_use",
                 "usage": { "input_tokens": 30, "output_tokens": 5 },
@@ -4380,7 +4311,6 @@ mod tests {
             assert!(*is_error && output.contains("stopped"), "{output}");
         }
         assert_eq!(notice_text(&entries[4]), "Stopped.");
-        assert!(h.project_names().await.is_empty());
         assert_eq!(h.fake.seen().len(), 3, "no model call after the stop");
     }
 
@@ -4500,7 +4430,7 @@ mod tests {
         assert!(notice_text(&entries[3]).contains("empty reply"));
     }
 
-    /// A reply from the model that has called `create_project` and nothing else: what an
+    /// A reply from the model that has called `write_file` and nothing else: what an
     /// interrupted turn leaves behind.
     fn dangling_call() -> crate::chat_completions::Completion {
         crate::chat_completions::Completion {
@@ -4508,7 +4438,7 @@ mod tests {
             thinking: None,
             tool_calls: vec![ToolCall {
                 id: "x".into(),
-                name: "create_project".into(),
+                name: "write_file".into(),
                 arguments: "{}".into(),
             }],
             native: None,
@@ -4551,34 +4481,6 @@ mod tests {
         assert_eq!(messages[3]["role"], "tool");
         assert_eq!(messages[3]["tool_call_id"], "x");
         assert_eq!(messages[4]["content"], "new");
-    }
-
-    #[tokio::test]
-    async fn a_tool_effect_and_its_result_commit_together_or_not_at_all() {
-        let h = harness(vec![calls_reply(&[(
-            "a",
-            "create_project",
-            r#"{"name":"Ghost"}"#,
-        )])])
-        .await;
-        // Make storing the tool result fail, as a full disk would.
-        h.db.call(|conn| {
-            conn.execute_batch(
-                "CREATE TRIGGER no_results BEFORE INSERT ON chat_entries
-                     WHEN NEW.kind = 'tool_result'
-                     BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
-            )
-        })
-        .await
-        .unwrap();
-        let entries = h.say("make Ghost").await;
-
-        assert!(
-            h.project_names().await.is_empty(),
-            "the effect must roll back"
-        );
-        assert_eq!(kinds(&entries), ["user", "assistant", "notice"]);
-        assert!(notice_text(&entries[2]).contains("database error"));
     }
 
     // Sessions.
@@ -4664,8 +4566,8 @@ mod tests {
     #[tokio::test]
     async fn stopping_one_session_leaves_another_session_running() {
         let g = gated(vec![
-            calls_reply(&[("a", "create_project", r#"{"name":"p"}"#)]),
-            calls_reply(&[("b", "create_project", r#"{"name":"p"}"#)]),
+            calls_reply(&[("a", "calculate", ONE)]),
+            calls_reply(&[("b", "calculate", ONE)]),
         ]);
         // The session that runs on makes one more call, which answers.
         let mut script = g.replies;
@@ -4692,23 +4594,29 @@ mod tests {
         let stopped = h.transcript().await;
         assert_eq!(kinds(&stopped), ["user", "assistant", "notice"]);
         assert_eq!(notice_text(&stopped[2]), STOPPED_UNPRICED);
-        assert_eq!(h.project_names().await, ["p"]);
         assert_eq!(
             h.fake.seen().len(),
             3,
             "two first calls, and one more from the session that wasn't stopped"
         );
+        let others = h.transcript_of(other).await;
         assert_eq!(
-            kinds(&h.transcript_of(other).await),
+            kinds(&others),
             ["user", "assistant", "tool_result", "assistant"]
         );
+        // Either reply can be the other session's: the two requests race to the fake.
+        let ran: Vec<(String, bool)> = results(&others)
+            .into_iter()
+            .map(|(_, output, is_error)| (output, is_error))
+            .collect();
+        assert_eq!(ran, [("1".to_owned(), false)]);
     }
 
     #[tokio::test]
     async fn shutdown_stops_every_running_turn() {
         let g = gated(vec![
-            calls_reply(&[("a", "create_project", r#"{"name":"never"}"#)]),
-            calls_reply(&[("b", "create_project", r#"{"name":"never"}"#)]),
+            calls_reply(&[("a", "calculate", ONE)]),
+            calls_reply(&[("b", "calculate", ONE)]),
         ]);
         let h = harness(g.replies).await;
         let other = h.new_session("vendor/model").await;
@@ -4725,7 +4633,6 @@ mod tests {
             .await
             .expect("shutdown cuts the calls instead of waiting for them");
 
-        assert!(h.project_names().await.is_empty());
         for session in [SESSION, other] {
             let entries = h.transcript_of(session).await;
             assert_eq!(
@@ -4792,13 +4699,13 @@ mod tests {
     #[tokio::test]
     async fn the_next_request_view_is_the_body_the_call_sends() {
         let g = gated(vec![
-            calls_reply(&[("c1", "list_projects", "{}")]),
-            text_reply("None yet."),
+            calls_reply(&[("c1", "calculate", ONE)]),
+            text_reply("1."),
         ]);
         let h = harness(g.replies).await;
         let uri = format!("/sessions/{SESSION}/request");
         h.chat
-            .send(h.user, SESSION, "list them".into(), None)
+            .send(h.user, SESSION, "work it out".into(), None)
             .await
             .unwrap();
         // Held at the fake: the branch is as it was when the call was made.
@@ -5365,12 +5272,14 @@ mod tests {
     #[tokio::test]
     async fn the_events_stream_sends_a_stored_reply_before_the_next_call_replaces_it() {
         let g = gated(vec![
-            calls_reply(&[("c1", "list_projects", "{}")]),
-            text_reply("None yet."),
+            calls_reply(&[("c1", "calculate", ONE)]),
+            text_reply("1."),
         ]);
         let h = harness(g.replies).await;
-        let Ok(SendReply::Started { entry }) =
-            h.chat.send(h.user, SESSION, "list them".into(), None).await
+        let Ok(SendReply::Started { entry }) = h
+            .chat
+            .send(h.user, SESSION, "work it out".into(), None)
+            .await
         else {
             panic!("the turn starts")
         };
@@ -5455,12 +5364,12 @@ mod tests {
     #[tokio::test]
     async fn a_message_queued_mid_turn_reaches_the_model_after_the_tool_results() {
         let g = gated(vec![
-            calls_reply(&[("c1", "list_projects", "{}")]),
+            calls_reply(&[("c1", "calculate", ONE)]),
             text_reply("Noted, and done."),
         ]);
         let h = harness(g.replies).await;
         h.chat
-            .send(h.user, SESSION, "list them".into(), None)
+            .send(h.user, SESSION, "work it out".into(), None)
             .await
             .unwrap();
         g.arrived.wait(0).await;
@@ -5611,7 +5520,7 @@ mod tests {
         let g = gated(vec![
             text_reply("hi"),
             text_reply("and hi again"),
-            calls_reply(&[("a", "create_project", r#"{"name":"One"}"#)]),
+            calls_reply(&[("a", "calculate", ONE)]),
             text_reply("Made."),
             text_reply("Said so."),
         ]);
@@ -5647,7 +5556,7 @@ mod tests {
         patch_tools(
             &h,
             SESSION,
-            json!({ "tool_policies": { "create_project": "ask" } }),
+            json!({ "tool_policies": { "calculate": "ask" } }),
         )
         .await;
         h.say("make one").await;
@@ -5933,7 +5842,7 @@ mod tests {
                 "text": long,
                 "model": "other/model",
                 "hidden_toolsets": ["usage", "usage"],
-                "tool_policies": { "create_project": "ask", "list_projects": "allow" },
+                "tool_policies": { "write_file": "ask", "calculate": "allow" },
             })),
         )
         .await;
@@ -5946,7 +5855,7 @@ mod tests {
         assert_eq!(session["hidden_toolsets"], json!(["usage"]));
         assert_eq!(
             session["tool_policies"],
-            json!({ "calculate": "allow", "create_project": "ask", "get_budget": "allow", "list_dir": "allow", "list_projects": "allow", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "allow" })
+            json!({ "calculate": "allow", "get_budget": "allow", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "ask", "edit_file": "allow", "shell": "allow" })
         );
         assert_eq!(session["awaiting_approval"], Value::Null);
         assert_eq!(session["running"], true);
@@ -5956,10 +5865,7 @@ mod tests {
         h.chat.wait_for_turn(2).await;
         // The turn ran on the session's model with only the shown toolsets on.
         assert_eq!(h.fake.seen()[0].body["model"], "other/model");
-        assert_eq!(
-            h.request_tools(0).unwrap(),
-            ["list_projects", "create_project", "calculate"]
-        );
+        assert_eq!(h.request_tools(0).unwrap(), ["calculate"]);
         assert_eq!(kinds(&h.transcript_of(2).await), ["user", "assistant"]);
         assert!(h.transcript().await.is_empty());
 
@@ -6032,11 +5938,11 @@ mod tests {
             &app,
             Method::PATCH,
             &uri,
-            Some(json!({ "hidden_toolsets": ["usage", "projects", "usage"] })),
+            Some(json!({ "hidden_toolsets": ["usage", "calculator", "usage"] })),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["hidden_toolsets"], json!(["projects", "usage"]));
+        assert_eq!(body["hidden_toolsets"], json!(["calculator", "usage"]));
         assert_eq!(body["model"], "vendor/model", "the model stays");
         assert!(body["updated_at"].as_str().unwrap() > long_ago);
 
@@ -6051,7 +5957,7 @@ mod tests {
         assert_eq!(body["model"], "~anthropic/claude-sonnet-latest");
         assert_eq!(
             body["hidden_toolsets"],
-            json!(["projects", "usage"]),
+            json!(["calculator", "usage"]),
             "the hidden toolsets stay"
         );
         let (_, body) = call(
@@ -6068,7 +5974,7 @@ mod tests {
             json!({ "model": "no slash" }),
             json!({ "model": "a/b/c" }),
             json!({ "model": "" }),
-            json!({ "hidden_toolsets": ["projects", "frobnicate"] }),
+            json!({ "hidden_toolsets": ["calculator", "frobnicate"] }),
             json!({ "tool_policies": { "get_budget": "ask", "frobnicate": "deny" } }),
         ] {
             let (status, reply) = call(&app, Method::PATCH, &uri, Some(bad.clone())).await;
@@ -6172,32 +6078,31 @@ mod tests {
         };
         assert_eq!(
             patch(json!({})).await,
-            json!({ "calculate": "allow", "create_project": "allow", "get_budget": "allow", "list_dir": "allow", "list_projects": "allow", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "allow" }),
+            json!({ "calculate": "allow", "get_budget": "allow", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "allow" }),
             "every tool shows, allow by default"
         );
         assert_eq!(
-            patch(json!({ "tool_policies": { "create_project": "ask" } })).await,
-            json!({ "calculate": "allow", "create_project": "ask", "get_budget": "allow", "list_dir": "allow", "list_projects": "allow", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "allow" })
+            patch(json!({ "tool_policies": { "write_file": "ask" } })).await,
+            json!({ "calculate": "allow", "get_budget": "allow", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "ask", "edit_file": "allow", "shell": "allow" })
         );
-        // The next PATCH names other tools: create_project keeps its policy.
+        // The next PATCH names other tools: write_file keeps its policy.
         assert_eq!(
-            patch(json!({ "tool_policies": { "get_budget": "deny", "list_projects": "ask" } }))
-                .await,
-            json!({ "calculate": "allow", "create_project": "ask", "get_budget": "deny", "list_dir": "allow", "list_projects": "ask", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "allow" })
+            patch(json!({ "tool_policies": { "get_budget": "deny", "calculate": "ask" } })).await,
+            json!({ "calculate": "ask", "get_budget": "deny", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "ask", "edit_file": "allow", "shell": "allow" })
         );
         // Naming a tool sets it, allow included, and the others stay.
         assert_eq!(
-            patch(json!({ "tool_policies": { "create_project": "allow" } })).await,
-            json!({ "calculate": "allow", "create_project": "allow", "get_budget": "deny", "list_dir": "allow", "list_projects": "ask", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "allow" })
+            patch(json!({ "tool_policies": { "write_file": "allow" } })).await,
+            json!({ "calculate": "ask", "get_budget": "deny", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "allow" })
         );
         // Other fields, and an empty map, leave them be.
         assert_eq!(
             patch(json!({ "model": "a/b", "hidden_toolsets": ["usage"] })).await,
-            json!({ "calculate": "allow", "create_project": "allow", "get_budget": "deny", "list_dir": "allow", "list_projects": "ask", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "allow" })
+            json!({ "calculate": "ask", "get_budget": "deny", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "allow" })
         );
         assert_eq!(
             patch(json!({ "tool_policies": {} })).await,
-            json!({ "calculate": "allow", "create_project": "allow", "get_budget": "deny", "list_dir": "allow", "list_projects": "ask", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "allow" })
+            json!({ "calculate": "ask", "get_budget": "deny", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "allow" })
         );
     }
 
@@ -6227,7 +6132,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_model_change_during_a_turn_applies_from_the_turns_next_call() {
-        let g = gated(vec![calls_reply(&[("a", "list_projects", "{}")])]);
+        let g = gated(vec![calls_reply(&[("a", "calculate", ONE)])]);
         let mut script = g.replies;
         script.push(text_reply("done"));
         let h = harness(script).await;
@@ -6812,17 +6717,17 @@ mod tests {
     #[tokio::test]
     async fn an_edit_while_a_call_waits_answers_it_on_the_old_branch() {
         let h = harness(vec![
-            calls_reply(&[("a", "list_projects", "{}")]),
+            calls_reply(&[("a", "calculate", ONE)]),
             text_reply("fresh"),
         ])
         .await;
         patch_tools(
             &h,
             SESSION,
-            json!({ "tool_policies": { "list_projects": "ask" } }),
+            json!({ "tool_policies": { "calculate": "ask" } }),
         )
         .await;
-        h.say("list them").await;
+        h.say("work it out").await;
         assert_eq!(awaiting(&h).await.as_deref(), Some("a"));
 
         h.chat
@@ -6868,7 +6773,7 @@ mod tests {
     #[tokio::test]
     async fn a_hidden_toolset_is_not_offered_not_listed_and_not_run_if_called_anyway() {
         let h = harness(vec![
-            calls_reply(&[("c1", "create_project", r#"{"name":"Sneaky"}"#)]),
+            calls_reply(&[("c1", "calculate", ONE)]),
             text_reply("I couldn't."),
         ])
         .await;
@@ -6876,22 +6781,19 @@ mod tests {
             &app(&h),
             Method::PATCH,
             &format!("/sessions/{SESSION}"),
-            Some(json!({ "hidden_toolsets": ["projects"] })),
+            Some(json!({ "hidden_toolsets": ["calculator"] })),
         )
         .await;
-        let entries = h.say("make a project").await;
+        let entries = h.say("work it out").await;
 
         // The request left the toolset's tools out of `tools`; the prompt names no tool.
-        assert_eq!(h.request_tools(0).unwrap(), ["get_budget", "calculate"]);
+        assert_eq!(h.request_tools(0).unwrap(), ["get_budget"]);
         let prompt = h.request_messages(0)[0]["content"]
             .as_str()
             .unwrap()
             .to_owned();
-        assert!(
-            !prompt.contains("create_project") && !prompt.contains("list_projects"),
-            "{prompt}"
-        );
-        // The model called it anyway: an error result, and no project.
+        assert!(!prompt.contains("calculate"), "{prompt}");
+        // The model called it anyway: an error result, which says it didn't run.
         assert_eq!(
             kinds(&entries),
             ["user", "assistant", "tool_result", "assistant"]
@@ -6903,12 +6805,11 @@ mod tests {
             panic!()
         };
         assert!(*is_error);
-        assert_eq!(output, "create_project isn't offered in this session");
-        assert!(h.project_names().await.is_empty());
+        assert_eq!(output, "calculate isn't offered in this session");
         // ...and the model was shown that error.
         assert_eq!(
             h.request_messages(1).last().unwrap()["content"],
-            "create_project isn't offered in this session"
+            "calculate isn't offered in this session"
         );
     }
 
@@ -6920,16 +6821,13 @@ mod tests {
             &app(&h),
             Method::PATCH,
             &format!("/sessions/{other}"),
-            Some(json!({ "hidden_toolsets": ["usage"], "tool_policies": { "create_project": "deny" } })),
+            Some(json!({ "hidden_toolsets": ["usage"], "tool_policies": { "calculate": "deny" } })),
         )
         .await;
         h.say("one").await;
-        assert_eq!(h.request_tools(0).unwrap().len(), 4);
+        assert_eq!(h.request_tools(0).unwrap().len(), 2);
         h.say_in(other, "two").await;
-        assert_eq!(
-            h.request_tools(1).unwrap(),
-            ["list_projects", "create_project", "calculate"]
-        );
+        assert_eq!(h.request_tools(1).unwrap(), ["calculate"]);
     }
 
     #[tokio::test]
@@ -6939,7 +6837,7 @@ mod tests {
             &app(&h),
             Method::PATCH,
             &format!("/sessions/{SESSION}"),
-            Some(json!({ "hidden_toolsets": ["projects", "usage", "calculator"] })),
+            Some(json!({ "hidden_toolsets": ["usage", "calculator"] })),
         )
         .await;
         h.say("hi").await;
@@ -6996,14 +6894,8 @@ mod tests {
         h.say("two").await;
         h.say("three").await;
 
-        assert_eq!(
-            h.request_tools(0).unwrap(),
-            ["list_projects", "create_project", "calculate"]
-        );
-        assert_eq!(
-            h.request_tools(1).unwrap(),
-            ["list_projects", "create_project", "get_budget", "calculate"]
-        );
+        assert_eq!(h.request_tools(0).unwrap(), ["calculate"]);
+        assert_eq!(h.request_tools(1).unwrap(), ["get_budget", "calculate"]);
         {
             let seen = h.fake.seen();
             assert_eq!(seen[2].body["tools"], seen[1].body["tools"]);
@@ -7028,7 +6920,7 @@ mod tests {
         h.db.call(|conn| {
             conn.execute(
                 "UPDATE chat_entries
-                 SET context_json = json_set(context_json, '$.tool_specs[3].description', 'Old.')
+                 SET context_json = json_set(context_json, '$.tool_specs[1].description', 'Old.')
                  WHERE kind = 'system'",
                 [],
             )
@@ -7038,9 +6930,9 @@ mod tests {
         h.say("two").await;
 
         let seen = h.fake.seen();
-        assert_eq!(seen[1].body["tools"][3]["function"]["name"], "calculate");
-        assert_eq!(seen[1].body["tools"][3]["function"]["description"], "Old.");
-        assert_ne!(seen[0].body["tools"][3]["function"]["description"], "Old.");
+        assert_eq!(seen[1].body["tools"][1]["function"]["name"], "calculate");
+        assert_eq!(seen[1].body["tools"][1]["function"]["description"], "Old.");
+        assert_ne!(seen[0].body["tools"][1]["function"]["description"], "Old.");
     }
 
     #[tokio::test]
@@ -7066,14 +6958,11 @@ mod tests {
             .iter()
             .map(|t| t["function"]["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, ["list_projects", "create_project", "calculate"]);
+        assert_eq!(names, ["calculate"]);
 
         // Its next message freezes them.
         h.say("two").await;
-        assert_eq!(
-            h.request_tools(1).unwrap(),
-            ["list_projects", "create_project", "calculate"]
-        );
+        assert_eq!(h.request_tools(1).unwrap(), ["calculate"]);
         let kinds = kinds(&h.full_transcript_of(SESSION).await);
         assert_eq!(
             kinds,
@@ -7171,7 +7060,7 @@ mod tests {
         // The prompt holds the change, so the message comes as it was written.
         assert_eq!(second.last().unwrap()["content"], "second");
         assert_eq!(
-            h.request_tools(1).unwrap()[4..],
+            h.request_tools(1).unwrap()[2..],
             [
                 "list_dir",
                 "read_file",
@@ -7476,7 +7365,6 @@ mod tests {
         assert_eq!(
             sets,
             [
-                ("projects", "Projects"),
                 ("usage", "Usage"),
                 ("calculator", "Calculator"),
                 ("files", "Files"),
@@ -7489,7 +7377,7 @@ mod tests {
             .iter()
             .map(|s| s["needs_folder"].as_bool().unwrap())
             .collect();
-        assert_eq!(needs_folder, [false, false, false, true, true]);
+        assert_eq!(needs_folder, [false, false, true, true]);
         let tools: Vec<&Value> = body
             .as_array()
             .unwrap()
@@ -7503,8 +7391,6 @@ mod tests {
         assert_eq!(
             summary,
             [
-                ("list_projects", false),
-                ("create_project", true),
                 ("get_budget", false),
                 ("calculate", false),
                 ("list_dir", false),
@@ -7515,7 +7401,7 @@ mod tests {
                 ("shell", true)
             ]
         );
-        assert_eq!(body[0]["tools"].as_array().unwrap().len(), 2);
+        assert_eq!(body[2]["tools"].as_array().unwrap().len(), 5);
         assert!(
             tools
                 .iter()
@@ -7638,7 +7524,7 @@ mod tests {
             &app,
             Method::PATCH,
             &format!("/sessions/{SESSION}"),
-            Some(json!({ "hidden_toolsets": ["usage", "projects", "calculator"] })),
+            Some(json!({ "hidden_toolsets": ["usage", "calculator"] })),
         )
         .await;
         let (_, hidden) = call(&app, Method::GET, &uri, None).await;
@@ -7663,8 +7549,8 @@ mod tests {
             )
         };
         let calls = json!([
-            { "id": "a", "type": "function", "function": { "name": "list_projects", "arguments": "{}" } },
-            { "id": "b", "type": "function", "function": { "name": "create_project", "arguments": "{\"name\":\"X\"}" } },
+            { "id": "a", "type": "function", "function": { "name": "get_budget", "arguments": "{}" } },
+            { "id": "b", "type": "function", "function": { "name": "calculate", "arguments": ONE } },
         ]);
         let h = harness(vec![
             with_cache(
@@ -7708,7 +7594,7 @@ mod tests {
         assert_eq!(strip(&listed[0]), expect(80, Value::Null, json!([])));
         assert_eq!(
             strip(&listed[1]),
-            expect(60, json!(10), json!(["list_projects", "create_project"]))
+            expect(60, json!(10), json!(["get_budget", "calculate"]))
         );
         assert!(listed[0]["created_at"].is_string());
         assert_eq!(after["spend"]["cached_tokens"], 140);
@@ -7725,7 +7611,7 @@ mod tests {
         );
         let h = harness(vec![
             text_reply("a"),
-            calls_reply(&[("c", "list_projects", "{}")]),
+            calls_reply(&[("c", "calculate", ONE)]),
             text_reply("b"),
             unpriced,
         ])
@@ -9112,7 +8998,7 @@ mod tests {
         let h = harness(vec![
             calls_reply(&[
                 ("c1", "get_budget", "{}"),
-                ("c2", "create_project", "{"),
+                ("c2", "calculate", "{"),
                 ("c3", "frobnicate", "{}"),
             ]),
             text_reply("Sorry."),
@@ -9122,7 +9008,7 @@ mod tests {
             &h,
             SESSION,
             json!({ "hidden_toolsets": ["usage"],
-                    "tool_policies": { "get_budget": "deny", "create_project": "deny" } }),
+                    "tool_policies": { "get_budget": "deny", "calculate": "deny" } }),
         )
         .await;
         let entries = h.say("go").await;
@@ -9134,7 +9020,7 @@ mod tests {
         // Deny comes before the arguments are looked at (they are not valid JSON).
         assert_eq!(
             got[1].1,
-            "create_project is denied in this session's tool settings"
+            "calculate is denied in this session's tool settings"
         );
         assert!(
             got[2].1.starts_with("unknown tool \"frobnicate\""),
@@ -9143,33 +9029,28 @@ mod tests {
         );
         assert!(got.iter().all(|(_, _, is_error)| *is_error));
         // A denied tool stays offered; a hidden one doesn't.
-        assert_eq!(
-            h.request_tools(0).unwrap(),
-            ["list_projects", "create_project", "calculate"]
-        );
+        assert_eq!(h.request_tools(0).unwrap(), ["calculate"]);
         assert_valid(&entries);
         assert_eq!(
             h.fake.seen().len(),
             2,
             "the model saw the errors and answered"
         );
-        assert!(h.project_names().await.is_empty());
     }
 
     #[tokio::test]
     async fn invalid_arguments_are_refused_before_asking_and_the_first_valid_ask_stops_the_turn() {
         let h = harness(vec![calls_reply(&[
-            ("a", "create_project", "{"),
+            ("a", "calculate", "{"),
             ("b", "get_budget", r#"{"x":1}"#),
-            ("c", "list_projects", "{}"),
-            ("d", "create_project", r#"{"name":"Later"}"#),
+            ("c", "calculate", ONE),
+            ("d", "get_budget", "{}"),
         ])])
         .await;
         patch_tools(
             &h,
             SESSION,
-            json!({ "tool_policies": { "create_project": "ask", "get_budget": "ask",
-                                       "list_projects": "ask" } }),
+            json!({ "tool_policies": { "calculate": "ask", "get_budget": "ask" } }),
         )
         .await;
         let entries = h.say("go").await;
@@ -9185,7 +9066,6 @@ mod tests {
         assert_eq!(awaiting(&h).await.as_deref(), Some("c"));
         assert_eq!(h.chat.running_turns(), 0, "nothing runs while it waits");
         assert_eq!(h.fake.seen().len(), 1, "and the model isn't called again");
-        assert!(h.project_names().await.is_empty());
     }
 
     #[tokio::test]
@@ -9193,7 +9073,7 @@ mod tests {
         let mut calls: Vec<(String, &str, &str)> = (0..MAX_TOOL_CALLS_PER_REPLY)
             .map(|i| (format!("c{i}"), "frobnicate", "{}"))
             .collect();
-        calls.push(("last".into(), "list_projects", "{}"));
+        calls.push(("last".into(), "calculate", ONE));
         let refs: Vec<(&str, &str, &str)> = calls
             .iter()
             .map(|(id, n, a)| (id.as_str(), *n, *a))
@@ -9202,7 +9082,7 @@ mod tests {
         patch_tools(
             &h,
             SESSION,
-            json!({ "tool_policies": { "list_projects": "ask" } }),
+            json!({ "tool_policies": { "calculate": "ask" } }),
         )
         .await;
         let entries = h.say("many").await;
@@ -9219,25 +9099,24 @@ mod tests {
     async fn allowing_a_waiting_call_runs_it_and_the_rest_and_a_second_ask_stops_again() {
         let h = harness(vec![
             calls_reply(&[
-                ("a", "create_project", r#"{"name":"One"}"#),
-                ("b", "list_projects", "{}"),
-                ("c", "create_project", r#"{"name":"Two"}"#),
+                ("a", "calculate", r#"{"expression":"2 + 2"}"#),
+                ("b", "get_budget", "{}"),
+                ("c", "calculate", r#"{"expression":"3 + 3"}"#),
             ]),
-            text_reply("Both are made."),
+            text_reply("4 and 6."),
         ])
         .await;
         patch_tools(
             &h,
             SESSION,
-            json!({ "tool_policies": { "create_project": "ask" } }),
+            json!({ "tool_policies": { "calculate": "ask" } }),
         )
         .await;
 
         // The first ask stops the turn before anything ran.
-        let entries = h.say("make two").await;
+        let entries = h.say("work them out").await;
         assert_eq!(kinds(&entries), ["user", "assistant"]);
         assert_eq!(awaiting(&h).await.as_deref(), Some("a"));
-        assert!(h.project_names().await.is_empty());
 
         // Allowing `a` runs it, then `b` (allowed by its policy), then `c` asks.
         decide_call(&h, "a", true).await;
@@ -9246,13 +9125,10 @@ mod tests {
             kinds(&entries),
             ["user", "assistant", "tool_result", "tool_result"]
         );
-        let got = results(&entries);
-        assert_eq!((got[0].0.as_str(), got[0].2), ("a", false));
-        assert!(got[0].1.contains("One"));
-        assert_eq!((got[1].0.as_str(), got[1].2), ("b", false));
-        assert!(got[1].1.contains("One"), "b ran after a: {}", got[1].1);
+        assert_eq!(results(&entries)[0], ("a".into(), "4".into(), false));
+        // `b` ran (it has a time), though with no OpenRouter key its answer is an error.
+        assert_eq!(timed(&entries), [("a", true), ("b", true)]);
         assert_eq!(awaiting(&h).await.as_deref(), Some("c"));
-        assert_eq!(h.project_names().await, ["One"]);
         assert_eq!(h.fake.seen().len(), 1, "still no second model call");
 
         // Allowing `c` runs it and the model goes on, seeing all three results in order.
@@ -9271,7 +9147,7 @@ mod tests {
         );
         assert_valid(&entries);
         assert_eq!(awaiting(&h).await, None);
-        assert_eq!(h.project_names().await, ["One", "Two"]);
+        assert_eq!(results(&entries)[2], ("c".into(), "6".into(), false));
         let second = h.request_messages(1);
         let tool_ids: Vec<&str> = second
             .iter()
@@ -9295,7 +9171,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_resumed_turn_gets_a_fresh_model_call_budget() {
-        let mut script = vec![calls_reply(&[("ask", "create_project", r#"{"name":"p"}"#)])];
+        let mut script = vec![calls_reply(&[("ask", "calculate", ONE)])];
         script.extend(
             (0..=TURN_LIMITS.model_calls)
                 .map(|i| calls_reply(&[(&format!("g{i}"), "get_budget", "{}")])),
@@ -9304,7 +9180,7 @@ mod tests {
         patch_tools(
             &h,
             SESSION,
-            json!({ "tool_policies": { "create_project": "ask" } }),
+            json!({ "tool_policies": { "calculate": "ask" } }),
         )
         .await;
         h.say("go").await;
@@ -9321,46 +9197,42 @@ mod tests {
     #[tokio::test]
     async fn an_approved_call_is_still_refused_if_its_toolset_was_hidden_meanwhile() {
         let h = harness(vec![
-            calls_reply(&[("a", "create_project", r#"{"name":"Late"}"#)]),
+            calls_reply(&[("a", "calculate", ONE)]),
             text_reply("Couldn't."),
         ])
         .await;
         patch_tools(
             &h,
             SESSION,
-            json!({ "tool_policies": { "create_project": "ask" } }),
+            json!({ "tool_policies": { "calculate": "ask" } }),
         )
         .await;
         h.say("go").await;
-        patch_tools(&h, SESSION, json!({ "hidden_toolsets": ["projects"] })).await;
+        patch_tools(&h, SESSION, json!({ "hidden_toolsets": ["calculator"] })).await;
         decide_call(&h, "a", true).await;
 
         let entries = h.transcript().await;
         assert_eq!(
             results(&entries)[0].1,
-            "create_project isn't offered in this session"
+            "calculate isn't offered in this session"
         );
-        assert!(h.project_names().await.is_empty());
         assert_valid(&entries);
     }
 
     #[tokio::test]
     async fn denying_a_waiting_call_answers_it_and_the_rest_without_a_model_call() {
         let h = harness(vec![
-            calls_reply(&[
-                ("a", "create_project", r#"{"name":"One"}"#),
-                ("b", "list_projects", "{}"),
-            ]),
+            calls_reply(&[("a", "calculate", ONE), ("b", "get_budget", "{}")]),
             text_reply("Understood."),
         ])
         .await;
         patch_tools(
             &h,
             SESSION,
-            json!({ "tool_policies": { "create_project": "ask" } }),
+            json!({ "tool_policies": { "calculate": "ask" } }),
         )
         .await;
-        h.say("make one").await;
+        h.say("work it out").await;
 
         let status = call(
             &app(&h),
@@ -9393,7 +9265,6 @@ mod tests {
         assert_eq!(awaiting(&h).await, None);
         assert_eq!(h.chat.running_turns(), 0);
         assert_eq!(h.fake.seen().len(), 1, "a denial makes no model call");
-        assert!(h.project_names().await.is_empty());
 
         // The user's next message goes on from there, and the model sees the denial. The denial
         // is a clean end, so the message doesn't add an "interrupted" notice.
@@ -9428,11 +9299,10 @@ mod tests {
             calls_reply(&[
                 ("calc", "calculate", r#"{"expression":"7 + 8"}"#),
                 ("zero", "calculate", r#"{"expression":"1 / 0"}"#),
-                ("list", "list_projects", "{}"),
                 ("bad", "calculate", "{"),
                 ("unknown", "frobnicate", "{}"),
-                ("denied", "create_project", r#"{"name":"X"}"#),
-                ("hidden", "get_budget", "{}"),
+                ("denied", "get_budget", "{}"),
+                ("hidden", "list_dir", r#"{"path":"."}"#),
             ]),
             text_reply("Done."),
         ])
@@ -9440,8 +9310,8 @@ mod tests {
         patch_tools(
             &h,
             SESSION,
-            json!({ "hidden_toolsets": ["usage"],
-                    "tool_policies": { "create_project": "deny" } }),
+            json!({ "hidden_toolsets": ["files"],
+                    "tool_policies": { "get_budget": "deny" } }),
         )
         .await;
         let entries = h.say("go").await;
@@ -9452,7 +9322,6 @@ mod tests {
             [
                 ("calc", true),
                 ("zero", true),
-                ("list", true),
                 ("bad", false),
                 ("unknown", false),
                 ("denied", false),
@@ -9492,9 +9361,9 @@ mod tests {
     async fn a_message_while_waiting_answers_the_waiting_calls_as_not_approved() {
         let h = harness(vec![
             calls_reply(&[
-                ("a", "list_projects", "{}"),
-                ("b", "create_project", r#"{"name":"One"}"#),
-                ("c", "list_projects", "{}"),
+                ("a", "calculate", ONE),
+                ("b", "get_budget", "{}"),
+                ("c", "calculate", ONE),
             ]),
             text_reply("Sure, something else."),
         ])
@@ -9502,10 +9371,10 @@ mod tests {
         patch_tools(
             &h,
             SESSION,
-            json!({ "tool_policies": { "create_project": "ask" } }),
+            json!({ "tool_policies": { "get_budget": "ask" } }),
         )
         .await;
-        h.say("make one").await;
+        h.say("check the budget").await;
         assert_eq!(awaiting(&h).await.as_deref(), Some("b"));
 
         let entries = h.say("never mind").await;
@@ -9533,7 +9402,6 @@ mod tests {
         }
         assert_valid(&entries);
         assert_eq!(awaiting(&h).await, None);
-        assert!(h.project_names().await.is_empty());
         let roles: Vec<String> = h
             .request_messages(1)
             .iter()
@@ -9682,7 +9550,7 @@ mod tests {
                 conn.execute(
                     "INSERT INTO chat_entries (session_id, kind, model, tool_calls)
                      VALUES (1, 'assistant', 'm',
-                             '[{\"id\":\"a\",\"name\":\"list_projects\",\"arguments\":\"{}\"}]')",
+                             '[{\"id\":\"a\",\"name\":\"get_budget\",\"arguments\":\"{}\"}]')",
                     [],
                 )?;
                 sessions::set_awaiting(conn, 1, "a")?;
@@ -9733,7 +9601,7 @@ mod tests {
             conn.execute(
                 "INSERT INTO chat_entries (session_id, kind, model, tool_calls)
                  VALUES (1, 'assistant', 'm',
-                         '[{\"id\":\"a\",\"name\":\"list_projects\",\"arguments\":\"{}\"}]')",
+                         '[{\"id\":\"a\",\"name\":\"get_budget\",\"arguments\":\"{}\"}]')",
                 [],
             )
         })

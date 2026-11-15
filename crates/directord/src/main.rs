@@ -20,7 +20,6 @@ mod openrouter;
 mod orgs;
 mod pins;
 mod pricing;
-mod projects;
 mod providers;
 mod public_limit;
 mod relay;

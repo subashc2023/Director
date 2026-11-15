@@ -731,8 +731,7 @@ main[data-fill] {
   list-style: none;
 }
 
-.nav-list a,
-.nav-list.plain li {
+.nav-list a {
   display: flex;
   justify-content: space-between;
   gap: 8px;

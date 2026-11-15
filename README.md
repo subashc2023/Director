@@ -6,12 +6,12 @@ local models), and a single Director agent, the only one the human talks to, sta
 staffs them with manager and worker agents, and keeps spending inside budget.
 
 This repository is the start of that: the daemon, the web UI and the desktop shell, wired together
-end to end. They support four features:
+end to end. They support three features:
 
 - **Accounts and organizations.** The first visit creates the owner account; after that you sign
   in, and others join with an invite link. Each account has a personal team. An organization
   (Settings → Organizations) has members (owners, admins and members) and teams, and each team has
-  its own saved keys, projects and spend. A chat stays private to whoever started it and runs in
+  its own saved keys and spend. A chat stays private to whoever started it and runs in
   one team, whose keys pay for it.
 - **Chat with the Director:** many sessions, each with its own provider (OpenRouter, Anthropic,
   OpenAI or the owner's Ollama), model (any the provider lists), thinking level (whichever levels the
@@ -21,7 +21,6 @@ end to end. They support four features:
   with arrows to switch between them.
 - **Usage:** what a team's chats spent, and read-only OpenRouter balance, spend, usage, BYOK keys,
   prices and providers.
-- **Projects.**
 
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) has the decisions behind it and where the rest of the
 product goes.

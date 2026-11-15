@@ -624,6 +624,18 @@ const MIGRATIONS: &[&str] = &[
     // machine is removed; the chat then makes no call until another model is picked.
     "ALTER TABLE chat_sessions ADD COLUMN model_machine_id INTEGER REFERENCES machines(id)
         CHECK (model_machine_id IS NULL OR provider = 'machine');",
+    // 28: the Projects toolset is gone (`plans/foreman.md`): its id leaves the hidden toolsets and
+    // its tools' policies go, so stored settings name only toolsets and tools that exist. The
+    // `projects` table stays, unread, until dropping it is decided.
+    "UPDATE chat_sessions SET hidden_toolsets = (
+        SELECT json_group_array(h.value) FROM json_each(chat_sessions.hidden_toolsets) AS h
+        WHERE h.value <> 'projects')
+        WHERE EXISTS (SELECT 1 FROM json_each(chat_sessions.hidden_toolsets) AS h
+                      WHERE h.value = 'projects');
+    UPDATE chat_sessions
+        SET tool_policies = json_remove(tool_policies, '$.list_projects', '$.create_project')
+        WHERE EXISTS (SELECT 1 FROM json_each(chat_sessions.tool_policies) AS p
+                      WHERE p.key IN ('list_projects', 'create_project'));",
 ];
 
 /// The schema version this build writes: the number of migrations.
@@ -958,16 +970,25 @@ mod tests {
             )
             .unwrap();
         }
+        // Checked at version 7: migration 28 later takes the projects ids out again.
+        conn.execute_batch(MIGRATIONS[6]).unwrap();
+        conn.pragma_update(None, "user_version", 7).unwrap();
+        let folded: Vec<String> = conn
+            .prepare(
+                "SELECT title || '|' || hidden_toolsets || '|' || tool_policies
+                 FROM chat_sessions ORDER BY id",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
         drop(conn);
 
         let db = Db::open(&path).unwrap();
 
         assert_eq!(
-            query::<String>(
-                &db,
-                "SELECT title || '|' || hidden_toolsets || '|' || tool_policies
-                 FROM chat_sessions ORDER BY id"
-            ),
+            folded,
             [
                 "none|[]|{}",
                 r#"one of the projects tools|[]|{"create_project":"deny"}"#,
@@ -1504,6 +1525,67 @@ mod tests {
                 .unwrap(),
             1
         );
+    }
+
+    #[test]
+    fn migration_28_takes_projects_out_of_stored_tool_settings_and_keeps_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("director.db");
+        let conn = Connection::open(&path).unwrap();
+        for sql in &MIGRATIONS[..27] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 27).unwrap();
+        conn.execute("INSERT INTO projects (name) VALUES ('Kept')", [])
+            .unwrap();
+        // Each chat's settings as the daemon stored them: sorted ids, allow left out.
+        for (title, hidden, policies) in [
+            ("none", "[]", "{}"),
+            ("projects alone", r#"["projects"]"#, "{}"),
+            (
+                "projects and more",
+                r#"["calculator","projects","usage"]"#,
+                "{}",
+            ),
+            ("others only", r#"["usage"]"#, r#"{"get_budget":"deny"}"#),
+            (
+                "policies",
+                "[]",
+                r#"{"create_project":"ask","get_budget":"deny","list_projects":"deny"}"#,
+            ),
+            (
+                "projects policies alone",
+                "[]",
+                r#"{"create_project":"ask"}"#,
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO chat_sessions (title, model, hidden_toolsets, tool_policies)
+                 VALUES (?1, 'a/b', ?2, ?3)",
+                [title, hidden, policies],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let db = Db::open(&path).unwrap();
+
+        assert_eq!(
+            query::<String>(
+                &db,
+                "SELECT title || '|' || hidden_toolsets || '|' || tool_policies
+                 FROM chat_sessions ORDER BY id"
+            ),
+            [
+                "none|[]|{}",
+                "projects alone|[]|{}",
+                r#"projects and more|["calculator","usage"]|{}"#,
+                r#"others only|["usage"]|{"get_budget":"deny"}"#,
+                r#"policies|[]|{"get_budget":"deny"}"#,
+                "projects policies alone|[]|{}",
+            ]
+        );
+        assert_eq!(query::<String>(&db, "SELECT name FROM projects"), ["Kept"]);
     }
 
     /// A database as version 19 left it, with `inserts` run against it.

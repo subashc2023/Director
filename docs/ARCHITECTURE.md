@@ -25,7 +25,7 @@ features:
   - Every account has a personal org with one team, made at sign-up, which never changes. An
     org made on purpose has members with a role (owner, admin, member), teams, and invites.
     Owners and admins manage it; only owners delete it or make owners, and one always stays.
-  - Saved keys, projects and chats belong to a team. A chat also stays its account's, private
+  - Saved keys and chats belong to a team. A chat also stays its account's, private
     to it. An account may use a team it is in, and every team of an org it owns or administers;
     each query that finds a team for an account holds it to that.
   - The login finds the team a request works in (`?team=<id>`, else the personal team), so a
@@ -38,7 +38,6 @@ features:
     (the environment), and only that account may use "This computer", the daemon's own disk. A
     server with a public URL offers that disk to nobody: `Machines` refuses everything asked of it
     there.
-- **Projects.** Create and list, per team.
 - **Usage** (`openrouter.rs`, `/usage` pages; the code still calls it supply). Read-only views of
   OpenRouter:
   - the credit balance;
@@ -125,7 +124,6 @@ features:
       A chat keeps the limit it has until a model is chosen. The daemon checks only that
       it is at least 1. A call's timeout grows with its limit (`plans/reply-length.md`).
   - **Tools come in toolsets:**
-    - `projects`: `list_projects` and `create_project`;
     - `usage`: `get_budget`, which reads Usage;
     - `calculator`: `calculate`, arithmetic in 64-bit floating point, for testing tool calls.
   - **Tool settings per session:**
@@ -275,7 +273,7 @@ How accounts work:
   that doesn't work is a 404 before any hash.
 - **Deleting an account** (`DELETE /api/me`, with the password) takes its chats everywhere,
   shared teams too (chats are private, and their spend goes with them), then the orgs it alone
-  is in with their teams, keys and projects, then the account with its logins, machines and
+  is in with their teams and keys, then the account with its logins, machines and
   memberships, in one transaction; the key store is reloaded after. Refused for the server's
   owner (403), while a chat of its runs a turn (the stored `turn`), and while it is the only
   owner of an org others are in (409, naming it).
@@ -342,9 +340,11 @@ dependency plus a string type in the UI.
 
 - **Steps.** `POST /api/sessions/:id/messages` starts the turn and returns at once. Each model reply and tool
   result is committed as it happens.
-- **Exactly once.** A tool that writes commits its effect and its result in one transaction, so
-  after a crash a call either finished or never ran. The repair at the next startup (and before
-  each new turn) marks unfinished calls "not run".
+- **Exactly once, or said to be unknown.** A file write or a shell command can't share a
+  transaction with the disk, so the session marks it running before its machine runs it and
+  clears the mark with its result. The repair at the next startup (and before each new turn)
+  answers a call still marked running "outcome unknown", and every other unfinished call "not
+  run".
 - **No automatic resume.** That would spend money with nobody watching. A turn stopped to ask
   about a tool call resumes only on the user's allow.
 - **Stop cuts the model call in flight.** It drops the request, which closes the connection, the

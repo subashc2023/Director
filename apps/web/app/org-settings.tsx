@@ -152,7 +152,7 @@ function OrgSection({ org, me, onChange }: { org: Org; me: number; onChange: () 
 
   function remove() {
     const warning =
-      `Delete ${org.name}? Its teams' saved keys and projects are deleted, its invites stop working, and chats ` +
+      `Delete ${org.name}? Its teams' saved keys are deleted, its invites stop working, and chats ` +
       "in its teams move to their owners' personal teams. This can't be undone.";
     if (!window.confirm(warning)) return;
     void action.run(() => api<void>(base, { method: "DELETE" }));
@@ -315,7 +315,7 @@ function TeamRow({ org, team, me, onChange }: { org: Org; team: OrgTeam; me: num
 
   function remove() {
     const warning =
-      `Delete the team ${team.name}? Its saved keys and projects are deleted, and chats in it move to their ` +
+      `Delete the team ${team.name}? Its saved keys are deleted, and chats in it move to their ` +
       "owners' personal teams.";
     if (!window.confirm(warning)) return;
     void action.run(() => api<void>(path, { method: "DELETE" }));

@@ -874,7 +874,7 @@ pub mod tests {
             let tools = ToolSettings {
                 hidden_toolsets: vec![],
                 tool_policies: policies(&[
-                    ("create_project", Policy::Ask),
+                    ("write_file", Policy::Ask),
                     ("get_budget", Policy::Allow),
                 ]),
             };
@@ -891,18 +891,16 @@ pub mod tests {
                 conn.query_row("SELECT tool_policies FROM chat_sessions", [], |r| r.get(0))
             };
             // An allow entry isn't stored, but every tool shows up in the session.
-            assert_eq!(stored(conn)?, r#"{"create_project":"ask"}"#);
+            assert_eq!(stored(conn)?, r#"{"write_file":"ask"}"#);
             assert_eq!(
                 session.tool_policies,
                 policies(&[
-                    ("list_projects", Policy::Allow),
-                    ("create_project", Policy::Ask),
                     ("get_budget", Policy::Allow),
                     ("calculate", Policy::Allow),
                     ("list_dir", Policy::Allow),
                     ("read_file", Policy::Allow),
                     ("search", Policy::Allow),
-                    ("write_file", Policy::Allow),
+                    ("write_file", Policy::Ask),
                     ("edit_file", Policy::Allow),
                     ("shell", Policy::Allow),
                 ])
@@ -921,18 +919,18 @@ pub mod tests {
                 session.id,
                 &merge(&policies(&[
                     ("get_budget", Policy::Deny),
-                    ("create_project", Policy::Allow),
+                    ("write_file", Policy::Allow),
                 ])),
             )?
             .unwrap();
             assert_eq!(stored(conn)?, r#"{"get_budget":"deny"}"#);
             assert_eq!(merged.tool_policies["get_budget"], Policy::Deny);
-            assert_eq!(merged.tool_policies["create_project"], Policy::Allow);
+            assert_eq!(merged.tool_policies["write_file"], Policy::Allow);
             let also = update(
                 conn,
                 ann,
                 session.id,
-                &merge(&policies(&[("list_projects", Policy::Ask)])),
+                &merge(&policies(&[("calculate", Policy::Ask)])),
             )?
             .unwrap();
             assert_eq!(
@@ -940,7 +938,7 @@ pub mod tests {
                 Policy::Deny,
                 "still denied"
             );
-            assert_eq!(also.tool_policies["list_projects"], Policy::Ask);
+            assert_eq!(also.tool_policies["calculate"], Policy::Ask);
             // An empty merge and a missing one change nothing.
             update(conn, ann, session.id, &merge(&BTreeMap::new()))?;
             let model = Changes {

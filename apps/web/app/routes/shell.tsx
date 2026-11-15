@@ -3,9 +3,7 @@ import { Link, Outlet, redirect, useMatches } from "react-router";
 import { api } from "../api";
 import { Backdrop } from "../backdrop";
 import type { AuthState } from "../bindings/AuthState";
-import type { Project } from "../bindings/Project";
 import { LeftSidebar, LeftToggle, UserCorner } from "../left-sidebar";
-import { settle } from "../load";
 import {
   clampSidebarWidth,
   previewSidebarWidth,
@@ -46,13 +44,12 @@ export async function clientLoader({ request }: Route.ClientLoaderArgs) {
     const { pathname, search } = new URL(request.url);
     throw redirect(`/signin?next=${encodeURIComponent(pathname + search)}`);
   }
-  // Here, not in the sidebar, so creating a project (a route action) refreshes the list.
-  return { user: auth.user, serverOwner: auth.server_owner, projects: await settle(api<Project[]>("/projects")) };
+  return { user: auth.user, serverOwner: auth.server_owner };
 }
 
 /**
- * Every navigation reloads the shell: the Director creates projects from the chat, and another
- * browser can sign this one out, neither of which is a route action here. Two loopback calls.
+ * Every navigation reloads the shell: another browser can sign this one out, which isn't a route
+ * action here. One loopback call.
  */
 export function shouldRevalidate() {
   return true;
@@ -61,7 +58,7 @@ export function shouldRevalidate() {
 export default function Shell({ loaderData }: Route.ComponentProps) {
   return (
     <ShellProvider user={loaderData.user}>
-      <Grid user={loaderData.user} serverOwner={loaderData.serverOwner} projects={loaderData.projects} />
+      <Grid user={loaderData.user} serverOwner={loaderData.serverOwner} />
     </ShellProvider>
   );
 }
@@ -71,11 +68,7 @@ export default function Shell({ loaderData }: Route.ComponentProps) {
  * right bars; expanding one widens its column, which turns its corners into rectangles, and
  * gives it an edge to drag. Behind the page, in the same grid area, is the animated backdrop.
  */
-function Grid({
-  user,
-  serverOwner,
-  projects,
-}: Pick<Route.ComponentProps["loaderData"], "user" | "serverOwner" | "projects">) {
+function Grid({ user, serverOwner }: Pick<Route.ComponentProps["loaderData"], "user" | "serverOwner">) {
   const { leftOpen, rightOpen } = usePrefs();
   const { view, setBottomSlot, settings, setSettings } = useShell();
   const matches = useMatches();
@@ -108,7 +101,7 @@ function Grid({
       </div>
 
       <aside id="left-sidebar" className="side left" aria-label="Navigation">
-        <LeftSidebar projects={projects} />
+        <LeftSidebar />
       </aside>
       <Backdrop />
       <main data-fill={handle.fill ? "" : undefined}>

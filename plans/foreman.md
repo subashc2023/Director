@@ -480,7 +480,9 @@ Each step leaves `cargo test --workspace`, fmt, clippy and `pnpm check` green, a
 
 1. **Structural: a turn holds its `Chat`**, with no change in behavior and the existing tests
    unchanged. *Built:* the turn task gets an `Arc<Chat>`; 608 tests pass unchanged.
-2. **Projects out,** with migration 28.
+2. **Projects out,** with migration 28. *Built:* 604 tests (540 in directord): three tests of the
+   gone feature and two binding exports went, migration 28's test came. Three mutants of the
+   migration each fail it.
 3. **The foreman and budgets,** with migration 29:
    - the role and its paragraph;
    - starting a foreman;

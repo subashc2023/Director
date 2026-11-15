@@ -27,7 +27,6 @@ use crate::machines::{self, Machines};
 use crate::openrouter::{self, OpenRouter, OpenRouterError};
 use crate::orgs::{self, Orgs};
 use crate::pins;
-use crate::projects;
 use crate::providers;
 use crate::public_limit::{Address, PublicLimit};
 use crate::visibility;
@@ -105,7 +104,6 @@ pub fn router(state: AppState, web_dir: Option<&Path>) -> io::Result<Router> {
     let api = Router::new()
         .route("/health", get(health))
         .merge(auth::routes().with_state(Arc::clone(&state.auth)))
-        .merge(projects::routes().with_state(state.db.clone()))
         .merge(visibility::routes().with_state(state.db.clone()))
         .merge(pins::routes().with_state(state.db))
         .merge(machines::routes().with_state(state.machines))
@@ -125,7 +123,7 @@ pub fn router(state: AppState, web_dir: Option<&Path>) -> io::Result<Router> {
         let assets = ServeDir::new(dir.join("assets"))
             .precompressed_br()
             .precompressed_gzip();
-        // Client-side routes such as /projects have no file on disk; index.html serves them.
+        // Client-side routes such as /chat have no file on disk; index.html serves them.
         let index = ServeFile::new(dir.join("index.html"))
             .precompressed_br()
             .precompressed_gzip();
@@ -776,32 +774,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn created_projects_are_listed_in_order() {
+    async fn projects_routes_are_gone() {
         let app = signed_in().await;
-        let (status, body) = send(&app, Method::GET, "/api/projects", HOST, None).await;
-        assert_eq!((status, body.as_str()), (StatusCode::OK, "[]"));
-
-        for name in ["  Alpha ", "Beta"] {
-            let (status, _) = send(
-                &app,
-                Method::POST,
-                "/api/projects",
-                HOST,
-                Some(json!({ "name": name })),
-            )
-            .await;
-            assert_eq!(status, StatusCode::CREATED);
+        for method in [Method::GET, Method::POST] {
+            let body = (method == Method::POST).then(|| json!({ "name": "Alpha" }));
+            let (status, body) = send(&app, method.clone(), "/api/projects", HOST, body).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method}");
+            assert_eq!(json_of(&body), json!({ "error": "no such API route" }));
         }
-
-        let (status, body) = send(&app, Method::GET, "/api/projects", HOST, None).await;
-        assert_eq!(status, StatusCode::OK);
-        let projects: Vec<Value> = serde_json::from_str(&body).unwrap();
-        let names: Vec<&str> = projects
-            .iter()
-            .map(|p| p["name"].as_str().unwrap())
-            .collect();
-        assert_eq!(names, ["Alpha", "Beta"]);
-        assert!(projects[0]["created_at"].as_str().unwrap().ends_with('Z'));
     }
 
     #[tokio::test]
@@ -809,7 +789,7 @@ mod tests {
         let (status, body) = send(
             &signed_in().await,
             Method::POST,
-            "/api/projects",
+            "/api/orgs",
             HOST,
             Some(json!({ "name": "   " })),
         )
@@ -838,7 +818,7 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert!(serde_json::from_str::<Value>(&body).unwrap()["error"].is_string());
 
-        let (status, body) = send(&app, Method::GET, "/projects", HOST, None).await;
+        let (status, body) = send(&app, Method::GET, "/chat", HOST, None).await;
         assert_eq!(
             (status, body.as_str()),
             (StatusCode::OK, "<!doctype html>ui")
@@ -1165,8 +1145,8 @@ mod tests {
         let app = api_only();
         let sign_in_first = json!({ "error": "sign in first" });
         for (method, uri) in [
-            (Method::GET, "/api/projects"),
-            (Method::POST, "/api/projects"),
+            (Method::GET, "/api/sessions"),
+            (Method::POST, "/api/sessions"),
             (Method::GET, "/api/me"),
             (Method::GET, "/api/me/logins"),
             (Method::GET, "/api/openrouter/balance"),
@@ -1266,7 +1246,7 @@ mod tests {
         let (status, headers, _) = send_with(
             &app,
             Method::OPTIONS,
-            "/api/projects",
+            "/api/sessions",
             HOST,
             &[
                 ("origin", "http://tauri.localhost"),
@@ -1887,7 +1867,7 @@ mod tests {
 
         for (uri, host) in [
             ("/api/health", HOST),
-            ("/api/projects", HOST),         // 401
+            ("/api/sessions", HOST),         // 401
             ("/api/health", "evil.example"), // 403 from the host guard
             ("/", HOST),
             ("/some/client/route", HOST),
@@ -1967,7 +1947,7 @@ mod tests {
         assert_eq!(headers[header::CACHE_CONTROL], "no-cache");
 
         // index.html, at / and at a client route, is checked on every load: 304 while unchanged.
-        for uri in ["/", "/projects"] {
+        for uri in ["/", "/chat"] {
             let (status, headers, body) = get(uri, accepting("br")).await;
             assert_eq!(
                 (status, body.as_str()),
@@ -2512,7 +2492,7 @@ mod tests {
 
     /// Two accounts that share no org: the operator signed up, and another with a team of its
     /// own (made here directly; an invite would put it in one of the operator's orgs). Whatever the other account asks, it sees nothing of the
-    /// operator's chats, projects, keys or machines, can change none of them, and spends none of
+    /// operator's chats, keys or machines, can change none of them, and spends none of
     /// the deployment's keys, nor uses the server's own model server.
     #[tokio::test]
     async fn another_account_sees_and_spends_nothing_of_the_operators() {
@@ -2574,16 +2554,6 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        let new_project = |name: &str| Some(json!({ "name": name }));
-        let (status, _) = as_user(
-            &app,
-            &operator,
-            Method::POST,
-            "/api/projects",
-            new_project("Operator's"),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED);
 
         // Every route that names the operator's chat or machine is a 404 to the other account.
         for (method, uri, body) in [
@@ -2635,10 +2605,8 @@ mod tests {
             assert_eq!(status, StatusCode::NOT_FOUND, "{method} {uri}: {reply}");
         }
         // Its lists hold none of the operator's things, and This computer isn't offered to it.
-        for uri in ["/api/sessions", "/api/projects"] {
-            let (status, reply) = as_user(&app, &other, Method::GET, uri, None).await;
-            assert_eq!((status, reply.as_str()), (StatusCode::OK, "[]"), "{uri}");
-        }
+        let (status, reply) = as_user(&app, &other, Method::GET, "/api/sessions", None).await;
+        assert_eq!((status, reply.as_str()), (StatusCode::OK, "[]"));
         let (status, reply) = as_user(&app, &other, Method::GET, "/api/machines", None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
@@ -2757,15 +2725,6 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
         assert!(reply.contains("first account"), "{reply}");
-        let (status, _) = as_user(
-            &app,
-            &other,
-            Method::POST,
-            "/api/projects",
-            new_project("Other's"),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED);
         let (status, _) = as_user(&app, &other, Method::DELETE, saved_key, None).await;
         assert_eq!(status, StatusCode::OK);
         let (_, reply) = as_user(&app, &operator, Method::GET, "/api/providers", None).await;
@@ -2789,18 +2748,6 @@ mod tests {
             .map(|p| &p["id"])
             .collect();
         assert!(ids.contains(&&json!("ollama")), "{ids:?}");
-        let names = |reply: &str| -> Vec<String> {
-            json_of(reply)
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|p| p["name"].as_str().unwrap().to_owned())
-                .collect()
-        };
-        let (_, reply) = as_user(&app, &operator, Method::GET, "/api/projects", None).await;
-        assert_eq!(names(&reply), ["Operator's"]);
-        let (_, reply) = as_user(&app, &other, Method::GET, "/api/projects", None).await;
-        assert_eq!(names(&reply), ["Other's"]);
         let (status, reply) = as_user(
             &app,
             &operator,
@@ -4009,7 +3956,11 @@ mod tests {
                         Default::default(),
                     )?;
                     chats.push(chat.id);
-                    crate::projects::insert(conn, team(id), "A project")?;
+                    // The table outlived the Projects feature (migration 28).
+                    conn.execute(
+                        "INSERT INTO projects (team_id, name) VALUES (?1, 'A project')",
+                        [id],
+                    )?;
                 }
                 Ok(chats)
             })

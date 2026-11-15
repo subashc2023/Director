@@ -1,7 +1,6 @@
 import {
   ChartColumn,
   ChevronUp,
-  FolderKanban,
   LogOut,
   MessagesSquare,
   PanelLeftClose,
@@ -12,20 +11,17 @@ import {
 import { useRef, useState } from "react";
 import { Link, NavLink, useLocation, useNavigate } from "react-router";
 import { api, json } from "./api";
-import type { Project } from "./bindings/Project";
 import type { User } from "./bindings/User";
 import { timeAgo } from "./format";
-import type { Settled } from "./load";
 import { errorText } from "./load";
 import { isNarrow, setPrefs, usePrefs } from "./prefs";
 import { useShell } from "./shell-state";
 
-type LeftTab = "chat" | "usage" | "projects";
+type LeftTab = "chat" | "usage";
 
 const TABS: { id: LeftTab; label: string; to: string; icon: typeof MessagesSquare }[] = [
   { id: "chat", label: "Chat", to: "/chat", icon: MessagesSquare },
   { id: "usage", label: "Usage", to: "/usage", icon: ChartColumn },
-  { id: "projects", label: "Projects", to: "/projects", icon: FolderKanban },
 ];
 
 function tabForPath(pathname: string): LeftTab {
@@ -58,7 +54,7 @@ export function LeftToggle() {
  * The left sidebar: a strip of square tabs, a column when collapsed and a row under the top bar
  * when expanded. Expanded, the current tab's list fills the rest.
  */
-export function LeftSidebar({ projects }: { projects: Settled<Project[]> }) {
+export function LeftSidebar() {
   const { leftOpen } = usePrefs();
   const { pathname } = useLocation();
   const tab = tabForPath(pathname);
@@ -78,7 +74,6 @@ export function LeftSidebar({ projects }: { projects: Settled<Project[]> }) {
         <div className="panel">
           {tab === "chat" && <ChatList />}
           {tab === "usage" && <UsageLinks />}
-          {tab === "projects" && <ProjectList projects={projects} />}
         </div>
       )}
     </>
@@ -143,34 +138,6 @@ function UsageLinks() {
         </NavLink>
       </li>
     </ul>
-  );
-}
-
-function ProjectList({ projects }: { projects: Settled<Project[]> }) {
-  if (!projects.ok) {
-    return (
-      <p role="alert" className="error">
-        Couldn't load projects: {projects.error}
-      </p>
-    );
-  }
-  return (
-    <>
-      <Link to="/projects" className="button new-chat">
-        All projects
-      </Link>
-      {projects.data.length === 0 ? (
-        <p className="muted">No projects yet.</p>
-      ) : (
-        <ul className="nav-list plain">
-          {projects.data.map((project) => (
-            <li key={project.id}>
-              <span className="nav-title">{project.name}</span>
-            </li>
-          ))}
-        </ul>
-      )}
-    </>
   );
 }
 

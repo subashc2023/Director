@@ -2,15 +2,14 @@
 //! untrusted, so a call is parsed into a typed `Tool` once (`Tool::parse`); a bad call becomes
 //! an error result the model can read and correct, never a failed turn.
 //!
-//! To add a tool: a variant, an entry in `specs`, an arm in `Tool::parse`, and an arm in
-//! `DbTool::run` (database tools) or a function the chat calls (tools that only read elsewhere).
+//! To add a tool: a variant, an entry in `specs`, an arm in `Tool::parse`, and an arm in the
+//! chat's `run_tool`.
 
 use std::collections::BTreeMap;
 
 use director_machine::Outcome;
 use director_machine::file_tools::{self, FileTool};
 use director_machine::shell::{self, ShellCall};
-use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use ts_rs::TS;
@@ -18,7 +17,6 @@ use ts_rs::TS;
 use crate::chat_completions::ToolSpec;
 use crate::money::UsdNanos;
 use crate::openrouter::{Balance, Budget, KeyStatus, OpenRouter, OpenRouterError, PeriodSpend};
-use crate::projects;
 use crate::teams::Team;
 
 /// Longest unknown tool name echoed back to the model, in characters.
@@ -27,8 +25,6 @@ const MAX_ECHOED_NAME_CHARS: usize = 64;
 /// A validated tool call, grouped by how it runs.
 #[derive(Debug, PartialEq)]
 pub enum Tool {
-    /// Runs inside the transaction that stores its result (see `DbTool::run`).
-    Db(DbTool),
     /// Reads the OpenRouter balance and this key's spend and limits (see `get_budget`). It only
     /// reads, so it runs outside any transaction: if the daemon dies before its result is stored,
     /// running it again is harmless.
@@ -43,21 +39,9 @@ pub enum Tool {
     Shell(ShellCall),
 }
 
-#[derive(Debug, PartialEq)]
-pub enum DbTool {
-    ListProjects,
-    CreateProject { name: String },
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NoArguments {}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CreateProjectArguments {
-    name: String,
-}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -90,12 +74,6 @@ struct Toolset {
 
 /// In offer order: `specs` lists the tools in the same order.
 const TOOLSETS: &[Toolset] = &[
-    Toolset {
-        id: "projects",
-        label: "Projects",
-        tools: &["list_projects", "create_project"],
-        needs_folder: false,
-    },
     Toolset {
         id: "usage",
         label: "Usage",
@@ -160,26 +138,6 @@ impl ToolSettings {
 /// The tools the model is offered.
 pub fn specs() -> Vec<ToolSpec> {
     vec![
-        ToolSpec {
-            name: "list_projects".into(),
-            description: "List every project, oldest first.".into(),
-            parameters: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
-        },
-        ToolSpec {
-            name: "create_project".into(),
-            description: "Create a project.".into(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "name": {
-                        "type": "string",
-                        "description": "1 to 200 characters."
-                    }
-                },
-                "required": ["name"],
-                "additionalProperties": false,
-            }),
-        },
         ToolSpec {
             name: "get_budget".into(),
             description: "Read the OpenRouter credit balance and this key's spend and spending limits.".into(),
@@ -339,13 +297,11 @@ pub fn specs() -> Vec<ToolSpec> {
 }
 
 /// The tools that change state when they run. Every other tool only reads.
-const WRITING_TOOLS: [&str; 4] = ["create_project", "write_file", "edit_file", "shell"];
+const WRITING_TOOLS: [&str; 3] = ["write_file", "edit_file", "shell"];
 
 /// The few words a client shows for each tool. The model reads the tool's `description`
 /// instead, which also carries the rules for calling it.
-const SUMMARIES: [(&str, &str); 10] = [
-    ("list_projects", "List all projects"),
-    ("create_project", "Create a project"),
+const SUMMARIES: [(&str, &str); 8] = [
     ("get_budget", "Check credit balance and spend"),
     ("calculate", "Do arithmetic"),
     ("list_dir", "List folder contents"),
@@ -488,16 +444,6 @@ impl Tool {
         };
         let invalid = |err: serde_json::Error| format!("invalid arguments for {name}: {err}");
         match name {
-            "list_projects" => {
-                serde_json::from_str::<NoArguments>(arguments).map_err(invalid)?;
-                Ok(Tool::Db(DbTool::ListProjects))
-            }
-            "create_project" => {
-                let args: CreateProjectArguments =
-                    serde_json::from_str(arguments).map_err(invalid)?;
-                let name = projects::parse_name(&args.name)?;
-                Ok(Tool::Db(DbTool::CreateProject { name }))
-            }
             "get_budget" => {
                 serde_json::from_str::<NoArguments>(arguments).map_err(invalid)?;
                 Ok(Tool::GetBudget)
@@ -516,24 +462,6 @@ impl Tool {
                     Some(shell) => Ok(Tool::Shell(shell)),
                     None => Err(unknown_tool(name)),
                 }
-            }
-        }
-    }
-}
-
-impl DbTool {
-    /// Runs the tool on `team`'s projects (the chat's team). Call it inside the transaction that
-    /// stores the call's result, so a call either has both its effect and its result or neither.
-    pub fn run(&self, tx: &Connection, team: Team) -> rusqlite::Result<Outcome> {
-        match self {
-            DbTool::ListProjects => {
-                let projects = projects::of_team(tx, team)?;
-                Ok(Outcome::ok(to_json(&projects)))
-            }
-            DbTool::CreateProject { name } => {
-                let project = projects::insert(tx, team, name)?;
-                tracing::info!(project_id = project.id, "project created by the Director");
-                Ok(Outcome::ok(to_json(&project)))
             }
         }
     }
@@ -863,17 +791,16 @@ mod tests {
 
     #[test]
     fn parses_valid_calls() {
-        let list = Ok(Tool::Db(DbTool::ListProjects));
-        assert_eq!(Tool::parse("list_projects", "{}"), list);
-        assert_eq!(Tool::parse("list_projects", ""), list);
-        assert_eq!(Tool::parse("list_projects", " \n"), list);
+        let budget = Ok(Tool::GetBudget);
+        assert_eq!(Tool::parse("get_budget", "{}"), budget);
+        assert_eq!(Tool::parse("get_budget", ""), budget);
+        assert_eq!(Tool::parse("get_budget", " \n"), budget);
         assert_eq!(
-            Tool::parse("create_project", r#"{"name": "  Acme "}"#),
-            Ok(Tool::Db(DbTool::CreateProject {
-                name: "Acme".into()
-            }))
+            Tool::parse("calculate", r#"{"expression": "1 + 1"}"#),
+            Ok(Tool::Calculate {
+                expression: "1 + 1".into()
+            })
         );
-        assert_eq!(Tool::parse("get_budget", "{}"), Ok(Tool::GetBudget));
     }
 
     fn dollars(usd: f64) -> UsdNanos {
@@ -971,31 +898,24 @@ mod tests {
     #[test]
     fn bad_calls_become_messages_for_the_model() {
         let cases = [
+            ("calculate", "{", "invalid arguments for calculate"),
+            ("calculate", "{}", "missing field"),
+            ("calculate", r#"{"expression":1}"#, "invalid type"),
             (
-                "create_project",
-                "{",
-                "invalid arguments for create_project",
-            ),
-            ("create_project", "{}", "missing field"),
-            ("create_project", r#"{"name":1}"#, "invalid type"),
-            (
-                "create_project",
-                r#"{"name":"a","extra":1}"#,
+                "calculate",
+                r#"{"expression":"1","extra":1}"#,
                 "unknown field",
             ),
-            ("create_project", r#"{"name":"  "}"#, "must not be empty"),
-            ("list_projects", r#"{"x":1}"#, "unknown field"),
             ("delete_everything", "{}", "unknown tool"),
+            // The Projects toolset is gone (migration 28).
+            ("list_projects", "{}", "unknown tool"),
         ];
         for (name, arguments, expected) in cases {
             let err = Tool::parse(name, arguments).unwrap_err();
             assert!(err.contains(expected), "{name} {arguments}: {err}");
         }
         let err = Tool::parse("delete_everything", "{}").unwrap_err();
-        assert!(
-            err.contains("list_projects, create_project, get_budget"),
-            "{err}"
-        );
+        assert!(err.contains("get_budget, calculate, list_dir"), "{err}");
         let err = Tool::parse("get_budget", r#"{"x":1}"#).unwrap_err();
         assert!(err.contains("unknown field"), "{err}");
     }
@@ -1013,8 +933,6 @@ mod tests {
         assert_eq!(
             names,
             [
-                "list_projects",
-                "create_project",
                 "get_budget",
                 "calculate",
                 "list_dir",
@@ -1028,9 +946,7 @@ mod tests {
         let writes: Vec<bool> = infos.iter().map(|i| i.writes).collect();
         assert_eq!(
             writes,
-            [
-                false, true, false, false, false, false, false, true, true, true
-            ]
+            [false, false, false, false, false, true, true, true]
         );
         assert!(specs().iter().all(|s| !s.description.is_empty()));
         // The model sees the output's shape; descriptions don't spend tokens restating the format.
@@ -1061,17 +977,10 @@ mod tests {
                 .map(|s| s.name)
                 .collect()
         };
-        assert_eq!(
-            offered(&[]),
-            ["list_projects", "create_project", "get_budget", "calculate"]
-        );
-        assert_eq!(offered(&["projects"]), ["get_budget", "calculate"]);
-        assert_eq!(
-            offered(&["usage"]),
-            ["list_projects", "create_project", "calculate"]
-        );
-        assert_eq!(offered(&["usage", "projects"]), ["calculate"]);
-        assert!(offered(&["usage", "projects", "calculator"]).is_empty());
+        assert_eq!(offered(&[]), ["get_budget", "calculate"]);
+        assert_eq!(offered(&["usage"]), ["calculate"]);
+        assert_eq!(offered(&["calculator"]), ["get_budget"]);
+        assert!(offered(&["usage", "calculator"]).is_empty());
     }
 
     #[test]
@@ -1082,7 +991,7 @@ mod tests {
                 .map(|s| s.name)
                 .collect()
         };
-        let all = ["projects", "usage", "calculator"];
+        let all = ["usage", "calculator"];
         assert!(offered(&all, false).is_empty());
         assert_eq!(
             offered(&all, true),
@@ -1095,12 +1004,9 @@ mod tests {
                 "shell"
             ]
         );
-        assert_eq!(
-            offered(&["projects", "usage", "calculator", "files"], true),
-            ["shell"]
-        );
-        assert!(offered(&["projects", "usage", "calculator", "files", "shell"], true).is_empty());
-        assert!(needs_folder("files") && !needs_folder("projects"));
+        assert_eq!(offered(&["usage", "calculator", "files"], true), ["shell"]);
+        assert!(offered(&["usage", "calculator", "files", "shell"], true).is_empty());
+        assert!(needs_folder("files") && !needs_folder("usage"));
     }
 
     #[test]
@@ -1130,11 +1036,11 @@ mod tests {
     #[test]
     fn hidden_toolsets_are_validated_deduplicated_and_sorted() {
         assert_eq!(
-            parse_hidden(&names(&["usage", "projects", "usage"])).unwrap(),
-            names(&["projects", "usage"])
+            parse_hidden(&names(&["usage", "calculator", "usage"])).unwrap(),
+            names(&["calculator", "usage"])
         );
         assert_eq!(parse_hidden(&[]).unwrap(), Vec::<String>::new());
-        let err = parse_hidden(&names(&["projects", "frobnicate"])).unwrap_err();
+        let err = parse_hidden(&names(&["calculator", "frobnicate"])).unwrap_err();
         assert!(err.contains("frobnicate") && err.contains("usage"), "{err}");
         // A tool's name is not a toolset's.
         assert!(parse_hidden(&names(&["get_budget"])).is_err());
@@ -1143,7 +1049,7 @@ mod tests {
 
     #[test]
     fn policy_names_are_checked_and_unset_tools_are_allowed() {
-        let ask = BTreeMap::from([("create_project".to_owned(), Policy::Ask)]);
+        let ask = BTreeMap::from([("write_file".to_owned(), Policy::Ask)]);
         assert_eq!(check_policies(&ask), Ok(()));
         let bad = BTreeMap::from([("frobnicate".to_owned(), Policy::Deny)]);
         let err = check_policies(&bad).unwrap_err();
@@ -1157,14 +1063,12 @@ mod tests {
             tool_policies: BTreeMap::from([("get_budget".to_owned(), Policy::Deny)]),
         };
         assert_eq!(settings.policy("get_budget"), Policy::Deny);
-        assert_eq!(settings.policy("list_projects"), Policy::Allow);
+        assert_eq!(settings.policy("calculate"), Policy::Allow);
         // The shell is allowed like every other tool: the sentinel reviews its calls.
         assert_eq!(settings.policy("shell"), Policy::Allow);
         assert_eq!(
             settings.all_policies(),
             BTreeMap::from([
-                ("list_projects".to_owned(), Policy::Allow),
-                ("create_project".to_owned(), Policy::Allow),
                 ("get_budget".to_owned(), Policy::Deny),
                 ("calculate".to_owned(), Policy::Allow),
                 ("list_dir".to_owned(), Policy::Allow),
@@ -1182,7 +1086,6 @@ mod tests {
         // The model is told these names; `parse` must know each of them.
         for spec in specs() {
             let args = match spec.name.as_str() {
-                "create_project" => r#"{"name":"x"}"#,
                 "calculate" => r#"{"expression":"1"}"#,
                 "list_dir" | "read_file" => r#"{"path":"."}"#,
                 "search" => r#"{"pattern":"x"}"#,
