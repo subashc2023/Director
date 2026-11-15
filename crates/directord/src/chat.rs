@@ -122,9 +122,40 @@ pub const MAX_USER_CHARS: usize = 20_000;
 /// How long `shutdown` lets stopped turns end before aborting them. A model call is cut at once;
 /// a tool call runs to its end.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
-/// The notice after a call cut by Stop whose provider reports costs.
-const STOPPED_UNPRICED: &str =
-    "Stopped while the model was replying; the call's cost wasn't reported.";
+/// What stopped a turn, which its notices and the calls it skips say.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum StopReason {
+    /// The user's Stop (`Chat::stop`).
+    User,
+    /// The server shutting down (`Chat::shutdown`).
+    Shutdown,
+}
+
+impl StopReason {
+    /// How a notice of a turn it stopped begins.
+    fn stopped(self) -> &'static str {
+        match self {
+            StopReason::User => "Stopped",
+            StopReason::Shutdown => "Stopped as the server shut down",
+        }
+    }
+
+    /// The notice after a call it cut whose provider reports costs.
+    fn cut_unpriced(self) -> String {
+        format!(
+            "{} while the model was replying; the call's cost wasn't reported.",
+            self.stopped()
+        )
+    }
+
+    /// The result of a tool call it kept from running.
+    fn not_run(self) -> &'static str {
+        match self {
+            StopReason::User => "not run: stopped by the user",
+            StopReason::Shutdown => "not run: the server shut down",
+        }
+    }
+}
 /// Once the call in flight changes, how long an events stream lets more gather before it sends
 /// it, so a fast model's tokens go out a few at a time rather than one each.
 const LIVE_BATCH: Duration = Duration::from_millis(40);
@@ -425,14 +456,14 @@ impl Slots {
     }
 
     /// Waits for `team`'s slot and the server's, and first an agent slot for an agent's turn,
-    /// showing `waiting` on the call in flight while it does. `None` when `stop` comes first.
+    /// showing `waiting` on the call in flight while it does. Why, when `stop` comes first.
     async fn take(
         &self,
         team: i64,
         agents: bool,
         live: &watch::Sender<Live>,
-        stop: &watch::Receiver<bool>,
-    ) -> Option<Slot> {
+        stop: &watch::Receiver<Option<StopReason>>,
+    ) -> Result<Slot, StopReason> {
         let team = self
             .teams
             .lock()
@@ -473,12 +504,12 @@ impl Slots {
         let mut all = std::pin::pin!(all);
         // A first poll takes free slots at once, or joins the queue for them.
         if let Some(slot) = (&mut all).now_or_never() {
-            return Some(slot);
+            return Ok(slot);
         }
         live.send_modify(|live| live.waiting = true);
         let slot = tokio::select! {
-            slot = all => Some(slot),
-            () = stopped(stop) => None,
+            slot = all => Ok(slot),
+            reason = stopped(stop) => Err(reason),
         };
         live.send_modify(|live| live.waiting = false);
         slot
@@ -576,8 +607,8 @@ enum TurnState {
     Starting { again: bool },
     Running {
         task: JoinHandle<()>,
-        /// Set to true to stop the turn; the turn holds the receiver.
-        stop: watch::Sender<bool>,
+        /// Set to stop the turn, with why; the turn holds the receiver.
+        stop: watch::Sender<Option<StopReason>>,
         /// The turn's call in flight; the turn holds the sender.
         live: watch::Receiver<Live>,
         again: bool,
@@ -1747,7 +1778,7 @@ impl Chat {
         if let Some(TurnState::Running { task, stop, .. }) = self.lock().sessions.get(&id)
             && !task.is_finished()
         {
-            stop.send_replace(true);
+            stop.send_replace(Some(StopReason::User));
         }
     }
 
@@ -1854,7 +1885,7 @@ impl Chat {
             turns.sessions.get(&id),
             Some(TurnState::Starting { again: true })
         );
-        let (stop, stopped) = watch::channel(false);
+        let (stop, stopped) = watch::channel(None);
         let (sender, live) = watch::channel(Live::default());
         let task = tokio::spawn(run_turn(Arc::clone(self), id, stopped, sender, start));
         let running = TurnState::Running {
@@ -2390,7 +2421,7 @@ impl Chat {
         let mut tasks = Vec::new();
         for (_, turn) in running {
             if let TurnState::Running { task, stop, .. } = turn {
-                stop.send_replace(true);
+                stop.send_replace(Some(StopReason::Shutdown));
                 tasks.push(task);
             }
         }
@@ -2641,7 +2672,7 @@ enum Start {
 async fn run_turn(
     chat: Arc<Chat>,
     session: i64,
-    stop: watch::Receiver<bool>,
+    stop: watch::Receiver<Option<StopReason>>,
     live: watch::Sender<Live>,
     start: Start,
 ) {
@@ -2707,7 +2738,7 @@ async fn run_turn(
 /// is compacted (`compaction`), and so is one the provider refuses as too long, once a turn.
 async fn drive_turn(
     chat: &Arc<Chat>,
-    stop: &watch::Receiver<bool>,
+    stop: &watch::Receiver<Option<StopReason>>,
     live: &watch::Sender<Live>,
     start: Start,
     stats: &mut TurnStats,
@@ -2727,8 +2758,9 @@ async fn drive_turn(
         .await;
     };
     let woken = matches!(start, Start::Woken);
-    let Some(_slot) = env.slots.take(team.id, woken, live, stop).await else {
-        return notice(db, session, "Stopped.").await;
+    let _slot = match env.slots.take(team.id, woken, live, stop).await {
+        Ok(slot) => slot,
+        Err(reason) => return notice(db, session, format!("{}.", reason.stopped())).await,
     };
     let mut started = Instant::now();
     let turn = Turn {
@@ -2798,8 +2830,8 @@ async fn drive_turn(
             return notice(db, session, why).await;
         }
         calls += 1;
-        if *stop.borrow() {
-            return notice(db, session, "Stopped.").await;
+        if let Some(reason) = stop_asked(stop) {
+            return notice(db, session, format!("{}.", reason.stopped())).await;
         }
         if started.elapsed() >= limits.time {
             let why = format!(
@@ -2943,10 +2975,11 @@ async fn drive_turn(
         live.send_modify(|live| live.entry = Some(entry));
 
         if cut {
+            let reason = stop_reason(stop);
             let why = if reply.cost.is_some() {
-                "Stopped."
+                format!("{}.", reason.stopped())
             } else {
-                STOPPED_UNPRICED
+                reason.cut_unpriced()
             };
             return notice(db, session, why).await;
         }
@@ -3029,7 +3062,7 @@ struct Turn<'a> {
     db: &'a Db,
     inference: &'a Inference,
     session: i64,
-    stop: &'a watch::Receiver<bool>,
+    stop: &'a watch::Receiver<Option<StopReason>>,
     live: &'a watch::Sender<Live>,
     /// `TurnLimits::first_retry_wait`.
     first_retry_wait: Duration,
@@ -3079,7 +3112,7 @@ impl Turn<'_> {
             next_call();
             let ended = self
                 .inference
-                .complete(route, call, stopped(self.stop))
+                .complete(route, call, stopped(self.stop).map(drop))
                 .await;
             let err = match ended {
                 Ok(Ended::Replied(reply)) => return Ok(Called::Replied(reply)),
@@ -3099,8 +3132,8 @@ impl Turn<'_> {
             notice(self.db, self.session, why).await?;
             tokio::select! {
                 () = tokio::time::sleep(wait) => attempt += 1,
-                () = stopped(self.stop) => {
-                    notice(self.db, self.session, "Stopped.").await?;
+                reason = stopped(self.stop) => {
+                    notice(self.db, self.session, format!("{}.", reason.stopped())).await?;
                     return Ok(Called::Stopped);
                 }
             }
@@ -3233,8 +3266,11 @@ impl Turn<'_> {
         let reply = match self.call_model(route, &call).await? {
             Called::Replied(reply) => reply,
             Called::Cut { .. } => {
-                let why = "Stopped while compacting; nothing was compacted, and the summary \
-                           call's cost wasn't reported.";
+                let why = format!(
+                    "{} while compacting; nothing was compacted, and the summary call's cost \
+                     wasn't reported.",
+                    stop_reason(self.stop).stopped()
+                );
                 notice(self.db, session, why).await?;
                 return Ok(Compacted::Stopped);
             }
@@ -3319,11 +3355,23 @@ async fn window_of(inference: &Inference, route: &Route, model: &str) -> u32 {
         .unwrap_or(compaction::UNKNOWN_WINDOW)
 }
 
-/// Finishes once the turn is stopped. An error means the sender is gone (`shutdown` drops it
-/// after setting it): a stop either way.
-async fn stopped(stop: &watch::Receiver<bool>) {
+/// Finishes once the turn is stopped, with why (`stop_reason`).
+async fn stopped(stop: &watch::Receiver<Option<StopReason>>) -> StopReason {
     let mut stopping = stop.clone();
-    let _ = stopping.wait_for(|stop| *stop).await;
+    // An error means the sender is gone, which `stop_reason` takes as a stop.
+    let _ = stopping.wait_for(Option::is_some).await;
+    stop_reason(stop)
+}
+
+/// Why the turn was stopped, if it was: a copy, so no lock is held across an await after it.
+fn stop_asked(stop: &watch::Receiver<Option<StopReason>>) -> Option<StopReason> {
+    *stop.borrow()
+}
+
+/// Why the turn was stopped, once it was. A sender gone without a reason is the server stopping
+/// too: only `shutdown` drops a running turn's sender, after setting it.
+fn stop_reason(stop: &watch::Receiver<Option<StopReason>>) -> StopReason {
+    stop.borrow().unwrap_or(StopReason::Shutdown)
 }
 
 /// How long to wait before trying failed attempt `attempt` (from 1) of a model call again, or
@@ -3403,7 +3451,7 @@ fn cut_reply(live: &Live, model: &str, cost: Option<UsdNanos>) -> Completion {
 async fn answer_pending(
     chat: &Arc<Chat>,
     session: i64,
-    stop: &watch::Receiver<bool>,
+    stop: &watch::Receiver<Option<StopReason>>,
     approved: Option<&str>,
     denials: &mut u32,
 ) -> rusqlite::Result<bool> {
@@ -3418,8 +3466,8 @@ async fn answer_pending(
         })
         .await?;
     for (index, call) in &pending {
-        if *stop.borrow() {
-            skip(db, session, call, "not run: stopped by the user").await?;
+        if let Some(reason) = stop_asked(stop) {
+            skip(db, session, call, reason.not_run()).await?;
         } else if *denials >= DENIALS_IN_A_ROW {
             let why = format!("not run: the sentinel denied {DENIALS_IN_A_ROW} calls in a row");
             skip(db, session, call, &why).await?;
@@ -3486,7 +3534,7 @@ async fn run_tool(
     settings: &sessions::Settings,
     call: &ToolCall,
     approved: bool,
-    stop: &watch::Receiver<bool>,
+    stop: &watch::Receiver<Option<StopReason>>,
 ) -> rusqlite::Result<CallStep> {
     let Chat { db, env, .. } = &**chat;
     let Some(toolset) = tools::toolset_of(&call.name) else {
@@ -3583,8 +3631,8 @@ async fn run_tool(
                 .await?;
             // Stopped while the review ran, which can take seconds: the review counts in the
             // spend, but the call doesn't run.
-            if *stop.borrow() {
-                skip(db, session, call, "not run: stopped by the user").await?;
+            if let Some(reason) = stop_asked(stop) {
+                skip(db, session, call, reason.not_run()).await?;
                 return Ok(CallStep::Answered);
             }
             match reviewed.verdict {
@@ -3625,7 +3673,7 @@ async fn run_tool(
         let answer = if stoppable {
             let mut stopping = stop.clone();
             // False when the sender is gone without a stop: then only the answer ends the wait.
-            let stopped = async move { stopping.wait_for(|stop| *stop).await.is_ok() };
+            let stopped = async move { stopping.wait_for(Option::is_some).await.is_ok() };
             tokio::select! {
                 answer = &mut asked => answer,
                 true = stopped => {
@@ -3657,8 +3705,8 @@ async fn run_tool(
                     .sentinel
                     .review(db, session, settings, call, sentinel::PROTECTED_WRITE)
                     .await?;
-                if *stop.borrow() {
-                    skip(db, session, call, "not run: stopped by the user").await?;
+                if let Some(reason) = stop_asked(stop) {
+                    skip(db, session, call, reason.not_run()).await?;
                     return Ok(CallStep::Answered);
                 }
                 match (reviewed.stage, reviewed.verdict) {
@@ -4035,6 +4083,10 @@ mod tests {
     /// The arguments of a `calculate` call that answers "1": a tool any chat may call, which needs
     /// no folder and changes nothing.
     const ONE: &str = r#"{"expression":"1"}"#;
+
+    /// The notice after the user's Stop cut a call whose provider reports costs.
+    const STOPPED_UNPRICED: &str =
+        "Stopped while the model was replying; the call's cost wasn't reported.";
 
     struct Harness {
         chat: Arc<Chat>,
@@ -5161,7 +5213,11 @@ mod tests {
             panic!()
         };
         assert_eq!(text.as_deref(), Some("Hel"));
-        assert_eq!(notice_text(&entries[2]), STOPPED_UNPRICED);
+        assert_eq!(
+            notice_text(&entries[2]),
+            "Stopped as the server shut down while the model was replying; the call's cost \
+             wasn't reported."
+        );
         assert_eq!(h.chat.running_turns(), 0);
     }
 
@@ -10886,6 +10942,53 @@ mod tests {
         }
     }
 
+    /// Queues a brief from `parent` for `agent`, as `delegate` does, and wakes it.
+    async fn brief_by_hand(h: &Harness, agent: i64, parent: i64) {
+        h.db.call(move |conn| chat_store::queue_from(conn, agent, parent, "Go."))
+            .await
+            .unwrap();
+        h.chat.wake(agent).await.unwrap();
+    }
+
+    /// A worker the server stops says so in its report, which waits for its foreman: nothing is
+    /// woken while the server stops.
+    #[tokio::test]
+    async fn a_worker_the_server_stops_reports_that_and_wakes_no_one() {
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            streams_then_holds(&[delta(json!({ "content": "Hel" }))]),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let worker = hire(&h, SESSION, "worker", 10_000_000).await;
+        brief_by_hand(&h, worker, SESSION).await;
+        h.streamed(worker, "Hel").await;
+
+        tokio::time::timeout(Duration::from_secs(1), h.chat.shutdown())
+            .await
+            .expect("shutdown cuts the call");
+        let queued =
+            h.db.call(|conn| chat_store::queued(conn, SESSION))
+                .await
+                .unwrap();
+        assert_eq!(queued.len(), 1, "{queued:?}");
+        assert_eq!(
+            queued[0].text,
+            format!(
+                "Worker #{worker} (hired) stopped without a final answer: Stopped as the server \
+                 shut down while the model was replying; the call's cost wasn't reported."
+            )
+        );
+        assert_eq!(queued[0].from, Some(worker));
+        assert_eq!(h.chat.running_turns(), 0);
+        assert_eq!(
+            h.fake.seen().len(),
+            2,
+            "the price list and the worker's call"
+        );
+    }
+
     /// The ids of the agents `parent` hired.
     async fn hired_by(h: &Harness, parent: i64) -> Vec<i64> {
         h.db.call(move |conn| agents::hired_by(conn, parent))
@@ -11387,21 +11490,12 @@ mod tests {
         for _ in 0..4 {
             workers.push(hire(&h, SESSION, "worker", 10_000_000).await);
         }
-        let brief = |worker: i64| {
-            let h = &h;
-            async move {
-                h.db.call(move |conn| chat_store::queue_from(conn, worker, SESSION, "Go."))
-                    .await
-                    .unwrap();
-                h.chat.wake(worker).await.unwrap();
-            }
-        };
         for (i, &worker) in workers[..3].iter().enumerate() {
-            brief(worker).await;
+            brief_by_hand(&h, worker, SESSION).await;
             g.arrived.wait(i).await;
         }
 
-        brief(workers[3]).await;
+        brief_by_hand(&h, workers[3], SESSION).await;
         waiting(&h, workers[3]).await;
         let own = h.new_session("vendor/model").await;
         h.chat.send(h.user, own, "mine".into(), None).await.unwrap();

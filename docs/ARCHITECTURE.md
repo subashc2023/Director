@@ -400,7 +400,8 @@ dependency plus a string type in the UI.
   thinking, never tool calls or native content. The cost is unknown, so the spend counts the call
   as unpriced. A tool call in progress runs to its end, except a shell command, which Stop kills
   with everything it started. Shutdown stops turns the same way
-  (`plans/stop-cancels-the-call.md`).
+  (`plans/stop-cancels-the-call.md`), and their notices and skipped calls say the server shut
+  down, as a hired agent's report then does.
 - **A failed model call is tried again, visibly.** A network failure, rate limit, 5xx or
   overloaded provider gets up to three retries, after 2, 4 and 8 s, or the provider's
   `Retry-After` (at most 60 s). Each retry writes a notice, and Stop cuts the wait. The wire
