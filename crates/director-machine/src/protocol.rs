@@ -8,6 +8,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::context::{self, LoadedContext};
+#[cfg(test)]
+use crate::context::{LoadedFile, SkillRef};
 use crate::file_tools::FileTool;
 use crate::folders::{self, FolderListing, Roots};
 use crate::shell::{self, ShellCall, Shells};
@@ -80,6 +83,10 @@ pub enum Op {
     /// Stop: kills the shell running for this tool call, with everything it started. Its `Run`
     /// then answers that it was stopped.
     Cancel { call_id: String },
+    /// A chat's project instructions and skills, for its system prompt: the `AGENTS.md` (else
+    /// `CLAUDE.md`) in each of its `folders` (stored resolved) and their parents within what this
+    /// machine shares, and the skills in the folders themselves (`context`).
+    LoadContext { folders: Vec<String> },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -98,6 +105,9 @@ pub enum Answer {
     Refused(String),
     /// To `Cancel`: whether a shell was running for that call (it is stopping now).
     Cancelled(bool),
+    /// To `LoadContext`: what was found, or why not (a message for the client: a folder that
+    /// isn't shared here).
+    Context(Result<LoadedContext, String>),
 }
 
 /// What a machine serves from.
@@ -194,6 +204,9 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
             })
         }
         Op::Cancel { call_id } => Answer::Cancelled(shared.shells.cancel(&call_id)),
+        Op::LoadContext { folders } => {
+            Answer::Context(context::load(&folders, data_dir, &shared.roots))
+        }
     }
 }
 
@@ -323,6 +336,9 @@ mod tests {
             Op::Cancel {
                 call_id: "c1".to_owned(),
             },
+            Op::LoadContext {
+                folders: vec!["/w".to_owned()],
+            },
             request.op,
         ] {
             let json = serde_json::to_string(&Request { id: 1, op }).unwrap();
@@ -355,6 +371,20 @@ mod tests {
             Answer::NeedsApproval,
             Answer::Refused("no".to_owned()),
             Answer::Cancelled(true),
+            Answer::Context(Ok(LoadedContext {
+                instructions: vec![LoadedFile {
+                    path: "/w/AGENTS.md".to_owned(),
+                    text: "hi".to_owned(),
+                    cut: false,
+                }],
+                skills: vec![SkillRef {
+                    name: "n".to_owned(),
+                    description: "d".to_owned(),
+                    path: "/w/.agents/skills/n/SKILL.md".to_owned(),
+                }],
+                skipped: vec!["/w/x: no".to_owned()],
+            })),
+            Answer::Context(Err("no".to_owned())),
         ] {
             let json = serde_json::to_string(&Reply { id: 1, answer }).unwrap();
             let back: Reply = serde_json::from_str(&json).unwrap();

@@ -464,6 +464,7 @@ fn describe(op: &Op) -> String {
         Op::CheckFolders { folders } => format!("checked {} folder(s)", folders.len()),
         Op::Run { tool, .. } => format!("ran {tool}"),
         Op::Cancel { .. } => "stopped a shell".to_owned(),
+        Op::LoadContext { folders } => format!("read context in {} folder(s)", folders.len()),
     }
 }
 

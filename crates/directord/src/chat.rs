@@ -1843,7 +1843,9 @@ async fn run_tool(
                     _ => return Ok(CallStep::Waiting),
                 }
             }
-            Ok(Answer::Folders(_) | Answer::Checked(_) | Answer::Cancelled(_)) => (
+            Ok(
+                Answer::Folders(_) | Answer::Checked(_) | Answer::Cancelled(_) | Answer::Context(_),
+            ) => (
                 Outcome::error("the machine's answer isn't a tool's result"),
                 None,
             ),
