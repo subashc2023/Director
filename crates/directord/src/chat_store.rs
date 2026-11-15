@@ -324,10 +324,10 @@ fn newest_context(
 /// `now.tool_specs` are the tools offered now), right after the transcript's newest entry, the
 /// user message it goes with: a system entry, the whole prompt with the tools frozen, when the
 /// branch has none yet or a tool is offered that its newest one didn't freeze; else what changed
-/// since the branch's newest system or context entry, if anything the model is told did. Never
-/// between a message and its parent, so a message's versions stay siblings. `unread`: why the
-/// folders' instruction files and skills couldn't be read; the branch keeps the ones it had
-/// (`ChatContext::keep_files_of`).
+/// since the branch's newest system or context entry, if anything the model is told did, frozen
+/// tools turned off included (`ContextSnapshot::tools_off`). Never between a message and its
+/// parent, so a message's versions stay siblings. `unread`: why the folders' instruction files
+/// and skills couldn't be read; the branch keeps the ones it had (`ChatContext::keep_files_of`).
 pub fn refresh_context(
     conn: &Connection,
     session: i64,
@@ -353,6 +353,11 @@ pub fn refresh_context(
                 .iter()
                 .all(|tool| frozen.iter().any(|old| old.name == tool.name)) =>
         {
+            now.snapshot.tools_off = frozen
+                .iter()
+                .filter(|old| !now.tool_specs.iter().any(|tool| tool.name == old.name))
+                .map(|old| old.name.clone())
+                .collect();
             now.tool_specs = Vec::new();
             match context::change_text(&before.snapshot, &now) {
                 Some(text) => ("context", text),
@@ -924,6 +929,7 @@ pub fn insert_compaction(
     let id = conn.last_insert_rowid();
     if let Some(mut now) = newest_context(conn, session, "('system', 'context')")? {
         now.snapshot.tools = !tools.is_empty();
+        now.snapshot.tools_off = Vec::new();
         now.tool_specs.clone_from(tools);
         let json = serde_json::to_string(&now).expect("a context always serializes");
         conn.execute(
@@ -2161,6 +2167,44 @@ mod tests {
         // replies before it went with another prompt and tools, so their thinking goes.
         assert_eq!(on.messages[2], Message::User("q2".into()));
         assert_eq!(thinking(&on.messages), [false, false, true]);
+    }
+
+    #[tokio::test]
+    async fn a_compaction_freezes_only_the_tools_on_and_nothing_is_told_after_it() {
+        let db = open().await;
+        let (entries, history) = db
+            .call(|conn| {
+                insert_user(conn, S, "q1", None)?; // 1
+                let both = with_tools(&["/w"], &["calculate", "get_budget"]);
+                refresh_context(conn, S, both, None)?; // 2: system
+                insert_user(conn, S, "q2", None)?; // 3
+                refresh_context(conn, S, chat_context(&["/w"]), None)?; // 4: get_budget is off
+                let new = NewCompaction {
+                    text: "Summary.".into(),
+                    first_kept: 3,
+                    tokens_before: 1,
+                    tools: vec![spec("calculate")],
+                };
+                insert_compaction(conn, S, None, "openrouter", &reply(None, vec![]), &new)?; // 5, 6
+                insert_user(conn, S, "q3", None)?; // 7
+                refresh_context(conn, S, chat_context(&["/w"]), None)?; // nothing changed
+                Ok((entries(conn, S, None)?, history(conn, S)?))
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            kinds(&entries),
+            [
+                "user",
+                "system",
+                "user",
+                "context",
+                "compaction",
+                "system",
+                "user"
+            ]
+        );
+        assert_eq!(history.frozen.unwrap().tools, [spec("calculate")]);
     }
 
     #[tokio::test]

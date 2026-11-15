@@ -26,6 +26,11 @@ folders: Array<string>,
  */
 tools: boolean, 
 /**
+ * The tools the system entry froze that are off now (their toolset hidden, or no folder for
+ * them): still sent, refused if called, and named to the model. Empty on a system entry.
+ */
+tools_off: Array<string>, 
+/**
  * UTC, `YYYY-MM-DD`.
  */
 date: string, 

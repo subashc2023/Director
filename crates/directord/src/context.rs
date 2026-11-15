@@ -77,7 +77,7 @@ pub fn system_text(context: &ChatContext) -> String {
     let snapshot = &context.snapshot;
     let mut lines = vec![computer_line(snapshot), folders_line(snapshot)];
     if !snapshot.tools {
-        lines.push(tools_line(false));
+        lines.push(tools_line(snapshot));
     }
     lines.push(date_line(snapshot));
     let mut text = format!("{BASE_PROMPT}\n\nEnvironment:\n{}", lines.join("\n"));
@@ -106,8 +106,8 @@ pub fn change_text(before: &ContextSnapshot, now: &ChatContext) -> Option<String
     if before.folders != after.folders {
         parts.push(folders_line(after));
     }
-    if before.tools != after.tools {
-        parts.push(tools_line(after.tools));
+    if (before.tools, &before.tools_off) != (after.tools, &after.tools_off) {
+        parts.push(tools_line(after));
     }
     if before.date != after.date {
         parts.push(date_line(after));
@@ -151,11 +151,19 @@ fn folders_line(snapshot: &ContextSnapshot) -> String {
     }
 }
 
-fn tools_line(tools: bool) -> String {
-    if tools {
-        "- Tools: offered again; the request lists them".to_owned()
-    } else {
-        "- Tools: none in this chat; you can only talk".to_owned()
+/// What the model is told of its tools: that it has none, or which of those the request still
+/// lists are off (`ContextSnapshot::tools_off`).
+fn tools_line(snapshot: &ContextSnapshot) -> String {
+    match (snapshot.tools, snapshot.tools_off.as_slice()) {
+        (false, []) => "- Tools: none in this chat; you can only talk".to_owned(),
+        (false, _) => {
+            "- Tools: all off now, so calls to them are refused; you can only talk".to_owned()
+        }
+        (true, []) => "- Tools: every one listed is on again".to_owned(),
+        (true, off) => format!(
+            "- Tools off now, so calls to them are refused: {}",
+            off.join(", ")
+        ),
     }
 }
 
@@ -195,6 +203,10 @@ pub struct ContextSnapshot {
     pub folders: Vec<String>,
     /// Whether any tool is offered.
     pub tools: bool,
+    /// The tools the system entry froze that are off now (their toolset hidden, or no folder for
+    /// them): still sent, refused if called, and named to the model. Empty on a system entry.
+    #[serde(default)]
+    pub tools_off: Vec<String>,
     /// UTC, `YYYY-MM-DD`.
     pub date: String,
     /// The folders' `AGENTS.md` or `CLAUDE.md` files, outermost first.
@@ -329,5 +341,34 @@ mod tests {
         let mut same = before.clone();
         same.snapshot.instructions[0].cut = true;
         assert_eq!(change_text(&before.snapshot, &same), None);
+    }
+
+    #[test]
+    fn tools_turned_off_are_named_until_they_are_on_again() {
+        let on = context(&["C:\\w"], true);
+        let mut some_off = on.clone();
+        some_off.snapshot.tools_off = vec!["get_budget".into(), "calculate".into()];
+        let mut all_off = context(&["C:\\w"], false);
+        all_off.snapshot.tools_off = vec!["calculate".into()];
+        let told = |before: &ChatContext, after: &ChatContext| {
+            change_text(&before.snapshot, after).map(|text| {
+                text.strip_prefix("The chat's context changed:\n")
+                    .unwrap()
+                    .to_owned()
+            })
+        };
+        assert_eq!(
+            told(&on, &some_off).as_deref(),
+            Some("- Tools off now, so calls to them are refused: get_budget, calculate")
+        );
+        assert_eq!(told(&some_off, &some_off), None);
+        assert_eq!(
+            told(&some_off, &all_off).as_deref(),
+            Some("- Tools: all off now, so calls to them are refused; you can only talk")
+        );
+        assert_eq!(
+            told(&all_off, &on).as_deref(),
+            Some("- Tools: every one listed is on again")
+        );
     }
 }

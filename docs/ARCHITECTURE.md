@@ -126,7 +126,8 @@ features:
     - `calculator`: `calculate`, arithmetic in 64-bit floating point, for testing tool calls.
   - **Tool settings per session:**
     - A hidden toolset's tools aren't offered to a new chat or branch, and are refused if called
-      anyway. A chat already under way keeps sending them until its next system entry (below).
+      anyway. A chat already under way keeps sending them until its next system entry (below),
+      and its next message tells the model which are off.
     - Each tool is allow (the default), ask or deny. Deny keeps the tool offered and answers each
       call with an error.
     - **Ask** ends the turn and stores the waiting call on the session. Nothing waits in memory.

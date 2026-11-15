@@ -6177,10 +6177,16 @@ mod tests {
         patch_tools(&h, SESSION, json!({ "hidden_toolsets": ["usage"] })).await;
         let entries = h.say("two").await;
 
-        // The tools go as the first message's system entry froze them, word for word.
+        // The tools go as the first message's system entry froze them, word for word, and the
+        // model is told which is off with the message that follows the change.
         let seen = h.fake.seen();
         assert_eq!(seen[1].body["tools"], seen[0].body["tools"]);
         assert_eq!(seen[2].body["tools"], seen[0].body["tools"]);
+        assert_eq!(
+            seen[1].body["messages"].as_array().unwrap().last().unwrap()["content"],
+            "The chat's context changed:\n\
+             - Tools off now, so calls to them are refused: get_budget\n\ntwo"
+        );
         assert_eq!(
             results(&entries),
             [(
