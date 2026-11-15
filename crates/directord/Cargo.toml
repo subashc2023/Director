@@ -16,6 +16,9 @@ dotenvy = "=0.15.7"
 # Paths as the OS resolves them, without Windows' `\\?\` prefix where it isn't needed (the data
 # directory). Already in the build through aws-lc-sys, at this version.
 dunce = "=1.0.5"
+# The stream of a chat's server-sent events (`unfold`). Already in the build through axum, at this
+# version.
+futures-util = { version = "=0.3.34", default-features = false }
 getrandom = "=0.4.3"
 # rustls (aws-lc-rs) with the OS trust store; no system proxy lookup, no implicit JSON or
 # decompression. We read bodies ourselves, with a size cap, and parse them with serde_json.

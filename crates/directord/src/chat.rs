@@ -24,17 +24,20 @@
 //! that is someone else's is `NotFound`, the same as a missing one.
 
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::{Path, Query, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
 use director_machine::Outcome;
 use director_machine::protocol::{Answer, Op};
+use futures_util::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::watch;
@@ -113,9 +116,17 @@ const STOPPED_UNPRICED: &str =
 /// How long `/live` waits for something new before answering with nothing: under the web
 /// client's own 10-second request timeout.
 const LIVE_WAIT: Duration = Duration::from_secs(8);
-/// Once something new arrives, how long `/live` lets more gather before it answers, so a fast
-/// model's tokens go out a few to a request rather than one each.
+/// Once something new arrives, how long `/live` (and an events stream) lets more gather before it
+/// answers, so a fast model's tokens go out a few at a time rather than one each.
 const LIVE_BATCH: Duration = Duration::from_millis(40);
+/// How often an events stream reads its session for what the call in flight doesn't announce:
+/// tool results, notices, the queue, the title.
+const EVENTS_CHECK: Duration = Duration::from_secs(1);
+/// After the followed turn ends, how long an events stream waits before reading the session: the
+/// turn's task is marked finished a moment after it drops its call in flight.
+const EVENTS_ENDED_WAIT: Duration = Duration::from_millis(5);
+/// How often an idle events stream sends a comment, so proxies keep its connection open.
+const EVENTS_KEEPALIVE: Duration = Duration::from_secs(15);
 
 /// Numbers each model call, so a client's offsets into one call's text are never applied to
 /// another's, in this session or the next turn.
@@ -1478,6 +1489,41 @@ impl Chat {
         Ok(update)
     }
 
+    /// The call in flight of the session's running turn, unless it has none: no turn, one still
+    /// starting, or one that has just dropped it on ending.
+    fn live_receiver(&self, id: i64) -> Option<watch::Receiver<Live>> {
+        match self.lock().sessions.get(&id) {
+            Some(TurnState::Running { task, live, .. })
+                if !task.is_finished() && live.has_changed().is_ok() =>
+            {
+                Some(live.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// An events stream over `user`'s session `id`, sending entries after `after`; `NotFound`
+    /// before anything is sent.
+    async fn follow(
+        self: &Arc<Self>,
+        user: UserId,
+        id: i64,
+        after: Option<i64>,
+    ) -> Result<Follow, SessionError> {
+        self.owned(user, id).await?;
+        Ok(Follow {
+            chat: Arc::clone(self),
+            user,
+            session: id,
+            after,
+            sent_state: None,
+            sent_live: LiveQuery::default(),
+            live: None,
+            next_check: Instant::now(),
+            done: false,
+        })
+    }
+
     /// What the session's next model call would carry and what its calls have cost so far.
     pub async fn context(&self, user: UserId, id: i64) -> Result<SessionContext, SessionError> {
         self.owned(user, id).await?;
@@ -1631,6 +1677,143 @@ impl Chat {
         })
         .await
         .expect("every turn ends within TEST_TURN_LIMIT");
+    }
+}
+
+/// One events stream (`GET /api/sessions/:id/events`): the session it follows, what it has sent,
+/// and the running turn's call in flight. The call in flight wakes it the moment it streams, or
+/// stores its reply, or the next call starts, and a read every `EVENTS_CHECK` covers the rest.
+struct Follow {
+    chat: Arc<Chat>,
+    user: UserId,
+    session: i64,
+    /// The newest entry sent; the entries after it go out next.
+    after: Option<i64>,
+    /// The last `state` sent, without its entries: another goes out when it changes.
+    sent_state: Option<String>,
+    /// What has been sent of the call in flight.
+    sent_live: LiveQuery,
+    /// The running turn's call in flight; `None` while no turn runs, or one is still starting.
+    live: Option<watch::Receiver<Live>>,
+    /// When the session is read next, whatever the call in flight does.
+    next_check: Instant,
+    /// The final `state` has gone out: the session's turn is over.
+    done: bool,
+}
+
+/// What woke an events stream.
+enum Woke {
+    /// The call in flight changed.
+    Live,
+    /// The followed turn dropped its call in flight: it has ended, its entries all stored.
+    Ended,
+    /// `next_check` came.
+    Check,
+}
+
+impl Follow {
+    /// The next events to send: a `state` when the session changed, then what's new of the call
+    /// in flight. `None` once the final `state` has gone out, or when the session can't be read
+    /// (deleted, or a database error; a client reconnects).
+    async fn next(&mut self) -> Option<Vec<Event>> {
+        while !self.done {
+            let woke = self.wait().await;
+            match woke {
+                Woke::Live => tokio::time::sleep(LIVE_BATCH).await,
+                Woke::Ended => {
+                    self.live = None;
+                    tokio::time::sleep(EVENTS_ENDED_WAIT).await;
+                }
+                Woke::Check => {}
+            }
+            // The call as it is now. A read after this holds every reply it names, so a reply's
+            // entry goes out before the call after it replaces its live copy.
+            let live = self
+                .live
+                .as_mut()
+                .map(|live| live.borrow_and_update().clone());
+            let read = !matches!(woke, Woke::Live)
+                || Instant::now() >= self.next_check
+                || live.as_ref().is_some_and(|live| {
+                    live.call != self.sent_live.call
+                        || (live.entry.is_some() && !self.sent_live.stored)
+                });
+            let mut events = Vec::new();
+            if read {
+                match self.state().await {
+                    Ok(state) => events.extend(state),
+                    Err(SessionError::NotFound) => return None,
+                    Err(err) => {
+                        tracing::warn!(session = self.session, ?err, "an events stream ended");
+                        return None;
+                    }
+                }
+            }
+            if let Some(live) = live
+                && !self.done
+                && live.is_news_for(&self.sent_live)
+            {
+                let update = live.update_for(&self.sent_live, true);
+                self.sent_live = LiveQuery {
+                    call: update.call,
+                    thinking: update.thinking_end,
+                    text: update.text_end,
+                    stored: update.entry.is_some(),
+                };
+                let event = Event::default().event("live").json_data(&update);
+                events.push(event.expect("a live update serializes"));
+            }
+            if !events.is_empty() {
+                return Some(events);
+            }
+        }
+        None
+    }
+
+    async fn wait(&mut self) -> Woke {
+        let check = tokio::time::sleep_until(self.next_check);
+        match &mut self.live {
+            Some(live) => tokio::select! {
+                changed = live.changed() => match changed {
+                    Ok(()) => Woke::Live,
+                    Err(_) => Woke::Ended,
+                },
+                () = check => Woke::Check,
+            },
+            None => {
+                check.await;
+                Woke::Check
+            }
+        }
+    }
+
+    /// Reads the session: a `state` event when anything changed since the last one sent, and the
+    /// turn to follow (the same one while it runs, else whichever runs now).
+    async fn state(&mut self) -> Result<Option<Event>, SessionError> {
+        let mut state = self.chat.state(self.user, self.session, self.after).await?;
+        self.next_check = Instant::now() + EVENTS_CHECK;
+        let running = self.chat.live_receiver(self.session);
+        let same =
+            matches!((&self.live, &running), (Some(ours), Some(now)) if ours.same_channel(now));
+        if !same {
+            self.live = running;
+        }
+        self.done = !state.session.running;
+        let entries = std::mem::take(&mut state.entries);
+        let rest = serde_json::to_string(&state).expect("a session state serializes");
+        if entries.is_empty() && self.sent_state.as_ref() == Some(&rest) {
+            return Ok(None);
+        }
+        self.sent_state = Some(rest);
+        self.after = entries.last().map(ChatEntry::id).or(self.after);
+        state.entries = entries;
+        let mut event = Event::default().event("state");
+        if let Some(after) = self.after {
+            event = event.id(after.to_string());
+        }
+        Ok(Some(
+            event.json_data(&state).expect("a session state serializes"),
+        ))
     }
 }
 
@@ -2758,12 +2941,51 @@ pub fn routes() -> Router<Arc<Chat>> {
         .route("/sessions/{id}/export", get(export))
         .route("/sessions/{id}/context", get(context))
         .route("/sessions/{id}/live", get(live))
+        .route("/sessions/{id}/events", get(events))
         .route("/tools", get(list_tools))
+}
+
+/// The session as it changes while its turn runs, as server-sent events (see `Follow`):
+/// - `state`: a `SessionState` with the entries after the last one sent; its id is the newest
+///   entry sent, which a reconnecting `EventSource` sends back as `Last-Event-ID`.
+/// - `live`: a `LiveUpdate`, what's new of the call in flight.
+///
+/// The first event is a `state`, and the stream ends after a `state` whose session isn't running
+/// (at once without a running turn). `Last-Event-ID` takes precedence over `after`.
+async fn events(
+    State(chat): State<Arc<Chat>>,
+    Extension(user): Extension<UserId>,
+    Path(id): Path<i64>,
+    Query(query): Query<After>,
+    headers: HeaderMap,
+) -> Result<Response, SessionError> {
+    let resumed = match headers.get("last-event-id") {
+        Some(value) => Some(
+            value
+                .to_str()
+                .ok()
+                .and_then(|id| id.parse::<i64>().ok())
+                .ok_or_else(|| SessionError::Invalid("Last-Event-ID must be an entry id".into()))?,
+        ),
+        None => None,
+    };
+    let follow = chat.follow(user, id, resumed.or(query.after)).await?;
+    let events = stream::unfold(follow, |mut follow| async move {
+        let events = follow.next().await?;
+        Some((
+            stream::iter(events.into_iter().map(Ok::<_, Infallible>)),
+            follow,
+        ))
+    })
+    .flatten();
+    Ok(Sse::new(events)
+        .keep_alive(KeepAlive::new().interval(EVENTS_KEEPALIVE))
+        .into_response())
 }
 
 /// What a client already has of the call in flight: the `call` and offsets the last answer gave
 /// (all 0 at first), and whether that answer named the call's stored entry.
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LiveQuery {
     #[serde(default)]
@@ -4885,6 +5107,268 @@ mod tests {
         assert_eq!(after["running"], false);
     }
 
+    /// One server-sent event, as `EventStream` reads it.
+    #[derive(Debug)]
+    struct SentEvent {
+        kind: String,
+        id: Option<i64>,
+        data: Value,
+    }
+
+    /// `SESSION`'s events stream, read one event at a time.
+    struct EventStream {
+        body: Body,
+        buffer: String,
+    }
+
+    impl EventStream {
+        /// `GET /sessions/{SESSION}/events{query}` with `headers`; panics unless it's a 200 stream.
+        async fn open(app: &Router, query: &str, headers: &[(&str, &str)]) -> Self {
+            let mut request = Request::builder().uri(format!("/sessions/{SESSION}/events{query}"));
+            for (name, value) in headers {
+                request = request.header(*name, *value);
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.headers()[header::CONTENT_TYPE],
+                "text/event-stream"
+            );
+            EventStream {
+                body: response.into_body(),
+                buffer: String::new(),
+            }
+        }
+
+        /// The next event, skipping keepalive comments; `None` once the stream has ended. Fails
+        /// the test when nothing comes for 10 s.
+        async fn next(&mut self) -> Option<SentEvent> {
+            loop {
+                if let Some(end) = self.buffer.find("\n\n") {
+                    let block: String = self.buffer.drain(..end + 2).collect();
+                    let field = |name: &str| {
+                        block
+                            .lines()
+                            .find_map(|line| line.strip_prefix(name)?.strip_prefix(": "))
+                    };
+                    let Some(kind) = field("event") else { continue };
+                    return Some(SentEvent {
+                        kind: kind.to_owned(),
+                        id: field("id").map(|id| id.parse().unwrap()),
+                        data: serde_json::from_str(field("data").unwrap()).unwrap(),
+                    });
+                }
+                let frame = tokio::time::timeout(Duration::from_secs(10), self.body.frame())
+                    .await
+                    .expect("an event, or the end, within 10 s")?
+                    .unwrap();
+                if let Ok(data) = frame.into_data() {
+                    self.buffer.push_str(std::str::from_utf8(&data).unwrap());
+                }
+            }
+        }
+
+        /// Every event until the stream ends.
+        async fn rest(mut self) -> Vec<SentEvent> {
+            let mut events = Vec::new();
+            while let Some(event) = self.next().await {
+                events.push(event);
+            }
+            events
+        }
+    }
+
+    /// The ids of a `state` event's entries.
+    fn sent_ids(event: &SentEvent) -> Vec<i64> {
+        event.data["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["id"].as_i64().unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn the_events_stream_sends_the_call_as_it_streams_then_its_stored_reply_and_ends() {
+        use crate::chat_completions::fake::{Part, sse_bytes};
+        let chunk = |delta: Value, finish: Option<&str>| json!({ "model": "vendor/model", "choices": [{ "index": 0, "delta": delta, "finish_reason": finish }] });
+        let (halfway, streamed) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let reply = Reply::stream(vec![
+            Part::Bytes(sse_bytes(&[
+                chunk(json!({ "reasoning": "Greet é." }), None),
+                chunk(json!({ "content": "Hel" }), None),
+            ])),
+            Part::Wait(Arc::clone(&halfway)),
+            Part::Bytes(sse_bytes(&[chunk(json!({ "content": "lo!" }), None)])),
+            Part::Wait(Arc::clone(&streamed)),
+            Part::Bytes(sse_bytes(&[
+                json!({ "model": "vendor/model", "usage": { "prompt_tokens": 5, "completion_tokens": 2, "cost": 0.000_001 },
+                        "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }] }),
+                json!("[DONE]"),
+            ])),
+        ]);
+        let h = harness(vec![reply]).await;
+        let app = app(&h);
+        let Ok(SendReply::Started { entry }) =
+            h.chat.send(h.user, SESSION, "hi".into(), None).await
+        else {
+            panic!("the turn starts")
+        };
+        h.streamed(SESSION, "Hel").await;
+        let mut stream = EventStream::open(&app, &format!("?after={}", entry.id()), &[]).await;
+
+        // The session first, running, with what came after the message: no reply yet.
+        let first = stream.next().await.unwrap();
+        assert_eq!(first.kind, "state");
+        assert_eq!(first.data["session"]["running"], true);
+        let sent: Vec<i64> = sent_ids(&first);
+        let kinds: Vec<&Value> = first.data["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| &entry["kind"])
+            .collect();
+        assert!(kinds.iter().all(|kind| *kind != "assistant"), "{first:?}");
+        let asked = *sent.last().unwrap_or(&entry.id());
+        assert_eq!(first.id, Some(asked));
+        // Then the call as it streams: the first update has it whole, the rest continue it.
+        let (mut thinking, mut text, mut call) = (String::new(), String::new(), None);
+        let mut read_live = async |stream: &mut EventStream, until: &str| {
+            while text != until {
+                let live = stream.next().await.unwrap();
+                assert_eq!(live.kind, "live", "{live:?}");
+                assert_eq!(live.data["reset"], call.is_none(), "{live:?}");
+                call.get_or_insert(live.data["call"].clone());
+                assert_eq!(Some(&live.data["call"]), call.as_ref());
+                thinking.push_str(live.data["thinking"].as_str().unwrap());
+                text.push_str(live.data["text"].as_str().unwrap());
+            }
+        };
+        read_live(&mut stream, "Hel").await;
+        // A client reconnecting now gets nothing it had again, and the call whole.
+        let mut again =
+            EventStream::open(&app, "?after=0", &[("last-event-id", &asked.to_string())]).await;
+        assert_eq!(sent_ids(&again.next().await.unwrap()), Vec::<i64>::new());
+        let live = again.next().await.unwrap();
+        assert_eq!(
+            (
+                &live.data["reset"],
+                &live.data["thinking"],
+                &live.data["text"]
+            ),
+            (&json!(true), &json!("Greet é."), &json!("Hel"))
+        );
+        drop(again);
+        halfway.notify_one();
+        read_live(&mut stream, "Hello!").await;
+        assert_eq!(thinking, "Greet é.");
+        streamed.notify_one();
+
+        // The stored reply, once, and last a state that isn't running; then the stream ends.
+        let rest = stream.rest().await;
+        let states: Vec<&SentEvent> = rest.iter().filter(|e| e.kind == "state").collect();
+        let ids: Vec<i64> = states.iter().flat_map(|e| sent_ids(e)).collect();
+        h.chat.wait_for_turn(SESSION).await;
+        let reply = h.transcript().await[1].id();
+        assert_eq!(ids, [reply], "{rest:?}");
+        assert!(states.iter().all(|e| e.id == Some(reply)), "{rest:?}");
+        let last = rest.last().unwrap();
+        assert_eq!(
+            (last.kind.as_str(), &last.data["session"]["running"]),
+            ("state", &json!(false))
+        );
+    }
+
+    #[tokio::test]
+    async fn without_a_running_turn_the_events_stream_sends_one_state_from_where_the_client_is() {
+        let h = harness(vec![text_reply("Hi.")]).await;
+        let app = app(&h);
+        h.say("hello").await;
+        let entries = h.full_transcript_of(SESSION).await;
+        let [.., asked, reply] = entries.as_slice() else {
+            panic!("{entries:?}")
+        };
+        let (asked, reply) = (asked.id(), reply.id());
+
+        let events = EventStream::open(&app, &format!("?after={asked}"), &[])
+            .await
+            .rest()
+            .await;
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].kind, "state");
+        assert_eq!(events[0].data["session"]["running"], false);
+        assert_eq!(
+            (sent_ids(&events[0]), events[0].id),
+            (vec![reply], Some(reply))
+        );
+
+        // Last-Event-ID, which a reconnecting client sends, wins over `after`.
+        let events = EventStream::open(
+            &app,
+            &format!("?after={asked}"),
+            &[("last-event-id", &reply.to_string())],
+        )
+        .await
+        .rest()
+        .await;
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(sent_ids(&events[0]), Vec::<i64>::new());
+
+        let request = Request::builder()
+            .uri(format!("/sessions/{SESSION}/events"))
+            .header("last-event-id", "nope")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn the_events_stream_sends_a_stored_reply_before_the_next_call_replaces_it() {
+        let g = gated(vec![
+            calls_reply(&[("c1", "list_projects", "{}")]),
+            text_reply("None yet."),
+        ]);
+        let h = harness(g.replies).await;
+        let Ok(SendReply::Started { entry }) =
+            h.chat.send(h.user, SESSION, "list them".into(), None).await
+        else {
+            panic!("the turn starts")
+        };
+        g.arrived.wait(0).await;
+        let mut stream = EventStream::open(&app(&h), &format!("?after={}", entry.id()), &[]).await;
+        assert_eq!(stream.next().await.unwrap().kind, "state");
+        let first = stream.next().await.unwrap();
+        assert_eq!(first.kind, "live", "{first:?}");
+        // The stream reads nothing while it isn't read: it sees the turn next with the reply
+        // stored, its tool run and the next call started, all at once.
+        g.gates[0].notify_one();
+        g.arrived.wait(1).await;
+        let mut before = Vec::new();
+        loop {
+            let event = stream.next().await.unwrap();
+            if event.kind == "live" && event.data["call"] != first.data["call"] {
+                break;
+            }
+            before.push(event);
+        }
+        let reply_sent = before.iter().any(|e| {
+            e.kind == "state"
+                && e.data["entries"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|entry| entry["kind"] == "assistant")
+        });
+        assert!(reply_sent, "{before:#?}");
+        g.gates[1].notify_one();
+        stream.rest().await;
+    }
+
     #[tokio::test]
     async fn another_users_session_is_404_everywhere_and_nothing_happens() {
         let h = harness(vec![text_reply("never sent")]).await;
@@ -4906,6 +5390,7 @@ mod tests {
             (Method::POST, format!("{uri}/stop"), Some(json!({}))),
             (Method::GET, format!("{uri}/context"), None),
             (Method::GET, format!("{uri}/live"), None),
+            (Method::GET, format!("{uri}/events"), None),
             // A session that doesn't exist at all answers the same way.
             (Method::GET, "/sessions/999".to_owned(), None),
         ] {

@@ -144,6 +144,12 @@ features:
     long poll on it: it answers once there is more than the client's offsets say it has, the
     call changes, or the turn ends (or after 8 s), and names the reply's entry once stored so
     the client swaps the streamed copy for it (`plans/streaming-and-parity.md`).
+    `GET /api/sessions/:id/events` serves both as one response of server-sent events while the
+    turn runs: a `state` (the session and its new entries) whenever it changes, and a `live`
+    update as the call streams. The call in flight wakes it when it streams, stores its reply or
+    the next call starts; a read every second covers the rest (tool results, notices, the
+    queue). It ends after the turn, and a reconnect resumes from `Last-Event-ID`, the newest
+    entry sent (`plans/host-load-and-tenancy.md`).
   - **Versions and branches.** A session's entries form a tree (`parent_id`). Editing or retrying
     a user message stores a new version of it (`version_of`), which follows the same entry, and
     the turn continues from there. The session's `head_id` is the newest entry of the branch on

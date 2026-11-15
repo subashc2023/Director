@@ -316,6 +316,10 @@ Each leaves `cargo test --workspace`, fmt, clippy and `pnpm check` green, and ca
   model server listening on its tailnet address. The machine relay doesn't carry model calls, and
   nothing needs it to. The label stays "Ollama" and the provider id stays `ollama` (stored in
   chats); renaming the label is a follow-up if you want it.
+- **2026-11-14, step 2: `futures-util` as a direct dependency,** pinned `=0.3.34`, for the
+  stream's `unfold`. `Sse` takes a `Stream`, and nothing directord depends on directly makes
+  one. It is already in the build through axum, tower and hyper-util at that version, so no
+  new code is compiled, as with `regex` and `dunce` before it.
 
 ## Progress
 
@@ -323,7 +327,9 @@ Each leaves `cargo test --workspace`, fmt, clippy and `pnpm check` green, and ca
   68,045 gzip), the whole UI from 569 KB to 173 KB. A second load in a browser took all 23
   assets from its cache and revalidated `index.html` (300 bytes). `react-router build` empties
   `build/client`, so no compressed copy outlives its file.
-- [ ] 2. Events stream
+- [x] 2. Events stream, beside `/live`. Eight mutants caught by three new tests and the 404
+  test. "Live news after the final state" is caught by timing (the test sees it when the turn
+  has ended by the stream's last read), not by construction.
 - [ ] 3. Client on the stream, `/live` removed
 - [ ] 4. Turn slots
 - [ ] 5. Ollama only when set, owner's teams only

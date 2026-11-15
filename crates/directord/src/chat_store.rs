@@ -117,6 +117,20 @@ pub enum ChatEntry {
     },
 }
 
+impl ChatEntry {
+    pub fn id(&self) -> i64 {
+        match self {
+            ChatEntry::User { id, .. }
+            | ChatEntry::Assistant { id, .. }
+            | ChatEntry::ToolResult { id, .. }
+            | ChatEntry::Notice { id, .. }
+            | ChatEntry::System { id, .. }
+            | ChatEntry::Context { id, .. }
+            | ChatEntry::Compaction { id, .. } => *id,
+        }
+    }
+}
+
 /// The columns `entry_from_row` reads, from `chat_entries` unaliased. `reasoning_details` is
 /// deliberately absent: the UI doesn't need it. `versions` is a user entry's siblings of its kind,
 /// as a JSON array; `review` a tool result's review, as `sentinel::review_json!` reads it.
@@ -1250,7 +1264,7 @@ mod tests {
 
     fn shown(conn: &Connection) -> rusqlite::Result<Shown> {
         let entries = entries(conn, S, None)?;
-        let ids = entries.iter().map(entry_id).collect();
+        let ids = entries.iter().map(ChatEntry::id).collect();
         let versions = entries
             .into_iter()
             .filter_map(|entry| match entry {
@@ -1259,18 +1273,6 @@ mod tests {
             })
             .collect();
         Ok((ids, versions))
-    }
-
-    fn entry_id(entry: &ChatEntry) -> i64 {
-        match entry {
-            ChatEntry::User { id, .. }
-            | ChatEntry::Assistant { id, .. }
-            | ChatEntry::ToolResult { id, .. }
-            | ChatEntry::Notice { id, .. }
-            | ChatEntry::System { id, .. }
-            | ChatEntry::Context { id, .. }
-            | ChatEntry::Compaction { id, .. } => *id,
-        }
     }
 
     #[tokio::test]
