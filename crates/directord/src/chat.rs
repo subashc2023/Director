@@ -187,9 +187,13 @@ pub struct LiveUpdate {
     pub entry: Option<i64>,
 }
 
-/// The chat's context as its settings give it: where its tools run, its folders, and whether any
-/// tool is offered. The date is filled in when it is stored (`chat_store::refresh_context`).
-fn chat_context(machine: Option<&OnMachine>, folders: &[String], tools: bool) -> ChatContext {
+/// The chat's context as its settings give it: where its tools run, its folders, and the tools
+/// it is offered. The date is filled in when it is stored (`chat_store::refresh_context`).
+fn chat_context(
+    machine: Option<&OnMachine>,
+    folders: &[String],
+    offered: Vec<ToolSpec>,
+) -> ChatContext {
     let (computer, os) = match machine {
         Some(machine) => (machine.name.clone(), machine.os.clone()),
         None => (
@@ -202,10 +206,11 @@ fn chat_context(machine: Option<&OnMachine>, folders: &[String], tools: bool) ->
             computer,
             os,
             folders: folders.to_vec(),
-            tools,
+            tools: !offered.is_empty(),
             ..ContextSnapshot::default()
         },
         texts: Vec::new(),
+        tool_specs: offered,
     }
 }
 
@@ -219,19 +224,39 @@ fn fallback_prompt(
     let mut context = chat_context(
         settings.machine.as_ref(),
         &settings.folders,
-        offers_tools(settings),
+        offered_tools(settings),
     );
     context.snapshot.date = chat_store::today(conn)?;
     Ok(context::system_text(&context))
 }
 
-/// Whether a session with these settings is offered any tool.
-fn offers_tools(settings: &sessions::Settings) -> bool {
-    !tools::offered_specs(
+/// The tools a session with these settings is offered now. A branch's calls send the ones its
+/// system entry froze (`request_head`); these decide when it freezes them again, and what runs.
+fn offered_tools(settings: &sessions::Settings) -> Vec<ToolSpec> {
+    tools::offered_specs(
         &settings.tools.hidden_toolsets,
         !settings.folders.is_empty(),
     )
-    .is_empty()
+}
+
+/// The system prompt and tools the branch's next call sends: what its newest system entry froze
+/// (`chat_store::frozen`), and for what that lacks, the ones it would get now. A branch from
+/// before system entries or frozen tools gets its own with its next message.
+fn request_head(
+    conn: &rusqlite::Connection,
+    settings: &sessions::Settings,
+    frozen: Option<chat_store::Frozen>,
+) -> rusqlite::Result<(String, Vec<ToolSpec>)> {
+    let (system, tools) = match frozen {
+        Some(frozen) => (frozen.system, frozen.tools),
+        None => (fallback_prompt(conn, settings)?, Vec::new()),
+    };
+    let tools = if tools.is_empty() {
+        offered_tools(settings)
+    } else {
+        tools
+    };
+    Ok((system, tools))
 }
 
 /// Characters of the `tools` array a request with `tools` carries; none is sent without tools.
@@ -742,10 +767,10 @@ impl Chat {
         &self,
         machine: Option<&OnMachine>,
         folders: &[String],
-        tools: bool,
+        offered: Vec<ToolSpec>,
         this_computer: bool,
     ) -> (ChatContext, Option<String>) {
-        let mut context = chat_context(machine, folders, tools);
+        let mut context = chat_context(machine, folders, offered);
         if folders.is_empty() {
             return (context, None);
         }
@@ -803,7 +828,7 @@ impl Chat {
             .read_context(
                 settings.machine.as_ref(),
                 &settings.folders,
-                offers_tools(&settings),
+                offered_tools(&settings),
                 settings.this_computer,
             )
             .await)
@@ -915,7 +940,7 @@ impl Chat {
         let offered = tools::offered_specs(&tools.hidden_toolsets, !folders.is_empty());
         // Folders on this computer passed its check above, so the account may use it.
         let (context, unread) = self
-            .read_context(machine.as_ref(), &folders, !offered.is_empty(), true)
+            .read_context(machine.as_ref(), &folders, offered, true)
             .await;
         let machine_id = machine.map(|machine| machine.id);
 
@@ -1156,12 +1181,9 @@ impl Chat {
     /// needs. `NotConfigured` without the key the call needs, as for a message.
     pub async fn next_request(&self, user: UserId, id: i64) -> Result<NextRequest, SessionError> {
         self.owned(user, id).await?;
-        let (system, history, settings) = self.db.call(move |conn| read_request(conn, id)).await?;
+        let (system, specs, history, settings) =
+            self.db.call(move |conn| read_request(conn, id)).await?;
         let (provider, team) = callable(&settings).map_err(SessionError::Invalid)?;
-        let specs = tools::offered_specs(
-            &settings.tools.hidden_toolsets,
-            !settings.folders.is_empty(),
-        );
         let messages = request_messages(system, history);
         let call = Call {
             model: &settings.model,
@@ -1474,14 +1496,7 @@ impl Chat {
         let context = self
             .db
             .call(move |conn| {
-                let specs = tools::offered_specs(
-                    &settings.tools.hidden_toolsets,
-                    !settings.folders.is_empty(),
-                );
-                let prompt = match chat_store::system_prompt(conn, id)? {
-                    Some(prompt) => prompt,
-                    None => fallback_prompt(conn, &settings)?,
-                };
+                let (prompt, specs) = request_head(conn, &settings, chat_store::frozen(conn, id)?)?;
                 sessions::context(
                     conn,
                     id,
@@ -1781,7 +1796,7 @@ async fn drive_turn(
                 Err(why) => return notice(db, session, why).await,
             };
             let window = window_of(inference, team, provider, &settings.model).await;
-            let estimate = turn.estimate(&settings).await?;
+            let estimate = turn.estimate().await?;
             let compacted = turn
                 .compact(
                     &settings,
@@ -1844,19 +1859,16 @@ async fn drive_turn(
         deliver(db, session, env.queue.take(session)).await?;
 
         // The session's model and tool settings are read before every call, so a change made
-        // during a turn applies from the next call. The system prompt is the branch's own, as
-        // its system entry froze it; the model learns of a change with the next user message.
+        // during a turn applies from the next call: which tools run, not which are sent. The
+        // system prompt and tools are the branch's own, as its system entry froze them; the
+        // model learns of a change with the next user message.
         let (system, history, settings, provider, team, specs, window, estimate) = loop {
-            let (system, history, settings) =
+            let (system, specs, history, settings) =
                 db.call(move |conn| read_request(conn, session)).await?;
             let (provider, team) = match callable(&settings) {
                 Ok(callable) => callable,
                 Err(why) => return notice(db, session, why).await,
             };
-            let specs = tools::offered_specs(
-                &settings.tools.hidden_toolsets,
-                !settings.folders.is_empty(),
-            );
             let window = window_of(inference, team, provider, &settings.model).await;
             let fixed = compaction::tokens(system.chars().count())
                 .saturating_add(compaction::tokens(tool_chars(&specs)));
@@ -2007,20 +2019,17 @@ async fn drive_turn(
     }
 }
 
-/// What the session's next model call is made from, read as one: its branch's system prompt
-/// (the one it would get now, for a branch from before system entries), its history, and its
-/// settings. The turn and `Chat::next_request` both build from it.
+/// What the session's next model call is made from, read as one: its branch's system prompt and
+/// tools (`request_head`), its history, and its settings. The turn and `Chat::next_request` both
+/// build from it.
 fn read_request(
     conn: &rusqlite::Connection,
     session: i64,
-) -> rusqlite::Result<(String, Vec<Message>, sessions::Settings)> {
+) -> rusqlite::Result<(String, Vec<ToolSpec>, Vec<Message>, sessions::Settings)> {
     let history = chat_store::history(conn, session)?;
     let settings = sessions::settings(conn, session)?;
-    let system = match history.system {
-        Some(system) => system,
-        None => fallback_prompt(conn, &settings)?,
-    };
-    Ok((system, history.messages, settings))
+    let (system, tools) = request_head(conn, &settings, history.frozen)?;
+    Ok((system, tools, history.messages, settings))
 }
 
 /// A call's messages: the system prompt, then the history.
@@ -2143,22 +2152,17 @@ impl Turn<'_> {
         }
     }
 
-    /// The branch's context size as the next call would send it (`chat_store::context_estimate`)
-    /// with `settings`, for a compaction's `tokens_before`.
-    async fn estimate(&self, settings: &sessions::Settings) -> rusqlite::Result<u32> {
+    /// The branch's context size as the next call would send it (`chat_store::context_estimate`),
+    /// for a compaction's `tokens_before`.
+    async fn estimate(&self) -> rusqlite::Result<u32> {
         let session = self.session;
-        let specs = tools::offered_specs(
-            &settings.tools.hidden_toolsets,
-            !settings.folders.is_empty(),
-        );
-        let tools = compaction::tokens(tool_chars(&specs));
         self.db
             .call(move |conn| {
-                let system = match chat_store::system_prompt(conn, session)? {
-                    Some(system) => system,
-                    None => fallback_prompt(conn, &sessions::settings(conn, session)?)?,
-                };
-                let fixed = compaction::tokens(system.chars().count()).saturating_add(tools);
+                let settings = sessions::settings(conn, session)?;
+                let (system, specs) =
+                    request_head(conn, &settings, chat_store::frozen(conn, session)?)?;
+                let fixed = compaction::tokens(system.chars().count())
+                    .saturating_add(compaction::tokens(tool_chars(&specs)));
                 chat_store::context_estimate(conn, session, fixed)
             })
             .await
@@ -2247,6 +2251,7 @@ impl Turn<'_> {
             text,
             first_kept: source.first_kept,
             tokens_before,
+            tools: offered_tools(settings),
         };
         let cost = reply.cost;
         let id = self
@@ -3147,9 +3152,10 @@ mod tests {
         /// The system prompt of `SESSION`'s branch on screen.
         async fn system_prompt(&self) -> Option<String> {
             self.db
-                .call(|conn| chat_store::system_prompt(conn, SESSION))
+                .call(|conn| chat_store::frozen(conn, SESSION))
                 .await
                 .unwrap()
+                .map(|frozen| frozen.system)
         }
 
         /// The `messages` of request number `n` (0-based) the fake received.
@@ -6160,6 +6166,126 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_toolset_hidden_between_turns_stays_in_the_request_and_is_refused() {
+        let h = harness(vec![
+            text_reply("a"),
+            calls_reply(&[("c1", "get_budget", "{}")]),
+            text_reply("couldn't"),
+        ])
+        .await;
+        h.say("one").await;
+        patch_tools(&h, SESSION, json!({ "hidden_toolsets": ["usage"] })).await;
+        let entries = h.say("two").await;
+
+        // The tools go as the first message's system entry froze them, word for word.
+        let seen = h.fake.seen();
+        assert_eq!(seen[1].body["tools"], seen[0].body["tools"]);
+        assert_eq!(seen[2].body["tools"], seen[0].body["tools"]);
+        assert_eq!(
+            results(&entries),
+            [(
+                "c1".to_owned(),
+                "get_budget isn't offered in this session".to_owned(),
+                true
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_toolset_shown_again_freezes_the_tools_once_more() {
+        let h = harness(vec![text_reply("a"), text_reply("b"), text_reply("c")]).await;
+        patch_tools(&h, SESSION, json!({ "hidden_toolsets": ["usage"] })).await;
+        h.say("one").await;
+        patch_tools(&h, SESSION, json!({ "hidden_toolsets": [] })).await;
+        h.say("two").await;
+        h.say("three").await;
+
+        assert_eq!(
+            h.request_tools(0).unwrap(),
+            ["list_projects", "create_project", "calculate"]
+        );
+        assert_eq!(
+            h.request_tools(1).unwrap(),
+            ["list_projects", "create_project", "get_budget", "calculate"]
+        );
+        {
+            let seen = h.fake.seen();
+            assert_eq!(seen[2].body["tools"], seen[1].body["tools"]);
+        }
+        let systems = h
+            .full_transcript_of(SESSION)
+            .await
+            .iter()
+            .filter(|e| matches!(e, ChatEntry::System { .. }))
+            .count();
+        assert_eq!(
+            systems, 2,
+            "the first message's, and the one that froze get_budget"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_tools_go_as_the_system_entry_froze_them_not_as_this_build_words_them() {
+        let h = harness(vec![text_reply("a"), text_reply("b")]).await;
+        h.say("one").await;
+        // As an earlier build that worded calculate differently froze it.
+        h.db.call(|conn| {
+            conn.execute(
+                "UPDATE chat_entries
+                 SET context_json = json_set(context_json, '$.tool_specs[3].description', 'Old.')
+                 WHERE kind = 'system'",
+                [],
+            )
+        })
+        .await
+        .unwrap();
+        h.say("two").await;
+
+        let seen = h.fake.seen();
+        assert_eq!(seen[1].body["tools"][3]["function"]["name"], "calculate");
+        assert_eq!(seen[1].body["tools"][3]["function"]["description"], "Old.");
+        assert_ne!(seen[0].body["tools"][3]["function"]["description"], "Old.");
+    }
+
+    #[tokio::test]
+    async fn a_system_entry_from_before_frozen_tools_sends_the_ones_offered_until_it_freezes() {
+        let h = harness(vec![text_reply("a"), text_reply("b")]).await;
+        h.say("one").await;
+        // As a build before frozen tools stored it.
+        h.db.call(|conn| {
+            conn.execute(
+                "UPDATE chat_entries SET context_json = json_remove(context_json, '$.tool_specs')
+                 WHERE kind = 'system'",
+                [],
+            )
+        })
+        .await
+        .unwrap();
+        patch_tools(&h, SESSION, json!({ "hidden_toolsets": ["usage"] })).await;
+        let uri = format!("/sessions/{SESSION}/request");
+        let (_, view) = call(&app(&h), Method::GET, &uri, None).await;
+        let names: Vec<&str> = view["body"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["list_projects", "create_project", "calculate"]);
+
+        // Its next message freezes them.
+        h.say("two").await;
+        assert_eq!(
+            h.request_tools(1).unwrap(),
+            ["list_projects", "create_project", "calculate"]
+        );
+        let kinds = kinds(&h.full_transcript_of(SESSION).await);
+        assert_eq!(
+            kinds,
+            ["user", "system", "assistant", "user", "system", "assistant"]
+        );
+    }
+
+    #[tokio::test]
     async fn the_system_prompt_is_the_same_on_every_call_of_every_turn() {
         let h = harness(vec![
             calls_reply(&[("c1", "calculate", r#"{"expression":"1+1"}"#)]),
@@ -6188,8 +6314,22 @@ mod tests {
     #[tokio::test]
     async fn a_folder_change_reaches_the_model_with_the_next_message_and_the_prompt_stays() {
         let h = harness(vec![text_reply("one"), text_reply("two")]).await;
-        h.say("first").await;
         let ws = give_folder(&h).await;
+        h.say("first").await;
+        // A second folder turns on no tool: only the change is told.
+        let other = h.files.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        let other = dunce::canonicalize(other).unwrap();
+        let other = other.to_str().unwrap().to_owned();
+        let folders = json!([ws, other]).to_string();
+        h.db.call(move |conn| {
+            conn.execute(
+                "UPDATE chat_sessions SET folders = ?1 WHERE id = ?2",
+                rusqlite::params![folders, SESSION],
+            )
+        })
+        .await
+        .unwrap();
         h.say("second").await;
 
         let second = h.request_messages(1);
@@ -6198,8 +6338,13 @@ mod tests {
             h.request_messages(0)[0],
             "the prompt stays as it was"
         );
+        {
+            let seen = h.fake.seen();
+            assert_eq!(seen[1].body["tools"], seen[0].body["tools"]);
+        }
         let change = format!(
-            "The chat's context changed:\n- Folders: {ws} (shell commands start here)\n\nsecond"
+            "The chat's context changed:\n- Folders: {ws} (shell commands start here), {other}\
+             \n\nsecond"
         );
         assert_eq!(second.last().unwrap()["content"], change.as_str());
         // The transcript shows the change after the message it came with.
@@ -6213,6 +6358,36 @@ mod tests {
                 "context",
                 "assistant"
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_chats_first_folder_freezes_the_file_tools_in_a_fresh_system_prompt() {
+        let h = harness(vec![text_reply("one"), text_reply("two")]).await;
+        h.say("first").await;
+        let ws = give_folder(&h).await;
+        h.say("second").await;
+
+        let (first, second) = (h.request_messages(0), h.request_messages(1));
+        assert_ne!(second[0], first[0]);
+        let folders = format!("\n- Folders: {ws} (shell commands start here)\n");
+        assert!(second[0]["content"].as_str().unwrap().contains(&folders));
+        // The prompt holds the change, so the message comes as it was written.
+        assert_eq!(second.last().unwrap()["content"], "second");
+        assert_eq!(
+            h.request_tools(1).unwrap()[4..],
+            [
+                "list_dir",
+                "read_file",
+                "search",
+                "write_file",
+                "edit_file",
+                "shell"
+            ]
+        );
+        assert_eq!(
+            kinds(&h.full_transcript_of(SESSION).await),
+            ["user", "system", "assistant", "user", "system", "assistant"]
         );
     }
 
@@ -6652,8 +6827,8 @@ mod tests {
             })
         );
 
-        // Denying a tool keeps it offered, so the estimate stays; hiding a toolset shrinks it;
-        // hiding all of them zeroes it.
+        // Denying a tool keeps it offered, and hiding every toolset keeps them in the request the
+        // system entry froze: the estimate stays.
         call(
             &app,
             Method::PATCH,
@@ -6667,20 +6842,11 @@ mod tests {
             &app,
             Method::PATCH,
             &format!("/sessions/{SESSION}"),
-            Some(json!({ "hidden_toolsets": ["usage"] })),
-        )
-        .await;
-        let (_, fewer) = call(&app, Method::GET, &uri, None).await;
-        assert!(fewer["tool_tokens"].as_u64().unwrap() < after["tool_tokens"].as_u64().unwrap());
-        call(
-            &app,
-            Method::PATCH,
-            &format!("/sessions/{SESSION}"),
             Some(json!({ "hidden_toolsets": ["usage", "projects", "calculator"] })),
         )
         .await;
-        let (_, none) = call(&app, Method::GET, &uri, None).await;
-        assert_eq!(none["tool_tokens"], 0);
+        let (_, hidden) = call(&app, Method::GET, &uri, None).await;
+        assert_eq!(hidden["tool_tokens"], after["tool_tokens"]);
     }
 
     #[tokio::test]

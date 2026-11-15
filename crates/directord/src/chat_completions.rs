@@ -192,11 +192,12 @@ pub enum Native {
 }
 
 impl Native {
-    /// The content of a reply a compaction kept, as it may go back: Claude's thinking blocks are
-    /// bound to the conversation before them, which the summary replaced, so they go. OpenAI's
-    /// reasoning isn't bound that way (the paid check sent it back after a compaction), and
-    /// OpenRouter's is left as it was.
-    pub fn after_compaction(self) -> Native {
+    /// The content of a reply from before a change to what comes before it (a compaction
+    /// replaced the conversation, or a system entry the system prompt and tools), as it may go
+    /// back: Claude's thinking blocks are bound to all of that, so they go. OpenAI's reasoning
+    /// isn't bound that way (the paid check sent it back after a compaction), and OpenRouter's is
+    /// left as it was.
+    pub fn after_prefix_change(self) -> Native {
         match self {
             Native::Anthropic(content) => Native::Anthropic(anthropic::without_thinking(content)),
             other => other,

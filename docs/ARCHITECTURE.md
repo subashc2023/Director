@@ -89,9 +89,10 @@ features:
       price list (`pricing.rs`, read at most hourly), cache and long-prompt prices included; a
       model it doesn't list is unpriced. Ollama calls cost nothing.
     - **Claude's thinking** is replayed verbatim in every turn, so the history only grows and each
-      call reads the one before it from the cache. Only the replies a compaction kept lose theirs,
-      since their signatures are bound to what the summary replaced. If a signature still stops
-      matching (a tool was switched), the call is sent once more without thinking. A model
+      call reads the one before it from the cache. Only the replies from before a compaction or a
+      fresh system entry lose theirs, since their signatures are bound to the conversation, system
+      prompt and tools that changed. If a signature still stops matching, the call is sent once
+      more without thinking. A model
       whose list entry takes adaptive thinking is asked for it with summaries (`thinking: {type:
       "adaptive", display: "summarized"}`). Claude 5 models otherwise think without showing it, and
       Opus/Sonnet 4.6 to Opus 4.8 don't think. Older models refuse `adaptive` and get no
@@ -124,7 +125,8 @@ features:
     - `usage`: `get_budget`, which reads Usage;
     - `calculator`: `calculate`, arithmetic in 64-bit floating point, for testing tool calls.
   - **Tool settings per session:**
-    - A hidden toolset's tools aren't offered, and are refused if called anyway.
+    - A hidden toolset's tools aren't offered to a new chat or branch, and are refused if called
+      anyway. A chat already under way keeps sending them until its next system entry (below).
     - Each tool is allow (the default), ask or deny. Deny keeps the tool offered and answers each
       call with an error.
     - **Ask** ends the turn and stores the waiting call on the session. Nothing waits in memory.
@@ -151,11 +153,16 @@ features:
     with it; it is never sent back as text (the provider's own form is, see above).
   - **The system prompt is an entry** (`context.rs`, `plans/harness-core.md`). With a branch's
     first message comes a `system` entry: a short base prompt, then the chat's computer, OS,
-    folders and the date, the folders' instruction files and its skills. Every call sends it as
-    it was written, so the provider's cached prefix holds. When any of those differ at a later
-    message, a `context` entry saying what changed comes with that message, and the model gets it
-    ahead of the message's text. Both show in the transcript, folded. A branch from before system
-    entries gets one with its next message.
+    folders and the date, the folders' instruction files and its skills. It also freezes the
+    tools offered then, word for word. Every call sends both as they were written, so the request
+    only grows: the provider's cached prefix holds, and so does Claude's thinking
+    (`plans/append-only-requests.md`). When any of those differ at a later message, a `context`
+    entry saying what changed comes with that message, and the model gets it ahead of the
+    message's text. A tool offered that the system entry didn't freeze (a toolset shown again, a
+    chat's first folder, a tool a new build adds) writes a fresh system entry instead, as a
+    compaction does; a build's new wording of a tool waits for that. Both kinds show in the
+    transcript, folded. A branch from before system entries, or from before frozen tools, gets
+    them with its next message.
   - **Instruction files and skills** are read when a message is stored, in one round trip to the
     computer holding the folders (`Op::LoadContext`, `director-machine/src/context.rs`): the
     first of `AGENTS.md` or `CLAUDE.md` in each folder and its parents within what that computer
@@ -168,9 +175,9 @@ features:
     reply limit (at least 16,384 tokens) of the model's window, and once a turn when a provider
     refuses a call as too long, the session's own model summarizes all but the newest ~20,000
     tokens (never parting a tool result from its call) into a `compaction` entry, followed by a
-    fresh system entry. From then on the model is sent the summary, the user message the cut fell
-    inside of (word for word), and the entries kept. `POST /api/sessions/:id/compact` does it by
-    hand, with an optional focus. The window is the provider's (Anthropic's list, OpenRouter's
+    fresh system entry with the tools offered now. From then on the model is sent the summary,
+    the user message the cut fell inside of (word for word), and the entries kept.
+    `POST /api/sessions/:id/compact` does it by hand, with an optional focus. The window is the provider's (Anthropic's list, OpenRouter's
     catalog, the catalog entry OpenAI's model is priced as), else assumed to be 128,000 tokens;
     Ollama cuts long prompts itself at its own `num_ctx`, unseen. The estimate is the newest
     call's reported tokens since the last compaction plus characters ÷ 4 of what came after.

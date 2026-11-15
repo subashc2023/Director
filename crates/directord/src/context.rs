@@ -5,11 +5,14 @@
 //! A system prompt is `BASE_PROMPT` and the chat's own context: its environment, its folders'
 //! instruction files and its skills (`system_text`). A change appends what changed
 //! (`change_text`), which the model gets with the user message it follows; the prompt itself
-//! stays as it was until a compaction writes a fresh one.
+//! stays as it was until a compaction writes a fresh one. The tools are frozen with it
+//! (`ChatContext::tool_specs`): only a tool turned on that they lack writes a fresh one sooner.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use ts_rs::TS;
+
+use crate::chat_completions::ToolSpec;
 
 /// The start of every system prompt. It names no tool: the tools offered are in the request's
 /// own `tools`, and a chat may have none of the file tools.
@@ -29,15 +32,22 @@ returns an error, say so.
 /// What "Computer" says for a chat whose tools run on the server itself.
 pub const THIS_COMPUTER: &str = "the Director's own server";
 
-/// A chat's context as it is now: its snapshot, and the text of each of its instruction files
-/// (`snapshot.instructions`, in the same order). Stored whole as a system or context entry's
-/// `context_json`, so a compaction writes a fresh system prompt without reading the disk; the API
-/// reads only the snapshot from it.
+/// A chat's context as it is now: its snapshot, the text of each of its instruction files
+/// (`snapshot.instructions`, in the same order), and the tools it offers. Stored whole as a
+/// system or context entry's `context_json`, so a compaction writes a fresh system prompt without
+/// reading the disk; the API reads only the snapshot from it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatContext {
     #[serde(flatten)]
     pub snapshot: ContextSnapshot,
     pub texts: Vec<String>,
+    /// On a system entry: the tools every call sends until the next system entry, word for word
+    /// as they were offered when it was written, so the request's prefix never changes under the
+    /// cache or Claude's thinking (`plans/append-only-requests.md`). Empty on a context entry,
+    /// and on a system entry from before tools froze: its calls send the tools offered now.
+    /// (Not `tools`: the snapshot's flag has that key.)
+    #[serde(default)]
+    pub tool_specs: Vec<ToolSpec>,
 }
 
 impl ChatContext {
@@ -231,7 +241,7 @@ mod tests {
                 date: "2026-11-14".into(),
                 ..ContextSnapshot::default()
             },
-            texts: Vec::new(),
+            ..ChatContext::default()
         }
     }
 

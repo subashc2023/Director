@@ -17,7 +17,7 @@ use serde::Serialize;
 use serde_json::Value;
 use ts_rs::TS;
 
-use crate::chat_completions::{Completion, Message, Native, ToolCall};
+use crate::chat_completions::{Completion, Message, Native, ToolCall, ToolSpec};
 use crate::compaction::{self, Transcript};
 use crate::context::{self, ChatContext, ContextSnapshot};
 use crate::money::UsdNanos;
@@ -299,12 +299,35 @@ pub fn show_branch(conn: &Connection, session: i64, entry: i64) -> rusqlite::Res
     Ok(())
 }
 
-/// Records what the model should know of the chat's context `now` (the date is filled in here),
-/// right after the transcript's newest entry, the user message it goes with: the whole system
-/// prompt when the branch has none yet, else what changed since the branch's newest system or
-/// context entry, if anything the model is told did. Never between a message and its parent, so
-/// a message's versions stay siblings. `unread`: why the folders' instruction files and skills
-/// couldn't be read; the branch keeps the ones it had (`ChatContext::keep_files_of`).
+/// The context the branch's newest entry of `kinds` (an SQL list) records.
+fn newest_context(
+    conn: &Connection,
+    session: i64,
+    kinds: &str,
+) -> rusqlite::Result<Option<ChatContext>> {
+    let json: Option<String> = conn
+        .query_row(
+            &format!(
+                "{PATH} SELECT context_json FROM chat_entries
+                 WHERE id IN path AND kind IN {kinds} ORDER BY id DESC LIMIT 1"
+            ),
+            [session],
+            |row| row.get(0),
+        )
+        .optional()?;
+    json.map(|json| serde_json::from_str(&json))
+        .transpose()
+        .map_err(|err| corrupt("context_json", err))
+}
+
+/// Records what the model should know of the chat's context `now` (the date is filled in here;
+/// `now.tool_specs` are the tools offered now), right after the transcript's newest entry, the
+/// user message it goes with: a system entry, the whole prompt with the tools frozen, when the
+/// branch has none yet or a tool is offered that its newest one didn't freeze; else what changed
+/// since the branch's newest system or context entry, if anything the model is told did. Never
+/// between a message and its parent, so a message's versions stay siblings. `unread`: why the
+/// folders' instruction files and skills couldn't be read; the branch keeps the ones it had
+/// (`ChatContext::keep_files_of`).
 pub fn refresh_context(
     conn: &Connection,
     session: i64,
@@ -312,32 +335,31 @@ pub fn refresh_context(
     unread: Option<String>,
 ) -> rusqlite::Result<()> {
     now.snapshot.date = today(conn)?;
-    let newest: Option<String> = conn
-        .query_row(
-            &format!(
-                "{PATH} SELECT context_json FROM chat_entries
-                 WHERE id IN path AND kind IN ('system', 'context') ORDER BY id DESC LIMIT 1"
-            ),
-            [session],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let before: Option<ChatContext> = newest
-        .map(|json| serde_json::from_str(&json))
-        .transpose()
-        .map_err(|err| corrupt("context_json", err))?;
+    let before = newest_context(conn, session, "('system', 'context')")?;
     if let Some(why) = unread {
         match &before {
             Some(before) => now.keep_files_of(before.clone(), why),
             None => now.snapshot.problems.push(why),
         }
     }
-    let (kind, text) = match before {
-        None => ("system", context::system_text(&now)),
-        Some(before) => match context::change_text(&before.snapshot, &now) {
-            Some(text) => ("context", text),
-            None => return Ok(()),
-        },
+    let frozen = match before {
+        Some(_) => newest_context(conn, session, "('system')")?.map(|system| system.tool_specs),
+        None => None,
+    };
+    let (kind, text) = match (before, frozen) {
+        (Some(before), Some(frozen))
+            if now
+                .tool_specs
+                .iter()
+                .all(|tool| frozen.iter().any(|old| old.name == tool.name)) =>
+        {
+            now.tool_specs = Vec::new();
+            match context::change_text(&before.snapshot, &now) {
+                Some(text) => ("context", text),
+                None => return Ok(()),
+            }
+        }
+        _ => ("system", context::system_text(&now)),
     };
     let json = serde_json::to_string(&now).expect("a context always serializes");
     conn.execute(
@@ -350,18 +372,45 @@ pub fn refresh_context(
     Ok(())
 }
 
-/// The system prompt the branch on screen has: its newest system entry's text, or `None` for a
-/// branch from before system entries (its next message writes one).
-pub fn system_prompt(conn: &Connection, session: i64) -> rusqlite::Result<Option<String>> {
-    conn.query_row(
-        &format!(
-            "{PATH} SELECT text FROM chat_entries
-             WHERE id IN path AND kind = 'system' ORDER BY id DESC LIMIT 1"
-        ),
-        [session],
-        |row| row.get(0),
-    )
-    .optional()
+/// What a branch's newest system entry froze: the system prompt and the tools its calls send.
+#[derive(Debug, PartialEq)]
+pub struct Frozen {
+    pub system: String,
+    /// Empty when the entry froze none, or is from before tools froze: its calls send the tools
+    /// offered now, and its next message freezes them.
+    pub tools: Vec<ToolSpec>,
+}
+
+/// The branch on screen's newest system entry: its id and what it froze. `None` for a branch
+/// from before system entries (its next message writes one).
+fn newest_system(conn: &Connection, session: i64) -> rusqlite::Result<Option<(i64, Frozen)>> {
+    let row: Option<(i64, String, String)> = conn
+        .query_row(
+            &format!(
+                "{PATH} SELECT id, text, context_json FROM chat_entries
+                 WHERE id IN path AND kind = 'system' ORDER BY id DESC LIMIT 1"
+            ),
+            [session],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    row.map(|(id, system, json)| {
+        let context: ChatContext =
+            serde_json::from_str(&json).map_err(|err| corrupt("context_json", err))?;
+        Ok((
+            id,
+            Frozen {
+                system,
+                tools: context.tool_specs,
+            },
+        ))
+    })
+    .transpose()
+}
+
+/// What the branch on screen's newest system entry froze (`newest_system`).
+pub fn frozen(conn: &Connection, session: i64) -> rusqlite::Result<Option<Frozen>> {
+    Ok(newest_system(conn, session)?.map(|(_, frozen)| frozen))
 }
 
 pub fn insert_notice(conn: &Connection, session: i64, text: &str) -> rusqlite::Result<()> {
@@ -827,12 +876,14 @@ pub struct NewCompaction {
     pub first_kept: i64,
     /// The estimate that set it off, in tokens.
     pub tokens_before: u32,
+    /// The tools offered now, in this build's words, which the fresh system entry freezes.
+    pub tools: Vec<ToolSpec>,
 }
 
 /// Stores a compaction of the branch, written by `completion`'s call to `provider` and paid by
 /// `team`. Then a fresh system prompt from the branch's newest context, which holds every change
-/// since the last one (`history` leaves out the context entries it supersedes). Returns the
-/// compaction's id.
+/// since the last one (`history` leaves out the context entries it supersedes), with
+/// `new.tools` frozen. Returns the compaction's id.
 pub fn insert_compaction(
     conn: &Connection,
     session: i64,
@@ -845,6 +896,7 @@ pub fn insert_compaction(
         text,
         first_kept,
         tokens_before,
+        tools,
     } = new;
     conn.execute(
         &format!(
@@ -870,19 +922,10 @@ pub fn insert_compaction(
         ],
     )?;
     let id = conn.last_insert_rowid();
-    let newest: Option<String> = conn
-        .query_row(
-            &format!(
-                "{PATH} SELECT context_json FROM chat_entries
-                 WHERE id IN path AND kind IN ('system', 'context') ORDER BY id DESC LIMIT 1"
-            ),
-            [session],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if let Some(json) = newest {
-        let now: ChatContext =
-            serde_json::from_str(&json).map_err(|err| corrupt("context_json", err))?;
+    if let Some(mut now) = newest_context(conn, session, "('system', 'context')")? {
+        now.snapshot.tools = !tools.is_empty();
+        now.tool_specs.clone_from(tools);
+        let json = serde_json::to_string(&now).expect("a context always serializes");
         conn.execute(
             &format!(
                 "INSERT INTO chat_entries (session_id, kind, text, context_json, parent_id)
@@ -894,33 +937,25 @@ pub fn insert_compaction(
     Ok(id)
 }
 
-/// What the model is sent of the branch on screen: its system prompt (`system_prompt`, `None`
-/// for a branch from before system entries) and its conversation.
+/// What the model is sent of the branch on screen: what its newest system entry froze
+/// (`frozen`, `None` for a branch from before system entries) and its conversation.
 #[derive(Debug, PartialEq)]
 pub struct History {
-    pub system: Option<String>,
+    pub frozen: Option<Frozen>,
     pub messages: Vec<Message>,
 }
 
 /// The branch's history as the model should see it. After a compaction, it starts with the
 /// summary, then the request the cut fell inside of (`kept_request`), then the entries from the
-/// first one kept, whose replies' native content is as `Native::after_compaction` leaves it.
-/// Notices are left out, and so are replies that said nothing and called nothing.
-/// A context entry goes at the start of the user message it follows, unless a newer system
-/// entry already holds what it says.
+/// first one kept. A reply from before the newest compaction or system entry went with another
+/// system prompt, tools or conversation before it, so its native content is as
+/// `Native::after_prefix_change` leaves it. Notices are left out, and so are replies that said
+/// nothing and called nothing. A context entry goes at the start of the user message it follows,
+/// unless a newer system entry already holds what it says.
 pub fn history(conn: &Connection, session: i64) -> rusqlite::Result<History> {
-    let newest_system: Option<(i64, String)> = conn
-        .query_row(
-            &format!(
-                "{PATH} SELECT id, text FROM chat_entries
-                 WHERE id IN path AND kind = 'system' ORDER BY id DESC LIMIT 1"
-            ),
-            [session],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
+    let newest_system = newest_system(conn, session)?;
     let system_id = newest_system.as_ref().map_or(0, |(id, _)| *id);
-    let system = newest_system.map(|(_, text)| text);
+    let frozen = newest_system.map(|(_, frozen)| frozen);
     let mut messages = Vec::new();
     let (start, compaction_id) = match newest_compaction(conn, session)? {
         Some(compacted) => {
@@ -932,6 +967,9 @@ pub fn history(conn: &Connection, session: i64) -> rusqlite::Result<History> {
         }
         None => (0, 0),
     };
+    // A compaction is followed by a system entry, unless the branch had no context to write one
+    // from; a re-freeze writes a system entry alone.
+    let prefix_changed = system_id.max(compaction_id);
 
     let mut rows = conn.prepare_cached(&format!(
         "{PATH} SELECT id, kind, text, tool_calls, reasoning_details, tool_call_id, provider
@@ -944,10 +982,10 @@ pub fn history(conn: &Connection, session: i64) -> rusqlite::Result<History> {
         let kind: String = row.get("kind")?;
         if kind != "context" {
             let mut message = message_from_row(row, &kind)?;
-            if id < compaction_id
+            if id < prefix_changed
                 && let Some(Message::Assistant { native, .. }) = &mut message
             {
-                *native = native.take().map(Native::after_compaction);
+                *native = native.take().map(Native::after_prefix_change);
             }
             messages.extend(message);
             continue;
@@ -961,7 +999,7 @@ pub fn history(conn: &Connection, session: i64) -> rusqlite::Result<History> {
             _ => messages.push(Message::User(change)),
         }
     }
-    Ok(History { system, messages })
+    Ok(History { frozen, messages })
 }
 
 fn message_from_row(row: &Row, kind: &str) -> rusqlite::Result<Option<Message>> {
@@ -1175,8 +1213,8 @@ mod tests {
         })
         .await
         .unwrap();
-        let History { system, messages } = db.call(|conn| history(conn, S)).await.unwrap();
-        assert_eq!(system, None, "no message wrote one");
+        let History { frozen, messages } = db.call(|conn| history(conn, S)).await.unwrap();
+        assert_eq!(frozen, None, "no message wrote one");
         assert_eq!(messages.len(), 4);
         assert_eq!(messages[0], Message::User("hi".into()));
         let Message::Assistant {
@@ -1654,6 +1692,7 @@ mod tests {
                         text: "Summary.".into(),
                         first_kept,
                         tokens_before: 1,
+                        tools: Vec::new(),
                     };
                     let summary = reply(Some("Summary."), vec![]);
                     insert_compaction(conn, S, None, "openrouter", &summary, &new)
@@ -1770,17 +1809,31 @@ mod tests {
         .unwrap();
     }
 
-    /// A context on `folders`, with tools.
+    /// A context on `folders`, offering `calculate`.
     fn chat_context(folders: &[&str]) -> ChatContext {
+        with_tools(folders, &["calculate"])
+    }
+
+    /// A context on `folders`, offering the tools named `tools` (any text describes them).
+    fn with_tools(folders: &[&str], tools: &[&str]) -> ChatContext {
         ChatContext {
             snapshot: ContextSnapshot {
                 computer: "TOWER".into(),
                 os: "windows".into(),
                 folders: folders.iter().map(|f| (*f).to_owned()).collect(),
-                tools: true,
+                tools: !tools.is_empty(),
                 ..ContextSnapshot::default()
             },
             texts: Vec::new(),
+            tool_specs: tools.iter().map(|name| spec(name)).collect(),
+        }
+    }
+
+    fn spec(name: &str) -> ToolSpec {
+        ToolSpec {
+            name: name.into(),
+            description: format!("Does {name}."),
+            parameters: json!({ "type": "object" }),
         }
     }
 
@@ -1814,7 +1867,8 @@ mod tests {
             .await
             .unwrap();
 
-        let system = history.system.unwrap();
+        let Frozen { system, tools } = history.frozen.unwrap();
+        assert_eq!(tools, [spec("calculate")]);
         assert!(system.starts_with(context::BASE_PROMPT));
         assert!(system.contains("- Folders: /w (shell commands start here)\n"));
         // The change arrives with the message it follows, ahead of the user's own words.
@@ -1909,10 +1963,14 @@ mod tests {
                 assert_eq!(source.first_kept, 5);
                 assert_eq!(source.previous, None);
                 let (request, _) = compaction::request(None, &source.transcript, None, 1 << 20, 0);
+                // Offered now in other words than the system entry froze: this build's go.
+                let mut calculate = spec("calculate");
+                calculate.description = "Newer words.".into();
                 let new = NewCompaction {
                     text: "Summary.".into(),
                     first_kept: 5,
                     tokens_before: 60_000,
+                    tools: vec![calculate],
                 };
                 let summary_call = reply(Some("Summary."), vec![]);
                 insert_compaction(conn, S, None, "openrouter", &summary_call, &new)?; // 7, 8
@@ -1953,11 +2011,12 @@ mod tests {
         let ChatEntry::System { text: first, .. } = &full[1] else {
             panic!("expected the first system entry");
         };
+        let frozen = history.frozen.unwrap();
         assert_eq!(
-            history.system.as_ref(),
-            Some(first),
+            &frozen.system, first,
             "the same context, so the same prompt"
         );
+        assert_eq!(frozen.tools[0].description, "Newer words.");
         // The model gets the summary, the request the cut fell inside of, then what was kept.
         assert_eq!(
             history.messages[..2],
@@ -2002,6 +2061,7 @@ mod tests {
                     text: "Summary.".into(),
                     first_kept: 3,
                     tokens_before: 1,
+                    tools: vec![spec("calculate")],
                 };
                 insert_compaction(conn, S, None, "anthropic", &reply(None, vec![]), &new)?; // 5, 6
                 let answered = Completion {
@@ -2037,6 +2097,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_tool_turned_on_freezes_the_tools_again_and_earlier_thinking_goes() {
+        let db = open().await;
+        let claude = |text: &str| Completion {
+            native: Some(Native::Anthropic(vec![
+                json!({ "type": "thinking", "thinking": text, "signature": "sig" }),
+                json!({ "type": "text", "text": text }),
+            ])),
+            ..reply(Some(text), vec![])
+        };
+        let (off, on, entries) = db
+            .call(move |conn| {
+                insert_user(conn, S, "q1", None)?; // 1
+                refresh_context(conn, S, with_tools(&["/w"], &["calculate"]), None)?; // 2: system
+                insert_assistant(conn, S, None, "anthropic", &claude("one"))?; // 3
+                insert_user(conn, S, "q2", None)?; // 4
+                // Turned off: the system entry still sends it.
+                refresh_context(conn, S, with_tools(&["/w"], &[]), None)?; // 5: context
+                insert_assistant(conn, S, None, "anthropic", &claude("two"))?; // 6
+                let off = history(conn, S)?;
+                insert_user(conn, S, "q3", None)?; // 7
+                // On again, with one it didn't freeze: a fresh system entry freezes them all.
+                let both = with_tools(&["/w"], &["calculate", "get_budget"]);
+                refresh_context(conn, S, both, None)?; // 8: system
+                insert_assistant(conn, S, None, "anthropic", &claude("three"))?; // 9
+                Ok((off, history(conn, S)?, entries(conn, S, None)?))
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            kinds(&entries),
+            [
+                "user",
+                "system",
+                "assistant",
+                "user",
+                "context",
+                "assistant",
+                "user",
+                "system",
+                "assistant"
+            ]
+        );
+        let thinking = |messages: &[Message]| -> Vec<bool> {
+            messages
+                .iter()
+                .filter_map(|message| match message {
+                    Message::Assistant {
+                        native: Some(Native::Anthropic(blocks)),
+                        ..
+                    } => Some(blocks.iter().any(|block| block["type"] == "thinking")),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(off.frozen.unwrap().tools, [spec("calculate")]);
+        assert_eq!(thinking(&off.messages), [true, true]);
+        let Frozen { system, tools } = on.frozen.unwrap();
+        assert_eq!(tools, [spec("calculate"), spec("get_budget")]);
+        assert!(!system.contains("- Tools:"), "{system}");
+        // The fresh prompt holds the change the context entry told, which isn't sent again; the
+        // replies before it went with another prompt and tools, so their thinking goes.
+        assert_eq!(on.messages[2], Message::User("q2".into()));
+        assert_eq!(thinking(&on.messages), [false, false, true]);
+    }
+
+    #[tokio::test]
     async fn a_change_older_than_the_newest_system_prompt_is_not_sent_again() {
         let db = open().await;
         let history = db
@@ -2046,13 +2173,8 @@ mod tests {
                 insert_user(conn, S, "q2", None)?;
                 refresh_context(conn, S, chat_context(&["/w", "/x"]), None)?; // context
                 // As a compaction does: a fresh system prompt that holds the change.
-                let fresh = ChatContext {
-                    snapshot: ContextSnapshot {
-                        date: today(conn)?,
-                        ..chat_context(&["/w", "/x"]).snapshot
-                    },
-                    texts: Vec::new(),
-                };
+                let mut fresh = chat_context(&["/w", "/x"]);
+                fresh.snapshot.date = today(conn)?;
                 conn.execute(
                     &format!(
                         "INSERT INTO chat_entries (session_id, kind, text, context_json, parent_id)
@@ -2066,7 +2188,10 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(history.system.as_deref(), Some("fresh"));
+        assert_eq!(
+            history.frozen.map(|frozen| frozen.system).as_deref(),
+            Some("fresh")
+        );
         assert_eq!(
             history.messages,
             [

@@ -10,11 +10,13 @@
 //! call, earlier turns included: the history only grows, so the blocks stay valid, models that
 //! preserve thinking keep their reasoning (the API leaves it out for older ones), and each call
 //! reads the one before it from the prompt cache. Stripping earlier turns' blocks instead cost a
-//! cache write of the whole previous turn on every new one. A compaction replaces what came
-//! before the replies it keeps, so theirs go (`Native::after_compaction`). Replies from other
-//! providers are rebuilt as text and `tool_use` blocks.
+//! cache write of the whole previous turn on every new one. The system prompt and the tools are
+//! frozen in the branch's system entry (`context::ChatContext::tool_specs`); a compaction or a
+//! fresh system entry changes what came before the replies it follows, so theirs go
+//! (`Native::after_prefix_change`). Replies from other providers are rebuilt as text and
+//! `tool_use` blocks.
 //!
-//! A signature still stops matching when the tools offered change. Claude then refuses the
+//! Should a signature still not match (a bug, or a history edited by hand), Claude refuses the
 //! request with a 400 before generating anything, on accounts that enforce the check (those
 //! created from 2026-08-31; older ones let the block through), so it is sent once more without
 //! any thinking blocks, which the API always accepts.
