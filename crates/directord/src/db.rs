@@ -483,6 +483,116 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX tool_reviews_by_call ON tool_reviews(session_id, call_id);
     CREATE INDEX tool_reviews_by_team ON tool_reviews(team_id);
     ALTER TABLE chat_entries ADD COLUMN review_id INTEGER REFERENCES tool_reviews(id);",
+    // 24: three more kinds of transcript entry (`chat_store::ChatEntry`, `plans/harness-core.md`):
+    // `system`, the system prompt from that entry on, and `context`, a change to it, each with the
+    // snapshot it describes as a JSON object (`context_json`); and `compaction`, a summary of the
+    // entries before `first_kept_id`, with the summary call's model, cost and tokens and the
+    // estimate that set it off (`tokens_before`). SQLite can't alter a CHECK, so the table is
+    // rebuilt with every column, the earlier kinds' rules unchanged. Inside the migrations'
+    // transaction, with foreign keys on: the new table refers to itself by its own name (which
+    // the rename turns into `chat_entries`), so dropping the old one leaves it alone; the
+    // sessions' heads, the only other reference, are put aside while the old table goes. Rows
+    // copy in id order, so each one's parent is already there.
+    "CREATE TABLE chat_entries_new (
+        id                 INTEGER PRIMARY KEY,
+        session_id         INTEGER NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE,
+        kind               TEXT NOT NULL,
+        text               TEXT,
+        tool_calls         TEXT,
+        reasoning_details  TEXT,
+        tool_call_id       TEXT,
+        tool_name          TEXT,
+        is_error           INTEGER,
+        model              TEXT,
+        cost_nanos         INTEGER,
+        prompt_tokens      INTEGER,
+        completion_tokens  INTEGER,
+        created_at         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        cached_tokens      INTEGER,
+        cache_write_tokens INTEGER,
+        provider           TEXT,
+        parent_id          INTEGER REFERENCES chat_entries_new(id),
+        thinking           TEXT,
+        duration_ms        INTEGER
+            CHECK (duration_ms IS NULL
+                   OR (kind = 'tool_result' AND duration_ms BETWEEN 0 AND 4294967295)),
+        team_id            INTEGER REFERENCES teams(id) ON DELETE SET NULL,
+        review_id          INTEGER REFERENCES tool_reviews(id),
+        context_json       TEXT
+            CHECK (context_json IS NULL
+                   OR (kind IN ('system', 'context') AND json_valid(context_json)
+                       AND json_type(context_json) = 'object')),
+        first_kept_id      INTEGER REFERENCES chat_entries_new(id)
+            CHECK (first_kept_id IS NULL OR kind = 'compaction'),
+        tokens_before      INTEGER
+            CHECK (tokens_before IS NULL OR (kind = 'compaction' AND tokens_before >= 0)),
+        CHECK (CASE kind
+            WHEN 'user' THEN text IS NOT NULL
+                AND tool_calls IS NULL AND reasoning_details IS NULL AND tool_call_id IS NULL
+                AND tool_name IS NULL AND is_error IS NULL AND model IS NULL
+                AND cost_nanos IS NULL AND prompt_tokens IS NULL AND completion_tokens IS NULL
+            WHEN 'notice' THEN text IS NOT NULL
+                AND tool_calls IS NULL AND reasoning_details IS NULL AND tool_call_id IS NULL
+                AND tool_name IS NULL AND is_error IS NULL AND model IS NULL
+                AND cost_nanos IS NULL AND prompt_tokens IS NULL AND completion_tokens IS NULL
+            WHEN 'assistant' THEN model IS NOT NULL
+                AND tool_calls IS NOT NULL AND json_valid(tool_calls)
+                AND json_type(tool_calls) = 'array'
+                AND (reasoning_details IS NULL
+                     OR (json_valid(reasoning_details) AND json_type(reasoning_details) = 'array'))
+                AND tool_call_id IS NULL AND tool_name IS NULL AND is_error IS NULL
+                AND (cost_nanos IS NULL OR cost_nanos >= 0)
+                AND (prompt_tokens IS NULL OR prompt_tokens >= 0)
+                AND (completion_tokens IS NULL OR completion_tokens >= 0)
+            WHEN 'tool_result' THEN text IS NOT NULL
+                AND tool_call_id IS NOT NULL AND tool_name IS NOT NULL
+                AND is_error IS NOT NULL AND is_error IN (0, 1)
+                AND tool_calls IS NULL AND reasoning_details IS NULL AND model IS NULL
+                AND cost_nanos IS NULL AND prompt_tokens IS NULL AND completion_tokens IS NULL
+            WHEN 'system' THEN text IS NOT NULL AND context_json IS NOT NULL
+                AND tool_calls IS NULL AND reasoning_details IS NULL AND tool_call_id IS NULL
+                AND tool_name IS NULL AND is_error IS NULL AND model IS NULL
+                AND cost_nanos IS NULL AND prompt_tokens IS NULL AND completion_tokens IS NULL
+            WHEN 'context' THEN text IS NOT NULL AND context_json IS NOT NULL
+                AND tool_calls IS NULL AND reasoning_details IS NULL AND tool_call_id IS NULL
+                AND tool_name IS NULL AND is_error IS NULL AND model IS NULL
+                AND cost_nanos IS NULL AND prompt_tokens IS NULL AND completion_tokens IS NULL
+            WHEN 'compaction' THEN text IS NOT NULL AND model IS NOT NULL
+                AND first_kept_id IS NOT NULL AND tokens_before IS NOT NULL
+                AND tool_calls IS NULL AND reasoning_details IS NULL AND tool_call_id IS NULL
+                AND tool_name IS NULL AND is_error IS NULL
+                AND (cost_nanos IS NULL OR cost_nanos >= 0)
+                AND (prompt_tokens IS NULL OR prompt_tokens >= 0)
+                AND (completion_tokens IS NULL OR completion_tokens >= 0)
+            ELSE 0
+        END)
+    ) STRICT;
+    INSERT INTO chat_entries_new
+            (id, session_id, kind, text, tool_calls, reasoning_details, tool_call_id, tool_name,
+             is_error, model, cost_nanos, prompt_tokens, completion_tokens, created_at,
+             cached_tokens, cache_write_tokens, provider, parent_id, thinking, duration_ms,
+             team_id, review_id)
+        SELECT id, session_id, kind, text, tool_calls, reasoning_details, tool_call_id,
+               tool_name, is_error, model, cost_nanos, prompt_tokens, completion_tokens,
+               created_at, cached_tokens, cache_write_tokens, provider, parent_id, thinking,
+               duration_ms, team_id, review_id
+        FROM chat_entries ORDER BY id;
+    CREATE TEMP TABLE heads AS
+        SELECT id, head_id FROM chat_sessions WHERE head_id IS NOT NULL;
+    UPDATE chat_sessions SET head_id = NULL WHERE head_id IS NOT NULL;
+    DROP TABLE chat_entries;
+    ALTER TABLE chat_entries_new RENAME TO chat_entries;
+    UPDATE chat_sessions
+        SET head_id = (SELECT h.head_id FROM temp.heads h WHERE h.id = chat_sessions.id)
+        WHERE id IN (SELECT id FROM temp.heads);
+    DROP TABLE temp.heads;
+    CREATE INDEX chat_entries_by_session ON chat_entries(session_id, id);
+    CREATE INDEX chat_entries_by_parent ON chat_entries(session_id, parent_id);
+    CREATE INDEX chat_entries_by_team ON chat_entries(team_id);
+    CREATE TRIGGER chat_entries_become_head AFTER INSERT ON chat_entries
+    BEGIN
+        UPDATE chat_sessions SET head_id = NEW.id WHERE id = NEW.session_id;
+    END;",
 ];
 
 /// The schema version this build writes: the number of migrations.
@@ -1508,6 +1618,149 @@ mod tests {
             ),
             [None, None]
         );
+    }
+
+    /// Every `chat_entries` column as of version 23, one JSON array per row, in id order; and
+    /// each session's head.
+    const ENTRY_ROWS: &str = "SELECT json_array(id, session_id, kind, text, tool_calls,
+            reasoning_details, tool_call_id, tool_name, is_error, model, cost_nanos,
+            prompt_tokens, completion_tokens, created_at, cached_tokens, cache_write_tokens,
+            provider, parent_id, thinking, duration_ms, team_id, review_id)
+        FROM chat_entries ORDER BY id";
+    const HEADS: &str = "SELECT id || ':' || ifnull(head_id, '-') FROM chat_sessions ORDER BY id";
+
+    #[test]
+    fn migration_24_rebuilds_the_transcript_table_keeping_every_row_and_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("director.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        for sql in &MIGRATIONS[..23] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 23).unwrap();
+        // Every kind, every column set somewhere, two branches in session 1 with the older one
+        // on screen, and a session 3 with no entries.
+        conn.execute_batch(
+            r#"INSERT INTO users (id, email, name, password_hash) VALUES (1, 'a@x', 'A', 'x');
+            INSERT INTO orgs (id, name, personal_of, operator) VALUES (1, 'Personal', 1, 1);
+            INSERT INTO teams (id, org_id, name) VALUES (1, 1, 'Personal');
+            INSERT INTO chat_sessions (id, user_id, team_id, title, model) VALUES
+                (1, 1, 1, 'one', 'a/b'), (2, 1, 1, 'two', 'a/b'), (3, 1, 1, 'three', 'a/b');
+            INSERT INTO tool_reviews (id, session_id, call_id, tool_name, arguments, team_id,
+                                      stage, verdict, reason, ms)
+                VALUES (1, 1, 'c1', 'shell', '{}', 1, 'rule', 'allow', 'fine', 3);
+            INSERT INTO chat_entries (id, session_id, kind, text) VALUES (1, 1, 'user', 'q');
+            INSERT INTO chat_entries (id, session_id, kind, tool_calls, reasoning_details, model,
+                    cost_nanos, prompt_tokens, completion_tokens, cached_tokens,
+                    cache_write_tokens, provider, parent_id, thinking, team_id)
+                VALUES (2, 1, 'assistant', '[{"id":"c1"}]', '[]', 'a/b', 5, 10, 2, 4, 1,
+                        'openrouter', 1, 'hmm', 1);
+            INSERT INTO chat_entries (id, session_id, kind, text, tool_call_id, tool_name,
+                    is_error, duration_ms, parent_id, review_id)
+                VALUES (3, 1, 'tool_result', 'ok', 'c1', 'shell', 0, 12, 2, 1);
+            INSERT INTO chat_entries (id, session_id, kind, text, parent_id)
+                VALUES (4, 1, 'notice', 'n', 3);
+            INSERT INTO chat_entries (id, session_id, kind, text) VALUES (5, 1, 'user', 'q, again');
+            INSERT INTO chat_entries (id, session_id, kind, text) VALUES (6, 2, 'user', 'other');
+            UPDATE chat_sessions SET head_id = 4 WHERE id = 1;"#,
+        )
+        .unwrap();
+        let rows = |conn: &Connection, sql: &str| -> Vec<String> {
+            conn.prepare(sql)
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        let (entries, heads) = (rows(&conn, ENTRY_ROWS), rows(&conn, HEADS));
+        assert_eq!(entries.len(), 6);
+        assert_eq!(heads, ["1:4", "2:6", "3:-"]);
+        drop(conn);
+
+        let db = Db::open(&path).unwrap();
+
+        assert_eq!(
+            query::<i64>(&db, "SELECT user_version FROM pragma_user_version"),
+            [SCHEMA_VERSION]
+        );
+        assert_eq!(query::<String>(&db, ENTRY_ROWS), entries);
+        assert_eq!(query::<String>(&db, HEADS), heads);
+        assert!(query::<String>(&db, "SELECT \"table\" FROM pragma_foreign_key_check").is_empty());
+        assert_eq!(
+            query::<String>(
+                &db,
+                "SELECT name FROM sqlite_master WHERE tbl_name = 'chat_entries' AND type <> 'table'
+                 ORDER BY name"
+            ),
+            [
+                "chat_entries_become_head",
+                "chat_entries_by_parent",
+                "chat_entries_by_session",
+                "chat_entries_by_team"
+            ]
+        );
+        // The rename pointed the table's references to itself at its new name.
+        let sql = query::<String>(
+            &db,
+            "SELECT sql FROM sqlite_master WHERE name = 'chat_entries'",
+        );
+        assert!(!sql[0].contains("chat_entries_new"), "{}", sql[0]);
+
+        let conn = db.0.lock().unwrap();
+        let insert = |sql: &str| conn.execute(sql, []);
+        let good = [
+            "INSERT INTO chat_entries (session_id, kind, text, context_json)
+                 VALUES (2, 'system', 'You are...', '{\"folders\":[]}')",
+            "INSERT INTO chat_entries (session_id, kind, text, context_json, parent_id)
+                 VALUES (2, 'context', 'Date: ...', '{}', 6)",
+            "INSERT INTO chat_entries (session_id, kind, text, model, first_kept_id,
+                                       tokens_before, cost_nanos, prompt_tokens, team_id)
+                 VALUES (1, 'compaction', 'Summary', 'a/b', 3, 120000, 9, 50000, 1)",
+        ];
+        for sql in good {
+            insert(sql).unwrap_or_else(|err| panic!("{sql}: {err}"));
+        }
+        let bad = [
+            // A system prompt or a change needs its text and a JSON object.
+            "INSERT INTO chat_entries (session_id, kind, text) VALUES (2, 'system', 'x')",
+            "INSERT INTO chat_entries (session_id, kind, context_json) VALUES (2, 'context', '{}')",
+            "INSERT INTO chat_entries (session_id, kind, text, context_json)
+                 VALUES (2, 'context', 'x', '[]')",
+            "INSERT INTO chat_entries (session_id, kind, text, context_json, model)
+                 VALUES (2, 'system', 'x', '{}', 'a/b')",
+            // A compaction needs its model, its first kept entry and its estimate.
+            "INSERT INTO chat_entries (session_id, kind, text, model, tokens_before)
+                 VALUES (1, 'compaction', 'S', 'a/b', 1)",
+            "INSERT INTO chat_entries (session_id, kind, text, model, first_kept_id)
+                 VALUES (1, 'compaction', 'S', 'a/b', 3)",
+            "INSERT INTO chat_entries (session_id, kind, text, model, first_kept_id,
+                                       tokens_before)
+                 VALUES (1, 'compaction', 'S', 'a/b', 3, -1)",
+            "INSERT INTO chat_entries (session_id, kind, text, model, first_kept_id,
+                                       tokens_before, tool_calls)
+                 VALUES (1, 'compaction', 'S', 'a/b', 3, 1, '[]')",
+            // The new columns belong to their kinds only.
+            "INSERT INTO chat_entries (session_id, kind, text, context_json)
+                 VALUES (1, 'notice', 'n', '{}')",
+            "INSERT INTO chat_entries (session_id, kind, text, tokens_before)
+                 VALUES (1, 'user', 'q', 5)",
+            "INSERT INTO chat_entries (session_id, kind, text, first_kept_id)
+                 VALUES (1, 'user', 'q', 1)",
+            // References still hold: to an entry that exists, and to itself under its new name.
+            "INSERT INTO chat_entries (session_id, kind, text, model, first_kept_id,
+                                       tokens_before)
+                 VALUES (1, 'compaction', 'S', 'a/b', 999, 1)",
+            "INSERT INTO chat_entries (session_id, kind, text, parent_id) VALUES (1, 'user', 'q', 999)",
+            "INSERT INTO chat_entries (session_id, kind, text) VALUES (1, 'bogus', 'x')",
+        ];
+        for sql in bad {
+            assert!(insert(sql).is_err(), "accepted: {sql}");
+        }
+        // Each new entry still became its session's head.
+        drop(conn);
+        assert_eq!(query::<String>(&db, HEADS), ["1:9", "2:8", "3:-"]);
     }
 
     #[test]

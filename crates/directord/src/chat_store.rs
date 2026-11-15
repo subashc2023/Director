@@ -18,6 +18,7 @@ use serde_json::Value;
 use ts_rs::TS;
 
 use crate::chat_completions::{Completion, Message, Native, ToolCall};
+use crate::context::ContextSnapshot;
 use crate::money::UsdNanos;
 use crate::providers::{self, Dialect, Wire};
 use crate::sentinel::{self, ToolReview, review_json};
@@ -85,6 +86,36 @@ pub enum ChatEntry {
         text: String,
         created_at: String,
     },
+    /// The system prompt from here on: `text` is sent as it is. Written before a session's first
+    /// message and after each compaction.
+    System {
+        id: i64,
+        text: String,
+        snapshot: ContextSnapshot,
+        created_at: String,
+    },
+    /// What changed in the chat's context since the system prompt or the last change: `text` is
+    /// sent at the start of the user message that follows it.
+    Context {
+        id: i64,
+        text: String,
+        snapshot: ContextSnapshot,
+        created_at: String,
+    },
+    /// The entries before `first_kept_id`, summarized: from here on the model is sent `summary`
+    /// in their place. The fields after `tokens_before` are the summary call's.
+    Compaction {
+        id: i64,
+        summary: String,
+        first_kept_id: i64,
+        /// The estimated size of the context that set it off, in tokens.
+        tokens_before: u32,
+        model: String,
+        cost: Option<UsdNanos>,
+        prompt_tokens: Option<u32>,
+        completion_tokens: Option<u32>,
+        created_at: String,
+    },
 }
 
 /// The columns `entry_from_row` reads, from `chat_entries` unaliased. `reasoning_details` is
@@ -93,6 +124,7 @@ pub enum ChatEntry {
 const ENTRY_COLUMNS: &str = concat!(
     "id, kind, text, thinking, tool_calls, tool_call_id, tool_name, \
     is_error, duration_ms, model, cost_nanos, prompt_tokens, completion_tokens, created_at, \
+    context_json, first_kept_id, tokens_before, \
     CASE WHEN kind = 'user' THEN (
         SELECT json_group_array(v.id ORDER BY v.id) FROM chat_entries v
         WHERE v.session_id = chat_entries.session_id AND v.kind = 'user'
@@ -131,23 +163,41 @@ fn entry_from_row(row: &Row) -> rusqlite::Result<ChatEntry> {
         }
         "assistant" => {
             let tool_calls: String = row.get("tool_calls")?;
-            let cost: Option<i64> = row.get("cost_nanos")?;
             Ok(ChatEntry::Assistant {
                 id,
                 text: row.get("text")?,
                 thinking: row.get("thinking")?,
                 tool_calls: parse_tool_calls(&tool_calls)?,
                 model: row.get("model")?,
-                cost: cost
-                    .map(|nanos| {
-                        UsdNanos::from_nanos(nanos).map_err(|err| corrupt("cost_nanos", err))
-                    })
-                    .transpose()?,
+                cost: cost_from_row(row)?,
                 prompt_tokens: row.get("prompt_tokens")?,
                 completion_tokens: row.get("completion_tokens")?,
                 created_at,
             })
         }
+        "system" => Ok(ChatEntry::System {
+            id,
+            text: row.get("text")?,
+            snapshot: snapshot_from_row(row)?,
+            created_at,
+        }),
+        "context" => Ok(ChatEntry::Context {
+            id,
+            text: row.get("text")?,
+            snapshot: snapshot_from_row(row)?,
+            created_at,
+        }),
+        "compaction" => Ok(ChatEntry::Compaction {
+            id,
+            summary: row.get("text")?,
+            first_kept_id: row.get("first_kept_id")?,
+            tokens_before: row.get("tokens_before")?,
+            model: row.get("model")?,
+            cost: cost_from_row(row)?,
+            prompt_tokens: row.get("prompt_tokens")?,
+            completion_tokens: row.get("completion_tokens")?,
+            created_at,
+        }),
         "tool_result" => Ok(ChatEntry::ToolResult {
             id,
             tool_call_id: row.get("tool_call_id")?,
@@ -165,6 +215,17 @@ fn entry_from_row(row: &Row) -> rusqlite::Result<ChatEntry> {
         }),
         other => Err(corrupt("kind", format!("unknown kind {other:?}"))),
     }
+}
+
+fn cost_from_row(row: &Row) -> rusqlite::Result<Option<UsdNanos>> {
+    let cost: Option<i64> = row.get("cost_nanos")?;
+    cost.map(|nanos| UsdNanos::from_nanos(nanos).map_err(|err| corrupt("cost_nanos", err)))
+        .transpose()
+}
+
+fn snapshot_from_row(row: &Row) -> rusqlite::Result<ContextSnapshot> {
+    let json: String = row.get("context_json")?;
+    serde_json::from_str(&json).map_err(|err| corrupt("context_json", err))
 }
 
 /// A stored value that can't be what this build wrote: a bug or a hand-edited database.
@@ -747,6 +808,9 @@ mod tests {
                 ChatEntry::Assistant { .. } => "assistant",
                 ChatEntry::ToolResult { .. } => "tool_result",
                 ChatEntry::Notice { .. } => "notice",
+                ChatEntry::System { .. } => "system",
+                ChatEntry::Context { .. } => "context",
+                ChatEntry::Compaction { .. } => "compaction",
             })
             .collect()
     }
@@ -903,7 +967,10 @@ mod tests {
             ChatEntry::User { id, .. }
             | ChatEntry::Assistant { id, .. }
             | ChatEntry::ToolResult { id, .. }
-            | ChatEntry::Notice { id, .. } => *id,
+            | ChatEntry::Notice { id, .. }
+            | ChatEntry::System { id, .. }
+            | ChatEntry::Context { id, .. }
+            | ChatEntry::Compaction { id, .. } => *id,
         }
     }
 
@@ -1436,7 +1503,7 @@ mod tests {
             "INSERT INTO chat_entries (kind, model, tool_calls, reasoning_details) VALUES ('assistant', 'm', '[]', '{}')",
             "INSERT INTO chat_entries (kind, model, tool_calls, cost_nanos) VALUES ('assistant', 'm', '[]', -1)",
             // an unknown kind
-            "INSERT INTO chat_entries (kind, text) VALUES ('system', 't')",
+            "INSERT INTO chat_entries (kind, text) VALUES ('bogus', 't')",
         ];
         let good = [
             "INSERT INTO chat_entries (kind, text) VALUES ('user', 't')",

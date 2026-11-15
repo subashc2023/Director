@@ -1,9 +1,9 @@
 # Phase A: the harness core
 
-Status: **proposed 2026-11-14.**
-- Steps 1 and 2 change no data model or interface, and the approved roadmap already fixes
-  their design, so they are being built now.
-- Steps 3 to 8 wait for your approval of this plan.
+Status: **approved 2026-11-14** ("Approve the plan").
+- Steps 1 and 2 were built before the approval (9393b47, 6f054ba): they change no data model or
+  interface, and the approved roadmap already fixed their design.
+- Steps 3 to 8 are being built.
 
 Parent plan: `plans/v1-roadmap.md`. You approved its six picks on 2026-11-14 ("let's go ahead
 and get started").

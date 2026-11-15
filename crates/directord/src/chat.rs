@@ -2421,6 +2421,9 @@ mod tests {
                 ChatEntry::Assistant { .. } => "assistant",
                 ChatEntry::ToolResult { .. } => "tool_result",
                 ChatEntry::Notice { .. } => "notice",
+                ChatEntry::System { .. } => "system",
+                ChatEntry::Context { .. } => "context",
+                ChatEntry::Compaction { .. } => "compaction",
             })
             .collect()
     }
