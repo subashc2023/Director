@@ -78,9 +78,17 @@ pub struct Inference {
     bases: Vec<(&'static str, Url)>,
     prices: PriceBook,
     default_model: String,
-    /// Each model Anthropic's list named when last read, and whether it takes adaptive thinking.
-    /// Read again only for a model it doesn't name yet: a model's capabilities don't change.
-    anthropic_thinking: Mutex<HashMap<String, bool>>,
+    /// Each model Anthropic's list named when last read, and what it said of it. Read again only
+    /// for a model it doesn't name yet: a model's capabilities don't change.
+    anthropic_models: Mutex<HashMap<String, AnthropicModel>>,
+}
+
+/// What Anthropic's model list says of a model; the default for one it doesn't name.
+#[derive(Clone, Copy, Debug, Default)]
+struct AnthropicModel {
+    adaptive_thinking: bool,
+    /// Its `max_input_tokens`.
+    context_length: Option<u32>,
 }
 
 impl Inference {
@@ -102,7 +110,7 @@ impl Inference {
                 .collect(),
             prices,
             default_model,
-            anthropic_thinking: Mutex::default(),
+            anthropic_models: Mutex::default(),
         }
     }
 
@@ -149,7 +157,10 @@ impl Inference {
                 }
                 Wire::OpenAiResponses => openai::complete(&self.http, &endpoint, call).await,
                 Wire::AnthropicMessages => {
-                    let adaptive = self.adaptive_thinking(&endpoint, call.model).await;
+                    let adaptive = self
+                        .anthropic_model(&endpoint, call.model)
+                        .await
+                        .adaptive_thinking;
                     anthropic::complete(&self.http, &endpoint, call, adaptive).await
                 }
             }
@@ -311,25 +322,56 @@ impl Inference {
         })
     }
 
-    /// Whether Anthropic's `model` takes adaptive thinking (`anthropic::complete` then asks for
-    /// it), from Anthropic's model list, read when `anthropic_thinking` doesn't name the model. A
-    /// model the fresh list doesn't name either is taken not to. When the list can't be read, that
-    /// is logged and the call goes without asking, as calls did before; the next call reads again.
-    async fn adaptive_thinking(&self, endpoint: &Endpoint<'_>, model: &str) -> bool {
-        if let Some(&adaptive) = self.thinking_lock().get(model) {
-            return adaptive;
+    /// `model`'s context window at `provider`, in tokens, when it is known: OpenRouter's from its
+    /// catalog, Anthropic's from its model list (`max_input_tokens`), OpenAI's from the catalog
+    /// entry it is priced as. `None` for Ollama, whose list doesn't say, and when the list or the
+    /// catalog can't be read now.
+    pub async fn context_window(
+        &self,
+        team: Team,
+        provider: &ProviderDef,
+        model: &str,
+    ) -> Option<u32> {
+        match (provider.wire, provider.pricing) {
+            (Wire::AnthropicMessages, _) => {
+                let endpoint = self.endpoint(team, provider).ok()?;
+                self.anthropic_model(&endpoint, model).await.context_length
+            }
+            (Wire::ChatCompletions(Dialect::OpenRouter), _) => {
+                let catalog = self.prices.catalog().await.ok()?;
+                let listed = catalog.iter().find(|listed| listed.summary.id == model)?;
+                Some(listed.summary.context_length)
+            }
+            (_, Pricing::Catalog { author, slug }) => {
+                let catalog = self.prices.catalog().await.ok()?;
+                let priced = pricing::find(&catalog, author, slug, model)?;
+                Some(priced.summary.context_length)
+            }
+            _ => None,
+        }
+    }
+
+    /// What Anthropic's model list says of `model`, read when `anthropic_models` doesn't name it.
+    /// A model the fresh list doesn't name either gets the default: no adaptive thinking (the
+    /// call goes without asking for it), no known window. When the list can't be read, that is
+    /// logged and the default used; the next call reads again.
+    async fn anthropic_model(&self, endpoint: &Endpoint<'_>, model: &str) -> AnthropicModel {
+        if let Some(&known) = self.models_lock().get(model) {
+            return known;
         }
         // Not under the lock: the read takes a moment. Calls that miss meanwhile read it too,
         // which costs a request, not a wrong answer.
         match anthropic::list_models(&self.http, endpoint).await {
             Ok(models) => {
-                let mut known = self.thinking_lock();
-                known.extend(
-                    models
-                        .into_iter()
-                        .map(|listed| (listed.id, listed.adaptive_thinking)),
-                );
-                *known.entry(model.to_owned()).or_insert(false)
+                let mut known = self.models_lock();
+                known.extend(models.into_iter().map(|listed| {
+                    let model = AnthropicModel {
+                        adaptive_thinking: listed.adaptive_thinking,
+                        context_length: listed.context_length,
+                    };
+                    (listed.id, model)
+                }));
+                *known.entry(model.to_owned()).or_default()
             }
             Err(err) => {
                 tracing::warn!(
@@ -337,15 +379,15 @@ impl Inference {
                     model,
                     "reading Anthropic's model list failed; the call doesn't ask for thinking"
                 );
-                false
+                AnthropicModel::default()
             }
         }
     }
 
-    fn thinking_lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, bool>> {
-        self.anthropic_thinking
+    fn models_lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, AnthropicModel>> {
+        self.anthropic_models
             .lock()
-            .expect("the thinking lock is never held across a panic")
+            .expect("the model lock is never held across a panic")
     }
 }
 

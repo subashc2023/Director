@@ -46,7 +46,8 @@ use crate::chat_completions::{
     Call, CallOptions, ChatError, Completion, Delta, FinishReason, Message, ToolCall, ToolSpec,
     tools_json,
 };
-use crate::chat_store::{self, ChatEntry, HISTORY_CHAR_BUDGET};
+use crate::chat_store::{self, ChatEntry, NewCompaction};
+use crate::compaction;
 use crate::context::{self, ChatContext, ContextSnapshot, Skill};
 use crate::db::Db;
 use crate::http::{ApiError, ApiErrorBody};
@@ -54,7 +55,7 @@ use crate::inference::{Ended, Inference};
 use crate::machines::{self, Machines, OnMachine};
 use crate::money::UsdNanos;
 use crate::openrouter::OpenRouter;
-use crate::providers;
+use crate::providers::{self, ProviderDef};
 use crate::sentinel::{self, DENIALS_IN_A_ROW, Sentinel, Stage, Verdict};
 use crate::sessions::{
     self, NewSession, NewSessionReply, Session, SessionContext, SessionDefaults, SessionState,
@@ -269,6 +270,16 @@ pub struct ShowBranch {
 pub struct RunAnyway {
     /// The denied call, on the branch on screen.
     pub call_id: String,
+}
+
+/// Compact the conversation now (`POST /api/sessions/:id/compact`).
+#[derive(Deserialize, TS)]
+#[ts(export)]
+#[serde(deny_unknown_fields)]
+pub struct CompactRequest {
+    /// What the summary should keep, at most 2,000 characters. Blank is none.
+    #[serde(default)]
+    pub focus: Option<String>,
 }
 
 /// The user's answer to a tool call that waits for approval.
@@ -778,7 +789,7 @@ impl Chat {
             })
             .await??;
         reservation.bind(session.id);
-        self.launch(reservation, session.id, None);
+        self.launch(reservation, session.id, Start::Message);
         session.running = true;
         Ok(NewSessionReply { session, entry })
     }
@@ -933,7 +944,7 @@ impl Chat {
                 Ok(entry)
             })
             .await?;
-        self.launch(reservation, id, None);
+        self.launch(reservation, id, Start::Message);
         Ok(entry)
     }
 
@@ -1001,7 +1012,7 @@ impl Chat {
         if !cleared {
             return Err(SessionError::NotWaiting);
         }
-        self.launch(reservation, id, Some(call_id));
+        self.launch(reservation, id, Start::Approved(call_id));
         Ok(())
     }
 
@@ -1040,8 +1051,46 @@ impl Chat {
                 Ok(Ok(entry))
             })
             .await??;
-        self.launch(reservation, id, None);
+        self.launch(reservation, id, Start::Message);
         Ok(entry)
+    }
+
+    /// Compacts the branch on screen now (`Start::Compact`): a turn that only writes the summary,
+    /// as one does when the conversation nears the model's window. `focus`: what the summary
+    /// should keep, at most `compaction::MAX_FOCUS_CHARS`. Refused while a turn runs or a call
+    /// waits for a decision; an interrupted turn is repaired first, as `send` does.
+    pub async fn compact(
+        &self,
+        user: UserId,
+        id: i64,
+        focus: Option<String>,
+    ) -> Result<(), SessionError> {
+        let session = self.owned(user, id).await?;
+        let focus = focus.filter(|focus| !focus.trim().is_empty());
+        if focus
+            .as_ref()
+            .is_some_and(|focus| focus.chars().count() > compaction::MAX_FOCUS_CHARS)
+        {
+            return Err(SessionError::Invalid(format!(
+                "focus must be at most {} characters",
+                compaction::MAX_FOCUS_CHARS
+            )));
+        }
+        if session.awaiting_approval.is_some() {
+            return Err(SessionError::AwaitingDecision);
+        }
+        self.check_ready(id, &session.provider).await?;
+        let reservation = self.reserve(Some(id))?;
+        self.db
+            .call(move |conn| {
+                let tx = conn.transaction()?;
+                chat_store::repair(&tx, id)?;
+                sessions::touch(&tx, id)?;
+                tx.commit()
+            })
+            .await?;
+        self.launch(reservation, id, Start::Compact(focus));
+        Ok(())
     }
 
     /// Puts the branch through `entry` (one of a user message's versions) on screen, continuing
@@ -1133,10 +1182,21 @@ impl Chat {
     /// What the session's next model call would carry and what its calls have cost so far.
     pub async fn context(&self, user: UserId, id: i64) -> Result<SessionContext, SessionError> {
         self.owned(user, id).await?;
+        let settings = self
+            .db
+            .call(move |conn| sessions::settings(conn, id))
+            .await?;
+        let window = match callable(&settings) {
+            Ok((provider, team)) => {
+                self.inference
+                    .context_window(team, provider, &settings.model)
+                    .await
+            }
+            Err(_) => None,
+        };
         let context = self
             .db
             .call(move |conn| {
-                let settings = sessions::settings(conn, id)?;
                 let specs = tools::offered_specs(
                     &settings.tools.hidden_toolsets,
                     !settings.folders.is_empty(),
@@ -1152,6 +1212,7 @@ impl Chat {
                     prompt.chars().count(),
                     tool_chars(&specs),
                     settings.options.output_limit(),
+                    window,
                 )
             })
             .await?;
@@ -1202,9 +1263,9 @@ impl Chat {
         })
     }
 
-    /// Spawns the turn in the session `reservation` holds a slot for. `approved` is a call the
-    /// user has just allowed: the turn runs it without asking again.
-    fn launch(&self, mut reservation: Reservation<'_>, id: i64, approved: Option<String>) {
+    /// Spawns the turn in the session `reservation` holds a slot for, beginning with `start`. A
+    /// call the user has just allowed (`Start::Approved`) runs without asking again.
+    fn launch(&self, mut reservation: Reservation<'_>, id: i64, start: Start) {
         // Spawning and recording the task happen under one lock hold, with no await between.
         let mut turns = self.lock();
         let (stop, stopped) = watch::channel(false);
@@ -1216,7 +1277,7 @@ impl Chat {
             id,
             stopped,
             sender,
-            approved,
+            start,
         ));
         turns
             .sessions
@@ -1331,6 +1392,31 @@ struct TurnStats {
     denials_in_a_row: u32,
 }
 
+impl TurnStats {
+    /// Counts a model call that cost `cost`, when it was reported.
+    fn count(&mut self, cost: Option<UsdNanos>) {
+        self.model_calls += 1;
+        match cost {
+            // Cannot overflow: each cost is at most $9M, and 200 calls of that is under the
+            // $9.2B a `UsdNanos` holds.
+            Some(cost) => self.cost = self.cost.checked_add(cost).unwrap_or(self.cost),
+            None => self.unpriced_calls += 1,
+        }
+    }
+}
+
+/// What a turn begins with.
+#[derive(Debug)]
+enum Start {
+    /// A message just stored: call the model.
+    Message,
+    /// A call the user just allowed (`Chat::decide`): run it and the reply's later calls first.
+    Approved(String),
+    /// Only a compaction, asked for by hand (`Chat::compact`), with what the user wants its
+    /// summary to keep.
+    Compact(Option<String>),
+}
+
 /// The turn task. Its outcome is in the transcript; the only thing left to do with a database
 /// failure is to log it.
 async fn run_turn(
@@ -1340,7 +1426,7 @@ async fn run_turn(
     session: i64,
     stop: watch::Receiver<bool>,
     live: watch::Sender<Live>,
-    approved: Option<String>,
+    start: Start,
 ) {
     let mut stats = TurnStats {
         session,
@@ -1349,16 +1435,7 @@ async fn run_turn(
         unpriced_calls: 0,
         denials_in_a_row: 0,
     };
-    let driven = drive_turn(
-        &db,
-        &inference,
-        &env,
-        &stop,
-        &live,
-        approved.as_deref(),
-        &mut stats,
-    )
-    .await;
+    let driven = drive_turn(&db, &inference, &env, &stop, &live, start, &mut stats).await;
     if let Err(err) = driven {
         tracing::error!(session, error = %err, "chat turn aborted by a database error");
         if let Err(err) = notice(
@@ -1380,35 +1457,85 @@ async fn run_turn(
     );
 }
 
-/// Runs a turn. `approved` is a call the user has just allowed (see `Chat::decide`): the turn
-/// starts by answering the newest reply's calls that have no result yet, which includes it, and
-/// only then calls the model.
+/// Runs a turn from `start`. After a call the user has just allowed (see `Chat::decide`), it
+/// first answers the newest reply's calls that have no result yet, which include it, and only
+/// then calls the model. Before each call, a conversation that would outgrow the model's window
+/// is compacted (`compaction`), and so is one the provider refuses as too long, once a turn.
 async fn drive_turn(
     db: &Db,
     inference: &Inference,
     env: &ToolEnv,
     stop: &watch::Receiver<bool>,
     live: &watch::Sender<Live>,
-    approved: Option<&str>,
+    start: Start,
     stats: &mut TurnStats,
 ) -> rusqlite::Result<()> {
     let session = stats.session;
     let limits = env.limits;
     let started = Instant::now();
-    if approved.is_some()
-        && !answer_pending(
-            db,
-            env,
-            session,
-            stop,
-            approved,
-            &mut stats.denials_in_a_row,
-        )
-        .await?
-    {
-        return Ok(());
+    let turn = Turn {
+        db,
+        inference,
+        session,
+        stop,
+        live,
+        first_retry_wait: limits.first_retry_wait,
+    };
+    match start {
+        Start::Message => {}
+        Start::Approved(call) => {
+            let denials = &mut stats.denials_in_a_row;
+            if !answer_pending(db, env, session, stop, Some(&call), denials).await? {
+                return Ok(());
+            }
+        }
+        Start::Compact(focus) => {
+            let settings = db
+                .call(move |conn| sessions::settings(conn, session))
+                .await?;
+            let (provider, team) = match callable(&settings) {
+                Ok(callable) => callable,
+                Err(why) => return notice(db, session, why).await,
+            };
+            let window = window_of(inference, team, provider, &settings.model).await;
+            let estimate = turn.estimate(&settings).await?;
+            let compacted = turn
+                .compact(
+                    &settings,
+                    team,
+                    provider,
+                    window,
+                    focus.as_deref(),
+                    estimate,
+                )
+                .await?;
+            return match compacted {
+                Compacted::Done { cost } => {
+                    stats.count(cost);
+                    Ok(())
+                }
+                Compacted::NothingToDo => {
+                    let why = "Nothing to compact yet: the conversation is no longer than what a \
+                               compaction keeps.";
+                    notice(db, session, why).await
+                }
+                Compacted::Stopped => Ok(()),
+                Compacted::Failed(why) => {
+                    notice(
+                        db,
+                        session,
+                        format!("The conversation wasn't compacted: {why}."),
+                    )
+                    .await
+                }
+            };
+        }
     }
-    for _ in 0..limits.model_calls {
+    // A compaction since the last reply: a second in a row can't help.
+    let mut compacted = false;
+    // A call refused as too long has been compacted for once already this turn.
+    let mut overflowed = false;
+    'calls: for _ in 0..limits.model_calls {
         if *stop.borrow() {
             return notice(db, session, "Stopped.").await;
         }
@@ -1424,38 +1551,73 @@ async fn drive_turn(
         // The session's model and tool settings are read before every call, so a change made
         // during a turn applies from the next call. The system prompt is the branch's own, as
         // its system entry froze it; the model learns of a change with the next user message.
-        let (system, history, settings) = db
-            .call(move |conn| {
-                let history = chat_store::history(conn, session, HISTORY_CHAR_BUDGET)?;
-                let settings = sessions::settings(conn, session)?;
-                let system = match history.system {
-                    Some(system) => system,
-                    None => fallback_prompt(conn, &settings)?,
-                };
-                Ok((system, history.messages, settings))
-            })
-            .await?;
-        // Only a hand-edited database, or a provider a later build dropped, gets here: the
-        // API refuses providers that aren't in the registry.
-        let Some(provider) = providers::find(&settings.provider) else {
-            let why = format!(
-                "This session's provider ({}) is no longer available.",
-                settings.provider
+        let (system, history, settings, provider, team, specs, window, estimate) = loop {
+            let (system, history, settings) = db
+                .call(move |conn| {
+                    let history = chat_store::history(conn, session)?;
+                    let settings = sessions::settings(conn, session)?;
+                    let system = match history.system {
+                        Some(system) => system,
+                        None => fallback_prompt(conn, &settings)?,
+                    };
+                    Ok((system, history.messages, settings))
+                })
+                .await?;
+            let (provider, team) = match callable(&settings) {
+                Ok(callable) => callable,
+                Err(why) => return notice(db, session, why).await,
+            };
+            let specs = tools::offered_specs(
+                &settings.tools.hidden_toolsets,
+                !settings.folders.is_empty(),
             );
-            return notice(db, session, why).await;
+            let window = window_of(inference, team, provider, &settings.model).await;
+            let fixed = compaction::tokens(system.chars().count())
+                .saturating_add(compaction::tokens(tool_chars(&specs)));
+            let estimate = db
+                .call(move |conn| chat_store::context_estimate(conn, session, fixed))
+                .await?;
+            let limit = compaction::threshold(window, settings.options.output_limit());
+            if estimate <= limit {
+                break (
+                    system, history, settings, provider, team, specs, window, estimate,
+                );
+            }
+            if compacted {
+                let why = format!(
+                    "Stopped: the conversation is still about {estimate} tokens after compacting, \
+                     past the {limit} that fit {}'s window with room for its reply. Pick a \
+                     model with a bigger window, or start a new chat.",
+                    settings.model
+                );
+                return notice(db, session, why).await;
+            }
+            compacted = true;
+            match turn
+                .compact(&settings, team, provider, window, None, estimate)
+                .await?
+            {
+                Compacted::Done { cost } => stats.count(cost),
+                Compacted::NothingToDo => {
+                    let why = format!(
+                        "Stopped: the conversation is about {estimate} tokens, past the {limit} \
+                         that fit {}'s window with room for its reply, and its newest part alone \
+                         is that long. Pick a model with a bigger window.",
+                        settings.model
+                    );
+                    return notice(db, session, why).await;
+                }
+                Compacted::Stopped => return Ok(()),
+                Compacted::Failed(why) => {
+                    let why = format!(
+                        "Stopped: the conversation is too long for {}, and compacting it \
+                         failed: {why}.",
+                        settings.model
+                    );
+                    return notice(db, session, why).await;
+                }
+            }
         };
-        let Some(team) = settings.team else {
-            return notice(
-                db,
-                session,
-                format!("The model call wasn't made: {NOT_IN_TEAM}."),
-            )
-            .await;
-        };
-        let specs = tools::offered_specs(
-            &settings.tools.hidden_toolsets,
-            !settings.folders.is_empty(),
-        );
         let mut messages = vec![Message::System(system)];
         messages.extend(history);
         let on_delta = |delta: Delta<'_>| {
@@ -1474,52 +1636,41 @@ async fn drive_turn(
             tools: &specs,
             on_delta: &on_delta,
         };
-        // A new call number for each attempt, so a client drops what a failed one streamed.
-        let next_call = || {
-            live.send_replace(Live {
-                call: NEXT_CALL.fetch_add(1, Ordering::Relaxed),
-                ..Live::default()
-            })
-        };
-        let mut attempt = 1;
-        let (reply, cut) = loop {
-            next_call();
-            match inference
-                .complete(team, provider, &call, stopped(stop))
-                .await
+        let (reply, cut) = match turn.call_model(team, provider, &call).await? {
+            Called::Replied(reply) => (reply, false),
+            Called::Cut { cost } => (cut_reply(&live.borrow(), &settings.model, cost), true),
+            Called::Stopped => return Ok(()),
+            Called::Failed(ChatError::Refused { status, message })
+                if !overflowed && compaction::is_overflow(status, &message) =>
             {
-                Ok(Ended::Replied(reply)) => break (reply, false),
-                Ok(Ended::Stopped { cost }) => {
-                    break (cut_reply(&live.borrow(), &settings.model, cost), true);
-                }
-                Err(err) => {
-                    tracing::warn!(session, attempt, error = %err, "model call failed");
-                    let Some(wait) = retry_wait(&err, attempt, limits.first_retry_wait) else {
-                        return notice(db, session, format!("The model call failed: {err}")).await;
-                    };
-                    let streamed = {
-                        let live = live.borrow();
-                        !live.text.is_empty() || !live.thinking.is_empty()
-                    };
-                    next_call();
-                    notice(db, session, retry_notice(&err, wait, attempt, streamed)).await?;
-                    tokio::select! {
-                        () = tokio::time::sleep(wait) => attempt += 1,
-                        () = stopped(stop) => return notice(db, session, "Stopped.").await,
+                // Longer than the estimate said: compact, then make the call again.
+                overflowed = true;
+                match turn
+                    .compact(&settings, team, provider, window, None, estimate)
+                    .await?
+                {
+                    Compacted::Done { cost } => {
+                        stats.count(cost);
+                        continue 'calls;
+                    }
+                    Compacted::Stopped => return Ok(()),
+                    Compacted::NothingToDo | Compacted::Failed(_) => {
+                        let why = format!(
+                            "The model call failed: {}. Compacting the conversation didn't \
+                             make room.",
+                            ChatError::Refused { status, message }
+                        );
+                        return notice(db, session, why).await;
                     }
                 }
             }
-        };
-
-        stats.model_calls += 1;
-        match reply.cost {
-            Some(cost) => {
-                // Cannot overflow: each cost is at most $9M, and 200 calls of that is under the
-                // $9.2B a `UsdNanos` holds.
-                stats.cost = stats.cost.checked_add(cost).unwrap_or(stats.cost);
+            Called::Failed(err) => {
+                return notice(db, session, format!("The model call failed: {err}")).await;
             }
-            None => stats.unpriced_calls += 1,
-        }
+        };
+        compacted = false;
+
+        stats.count(reply.cost);
         let stored = reply.clone();
         let entry = db
             .call(move |conn| {
@@ -1568,6 +1719,244 @@ async fn drive_turn(
         limits.model_calls
     );
     notice(db, session, why).await
+}
+
+/// What a turn's model calls work with: where they are stored, made and shown, and when they
+/// stop.
+struct Turn<'a> {
+    db: &'a Db,
+    inference: &'a Inference,
+    session: i64,
+    stop: &'a watch::Receiver<bool>,
+    live: &'a watch::Sender<Live>,
+    /// `TurnLimits::first_retry_wait`.
+    first_retry_wait: Duration,
+}
+
+/// How a model call, its retries included, ended.
+enum Called {
+    Replied(Completion),
+    /// Stop cut it as it streamed: what had streamed is in `live`. `cost` as `Ended::Stopped`'s.
+    Cut {
+        cost: Option<UsdNanos>,
+    },
+    /// Stop came during a wait between attempts; a notice says so.
+    Stopped,
+    /// It failed in a way that doesn't pass, or on its last attempt.
+    Failed(ChatError),
+}
+
+/// How a compaction ended.
+enum Compacted {
+    /// Stored; its call cost `cost`, when reported.
+    Done { cost: Option<UsdNanos> },
+    /// The branch is no longer than what a compaction keeps (`compaction::first_kept`).
+    NothingToDo,
+    /// Stop came; a notice says so, and nothing was stored.
+    Stopped,
+    /// The summary call failed, or gave no summary: why, for a notice.
+    Failed(String),
+}
+
+impl Turn<'_> {
+    /// Makes `call` at `provider` with `team`'s key, trying again after a failure that passes
+    /// (`retry_wait`) with a notice each time. Each attempt has its own call number, so a client
+    /// drops what a failed one streamed.
+    async fn call_model(
+        &self,
+        team: Team,
+        provider: &ProviderDef,
+        call: &Call<'_>,
+    ) -> rusqlite::Result<Called> {
+        let next_call = || {
+            self.live.send_replace(Live {
+                call: NEXT_CALL.fetch_add(1, Ordering::Relaxed),
+                ..Live::default()
+            })
+        };
+        let mut attempt = 1;
+        loop {
+            next_call();
+            let ended = self
+                .inference
+                .complete(team, provider, call, stopped(self.stop))
+                .await;
+            let err = match ended {
+                Ok(Ended::Replied(reply)) => return Ok(Called::Replied(reply)),
+                Ok(Ended::Stopped { cost }) => return Ok(Called::Cut { cost }),
+                Err(err) => err,
+            };
+            tracing::warn!(session = self.session, attempt, error = %err, "model call failed");
+            let Some(wait) = retry_wait(&err, attempt, self.first_retry_wait) else {
+                return Ok(Called::Failed(err));
+            };
+            let streamed = {
+                let live = self.live.borrow();
+                !live.text.is_empty() || !live.thinking.is_empty()
+            };
+            next_call();
+            let why = retry_notice(&err, wait, attempt, streamed);
+            notice(self.db, self.session, why).await?;
+            tokio::select! {
+                () = tokio::time::sleep(wait) => attempt += 1,
+                () = stopped(self.stop) => {
+                    notice(self.db, self.session, "Stopped.").await?;
+                    return Ok(Called::Stopped);
+                }
+            }
+        }
+    }
+
+    /// The branch's context size as the next call would send it (`chat_store::context_estimate`)
+    /// with `settings`, for a compaction's `tokens_before`.
+    async fn estimate(&self, settings: &sessions::Settings) -> rusqlite::Result<u32> {
+        let session = self.session;
+        let specs = tools::offered_specs(
+            &settings.tools.hidden_toolsets,
+            !settings.folders.is_empty(),
+        );
+        let tools = compaction::tokens(tool_chars(&specs));
+        self.db
+            .call(move |conn| {
+                let system = match chat_store::system_prompt(conn, session)? {
+                    Some(system) => system,
+                    None => fallback_prompt(conn, &sessions::settings(conn, session)?)?,
+                };
+                let fixed = compaction::tokens(system.chars().count()).saturating_add(tools);
+                chat_store::context_estimate(conn, session, fixed)
+            })
+            .await
+    }
+
+    /// Compacts the branch (`compaction`): the session's model summarizes all but its newest
+    /// entries, and the summary is stored in their place with a fresh system prompt. The summary
+    /// streams like a reply. `window`: the model's, which the request must fit; `focus`: what
+    /// the user asked the summary to keep; `tokens_before`: the estimate that set it off.
+    async fn compact(
+        &self,
+        settings: &sessions::Settings,
+        team: Team,
+        provider: &'static ProviderDef,
+        window: u32,
+        focus: Option<&str>,
+        tokens_before: u32,
+    ) -> rusqlite::Result<Compacted> {
+        let session = self.session;
+        let source = self
+            .db
+            .call(move |conn| chat_store::compaction_source(conn, session))
+            .await?;
+        let Some(source) = source else {
+            return Ok(Compacted::NothingToDo);
+        };
+        let output_limit = settings.options.output_limit();
+        let (request, omitted) = compaction::request(
+            source.previous.as_deref(),
+            &source.transcript,
+            focus,
+            window,
+            output_limit,
+        );
+        let messages = [
+            Message::System(compaction::SUMMARY_PROMPT.to_owned()),
+            Message::User(request),
+        ];
+        let on_delta = |delta: Delta<'_>| {
+            self.live.send_modify(|live| match delta {
+                Delta::Thinking(more) => live.thinking.push_str(more),
+                Delta::Text(more) => live.text.push_str(more),
+            });
+        };
+        let call = Call {
+            model: &settings.model,
+            options: CallOptions {
+                conversation: Some(session),
+                ..settings.options
+            },
+            messages: &messages,
+            tools: &[],
+            on_delta: &on_delta,
+        };
+        let reply = match self.call_model(team, provider, &call).await? {
+            Called::Replied(reply) => reply,
+            Called::Cut { .. } => {
+                let why = "Stopped while compacting; nothing was compacted, and the summary \
+                           call's cost wasn't reported.";
+                notice(self.db, session, why).await?;
+                return Ok(Compacted::Stopped);
+            }
+            Called::Stopped => return Ok(Compacted::Stopped),
+            Called::Failed(err) => {
+                return Ok(Compacted::Failed(format!("the summary call failed: {err}")));
+            }
+        };
+        let summary = reply
+            .text
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty());
+        let Some(summary) = summary else {
+            // Nothing to store it on: the cost reaches the log, not the spend.
+            tracing::warn!(session, cost = ?reply.cost, "a compaction's summary call wrote nothing");
+            return Ok(Compacted::Failed(format!(
+                "the model wrote no summary (finish reason: {:?})",
+                reply.finish_reason
+            )));
+        };
+        let mut text = compaction::entry_text(summary, &source.transcript, omitted);
+        if reply.finish_reason == FinishReason::Length {
+            text.push_str("\n\n(The summary was cut off at the reply's token limit.)");
+        }
+        let new = NewCompaction {
+            text,
+            first_kept: source.first_kept,
+            tokens_before,
+        };
+        let cost = reply.cost;
+        let id = self
+            .db
+            .call(move |conn| {
+                let tx = conn.transaction()?;
+                let id = chat_store::insert_compaction(
+                    &tx,
+                    session,
+                    Some(team.id),
+                    provider.id,
+                    &reply,
+                    &new,
+                )?;
+                tx.commit()?;
+                Ok(id)
+            })
+            .await?;
+        self.live.send_modify(|live| live.entry = Some(id));
+        Ok(Compacted::Done { cost })
+    }
+}
+
+/// The provider and the team a session's calls go to, or the notice that says why none can be
+/// made.
+fn callable(settings: &sessions::Settings) -> Result<(&'static ProviderDef, Team), String> {
+    // Only a hand-edited database, or a provider a later build dropped, gets here: the API
+    // refuses providers that aren't in the registry.
+    let Some(provider) = providers::find(&settings.provider) else {
+        return Err(format!(
+            "This session's provider ({}) is no longer available.",
+            settings.provider
+        ));
+    };
+    let Some(team) = settings.team else {
+        return Err(format!("The model call wasn't made: {NOT_IN_TEAM}."));
+    };
+    Ok((provider, team))
+}
+
+/// `model`'s window at `provider`, or `compaction::UNKNOWN_WINDOW` when it isn't known.
+async fn window_of(inference: &Inference, team: Team, provider: &ProviderDef, model: &str) -> u32 {
+    inference
+        .context_window(team, provider, model)
+        .await
+        .unwrap_or(compaction::UNKNOWN_WINDOW)
 }
 
 /// Finishes once the turn is stopped. An error means the sender is gone (`shutdown` drops it
@@ -2022,6 +2411,7 @@ pub fn routes() -> Router<Arc<Chat>> {
         .route("/sessions/{id}/decision", post(decide))
         .route("/sessions/{id}/run-anyway", post(run_anyway))
         .route("/sessions/{id}/stop", post(stop))
+        .route("/sessions/{id}/compact", post(compact))
         .route("/sessions/{id}/context", get(context))
         .route("/sessions/{id}/live", get(live))
         .route("/tools", get(list_tools))
@@ -2145,6 +2535,18 @@ async fn run_anyway(
 ) -> Result<(StatusCode, Json<ChatEntry>), SessionError> {
     let entry = chat.run_anyway(user, id, input.call_id).await?;
     Ok((StatusCode::ACCEPTED, Json(entry)))
+}
+
+/// 202 when the compaction turn has started; 409 while a turn runs or a call waits for a
+/// decision. JSON only, like `send`: it spends money.
+async fn compact(
+    State(chat): State<Arc<Chat>>,
+    Extension(user): Extension<UserId>,
+    Path(id): Path<i64>,
+    Json(input): Json<CompactRequest>,
+) -> Result<StatusCode, SessionError> {
+    chat.compact(user, id, input.focus).await?;
+    Ok(StatusCode::ACCEPTED)
 }
 
 #[derive(Deserialize)]
@@ -5277,6 +5679,157 @@ mod tests {
         );
     }
 
+    /// What a compaction leaves in the transcript after "first" (answered at length) and "second".
+    const COMPACTED: [&str; 7] = [
+        "user",
+        "system",
+        "assistant",
+        "user",
+        "compaction",
+        "system",
+        "assistant",
+    ];
+
+    #[tokio::test]
+    async fn a_conversation_near_the_window_is_compacted_before_the_call() {
+        // 25,000 tokens of answer, reported as 120,000: past the assumed window's threshold.
+        let long = "a".repeat(100_000);
+        let h = harness(vec![
+            text_reply_with_tokens(&long, 120_000, 20),
+            text_reply("Summary of it."),
+            text_reply("done"),
+        ])
+        .await;
+        h.say("first").await;
+        h.say("second").await;
+
+        assert_eq!(kinds(&h.full_transcript_of(SESSION).await), COMPACTED);
+        // The summary call: its own instructions, the part before the long answer, no tools.
+        let summary_call = h.request_messages(1);
+        assert_eq!(summary_call[0]["content"], compaction::SUMMARY_PROMPT);
+        assert_eq!(
+            summary_call[1]["content"],
+            "<conversation>\n[User]: first\n</conversation>"
+        );
+        assert!(h.fake.seen()[1].body.get("tools").is_none());
+        // Then the call it made room for: the summary, the request the cut fell inside of, and
+        // what was kept.
+        let after = h.request_messages(2);
+        assert_eq!(
+            after[1]["content"],
+            compaction::summary_message("Summary of it.").as_str()
+        );
+        assert_eq!(after[2]["content"], "first");
+        assert_eq!(after[3]["content"], long.as_str());
+        assert_eq!(after.last().unwrap()["content"], "second");
+        // The summary call counts in the spend and shows among the calls.
+        let (_, context) = call(
+            &app(&h),
+            Method::GET,
+            &format!("/sessions/{SESSION}/context"),
+            None,
+        )
+        .await;
+        assert_eq!(context["spend"]["model_calls"], 3);
+        assert_eq!(context["calls"].as_array().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_call_refused_as_too_long_is_compacted_and_made_again() {
+        let long = "a".repeat(100_000);
+        let h = harness(vec![
+            text_reply(&long),
+            failure(400, "prompt is too long: 210000 tokens > 200000 maximum"),
+            text_reply("Summary."),
+            text_reply("done"),
+        ])
+        .await;
+        h.say("first").await;
+        h.say("second").await;
+
+        assert_eq!(kinds(&h.full_transcript_of(SESSION).await), COMPACTED);
+        assert_eq!(h.fake.seen().len(), 4);
+        assert_eq!(
+            h.request_messages(3)[1]["content"],
+            compaction::summary_message("Summary.").as_str()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_second_refusal_for_length_in_a_turn_ends_it() {
+        let long = "a".repeat(100_000);
+        let too_long = || failure(400, "prompt is too long: 210000 tokens > 200000 maximum");
+        let h = harness(vec![
+            text_reply(&long),
+            too_long(),
+            text_reply("Summary."),
+            too_long(),
+            text_reply("never sent"),
+        ])
+        .await;
+        h.say("first").await;
+        h.say("second").await;
+
+        let entries = h.full_transcript_of(SESSION).await;
+        assert_eq!(kinds(&entries)[4..], ["compaction", "system", "notice"]);
+        assert_eq!(
+            notice_text(entries.last().unwrap()),
+            "The model call failed: the request was refused (400): prompt is too long: 210000 \
+             tokens > 200000 maximum"
+        );
+        assert_eq!(h.fake.seen().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn compact_by_hand_summarizes_with_the_focus_asked_for() {
+        let long = "a".repeat(100_000);
+        let h = harness(vec![
+            text_reply(&long),
+            text_reply("ok"),
+            text_reply("Summary."),
+        ])
+        .await;
+        h.say("first").await;
+        h.say("second").await;
+        let app = app(&h);
+        let uri = format!("/sessions/{SESSION}/compact");
+
+        let too_much = json!({ "focus": "x".repeat(compaction::MAX_FOCUS_CHARS + 1) });
+        let (status, _) = call(&app, Method::POST, &uri, Some(too_much)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let focus = json!({ "focus": "the plan" });
+        let (status, _) = call(&app, Method::POST, &uri, Some(focus)).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        h.chat.wait_for_turn(SESSION).await;
+
+        let request = h.request_messages(2);
+        assert!(
+            request[1]["content"]
+                .as_str()
+                .unwrap()
+                .ends_with("</conversation>\n\nAdditional focus: the plan")
+        );
+        let kinds = kinds(&h.full_transcript_of(SESSION).await);
+        assert_eq!(kinds[kinds.len() - 2..], ["compaction", "system"]);
+    }
+
+    #[tokio::test]
+    async fn compacting_a_short_chat_says_there_is_nothing_to_compact() {
+        let h = harness(vec![text_reply("hi")]).await;
+        h.say("hello").await;
+        let uri = format!("/sessions/{SESSION}/compact");
+        let (status, _) = call(&app(&h), Method::POST, &uri, Some(json!({}))).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        h.chat.wait_for_turn(SESSION).await;
+
+        let entries = h.transcript().await;
+        assert!(
+            notice_text(entries.last().unwrap()).starts_with("Nothing to compact yet"),
+            "{entries:?}"
+        );
+        assert_eq!(h.fake.seen().len(), 1, "no summary call");
+    }
+
     #[tokio::test]
     async fn a_session_from_before_system_prompts_gets_one_with_its_next_message() {
         let h = harness(vec![text_reply("now")]).await;
@@ -5430,7 +5983,13 @@ mod tests {
             before["message_tokens"], 1,
             "two characters round up to one token"
         );
-        assert_eq!(before["message_budget_tokens"], 50_000);
+        // The fake's models aren't in any list the harness can read: the window is assumed.
+        assert_eq!(before["window_tokens"], compaction::UNKNOWN_WINDOW);
+        assert_eq!(before["window_known"], false);
+        assert_eq!(
+            before["compact_at_tokens"],
+            compaction::UNKNOWN_WINDOW - compaction::MIN_RESERVE_TOKENS
+        );
         assert_eq!(before["output_reserve_tokens"], 8_192);
         assert_eq!(before["spend"]["model_calls"], 0);
         assert_eq!(before["spend"]["total"], 0);

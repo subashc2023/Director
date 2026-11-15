@@ -12,10 +12,10 @@
 //! leading thinking blocks are gone. Replies from other providers are rebuilt as text and
 //! `tool_use` blocks.
 //!
-//! A signature stops matching when what came before it changes mid-turn: the history window
-//! dropping an old turn, a tool switched on or off, the date in the system prompt. Claude then
-//! refuses the request with a 400 before generating anything, so it is sent once more without
-//! any thinking blocks, which the API always accepts.
+//! A signature stops matching when what came before it changes mid-turn: a compaction putting
+//! its summary in place of earlier entries, a tool switched on or off. Claude then refuses the
+//! request with a 400 before generating anything, so it is sent once more without any thinking
+//! blocks, which the API always accepts.
 //!
 //! A model that takes adaptive thinking (its model list says so) is asked for it with summaries:
 //! Claude 5 models think by default but leave the text out, and Opus/Sonnet 4.6 to Opus 4.8

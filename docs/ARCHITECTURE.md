@@ -138,7 +138,7 @@ features:
   - **Versions and branches.** A session's entries form a tree (`parent_id`). Editing or retrying
     a user message stores a new version of it (`version_of`), which follows the same entry, and
     the turn continues from there. The session's `head_id` is the newest entry of the branch on
-    screen, and everything that reads "the transcript" (the page, the model's history window,
+    screen, and everything that reads "the transcript" (the page, the model's history,
     repairs, the context) reads the path from the head back. `POST /api/sessions/:id/branch`
     moves the head to another version's newest entry. Spend counts every branch.
   - **Thinking.** A reply's reasoning text, when the provider returns one, is stored and shown
@@ -157,11 +157,25 @@ features:
     `.agents/skills/*/SKILL.md` and `.claude/skills/*/SKILL.md`, of which the model sees the name,
     description and path, as in pi. When they can't be read (an offline or older machine), the
     branch keeps the ones it had and the system entry shows why.
+  - **Compaction** (`compaction.rs`, as in pi). Nothing is cut silently: every call sends the
+    whole branch since its last compaction. Before a call whose context would come within the
+    reply limit (at least 16,384 tokens) of the model's window, and once a turn when a provider
+    refuses a call as too long, the session's own model summarizes all but the newest ~20,000
+    tokens (never parting a tool result from its call) into a `compaction` entry, followed by a
+    fresh system entry. From then on the model is sent the summary, the user message the cut fell
+    inside of (word for word), and the entries kept. `POST /api/sessions/:id/compact` does it by
+    hand, with an optional focus. The window is the provider's (Anthropic's list, OpenRouter's
+    catalog, the catalog entry OpenAI's model is priced as), else assumed to be 128,000 tokens;
+    Ollama cuts long prompts itself at its own `num_ctx`, unseen. The estimate is the newest
+    call's reported tokens since the last compaction plus characters ÷ 4 of what came after.
+    Summary calls count in the spend.
   - **Context.** `GET /api/sessions/:id/context` returns three things:
     - the session's spend;
-    - the context window, split into system prompt, tool definitions and messages. The total is
-      what the provider reported for the last call; the split is estimated at characters ÷ 4;
-    - the latest 200 model calls, each with its tools, tokens, prompt-cache hits and cost.
+    - the context window: the model's window (and whether it is assumed), where it compacts, and
+      what the next call sends, split into system prompt, tool definitions and messages (the
+      estimate above; the split at characters ÷ 4);
+    - the latest 200 model calls, compactions included, each with its tools, tokens,
+      prompt-cache hits and cost.
 
 **Keys** (`keys.rs`):
 
@@ -295,7 +309,7 @@ dependency plus a string type in the UI.
   - 64 tool calls per reply;
   - per call, the session's reply length (8,192 output tokens unless it sets one) and 120 s per
     8,192 tokens of it, at most 30 minutes;
-  - a bounded history window.
+  - the model's window, kept by compaction (above), never by cutting history silently.
 - **Untrusted output.** Model output, including tool names and arguments, is parsed into typed
   values before anything runs.
 

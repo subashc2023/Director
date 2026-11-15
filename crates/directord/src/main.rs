@@ -6,6 +6,7 @@ mod auth;
 mod chat;
 mod chat_completions;
 mod chat_store;
+mod compaction;
 mod context;
 mod db;
 mod families;

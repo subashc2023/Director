@@ -18,6 +18,7 @@ use serde_json::Value;
 use ts_rs::TS;
 
 use crate::chat_completions::{Completion, Message, Native, ToolCall};
+use crate::compaction::{self, Transcript};
 use crate::context::{self, ChatContext, ContextSnapshot};
 use crate::money::UsdNanos;
 use crate::providers::{self, Dialect, Wire};
@@ -25,8 +26,6 @@ use crate::sentinel::{self, ToolReview, review_json};
 
 /// Most entries one `GET /api/chat` returns.
 pub const PAGE_LIMIT: usize = 500;
-/// How many characters of history the model is sent, at most (the current turn aside).
-pub const HISTORY_CHAR_BUDGET: usize = 200_000;
 /// The result `repair` gives a call that was running when the turn died (`running_call_id`).
 const OUTCOME_UNKNOWN: &str = "outcome unknown: the Director stopped while this was running, so \
      it may have run in part or in full; check before trying again";
@@ -598,87 +597,277 @@ pub fn repair(conn: &Connection, session: i64) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// What the window chooser needs to know about one entry.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct WindowItem {
-    pub id: i64,
-    pub is_user: bool,
-    /// Characters this entry adds to the request.
-    pub chars: usize,
-}
-
-/// The id of the first entry the model is sent, given the entries newest first (notices
-/// excluded: they are never sent). `None` when there is no user entry.
-///
-/// The window starts at a user entry, so it never separates an assistant message's tool calls
-/// from their results (a turn is a user entry followed by its replies and results). It reaches
-/// back as far as `budget` allows, but always includes the newest user entry's turn, however
-/// big.
-pub fn window_start<E>(
-    newest_first: impl Iterator<Item = Result<WindowItem, E>>,
-    budget: usize,
-) -> Result<Option<i64>, E> {
-    let mut total = 0usize;
-    let mut start = None;
-    for item in newest_first {
-        let item = item?;
-        total = total.saturating_add(item.chars);
-        if item.is_user {
-            if start.is_some() && total > budget {
-                break;
-            }
-            start = Some(item.id);
-        }
-    }
-    Ok(start)
-}
-
-/// Characters an entry adds to the request, as SQL. What the history window is measured in. A
-/// Claude or OpenAI reply counts its text and calls twice, since its native content repeats them
-/// (and a Claude reply's earlier-turn thinking isn't sent): the window errs short.
+/// Characters an entry adds to a request, as SQL: what a context's size is estimated from
+/// (`context_estimate`, `compaction_source`). A Claude or OpenAI reply counts its text and calls
+/// twice, since its native content repeats them (and a Claude reply's earlier-turn thinking isn't
+/// sent): the estimate errs long, so compaction comes a little early rather than too late.
 const ENTRY_CHARS: &str = "length(COALESCE(text, '')) + length(COALESCE(tool_calls, ''))
                            + length(COALESCE(reasoning_details, ''))";
+
+/// The kinds never sent as messages, as SQL: notices aren't sent at all, a system entry is the
+/// system prompt, and a compaction is sent as its summary, ahead of what it kept (`history`).
+const NOT_MESSAGES: &str = "('notice', 'system', 'compaction')";
 
 /// Today's UTC date, `YYYY-MM-DD`, for the chat's context.
 pub fn today(conn: &Connection) -> rusqlite::Result<String> {
     conn.query_row("SELECT strftime('%Y-%m-%d', 'now')", [], |row| row.get(0))
 }
 
-/// The id of the first entry of the session's history window (see `window_start`).
-fn window_start_id(
-    conn: &Connection,
-    session: i64,
-    budget: usize,
-) -> rusqlite::Result<Option<i64>> {
-    let mut sizes = conn.prepare_cached(&format!(
-        "{PATH} SELECT id, kind = 'user', {ENTRY_CHARS}
-         FROM chat_entries WHERE id IN path AND kind NOT IN ('notice', 'system') ORDER BY id DESC"
-    ))?;
-    let items = sizes.query_map([session], |row| {
-        Ok(WindowItem {
-            id: row.get(0)?,
-            is_user: row.get(1)?,
-            chars: usize::try_from(row.get::<_, i64>(2)?).unwrap_or(usize::MAX),
-        })
-    })?;
-    window_start(items, budget)
+/// The branch's newest compaction, if it has one.
+struct Compacted {
+    id: i64,
+    first_kept: i64,
+    summary: String,
 }
 
-/// Characters in the session's history window: what the next model call sends of the
-/// conversation, in the unit `budget` is measured in.
-pub fn window_chars(conn: &Connection, session: i64, budget: usize) -> rusqlite::Result<usize> {
-    let Some(start) = window_start_id(conn, session, budget)? else {
-        return Ok(0);
-    };
+fn newest_compaction(conn: &Connection, session: i64) -> rusqlite::Result<Option<Compacted>> {
+    conn.query_row(
+        &format!(
+            "{PATH} SELECT id, first_kept_id, text FROM chat_entries
+             WHERE id IN path AND kind = 'compaction' ORDER BY id DESC LIMIT 1"
+        ),
+        [session],
+        |row| {
+            Ok(Compacted {
+                id: row.get(0)?,
+                first_kept: row.get(1)?,
+                summary: row.get(2)?,
+            })
+        },
+    )
+    .optional()
+}
+
+/// The user message a compaction keeps ahead of its kept part when its cut fell inside a turn
+/// (`first_kept` isn't a user message): the newest one before it, word for word. `None` when the
+/// cut fell on a user message.
+fn kept_request(
+    conn: &Connection,
+    session: i64,
+    first_kept: i64,
+) -> rusqlite::Result<Option<String>> {
+    let kind: String = conn.query_row(
+        "SELECT kind FROM chat_entries WHERE id = ?1",
+        [first_kept],
+        |row| row.get(0),
+    )?;
+    if kind == "user" {
+        return Ok(None);
+    }
+    conn.query_row(
+        &format!(
+            "{PATH} SELECT text FROM chat_entries
+             WHERE id IN path AND kind = 'user' AND id < ?2 ORDER BY id DESC LIMIT 1"
+        ),
+        params![session, first_kept],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
+/// Characters of the branch's entries sent as messages from `from` on.
+fn chars_from(conn: &Connection, session: i64, from: i64) -> rusqlite::Result<usize> {
     let chars: i64 = conn.query_row(
         &format!(
             "{PATH} SELECT COALESCE(SUM({ENTRY_CHARS}), 0) FROM chat_entries
-             WHERE id IN path AND id >= ?2 AND kind NOT IN ('notice', 'system')"
+             WHERE id IN path AND id >= ?2 AND kind NOT IN {NOT_MESSAGES}"
         ),
-        params![session, start],
+        params![session, from],
         |row| row.get(0),
     )?;
     Ok(usize::try_from(chars).unwrap_or(usize::MAX))
+}
+
+/// An estimate, in tokens, of what the branch's next call sends. With a call since the last
+/// compaction that reported its tokens: that call's prompt and completion, plus characters ÷ 4
+/// of every entry after it. Without one: characters ÷ 4 of all `history` sends, plus
+/// `fixed_tokens` (the estimates of the system prompt and the tools).
+pub fn context_estimate(
+    conn: &Connection,
+    session: i64,
+    fixed_tokens: u32,
+) -> rusqlite::Result<u32> {
+    let compacted = newest_compaction(conn, session)?;
+    let since = compacted.as_ref().map_or(0, |compacted| compacted.id);
+    let reported: Option<(i64, i64)> = conn
+        .query_row(
+            &format!(
+                "{PATH} SELECT id, prompt_tokens + completion_tokens FROM chat_entries
+                 WHERE id IN path AND kind = 'assistant' AND id > ?2
+                   AND prompt_tokens IS NOT NULL AND completion_tokens IS NOT NULL
+                 ORDER BY id DESC LIMIT 1"
+            ),
+            params![session, since],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if let Some((id, tokens)) = reported {
+        let tokens = u32::try_from(tokens).unwrap_or(u32::MAX);
+        let after = compaction::tokens(chars_from(conn, session, id + 1)?);
+        return Ok(tokens.saturating_add(after));
+    }
+    let (start, kept) = match compacted {
+        Some(compacted) => {
+            let request = kept_request(conn, session, compacted.first_kept)?;
+            let kept = compaction::summary_message(&compacted.summary).len()
+                + request.map_or(0, |text| text.len());
+            (compacted.first_kept, kept)
+        }
+        None => (0, 0),
+    };
+    let chars = kept.saturating_add(chars_from(conn, session, start)?);
+    Ok(fixed_tokens.saturating_add(compaction::tokens(chars)))
+}
+
+/// What a compaction of the branch works from.
+pub struct CompactionSource {
+    /// The first entry kept (`compaction::first_kept`): everything before it on the branch, back
+    /// to the last compaction's cut, is summarized.
+    pub first_kept: i64,
+    pub transcript: Transcript,
+    /// The last compaction's summary, which the new one updates.
+    pub previous: Option<String>,
+}
+
+/// What a compaction of the branch on screen would summarize and keep; `None` when there is
+/// nothing to summarize yet.
+pub fn compaction_source(
+    conn: &Connection,
+    session: i64,
+) -> rusqlite::Result<Option<CompactionSource>> {
+    let compacted = newest_compaction(conn, session)?;
+    let start = compacted
+        .as_ref()
+        .map_or(0, |compacted| compacted.first_kept);
+    struct Row {
+        item: compaction::Item,
+        kind: String,
+        text: Option<String>,
+        tool_calls: Option<String>,
+        tool_name: Option<String>,
+    }
+    let rows: Vec<Row> = conn
+        .prepare_cached(&format!(
+            "{PATH} SELECT id, kind, text, tool_calls, tool_name, {ENTRY_CHARS}
+             FROM chat_entries WHERE id IN path AND id >= ?2 AND kind NOT IN {NOT_MESSAGES}
+             ORDER BY id"
+        ))?
+        .query_map(params![session, start], |row| {
+            let kind: String = row.get(1)?;
+            Ok(Row {
+                item: compaction::Item {
+                    id: row.get(0)?,
+                    // A context entry rides with the user message before it.
+                    starts: matches!(kind.as_str(), "user" | "assistant"),
+                    chars: usize::try_from(row.get::<_, i64>(5)?).unwrap_or(usize::MAX),
+                },
+                kind,
+                text: row.get(2)?,
+                tool_calls: row.get(3)?,
+                tool_name: row.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let newest_first: Vec<compaction::Item> = rows.iter().rev().map(|row| row.item).collect();
+    let Some(first_kept) = compaction::first_kept(&newest_first) else {
+        return Ok(None);
+    };
+    let mut transcript = Transcript::default();
+    for row in rows.iter().take_while(|row| row.item.id < first_kept) {
+        let text = row.text.as_deref();
+        match row.kind.as_str() {
+            "user" => transcript.user(text.unwrap_or_default()),
+            "assistant" => {
+                let calls = parse_tool_calls(row.tool_calls.as_deref().unwrap_or("[]"))?;
+                transcript.assistant(text, &calls);
+            }
+            "tool_result" => transcript.result(
+                row.tool_name.as_deref().unwrap_or_default(),
+                text.unwrap_or_default(),
+            ),
+            // A change to the context: the fresh system prompt after the compaction holds it.
+            _ => {}
+        }
+    }
+    Ok(Some(CompactionSource {
+        first_kept,
+        transcript,
+        previous: compacted.map(|compacted| compacted.summary),
+    }))
+}
+
+/// A compaction to store (`insert_compaction`).
+pub struct NewCompaction {
+    /// The summary, with its file lists (`compaction::entry_text`).
+    pub text: String,
+    pub first_kept: i64,
+    /// The estimate that set it off, in tokens.
+    pub tokens_before: u32,
+}
+
+/// Stores a compaction of the branch, written by `completion`'s call to `provider` and paid by
+/// `team`. Then a fresh system prompt from the branch's newest context, which holds every change
+/// since the last one (`history` leaves out the context entries it supersedes). Returns the
+/// compaction's id.
+pub fn insert_compaction(
+    conn: &Connection,
+    session: i64,
+    team: Option<i64>,
+    provider: &str,
+    completion: &Completion,
+    new: &NewCompaction,
+) -> rusqlite::Result<i64> {
+    let NewCompaction {
+        text,
+        first_kept,
+        tokens_before,
+    } = new;
+    conn.execute(
+        &format!(
+            "INSERT INTO chat_entries
+                 (session_id, kind, text, first_kept_id, tokens_before, model, provider,
+                  cost_nanos, prompt_tokens, completion_tokens, cached_tokens,
+                  cache_write_tokens, team_id, parent_id)
+             VALUES (?1, 'compaction', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, {HEAD})"
+        ),
+        params![
+            session,
+            text,
+            first_kept,
+            tokens_before,
+            completion.model,
+            provider,
+            completion.cost.map(UsdNanos::nanos),
+            completion.prompt_tokens,
+            completion.completion_tokens,
+            completion.cached_tokens,
+            completion.cache_write_tokens,
+            team,
+        ],
+    )?;
+    let id = conn.last_insert_rowid();
+    let newest: Option<String> = conn
+        .query_row(
+            &format!(
+                "{PATH} SELECT context_json FROM chat_entries
+                 WHERE id IN path AND kind IN ('system', 'context') ORDER BY id DESC LIMIT 1"
+            ),
+            [session],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(json) = newest {
+        let now: ChatContext =
+            serde_json::from_str(&json).map_err(|err| corrupt("context_json", err))?;
+        conn.execute(
+            &format!(
+                "INSERT INTO chat_entries (session_id, kind, text, context_json, parent_id)
+                 VALUES (?1, 'system', ?2, ?3, {HEAD})"
+            ),
+            params![session, context::system_text(&now), json],
+        )?;
+    }
+    Ok(id)
 }
 
 /// What the model is sent of the branch on screen: its system prompt (`system_prompt`, `None`
@@ -689,10 +878,12 @@ pub struct History {
     pub messages: Vec<Message>,
 }
 
-/// The branch's history as the model should see it. Notices are left out, and so are replies
-/// that said nothing and called nothing. A context entry goes at the start of the user message
-/// it follows, unless a newer system entry already holds what it says.
-pub fn history(conn: &Connection, session: i64, budget: usize) -> rusqlite::Result<History> {
+/// The branch's history as the model should see it. After a compaction, it starts with the
+/// summary, then the request the cut fell inside of (`kept_request`), then the entries from the
+/// first one kept. Notices are left out, and so are replies that said nothing and called nothing.
+/// A context entry goes at the start of the user message it follows, unless a newer system
+/// entry already holds what it says.
+pub fn history(conn: &Connection, session: i64) -> rusqlite::Result<History> {
     let newest_system: Option<(i64, String)> = conn
         .query_row(
             &format!(
@@ -705,19 +896,23 @@ pub fn history(conn: &Connection, session: i64, budget: usize) -> rusqlite::Resu
         .optional()?;
     let system_id = newest_system.as_ref().map_or(0, |(id, _)| *id);
     let system = newest_system.map(|(_, text)| text);
-    let Some(start) = window_start_id(conn, session, budget)? else {
-        return Ok(History {
-            system,
-            messages: Vec::new(),
-        });
+    let mut messages = Vec::new();
+    let start = match newest_compaction(conn, session)? {
+        Some(compacted) => {
+            messages.push(Message::User(compaction::summary_message(
+                &compacted.summary,
+            )));
+            messages.extend(kept_request(conn, session, compacted.first_kept)?.map(Message::User));
+            compacted.first_kept
+        }
+        None => 0,
     };
 
     let mut rows = conn.prepare_cached(&format!(
         "{PATH} SELECT id, kind, text, tool_calls, reasoning_details, tool_call_id, provider
-         FROM chat_entries WHERE id IN path AND id >= ?2 AND kind NOT IN ('notice', 'system')
+         FROM chat_entries WHERE id IN path AND id >= ?2 AND kind NOT IN {NOT_MESSAGES}
          ORDER BY id"
     ))?;
-    let mut messages = Vec::new();
     let mut found = rows.query(params![session, start])?;
     while let Some(row) = found.next()? {
         let kind: String = row.get("kind")?;
@@ -786,79 +981,6 @@ mod tests {
 
     use super::*;
     use crate::db::Db;
-
-    fn item(id: i64, is_user: bool, chars: usize) -> WindowItem {
-        WindowItem { id, is_user, chars }
-    }
-
-    /// `items` oldest first, as a transcript reads.
-    fn start(items: &[WindowItem], budget: usize) -> Option<i64> {
-        let newest_first = items.iter().rev().map(|i| Ok::<_, ()>(*i));
-        window_start(newest_first, budget).unwrap()
-    }
-
-    #[test]
-    fn window_of_nothing_and_of_one_entry() {
-        assert_eq!(start(&[], 100), None);
-        assert_eq!(start(&[item(7, true, 5)], 100), Some(7));
-        // Even a single entry bigger than the budget is sent: it is the current turn.
-        assert_eq!(start(&[item(7, true, 500)], 100), Some(7));
-        // No user entry at all (not reachable through the API) has no start.
-        assert_eq!(start(&[item(1, false, 5)], 100), None);
-    }
-
-    #[test]
-    fn window_reaches_back_whole_turns_while_the_budget_lasts() {
-        let turns = [
-            item(1, true, 10),
-            item(2, false, 10),
-            item(3, true, 10),
-            item(4, false, 10),
-            item(5, true, 10),
-            item(6, false, 10),
-        ];
-        assert_eq!(start(&turns, 1_000), Some(1));
-        assert_eq!(start(&turns, 60), Some(1));
-        assert_eq!(start(&turns, 59), Some(3));
-        assert_eq!(start(&turns, 40), Some(3));
-        assert_eq!(start(&turns, 39), Some(5));
-        assert_eq!(start(&turns, 0), Some(5));
-    }
-
-    #[test]
-    fn window_never_starts_inside_a_tool_call_group() {
-        // user, assistant(calls), result, result, assistant(answer), user, assistant.
-        let turns = [
-            item(1, true, 10),
-            item(2, false, 10),
-            item(3, false, 10),
-            item(4, false, 10),
-            item(5, false, 10),
-            item(6, true, 10),
-            item(7, false, 10),
-        ];
-        // 30 chars would fit entries 5..7 but not the group's head; the window starts at a user.
-        assert_eq!(start(&turns, 30), Some(6));
-        assert_eq!(start(&turns, 20), Some(6));
-    }
-
-    #[test]
-    fn an_oversized_newest_turn_is_kept_whole_and_older_turns_dropped() {
-        let turns = [
-            item(1, true, 10),
-            item(2, false, 10),
-            item(3, true, 10),
-            item(4, false, 100_000),
-            item(5, false, 100_000),
-        ];
-        assert_eq!(start(&turns, 50), Some(3));
-    }
-
-    #[test]
-    fn window_surfaces_a_read_error_instead_of_guessing() {
-        let items = [Ok(item(2, false, 1)), Err("disk"), Ok(item(1, true, 1))];
-        assert_eq!(window_start(items.into_iter(), 100), Err("disk"));
-    }
 
     /// The id of the session `open` creates, and the one these tests work in.
     const S: i64 = 1;
@@ -1022,8 +1144,7 @@ mod tests {
         })
         .await
         .unwrap();
-        let History { system, messages } =
-            db.call(|conn| history(conn, S, 1_000_000)).await.unwrap();
+        let History { system, messages } = db.call(|conn| history(conn, S)).await.unwrap();
         assert_eq!(system, None, "no message wrote one");
         assert_eq!(messages.len(), 4);
         assert_eq!(messages[0], Message::User("hi".into()));
@@ -1101,7 +1222,7 @@ mod tests {
                 shown(conn)?,
                 (vec![1, 2, 5, 6], vec![(1, vec![1]), (5, vec![3, 5])])
             );
-            let messages = history(conn, S, 1_000_000)?.messages;
+            let messages = history(conn, S)?.messages;
             assert_eq!(messages[2], Message::User("q2, edited".into()));
             assert_eq!(messages.len(), 4);
 
@@ -1225,11 +1346,7 @@ mod tests {
         })
         .await
         .unwrap();
-        let messages = db
-            .call(|conn| history(conn, S, 1_000_000))
-            .await
-            .unwrap()
-            .messages;
+        let messages = db.call(|conn| history(conn, S)).await.unwrap().messages;
         let natives: Vec<Option<Native>> = messages[1..]
             .iter()
             .map(|message| match message {
@@ -1258,32 +1375,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn history_window_drops_old_turns_but_never_the_newest() {
+    async fn without_a_compaction_every_turn_is_sent_however_long() {
         let db = open().await;
-        db.call(|conn| {
-            for turn in 0..3 {
-                insert_user(
-                    conn,
-                    S,
-                    &format!("question {turn} {}", "x".repeat(50)),
-                    None,
-                )?;
-                let answer = "y".repeat(50);
-                insert_assistant(conn, S, None, "openrouter", &reply(Some(&answer), vec![]))?;
-            }
-            Ok(())
-        })
-        .await
-        .unwrap();
-        // Each turn counts about 150 characters (user 61, reply 50 + calls 2 + reasoning 38).
         let messages = db
-            .call(|conn| history(conn, S, 350))
+            .call(|conn| {
+                // 600,000 characters: three times what an older build cut history to, unsaid.
+                for turn in 0..3 {
+                    insert_user(conn, S, &format!("question {turn}"), None)?;
+                    let answer = "y".repeat(200_000);
+                    insert_assistant(conn, S, None, "openrouter", &reply(Some(&answer), vec![]))?;
+                }
+                history(conn, S)
+            })
             .await
             .unwrap()
             .messages;
-        assert_eq!(messages.len(), 4);
-        let messages = db.call(|conn| history(conn, S, 1)).await.unwrap().messages;
-        assert_eq!(messages.len(), 2);
+        assert_eq!(messages.len(), 6);
+        assert_eq!(messages[0], Message::User("question 0".into()));
     }
 
     #[tokio::test]
@@ -1544,18 +1652,13 @@ mod tests {
                 _ => false,
             }));
 
-            // History: each window holds only its own session, even a huge budget.
-            let mine = history(conn, S, usize::MAX)?.messages;
+            // History holds only the session's own entries.
+            let mine = history(conn, S)?.messages;
             assert_eq!(mine[0], Message::User("mine".into()));
             assert_eq!(mine.len(), 2);
-            let theirs = history(conn, 2, usize::MAX)?.messages;
+            let theirs = history(conn, 2)?.messages;
             assert_eq!(theirs[0], Message::User("theirs".into()));
             assert_eq!(theirs.len(), 2);
-            // The window's size counts only the session's own entries.
-            let chars = window_chars(conn, S, usize::MAX)?;
-            let theirs_chars = window_chars(conn, 2, usize::MAX)?;
-            assert!(chars > 4 && theirs_chars > "theirs".len());
-            assert_ne!(chars, theirs_chars);
 
             // Repair answers session 1's dangling call and leaves session 2 alone.
             repair(conn, S)?;
@@ -1564,6 +1667,10 @@ mod tests {
                 ["user", "assistant", "tool_result", "notice"]
             );
             assert_eq!(kinds(&entries(conn, 2, None)?), ["user", "assistant"]);
+            // The estimate of each one's size counts only its own entries: each call reported 12
+            // tokens, and only session 1 has had a result since.
+            assert_eq!(context_estimate(conn, 2, 0)?, 12);
+            assert!(context_estimate(conn, S, 0)? > 12);
 
             // A finished session needs no repair even when the newest entry anywhere is another
             // session's unanswered message.
@@ -1627,7 +1734,7 @@ mod tests {
                         "context"
                     ]
                 );
-                history(conn, S, usize::MAX)
+                history(conn, S)
             })
             .await
             .unwrap();
@@ -1691,7 +1798,7 @@ mod tests {
                     chat_context(&["/w"]),
                     Some("TOWER is offline".into()),
                 )?;
-                Ok((entries(conn, S, None)?, history(conn, S, usize::MAX)?))
+                Ok((entries(conn, S, None)?, history(conn, S)?))
             })
             .await
             .unwrap();
@@ -1706,6 +1813,93 @@ mod tests {
             Some(&Message::User("q3".into())),
             "nothing changed for the model"
         );
+    }
+
+    #[tokio::test]
+    async fn a_compaction_sends_its_summary_the_request_it_cut_inside_and_what_it_kept() {
+        let db = open().await;
+        let (request, history, estimate, full) = db
+            .call(|conn| {
+                insert_user(conn, S, "q1", None)?; // 1
+                refresh_context(conn, S, chat_context(&["/w"]), None)?; // 2: system
+                let long = "a".repeat(100_000); // 25,000 tokens
+                insert_assistant(conn, S, None, "openrouter", &reply(Some(&long), vec![]))?; // 3
+                insert_user(conn, S, "q2", None)?; // 4
+                let calling = reply(Some(&long), vec![call("c")]);
+                insert_assistant(conn, S, None, "openrouter", &calling)?; // 5
+                insert_tool_result(conn, S, &call("c"), &Outcome::ok("r".into()), None)?; // 6
+                // The newest 20,000 tokens end inside the reply that made the call: the kept
+                // part starts there, inside q2's turn, and the result stays with its call.
+                let source = compaction_source(conn, S)?.expect("something to summarize");
+                assert_eq!(source.first_kept, 5);
+                assert_eq!(source.previous, None);
+                let (request, _) = compaction::request(None, &source.transcript, None, 1 << 20, 0);
+                let new = NewCompaction {
+                    text: "Summary.".into(),
+                    first_kept: 5,
+                    tokens_before: 60_000,
+                };
+                let summary_call = reply(Some("Summary."), vec![]);
+                insert_compaction(conn, S, None, "openrouter", &summary_call, &new)?; // 7, 8
+                insert_user(conn, S, "q3", None)?; // 9
+                let estimate = context_estimate(conn, S, 0)?;
+                Ok((
+                    request,
+                    history(conn, S)?,
+                    estimate,
+                    entries(conn, S, None)?,
+                ))
+            })
+            .await
+            .unwrap();
+
+        // Summarized: everything before the reply that made the call, the request included.
+        assert!(
+            request.contains("[User]: q1\n[Assistant]: aaa"),
+            "{}",
+            &request[..60]
+        );
+        assert!(request.contains("\n[User]: q2\n</conversation>"));
+        // Every entry stays in the transcript; a fresh system prompt follows the compaction.
+        assert_eq!(
+            kinds(&full),
+            [
+                "user",
+                "system",
+                "assistant",
+                "user",
+                "assistant",
+                "tool_result",
+                "compaction",
+                "system",
+                "user"
+            ]
+        );
+        let ChatEntry::System { text: first, .. } = &full[1] else {
+            panic!("expected the first system entry");
+        };
+        assert_eq!(
+            history.system.as_ref(),
+            Some(first),
+            "the same context, so the same prompt"
+        );
+        // The model gets the summary, the request the cut fell inside of, then what was kept.
+        assert_eq!(
+            history.messages[..2],
+            [
+                Message::User(compaction::summary_message("Summary.")),
+                Message::User("q2".into()),
+            ]
+        );
+        assert!(
+            matches!(&history.messages[2], Message::Assistant { tool_calls, .. } if tool_calls.len() == 1)
+        );
+        assert!(matches!(&history.messages[3], Message::Tool { .. }));
+        assert_eq!(history.messages[4], Message::User("q3".into()));
+        assert_eq!(history.messages.len(), 5);
+        // No call since the compaction: the estimate is what is now sent, the kept reply most of
+        // it.
+        assert!((25_000..26_000).contains(&estimate), "{estimate}");
     }
 
     #[tokio::test]
@@ -1734,7 +1928,7 @@ mod tests {
                 )?;
                 insert_user(conn, S, "q3", None)?;
                 refresh_context(conn, S, chat_context(&["/w", "/x"]), None)?; // nothing changed
-                history(conn, S, usize::MAX)
+                history(conn, S)
             })
             .await
             .unwrap();

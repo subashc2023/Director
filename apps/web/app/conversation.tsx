@@ -12,6 +12,7 @@ import {
 import { useNavigate } from "react-router";
 import { api, ApiError, json } from "./api";
 import type { ChatEntry } from "./bindings/ChatEntry";
+import type { CompactRequest } from "./bindings/CompactRequest";
 import type { ContextSnapshot } from "./bindings/ContextSnapshot";
 import type { Decision } from "./bindings/Decision";
 import type { LiveUpdate } from "./bindings/LiveUpdate";
@@ -292,6 +293,19 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
     [sessionId],
   );
   const setConfigQuietly = useCallback((patch: ConfigPatch) => void setConfig(patch), [setConfig]);
+  const compact = useCallback(() => {
+    if (sessionId === null) return;
+    setError(null);
+    const request: CompactRequest = { focus: null };
+    api<void>(`/sessions/${sessionId}/compact`, json("POST", request)).then(
+      () => setRunning(true),
+      (cause: unknown) => {
+        setError(errorText(cause));
+        // A turn is already running in this session; follow it.
+        if (cause instanceof ApiError && cause.status === 409) setRunning(true);
+      },
+    );
+  }, [sessionId]);
 
   const shown = defaults.status === "ready" ? defaults.data : null;
   const provider = session?.provider ?? draft.provider ?? shown?.provider ?? null;
@@ -324,6 +338,7 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
       lastEntryId,
       configError,
       setConfig: setConfigQuietly,
+      compact,
     }),
     [
       session,
@@ -339,6 +354,7 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
       lastEntryId,
       configError,
       setConfigQuietly,
+      compact,
     ],
   );
   useEffect(() => setView(view), [view, setView]);

@@ -167,7 +167,7 @@ function ModelFacts({ model, provider, estimated }: { model: ProviderModel; prov
 
 /** The context window the next call would use, and the session's model calls. */
 function ContextSections({ view }: { view: ChatView }) {
-  const { context, models } = useShell();
+  const { context } = useShell();
   if (view.session === null) {
     return (
       <>
@@ -179,7 +179,7 @@ function ContextSections({ view }: { view: ChatView }) {
   if (context.status !== "ready") return <Pending what="the context" state={context} />;
   return (
     <>
-      <Window context={context.data} models={models.status === "ready" ? models.data.models : null} />
+      <Window context={context.data} running={view.running} onCompact={view.compact} />
       <Calls context={context.data} />
     </>
   );
@@ -199,10 +199,19 @@ function callTokens(count: number | null): string {
 
 /**
  * What the next call sends, as a meter of one row per 256k tokens of the window or less
- * (`meterRows`) and a table. A row the context hasn't reached is drawn as a thin line.
+ * (`meterRows`) and a table, then where the conversation compacts and a button to do it now. A
+ * row the context hasn't reached is drawn as a thin line.
  */
-function Window({ context, models }: { context: SessionContext; models: ProviderModel[] | null }) {
-  const usage = contextUsage(context, models);
+function Window({
+  context,
+  running,
+  onCompact,
+}: {
+  context: SessionContext;
+  running: boolean;
+  onCompact: () => void;
+}) {
+  const usage = contextUsage(context);
   const rows: { key: string; label: string; tokens: number }[] = [
     { key: "system", label: "System prompt", tokens: context.system_prompt_tokens },
     { key: "tools", label: "Tool definitions", tokens: context.tool_tokens },
@@ -213,14 +222,13 @@ function Window({ context, models }: { context: SessionContext; models: Provider
       <h2>Context window</h2>
       <p>
         <strong>{usageLabel(usage)} used</strong>
-        {usage.length !== null && (
-          <span className="muted">
-            {" "}
-            · {compactTokens(usage.used)} / {compactTokens(usage.length)}
-          </span>
-        )}
+        <span className="muted">
+          {" "}
+          · {compactTokens(usage.used)} / {compactTokens(usage.length)}
+          {usage.assumed && " (assumed)"}
+        </span>
       </p>
-      {usage.length !== null && usage.length > 0 && (
+      {usage.length > 0 && (
         <div
           className="meter"
           role="img"
@@ -247,18 +255,22 @@ function Window({ context, models }: { context: SessionContext; models: Provider
               <td className="num muted">{share(row.tokens, usage.length)}</td>
             </tr>
           ))}
-          {usage.free !== null && (
-            <tr>
-              <th scope="row">
-                <span className="swatch" aria-hidden="true" />
-                Free space
-              </th>
-              <td className="num">{compactTokens(usage.free)}</td>
-              <td className="num muted">{share(usage.free, usage.length)}</td>
-            </tr>
-          )}
+          <tr>
+            <th scope="row">
+              <span className="swatch" aria-hidden="true" />
+              Free space
+            </th>
+            <td className="num">{compactTokens(usage.free)}</td>
+            <td className="num muted">{share(usage.free, usage.length)}</td>
+          </tr>
         </tbody>
       </table>
+      <p className="compact-row">
+        <span className="muted">Compacts at {compactTokens(context.compact_at_tokens)}</span>
+        <button type="button" disabled={running} onClick={onCompact}>
+          Compact now
+        </button>
+      </p>
     </>
   );
 }

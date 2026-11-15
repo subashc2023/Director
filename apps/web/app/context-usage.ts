@@ -1,30 +1,32 @@
-import type { ProviderModel } from "./bindings/ProviderModel";
 import type { SessionContext } from "./bindings/SessionContext";
 import { compactTokens } from "./format";
 
 export interface ContextUsage {
   /** System prompt, tool definitions and messages: what the next call will send. */
   used: number;
-  /** The model's context window, when the catalog knows the model. */
-  length: number | null;
-  /** `used` as a share of `length`, 0 to 100 and over. */
+  /** The model's context window, as its provider lists it or as the daemon assumes it. */
+  length: number;
+  /** Whether `length` is assumed: the provider doesn't list the model's window. */
+  assumed: boolean;
+  /** `used` as a share of `length`, 0 to 100 and over; null for a window of 0. */
   percent: number | null;
   /** What the window has left; never below 0. */
-  free: number | null;
+  free: number;
 }
 
-export function contextUsage(context: SessionContext, models: ProviderModel[] | null): ContextUsage {
+export function contextUsage(context: SessionContext): ContextUsage {
   const used = context.system_prompt_tokens + context.tool_tokens + context.message_tokens;
-  const length = models?.find((model) => model.id === context.model)?.context_length ?? null;
+  const length = context.window_tokens;
   return {
     used,
     length,
-    percent: length === null || length === 0 ? null : (used / length) * 100,
-    free: length === null ? null : Math.max(0, length - used),
+    assumed: !context.window_known,
+    percent: length === 0 ? null : (used / length) * 100,
+    free: Math.max(0, length - used),
   };
 }
 
-/** "≈9%", or the token count when the model's window isn't known. */
+/** "≈9%", or the token count for a window of 0. */
 export function usageLabel(usage: ContextUsage): string {
   return usage.percent === null
     ? `≈${compactTokens(usage.used)} tokens`

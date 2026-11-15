@@ -99,6 +99,8 @@ export interface ChatView {
   configError: string | null;
   /** Changes the fields given; `toolPolicies` is merged into the current ones. */
   setConfig: (patch: ConfigPatch) => void;
+  /** Compacts the conversation now: a turn that writes its summary. Nothing on a draft. */
+  compact: () => void;
 }
 
 export type ToolPolicies = { [name in string]: Policy };

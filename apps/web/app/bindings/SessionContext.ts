@@ -9,15 +9,24 @@ export type SessionContext = { model: string,
  */
 system_prompt_tokens: number, tool_tokens: number, 
 /**
- * The conversation inside the history window. After a model call: that call's reported
- * prompt + completion tokens minus the two estimates above (never below 0). Before one: an
- * estimate.
+ * The conversation: the next call's size as compaction estimates it
+ * (`chat_store::context_estimate`, which goes by the newest reported call), less the two
+ * estimates above (never below 0).
  */
 message_tokens: number, 
 /**
- * Most conversation the history window keeps (its character budget / 4).
+ * The model's context window, in tokens: as its provider lists it, else
+ * `compaction::UNKNOWN_WINDOW`.
  */
-message_budget_tokens: number, 
+window_tokens: number, 
+/**
+ * Whether the provider listed the window; false: it is assumed.
+ */
+window_known: boolean, 
+/**
+ * The size at which the next call compacts the conversation first (`compaction::threshold`).
+ */
+compact_at_tokens: number, 
 /**
  * Output tokens each call may use: the session's reply limit.
  */

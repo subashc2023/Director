@@ -2012,6 +2012,14 @@ dialog.sheet::backdrop {
   font-size: 0.85rem;
 }
 
+/* Where the conversation compacts, and the button that compacts it now. */
+.compact-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
 /* What the model was told besides the conversation: the system prompt, a change to it, a summary. */
 .context-entry {
   padding: 4px 8px;

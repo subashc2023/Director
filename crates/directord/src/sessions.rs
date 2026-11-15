@@ -15,7 +15,8 @@ use ts_rs::TS;
 
 use crate::auth::UserId;
 use crate::chat_completions::{CallOptions, Effort};
-use crate::chat_store::{self, ChatEntry, HISTORY_CHAR_BUDGET};
+use crate::chat_store::{self, ChatEntry};
+use crate::compaction;
 use crate::machines::OnMachine;
 use crate::money::UsdNanos;
 use crate::sentinel::ToolReview;
@@ -194,12 +195,17 @@ pub struct SessionContext {
     /// Estimates (characters / 4) of what the next model call sends.
     pub system_prompt_tokens: u32,
     pub tool_tokens: u32,
-    /// The conversation inside the history window. After a model call: that call's reported
-    /// prompt + completion tokens minus the two estimates above (never below 0). Before one: an
-    /// estimate.
+    /// The conversation: the next call's size as compaction estimates it
+    /// (`chat_store::context_estimate`, which goes by the newest reported call), less the two
+    /// estimates above (never below 0).
     pub message_tokens: u32,
-    /// Most conversation the history window keeps (its character budget / 4).
-    pub message_budget_tokens: u32,
+    /// The model's context window, in tokens: as its provider lists it, else
+    /// `compaction::UNKNOWN_WINDOW`.
+    pub window_tokens: u32,
+    /// Whether the provider listed the window; false: it is assumed.
+    pub window_known: bool,
+    /// The size at which the next call compacts the conversation first (`compaction::threshold`).
+    pub compact_at_tokens: u32,
     /// Output tokens each call may use: the session's reply limit.
     pub output_reserve_tokens: u32,
     /// The newest model call's reported tokens, if it reported them.
@@ -626,14 +632,9 @@ pub fn team(conn: &Connection, id: i64) -> rusqlite::Result<Option<Team>> {
     }
 }
 
-/// Tokens in `chars` characters, as an estimate: four characters a token, rounded up.
-fn estimate_tokens(chars: usize) -> u32 {
-    u32::try_from(chars.div_ceil(4)).unwrap_or(u32::MAX)
-}
-
 /// The context the session's next model call would use. `system_prompt_chars` and `tool_chars`
-/// are the sizes of the system prompt and the `tools` array that call would send, and
-/// `output_limit` its reply limit.
+/// are the sizes of the system prompt and the `tools` array that call would send, `output_limit`
+/// its reply limit, and `window` its model's window, when the provider lists it.
 pub fn context(
     conn: &Connection,
     id: i64,
@@ -641,26 +642,25 @@ pub fn context(
     system_prompt_chars: usize,
     tool_chars: usize,
     output_limit: u32,
+    window: Option<u32>,
 ) -> rusqlite::Result<SessionContext> {
-    let system_prompt_tokens = estimate_tokens(system_prompt_chars);
-    let tool_tokens = estimate_tokens(tool_chars);
-    let last_call = last_call(conn, id)?;
-    let message_tokens = match &last_call {
-        Some(call) => call
-            .prompt_tokens
-            .saturating_add(call.completion_tokens)
-            .saturating_sub(system_prompt_tokens)
-            .saturating_sub(tool_tokens),
-        None => estimate_tokens(chat_store::window_chars(conn, id, HISTORY_CHAR_BUDGET)?),
-    };
+    let system_prompt_tokens = compaction::tokens(system_prompt_chars);
+    let tool_tokens = compaction::tokens(tool_chars);
+    let estimate =
+        chat_store::context_estimate(conn, id, system_prompt_tokens.saturating_add(tool_tokens))?;
+    let window_tokens = window.unwrap_or(compaction::UNKNOWN_WINDOW);
     Ok(SessionContext {
         model,
         system_prompt_tokens,
         tool_tokens,
-        message_tokens,
-        message_budget_tokens: estimate_tokens(HISTORY_CHAR_BUDGET),
+        message_tokens: estimate
+            .saturating_sub(system_prompt_tokens)
+            .saturating_sub(tool_tokens),
+        window_tokens,
+        window_known: window.is_some(),
+        compact_at_tokens: compaction::threshold(window_tokens, output_limit),
         output_reserve_tokens: output_limit,
-        last_call,
+        last_call: last_call(conn, id)?,
         spend: spend(conn, id)?,
         calls: calls(conn, id)?,
     })
@@ -671,12 +671,13 @@ fn calls(conn: &Connection, id: i64) -> rusqlite::Result<Vec<ModelCall>> {
     conn.prepare_cached(
         "SELECT id, created_at, model, provider, prompt_tokens, completion_tokens, cached_tokens,
                 cache_write_tokens, cost_nanos, tool_calls
-         FROM chat_entries WHERE session_id = ?1 AND kind = 'assistant'
+         FROM chat_entries WHERE session_id = ?1 AND kind IN ('assistant', 'compaction')
          ORDER BY id DESC LIMIT ?2",
     )?
     .query_map(params![id, MAX_LISTED_CALLS], |row| {
         let cost: Option<i64> = row.get("cost_nanos")?;
-        let tool_calls: String = row.get("tool_calls")?;
+        // A compaction's call offered no tools.
+        let tool_calls: Option<String> = row.get("tool_calls")?;
         Ok(ModelCall {
             id: row.get("id")?,
             created_at: row.get("created_at")?,
@@ -697,7 +698,7 @@ fn calls(conn: &Connection, id: i64) -> rusqlite::Result<Vec<ModelCall>> {
                     })
                 })
                 .transpose()?,
-            tools: chat_store::tool_names(&tool_calls)?,
+            tools: chat_store::tool_names(tool_calls.as_deref().unwrap_or("[]"))?,
         })
     })?
     .collect()
@@ -725,8 +726,8 @@ fn last_call(conn: &Connection, id: i64) -> rusqlite::Result<Option<CallTokens>>
     .optional()
 }
 
-/// What the session's model calls reported: each assistant entry is one call, and each review
-/// (`tool_reviews`) its own count of them.
+/// What the session's model calls reported: each assistant or compaction entry is one call, and
+/// each review (`tool_reviews`) its own count of them.
 fn spend(conn: &Connection, id: i64) -> rusqlite::Result<SessionSpend> {
     let (total, calls, unpriced, prompt, completion, cached): (i64, i64, i64, i64, i64, i64) = conn
         .query_row(
@@ -737,7 +738,8 @@ fn spend(conn: &Connection, id: i64) -> rusqlite::Result<SessionSpend> {
                           COALESCE(SUM(prompt_tokens), 0) AS prompt,
                           COALESCE(SUM(completion_tokens), 0) AS completion,
                           COALESCE(SUM(cached_tokens), 0) AS cached
-                   FROM chat_entries WHERE session_id = ?1 AND kind = 'assistant') c,
+                   FROM chat_entries
+                   WHERE session_id = ?1 AND kind IN ('assistant', 'compaction')) c,
                   (SELECT COALESCE(SUM(cost_nanos), 0) AS total,
                           COALESCE(SUM(model_calls), 0) AS calls,
                           COALESCE(SUM(unpriced_calls), 0) AS unpriced
@@ -955,15 +957,6 @@ pub mod tests {
             title_from(&spaced),
             format!("{}…", "a".repeat(TITLE_MAX_CHARS - 1))
         );
-    }
-
-    #[test]
-    fn token_estimates_round_up_and_saturate() {
-        assert_eq!(estimate_tokens(0), 0);
-        assert_eq!(estimate_tokens(1), 1);
-        assert_eq!(estimate_tokens(4), 1);
-        assert_eq!(estimate_tokens(5), 2);
-        assert_eq!(estimate_tokens(usize::MAX), u32::MAX);
     }
 
     #[tokio::test]
@@ -1448,7 +1441,7 @@ pub mod tests {
             // The five oldest calls fell off the end, and none of b's is in the list.
             assert_eq!(listed[0].id, i64::from(total));
             assert_eq!(listed.last().unwrap().id, 6);
-            let full = context(conn, a, "x/y".into(), 0, 0, 8_192)?;
+            let full = context(conn, a, "x/y".into(), 0, 0, 8_192, None)?;
             assert_eq!(full.calls.len(), MAX_LISTED_CALLS as usize);
             assert_eq!(full.spend.model_calls, total);
             Ok(())
@@ -1477,19 +1470,30 @@ pub mod tests {
             chat_store::insert_notice(conn, id, "ignore")?;
 
             // 41 characters of system prompt is 11 tokens; 8 of tools is 2.
-            let before = context(conn, id, "x/y".into(), 41, 8, 32_768)?;
+            let before = context(conn, id, "x/y".into(), 41, 8, 32_768, None)?;
             assert_eq!(before.system_prompt_tokens, 11);
             assert_eq!(before.tool_tokens, 2);
             assert_eq!(before.message_tokens, 3);
             assert_eq!(before.last_call, None);
-            assert_eq!(before.message_budget_tokens, 50_000);
-            // The reserve is the session's reply limit.
+            // The reserve is the session's reply limit. A window nobody lists is assumed, and
+            // compaction comes that reserve (at least 16,384) short of it.
             assert_eq!(before.output_reserve_tokens, 32_768);
+            assert_eq!(
+                (before.window_tokens, before.window_known),
+                (compaction::UNKNOWN_WINDOW, false)
+            );
+            assert_eq!(
+                before.compact_at_tokens,
+                compaction::UNKNOWN_WINDOW - 32_768
+            );
             assert_eq!(before.model, "x/y");
+            let listed = context(conn, id, "x/y".into(), 41, 8, 8_192, Some(200_000))?;
+            assert_eq!((listed.window_tokens, listed.window_known), (200_000, true));
+            assert_eq!(listed.compact_at_tokens, 200_000 - 16_384);
 
             // A reply that reported 100 + 20 tokens: messages are the total minus the estimates.
             insert_call(conn, id, Some(5), Some((100, 20)))?;
-            let after = context(conn, id, "x/y".into(), 41, 8, 8_192)?;
+            let after = context(conn, id, "x/y".into(), 41, 8, 8_192, None)?;
             assert_eq!(
                 after.last_call,
                 Some(CallTokens {
@@ -1503,12 +1507,12 @@ pub mod tests {
             // The newest call that reported tokens is the one used; one that didn't is skipped.
             insert_call(conn, id, Some(5), Some((300, 40)))?;
             insert_call(conn, id, None, None)?;
-            let newest = context(conn, id, "x/y".into(), 41, 8, 8_192)?;
+            let newest = context(conn, id, "x/y".into(), 41, 8, 8_192, None)?;
             assert_eq!(newest.last_call.unwrap().prompt_tokens, 300);
             assert_eq!(newest.spend.unpriced_calls, 1);
 
             // Estimates larger than the reported total leave 0, not an underflow.
-            let tiny = context(conn, id, "x/y".into(), 4_000, 4_000, 8_192)?;
+            let tiny = context(conn, id, "x/y".into(), 4_000, 4_000, 8_192, None)?;
             assert_eq!(tiny.message_tokens, 0);
             Ok(())
         })
