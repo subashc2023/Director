@@ -495,6 +495,21 @@ pub fn entries(
     }
 }
 
+/// Every entry of the session, on every branch, oldest first, each with the entry it follows:
+/// what an export holds.
+pub fn all_entries(
+    conn: &Connection,
+    session: i64,
+) -> rusqlite::Result<Vec<(Option<i64>, ChatEntry)>> {
+    conn.prepare(&format!(
+        "SELECT parent_id, {ENTRY_COLUMNS} FROM chat_entries WHERE session_id = ?1 ORDER BY id"
+    ))?
+    .query_map([session], |row| {
+        Ok((row.get("parent_id")?, entry_from_row(row)?))
+    })?
+    .collect()
+}
+
 /// The tool calls of the transcript's newest assistant entry that has any, and that have no
 /// result yet, oldest first, each with its position in that reply. Each turn answers its calls
 /// before the next starts, so no older entry can be missing results. (Another branch can end in

@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use reqwest::{Client, Url};
 use serde::Serialize;
+use serde_json::Value;
 use ts_rs::TS;
 
 use crate::anthropic;
@@ -190,6 +191,31 @@ impl Inference {
             Pricing::Free => Some(UsdNanos::ZERO),
         };
         Ok(Ended::Replied(completion))
+    }
+
+    /// The body `complete` would send first for `call` at `provider`, as each wire's own builder
+    /// writes it, without the headers (the key never shows). What `GET
+    /// /api/sessions/:id/request` shows. `NotConfigured` without the key, as for a call.
+    pub async fn request_body(
+        &self,
+        team: Team,
+        provider: &ProviderDef,
+        call: &Call<'_>,
+    ) -> Result<Value, ChatError> {
+        let endpoint = self.endpoint(team, provider)?;
+        Ok(match provider.wire {
+            Wire::ChatCompletions(dialect) => chat_completions::request_body(dialect, call),
+            Wire::OpenAiResponses => {
+                openai::request_body(call.model, call.options, call.messages, call.tools, true)
+            }
+            Wire::AnthropicMessages => {
+                let adaptive = self
+                    .anthropic_model(&endpoint, call.model)
+                    .await
+                    .adaptive_thinking;
+                anthropic::request_body(call, adaptive, true).0
+            }
+        })
     }
 
     /// Every model `provider` lists, with prices where known. OpenRouter's list is its catalog,

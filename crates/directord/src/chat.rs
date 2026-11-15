@@ -29,13 +29,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
 use director_machine::Outcome;
 use director_machine::protocol::{Answer, Op};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -430,6 +431,43 @@ impl Queue {
         }
         removed
     }
+}
+
+/// The body the session's next model call would send (`GET /api/sessions/:id/request`).
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct NextRequest {
+    /// The provider it goes to (`providers`), and the model.
+    pub provider: String,
+    pub model: String,
+    /// The JSON body, as that provider's API takes it; the headers (the key) aren't shown.
+    #[ts(type = "unknown")]
+    pub body: Value,
+}
+
+/// What `GET /api/sessions/:id/export` lines are: version 1.
+const EXPORT_FORMAT: u32 = 1;
+
+/// A line of an export (`Chat::export`).
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ExportLine<'a> {
+    /// The first line: which session, and the format of what follows.
+    Session {
+        format: u32,
+        id: i64,
+        title: &'a str,
+        provider: &'a str,
+        model: &'a str,
+        created_at: &'a str,
+    },
+    /// An entry as `GET /api/sessions/:id` shows it, with the entry it follows (`None` for a
+    /// branch's first): the entries form a tree, one branch per version of a message.
+    Entry {
+        parent_id: Option<i64>,
+        #[serde(flatten)]
+        entry: &'a ChatEntry,
+    },
 }
 
 /// What `POST /api/sessions/:id/messages` did with a message.
@@ -1113,6 +1151,69 @@ impl Chat {
         })
     }
 
+    /// The exact body the session's next model call would send, built as the turn builds it
+    /// (`read_request`, `Inference::request_body`), before any compaction that call finds it
+    /// needs. `NotConfigured` without the key the call needs, as for a message.
+    pub async fn next_request(&self, user: UserId, id: i64) -> Result<NextRequest, SessionError> {
+        self.owned(user, id).await?;
+        let (system, history, settings) = self.db.call(move |conn| read_request(conn, id)).await?;
+        let (provider, team) = callable(&settings).map_err(SessionError::Invalid)?;
+        let specs = tools::offered_specs(
+            &settings.tools.hidden_toolsets,
+            !settings.folders.is_empty(),
+        );
+        let messages = request_messages(system, history);
+        let call = Call {
+            model: &settings.model,
+            options: call_options(id, &settings),
+            messages: &messages,
+            tools: &specs,
+            on_delta: &|_| {},
+        };
+        let body = self
+            .inference
+            .request_body(team, provider, &call)
+            .await
+            .map_err(|err| match err {
+                ChatError::NotConfigured(slot) => SessionError::NotConfigured(slot),
+                other => SessionError::Invalid(other.to_string()),
+            })?;
+        Ok(NextRequest {
+            provider: provider.id.to_owned(),
+            model: settings.model.clone(),
+            body,
+        })
+    }
+
+    /// The session as JSON Lines, to take elsewhere: a header line, then every entry on every
+    /// branch, oldest first, each with its `parent_id` (`ExportLine`). Providers' native content
+    /// (thinking signatures) is left out: it means nothing outside the provider that made it.
+    pub async fn export(&self, user: UserId, id: i64) -> Result<String, SessionError> {
+        let session = self.owned(user, id).await?;
+        let entries = self
+            .db
+            .call(move |conn| chat_store::all_entries(conn, id))
+            .await?;
+        let header = ExportLine::Session {
+            format: EXPORT_FORMAT,
+            id,
+            title: &session.title,
+            provider: &session.provider,
+            model: &session.model,
+            created_at: &session.created_at,
+        };
+        let mut lines = vec![header];
+        lines.extend(entries.iter().map(|(parent_id, entry)| ExportLine::Entry {
+            parent_id: *parent_id,
+            entry,
+        }));
+        let lines: Vec<String> = lines
+            .iter()
+            .map(|line| serde_json::to_string(line).expect("an export line always serializes"))
+            .collect();
+        Ok(lines.join("\n") + "\n")
+    }
+
     /// Takes queued message `queued` back before its turn stores it; `NotQueued` when it is no
     /// longer queued.
     pub async fn unqueue(&self, user: UserId, id: i64, queued: u64) -> Result<(), SessionError> {
@@ -1746,17 +1847,8 @@ async fn drive_turn(
         // during a turn applies from the next call. The system prompt is the branch's own, as
         // its system entry froze it; the model learns of a change with the next user message.
         let (system, history, settings, provider, team, specs, window, estimate) = loop {
-            let (system, history, settings) = db
-                .call(move |conn| {
-                    let history = chat_store::history(conn, session)?;
-                    let settings = sessions::settings(conn, session)?;
-                    let system = match history.system {
-                        Some(system) => system,
-                        None => fallback_prompt(conn, &settings)?,
-                    };
-                    Ok((system, history.messages, settings))
-                })
-                .await?;
+            let (system, history, settings) =
+                db.call(move |conn| read_request(conn, session)).await?;
             let (provider, team) = match callable(&settings) {
                 Ok(callable) => callable,
                 Err(why) => return notice(db, session, why).await,
@@ -1812,8 +1904,7 @@ async fn drive_turn(
                 }
             }
         };
-        let mut messages = vec![Message::System(system)];
-        messages.extend(history);
+        let messages = request_messages(system, history);
         let on_delta = |delta: Delta<'_>| {
             live.send_modify(|live| match delta {
                 Delta::Thinking(more) => live.thinking.push_str(more),
@@ -1822,10 +1913,7 @@ async fn drive_turn(
         };
         let call = Call {
             model: &settings.model,
-            options: CallOptions {
-                conversation: Some(session),
-                ..settings.options
-            },
+            options: call_options(session, &settings),
             messages: &messages,
             tools: &specs,
             on_delta: &on_delta,
@@ -1916,6 +2004,38 @@ async fn drive_turn(
         if !answer_pending(db, env, session, stop, None, &mut stats.denials_in_a_row).await? {
             return Ok(());
         }
+    }
+}
+
+/// What the session's next model call is made from, read as one: its branch's system prompt
+/// (the one it would get now, for a branch from before system entries), its history, and its
+/// settings. The turn and `Chat::next_request` both build from it.
+fn read_request(
+    conn: &rusqlite::Connection,
+    session: i64,
+) -> rusqlite::Result<(String, Vec<Message>, sessions::Settings)> {
+    let history = chat_store::history(conn, session)?;
+    let settings = sessions::settings(conn, session)?;
+    let system = match history.system {
+        Some(system) => system,
+        None => fallback_prompt(conn, &settings)?,
+    };
+    Ok((system, history.messages, settings))
+}
+
+/// A call's messages: the system prompt, then the history.
+fn request_messages(system: String, history: Vec<Message>) -> Vec<Message> {
+    let mut messages = vec![Message::System(system)];
+    messages.extend(history);
+    messages
+}
+
+/// A call's options: the session's, with the session as the conversation its provider caches
+/// prompts under.
+fn call_options(session: i64, settings: &sessions::Settings) -> CallOptions {
+    CallOptions {
+        conversation: Some(session),
+        ..settings.options
     }
 }
 
@@ -2629,6 +2749,8 @@ pub fn routes() -> Router<Arc<Chat>> {
         .route("/sessions/{id}/stop", post(stop))
         .route("/sessions/{id}/compact", post(compact))
         .route("/sessions/{id}/queue/{queued}", delete(unqueue))
+        .route("/sessions/{id}/request", get(next_request))
+        .route("/sessions/{id}/export", get(export))
         .route("/sessions/{id}/context", get(context))
         .route("/sessions/{id}/live", get(live))
         .route("/tools", get(list_tools))
@@ -2713,6 +2835,32 @@ async fn send(
 ) -> Result<(StatusCode, Json<SendReply>), SessionError> {
     let reply = chat.send(user, id, input.text, input.version_of).await?;
     Ok((StatusCode::ACCEPTED, Json(reply)))
+}
+
+/// The exact body of the session's next model call; 503 without the key it needs.
+async fn next_request(
+    State(chat): State<Arc<Chat>>,
+    Extension(user): Extension<UserId>,
+    Path(id): Path<i64>,
+) -> Result<Json<NextRequest>, SessionError> {
+    Ok(Json(chat.next_request(user, id).await?))
+}
+
+/// The session as a JSON Lines download (`Chat::export`).
+async fn export(
+    State(chat): State<Arc<Chat>>,
+    Extension(user): Extension<UserId>,
+    Path(id): Path<i64>,
+) -> Result<Response, SessionError> {
+    let lines = chat.export(user, id).await?;
+    let headers = [
+        (header::CONTENT_TYPE, "application/x-ndjson".to_owned()),
+        (
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"director-chat-{id}.jsonl\""),
+        ),
+    ];
+    Ok((headers, lines).into_response())
 }
 
 /// 204 once queued message `queued` is taken back; 404 when its turn already took it.
@@ -4309,6 +4457,92 @@ mod tests {
 
     fn messages_uri(session: i64) -> String {
         format!("/sessions/{session}/messages")
+    }
+
+    #[tokio::test]
+    async fn the_next_request_view_is_the_body_the_call_sends() {
+        let g = gated(vec![
+            calls_reply(&[("c1", "list_projects", "{}")]),
+            text_reply("None yet."),
+        ]);
+        let h = harness(g.replies).await;
+        let uri = format!("/sessions/{SESSION}/request");
+        h.chat
+            .send(h.user, SESSION, "list them".into(), None)
+            .await
+            .unwrap();
+        // Held at the fake: the branch is as it was when the call was made.
+        g.arrived.wait(0).await;
+        let (status, view) = call(&app(&h), Method::GET, &uri, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            (&view["provider"], &view["model"]),
+            (&json!("openrouter"), &json!("vendor/model"))
+        );
+        assert_eq!(view["body"], h.fake.seen()[0].body);
+        // And again after the tool ran, for the call that comes next.
+        g.gates[0].notify_one();
+        g.arrived.wait(1).await;
+        let (_, view) = call(&app(&h), Method::GET, &uri, None).await;
+        assert_eq!(view["body"], h.fake.seen()[1].body);
+        g.gates[1].notify_one();
+        h.chat.wait_for_turn(SESSION).await;
+    }
+
+    #[tokio::test]
+    async fn the_export_holds_every_entry_of_every_branch_with_its_parent() {
+        let h = harness(vec![text_reply("one"), text_reply("one, again")]).await;
+        h.say("first").await; // 1, its system prompt 2, reply 3
+        h.chat
+            .send(h.user, SESSION, "first, edited".into(), Some(1))
+            .await
+            .unwrap(); // 4, its branch's system prompt 5, reply 6
+        h.chat.wait_for_turn(SESSION).await;
+
+        let request = Request::builder()
+            .uri(format!("/sessions/{SESSION}/export"))
+            .body(Body::empty())
+            .unwrap();
+        let response = app(&h).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let headers = response.headers();
+        assert_eq!(headers[header::CONTENT_TYPE], "application/x-ndjson");
+        assert_eq!(
+            headers[header::CONTENT_DISPOSITION],
+            "attachment; filename=\"director-chat-1.jsonl\""
+        );
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        let lines: Vec<Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines[0]["type"], "session");
+        assert_eq!(lines[0]["format"], 1);
+        assert_eq!(lines[0]["model"], "vendor/model");
+        let entries: Vec<(i64, Value, &str)> = lines[1..]
+            .iter()
+            .map(|line| {
+                assert_eq!(line["type"], "entry");
+                assert!(line.get("reasoning_details").is_none());
+                (
+                    line["id"].as_i64().unwrap(),
+                    line["parent_id"].clone(),
+                    line["kind"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            entries,
+            [
+                (1, Value::Null, "user"),
+                (2, json!(1), "system"),
+                (3, json!(2), "assistant"),
+                (4, Value::Null, "user"),
+                (5, json!(4), "system"),
+                (6, json!(5), "assistant"),
+            ]
+        );
     }
 
     #[tokio::test]

@@ -189,7 +189,7 @@ fn refuses_summaries(status: u16, body: &[u8]) -> bool {
 }
 
 /// The request body. `summaries` asks for reasoning summaries (see the module comment).
-fn request_body(
+pub(crate) fn request_body(
     model: &str,
     options: CallOptions,
     messages: &[Message],

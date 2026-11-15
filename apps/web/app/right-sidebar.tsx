@@ -1,12 +1,15 @@
 import { PanelRightClose, PanelRightOpen, SlidersHorizontal, Wrench } from "lucide-react";
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
+import { api } from "./api";
 import type { ModelCall } from "./bindings/ModelCall";
+import type { NextRequest } from "./bindings/NextRequest";
 import type { Policy } from "./bindings/Policy";
 import type { ProviderModel } from "./bindings/ProviderModel";
 import type { SessionContext } from "./bindings/SessionContext";
 import { contextUsage, meterRows, usageLabel } from "./context-usage";
 import { ESTIMATE_NOTE, EstimateInfo } from "./estimate-info";
 import { compactTokens } from "./format";
+import { errorText } from "./load";
 import { formatCost } from "./money";
 import { openRight, setPrefs, usePrefs, type RightTab } from "./prefs";
 import { formatDateTime, formatPrice, formatTokens } from "./usage";
@@ -181,6 +184,50 @@ function ContextSections({ view }: { view: ChatView }) {
     <>
       <Window context={context.data} running={view.running} onCompact={view.compact} />
       <Calls context={context.data} />
+      <Raw sessionId={view.session.id} />
+    </>
+  );
+}
+
+/** The exact body of the session's next model call, on demand, and the chat as a file. */
+function Raw({ sessionId }: { sessionId: number }) {
+  const [request, setRequest] = useState<NextRequest | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  async function show() {
+    setError(null);
+    try {
+      setRequest(await api<NextRequest>(`/sessions/${sessionId}/request`));
+    } catch (cause) {
+      setError(errorText(cause));
+    }
+  }
+  return (
+    <>
+      <h2>Next request</h2>
+      <p className="compact-row">
+        {request === null ? (
+          <button type="button" onClick={() => void show()}>
+            Show
+          </button>
+        ) : (
+          <button type="button" onClick={() => setRequest(null)}>
+            Hide
+          </button>
+        )}
+        <a href={`/api/sessions/${sessionId}/export`} download>
+          Export chat
+        </a>
+      </p>
+      {error !== null && (
+        <p role="alert" className="error">
+          {error}
+        </p>
+      )}
+      {request !== null && (
+        <pre className="raw-request" aria-label={`Body sent to ${request.provider}`}>
+          {JSON.stringify(request.body, null, 2)}
+        </pre>
+      )}
     </>
   );
 }

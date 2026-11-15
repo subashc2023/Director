@@ -504,7 +504,7 @@ pub async fn complete(
 /// conversation on one upstream provider and so on its cache, and for Claude a top-level
 /// `cache_control`, which caches the conversation up to its last block as on Anthropic's own API.
 /// The other models OpenRouter serves cache on their own.
-fn request_body(dialect: Dialect, call: &Call<'_>) -> Value {
+pub(crate) fn request_body(dialect: Dialect, call: &Call<'_>) -> Value {
     let options = call.options;
     let mut body = json!({
         "model": call.model,

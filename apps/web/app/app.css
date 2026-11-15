@@ -2038,6 +2038,17 @@ dialog.sheet::backdrop {
   white-space: nowrap;
 }
 
+/* The next request's body, as JSON: scrolls rather than stretching the sidebar. */
+.raw-request {
+  max-height: 24rem;
+  overflow: auto;
+  margin: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  font-size: 0.75rem;
+}
+
 /* Where the conversation compacts, and the button that compacts it now. */
 .compact-row {
   display: flex;

@@ -358,7 +358,11 @@ fn is_stale_thinking(err: &ChatError) -> bool {
 
 /// The request body, and whether it carries any thinking block. `keep_thinking` keeps the
 /// current turn's (the module comment says why); earlier turns never have any.
-fn request_body(call: &Call<'_>, adaptive_thinking: bool, keep_thinking: bool) -> (Value, bool) {
+pub(crate) fn request_body(
+    call: &Call<'_>,
+    adaptive_thinking: bool,
+    keep_thinking: bool,
+) -> (Value, bool) {
     let Call {
         model,
         options,

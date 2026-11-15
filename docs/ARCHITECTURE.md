@@ -181,6 +181,11 @@ features:
       estimate above; the split at characters ÷ 4);
     - the latest 200 model calls, compactions included, each with its tools, tokens,
       prompt-cache hits and cost.
+  - **What was sent.** No request body is stored: every input of a call is an entry (the system
+    prompt included), so the transcript is the record. `GET /api/sessions/:id/request` returns
+    the exact body the next call would send, built by the same code the turn uses, without the
+    headers. `GET /api/sessions/:id/export` downloads the session as JSON Lines: a header, then
+    every entry of every branch with its `parent_id`, without providers' native content.
 
 **Keys** (`keys.rs`):
 
