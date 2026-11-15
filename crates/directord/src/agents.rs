@@ -222,7 +222,8 @@ mod tests {
                     role: Role::Worker,
                 };
                 let mut reports = Vec::new();
-                chat_store::insert_from(conn, 2, "Brief", 1)?;
+                chat_store::queue_from(conn, 2, 1, "Brief")?;
+                chat_store::deliver_queued(conn, 2)?;
                 chat_store::insert_assistant(
                     conn,
                     2,

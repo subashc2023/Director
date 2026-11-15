@@ -280,17 +280,7 @@ pub fn insert_user(
     insert_message(conn, session, text, version_of, None)
 }
 
-/// Stores a message an agent wrote (`from`), a brief or a report, at the end of the transcript,
-/// as `insert_user` stores the user's.
-pub fn insert_from(
-    conn: &Connection,
-    session: i64,
-    text: &str,
-    from: i64,
-) -> rusqlite::Result<ChatEntry> {
-    insert_message(conn, session, text, None, Some(from))
-}
-
+/// `insert_user`, or a message agent `from` wrote, a brief or a report (`deliver_queued`).
 fn insert_message(
     conn: &Connection,
     session: i64,

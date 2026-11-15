@@ -1938,8 +1938,8 @@ impl Chat {
     }
 
     /// Hires `new` for agent `parent`: a chat in its account and team, with its tool settings,
-    /// and its machine, folders and model unless `new` names others; the brief, naming `parent`,
-    /// is its first message, and its turn starts once the hire and the call's result are stored.
+    /// and its machine, folders and model unless `new` names others. The brief, naming `parent`,
+    /// is queued with the hire and the call's result, and wakes it (`wake`) once they're stored.
     async fn hire(
         self: &Arc<Self>,
         parent: i64,
@@ -2055,20 +2055,6 @@ impl Chat {
             CallOptions::default()
         };
         let role = new.role;
-        let offered = tools::offered_specs(
-            &settings.tools.hidden_toolsets,
-            !folders.is_empty(),
-            agents::hires(Some(role)),
-        );
-        let (context, unread) = self
-            .read_context(
-                (Some(role), Some(parent)),
-                machine.as_ref(),
-                &folders,
-                offered,
-                settings.this_computer,
-            )
-            .await;
         let place = format!(
             "on {}{}, with {} {}{}",
             machine.as_ref().map_or(agents::THIS_COMPUTER, |m| &m.name),
@@ -2112,9 +2098,7 @@ impl Chat {
                     child = sessions::update(&tx, user, child.id, &changes)?
                         .expect("the session was created in this transaction");
                 }
-                chat_store::insert_from(&tx, child.id, &text, parent)?;
-                chat_store::refresh_context(&tx, child.id, context, unread)?;
-                chat_store::begin_turn(&tx, child.id, TurnKind::Messages)?;
+                chat_store::queue_from(&tx, child.id, parent, &text)?;
                 let agent = AgentRef {
                     id: child.id,
                     title: child.title,
@@ -2136,10 +2120,7 @@ impl Chat {
                 Ok(child.id)
             })
             .await?;
-        let reservation = self
-            .reserve(child)
-            .expect("nothing else knows the new session yet, so it can't be busy");
-        self.launch(reservation, child, Start::Message);
+        self.wake(child).await?;
         Ok(Ok(()))
     }
 
