@@ -1,9 +1,34 @@
 # Phase A: the harness core
 
-Status: **approved 2026-11-14** ("Approve the plan").
-- Steps 1 and 2 were built before the approval (9393b47, 6f054ba): they change no data model or
-  interface, and the approved roadmap already fixed their design.
-- Steps 3 to 8 are being built.
+Status: **built 2026-11-14.** Approved the same day ("Approve the plan").
+
+| Step | Commit |
+|---|---|
+| 1. Turn limits | 9393b47 |
+| 2. Retries | 6f054ba |
+| 3. Migration 24 | 2a560ab |
+| 4. The frozen system prompt | 258b550 |
+| 5. Instruction files and skills | c160bd6 (machine op), 40df100 |
+| 6. Compaction | e5608b8, 101aa39 (calls table label) |
+| 7. Steering | ddbce9c |
+| 8. Visibility | cdf47b5 |
+
+Changes from the plan, found while building:
+- **Where a refresh goes.** A `system` or `context` entry is written right *after* the user
+  message it comes with, as that message's child, not before it. Before it, an edit's versions
+  would stop being siblings.
+- **Delivery is unchanged.** The model still gets the change ahead of the message's text.
+- **Branches.** A branch with no system entry (an edit of a first message, or an older session)
+  gets its own with its next message.
+- **No tool names in the base prompt.** The approved text named `edit_file` and `write_file`, but a
+  chat may have no file tools, so the rule is worded without them.
+- **Test fixtures.** The chat tests' transcript helper leaves out `system` and `context` entries;
+  the context tests read the full transcript.
+- **Separators.** The machine read skill folders with a mixed-separator path on Windows. That is
+  fixed in 40df100.
+
+Not done: the paid check on real providers (Anthropic with thinking, an OpenAI mini model),
+which waits for approval.
 
 Parent plan: `plans/v1-roadmap.md`. You approved its six picks on 2026-11-14 ("let's go ahead
 and get started").
