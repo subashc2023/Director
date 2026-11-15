@@ -27,6 +27,9 @@ export function Composer({
   sending,
   stopping,
   error,
+  stopLabel,
+  agentsWorking,
+  note,
 }: {
   docked: boolean;
   view: ChatView;
@@ -39,6 +42,12 @@ export function Composer({
   sending: boolean;
   stopping: boolean;
   error: string | null;
+  /** "Stop all" on an agent with agents: Stop stops them too. */
+  stopLabel: string;
+  /** Agents below this chat are working while it isn't, so Stop shows beside Send. */
+  agentsWorking: boolean;
+  /** Why a paused agent waits, above the box. */
+  note: string | null;
 }) {
   const { bottomSlot } = useShell();
   const line = (
@@ -47,11 +56,18 @@ export function Composer({
       canSend={!view.running && !sending && text.trim() !== ""}
       stopping={stopping}
       onStop={onStop}
+      stopLabel={stopLabel}
+      agentsWorking={agentsWorking}
     />
   );
   return (
     <>
       <div className={docked ? "composer docked" : "composer card"}>
+        {note !== null && (
+          <p className="notice paused-note" role="status">
+            {note}
+          </p>
+        )}
         {queued.length > 0 && (
           <ul className="queued" aria-label="Queued messages">
             {queued.map((message) => (
@@ -120,33 +136,43 @@ export function Composer({
 
 /**
  * The line under the message box: the folder and model dropdowns, then Send, or Stop while a
- * turn runs.
+ * turn runs. While only the agents below it work, Stop shows before Send.
  */
 function ConfigLine({
   view,
   canSend,
   stopping,
   onStop,
+  stopLabel,
+  agentsWorking,
 }: {
   view: ChatView;
   canSend: boolean;
   stopping: boolean;
   onStop: () => void;
+  stopLabel: string;
+  agentsWorking: boolean;
 }) {
+  const stop = (
+    <button type="button" className="send" onClick={onStop} disabled={stopping}>
+      <Square size={14} aria-hidden="true" />
+      {stopping ? "Stopping…" : stopLabel}
+    </button>
+  );
   return (
     <div className="config-line">
       <FolderMenu view={view} />
       <ModelMenu view={view} />
       {view.running ? (
-        <button type="button" className="send" onClick={onStop} disabled={stopping}>
-          <Square size={14} aria-hidden="true" />
-          {stopping ? "Stopping…" : "Stop"}
-        </button>
+        stop
       ) : (
-        <button type="submit" form={FORM_ID} className="send" disabled={!canSend}>
-          <ArrowUp size={14} aria-hidden="true" />
-          Send
-        </button>
+        <>
+          {agentsWorking && stop}
+          <button type="submit" form={FORM_ID} className="send" disabled={!canSend}>
+            <ArrowUp size={14} aria-hidden="true" />
+            Send
+          </button>
+        </>
       )}
     </div>
   );

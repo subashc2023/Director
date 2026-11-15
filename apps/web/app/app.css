@@ -778,6 +778,19 @@ main[data-fill] {
   animation: none;
 }
 
+/* A paused agent: still, and in the muted text color. */
+.dot.paused {
+  background: var(--fg-muted);
+  animation: none;
+}
+
+.start-foreman {
+  display: block;
+  margin-top: 6px;
+  font-size: 0.85rem;
+  text-align: center;
+}
+
 @keyframes pulse {
   50% {
     opacity: 0.3;
@@ -1820,6 +1833,59 @@ tbody th {
 
 .user-message .msg.user {
   max-width: 100%;
+}
+
+/* A brief or a report from another agent: a card, not the user's bubble, that names its sender. */
+.msg.agent {
+  padding: 8px 12px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--accent);
+}
+
+.agent-from {
+  display: block;
+  font-weight: 600;
+  white-space: normal;
+}
+
+.agent-body {
+  margin-top: 6px;
+}
+
+.call-link {
+  flex: none;
+  font-size: 0.85rem;
+}
+
+.foreman-budget {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: min(var(--chat-width), 100%);
+  margin-bottom: 12px;
+}
+
+.foreman-budget input {
+  max-width: 10rem;
+}
+
+.paused-note {
+  margin: 0 0 8px;
+}
+
+.budget-form {
+  display: flex;
+  gap: 6px;
+}
+
+.budget-form input {
+  max-width: 8rem;
+}
+
+.agent-list {
+  margin: 0;
+  padding-left: 18px;
 }
 
 .msg.user.editing {

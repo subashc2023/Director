@@ -589,7 +589,21 @@ Each step leaves `cargo test --workspace`, fmt, clippy and `pnpm check` green, a
    write to `chat_sessions` would reach into each route that makes one. 653 tests (589 in
    directord); each of 3 mutants (no signal at a turn's start, or its end, and the same list
    sent again) fails the test.
-8. **The web app.**
+8. **The web app.** *Built,* as above, and checked in the browser on the QA daemon (7787) with
+   the free run below left running: the tree with its dots, report and brief cards with their
+   links, `delegate`'s Open, the Config tab's agent section, "Stop all" beside Send while only the
+   workers ran, the paused dots and notes after it, a worker's page, and the foreman draft's
+   budget field. Where it differs: Stop all shows beside Send while only the agents below work,
+   since the chat itself then has no turn to stop; an open chat starts following its events
+   when the list says a turn started there; the UI has no tests of its own, as before.
+
+   **The free end-to-end check** (`e2e-foreman.mjs` and `fake-foreman.mjs` in the scratchpad,
+   run against a debug build after this step) passed whole on its first run: the small job
+   (9 model requests, both files written, both reports, $0 spent, 9 list events, then no
+   request for 30 s), Stop all (both worker calls cut 62 ms after Stop, all three paused, no
+   request for 20 s, your message resuming the foreman alone with the stopped reports first),
+   and the restart (both interruption reports, and the foreman's turn on them). Step 10 runs it
+   again after the ledger.
 9. **The ledger,** with migration 32, the Usage tab, and OpenRouter's pages moved.
 10. **The end-to-end checks,** with their numbers recorded here, and the paid check if you approve
     it.

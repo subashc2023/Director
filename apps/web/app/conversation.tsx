@@ -9,7 +9,7 @@ import {
   type HTMLAttributes,
   type ReactNode,
 } from "react";
-import { useNavigate } from "react-router";
+import { Link, useNavigate, useSearchParams } from "react-router";
 import { api, ApiError, json } from "./api";
 import type { ChatEntry } from "./bindings/ChatEntry";
 import type { CompactRequest } from "./bindings/CompactRequest";
@@ -19,6 +19,7 @@ import type { LiveUpdate } from "./bindings/LiveUpdate";
 import type { NewChatMessage } from "./bindings/NewChatMessage";
 import type { NewSession } from "./bindings/NewSession";
 import type { NewSessionReply } from "./bindings/NewSessionReply";
+import type { Paused } from "./bindings/Paused";
 import type { QueuedMessage } from "./bindings/QueuedMessage";
 import type { RunAnyway } from "./bindings/RunAnyway";
 import type { SendReply } from "./bindings/SendReply";
@@ -77,6 +78,25 @@ function parsed<T>(event: MessageEvent<string>): T {
   return JSON.parse(event.data) as T;
 }
 
+/** Every agent below session `id`: those it hired, and theirs. */
+function below(sessions: Session[], id: number): Session[] {
+  return sessions.filter((s) => s.parent_id === id).flatMap((child) => [child, ...below(sessions, child.id)]);
+}
+
+/** Why a paused agent waits, above its composer. */
+const PAUSED: Record<Paused, string> = {
+  stopped: "Paused: you stopped it. A message resumes it.",
+  unattended: "Paused after 100 turns on its own. A message resumes it.",
+  budget: "Paused: its budget ran short. Raise it in Config, then send a message.",
+};
+
+/** Dollars typed as a budget, in nanodollars; null unless more than 0. */
+function budgetNanos(dollars: string): number | null {
+  const usd = Number(dollars);
+  const nanos = Math.round(usd * 1e9);
+  return dollars.trim() !== "" && Number.isFinite(usd) && nanos > 0 ? nanos : null;
+}
+
 /** A turn is a user message and everything the Director did in answer to it. */
 function groupTurns(entries: ChatEntry[]): Turn[] {
   const turns: Turn[] = [];
@@ -124,6 +144,22 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
   const end = useRef<HTMLDivElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
   const sessionId = session?.id ?? null;
+  const [searchParams] = useSearchParams();
+  /** A draft of the account's foreman ("Start your foreman"), which needs a budget. */
+  const foremanDraft = session === null && searchParams.has("foreman");
+  const [budget, setBudget] = useState("");
+
+  // The open chat as the list has it, which is fresher than this page for a turn an agent's
+  // message starts, and for a pause made from a chat above it.
+  const listedSession =
+    sessions.status === "ready" && sessionId !== null ? sessions.data.find((s) => s.id === sessionId) : undefined;
+  const listedRunning = listedSession?.running ?? false;
+  useEffect(() => {
+    if (listedRunning) setRunning(true);
+  }, [listedRunning]);
+  const agents = sessions.status === "ready" && sessionId !== null ? below(sessions.data, sessionId) : [];
+  const agentsWorking = agents.some((agent) => agent.running);
+  const paused = listedSession?.paused ?? session?.paused ?? null;
 
   useEffect(() => {
     lastId.current = entries.at(-1)?.id ?? 0;
@@ -251,6 +287,7 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
       if (patch.folders !== undefined) update.folders = patch.folders;
       if (patch.machineId !== undefined) update.machine_id = patch.machineId;
       if (patch.teamId !== undefined) update.team_id = patch.teamId;
+      if (patch.budget !== undefined) update.budget = patch.budget;
       try {
         setSession(await api<Session>(`/sessions/${sessionId}`, json("PATCH", update)));
       } catch (cause) {
@@ -367,10 +404,17 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
     setError(null);
     try {
       if (session === null) {
+        const foremanBudget = foremanDraft ? budgetNanos(budget) : null;
+        if (foremanDraft && foremanBudget === null) {
+          setError("Give your foreman a budget of more than $0.");
+          return;
+        }
         // A model picked on the draft brought its limit; the default model's comes from its
         // provider's list (the open chat's, so loaded by now unless it failed).
         const listed = models.status === "ready" ? models.data.models.find((m) => m.id === model) : undefined;
         const input: NewSession = {
+          role: foremanDraft ? "foreman" : null,
+          budget: foremanBudget,
           text,
           provider: draft.provider ?? null,
           model: draft.model ?? null,
@@ -499,11 +543,14 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
     }
   }
 
+  /** Stops the turn, and on an agent every agent below it, pausing them all (`Stop all`). */
   async function stop() {
     if (session === null) return;
     setStopping(true);
     try {
       await api<void>(`/sessions/${session.id}/stop`, json("POST", {}));
+      // Only its agents ran: no turn of this page's ends to clear it.
+      if (!running) setStopping(false);
     } catch (cause) {
       setStopping(false);
       setError(errorText(cause));
@@ -562,11 +609,32 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
       sending={sending}
       stopping={stopping}
       error={error}
+      stopLabel={agents.length > 0 ? "Stop all" : "Stop"}
+      agentsWorking={agentsWorking}
+      note={paused === null ? null : PAUSED[paused]}
     />
   );
 
   // A draft has no transcript yet: the composer floats in the middle of the page.
-  if (session === null) return <div className="chat chat-draft">{composer}</div>;
+  if (session === null)
+    return (
+      <div className="chat chat-draft">
+        {foremanDraft && (
+          <label className="foreman-budget">
+            <span>Budget ($), for it and its agents</span>
+            <input
+              type="number"
+              min="0.01"
+              step="0.01"
+              inputMode="decimal"
+              value={budget}
+              onChange={(event) => setBudget(event.target.value)}
+            />
+          </label>
+        )}
+        {composer}
+      </div>
+    );
 
   return (
     <div className="chat">
@@ -584,7 +652,12 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
               return (
                 // data-turn: the rail finds a user message's turn by the message's id.
                 <section key={id} className="turn" data-turn={id}>
-                  {first.kind === "user" && <UserMessage entry={first} actions={actions} />}
+                  {first.kind === "user" &&
+                    (first.from === null ? (
+                      <UserMessage entry={first} actions={actions} />
+                    ) : (
+                      <AgentMessage entry={first} from={first.from} />
+                    ))}
                   {answering && live?.waiting === true && (
                     <p className="muted" role="status">
                       Waiting for a free slot
@@ -1356,6 +1429,7 @@ function ToolRow({
           <div ref={resultLine} className="call-result">
             {whole ? prettyJson(output) : output}
           </div>
+          {name === "delegate" && <AgentLink output={output} />}
           {/* Outside the part cut to fit, so it always shows. None when the tool didn't run. */}
           {ranFor !== null && (
             <span className="call-time" title="How long the tool ran">
@@ -1381,6 +1455,45 @@ function ToolRow({
           </button>
         </div>
       )}
+    </div>
+  );
+}
+
+/**
+ * A link to the agent a `delegate` call hired or briefed, which its result names first ("Hired
+ * worker #12 (…)…", "Briefed manager #3 (…)…"); nothing for a refusal.
+ */
+function AgentLink({ output }: { output: string }) {
+  const id = /^(?:Hired|Briefed) \w+ #(\d+) /.exec(output)?.[1];
+  if (id === undefined) return null;
+  return (
+    <Link to={`/chat/${id}`} className="call-link">
+      Open
+    </Link>
+  );
+}
+
+/**
+ * A brief or a report: a message another agent wrote (`from`). Its first line names the sender,
+ * and links to its chat; the rest is what it says. No Edit or Retry: it isn't the user's.
+ */
+function AgentMessage({ entry, from }: { entry: UserEntry; from: number }) {
+  // "Brief from foreman #1 (…):\n\n…", "Report from worker #12 (…):\n\n…", or
+  // "Worker #12 (…) stopped without a final answer: …" (`agents::report`).
+  const parts =
+    /^([^\n]*?):\n\n([\s\S]*)$/.exec(entry.text) ?? /^(.* stopped without a final answer): ([\s\S]*)$/.exec(entry.text);
+  const [heading, body] = parts === null ? [entry.text, ""] : [parts[1] ?? "", parts[2] ?? ""];
+  return (
+    <div className="user-message">
+      <div className="msg agent">
+        <Link to={`/chat/${from}`} className="agent-from">
+          {heading}
+        </Link>
+        {body !== "" && <div className="agent-body">{body}</div>}
+      </div>
+      <div className="msg-actions">
+        <CopyButton text={entry.text} />
+      </div>
     </div>
   );
 }

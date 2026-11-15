@@ -66,6 +66,62 @@ export function useLoad<T>(path: string | null, key = ""): [Loadable<T>, () => v
 }
 
 /**
+ * The account's chats, from the session list stream (`GET /api/sessions/events`): the whole list
+ * at once, and again whenever it changes, such as an agent's turn starting with nobody on its
+ * page. EventSource reconnects by itself after a drop. When the stream is refused instead (signed
+ * out, or a proxy whose daemon is down), a plain read says which (a 401 goes to sign in) and a
+ * new stream opens a second later. `refresh` reads the list now, after this tab changed it; its
+ * answer is dropped if the stream sent a list after it was asked.
+ */
+function useSessions(): [Loadable<Session[]>, () => void] {
+  const [sessions, setSessions] = useState<Loadable<Session[]>>(LOADING);
+  const [reconnects, setReconnects] = useState(0);
+  /** Bumped by each list the stream sends, so an older read can't replace it. */
+  const sent = useRef(0);
+  useEffect(() => {
+    let cancelled = false;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    const source = new EventSource("/api/sessions/events");
+    source.addEventListener("sessions", (event: MessageEvent<string>) => {
+      sent.current += 1;
+      setSessions({ status: "ready", data: JSON.parse(event.data) as Session[] });
+    });
+    source.onerror = () => {
+      if (source.readyState !== EventSource.CLOSED) return;
+      api<Session[]>("/sessions")
+        .then(
+          (data) => {
+            if (!cancelled) setSessions({ status: "ready", data });
+          },
+          (cause: unknown) => {
+            if (!cancelled) setSessions({ status: "error", message: errorText(cause) });
+          },
+        )
+        .finally(() => {
+          if (!cancelled) retry = setTimeout(() => setReconnects((n) => n + 1), 1000);
+        });
+    };
+    return () => {
+      cancelled = true;
+      clearTimeout(retry);
+      source.close();
+    };
+  }, [reconnects]);
+  const refresh = useCallback(() => {
+    const asked = sent.current;
+    api<Session[]>("/sessions").then(
+      (data) => {
+        if (sent.current === asked) setSessions({ status: "ready", data });
+      },
+      (cause: unknown) => {
+        if (sent.current === asked) setSessions({ status: "error", message: errorText(cause) });
+      },
+    );
+  }, []);
+  return [sessions, refresh];
+}
+
+/**
  * The open chat as the shell's right sidebar and the composer see it. The chat page
  * owns the state and publishes this; on a draft (`session` null) nothing exists on the daemon
  * yet and the config is what the first message will create the session with.
@@ -134,6 +190,8 @@ export interface ConfigPatch {
   machineId?: number | null;
   /** Moves the chat to this team, whose keys pay from its next call. */
   teamId?: number;
+  /** An agent's new budget, in nanodollars: more than 0. */
+  budget?: number;
 }
 
 /** The account's model visibility rules (`model-visibility.ts` applies them). */
@@ -376,7 +434,7 @@ export function ShellProvider({ user, children }: { user: User; children: ReactN
   const [view, setView] = useState<ChatView | null>(null);
   const [bottomSlot, setBottomSlot] = useState<HTMLElement | null>(null);
   const [settings, setSettings] = useState<SettingsTab | null>(null);
-  const [sessions, refreshSessions] = useLoad<Session[]>("/sessions");
+  const [sessions, refreshSessions] = useSessions();
   const [defaults] = useLoad<SessionDefaults>("/sessions/defaults");
   const [tools, reloadTools] = useLoad<ToolsetInfo[]>("/tools");
   const [machines, reloadMachines] = useLoad<MachineList>("/machines");

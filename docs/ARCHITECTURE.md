@@ -192,6 +192,15 @@ features:
       hired agent among them queues its report ("…stopped without a final answer: The previous
       turn was interrupted…") for its parent. A turn a shutdown stopped has queued its report
       already. Once the server listens, every chat an agent's message waits in is woken.
+    - **In the web app,** the chat list comes from the session list stream and shows the
+      foreman's tree first, with a dot for each agent working, asking or paused
+      (`left-sidebar.tsx`); "Start your foreman" opens a draft with a budget field. Briefs and
+      reports show as cards linking to their sender, a `delegate` result links to its agent, a
+      paused chat says why above the composer, and Stop on an agent with agents is "Stop all",
+      shown beside Send while only its agents work (`conversation.tsx`, `composer.tsx`). The
+      Config tab shows an agent's role and hirer, its budget (editable), spend and agents
+      (`right-sidebar.tsx`). An open chat starts following its events when the list says a
+      turn started there.
   - **Turns.** A turn runs as a background task that appends every step to `chat_entries` as it
     happens, and the UI follows it over the session's events stream (below). One turn runs per
     session, at most four per team, and at most `DIRECTOR_MAX_TURNS` (16) across the server. Of

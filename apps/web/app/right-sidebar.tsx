@@ -1,6 +1,8 @@
 import { PanelRightClose, PanelRightOpen, SlidersHorizontal, Wrench } from "lucide-react";
 import { useState, type ReactNode } from "react";
+import { Link } from "react-router";
 import { api } from "./api";
+import type { AgentRole } from "./bindings/AgentRole";
 import type { ModelCall } from "./bindings/ModelCall";
 import type { NextRequest } from "./bindings/NextRequest";
 import type { Policy } from "./bindings/Policy";
@@ -11,7 +13,7 @@ import { ESTIMATE_NOTE, EstimateInfo } from "./estimate-info";
 import { compactTokens } from "./format";
 import { errorText } from "./load";
 import { MACHINE_PROVIDER } from "./model-picker";
-import { formatCost } from "./money";
+import { formatCost, formatUsd } from "./money";
 import { openRight, setPrefs, usePrefs, type RightTab } from "./prefs";
 import { formatDateTime, formatPrice, formatTokens } from "./usage";
 import { policyOf, useShell, type ChatView, type Loadable } from "./shell-state";
@@ -121,6 +123,7 @@ function ConfigTab({ view }: { view: ChatView }) {
   const current = listed?.models.find((m) => m.id === view.model);
   return (
     <>
+      {view.session?.role != null && <AgentSection view={view} />}
       <h2>Model</h2>
       {onMachine && view.modelMachineId === null ? (
         <p className="muted">This chat's model was on a machine that was removed; pick another.</p>
@@ -135,6 +138,99 @@ function ConfigTab({ view }: { view: ChatView }) {
       )}
       {listed?.prices_error != null && <p className="muted small">Prices unavailable: {listed.prices_error}</p>}
       <ContextSections view={view} />
+    </>
+  );
+}
+
+const ROLE_NAMES: Record<AgentRole, string> = { foreman: "Foreman", manager: "Manager", worker: "Worker" };
+
+/**
+ * An agent's place and money: its role and who hired it, its budget (editable), what it and its
+ * agents spent and what's left, and the agents it hired.
+ */
+function AgentSection({ view }: { view: ChatView }) {
+  const { sessions, context } = useShell();
+  const session = view.session;
+  const [budget, setBudget] = useState<string | null>(null);
+  if (session === null || session.role === null) return null;
+  const all = sessions.status === "ready" ? sessions.data : [];
+  const hirer = all.find((s) => s.id === session.parent_id);
+  const hired = all.filter((s) => s.parent_id === session.id).sort((a, b) => a.id - b.id);
+  const money = context.status === "ready" ? context.data.agent : null;
+  const typed = budget === null ? null : Number(budget);
+  const nanos = typed === null || !Number.isFinite(typed) ? null : Math.round(typed * 1e9);
+  return (
+    <>
+      <h2>Agent</h2>
+      <dl className="facts stacked">
+        <div>
+          <dt>Role</dt>
+          <dd>
+            {ROLE_NAMES[session.role]}
+            {hirer !== undefined && (
+              <>
+                , hired by <Link to={`/chat/${hirer.id}`}>{hirer.title}</Link>
+              </>
+            )}
+          </dd>
+        </div>
+        <div>
+          <dt>Budget, for it and its agents</dt>
+          <dd>
+            <form
+              className="budget-form"
+              onSubmit={(event) => {
+                event.preventDefault();
+                if (nanos === null || nanos <= 0) return;
+                view.setConfig({ budget: nanos });
+                setBudget(null);
+              }}
+            >
+              <input
+                type="number"
+                min="0.01"
+                step="0.01"
+                inputMode="decimal"
+                aria-label="Budget in dollars"
+                value={budget ?? (session.budget === null ? "" : String(session.budget / 1e9))}
+                onChange={(event) => setBudget(event.target.value)}
+              />
+              {budget !== null && (
+                <button type="submit" disabled={nanos === null || nanos <= 0}>
+                  Save
+                </button>
+              )}
+            </form>
+          </dd>
+        </div>
+        {money !== null && (
+          <div>
+            <dt>Spent / left</dt>
+            <dd>
+              {formatUsd(money.spent)} / {formatUsd(money.left)}
+              {money.capped_by !== null && (
+                <span className="muted small"> (capped by {money.capped_by.title})</span>
+              )}
+            </dd>
+          </div>
+        )}
+      </dl>
+      {hired.length > 0 && (
+        <>
+          <h3>Its agents</h3>
+          <ul className="agent-list">
+            {hired.map((agent) => (
+              <li key={agent.id}>
+                <Link to={`/chat/${agent.id}`}>{agent.title}</Link>{" "}
+                <span className="muted small">
+                  {agent.role === null ? "" : ROLE_NAMES[agent.role]}
+                  {agent.running ? ", working" : agent.paused !== null ? ", paused" : ""}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
     </>
   );
 }
