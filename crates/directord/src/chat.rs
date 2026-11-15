@@ -19,9 +19,10 @@
 //! is asked to make it again, and the same call then runs without review.
 //!
 //! Sessions are independent: each has its own transcript, model and tool settings, and at most
-//! one running turn. At most `MAX_TEAM_TURNS` turns of one team run at once, and the server's
-//! limit across all teams; a turn beyond them waits for a slot (`Slots`). That bounds what many
-//! open tabs can spend, and one team can't take every slot. Ownership is checked here, once per
+//! one running turn. At most `MAX_TEAM_TURNS` turns of one team run at once, of which at most
+//! `MAX_AGENT_TURNS` are agents', and the server's limit across all teams; a turn beyond them
+//! waits for a slot (`Slots`). That bounds what many open tabs can spend, one team can't take
+//! every slot, and agents can't take the user's last. Ownership is checked here, once per
 //! request: a session that is someone else's is `NotFound`, the same as a missing one.
 
 use std::collections::HashMap;
@@ -111,6 +112,9 @@ const MAX_TOOL_CALLS_PER_REPLY: usize = 64;
 const DENIED_BY_USER: &str = "Denied by the user.";
 /// Turns of one team that run at once; another waits for a slot (`Slots`).
 const MAX_TEAM_TURNS: usize = 4;
+/// Of those, turns an agent's message started (`Start::Woken`), so the user's own never waits
+/// behind agents (`plans/foreman.md`, question 4).
+const MAX_AGENT_TURNS: usize = 3;
 /// Turns that run at once across all teams, unless `DIRECTOR_MAX_TURNS` says otherwise.
 pub const DEFAULT_MAX_TURNS: usize = 16;
 /// Longest user message, in characters. The web UI's textarea `maxLength` mirrors it.
@@ -385,19 +389,29 @@ struct ToolEnv {
     slots: Slots,
 }
 
-/// Turn slots: at most `MAX_TEAM_TURNS` turns of one team run at once, and at most the server's
-/// limit across all teams. A turn takes its team's slot, then the server's, always in that order,
-/// and holds both until it ends. Tokio's semaphores are fair, so turns start in the order they
-/// asked, and one team's backlog never takes the slots another team asks for after it.
+/// Turn slots: at most `MAX_TEAM_TURNS` turns of one team run at once, at most `MAX_AGENT_TURNS`
+/// of them agents', and at most the server's limit across all teams. An agent's turn takes one of
+/// its team's agent slots first; then every turn takes its team's slot, then the server's, always
+/// in that order, and holds them all until it ends. A waiting agent's turn holds no team slot, so
+/// it never stands in the queue ahead of the user's own. Tokio's semaphores are fair, so turns
+/// start in the order they asked, and one team's backlog never takes the slots another team asks
+/// for after it.
 struct Slots {
     server: Arc<Semaphore>,
     /// One per team that has run a turn since startup, kept until the process ends: a few dozen
     /// bytes each.
-    teams: Mutex<HashMap<i64, Arc<Semaphore>>>,
+    teams: Mutex<HashMap<i64, TeamSlots>>,
+}
+
+#[derive(Clone)]
+struct TeamSlots {
+    turns: Arc<Semaphore>,
+    agents: Arc<Semaphore>,
 }
 
 /// A turn's slots, released when dropped.
 struct Slot {
+    _agent: Option<OwnedSemaphorePermit>,
     _team: OwnedSemaphorePermit,
     _server: OwnedSemaphorePermit,
 }
@@ -410,42 +424,60 @@ impl Slots {
         }
     }
 
-    /// Waits for `team`'s slot and the server's, showing `waiting` on the call in flight while it
-    /// does. `None` when `stop` comes first.
+    /// Waits for `team`'s slot and the server's, and first an agent slot for an agent's turn,
+    /// showing `waiting` on the call in flight while it does. `None` when `stop` comes first.
     async fn take(
         &self,
         team: i64,
+        agents: bool,
         live: &watch::Sender<Live>,
         stop: &watch::Receiver<bool>,
     ) -> Option<Slot> {
-        let team = Arc::clone(
-            self.teams
-                .lock()
-                .expect("the slots' lock is never poisoned")
-                .entry(team)
-                .or_insert_with(|| Arc::new(Semaphore::new(MAX_TEAM_TURNS))),
-        );
+        let team = self
+            .teams
+            .lock()
+            .expect("the slots' lock is never poisoned")
+            .entry(team)
+            .or_insert_with(|| TeamSlots {
+                turns: Arc::new(Semaphore::new(MAX_TEAM_TURNS)),
+                agents: Arc::new(Semaphore::new(MAX_AGENT_TURNS)),
+            })
+            .clone();
         let server = Arc::clone(&self.server);
-        let both = async move {
+        let all = async move {
             // Never closed: closing is the only way acquiring fails.
-            let team = team.acquire_owned().await.expect("slots are never closed");
+            let agent = match agents {
+                true => Some(
+                    team.agents
+                        .acquire_owned()
+                        .await
+                        .expect("slots are never closed"),
+                ),
+                false => None,
+            };
+            let team = team
+                .turns
+                .acquire_owned()
+                .await
+                .expect("slots are never closed");
             let server = server
                 .acquire_owned()
                 .await
                 .expect("slots are never closed");
             Slot {
+                _agent: agent,
                 _team: team,
                 _server: server,
             }
         };
-        let mut both = std::pin::pin!(both);
+        let mut all = std::pin::pin!(all);
         // A first poll takes free slots at once, or joins the queue for them.
-        if let Some(slot) = (&mut both).now_or_never() {
+        if let Some(slot) = (&mut all).now_or_never() {
             return Some(slot);
         }
         live.send_modify(|live| live.waiting = true);
         let slot = tokio::select! {
-            slot = both => Some(slot),
+            slot = all => Some(slot),
             () = stopped(stop) => None,
         };
         live.send_modify(|live| live.waiting = false);
@@ -1835,8 +1867,9 @@ impl Chat {
         reservation.held = None;
     }
 
-    /// Starts a turn in session `id` on what agents queued for it (`chat_store::queue_from`), or,
-    /// while a turn starts or runs there, marks it to wake the session again when it ends. Starts
+    /// Starts a turn in session `id` on what agents queued for it (`chat_store::queue_from`), in
+    /// an agent slot (`Start::Woken`), or, while a turn starts or runs there, marks it to wake
+    /// the session again when it ends. Starts
     /// nothing while the session waits for the user's decision on a tool call, which resumes a
     /// turn that takes the queue, or when nothing is queued: a wake the running turn already
     /// answered costs no model call.
@@ -1869,7 +1902,7 @@ impl Chat {
                 tx.commit()
             })
             .await?;
-        self.launch(reservation, id, Start::Message);
+        self.launch(reservation, id, Start::Woken);
         Ok(())
     }
 
@@ -2593,6 +2626,9 @@ impl TurnStats {
 enum Start {
     /// A message just stored: call the model.
     Message,
+    /// Messages agents queued, just delivered (`Chat::wake`): call the model, once the turn has
+    /// an agent slot (`Slots`).
+    Woken,
     /// A call the user just allowed (`Chat::decide`): run it and the reply's later calls first.
     Approved(String),
     /// Only a compaction, asked for by hand (`Chat::compact`), with what the user wants its
@@ -2690,7 +2726,8 @@ async fn drive_turn(
         )
         .await;
     };
-    let Some(_slot) = env.slots.take(team.id, live, stop).await else {
+    let woken = matches!(start, Start::Woken);
+    let Some(_slot) = env.slots.take(team.id, woken, live, stop).await else {
         return notice(db, session, "Stopped.").await;
     };
     let mut started = Instant::now();
@@ -2703,7 +2740,7 @@ async fn drive_turn(
         first_retry_wait: limits.first_retry_wait,
     };
     match start {
-        Start::Message => {}
+        Start::Message | Start::Woken => {}
         Start::Approved(call) => {
             let denials = &mut stats.denials_in_a_row;
             if !answer_pending(chat, session, stop, Some(&call), denials).await? {
@@ -11330,6 +11367,63 @@ mod tests {
             json!([{ "id": worker, "role": "worker", "title": "hired", "doing": "idle",
                      "budget": "$0.01", "spent": "$0.00" }])
         );
+    }
+
+    /// Agents' turns take at most 3 of a team's 4 slots: with 3 running, your own turn starts at
+    /// once, a 4th agent's waits without holding a team slot, and it starts when one of the
+    /// three ends. Agents' turns count in the team's 4 too.
+    #[tokio::test]
+    async fn three_agent_turns_leave_your_own_turn_a_slot_and_a_fourth_agent_waits() {
+        // Three workers' calls and your own are held; whatever comes after is answered at once,
+        // whichever chat asks (the workers' reports wake the foreman).
+        let g = gated((0..4).map(|n| text_reply(&format!("held {n}"))).collect());
+        let mut script = vec![vendor_model_prices()];
+        script.extend(g.replies);
+        script.extend((0..8).map(|_| text_reply("Done.")));
+        let mut h = harness(script).await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let mut workers = Vec::new();
+        for _ in 0..4 {
+            workers.push(hire(&h, SESSION, "worker", 10_000_000).await);
+        }
+        let brief = |worker: i64| {
+            let h = &h;
+            async move {
+                h.db.call(move |conn| chat_store::queue_from(conn, worker, SESSION, "Go."))
+                    .await
+                    .unwrap();
+                h.chat.wake(worker).await.unwrap();
+            }
+        };
+        for (i, &worker) in workers[..3].iter().enumerate() {
+            brief(worker).await;
+            g.arrived.wait(i).await;
+        }
+
+        brief(workers[3]).await;
+        waiting(&h, workers[3]).await;
+        let own = h.new_session("vendor/model").await;
+        h.chat.send(h.user, own, "mine".into(), None).await.unwrap();
+        g.arrived.wait(3).await;
+        // The team's 4 slots are full: another turn of yours waits too, and is stopped.
+        let second = h.new_session("vendor/model").await;
+        h.chat
+            .send(h.user, second, "also mine".into(), None)
+            .await
+            .unwrap();
+        waiting(&h, second).await;
+        h.chat.stop(h.user, second).await.unwrap();
+        h.ended(second).await;
+        // Price list, three workers, yours.
+        assert_eq!(h.fake.seen().len(), 5);
+
+        g.gates[0].notify_one();
+        until(&h, workers[3], &["user", "assistant"]).await;
+        for gate in &g.gates {
+            gate.notify_one();
+        }
+        h.chat.wait_idle().await;
     }
 
     /// Stores `text` as a user entry at the end of `session`'s transcript, written by agent `from`

@@ -180,10 +180,13 @@ features:
       again when it ends; a wake that finds nothing left queued makes no model call.
   - **Turns.** A turn runs as a background task that appends every step to `chat_entries` as it
     happens, and the UI follows it over the session's events stream (below). One turn runs per
-    session, at most four per team, and at most `DIRECTOR_MAX_TURNS` (16) across the server. A
-    turn beyond them is started anyway and waits in its own task for its team's slot, then the
-    server's, in the order turns asked (tokio's fair semaphores), saying so in its events
-    stream; Stop ends the wait. So one team can't take every slot, and nothing is refused.
+    session, at most four per team, and at most `DIRECTOR_MAX_TURNS` (16) across the server. Of
+    a team's four, at most three are turns an agent's message started (a hire, a brief, a
+    report), so the user's own never waits behind agents. A turn beyond them is started anyway
+    and waits in its own task, an agent's for one of its team's agent slots first, then for its
+    team's slot, then the server's, in the order turns asked (tokio's fair semaphores), saying
+    so in its events stream; Stop ends the wait. So one team can't take every slot, and nothing
+    is refused.
     A message sent while a session's turn runs is queued for it (steering): the turn stores
     what is queued before its next model call, and a turn that would end with an answer takes
     what is queued and goes on, with fresh limits. A turn that ends otherwise leaves its queue for

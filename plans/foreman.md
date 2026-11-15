@@ -547,6 +547,11 @@ Each step leaves `cargo test --workspace`, fmt, clippy and `pnpm check` green, a
      - **`overview`** is JSON with `your_budget`, `machines`, `models` (each once, at its list
        prices in dollars per million prompt and reply tokens: not a long prompt's tier or a cache
        write's, which only the budget check counts) and `your_agents`.
+   - **5c** *built,* after a commit with no change in behavior that starts a hire's turn through
+     `wake` too, so every turn an agent's message starts is `Start::Woken`. It takes one of its
+     team's 3 agent slots (`MAX_AGENT_TURNS`) before the team's slot. 644 tests (580 in
+     directord); each of 4 mutants (a woken turn without an agent slot, 4 agent slots, agents
+     outside the team's 4, an agent slot taken after the team's) fails one.
 6. **Stop, pausing and the unattended count,** with migration 31, plus restart and shutdown
    reports.
 7. **The session list stream.**
