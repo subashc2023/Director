@@ -23,6 +23,7 @@ use crate::auth::{self, Auth, Caller, UserId};
 use crate::chat::{self, Chat};
 use crate::db::Db;
 use crate::inference::Inference;
+use crate::ledger;
 use crate::machines::{self, Machines};
 use crate::openrouter::{self, OpenRouter, OpenRouterError};
 use crate::orgs::{self, Orgs};
@@ -105,7 +106,8 @@ pub fn router(state: AppState, web_dir: Option<&Path>) -> io::Result<Router> {
         .route("/health", get(health))
         .merge(auth::routes().with_state(Arc::clone(&state.auth)))
         .merge(visibility::routes().with_state(state.db.clone()))
-        .merge(pins::routes().with_state(state.db))
+        .merge(pins::routes().with_state(state.db.clone()))
+        .merge(ledger::routes().with_state(state.db))
         .merge(machines::routes().with_state(state.machines))
         .merge(orgs::routes().with_state(state.orgs))
         .merge(openrouter::routes().with_state(state.openrouter))
@@ -1148,6 +1150,7 @@ mod tests {
             (Method::GET, "/api/sessions"),
             (Method::POST, "/api/sessions"),
             (Method::GET, "/api/sessions/events"),
+            (Method::GET, "/api/ledger"),
             (Method::GET, "/api/me"),
             (Method::GET, "/api/me/logins"),
             (Method::GET, "/api/openrouter/balance"),

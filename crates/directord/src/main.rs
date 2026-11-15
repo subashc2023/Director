@@ -15,6 +15,7 @@ mod families;
 mod http;
 mod inference;
 mod keys;
+mod ledger;
 mod machines;
 mod money;
 mod openai;

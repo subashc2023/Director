@@ -681,6 +681,17 @@ const MIGRATIONS: &[&str] = &[
                OR (paused IN ('stopped', 'unattended', 'budget') AND role IS NOT NULL));
     ALTER TABLE chat_sessions ADD COLUMN unattended_turns INTEGER NOT NULL DEFAULT 0
         CHECK (unattended_turns >= 0);",
+    // 32: the machine whose model server made an assistant or compaction entry's call, for
+    // provider `machine` (`plans/foreman.md`, the ledger): its chat's model machine then
+    // (`chat_store::insert_assistant`). Earlier calls go to their chat's model machine now, the
+    // nearest record there is: until now nothing kept which machine made a call. NULL for every
+    // other entry, and once that machine is removed.
+    "ALTER TABLE chat_entries ADD COLUMN model_machine_id INTEGER
+        REFERENCES machines(id) ON DELETE SET NULL
+        CHECK (model_machine_id IS NULL OR provider = 'machine');
+    UPDATE chat_entries SET model_machine_id = (
+        SELECT s.model_machine_id FROM chat_sessions s WHERE s.id = chat_entries.session_id)
+    WHERE provider = 'machine';",
 ];
 
 /// The schema version this build writes: the number of migrations.
@@ -1826,6 +1837,65 @@ mod tests {
         assert!(set("UPDATE chat_sessions SET paused = 'tired' WHERE id = 2").is_err());
         assert!(set("UPDATE chat_sessions SET paused = 'stopped' WHERE id = 1").is_err());
         assert!(set("UPDATE chat_sessions SET unattended_turns = -1 WHERE id = 2").is_err());
+    }
+
+    #[test]
+    fn migration_32_gives_earlier_machine_calls_their_chats_model_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("director.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        for sql in &MIGRATIONS[..31] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 31).unwrap();
+        conn.execute_batch(
+            "INSERT INTO users (id, email, name, password_hash) VALUES (1, 'a@x', 'A', 'x');
+             INSERT INTO machines (id, user_id, name, os, token_hash)
+                 VALUES (1, 1, 'gufo', 'linux', 'h');
+             INSERT INTO chat_sessions (id, title, model, provider, model_machine_id)
+                 VALUES (1, 'on gufo', 'qwen3:8b', 'machine', 1),
+                        (2, 'elsewhere', 'a/b', 'openrouter', NULL);
+             INSERT INTO chat_entries (session_id, kind, text, model, tool_calls, provider) VALUES
+                 (1, 'user', 'hi', NULL, NULL, NULL),
+                 (1, 'assistant', NULL, 'qwen3:8b', '[]', 'machine'),
+                 (2, 'assistant', NULL, 'a/b', '[]', 'openrouter');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let db = Db::open(&path).unwrap();
+
+        assert_eq!(
+            query::<String>(
+                &db,
+                "SELECT kind || '|' || ifnull(model_machine_id, 'none') FROM chat_entries
+                 ORDER BY id"
+            ),
+            ["user|none", "assistant|1", "assistant|none"]
+        );
+        let conn = db.0.lock().unwrap();
+        // Only a call to provider `machine` names one.
+        assert!(
+            conn.execute(
+                "UPDATE chat_entries SET model_machine_id = 1 WHERE provider = 'openrouter'",
+                []
+            )
+            .is_err()
+        );
+        // Removing the machine leaves its calls, naming none.
+        conn.execute("UPDATE chat_sessions SET model_machine_id = NULL", [])
+            .unwrap();
+        conn.execute("DELETE FROM machines WHERE id = 1", [])
+            .unwrap();
+        let left: Vec<Option<i64>> = conn
+            .prepare("SELECT model_machine_id FROM chat_entries WHERE provider = 'machine'")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(left, [None]);
     }
 
     /// A database as version 19 left it, with `inserts` run against it.

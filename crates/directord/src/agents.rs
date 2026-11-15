@@ -250,6 +250,7 @@ mod tests {
                     2,
                     None,
                     "openrouter",
+                    None,
                     &reply(Some("Fixed."), vec![]),
                 )?;
                 reports.push(report(conn, &worker)?);
@@ -265,6 +266,7 @@ mod tests {
                     2,
                     None,
                     "openrouter",
+                    None,
                     &reply(None, vec![call]),
                 )?;
                 conn.execute(
@@ -282,6 +284,7 @@ mod tests {
                     2,
                     None,
                     "openrouter",
+                    None,
                     &reply(Some(&long), vec![]),
                 )?;
                 reports.push(report(conn, &worker)?);

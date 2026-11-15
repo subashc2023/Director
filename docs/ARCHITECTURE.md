@@ -38,6 +38,13 @@ features:
     (the environment), and only that account may use "This computer", the daemon's own disk. A
     server with a public URL offers that disk to nobody: `Machines` refuses everything asked of it
     there.
+- **The ledger** (`ledger.rs`, `GET /api/ledger`, `plans/foreman.md`). Where the model calls of
+  the account's chats went over the last 30 UTC days, and which chats made them. Supply is each
+  paying team and where its calls went: a provider's API, a machine's model server (each reply
+  records the machine that made it, `chat_entries.model_machine_id`, migration 32), or the
+  sentinel's reviews; each row has calls, tokens, cost and unpriced calls. Demand is each agent
+  tree, by its foreman, and each plain chat. Both count the same calls, so their totals match.
+  It reads every entry of the account's chats, as there is no index by time.
 - **Usage** (`openrouter.rs`, `/usage` pages; the code still calls it supply). Read-only views of
   OpenRouter:
   - the credit balance;

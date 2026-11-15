@@ -461,7 +461,8 @@ pub fn insert_notice(conn: &Connection, session: i64, text: &str) -> rusqlite::R
 }
 
 /// Stores a reply from `provider` (a `providers` id), paid for by team `team` (its spend counts
-/// there; a turn always has one), and returns its entry's id. Its native content goes in
+/// there; a turn always has one), and returns its entry's id. `machine`: for provider `machine`,
+/// the machine whose model server made the call. Its native content goes in
 /// `reasoning_details`, a name from when OpenRouter's was the only kind; `history` reads it back
 /// as the provider's kind.
 pub fn insert_assistant(
@@ -469,6 +470,7 @@ pub fn insert_assistant(
     session: i64,
     team: Option<i64>,
     provider: &str,
+    machine: Option<i64>,
     completion: &Completion,
 ) -> rusqlite::Result<i64> {
     let tool_calls = serde_json::to_string(&completion.tool_calls)
@@ -483,8 +485,8 @@ pub fn insert_assistant(
             "INSERT INTO chat_entries
                  (session_id, kind, text, tool_calls, reasoning_details, model, cost_nanos,
                   prompt_tokens, completion_tokens, cached_tokens, cache_write_tokens, provider,
-                  thinking, team_id, parent_id)
-             VALUES (?1, 'assistant', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
+                  thinking, team_id, model_machine_id, parent_id)
+             VALUES (?1, 'assistant', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
                      {HEAD})"
         ),
         params![
@@ -501,6 +503,7 @@ pub fn insert_assistant(
             provider,
             completion.thinking,
             team,
+            machine,
         ],
     )?;
     Ok(conn.last_insert_rowid())
@@ -1067,15 +1070,16 @@ pub struct NewCompaction {
     pub tools: Vec<ToolSpec>,
 }
 
-/// Stores a compaction of the branch, written by `completion`'s call to `provider` and paid by
-/// `team`. Then a fresh system prompt from the branch's newest context, which holds every change
-/// since the last one (`history` leaves out the context entries it supersedes), with
-/// `new.tools` frozen. Returns the compaction's id.
+/// Stores a compaction of the branch, written by `completion`'s call to `provider` (on `machine`,
+/// as `insert_assistant`'s) and paid by `team`. Then a fresh system prompt from the branch's
+/// newest context, which holds every change since the last one (`history` leaves out the
+/// context entries it supersedes), with `new.tools` frozen. Returns the compaction's id.
 pub fn insert_compaction(
     conn: &Connection,
     session: i64,
     team: Option<i64>,
     provider: &str,
+    machine: Option<i64>,
     completion: &Completion,
     new: &NewCompaction,
 ) -> rusqlite::Result<i64> {
@@ -1090,8 +1094,8 @@ pub fn insert_compaction(
             "INSERT INTO chat_entries
                  (session_id, kind, text, first_kept_id, tokens_before, model, provider,
                   cost_nanos, prompt_tokens, completion_tokens, cached_tokens,
-                  cache_write_tokens, team_id, parent_id)
-             VALUES (?1, 'compaction', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, {HEAD})"
+                  cache_write_tokens, team_id, model_machine_id, parent_id)
+             VALUES (?1, 'compaction', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, {HEAD})"
         ),
         params![
             session,
@@ -1106,6 +1110,7 @@ pub fn insert_compaction(
             completion.cached_tokens,
             completion.cache_write_tokens,
             team,
+            machine,
         ],
     )?;
     let id = conn.last_insert_rowid();
@@ -1301,7 +1306,14 @@ mod tests {
         let db = open().await;
         db.call(|conn| {
             insert_user(conn, S, "hi", None)?;
-            insert_assistant(conn, S, None, "openrouter", &reply(Some("hello"), vec![]))
+            insert_assistant(
+                conn,
+                S,
+                None,
+                "openrouter",
+                None,
+                &reply(Some("hello"), vec![]),
+            )
         })
         .await
         .unwrap();
@@ -1334,7 +1346,7 @@ mod tests {
         db.call(|conn| {
             insert_user(conn, S, "go", None)?;
             let calls = vec![call("a"), call("b"), call("c")];
-            insert_assistant(conn, S, None, "openrouter", &reply(None, calls))?;
+            insert_assistant(conn, S, None, "openrouter", None, &reply(None, calls))?;
             let ok = Outcome::ok("ok".into());
             insert_tool_result(conn, S, &call("a"), &ok, Some(Duration::from_micros(1_999)))?;
             insert_tool_result(conn, S, &call("b"), &Outcome::error("not run"), None)?;
@@ -1394,10 +1406,24 @@ mod tests {
         db.call(|conn| {
             insert_user(conn, S, "hi", None)?;
             insert_notice(conn, S, "boo")?;
-            insert_assistant(conn, S, None, "openrouter", &reply(None, vec![]))?; // said nothing, called nothing
-            insert_assistant(conn, S, None, "openrouter", &reply(None, vec![call("c1")]))?;
+            insert_assistant(conn, S, None, "openrouter", None, &reply(None, vec![]))?; // said nothing, called nothing
+            insert_assistant(
+                conn,
+                S,
+                None,
+                "openrouter",
+                None,
+                &reply(None, vec![call("c1")]),
+            )?;
             insert_tool_result(conn, S, &call("c1"), &Outcome::ok("[]".into()), None)?;
-            insert_assistant(conn, S, None, "openrouter", &reply(Some("done"), vec![]))
+            insert_assistant(
+                conn,
+                S,
+                None,
+                "openrouter",
+                None,
+                &reply(Some("done"), vec![]),
+            )
         })
         .await
         .unwrap();
@@ -1448,9 +1474,23 @@ mod tests {
         let db = open().await;
         db.call(|conn| {
             insert_user(conn, S, "q1", None)?; // 1
-            insert_assistant(conn, S, None, "openrouter", &reply(Some("a1"), vec![]))?; // 2
+            insert_assistant(
+                conn,
+                S,
+                None,
+                "openrouter",
+                None,
+                &reply(Some("a1"), vec![]),
+            )?; // 2
             insert_user(conn, S, "q2", None)?; // 3
-            insert_assistant(conn, S, None, "openrouter", &reply(Some("a2"), vec![]))?; // 4
+            insert_assistant(
+                conn,
+                S,
+                None,
+                "openrouter",
+                None,
+                &reply(Some("a2"), vec![]),
+            )?; // 4
             assert_eq!(
                 shown(conn)?,
                 (vec![1, 2, 3, 4], vec![(1, vec![1]), (3, vec![3])])
@@ -1462,7 +1502,14 @@ mod tests {
                 panic!("expected a user entry");
             };
             assert_eq!((id, versions), (5, vec![3, 5]));
-            insert_assistant(conn, S, None, "openrouter", &reply(Some("a2'"), vec![]))?; // 6
+            insert_assistant(
+                conn,
+                S,
+                None,
+                "openrouter",
+                None,
+                &reply(Some("a2'"), vec![]),
+            )?; // 6
             assert_eq!(
                 shown(conn)?,
                 (vec![1, 2, 5, 6], vec![(1, vec![1]), (5, vec![3, 5])])
@@ -1498,7 +1545,7 @@ mod tests {
                 [],
             )?;
             insert_user(conn, S, "mine", None)?; // 1
-            insert_assistant(conn, S, None, "openrouter", &reply(Some("a"), vec![]))?; // 2
+            insert_assistant(conn, S, None, "openrouter", None, &reply(Some("a"), vec![]))?; // 2
             insert_user(conn, 2, "theirs", None)?; // 3
             assert!(is_user_entry(conn, S, 1)?);
             assert!(!is_user_entry(conn, S, 2)?, "a reply");
@@ -1515,9 +1562,23 @@ mod tests {
         let db = open().await;
         db.call(|conn| {
             insert_user(conn, S, "go", None)?; // 1
-            insert_assistant(conn, S, None, "openrouter", &reply(None, vec![call("c")]))?; // 2, dangling
+            insert_assistant(
+                conn,
+                S,
+                None,
+                "openrouter",
+                None,
+                &reply(None, vec![call("c")]),
+            )?; // 2, dangling
             insert_user(conn, S, "go, but differently", Some(1))?; // 3
-            insert_assistant(conn, S, None, "openrouter", &reply(Some("done"), vec![]))?; // 4
+            insert_assistant(
+                conn,
+                S,
+                None,
+                "openrouter",
+                None,
+                &reply(Some("done"), vec![]),
+            )?; // 4
             assert!(unanswered_calls(conn, S)?.is_empty());
             repair(conn, S)?;
             assert_eq!(shown(conn)?.0, [3, 4], "nothing to repair here");
@@ -1548,8 +1609,15 @@ mod tests {
         };
         db.call(move |conn| {
             insert_user(conn, S, "how many?", None)?;
-            insert_assistant(conn, S, None, "ollama", &thought)?;
-            insert_assistant(conn, S, None, "ollama", &reply(Some("no thoughts"), vec![]))
+            insert_assistant(conn, S, None, "ollama", None, &thought)?;
+            insert_assistant(
+                conn,
+                S,
+                None,
+                "ollama",
+                None,
+                &reply(Some("no thoughts"), vec![]),
+            )
         })
         .await
         .unwrap();
@@ -1582,12 +1650,12 @@ mod tests {
         );
         db.call(move |conn| {
             insert_user(conn, S, "hi", None)?;
-            insert_assistant(conn, S, None, "anthropic", &claude)?;
-            insert_assistant(conn, S, None, "openai", &openai)?;
+            insert_assistant(conn, S, None, "anthropic", None, &claude)?;
+            insert_assistant(conn, S, None, "openai", None, &openai)?;
             // Ollama's API returns no native content; anything stored is never sent back.
-            insert_assistant(conn, S, None, "ollama", &ollama)?;
+            insert_assistant(conn, S, None, "ollama", None, &ollama)?;
             // A provider a later build dropped.
-            insert_assistant(conn, S, None, "gone", &ollama)
+            insert_assistant(conn, S, None, "gone", None, &ollama)
         })
         .await
         .unwrap();
@@ -1628,7 +1696,14 @@ mod tests {
                 for turn in 0..3 {
                     insert_user(conn, S, &format!("question {turn}"), None)?;
                     let answer = "y".repeat(200_000);
-                    insert_assistant(conn, S, None, "openrouter", &reply(Some(&answer), vec![]))?;
+                    insert_assistant(
+                        conn,
+                        S,
+                        None,
+                        "openrouter",
+                        None,
+                        &reply(Some(&answer), vec![]),
+                    )?;
                 }
                 history(conn, S)
             })
@@ -1649,6 +1724,7 @@ mod tests {
                 S,
                 None,
                 "openrouter",
+                None,
                 &reply(None, vec![call("a"), call("b"), call("c")]),
             )?;
             let ran_for = Some(Duration::from_millis(3));
@@ -1707,6 +1783,7 @@ mod tests {
                     S,
                     None,
                     "openrouter",
+                    None,
                     &reply(None, vec![call("a"), call("b"), call("c")]),
                 )?;
                 insert_tool_result(conn, S, &call("a"), &Outcome::ok("ok".into()), None)?;
@@ -1752,7 +1829,7 @@ mod tests {
                 for session in 1..=3 {
                     insert_user(conn, session, "go", None)?;
                     let calls = reply(None, vec![call("a")]);
-                    insert_assistant(conn, session, None, "openrouter", &calls)?;
+                    insert_assistant(conn, session, None, "openrouter", None, &calls)?;
                 }
                 // 1: cut off while its call ran; 2: waits for a decision, no turn running; 3: its
                 // turn set the question and died before it ended.
@@ -1845,13 +1922,21 @@ mod tests {
         db.call(|conn| {
             assert!(unanswered_calls(conn, S)?.is_empty());
             insert_user(conn, S, "go", None)?;
-            insert_assistant(conn, S, None, "openrouter", &reply(None, vec![call("old")]))?;
+            insert_assistant(
+                conn,
+                S,
+                None,
+                "openrouter",
+                None,
+                &reply(None, vec![call("old")]),
+            )?;
             insert_tool_result(conn, S, &call("old"), &Outcome::ok("ok".into()), None)?;
             insert_assistant(
                 conn,
                 S,
                 None,
                 "openrouter",
+                None,
                 &reply(None, vec![call("a"), call("b"), call("c")]),
             )?;
             insert_tool_result(conn, S, &call("a"), &Outcome::ok("ok".into()), None)?;
@@ -1881,6 +1966,7 @@ mod tests {
                 S,
                 None,
                 "openrouter",
+                None,
                 &reply(None, vec![call("a"), call("b")]),
             )?;
             insert_tool_result(conn, S, &call("a"), &Outcome::ok("ok".into()), None)?;
@@ -1923,7 +2009,7 @@ mod tests {
         // A finished turn, ending in a notice or an answer: nothing to repair.
         db.call(|conn| {
             insert_user(conn, S, "q", None)?;
-            insert_assistant(conn, S, None, "openrouter", &reply(Some("a"), vec![]))?;
+            insert_assistant(conn, S, None, "openrouter", None, &reply(Some("a"), vec![]))?;
             repair(conn, S)?;
             insert_user(conn, S, "q2", None)?;
             insert_notice(conn, S, "stopped")?;
@@ -1959,11 +2045,11 @@ mod tests {
                         tools: Vec::new(),
                     };
                     let summary = reply(Some("Summary."), vec![]);
-                    insert_compaction(conn, S, None, "openrouter", &summary, &new)
+                    insert_compaction(conn, S, None, "openrouter", None, &summary, &new)
                 };
                 insert_user(conn, S, "q", None)?; // 1
                 refresh_context(conn, S, chat_context(&["/w"]), None)?; // 2: system
-                insert_assistant(conn, S, None, "openrouter", &reply(Some("a"), vec![]))?; // 3
+                insert_assistant(conn, S, None, "openrouter", None, &reply(Some("a"), vec![]))?; // 3
                 // Compacted by hand after the turn finished (4, and its system entry 5).
                 compact(3)?;
                 repair(conn, S)?;
@@ -2005,6 +2091,7 @@ mod tests {
                 S,
                 None,
                 "openrouter",
+                None,
                 &reply(None, vec![call("dangling")]),
             )?;
             insert_user(conn, 2, "theirs", None)?;
@@ -2013,6 +2100,7 @@ mod tests {
                 2,
                 None,
                 "openrouter",
+                None,
                 &reply(Some("their answer"), vec![]),
             )
         })
@@ -2061,7 +2149,7 @@ mod tests {
                 [],
             )?;
             insert_user(conn, 3, "q", None)?;
-            insert_assistant(conn, 3, None, "openrouter", &reply(Some("a"), vec![]))?;
+            insert_assistant(conn, 3, None, "openrouter", None, &reply(Some("a"), vec![]))?;
             insert_user(conn, 4, "unanswered", None)?;
             repair(conn, 3)?;
             assert_eq!(kinds(&entries(conn, 3, None)?), ["user", "assistant"]);
@@ -2108,10 +2196,24 @@ mod tests {
             .call(|conn| {
                 insert_user(conn, S, "q1", None)?; // 1
                 refresh_context(conn, S, chat_context(&["/w"]), None)?; // 2: system
-                insert_assistant(conn, S, None, "openrouter", &reply(Some("a1"), vec![]))?; // 3
+                insert_assistant(
+                    conn,
+                    S,
+                    None,
+                    "openrouter",
+                    None,
+                    &reply(Some("a1"), vec![]),
+                )?; // 3
                 insert_user(conn, S, "q2", None)?; // 4
                 refresh_context(conn, S, chat_context(&["/w"]), None)?; // nothing changed
-                insert_assistant(conn, S, None, "openrouter", &reply(Some("a2"), vec![]))?; // 5
+                insert_assistant(
+                    conn,
+                    S,
+                    None,
+                    "openrouter",
+                    None,
+                    &reply(Some("a2"), vec![]),
+                )?; // 5
                 insert_user(conn, S, "q3", None)?; // 6
                 refresh_context(conn, S, chat_context(&["/w", "/x"]), None)?; // 7: context
                 assert_eq!(
@@ -2216,10 +2318,17 @@ mod tests {
                 insert_user(conn, S, "q1", None)?; // 1
                 refresh_context(conn, S, chat_context(&["/w"]), None)?; // 2: system
                 let long = "a".repeat(100_000); // 25,000 tokens
-                insert_assistant(conn, S, None, "openrouter", &reply(Some(&long), vec![]))?; // 3
+                insert_assistant(
+                    conn,
+                    S,
+                    None,
+                    "openrouter",
+                    None,
+                    &reply(Some(&long), vec![]),
+                )?; // 3
                 insert_user(conn, S, "q2", None)?; // 4
                 let calling = reply(Some(&long), vec![call("c")]);
-                insert_assistant(conn, S, None, "openrouter", &calling)?; // 5
+                insert_assistant(conn, S, None, "openrouter", None, &calling)?; // 5
                 insert_tool_result(conn, S, &call("c"), &Outcome::ok("r".into()), None)?; // 6
                 // The newest 20,000 tokens end inside the reply that made the call: the kept
                 // part starts there, inside q2's turn, and the result stays with its call.
@@ -2237,7 +2346,7 @@ mod tests {
                     tools: vec![calculate],
                 };
                 let summary_call = reply(Some("Summary."), vec![]);
-                insert_compaction(conn, S, None, "openrouter", &summary_call, &new)?; // 7, 8
+                insert_compaction(conn, S, None, "openrouter", None, &summary_call, &new)?; // 7, 8
                 insert_user(conn, S, "q3", None)?; // 9
                 let estimate = context_estimate(conn, S, 0)?;
                 Ok((
@@ -2318,7 +2427,7 @@ mod tests {
                 insert_user(conn, S, "q", None)?; // 1
                 refresh_context(conn, S, chat_context(&["/w"]), None)?; // 2: system
                 let calling = claude("before", tool_use.clone(), vec![call("c")]);
-                insert_assistant(conn, S, None, "anthropic", &calling)?; // 3
+                insert_assistant(conn, S, None, "anthropic", None, &calling)?; // 3
                 insert_tool_result(conn, S, &call("c"), &Outcome::ok("r".into()), None)?; // 4
                 // Compacted in the middle of the turn, keeping the reply that made the call.
                 let new = NewCompaction {
@@ -2327,12 +2436,12 @@ mod tests {
                     tokens_before: 1,
                     tools: vec![spec("calculate")],
                 };
-                insert_compaction(conn, S, None, "anthropic", &reply(None, vec![]), &new)?; // 5, 6
+                insert_compaction(conn, S, None, "anthropic", None, &reply(None, vec![]), &new)?; // 5, 6
                 let answered = Completion {
                     text: Some("done".into()),
                     ..claude("after", answer, vec![])
                 };
-                insert_assistant(conn, S, None, "anthropic", &answered)?; // 7
+                insert_assistant(conn, S, None, "anthropic", None, &answered)?; // 7
                 history(conn, S)
             })
             .await
@@ -2374,17 +2483,17 @@ mod tests {
             .call(move |conn| {
                 insert_user(conn, S, "q1", None)?; // 1
                 refresh_context(conn, S, with_tools(&["/w"], &["calculate"]), None)?; // 2: system
-                insert_assistant(conn, S, None, "anthropic", &claude("one"))?; // 3
+                insert_assistant(conn, S, None, "anthropic", None, &claude("one"))?; // 3
                 insert_user(conn, S, "q2", None)?; // 4
                 // Turned off: the system entry still sends it.
                 refresh_context(conn, S, with_tools(&["/w"], &[]), None)?; // 5: context
-                insert_assistant(conn, S, None, "anthropic", &claude("two"))?; // 6
+                insert_assistant(conn, S, None, "anthropic", None, &claude("two"))?; // 6
                 let off = history(conn, S)?;
                 insert_user(conn, S, "q3", None)?; // 7
                 // On again, with one it didn't freeze: a fresh system entry freezes them all.
                 let both = with_tools(&["/w"], &["calculate", "get_budget"]);
                 refresh_context(conn, S, both, None)?; // 8: system
-                insert_assistant(conn, S, None, "anthropic", &claude("three"))?; // 9
+                insert_assistant(conn, S, None, "anthropic", None, &claude("three"))?; // 9
                 Ok((off, history(conn, S)?, entries(conn, S, None)?))
             })
             .await
@@ -2443,7 +2552,15 @@ mod tests {
                     tokens_before: 1,
                     tools: vec![spec("calculate")],
                 };
-                insert_compaction(conn, S, None, "openrouter", &reply(None, vec![]), &new)?; // 5, 6
+                insert_compaction(
+                    conn,
+                    S,
+                    None,
+                    "openrouter",
+                    None,
+                    &reply(None, vec![]),
+                    &new,
+                )?; // 5, 6
                 insert_user(conn, S, "q3", None)?; // 7
                 refresh_context(conn, S, chat_context(&["/w"]), None)?; // nothing changed
                 Ok((entries(conn, S, None)?, history(conn, S)?))

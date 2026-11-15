@@ -1,0 +1,383 @@
+//! The ledger (`GET /api/ledger`, `plans/foreman.md`): where the model calls of an account's
+//! chats went over the last 30 days, and which chats made them. Supply is each team that paid and
+//! where its calls went: a provider's API, a machine's model server, or the sentinel's reviews.
+//! Demand is each agent tree, by its foreman, and each plain chat. Both sum the same calls, so
+//! their totals match. A deleted chat's calls go with it, as from a team's spend (`orgs`).
+
+use axum::extract::State;
+use axum::routing::get;
+use axum::{Extension, Json, Router};
+use rusqlite::{Connection, Row};
+use serde::Serialize;
+use ts_rs::TS;
+
+use crate::auth::UserId;
+use crate::db::Db;
+use crate::http::ApiError;
+use crate::money::UsdNanos;
+use crate::providers;
+
+/// The days the ledger covers, in UTC: today and the 29 before it.
+const DAYS: u32 = 30;
+
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct Ledger {
+    /// The first day counted, `YYYY-MM-DD` in UTC; the last is today.
+    pub since: String,
+    /// Each team that paid and where its calls went, most cost first.
+    pub supply: Vec<SupplyRow>,
+    /// Each agent tree and plain chat that made calls, most cost first.
+    pub demand: Vec<DemandRow>,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct SupplyRow {
+    /// The team that paid, named as the web app names teams: "Personal", or its org's name and
+    /// its own. `null` once the team is deleted.
+    pub team: Option<String>,
+    pub source: SupplySource,
+    pub calls: u32,
+    /// Those that came with no cost, which `cost` leaves out.
+    pub unpriced_calls: u32,
+    pub cost: UsdNanos,
+    /// Prompt tokens, cached ones included, of the calls that reported them; `null` when none
+    /// did. The sentinel's reviews keep no token counts. A JavaScript number: a busy account can
+    /// pass a `u32` in 30 days, and nothing comes near 2^53.
+    #[ts(type = "number | null")]
+    pub prompt_tokens: Option<u64>,
+    #[ts(type = "number | null")]
+    pub completion_tokens: Option<u64>,
+}
+
+/// Where a supply row's calls went.
+#[derive(Debug, PartialEq, Serialize, TS)]
+#[ts(export)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SupplySource {
+    /// A provider's API, by its id (`providers`) and label.
+    Provider { id: String, label: String },
+    /// A machine's model server (provider `machine`).
+    Machine { id: i64, name: String },
+    /// The model server of a machine since removed.
+    RemovedMachine,
+    /// The sentinel's reviews of tool calls.
+    Reviews,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct DemandRow {
+    /// The foreman, standing for its whole tree, or the plain chat.
+    pub session_id: i64,
+    pub title: String,
+    /// An agent tree: the foreman's calls and those of every agent below it.
+    pub tree: bool,
+    pub calls: u32,
+    /// Those that came with no cost, which `cost` leaves out.
+    pub unpriced_calls: u32,
+    pub cost: UsdNanos,
+}
+
+pub fn routes() -> Router<Db> {
+    Router::new().route("/ledger", get(show))
+}
+
+/// The signed-in account's ledger.
+async fn show(
+    State(db): State<Db>,
+    Extension(user): Extension<UserId>,
+) -> Result<Json<Ledger>, ApiError> {
+    Ok(Json(db.call(move |conn| ledger(conn, user)).await?))
+}
+
+/// Every model call made in account ?1's chats since day ?2, as table `calls`: one row per
+/// assistant or compaction entry, and one per review that made any (each its own count of
+/// them), with the chat's tree root (`root`), the team that paid, and where the call went
+/// (`provider` and `machine_id`; both null for a review).
+///
+/// It reads every entry of the account's chats through `chat_entries_by_session`: there is no
+/// index by time. Fine to about a million entries an account; past that, index `created_at`.
+const CALLS: &str = "WITH RECURSIVE
+    mine(id, root) AS (
+        SELECT id, id FROM chat_sessions WHERE user_id = ?1 AND parent_id IS NULL
+        UNION ALL
+        SELECT s.id, mine.root FROM chat_sessions s JOIN mine ON s.parent_id = mine.id
+    ),
+    calls(root, team_id, review, provider, machine_id, calls, unpriced, cost, prompt,
+          completion) AS (
+        SELECT mine.root, e.team_id, 0, e.provider, e.model_machine_id, 1, e.cost_nanos IS NULL,
+               e.cost_nanos, e.prompt_tokens, e.completion_tokens
+        FROM mine JOIN chat_entries e ON e.session_id = mine.id
+        WHERE e.kind IN ('assistant', 'compaction') AND e.created_at >= ?2
+        UNION ALL
+        SELECT mine.root, r.team_id, 1, NULL, NULL, r.model_calls, r.unpriced_calls, r.cost_nanos,
+               NULL, NULL
+        FROM mine JOIN tool_reviews r ON r.session_id = mine.id
+        WHERE r.model_calls > 0 AND r.created_at >= ?2
+    )";
+
+/// `user`'s ledger as of now.
+pub fn ledger(conn: &Connection, user: UserId) -> rusqlite::Result<Ledger> {
+    let since: String = conn.query_row(
+        &format!("SELECT date('now', '-{} days')", DAYS - 1),
+        [],
+        |row| row.get(0),
+    )?;
+    let supply = conn
+        .prepare(&format!(
+            "{CALLS}
+             SELECT o.personal_of IS NOT NULL, o.name, t.name, c.review, c.provider,
+                    c.machine_id, m.name, SUM(c.calls), SUM(c.unpriced),
+                    COALESCE(SUM(c.cost), 0), SUM(c.prompt), SUM(c.completion)
+             FROM calls c
+             LEFT JOIN teams t ON t.id = c.team_id
+             LEFT JOIN orgs o ON o.id = t.org_id
+             LEFT JOIN machines m ON m.id = c.machine_id
+             GROUP BY c.team_id, c.review, c.provider, c.machine_id
+             ORDER BY 10 DESC, 8 DESC, c.team_id, c.review, c.provider, c.machine_id"
+        ))?
+        .query_map(rusqlite::params![user.0, since], supply_row)?
+        .collect::<Result<_, _>>()?;
+    let demand = conn
+        .prepare(&format!(
+            "{CALLS}
+             SELECT s.id, s.title, s.role IS NOT NULL, SUM(c.calls), SUM(c.unpriced),
+                    COALESCE(SUM(c.cost), 0)
+             FROM calls c JOIN chat_sessions s ON s.id = c.root
+             GROUP BY c.root
+             ORDER BY 6 DESC, 4 DESC, s.id DESC"
+        ))?
+        .query_map(rusqlite::params![user.0, since], |row| {
+            Ok(DemandRow {
+                session_id: row.get(0)?,
+                title: row.get(1)?,
+                tree: row.get(2)?,
+                calls: count(row.get(3)?),
+                unpriced_calls: count(row.get(4)?),
+                cost: usd(row.get(5)?)?,
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(Ledger {
+        since,
+        supply,
+        demand,
+    })
+}
+
+fn supply_row(row: &Row) -> rusqlite::Result<SupplyRow> {
+    let personal: bool = row.get(0)?;
+    let org: Option<String> = row.get(1)?;
+    let team: Option<String> = row.get(2)?;
+    let source = if row.get(3)? {
+        SupplySource::Reviews
+    } else {
+        // Every assistant and compaction entry names its provider.
+        let provider: String = row.get(4)?;
+        match (provider.as_str(), row.get(5)?, row.get(6)?) {
+            ("machine", Some(id), Some(name)) => SupplySource::Machine { id, name },
+            ("machine", _, _) => SupplySource::RemovedMachine,
+            (id, _, _) => SupplySource::Provider {
+                // A provider a later build dropped keeps its id as its label.
+                label: providers::find(id).map_or(id, |def| def.label).to_owned(),
+                id: provider,
+            },
+        }
+    };
+    Ok(SupplyRow {
+        team: team.map(|team| match org {
+            Some(org) if !personal => format!("{org} · {team}"),
+            _ => team,
+        }),
+        source,
+        calls: count(row.get(7)?),
+        unpriced_calls: count(row.get(8)?),
+        cost: usd(row.get(9)?)?,
+        prompt_tokens: tokens(row.get(10)?)?,
+        completion_tokens: tokens(row.get(11)?)?,
+    })
+}
+
+/// A sum of token counts, which are never negative (`chat_entries`' CHECK).
+fn tokens(sum: Option<i64>) -> rusqlite::Result<Option<u64>> {
+    sum.map(|n| {
+        u64::try_from(n).map_err(|err| {
+            rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Integer, err.into())
+        })
+    })
+    .transpose()
+}
+
+/// Call counts past u32 are far beyond any real account; they stop at the maximum.
+fn count(n: i64) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+fn usd(nanos: i64) -> rusqlite::Result<UsdNanos> {
+    UsdNanos::from_nanos(nanos).map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Integer, err.into())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode, header};
+    use http_body_util::BodyExt;
+    use serde_json::{Value, json};
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::sessions::tests::insert_user;
+    use crate::teams;
+
+    async fn get_ledger(db: &Db, user: UserId) -> Value {
+        let app = routes().layer(Extension(user)).with_state(db.clone());
+        let res = app
+            .oneshot(
+                Request::get("/ledger")
+                    .header(header::HOST, "127.0.0.1:7777")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    /// Ada's foreman and its worker, her plain chat paid by an org's team, her chat whose one
+    /// review made no model call, and Bob's chat. Each kind of call: a provider's, a compaction,
+    /// a machine's, a removed machine's, reviews, one unpriced, and one the day before the
+    /// ledger begins.
+    #[tokio::test]
+    async fn supply_and_demand_sum_the_same_calls_of_the_accounts_chats_in_30_days() {
+        let db = Db::open_in_memory().unwrap();
+        let (ada, bob, since) = db
+            .call(|conn| {
+                let ada = insert_user(conn, "ada@example.com");
+                let bob = insert_user(conn, "bob@example.com");
+                let mine = teams::personal(conn, ada)?.unwrap().id;
+                let bobs = teams::personal(conn, bob)?.unwrap().id;
+                conn.execute_batch(&format!(
+                    "INSERT INTO orgs (id, name) VALUES (50, 'Acme');
+                     INSERT INTO teams (id, org_id, name) VALUES (51, 50, 'Ops');
+                     INSERT INTO machines (id, user_id, name, os, token_hash)
+                         VALUES (7, {ada}, 'gufo', 'linux', 'h');
+                     INSERT INTO chat_sessions (id, user_id, team_id, title, model, role,
+                                                budget_nanos, parent_id)
+                         VALUES (1, {ada}, {mine}, 'Boss', 'm', 'foreman', 10, NULL),
+                                (2, {ada}, {mine}, 'Fixer', 'm', 'worker', 5, 1),
+                                (3, {ada}, {mine}, 'Notes', 'm', NULL, NULL, NULL),
+                                (4, {bob}, {bobs}, 'Bob''s', 'm', NULL, NULL, NULL),
+                                (5, {ada}, {mine}, 'Quiet', 'm', NULL, NULL, NULL);
+                     INSERT INTO chat_entries (id, session_id, kind, text, model, tool_calls,
+                                               provider, model_machine_id, team_id, cost_nanos,
+                                               prompt_tokens, completion_tokens, created_at)
+                         VALUES
+                         (1, 1, 'user', 'go', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+                          strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                         (2, 1, 'assistant', NULL, 'm', '[]', 'anthropic', NULL, {mine}, 100,
+                          10, 1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                         (3, 2, 'assistant', NULL, 'm', '[]', 'anthropic', NULL, {mine}, 200,
+                          20, 2, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                         (4, 2, 'assistant', NULL, 'm', '[]', 'machine', 7, {mine}, 0, 30, 3,
+                          strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                         (5, 3, 'assistant', NULL, 'm', '[]', 'openrouter', NULL, 51, NULL, 40,
+                          4, date('now', '-29 days') || 'T00:00:00.000Z'),
+                         (6, 3, 'assistant', NULL, 'm', '[]', 'openrouter', NULL, 51, 400, 50, 5,
+                          date('now', '-30 days') || 'T23:59:59.999Z'),
+                         (7, 3, 'assistant', NULL, 'm', '[]', 'machine', NULL, 51, 0, 1, 1,
+                          strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                         (8, 4, 'assistant', NULL, 'm', '[]', 'anthropic', NULL, {bobs}, 1000,
+                          60, 6, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+                     INSERT INTO chat_entries (session_id, kind, text, model, provider, team_id,
+                                               cost_nanos, prompt_tokens, completion_tokens,
+                                               first_kept_id, tokens_before)
+                         VALUES (1, 'compaction', 'summary', 'm', 'anthropic', {mine}, 10, 5, 1,
+                                 2, 99);
+                     INSERT INTO tool_reviews (session_id, call_id, tool_name, arguments,
+                                               team_id, stage, verdict, reason, cost_nanos,
+                                               model_calls, unpriced_calls, ms)
+                         VALUES (2, 'a', 'shell', '{{}}', {mine}, 'review', 'allow', 'ok', 50,
+                                 2, 0, 1),
+                                (5, 'b', 'shell', '{{}}', NULL, 'rule', 'allow', 'ok', 0, 0, 0,
+                                 1),
+                                (3, 'c', 'shell', '{{}}', 51, 'screen', 'allow', 'ok', 0, 1, 1,
+                                 1);
+                     INSERT INTO tool_reviews (session_id, call_id, tool_name, arguments,
+                                               team_id, stage, verdict, reason, cost_nanos,
+                                               model_calls, unpriced_calls, ms, created_at)
+                         VALUES (3, 'd', 'shell', '{{}}', 51, 'screen', 'allow', 'ok', 9, 1, 0,
+                                 1, date('now', '-30 days') || 'T23:59:59.999Z');",
+                    ada = ada.0,
+                    bob = bob.0,
+                ))?;
+                let since: String =
+                    conn.query_row("SELECT date('now', '-29 days')", [], |row| row.get(0))?;
+                Ok((ada, bob, since))
+            })
+            .await
+            .unwrap();
+
+        let ledger = get_ledger(&db, ada).await;
+
+        let provider =
+            |id: &str, label: &str| json!({ "kind": "provider", "id": id, "label": label });
+        let supply = |team: &str, source: Value, calls, unpriced, cost, tokens: Value| {
+            json!({ "team": team, "source": source, "calls": calls, "unpriced_calls": unpriced,
+                    "cost": cost, "prompt_tokens": tokens[0], "completion_tokens": tokens[1] })
+        };
+        assert_eq!(
+            ledger,
+            json!({
+                "since": since,
+                "supply": [
+                    supply("Personal", provider("anthropic", "Anthropic"), 3, 0, 310, json!([35, 4])),
+                    supply("Personal", json!({ "kind": "reviews" }), 2, 0, 50, json!([null, null])),
+                    supply("Personal", json!({ "kind": "machine", "id": 7, "name": "gufo" }), 1, 0,
+                           0, json!([30, 3])),
+                    supply("Acme · Ops", json!({ "kind": "removed_machine" }), 1, 0, 0,
+                           json!([1, 1])),
+                    supply("Acme · Ops", provider("openrouter", "OpenRouter"), 1, 1, 0,
+                           json!([40, 4])),
+                    supply("Acme · Ops", json!({ "kind": "reviews" }), 1, 1, 0, json!([null, null])),
+                ],
+                "demand": [
+                    { "session_id": 1, "title": "Boss", "tree": true, "calls": 6,
+                      "unpriced_calls": 0, "cost": 360 },
+                    { "session_id": 3, "title": "Notes", "tree": false, "calls": 3,
+                      "unpriced_calls": 2, "cost": 0 },
+                ],
+            })
+        );
+        let sum = |rows: &Value, field: &str| -> i64 {
+            rows.as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row[field].as_i64().unwrap())
+                .sum()
+        };
+        for field in ["calls", "unpriced_calls", "cost"] {
+            assert_eq!(
+                sum(&ledger["supply"], field),
+                sum(&ledger["demand"], field),
+                "{field}"
+            );
+        }
+
+        // Bob's has his call alone.
+        let theirs = get_ledger(&db, bob).await;
+        assert_eq!(
+            (
+                &theirs["supply"][0]["cost"],
+                theirs["supply"].as_array().unwrap().len()
+            ),
+            (&json!(1000), 1)
+        );
+        assert_eq!(theirs["demand"][0]["title"], "Bob's");
+    }
+}

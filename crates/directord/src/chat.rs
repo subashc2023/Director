@@ -3091,11 +3091,18 @@ async fn drive_turn(
         stats.count(reply.cost);
         let stored = reply.clone();
         let (team, provider) = (route.team.id, route.provider.id);
+        let machine = route.machine.as_ref().map(|machine| machine.id);
         let entry = db
             .call(move |conn| {
                 let tx = conn.transaction()?;
-                let entry =
-                    chat_store::insert_assistant(&tx, session, Some(team), provider, &stored)?;
+                let entry = chat_store::insert_assistant(
+                    &tx,
+                    session,
+                    Some(team),
+                    provider,
+                    machine,
+                    &stored,
+                )?;
                 budget::release(&tx, session)?;
                 tx.commit()?;
                 Ok(entry)
@@ -3449,6 +3456,7 @@ impl Turn<'_> {
         };
         let cost = reply.cost;
         let (team, provider) = (route.team.id, route.provider.id);
+        let machine = route.machine.as_ref().map(|machine| machine.id);
         let id = self
             .db
             .call(move |conn| {
@@ -3458,6 +3466,7 @@ impl Turn<'_> {
                     session,
                     Some(team),
                     provider,
+                    machine,
                     &reply,
                     &new,
                 )?;
@@ -5465,7 +5474,7 @@ mod tests {
         let h = harness(vec![text_reply("recovered")]).await;
         h.db.call(|conn| {
             chat_store::insert_user(conn, SESSION, "old", None)?;
-            chat_store::insert_assistant(conn, SESSION, None, "openrouter", &dangling_call())
+            chat_store::insert_assistant(conn, SESSION, None, "openrouter", None, &dangling_call())
         })
         .await
         .unwrap();
@@ -5499,7 +5508,7 @@ mod tests {
         let other = h.new_session("vendor/model").await;
         h.db.call(|conn| {
             chat_store::insert_user(conn, SESSION, "alpha, interrupted", None)?;
-            chat_store::insert_assistant(conn, SESSION, None, "openrouter", &dangling_call())
+            chat_store::insert_assistant(conn, SESSION, None, "openrouter", None, &dangling_call())
         })
         .await
         .unwrap();
@@ -9921,6 +9930,18 @@ mod tests {
             (text.as_deref(), cost.map(UsdNanos::nanos)),
             (Some("Hello"), Some(0))
         );
+        let served_by = |db: &Db| {
+            db.call_now(|conn| {
+                conn.query_row(
+                    "SELECT model_machine_id FROM chat_entries WHERE kind = 'assistant'
+                     ORDER BY id LIMIT 1",
+                    [],
+                    |row| row.get::<_, Option<i64>>(0),
+                )
+            })
+            .unwrap()
+        };
+        assert_eq!(served_by(&h.db), Some(gufo));
         {
             let seen = model.seen();
             assert_eq!(seen[0].path, "/chat/completions");
@@ -10003,6 +10024,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(removed.status(), StatusCode::NO_CONTENT);
+        // Its replies stay, naming no machine.
+        assert_eq!(served_by(&h.db), None);
         let (status, body) = call(&app(&h), Method::GET, &uri, None).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(
