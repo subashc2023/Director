@@ -582,7 +582,13 @@ Each step leaves `cargo test --workspace`, fmt, clippy and `pnpm check` green, a
      you stopped as the server died wakes its parent at the next start, and an agent woken
      before its machines reconnect finds them offline. 652 tests (588 in directord); each of 2
      mutants fails the restart test.
-7. **The session list stream.**
+7. **The session list stream.** *Built:* `GET /api/sessions/events` sends `sessions` (the whole
+   list) at once and when it changes. It reads the list when a turn starts or ends, a claim
+   drops, Stop pauses a tree, or a wake pauses a chat (`Chat::list_changed`, a `watch`), and
+   every 5 s for the rest: the plan didn't say how it learns of changes, and a signal for every
+   write to `chat_sessions` would reach into each route that makes one. 653 tests (589 in
+   directord); each of 3 mutants (no signal at a turn's start, or its end, and the same list
+   sent again) fails the test.
 8. **The web app.**
 9. **The ledger,** with migration 32, the Usage tab, and OpenRouter's pages moved.
 10. **The end-to-end checks,** with their numbers recorded here, and the paid check if you approve

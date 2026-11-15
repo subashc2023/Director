@@ -1147,6 +1147,7 @@ mod tests {
         for (method, uri) in [
             (Method::GET, "/api/sessions"),
             (Method::POST, "/api/sessions"),
+            (Method::GET, "/api/sessions/events"),
             (Method::GET, "/api/me"),
             (Method::GET, "/api/me/logins"),
             (Method::GET, "/api/openrouter/balance"),

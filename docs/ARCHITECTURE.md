@@ -221,7 +221,11 @@ features:
     results, notices, the queue). It ends after the turn, and a reconnect resumes from
     `Last-Event-ID`, the newest entry sent (`plans/host-load-and-tenancy.md`). *Replaced:* an
     entries poll every second plus a `/live` long poll, about 21 requests a second per open
-    chat while a model streamed.
+    chat while a model streamed. `GET /api/sessions/events` streams the session list the same
+    way, for agents that start and stop with nobody on their page: a `sessions` event (the
+    whole list, as `GET /api/sessions`) at once, and again only when it changes. It reads the
+    list as soon as any turn starts or ends, or a chat pauses without one, and every 5 s for
+    the rest (chats made or renamed elsewhere).
   - **Versions and branches.** A session's entries form a tree (`parent_id`). Editing or retrying
     a user message stores a new version of it (`version_of`), which follows the same entry, and
     the turn continues from there. The session's `head_id` is the newest entry of the branch on

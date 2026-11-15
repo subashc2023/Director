@@ -167,6 +167,9 @@ const EVENTS_CHECK: Duration = Duration::from_secs(1);
 const EVENTS_ENDED_WAIT: Duration = Duration::from_millis(5);
 /// How often an idle events stream sends a comment, so proxies keep its connection open.
 const EVENTS_KEEPALIVE: Duration = Duration::from_secs(15);
+/// How often a session list stream reads the list when nothing told it to: for chats made,
+/// changed or deleted elsewhere. One query per open tab; `Chat::list_changed` covers turns.
+const SESSIONS_CHECK: Duration = Duration::from_secs(5);
 
 /// Numbers each model call, so an update for one call is never taken as more of another's, in
 /// this session or the next turn.
@@ -404,6 +407,9 @@ pub struct Chat {
     inference: Arc<Inference>,
     env: ToolEnv,
     turns: Mutex<Turns>,
+    /// Sent when a turn starts or ends and when chats pause without one (`list_changed`): the
+    /// session list streams read the list again (`SessionsFollow`).
+    list_changed: watch::Sender<()>,
 }
 
 /// What the tools and the turn loop need besides the database and the model.
@@ -762,6 +768,7 @@ impl Chat {
             },
             inference,
             turns: Mutex::new(Turns::default()),
+            list_changed: watch::channel(()).0,
         }
     }
 
@@ -973,6 +980,11 @@ impl Chat {
     fn lock(&self) -> std::sync::MutexGuard<'_, Turns> {
         // Nothing runs while holding the lock that could panic.
         self.turns.lock().expect("chat turn lock poisoned")
+    }
+
+    /// Tells the session list streams that a session's `running` or `paused` may have changed.
+    fn list_changed(&self) {
+        self.list_changed.send_replace(());
     }
 
     /// `user`'s session `id`, or `NotFound`.
@@ -1798,6 +1810,7 @@ impl Chat {
         for session in tree {
             self.stop_turn(session);
         }
+        self.list_changed();
         Ok(())
     }
 
@@ -1923,6 +1936,8 @@ impl Chat {
         };
         turns.sessions.insert(id, running);
         reservation.held = None;
+        drop(turns);
+        self.list_changed();
     }
 
     /// Starts a turn in session `id` on what agents queued for it (`chat_store::queue_from`), in
@@ -1976,8 +1991,9 @@ impl Chat {
                 Ok(true)
             })
             .await?;
-        if started {
-            self.launch(reservation, id, Start::Woken);
+        match started {
+            true => self.launch(reservation, id, Start::Woken),
+            false => self.list_changed(),
         }
         Ok(())
     }
@@ -2557,6 +2573,47 @@ struct Follow {
     done: bool,
 }
 
+/// The session list stream (`GET /api/sessions/events`): `user`'s sessions, as `GET
+/// /api/sessions` lists them, sent at once and then each time they change. It reads the list when
+/// a turn starts or ends anywhere (`Chat::list_changed`) and every `SESSIONS_CHECK`, and sends
+/// nothing while it reads the same.
+struct SessionsFollow {
+    chat: Arc<Chat>,
+    user: UserId,
+    changed: watch::Receiver<()>,
+    /// The list last sent, as sent.
+    sent: Option<String>,
+}
+
+impl SessionsFollow {
+    /// The next `sessions` event; `None` when the list can't be read (a client reconnects).
+    async fn next(&mut self) -> Option<Event> {
+        loop {
+            if self.sent.is_some() {
+                tokio::select! {
+                    // The sender lives as long as the chat this stream holds.
+                    _ = self.changed.changed() => {}
+                    () = tokio::time::sleep(SESSIONS_CHECK) => {}
+                }
+            }
+            // Marked seen before the read, so a change during it brings another.
+            self.changed.borrow_and_update();
+            let sessions = match self.chat.sessions(self.user).await {
+                Ok(sessions) => sessions,
+                Err(err) => {
+                    tracing::warn!(error = %err, "a session list stream ended");
+                    return None;
+                }
+            };
+            let list = serde_json::to_string(&sessions).expect("sessions serialize");
+            if self.sent.as_ref() != Some(&list) {
+                self.sent = Some(list.clone());
+                return Some(Event::default().event("sessions").data(list));
+            }
+        }
+    }
+}
+
 /// What woke an events stream.
 enum Woke {
     /// The call in flight changed.
@@ -2687,6 +2744,7 @@ impl Drop for Reservation {
             return;
         };
         let released = self.chat.lock().sessions.remove(&id);
+        self.chat.list_changed();
         if let Some(TurnState::Starting { again: true }) = released {
             let chat = Arc::clone(&self.chat);
             tokio::spawn(async move {
@@ -2785,6 +2843,7 @@ async fn run_turn(
         Some(TurnState::Running { again, .. }) => Some(again),
         _ => None,
     };
+    chat.list_changed();
     if let Some(again) = again {
         let woken = hirer.into_iter().chain(again.then_some(session));
         for id in woken {
@@ -3898,6 +3957,7 @@ async fn notice(db: &Db, session: i64, text: impl Into<String>) -> rusqlite::Res
 pub fn routes() -> Router<Arc<Chat>> {
     Router::new()
         .route("/sessions", get(list).post(create))
+        .route("/sessions/events", get(sessions_events))
         .route("/sessions/defaults", get(defaults))
         .route("/sessions/{id}", get(show).patch(update))
         .route("/sessions/{id}/messages", post(send))
@@ -3958,6 +4018,27 @@ async fn list(
     Extension(user): Extension<UserId>,
 ) -> Result<Json<Vec<Session>>, ApiError> {
     Ok(Json(chat.sessions(user).await?))
+}
+
+/// Server-sent events: `sessions`, the whole list as `GET /api/sessions` gives it, at once and
+/// then whenever it changes (`SessionsFollow`).
+async fn sessions_events(
+    State(chat): State<Arc<Chat>>,
+    Extension(user): Extension<UserId>,
+) -> Response {
+    let follow = SessionsFollow {
+        changed: chat.list_changed.subscribe(),
+        chat,
+        user,
+        sent: None,
+    };
+    let events = stream::unfold(follow, |mut follow| async move {
+        let event = follow.next().await?;
+        Some((Ok::<_, Infallible>(event), follow))
+    });
+    Sse::new(events)
+        .keep_alive(KeepAlive::new().interval(EVENTS_KEEPALIVE))
+        .into_response()
 }
 
 /// 202 with the new session and its stored first message; the first turn runs on. Takes JSON
@@ -5993,7 +6074,12 @@ mod tests {
     impl EventStream {
         /// `GET /sessions/{SESSION}/events{query}` with `headers`; panics unless it's a 200 stream.
         async fn open(app: &Router, query: &str, headers: &[(&str, &str)]) -> Self {
-            let mut request = Request::builder().uri(format!("/sessions/{SESSION}/events{query}"));
+            Self::open_at(app, &format!("/sessions/{SESSION}/events{query}"), headers).await
+        }
+
+        /// `GET {uri}` with `headers`; panics unless it's a 200 stream.
+        async fn open_at(app: &Router, uri: &str, headers: &[(&str, &str)]) -> Self {
+            let mut request = Request::builder().uri(uri);
             for (name, value) in headers {
                 request = request.header(*name, *value);
             }
@@ -6238,6 +6324,47 @@ mod tests {
         assert!(reply_sent, "{before:#?}");
         g.gates[1].notify_one();
         stream.rest().await;
+    }
+
+    /// The session list stream sends your list at once, and again as soon as a turn starts or
+    /// ends in it; another account's stream sends nothing for yours.
+    #[tokio::test]
+    async fn the_session_list_stream_sends_the_list_when_a_turn_starts_or_ends() {
+        let g = gated(vec![text_reply("Done.")]);
+        let h = harness(g.replies).await;
+        let bob =
+            h.db.call(|conn| Ok(insert_user(conn, "bob@example.com")))
+                .await
+                .unwrap();
+        let mut ours = EventStream::open_at(&app(&h), "/sessions/events", &[]).await;
+        let mut theirs = EventStream::open_at(&app_as(&h, bob), "/sessions/events", &[]).await;
+        // Well before `SESSIONS_CHECK`'s read: only a change of turns brings it this soon.
+        async fn soon(stream: &mut EventStream) -> Vec<(i64, bool)> {
+            let next = tokio::time::timeout(Duration::from_secs(2), stream.next());
+            let event = next.await.expect("within 2 s").unwrap();
+            assert_eq!(event.kind, "sessions");
+            event
+                .data
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| (s["id"].as_i64().unwrap(), s["running"].as_bool().unwrap()))
+                .collect()
+        }
+        assert_eq!(soon(&mut ours).await, [(SESSION, false)]);
+        assert_eq!(soon(&mut theirs).await, []);
+
+        h.chat
+            .send(h.user, SESSION, "go".into(), None)
+            .await
+            .unwrap();
+        g.arrived.wait(0).await;
+        assert_eq!(soon(&mut ours).await, [(SESSION, true)]);
+        g.gates[0].notify_one();
+        h.chat.wait_idle().await;
+        assert_eq!(soon(&mut ours).await, [(SESSION, false)]);
+        let more = tokio::time::timeout(Duration::from_millis(200), theirs.next()).await;
+        assert!(more.is_err(), "{more:?}");
     }
 
     #[tokio::test]
