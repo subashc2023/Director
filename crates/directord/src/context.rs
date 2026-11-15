@@ -1,9 +1,151 @@
 //! What a chat's model is told about where it works: the system prompt and the changes to it,
 //! kept as transcript entries (`chat_store::ChatEntry::System` and `Context`) so the prompt never
 //! changes under the cache and the user sees what the model saw (`plans/harness-core.md`).
+//!
+//! A system prompt is `BASE_PROMPT` and the chat's own context: its environment, its folders'
+//! instruction files and its skills (`system_text`). A change appends what changed
+//! (`change_text`), which the model gets with the user message it follows; the prompt itself
+//! stays as it was until a compaction writes a fresh one.
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
+
+/// The start of every system prompt. It names no tool: the tools offered are in the request's
+/// own `tools`, and a chat may have none of the file tools.
+pub const BASE_PROMPT: &str = "\
+You are the Director, an agent that works for the user on their computers. You act only through \
+your tools: you read, write and edit files and run shell commands in the folders this chat holds.
+
+Rules:
+- Look before you change: read the files involved and the code around a change.
+- Change existing files with small, exact edits; write a whole file only when it is new or \
+rewritten in full.
+- Never say you did something unless a tool result in this conversation shows it. If a tool \
+returns an error, say so.
+- When a wrong guess would be costly or hard to undo, ask first; otherwise act.
+- Keep replies short and plain, and show file paths in full.";
+
+/// What "Computer" says for a chat whose tools run on the server itself.
+pub const THIS_COMPUTER: &str = "the Director's own server";
+
+/// A chat's context as it is now: its snapshot, and the text of each of its instruction files
+/// (`snapshot.instructions`, in the same order). Stored whole as a system or context entry's
+/// `context_json`, so a compaction writes a fresh system prompt without reading the disk; the API
+/// reads only the snapshot from it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatContext {
+    #[serde(flatten)]
+    pub snapshot: ContextSnapshot,
+    pub texts: Vec<String>,
+}
+
+/// The whole system prompt for `context`.
+pub fn system_text(context: &ChatContext) -> String {
+    let snapshot = &context.snapshot;
+    let mut lines = vec![computer_line(snapshot), folders_line(snapshot)];
+    if !snapshot.tools {
+        lines.push(tools_line(false));
+    }
+    lines.push(date_line(snapshot));
+    let mut text = format!("{BASE_PROMPT}\n\nEnvironment:\n{}", lines.join("\n"));
+    if !context.texts.is_empty() {
+        text.push_str("\n\nProject instructions, from the chat's folders. Follow them:");
+        for (file, body) in snapshot.instructions.iter().zip(&context.texts) {
+            text.push('\n');
+            text.push_str(&instructions_block(&file.path, body));
+        }
+    }
+    if !snapshot.skills.is_empty() {
+        text.push_str("\n\n");
+        text.push_str(&skills_block(&snapshot.skills));
+    }
+    text
+}
+
+/// What changed from `before` to `now`, as the model is told it; `None` when nothing it is told
+/// did (the problems are only shown to the user).
+pub fn change_text(before: &ContextSnapshot, now: &ChatContext) -> Option<String> {
+    let after = &now.snapshot;
+    let mut parts = Vec::new();
+    if (&before.computer, &before.os) != (&after.computer, &after.os) {
+        parts.push(computer_line(after));
+    }
+    if before.folders != after.folders {
+        parts.push(folders_line(after));
+    }
+    if before.tools != after.tools {
+        parts.push(tools_line(after.tools));
+    }
+    if before.date != after.date {
+        parts.push(date_line(after));
+    }
+    for (file, body) in after.instructions.iter().zip(&now.texts) {
+        let unchanged = before
+            .instructions
+            .iter()
+            .any(|old| old.path == file.path && old.sha256 == file.sha256);
+        if !unchanged {
+            parts.push(instructions_block(&file.path, body));
+        }
+    }
+    for old in &before.instructions {
+        if !after.instructions.iter().any(|file| file.path == old.path) {
+            parts.push(format!("- Instructions removed: {}", old.path));
+        }
+    }
+    if before.skills != after.skills {
+        parts.push(if after.skills.is_empty() {
+            "- Skills: none now".to_owned()
+        } else {
+            skills_block(&after.skills)
+        });
+    }
+    (!parts.is_empty()).then(|| format!("The chat's context changed:\n{}", parts.join("\n")))
+}
+
+fn computer_line(snapshot: &ContextSnapshot) -> String {
+    format!("- Computer: {} ({})", snapshot.computer, snapshot.os)
+}
+
+fn folders_line(snapshot: &ContextSnapshot) -> String {
+    match snapshot.folders.split_first() {
+        None => "- Folders: none; without a folder you can't work on files".to_owned(),
+        Some((first, rest)) => {
+            let mut folders = vec![format!("{first} (shell commands start here)")];
+            folders.extend(rest.iter().cloned());
+            format!("- Folders: {}", folders.join(", "))
+        }
+    }
+}
+
+fn tools_line(tools: bool) -> String {
+    if tools {
+        "- Tools: offered again; the request lists them".to_owned()
+    } else {
+        "- Tools: none in this chat; you can only talk".to_owned()
+    }
+}
+
+fn date_line(snapshot: &ContextSnapshot) -> String {
+    format!("- Date: {}", snapshot.date)
+}
+
+fn instructions_block(path: &str, body: &str) -> String {
+    format!("<instructions path=\"{path}\">\n{body}\n</instructions>")
+}
+
+fn skills_block(skills: &[Skill]) -> String {
+    let mut text = "Skills give instructions for one kind of task. When a task matches a skill's \
+                    description, read its file with read_file before you start."
+        .to_owned();
+    for skill in skills {
+        text.push_str(&format!(
+            "\n<skill name=\"{}\" path=\"{}\">{}</skill>",
+            skill.name, skill.path, skill.description
+        ));
+    }
+    text
+}
 
 /// What a `system` or `context` entry describes: the chat's computer, folders, date, instruction
 /// files and skills as they were when it was written. Stored as JSON on the entry
@@ -50,4 +192,124 @@ pub struct Skill {
     pub description: String,
     /// The skill's `SKILL.md`.
     pub path: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use sha2::{Digest, Sha256};
+
+    use super::*;
+
+    impl ChatContext {
+        /// Adds an instruction file whose text, as sent, is `text`.
+        fn add_instructions(&mut self, path: String, text: String, cut: bool) {
+            self.snapshot.instructions.push(InstructionFile {
+                path,
+                chars: u32::try_from(text.chars().count()).unwrap_or(u32::MAX),
+                sha256: format!("{:x}", Sha256::digest(text.as_bytes())),
+                cut,
+            });
+            self.texts.push(text);
+        }
+    }
+
+    fn context(folders: &[&str], tools: bool) -> ChatContext {
+        ChatContext {
+            snapshot: ContextSnapshot {
+                computer: "TOWER".into(),
+                os: "windows".into(),
+                folders: folders.iter().map(|f| (*f).to_owned()).collect(),
+                tools,
+                date: "2026-11-14".into(),
+                ..ContextSnapshot::default()
+            },
+            texts: Vec::new(),
+        }
+    }
+
+    fn skill(name: &str) -> Skill {
+        Skill {
+            name: name.into(),
+            description: format!("How to {name}."),
+            path: format!("C:\\w\\.agents\\skills\\{name}\\SKILL.md"),
+        }
+    }
+
+    #[test]
+    fn the_system_prompt_is_the_base_then_the_environment_files_and_skills() {
+        let mut both = context(&["C:\\w", "D:\\notes"], true);
+        both.add_instructions("C:\\w\\AGENTS.md".into(), "Use tabs.".into(), false);
+        both.snapshot.skills.push(skill("release"));
+        assert_eq!(
+            system_text(&both),
+            format!(
+                "{BASE_PROMPT}\n\nEnvironment:\n\
+                 - Computer: TOWER (windows)\n\
+                 - Folders: C:\\w (shell commands start here), D:\\notes\n\
+                 - Date: 2026-11-14\n\n\
+                 Project instructions, from the chat's folders. Follow them:\n\
+                 <instructions path=\"C:\\w\\AGENTS.md\">\nUse tabs.\n</instructions>\n\n\
+                 Skills give instructions for one kind of task. When a task matches a skill's \
+                 description, read its file with read_file before you start.\n\
+                 <skill name=\"release\" path=\"C:\\w\\.agents\\skills\\release\\SKILL.md\">How \
+                 to release.</skill>"
+            )
+        );
+        // No folder, no tool, no file: the environment says so and nothing else follows.
+        let bare = system_text(&context(&[], false));
+        assert!(bare.ends_with(
+            "Environment:\n\
+             - Computer: TOWER (windows)\n\
+             - Folders: none; without a folder you can't work on files\n\
+             - Tools: none in this chat; you can only talk\n\
+             - Date: 2026-11-14"
+        ));
+    }
+
+    #[test]
+    fn a_change_names_only_what_changed() {
+        let before = context(&["C:\\w"], true);
+        assert_eq!(change_text(&before.snapshot, &before), None);
+        // Problems are only shown to the user.
+        let mut noisy = before.clone();
+        noisy
+            .snapshot
+            .problems
+            .push("C:\\w\\AGENTS.md: unreadable".into());
+        assert_eq!(change_text(&before.snapshot, &noisy), None);
+
+        let mut later = context(&["C:\\w", "D:\\notes"], false);
+        later.snapshot.date = "2026-11-15".into();
+        assert_eq!(
+            change_text(&before.snapshot, &later).unwrap(),
+            "The chat's context changed:\n\
+             - Folders: C:\\w (shell commands start here), D:\\notes\n\
+             - Tools: none in this chat; you can only talk\n\
+             - Date: 2026-11-15"
+        );
+    }
+
+    #[test]
+    fn a_changed_or_new_file_is_sent_whole_and_a_removed_one_is_named() {
+        let mut before = context(&["C:\\w"], true);
+        before.add_instructions("C:\\AGENTS.md".into(), "Be kind.".into(), false);
+        before.add_instructions("C:\\w\\AGENTS.md".into(), "Use tabs.".into(), false);
+        before.snapshot.skills.push(skill("release"));
+
+        let mut after = context(&["C:\\w"], true);
+        after.add_instructions("C:\\w\\AGENTS.md".into(), "Use spaces.".into(), false);
+        after.add_instructions("C:\\w\\CLAUDE.md".into(), "New.".into(), true);
+        assert_eq!(
+            change_text(&before.snapshot, &after).unwrap(),
+            "The chat's context changed:\n\
+             <instructions path=\"C:\\w\\AGENTS.md\">\nUse spaces.\n</instructions>\n\
+             <instructions path=\"C:\\w\\CLAUDE.md\">\nNew.\n</instructions>\n\
+             - Instructions removed: C:\\AGENTS.md\n\
+             - Skills: none now"
+        );
+        // The same text under the same path is no change, whatever else is recorded about it.
+        let mut same = before.clone();
+        same.snapshot.instructions[0].cut = true;
+        assert_eq!(change_text(&before.snapshot, &same), None);
+    }
 }

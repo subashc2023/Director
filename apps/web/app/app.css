@@ -2012,6 +2012,32 @@ dialog.sheet::backdrop {
   font-size: 0.85rem;
 }
 
+/* What the model was told besides the conversation: the system prompt, a change to it, a summary. */
+.context-entry {
+  padding: 4px 8px;
+  border: 1px dashed var(--line);
+}
+
+.context-entry summary {
+  cursor: pointer;
+  font-size: 0.85rem;
+}
+
+.context-entry .context-text {
+  margin-top: 4px;
+  max-height: 24rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 0.85rem;
+}
+
+.context-entry .problem {
+  margin-top: 4px;
+  color: var(--fg-muted);
+  font-size: 0.85rem;
+}
+
 /*
  * "Thinking" written in a gradient of the glow colours, which flows while the thinking streams in.
  * It sits in a span so the summary's marker keeps its own colour. The gradient is two widths wide

@@ -18,7 +18,7 @@ use serde_json::Value;
 use ts_rs::TS;
 
 use crate::chat_completions::{Completion, Message, Native, ToolCall};
-use crate::context::ContextSnapshot;
+use crate::context::{self, ChatContext, ContextSnapshot};
 use crate::money::UsdNanos;
 use crate::providers::{self, Dialect, Wire};
 use crate::sentinel::{self, ToolReview, review_json};
@@ -300,6 +300,63 @@ pub fn show_branch(conn: &Connection, session: i64, entry: i64) -> rusqlite::Res
     Ok(())
 }
 
+/// Records what the model should know of the chat's context `now` (the date is filled in here),
+/// right after the transcript's newest entry, the user message it goes with: the whole system
+/// prompt when the branch has none yet, else what changed since the branch's newest system or
+/// context entry, if anything the model is told did. Never between a message and its parent, so
+/// a message's versions stay siblings.
+pub fn refresh_context(
+    conn: &Connection,
+    session: i64,
+    mut now: ChatContext,
+) -> rusqlite::Result<()> {
+    now.snapshot.date = today(conn)?;
+    let newest: Option<String> = conn
+        .query_row(
+            &format!(
+                "{PATH} SELECT context_json FROM chat_entries
+                 WHERE id IN path AND kind IN ('system', 'context') ORDER BY id DESC LIMIT 1"
+            ),
+            [session],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let (kind, text) = match newest {
+        None => ("system", context::system_text(&now)),
+        Some(json) => {
+            let before: ContextSnapshot =
+                serde_json::from_str(&json).map_err(|err| corrupt("context_json", err))?;
+            match context::change_text(&before, &now) {
+                Some(text) => ("context", text),
+                None => return Ok(()),
+            }
+        }
+    };
+    let json = serde_json::to_string(&now).expect("a context always serializes");
+    conn.execute(
+        &format!(
+            "INSERT INTO chat_entries (session_id, kind, text, context_json, parent_id)
+             VALUES (?1, ?2, ?3, ?4, {HEAD})"
+        ),
+        params![session, kind, text, json],
+    )?;
+    Ok(())
+}
+
+/// The system prompt the branch on screen has: its newest system entry's text, or `None` for a
+/// branch from before system entries (its next message writes one).
+pub fn system_prompt(conn: &Connection, session: i64) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        &format!(
+            "{PATH} SELECT text FROM chat_entries
+             WHERE id IN path AND kind = 'system' ORDER BY id DESC LIMIT 1"
+        ),
+        [session],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
 pub fn insert_notice(conn: &Connection, session: i64, text: &str) -> rusqlite::Result<()> {
     conn.execute(
         &format!(
@@ -517,8 +574,12 @@ pub fn repair(conn: &Connection, session: i64) -> rusqlite::Result<()> {
             |row| row.get(0),
         )
         .optional()?;
-    // After repairs the newest entry is a tool result, so `repaired` alone covers that case.
-    let cut_short = matches!(newest_kind.as_deref(), Some("user" | "tool_result"));
+    // After repairs the newest entry is a tool result, so `repaired` alone covers that case. A
+    // system or context entry is written with the user message it follows, before any reply.
+    let cut_short = matches!(
+        newest_kind.as_deref(),
+        Some("user" | "tool_result" | "system" | "context")
+    );
     if !was_waiting && (repaired || cut_short) {
         insert_notice(
             conn,
@@ -570,7 +631,7 @@ pub fn window_start<E>(
 const ENTRY_CHARS: &str = "length(COALESCE(text, '')) + length(COALESCE(tool_calls, ''))
                            + length(COALESCE(reasoning_details, ''))";
 
-/// Today's UTC date, `YYYY-MM-DD`, for the system prompt.
+/// Today's UTC date, `YYYY-MM-DD`, for the chat's context.
 pub fn today(conn: &Connection) -> rusqlite::Result<String> {
     conn.query_row("SELECT strftime('%Y-%m-%d', 'now')", [], |row| row.get(0))
 }
@@ -583,7 +644,7 @@ fn window_start_id(
 ) -> rusqlite::Result<Option<i64>> {
     let mut sizes = conn.prepare_cached(&format!(
         "{PATH} SELECT id, kind = 'user', {ENTRY_CHARS}
-         FROM chat_entries WHERE id IN path AND kind <> 'notice' ORDER BY id DESC"
+         FROM chat_entries WHERE id IN path AND kind NOT IN ('notice', 'system') ORDER BY id DESC"
     ))?;
     let items = sizes.query_map([session], |row| {
         Ok(WindowItem {
@@ -604,7 +665,7 @@ pub fn window_chars(conn: &Connection, session: i64, budget: usize) -> rusqlite:
     let chars: i64 = conn.query_row(
         &format!(
             "{PATH} SELECT COALESCE(SUM({ENTRY_CHARS}), 0) FROM chat_entries
-             WHERE id IN path AND id >= ?2 AND kind <> 'notice'"
+             WHERE id IN path AND id >= ?2 AND kind NOT IN ('notice', 'system')"
         ),
         params![session, start],
         |row| row.get(0),
@@ -612,33 +673,66 @@ pub fn window_chars(conn: &Connection, session: i64, budget: usize) -> rusqlite:
     Ok(usize::try_from(chars).unwrap_or(usize::MAX))
 }
 
-/// The session's conversation as the model should see it, and today's UTC date for the system
-/// prompt. Notices are left out, and so are replies that said nothing and called nothing.
-pub fn history(
-    conn: &Connection,
-    session: i64,
-    budget: usize,
-) -> rusqlite::Result<(String, Vec<Message>)> {
-    let date = today(conn)?;
+/// What the model is sent of the branch on screen: its system prompt (`system_prompt`, `None`
+/// for a branch from before system entries) and its conversation.
+#[derive(Debug, PartialEq)]
+pub struct History {
+    pub system: Option<String>,
+    pub messages: Vec<Message>,
+}
+
+/// The branch's history as the model should see it. Notices are left out, and so are replies
+/// that said nothing and called nothing. A context entry goes at the start of the user message
+/// it follows, unless a newer system entry already holds what it says.
+pub fn history(conn: &Connection, session: i64, budget: usize) -> rusqlite::Result<History> {
+    let newest_system: Option<(i64, String)> = conn
+        .query_row(
+            &format!(
+                "{PATH} SELECT id, text FROM chat_entries
+                 WHERE id IN path AND kind = 'system' ORDER BY id DESC LIMIT 1"
+            ),
+            [session],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let system_id = newest_system.as_ref().map_or(0, |(id, _)| *id);
+    let system = newest_system.map(|(_, text)| text);
     let Some(start) = window_start_id(conn, session, budget)? else {
-        return Ok((date, Vec::new()));
+        return Ok(History {
+            system,
+            messages: Vec::new(),
+        });
     };
 
     let mut rows = conn.prepare_cached(&format!(
-        "{PATH} SELECT kind, text, tool_calls, reasoning_details, tool_call_id, provider
-         FROM chat_entries WHERE id IN path AND id >= ?2 AND kind <> 'notice' ORDER BY id"
+        "{PATH} SELECT id, kind, text, tool_calls, reasoning_details, tool_call_id, provider
+         FROM chat_entries WHERE id IN path AND id >= ?2 AND kind NOT IN ('notice', 'system')
+         ORDER BY id"
     ))?;
     let mut messages = Vec::new();
-    for message in rows.query_map(params![session, start], message_from_row)? {
-        messages.extend(message?);
+    let mut found = rows.query(params![session, start])?;
+    while let Some(row) = found.next()? {
+        let kind: String = row.get("kind")?;
+        if kind != "context" {
+            messages.extend(message_from_row(row, &kind)?);
+            continue;
+        }
+        let id: i64 = row.get("id")?;
+        if id < system_id {
+            continue;
+        }
+        let change: String = row.get("text")?;
+        match messages.last_mut() {
+            Some(Message::User(text)) => *text = format!("{change}\n\n{text}"),
+            _ => messages.push(Message::User(change)),
+        }
     }
-    Ok((date, messages))
+    Ok(History { system, messages })
 }
 
-fn message_from_row(row: &Row) -> rusqlite::Result<Option<Message>> {
-    let kind: String = row.get("kind")?;
+fn message_from_row(row: &Row, kind: &str) -> rusqlite::Result<Option<Message>> {
     let text: Option<String> = row.get("text")?;
-    match kind.as_str() {
+    match kind {
         "user" => Ok(text.map(Message::User)),
         "assistant" => {
             let calls: String = row.get("tool_calls")?;
@@ -920,8 +1014,9 @@ mod tests {
         })
         .await
         .unwrap();
-        let (date, messages) = db.call(|conn| history(conn, S, 1_000_000)).await.unwrap();
-        assert_eq!(date.len(), 10);
+        let History { system, messages } =
+            db.call(|conn| history(conn, S, 1_000_000)).await.unwrap();
+        assert_eq!(system, None, "no message wrote one");
         assert_eq!(messages.len(), 4);
         assert_eq!(messages[0], Message::User("hi".into()));
         let Message::Assistant {
@@ -998,7 +1093,7 @@ mod tests {
                 shown(conn)?,
                 (vec![1, 2, 5, 6], vec![(1, vec![1]), (5, vec![3, 5])])
             );
-            let (_, messages) = history(conn, S, 1_000_000)?;
+            let messages = history(conn, S, 1_000_000)?.messages;
             assert_eq!(messages[2], Message::User("q2, edited".into()));
             assert_eq!(messages.len(), 4);
 
@@ -1122,7 +1217,11 @@ mod tests {
         })
         .await
         .unwrap();
-        let (_, messages) = db.call(|conn| history(conn, S, 1_000_000)).await.unwrap();
+        let messages = db
+            .call(|conn| history(conn, S, 1_000_000))
+            .await
+            .unwrap()
+            .messages;
         let natives: Vec<Option<Native>> = messages[1..]
             .iter()
             .map(|message| match message {
@@ -1169,9 +1268,13 @@ mod tests {
         .await
         .unwrap();
         // Each turn counts about 150 characters (user 61, reply 50 + calls 2 + reasoning 38).
-        let (_, messages) = db.call(|conn| history(conn, S, 350)).await.unwrap();
+        let messages = db
+            .call(|conn| history(conn, S, 350))
+            .await
+            .unwrap()
+            .messages;
         assert_eq!(messages.len(), 4);
-        let (_, messages) = db.call(|conn| history(conn, S, 1)).await.unwrap();
+        let messages = db.call(|conn| history(conn, S, 1)).await.unwrap().messages;
         assert_eq!(messages.len(), 2);
     }
 
@@ -1434,10 +1537,10 @@ mod tests {
             }));
 
             // History: each window holds only its own session, even a huge budget.
-            let (_, mine) = history(conn, S, usize::MAX)?;
+            let mine = history(conn, S, usize::MAX)?.messages;
             assert_eq!(mine[0], Message::User("mine".into()));
             assert_eq!(mine.len(), 2);
-            let (_, theirs) = history(conn, 2, usize::MAX)?;
+            let theirs = history(conn, 2, usize::MAX)?.messages;
             assert_eq!(theirs[0], Message::User("theirs".into()));
             assert_eq!(theirs.len(), 2);
             // The window's size counts only the session's own entries.
@@ -1475,6 +1578,125 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    /// A context on `folders`, with tools.
+    fn chat_context(folders: &[&str]) -> ChatContext {
+        ChatContext {
+            snapshot: ContextSnapshot {
+                computer: "TOWER".into(),
+                os: "windows".into(),
+                folders: folders.iter().map(|f| (*f).to_owned()).collect(),
+                tools: true,
+                ..ContextSnapshot::default()
+            },
+            texts: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_first_message_gets_a_system_prompt_and_later_ones_only_what_changed() {
+        let db = open().await;
+        let history = db
+            .call(|conn| {
+                insert_user(conn, S, "q1", None)?; // 1
+                refresh_context(conn, S, chat_context(&["/w"]))?; // 2: system
+                insert_assistant(conn, S, None, "openrouter", &reply(Some("a1"), vec![]))?; // 3
+                insert_user(conn, S, "q2", None)?; // 4
+                refresh_context(conn, S, chat_context(&["/w"]))?; // nothing changed
+                insert_assistant(conn, S, None, "openrouter", &reply(Some("a2"), vec![]))?; // 5
+                insert_user(conn, S, "q3", None)?; // 6
+                refresh_context(conn, S, chat_context(&["/w", "/x"]))?; // 7: context
+                assert_eq!(
+                    kinds(&entries(conn, S, None)?),
+                    [
+                        "user",
+                        "system",
+                        "assistant",
+                        "user",
+                        "assistant",
+                        "user",
+                        "context"
+                    ]
+                );
+                history(conn, S, usize::MAX)
+            })
+            .await
+            .unwrap();
+
+        let system = history.system.unwrap();
+        assert!(system.starts_with(context::BASE_PROMPT));
+        assert!(system.contains("- Folders: /w (shell commands start here)\n"));
+        // The change arrives with the message it follows, ahead of the user's own words.
+        assert_eq!(
+            history.messages.last(),
+            Some(&Message::User(
+                "The chat's context changed:\n- Folders: /w (shell commands start here), /x\n\nq3"
+                    .into()
+            ))
+        );
+        assert_eq!(history.messages.len(), 5);
+    }
+
+    #[tokio::test]
+    async fn a_new_version_stays_its_messages_sibling_and_its_branch_gets_its_own_prompt() {
+        let db = open().await;
+        db.call(|conn| {
+            insert_user(conn, S, "q1", None)?; // 1
+            refresh_context(conn, S, chat_context(&["/w"]))?; // 2: system
+            let ChatEntry::User { id, versions, .. } = insert_user(conn, S, "q1'", Some(1))? else {
+                panic!("expected a user entry");
+            };
+            assert_eq!((id, versions), (3, vec![1, 3]));
+            // The new branch has no system entry yet, so it gets one.
+            refresh_context(conn, S, chat_context(&["/w"]))?; // 4
+            assert_eq!(kinds(&entries(conn, S, None)?), ["user", "system"]);
+            assert_eq!(shown(conn)?.0, [3, 4]);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_change_older_than_the_newest_system_prompt_is_not_sent_again() {
+        let db = open().await;
+        let history = db
+            .call(|conn| {
+                insert_user(conn, S, "q1", None)?;
+                refresh_context(conn, S, chat_context(&["/w"]))?; // system
+                insert_user(conn, S, "q2", None)?;
+                refresh_context(conn, S, chat_context(&["/w", "/x"]))?; // context
+                // As a compaction does: a fresh system prompt that holds the change.
+                let fresh = ChatContext {
+                    snapshot: ContextSnapshot {
+                        date: today(conn)?,
+                        ..chat_context(&["/w", "/x"]).snapshot
+                    },
+                    texts: Vec::new(),
+                };
+                conn.execute(
+                    &format!(
+                        "INSERT INTO chat_entries (session_id, kind, text, context_json, parent_id)
+                         VALUES (?1, 'system', 'fresh', ?2, {HEAD})"
+                    ),
+                    params![S, serde_json::to_string(&fresh).unwrap()],
+                )?;
+                insert_user(conn, S, "q3", None)?;
+                refresh_context(conn, S, chat_context(&["/w", "/x"]))?; // nothing changed
+                history(conn, S, usize::MAX)
+            })
+            .await
+            .unwrap();
+        assert_eq!(history.system.as_deref(), Some("fresh"));
+        assert_eq!(
+            history.messages,
+            [
+                Message::User("q1".into()),
+                Message::User("q2".into()),
+                Message::User("q3".into())
+            ]
+        );
     }
 
     #[tokio::test]

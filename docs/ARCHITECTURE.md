@@ -143,6 +143,12 @@ features:
     moves the head to another version's newest entry. Spend counts every branch.
   - **Thinking.** A reply's reasoning text, when the provider returns one, is stored and shown
     with it; it is never sent back as text (the provider's own form is, see above).
+  - **The system prompt is an entry** (`context.rs`, `plans/harness-core.md`). With a branch's
+    first message comes a `system` entry: a short base prompt, then the chat's computer, OS,
+    folders and the date. Every call sends it as it was written, so the provider's cached prefix
+    holds. When any of those differ at a later message, a `context` entry saying what changed
+    comes with that message, and the model gets it ahead of the message's text. Both show in the
+    transcript, folded. A branch from before system entries gets one with its next message.
   - **Context.** `GET /api/sessions/:id/context` returns three things:
     - the session's spend;
     - the context window, split into system prompt, tool definitions and messages. The total is

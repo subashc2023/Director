@@ -567,7 +567,8 @@ pub fn touch(conn: &Connection, id: i64) -> rusqlite::Result<()> {
 pub fn settings(conn: &Connection, id: i64) -> rusqlite::Result<Settings> {
     let (settings, user) = conn.query_row(
         "SELECT s.model, s.hidden_toolsets, s.tool_policies, s.provider, s.effort,
-                s.max_output_tokens, s.folders, s.machine_id, m.name AS machine_name, s.user_id
+                s.max_output_tokens, s.folders, s.machine_id, m.name AS machine_name,
+                m.os AS machine_os, s.user_id
          FROM chat_sessions s LEFT JOIN machines m ON m.id = s.machine_id
          WHERE s.id = ?1",
         [id],
@@ -577,6 +578,7 @@ pub fn settings(conn: &Connection, id: i64) -> rusqlite::Result<Settings> {
                 Some(id) => Some(OnMachine {
                     id,
                     name: row.get("machine_name")?,
+                    os: row.get("machine_os")?,
                 }),
                 None => None,
             };

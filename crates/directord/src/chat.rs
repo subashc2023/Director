@@ -47,6 +47,7 @@ use crate::chat_completions::{
     tools_json,
 };
 use crate::chat_store::{self, ChatEntry, HISTORY_CHAR_BUDGET};
+use crate::context::{self, ChatContext, ContextSnapshot};
 use crate::db::Db;
 use crate::http::{ApiError, ApiErrorBody};
 use crate::inference::{Ended, Inference};
@@ -184,31 +185,49 @@ pub struct LiveUpdate {
     pub entry: Option<i64>,
 }
 
-/// The Director's standing instructions, before the tool list. Today's date follows the rules.
-const SYSTEM_PROMPT_INTRO: &str = "\
-You are the Director: the chief of staff of a business's AI workforce. You talk with the \
-business's owner.";
-
-const SYSTEM_PROMPT_RULES: &str = "\
-Rules:
-- Never say you did something unless a tool result in this conversation shows it. If a tool \
-returns an error, say so.
-- Keep replies short and plain.";
-
-/// The system prompt for a turn that offers `tools`: only the tools the model can call are
-/// listed, so it never plans around one that is switched off.
-fn system_prompt(date: &str, tools: &[ToolSpec]) -> String {
-    let tool_list = if tools.is_empty() {
-        "You have no tools in this conversation, so you can only talk, not act.".to_owned()
-    } else {
-        let lines: Vec<String> = tools
-            .iter()
-            .map(|tool| format!("- {}: {}", tool.name, tool.description))
-            .collect();
-        format!("You act through your tools:\n{}", lines.join("\n"))
+/// The chat's context as its settings give it: where its tools run, its folders, and whether any
+/// tool is offered. The date is filled in when it is stored (`chat_store::refresh_context`).
+fn chat_context(machine: Option<&OnMachine>, folders: &[String], tools: bool) -> ChatContext {
+    let (computer, os) = match machine {
+        Some(machine) => (machine.name.clone(), machine.os.clone()),
+        None => (
+            context::THIS_COMPUTER.to_owned(),
+            std::env::consts::OS.to_owned(),
+        ),
     };
-    format!(
-        "{SYSTEM_PROMPT_INTRO}\n\n{tool_list}\n\n{SYSTEM_PROMPT_RULES}\n\nToday's date (UTC) is {date}."
+    ChatContext {
+        snapshot: ContextSnapshot {
+            computer,
+            os,
+            folders: folders.to_vec(),
+            tools,
+            ..ContextSnapshot::default()
+        },
+        texts: Vec::new(),
+    }
+}
+
+/// The system prompt for a branch from before system entries, which only its next message
+/// writes: the one it would get now. Only a turn resumed by an approval needs it.
+fn fallback_prompt(
+    conn: &rusqlite::Connection,
+    settings: &sessions::Settings,
+) -> rusqlite::Result<String> {
+    let mut context = settings_context(settings);
+    context.snapshot.date = chat_store::today(conn)?;
+    Ok(context::system_text(&context))
+}
+
+/// `chat_context` for a session's settings as a turn reads them.
+fn settings_context(settings: &sessions::Settings) -> ChatContext {
+    let offered = tools::offered_specs(
+        &settings.tools.hidden_toolsets,
+        !settings.folders.is_empty(),
+    );
+    chat_context(
+        settings.machine.as_ref(),
+        &settings.folders,
+        !offered.is_empty(),
     )
 }
 
@@ -629,6 +648,8 @@ impl Chat {
             Some(raw) => self.check_folders(user, machine.as_ref(), raw).await?,
             None => Vec::new(),
         };
+        let offered = tools::offered_specs(&tools.hidden_toolsets, !folders.is_empty());
+        let context = chat_context(machine.as_ref(), &folders, !offered.is_empty());
         let machine_id = machine.map(|machine| machine.id);
 
         let mut reservation = self.reserve(None)?;
@@ -671,6 +692,7 @@ impl Chat {
                         .expect("the session was created in this transaction");
                 }
                 let entry = chat_store::insert_user(&tx, session.id, &text, None)?;
+                chat_store::refresh_context(&tx, session.id, context)?;
                 tx.commit()?;
                 Ok(Ok((session, entry)))
             })
@@ -824,6 +846,8 @@ impl Chat {
                 let tx = conn.transaction()?;
                 chat_store::repair(&tx, id)?;
                 let entry = chat_store::insert_user(&tx, id, &text, version_of)?;
+                let context = settings_context(&sessions::settings(&tx, id)?);
+                chat_store::refresh_context(&tx, id, context)?;
                 sessions::touch(&tx, id)?;
                 tx.commit()?;
                 Ok(entry)
@@ -929,6 +953,8 @@ impl Chat {
                      as before."
                 );
                 let entry = chat_store::insert_user(&tx, id, &text, None)?;
+                let context = settings_context(&sessions::settings(&tx, id)?);
+                chat_store::refresh_context(&tx, id, context)?;
                 sessions::touch(&tx, id)?;
                 tx.commit()?;
                 Ok(Ok(entry))
@@ -1035,7 +1061,10 @@ impl Chat {
                     &settings.tools.hidden_toolsets,
                     !settings.folders.is_empty(),
                 );
-                let prompt = system_prompt(&chat_store::today(conn)?, &specs);
+                let prompt = match chat_store::system_prompt(conn, id)? {
+                    Some(prompt) => prompt,
+                    None => fallback_prompt(conn, &settings)?,
+                };
                 sessions::context(
                     conn,
                     id,
@@ -1313,11 +1342,17 @@ async fn drive_turn(
         }
 
         // The session's model and tool settings are read before every call, so a change made
-        // during a turn applies from the next call.
-        let (date, history, settings) = db
+        // during a turn applies from the next call. The system prompt is the branch's own, as
+        // its system entry froze it; the model learns of a change with the next user message.
+        let (system, history, settings) = db
             .call(move |conn| {
-                let (date, history) = chat_store::history(conn, session, HISTORY_CHAR_BUDGET)?;
-                Ok((date, history, sessions::settings(conn, session)?))
+                let history = chat_store::history(conn, session, HISTORY_CHAR_BUDGET)?;
+                let settings = sessions::settings(conn, session)?;
+                let system = match history.system {
+                    Some(system) => system,
+                    None => fallback_prompt(conn, &settings)?,
+                };
+                Ok((system, history.messages, settings))
             })
             .await?;
         // Only a hand-edited database, or a provider a later build dropped, gets here: the
@@ -1341,7 +1376,7 @@ async fn drive_turn(
             &settings.tools.hidden_toolsets,
             !settings.folders.is_empty(),
         );
-        let mut messages = vec![Message::System(system_prompt(&date, &specs))];
+        let mut messages = vec![Message::System(system)];
         messages.extend(history);
         let on_delta = |delta: Delta<'_>| {
             live.send_modify(|live| match delta {
@@ -2234,9 +2269,25 @@ mod tests {
             self.transcript_of(SESSION).await
         }
 
+        /// The transcript without its system and context entries, which the tests of the context
+        /// read with `full_transcript_of`.
         async fn transcript_of(&self, session: i64) -> Vec<ChatEntry> {
+            let mut entries = self.full_transcript_of(session).await;
+            entries.retain(|e| !matches!(e, ChatEntry::System { .. } | ChatEntry::Context { .. }));
+            entries
+        }
+
+        async fn full_transcript_of(&self, session: i64) -> Vec<ChatEntry> {
             self.db
                 .call(move |conn| chat_store::entries(conn, session, None))
+                .await
+                .unwrap()
+        }
+
+        /// The system prompt of `SESSION`'s branch on screen.
+        async fn system_prompt(&self) -> Option<String> {
+            self.db
+                .call(|conn| chat_store::system_prompt(conn, SESSION))
                 .await
                 .unwrap()
         }
@@ -2517,17 +2568,11 @@ mod tests {
 
         let messages = h.request_messages(0);
         assert_eq!(messages[0]["role"], "system");
+        // The system prompt is the one the message's system entry froze, sent as it is.
         let prompt = messages[0]["content"].as_str().unwrap();
-        assert!(prompt.contains("Today's date (UTC) is 20"));
-        // With every tool on that a chat with no folders has, the prompt lists each one, from the
-        // same descriptions the model's `tools` field carries.
-        for tool in tools::offered_specs(&[], false) {
-            assert!(
-                prompt.contains(&format!("- {}: {}", tool.name, tool.description)),
-                "{}",
-                tool.name
-            );
-        }
+        assert_eq!(Some(prompt.to_owned()), h.system_prompt().await);
+        assert!(prompt.starts_with(context::BASE_PROMPT), "{prompt}");
+        assert!(prompt.contains("\n- Folders: none; "), "{prompt}");
         assert_eq!(messages[1], json!({ "role": "user", "content": "hi" }));
         assert_eq!(
             h.request_tools(0).unwrap(),
@@ -3683,8 +3728,8 @@ mod tests {
         assert_eq!(state["session"]["model"], "vendor/model");
         assert_eq!(
             state["entries"].as_array().unwrap().len(),
-            1,
-            "the 409 stored nothing"
+            2,
+            "the 409 stored nothing: there are the first message and its system prompt"
         );
         let (_, listed) = call(&app, Method::GET, "/sessions", None).await;
         assert_eq!(listed[0]["running"], true);
@@ -3695,11 +3740,19 @@ mod tests {
         let (_, state) = call(&app, Method::GET, &uri, None).await;
         assert_eq!(state["session"]["running"], false);
         let entries = state["entries"].as_array().unwrap();
-        assert_eq!(entries.len(), 2);
-        // The wire shape the UI relies on.
-        assert_eq!(entries[1]["kind"], "assistant");
-        assert_eq!(entries[1]["cost"], 12_500);
-        assert_eq!(entries[1]["tool_calls"], json!([]));
+        assert_eq!(entries.len(), 3);
+        // The wire shape the UI relies on. A system entry shows its snapshot, without file texts.
+        assert_eq!(entries[1]["kind"], "system");
+        assert!(entries[1]["text"].as_str().unwrap().starts_with("You are"));
+        let snapshot = &entries[1]["snapshot"];
+        assert_eq!(snapshot["computer"], context::THIS_COMPUTER);
+        assert_eq!(snapshot["folders"], json!([]));
+        assert_eq!(snapshot["tools"], true);
+        assert_eq!(snapshot["date"].as_str().unwrap().len(), 10);
+        assert!(snapshot.get("texts").is_none());
+        assert_eq!(entries[2]["kind"], "assistant");
+        assert_eq!(entries[2]["cost"], 12_500);
+        assert_eq!(entries[2]["tool_calls"], json!([]));
     }
 
     #[tokio::test]
@@ -3712,8 +3765,9 @@ mod tests {
 
         let (_, all) = call(&app, Method::GET, &uri, None).await;
         let entries = all["entries"].as_array().unwrap();
-        assert_eq!(entries.len(), 4);
-        let last_of_first_turn = entries[1]["id"].as_i64().unwrap();
+        // The first message, its system prompt and its answer; the second and its answer.
+        assert_eq!(entries.len(), 5);
+        let last_of_first_turn = entries[2]["id"].as_i64().unwrap();
         let (_, rest) = call(
             &app,
             Method::GET,
@@ -4763,15 +4817,16 @@ mod tests {
         ])
         .await;
         let app = app(&h);
-        h.say("first").await; // user 1, reply 2
-        h.say("second").await; // user 3, reply 4
+        h.say("first").await; // user 1, its system prompt 2, reply 3
+        h.say("second").await; // user 4, reply 5
 
-        // A retry is the same text as a new version; an edit, new text.
+        // A retry is the same text as a new version; an edit, new text. Both fork below the
+        // system prompt, so they share it.
         for (body, versions) in [
-            (json!({ "text": "second", "version_of": 3 }), json!([3, 5])),
+            (json!({ "text": "second", "version_of": 4 }), json!([4, 6])),
             (
-                json!({ "text": "second, edited", "version_of": 5 }),
-                json!([3, 5, 7]),
+                json!({ "text": "second, edited", "version_of": 6 }),
+                json!([4, 6, 8]),
             ),
         ] {
             let (status, entry) =
@@ -4795,7 +4850,7 @@ mod tests {
 
         // Each version shows its own branch.
         let branch_uri = format!("/sessions/{SESSION}/branch");
-        for (version, expected) in [(3, "two"), (5, "two, again"), (7, "edited")] {
+        for (version, expected) in [(4, "two"), (6, "two, again"), (8, "edited")] {
             let (status, state) = call(
                 &app,
                 Method::POST,
@@ -4806,7 +4861,7 @@ mod tests {
             assert_eq!(status, StatusCode::OK, "{state}");
             let shown = json_texts(&state["entries"]);
             assert_eq!(shown[3], expected);
-            assert_eq!(state["entries"][2]["versions"], json!([3, 5, 7]));
+            assert_eq!(state["entries"][3]["versions"], json!([4, 6, 8]));
             assert_eq!(state["session"]["running"], false);
         }
     }
@@ -4959,13 +5014,12 @@ mod tests {
         .await;
         let entries = h.say("make a project").await;
 
-        // The request left the toolset's tools out of `tools` and out of the prompt's list.
+        // The request left the toolset's tools out of `tools`; the prompt names no tool.
         assert_eq!(h.request_tools(0).unwrap(), ["get_budget", "calculate"]);
         let prompt = h.request_messages(0)[0]["content"]
             .as_str()
             .unwrap()
             .to_owned();
-        assert!(prompt.contains("- get_budget:"));
         assert!(
             !prompt.contains("create_project") && !prompt.contains("list_projects"),
             "{prompt}"
@@ -5028,10 +5082,96 @@ mod tests {
             .as_str()
             .unwrap()
             .to_owned();
-        assert!(prompt.contains("no tools"), "{prompt}");
-        for tool in tools::infos() {
-            assert!(!prompt.contains(&tool.name), "{prompt}");
+        assert!(
+            prompt.contains("\n- Tools: none in this chat; you can only talk\n"),
+            "{prompt}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_system_prompt_is_the_same_on_every_call_of_every_turn() {
+        let h = harness(vec![
+            calls_reply(&[("c1", "calculate", r#"{"expression":"1+1"}"#)]),
+            text_reply("two"),
+            text_reply("again"),
+        ])
+        .await;
+        h.say("add").await;
+        h.say("more").await;
+
+        let frozen = h.system_prompt().await.unwrap();
+        for n in 0..3 {
+            assert_eq!(
+                h.request_messages(n)[0]["content"],
+                frozen.as_str(),
+                "call {n}"
+            );
         }
+        // One system entry, right after the first message; nothing changed later.
+        let kinds = kinds(&h.full_transcript_of(SESSION).await);
+        assert_eq!(&kinds[..2], ["user", "system"]);
+        assert_eq!(kinds.iter().filter(|kind| **kind == "system").count(), 1);
+        assert!(!kinds.contains(&"context"));
+    }
+
+    #[tokio::test]
+    async fn a_folder_change_reaches_the_model_with_the_next_message_and_the_prompt_stays() {
+        let h = harness(vec![text_reply("one"), text_reply("two")]).await;
+        h.say("first").await;
+        let ws = give_folder(&h).await;
+        h.say("second").await;
+
+        let second = h.request_messages(1);
+        assert_eq!(
+            second[0],
+            h.request_messages(0)[0],
+            "the prompt stays as it was"
+        );
+        let change = format!(
+            "The chat's context changed:\n- Folders: {ws} (shell commands start here)\n\nsecond"
+        );
+        assert_eq!(second.last().unwrap()["content"], change.as_str());
+        // The transcript shows the change after the message it came with.
+        assert_eq!(
+            kinds(&h.full_transcript_of(SESSION).await),
+            [
+                "user",
+                "system",
+                "assistant",
+                "user",
+                "context",
+                "assistant"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_from_before_system_prompts_gets_one_with_its_next_message() {
+        let h = harness(vec![text_reply("now")]).await;
+        h.db.call(|conn| {
+            chat_store::insert_user(conn, SESSION, "before", None)?;
+            conn.execute(
+                "INSERT INTO chat_entries (session_id, kind, text, model, tool_calls, provider,
+                                           parent_id)
+                 VALUES (?1, 'assistant', 'old', 'm', '[]', 'openrouter',
+                         (SELECT head_id FROM chat_sessions WHERE id = ?1))",
+                [SESSION],
+            )
+        })
+        .await
+        .unwrap();
+        h.say("after").await;
+
+        assert_eq!(
+            kinds(&h.full_transcript_of(SESSION).await),
+            ["user", "assistant", "user", "system", "assistant"]
+        );
+        let messages = h.request_messages(0);
+        assert_eq!(
+            messages[0]["content"],
+            h.system_prompt().await.unwrap().as_str()
+        );
+        assert_eq!(messages.len(), 4, "the prompt, before, old, after");
     }
 
     #[tokio::test]

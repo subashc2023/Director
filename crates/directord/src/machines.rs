@@ -60,6 +60,8 @@ pub struct Machines {
 pub struct OnMachine {
     pub id: i64,
     pub name: String,
+    /// As the machine reported it when it joined (`std::env::consts::OS`).
+    pub os: String,
 }
 
 #[derive(Debug, Serialize, TS)]
@@ -245,12 +247,13 @@ fn unauthorized() -> ApiError {
 /// `user`'s machine `id`, or `None` if there is none or it is someone else's.
 pub fn find(conn: &Connection, user: UserId, id: i64) -> rusqlite::Result<Option<OnMachine>> {
     conn.query_row(
-        "SELECT name FROM machines WHERE id = ?1 AND user_id = ?2",
+        "SELECT name, os FROM machines WHERE id = ?1 AND user_id = ?2",
         params![id, user.0],
         |row| {
             Ok(OnMachine {
                 id,
                 name: row.get(0)?,
+                os: row.get(1)?,
             })
         },
     )

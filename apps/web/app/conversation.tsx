@@ -12,6 +12,7 @@ import {
 import { useNavigate } from "react-router";
 import { api, ApiError, json } from "./api";
 import type { ChatEntry } from "./bindings/ChatEntry";
+import type { ContextSnapshot } from "./bindings/ContextSnapshot";
 import type { Decision } from "./bindings/Decision";
 import type { LiveUpdate } from "./bindings/LiveUpdate";
 import type { NewChatMessage } from "./bindings/NewChatMessage";
@@ -25,7 +26,7 @@ import type { ShowBranch } from "./bindings/ShowBranch";
 import type { ToolReview } from "./bindings/ToolReview";
 import type { Verdict } from "./bindings/Verdict";
 import { Composer } from "./composer";
-import { formatDuration } from "./format";
+import { compactTokens, formatDuration } from "./format";
 import { errorText } from "./load";
 import { MessageRail } from "./message-rail";
 import { useShell, type ChatView, type ConfigPatch, type ToolPolicies } from "./shell-state";
@@ -1178,7 +1179,68 @@ function EntryView({
           ))}
         </div>
       );
+    case "system":
+      return (
+        <ContextRow title="System prompt" detail={snapshotDetail(entry.snapshot)} text={entry.text}>
+          {entry.snapshot.problems.map((problem) => (
+            <div key={problem} className="problem">
+              {problem}
+            </div>
+          ))}
+        </ContextRow>
+      );
+    case "context":
+      return <ContextRow title="Context changed" detail={null} text={entry.text} />;
+    case "compaction":
+      return (
+        <ContextRow
+          title="Earlier messages summarized"
+          detail={`from ~${compactTokens(entry.tokens_before)} tokens`}
+          text={entry.summary}
+        />
+      );
+    default: {
+      // Every kind is handled above: a new one fails to compile here.
+      const unhandled: never = entry;
+      return unhandled;
+    }
   }
+}
+
+/** What the model was told besides the conversation: folded to one line until opened. */
+function ContextRow({
+  title,
+  detail,
+  text,
+  children,
+}: {
+  title: string;
+  detail: string | null;
+  text: string;
+  children?: ReactNode;
+}) {
+  return (
+    <details className="context-entry">
+      <summary className="muted">
+        {title}
+        {detail !== null && <span className="small"> · {detail}</span>}
+      </summary>
+      {children}
+      <div className="context-text">{text}</div>
+    </details>
+  );
+}
+
+/** A system prompt's context in a few words: where, how many folders, files and skills. */
+function snapshotDetail(snapshot: ContextSnapshot): string {
+  const count = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
+  const parts = [snapshot.computer];
+  if (snapshot.folders.length > 0) parts.push(count(snapshot.folders.length, "folder"));
+  if (snapshot.instructions.length > 0) {
+    parts.push(snapshot.instructions.map((file) => file.path.split(/[\\/]/).pop()).join(", "));
+  }
+  if (snapshot.skills.length > 0) parts.push(count(snapshot.skills.length, "skill"));
+  return parts.join(" · ");
 }
 
 function ToolRow({
