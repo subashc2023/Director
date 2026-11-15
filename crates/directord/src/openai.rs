@@ -623,8 +623,8 @@ mod tests {
             result("toolu_1"),
         ];
         let tools = [ToolSpec {
-            name: "list_projects",
-            description: "Lists projects.",
+            name: "list_projects".into(),
+            description: "Lists projects.".into(),
             parameters: json!({ "type": "object", "properties": {} }),
         }];
         let options = CallOptions {

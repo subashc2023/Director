@@ -152,7 +152,7 @@ impl ToolSettings {
     pub fn all_policies(&self) -> BTreeMap<String, Policy> {
         specs()
             .iter()
-            .map(|spec| (spec.name.to_owned(), self.policy(spec.name)))
+            .map(|spec| (spec.name.clone(), self.policy(&spec.name)))
             .collect()
     }
 }
@@ -161,13 +161,13 @@ impl ToolSettings {
 pub fn specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
-            name: "list_projects",
-            description: "List every project, oldest first.",
+            name: "list_projects".into(),
+            description: "List every project, oldest first.".into(),
             parameters: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
         },
         ToolSpec {
-            name: "create_project",
-            description: "Create a project.",
+            name: "create_project".into(),
+            description: "Create a project.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -181,13 +181,13 @@ pub fn specs() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
-            name: "get_budget",
-            description: "Read the OpenRouter credit balance and this key's spend and spending limits.",
+            name: "get_budget".into(),
+            description: "Read the OpenRouter credit balance and this key's spend and spending limits.".into(),
             parameters: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
         },
         ToolSpec {
-            name: "calculate",
-            description: "Evaluate an arithmetic expression in 64-bit floating point.",
+            name: "calculate".into(),
+            description: "Evaluate an arithmetic expression in 64-bit floating point.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -201,8 +201,8 @@ pub fn specs() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
-            name: "list_dir",
-            description: "List a directory in the chat's folders: one entry a line, sorted, as `d name/`, `f name size` (bytes) or `l name` (a link); at most 1,000.",
+            name: "list_dir".into(),
+            description: "List a directory in the chat's folders: one entry a line, sorted, as `d name/`, `f name size` (bytes) or `l name` (a link); at most 1,000.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -216,8 +216,8 @@ pub fn specs() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
-            name: "read_file",
-            description: "Read a text file in the chat's folders as numbered lines. Long output stops early and says which offset to read from next.",
+            name: "read_file".into(),
+            description: "Read a text file in the chat's folders as numbered lines. Long output stops early and says which offset to read from next.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -242,8 +242,8 @@ pub fn specs() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
-            name: "search",
-            description: "Find the lines matching a regular expression in a file, or in every file under a directory, in the chat's folders. Shows each file's path, then its matching lines as `number: text`; at most 200 matches. Skips what .gitignore ignores, .git, binary files, files over 4 MB and names that usually hold secrets; links aren't followed.",
+            name: "search".into(),
+            description: "Find the lines matching a regular expression in a file, or in every file under a directory, in the chat's folders. Shows each file's path, then its matching lines as `number: text`; at most 200 matches. Skips what .gitignore ignores, .git, binary files, files over 4 MB and names that usually hold secrets; links aren't followed.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -265,8 +265,8 @@ pub fn specs() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
-            name: "write_file",
-            description: "Create a file in the chat's folders, or replace one whole, with the given text. Missing parent directories are created. To change part of a file, use edit_file.",
+            name: "write_file".into(),
+            description: "Create a file in the chat's folders, or replace one whole, with the given text. Missing parent directories are created. To change part of a file, use edit_file.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -284,8 +284,8 @@ pub fn specs() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
-            name: "edit_file",
-            description: "Replace exact text in a text file in the chat's folders. old_text must match the file exactly, whitespace and indentation included, and only once unless replace_all is set: read the file first. Line endings follow the file's.",
+            name: "edit_file".into(),
+            description: "Replace exact text in a text file in the chat's folders. old_text must match the file exactly, whitespace and indentation included, and only once unless replace_all is set: read the file first. Line endings follow the file's.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -311,8 +311,8 @@ pub fn specs() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
-            name: "shell",
-            description: "Run a command in a shell in one of the chat's folders: PowerShell on Windows machines, /bin/sh on Linux and macOS (the result names which). Returns its exit code and output, the start and end of each stream when long. It gets a minimal environment, no input, and is killed with everything it started when it ends, times out or the user stops it, so nothing keeps running in the background. Prefer the file tools for reading and editing files.",
+            name: "shell".into(),
+            description: "Run a command in a shell in one of the chat's folders: PowerShell on Windows machines, /bin/sh on Linux and macOS (the result names which). Returns its exit code and output, the start and end of each stream when long. It gets a minimal environment, no input, and is killed with everything it started when it ends, times out or the user stops it, so nothing keeps running in the background. Prefer the file tools for reading and editing files.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -371,13 +371,13 @@ pub fn infos() -> Vec<ToolInfo> {
     specs()
         .into_iter()
         .map(|spec| ToolInfo {
-            name: spec.name.to_owned(),
             summary: SUMMARIES
                 .iter()
                 .find(|(name, _)| *name == spec.name)
                 .map(|(_, summary)| (*summary).to_owned())
                 .expect("every tool has a summary"),
-            writes: WRITING_TOOLS.contains(&spec.name),
+            writes: WRITING_TOOLS.contains(&spec.name.as_str()),
+            name: spec.name,
         })
         .collect()
 }
@@ -428,7 +428,7 @@ pub fn offered_specs(hidden: &[String], has_folders: bool) -> Vec<ToolSpec> {
     specs()
         .into_iter()
         .filter(|spec| {
-            toolset_of(spec.name).is_some_and(|id| {
+            toolset_of(&spec.name).is_some_and(|id| {
                 !hidden.iter().any(|hidden| hidden == id) && (has_folders || !needs_folder(id))
             })
         })
@@ -442,7 +442,7 @@ fn shown(name: &str) -> String {
 
 /// The message for a name that isn't a tool.
 pub fn unknown_tool(name: &str) -> String {
-    let known: Vec<&str> = specs().iter().map(|spec| spec.name).collect();
+    let known: Vec<String> = specs().into_iter().map(|spec| spec.name).collect();
     format!(
         "unknown tool {:?}; the tools are {}",
         shown(name),
@@ -1055,9 +1055,9 @@ mod tests {
 
     #[test]
     fn hidden_toolsets_are_left_out_of_the_offer() {
-        let offered = |hidden: &[&str]| -> Vec<&'static str> {
+        let offered = |hidden: &[&str]| -> Vec<String> {
             offered_specs(&names(hidden), false)
-                .iter()
+                .into_iter()
                 .map(|s| s.name)
                 .collect()
         };
@@ -1076,9 +1076,9 @@ mod tests {
 
     #[test]
     fn the_file_tools_are_offered_only_with_a_folder() {
-        let offered = |hidden: &[&str], has_folders: bool| -> Vec<&'static str> {
+        let offered = |hidden: &[&str], has_folders: bool| -> Vec<String> {
             offered_specs(&names(hidden), has_folders)
-                .iter()
+                .into_iter()
                 .map(|s| s.name)
                 .collect()
         };
@@ -1108,7 +1108,7 @@ mod tests {
         for spec in specs() {
             let owners = TOOLSETS
                 .iter()
-                .filter(|set| set.tools.contains(&spec.name))
+                .filter(|set| set.tools.contains(&spec.name.as_str()))
                 .count();
             assert_eq!(owners, 1, "{}", spec.name);
         }
@@ -1121,7 +1121,7 @@ mod tests {
             .into_iter()
             .flat_map(|set| set.tools.into_iter().map(|tool| tool.name))
             .collect();
-        let offered: Vec<&str> = specs().iter().map(|spec| spec.name).collect();
+        let offered: Vec<String> = specs().into_iter().map(|spec| spec.name).collect();
         assert_eq!(listed, offered);
         assert_eq!(toolset_of("get_budget"), Some("usage"));
         assert_eq!(toolset_of("frobnicate"), None);
@@ -1181,7 +1181,7 @@ mod tests {
     fn every_spec_is_parseable_by_name() {
         // The model is told these names; `parse` must know each of them.
         for spec in specs() {
-            let args = match spec.name {
+            let args = match spec.name.as_str() {
                 "create_project" => r#"{"name":"x"}"#,
                 "calculate" => r#"{"expression":"1"}"#,
                 "list_dir" | "read_file" => r#"{"path":"."}"#,
@@ -1191,7 +1191,7 @@ mod tests {
                 "shell" => r#"{"command":"git status"}"#,
                 _ => "{}",
             };
-            assert!(Tool::parse(spec.name, args).is_ok(), "{}", spec.name);
+            assert!(Tool::parse(&spec.name, args).is_ok(), "{}", spec.name);
         }
     }
 

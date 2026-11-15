@@ -269,10 +269,12 @@ pub(crate) fn arguments_object(arguments: &str) -> Option<Map<String, Value>> {
     serde_json::from_str(arguments).ok()
 }
 
-/// A function the model may call. `parameters` is a JSON Schema object.
+/// A function the model may call. `parameters` is a JSON Schema object. Owned and serializable,
+/// so a spec can be stored and sent again word for word.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolSpec {
-    pub name: &'static str,
-    pub description: &'static str,
+    pub name: String,
+    pub description: String,
     pub parameters: Value,
 }
 
@@ -1612,8 +1614,8 @@ mod tests {
             },
         ];
         let tools = [ToolSpec {
-            name: "list_projects",
-            description: "Lists projects.",
+            name: "list_projects".into(),
+            description: "Lists projects.".into(),
             parameters: json!({ "type": "object", "properties": {} }),
         }];
         TestClient::new(&fake)
