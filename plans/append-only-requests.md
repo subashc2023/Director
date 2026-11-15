@@ -1,0 +1,141 @@
+# Append-only requests: the tools freeze with the system prompt
+
+Status: **proposed 2026-11-15, awaiting approval.** Follows phase A (`plans/harness-core.md`)
+and d125de3 (Claude's thinking goes back in every turn).
+
+## Goal
+
+Every model call of a branch sends what the call before it sent, plus what happened since. Then
+two things never break:
+- **Prompt caching** on every provider, since the tools come first in the cached prefix
+  everywhere.
+- **Claude's thinking.** Each block is bound to the system prompt, the tools and the messages
+  before it.
+
+Today only two things break that rule:
+- **The tools array**, rebuilt on every call from the session's settings and this build's tool
+  text. Hiding a toolset, adding a chat's first folder, or a deploy that rewords any tool changes
+  it.
+- **Compaction**, which is deliberate, explicit and rare.
+
+Measured in the paid check (session 4, Haiku 5.5): hiding one toolset between turns made the next
+call re-write all 12,798 tokens of its prompt, against 332 for the turn before. On an account that
+enforces Claude's check (created from 2026-08-31), every call after a tools change is refused once
+and resent without thinking, until the next compaction. The user's account doesn't enforce it,
+which the same run showed.
+
+## Assumptions and open questions
+
+- **A deploy's new tool text waits.** Old chats keep the tool text frozen in their system entry
+  until their next system entry (a compaction, or a tool turned on; see below), as the base
+  prompt already does. Calls are still parsed and run by this build: arguments in an old shape
+  get an error result the model can act on. *Question 1:* is that right, or should a deploy that
+  changes tool text re-freeze each chat on its next message (one cache break per chat per
+  deploy)?
+- **A toolset hidden in the middle of a chat stays in that chat's request.** Calls to it are
+  refused (they already are), and the model is told. It saves no tokens there until the next
+  system entry. New chats, and branches that start after the hide, don't get it. *Question 2:*
+  acceptable?
+- **No new dependency, no migration.** The frozen tools go in the system entry's `context_json`.
+
+## Options
+
+1. **Freeze the tools in the system entry (pick).** Turning a tool off is told, and its calls are
+   refused. Turning a tool on that isn't frozen writes a fresh system entry: one explicit break,
+   as a compaction is. This works the same on every provider.
+2. **Freeze the whole catalog from a branch's start.** Every tool is always sent and refused
+   when off, so a re-freeze happens only when a build adds a tool. Rejected:
+   - hidden toolsets would be shown to the model anyway, though hiding exists to keep them from
+     it;
+   - a chat without folders would offer file tools that can only fail.
+3. **Claude's betas for append-only changes:**
+   - `inline-tools-2026-09-15` appends a `tool_addition` or `tool_removal` message;
+   - `compact-2026-09-04` is a server-side compaction whose kept turns keep their thinking.
+
+   Not now: they help Claude only, need a Claude-specific history shape, and are betas. Option 1
+   doesn't rule them out: a `tool_addition` could later replace the re-freeze on Claude.
+4. **`prefix_mismatch_behavior: "drop_block"`**: the API drops stale blocks instead of refusing.
+   Rejected: Anthropic's docs call it a stopgap, and it doesn't save the cache.
+
+## Interfaces
+
+```rust
+// context.rs
+pub struct ChatContext {
+    #[serde(flatten)]
+    pub snapshot: ContextSnapshot,
+    pub texts: Vec<String>,
+    /// On a system entry: the tools every call sends until the next system entry, as they were
+    /// offered when it was written. Empty on a context entry, and on a system entry from before
+    /// this change, whose calls send the tools offered now.
+    #[serde(default)]
+    pub tools: Vec<FrozenTool>,
+}
+
+/// A tool as a request sends it, kept word for word.
+pub struct FrozenTool { pub name: String, pub description: String, pub parameters: Value }
+
+pub struct ContextSnapshot {
+    // ...as now, plus:
+    /// Tools in the system prompt's frozen set that are off now: their toolset hidden, or no
+    /// folder for them. Told to the model in the next message: "Tools off now: …".
+    #[serde(default)]
+    pub tools_off: Vec<String>,
+}
+
+// chat_completions.rs: a spec can now come from a stored system entry as well as from this build.
+pub struct ToolSpec { pub name: Cow<'static, str>, pub description: Cow<'static, str>, pub parameters: Value }
+
+// chat_store.rs
+pub struct History {
+    pub system: Option<String>,
+    /// The newest system entry's frozen tools; `None` for one from before this change.
+    pub tools: Option<Vec<ToolSpec>>,
+    pub messages: Vec<Message>,
+}
+```
+
+- **One request path.** The five places that call `tools::offered_specs` for a request
+  (`chat.rs`: the turn, the request view, the estimate, the context panel, and new sessions) take
+  the history's frozen tools, else the offered ones.
+- **Claude's thinking boundary moves** from the newest compaction to the newest system entry,
+  which covers both compaction and a re-freeze. `Native::after_compaction` is renamed for that.
+
+## Tests
+
+- **Tools off:** hiding a toolset between turns leaves the next request's `tools` byte-identical,
+  and that request's user message says the tool is off. A call to it is refused, as now.
+- **Tool on:** adding the first folder to a chat writes a fresh system entry whose tools include
+  the file tools. Replies before it lose Claude's thinking, and replies after keep it.
+- **Old data:** a branch whose system entry has no frozen tools sends the tools offered now.
+- **A deploy's text:** a system entry with older tool text is sent as stored.
+- Each test is watched failing with its step reverted.
+
+**End to end, free.** A fake Ollama logs request bodies over three turns with a toolset hidden in
+between. Check that the `tools` array is identical, the off note arrives, and adding a folder
+re-freezes once.
+
+**Paid, with your approval at the time (under $0.01).** Repeat session 4's turn 4 on Haiku 5.5:
+the call after hiding a toolset should read the cache, where today it re-writes 12,798 tokens.
+
+## Steps
+
+1. **Structural:** `ToolSpec` owns its text (`Cow`), with tests unchanged.
+2. **System entries freeze the tools,** and every call sends the newest system entry's tools.
+3. **A tool turned off is told, not removed** (`tools_off`, the change text).
+4. **A tool turned on that isn't frozen writes a fresh system entry,** and the thinking boundary
+   moves to the newest system entry.
+5. **Docs:** `ARCHITECTURE.md` and the module comments.
+
+## Risks, rollback, observable changes
+
+- **Size:** each system entry grows by the tools' JSON, about 2,300 tokens' worth (estimated
+  from the paid check's first call). System entries are rare: a branch's start, compactions and
+  re-freezes.
+- **Rollback:** revert the commits. Older builds ignore the extra JSON fields, since neither type
+  denies unknown fields, so stored entries stay readable.
+- **Observable changes:**
+  - the next-request view shows the frozen tools;
+  - a hidden toolset stays in an open chat's request, refused;
+  - the transcript gets a "System prompt" row when a tool is turned on;
+  - `ContextSnapshot` gains `tools_off` (TS binding).

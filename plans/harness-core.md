@@ -41,9 +41,12 @@ cost was $0.0752 in all ($0.0079 + $0.0099 + $0.0575), as estimated from OpenRou
   - 3a31ef0: the summarizer took the 2,000-character cut of a tool result for what the agent
     saw. It wrote that the code words were never seen, and the agent disowned its own correct
     answer.
-- **Found, left as follow-ups:**
-  - Earlier turns' Claude thinking is stripped, so a new turn's cache stops at the previous
-    turn's first tool call. Turn 3 re-wrote 8,829 tokens it could have read.
+- **Found after the check:**
+  - Earlier turns' Claude thinking was stripped, so a new turn's cache stopped at the previous
+    turn's first tool call. Turn 3 re-wrote 8,829 tokens it could have read. Fixed in d125de3:
+    thinking goes back in every turn since the last compaction, and the same turn then read
+    12,601 of 12,937 tokens. A tools change still breaks the cache and the thinking; the plan
+    for that is `plans/append-only-requests.md`.
   - Haiku 5.5 enforces its thinking-history check only on accounts created on or after
     2026-08-31, and on an older account a stale block passes silently. "No errors" therefore
     proves the between-turn case only by construction: thinking is replayed only within the
