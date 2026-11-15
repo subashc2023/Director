@@ -17,6 +17,7 @@ use serde::Serialize;
 use serde_json::Value;
 use ts_rs::TS;
 
+use crate::budget;
 use crate::chat_completions::{Completion, Message, Native, ToolCall, ToolSpec};
 use crate::compaction::{self, Transcript};
 use crate::context::{self, ChatContext, ContextSnapshot};
@@ -787,21 +788,22 @@ pub fn deliver_or_end(conn: &Connection, session: i64) -> rusqlite::Result<bool>
     Ok(false)
 }
 
-/// The session's turn has ended, however it did: nothing more is queued for it, and what is
-/// queued waits for the next message.
+/// The session's turn has ended, however it did: nothing more is queued for it, what is queued
+/// waits for the next message, and nothing is held against its budget (`budget::release`).
 pub fn end_turn(conn: &Connection, session: i64) -> rusqlite::Result<()> {
     conn.execute(
         "UPDATE chat_sessions SET turn = NULL WHERE id = ?1",
         [session],
     )?;
-    Ok(())
+    budget::release(conn, session)
 }
 
 /// At startup, before anything is served: repairs (`repair`) every session a turn was running in
 /// when the last process ended, so its transcript says so without a message sent, and marks no
-/// session as running one. A turn that had stopped to ask the user sets its question just before
-/// it ends, so such a session keeps its question. What is queued waits for the next message, as
-/// after any turn. How many were repaired. Call it in a transaction.
+/// session as running one or holding anything against its budget. A turn that had stopped to ask
+/// the user sets its question just before it ends, so such a session keeps its question. What is
+/// queued waits for the next message, as after any turn. How many were repaired. Call it in a
+/// transaction.
 pub fn repair_interrupted(conn: &Connection) -> rusqlite::Result<usize> {
     let sessions: Vec<i64> = conn
         .prepare(
@@ -814,6 +816,11 @@ pub fn repair_interrupted(conn: &Connection) -> rusqlite::Result<usize> {
     }
     conn.execute(
         "UPDATE chat_sessions SET turn = NULL WHERE turn IS NOT NULL",
+        [],
+    )?;
+    // What a turn cut off by the crash, or one whose task panicked, held.
+    conn.execute(
+        "UPDATE chat_sessions SET reserved_nanos = 0 WHERE reserved_nanos <> 0",
         [],
     )?;
     Ok(sessions.len())
@@ -1753,6 +1760,36 @@ mod tests {
         );
         assert_eq!(turns, [None, None, None]);
         assert_eq!(awaiting, [None, Some("a".to_owned()), Some("a".to_owned())]);
+    }
+
+    /// What a turn held against its chat's budget (`budget::reserve`) is let go when the turn
+    /// ends, and at startup for a turn the last process never ended.
+    #[tokio::test]
+    async fn what_a_turn_held_against_a_budget_is_let_go_when_it_ends_and_at_startup() {
+        let db = open().await;
+        let (ended, started) = db
+            .call(|conn| {
+                conn.execute_batch(
+                    "INSERT INTO chat_sessions (title, model) VALUES ('test', 'm');
+                     UPDATE chat_sessions SET role = 'worker', budget_nanos = 100,
+                                              reserved_nanos = 40;",
+                )?;
+                begin_turn(conn, 1, TurnKind::Messages)?;
+                begin_turn(conn, 2, TurnKind::Messages)?;
+                let held = || {
+                    conn.prepare("SELECT reserved_nanos FROM chat_sessions ORDER BY id")?
+                        .query_map([], |row| row.get(0))?
+                        .collect::<rusqlite::Result<Vec<i64>>>()
+                };
+                end_turn(conn, 1)?;
+                let ended = held()?;
+                repair_interrupted(conn)?;
+                Ok((ended, held()?))
+            })
+            .await
+            .unwrap();
+        assert_eq!(ended, [0, 40]);
+        assert_eq!(started, [0, 0]);
     }
 
     /// Each tool result as (call id, output, is_error), in order.

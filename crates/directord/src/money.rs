@@ -3,15 +3,24 @@
 
 use std::fmt;
 
-use serde::Serialize;
+use serde::{Deserialize, Deserializer, Serialize};
 use ts_rs::TS;
 
 /// US dollars as integer nanodollars (1e-9 USD). Exact, and always within
 /// `±UsdNanos::MAX_ABS_USD`, so it stays exact as a JavaScript number (2^53 nanodollars is
-/// about $9,007,199) when the UI reads it from JSON. Serializes as a bare integer.
+/// about $9,007,199) when the UI reads it from JSON. Serializes as a bare integer, and is read
+/// back from one (a budget the UI sends).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, TS)]
 #[ts(export)]
 pub struct UsdNanos(i64);
+
+/// An integer outside `±MAX_ABS_USD`, or anything but an integer, is refused.
+impl<'de> Deserialize<'de> for UsdNanos {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let nanos = i64::deserialize(deserializer)?;
+        Self::from_nanos(nanos).map_err(serde::de::Error::custom)
+    }
+}
 
 const NANOS_PER_USD: i64 = 1_000_000_000;
 
@@ -163,5 +172,18 @@ mod tests {
     fn serializes_as_a_bare_integer() {
         let json = serde_json::to_string(&UsdNanos::from_usd(1.5).unwrap()).unwrap();
         assert_eq!(json, "1500000000");
+    }
+
+    #[test]
+    fn reads_back_a_bare_integer_within_the_ceiling() {
+        let read = |json: &str| serde_json::from_str::<UsdNanos>(json);
+        assert_eq!(
+            read("1500000000").unwrap(),
+            UsdNanos::from_usd(1.5).unwrap()
+        );
+        assert_eq!(read("-1").unwrap().nanos(), -1);
+        for bad in ["9000000000000001", "1.5", "\"1\"", "null"] {
+            assert!(read(bad).is_err(), "{bad}");
+        }
     }
 }

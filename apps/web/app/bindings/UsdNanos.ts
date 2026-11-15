@@ -3,6 +3,7 @@
 /**
  * US dollars as integer nanodollars (1e-9 USD). Exact, and always within
  * `±UsdNanos::MAX_ABS_USD`, so it stays exact as a JavaScript number (2^53 nanodollars is
- * about $9,007,199) when the UI reads it from JSON. Serializes as a bare integer.
+ * about $9,007,199) when the UI reads it from JSON. Serializes as a bare integer, and is read
+ * back from one (a budget the UI sends).
  */
 export type UsdNanos = number;

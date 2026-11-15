@@ -77,6 +77,27 @@ pub struct Route {
     pub machine: Option<OnMachine>,
 }
 
+/// Why the most a call can cost isn't known before it is made (`Inference::worst_case`).
+#[derive(Debug)]
+pub enum Unpriced {
+    /// OpenRouter's price list, which prices the model, can't be read now.
+    NoPriceList(ChatError),
+    /// The price list has no fixed price for the model: it isn't listed, or its price varies (a
+    /// router's).
+    NoPrice,
+}
+
+impl std::fmt::Display for Unpriced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Unpriced::NoPriceList(err) => {
+                write!(f, "{}", list_failure("OpenRouter's price list", err))
+            }
+            Unpriced::NoPrice => write!(f, "OpenRouter's price list has no fixed price for it"),
+        }
+    }
+}
+
 /// How a model call that was started ended.
 #[derive(Debug)]
 pub enum Ended {
@@ -535,6 +556,32 @@ impl Inference {
         }
     }
 
+    /// The most a call to `model` on `route` can cost, before it is made: `prompt_tokens` (an
+    /// estimate) and at most `output_tokens`, at its prices (`pricing::worst_case`). OpenRouter's
+    /// model is priced as its own catalog entry, Anthropic's and OpenAI's as the entry their
+    /// calls are priced as; a free provider's call costs nothing.
+    pub async fn worst_case(
+        &self,
+        route: &Route,
+        model: &str,
+        prompt_tokens: u32,
+        output_tokens: u32,
+    ) -> Result<UsdNanos, Unpriced> {
+        let priced_as = match route.provider.pricing {
+            Pricing::Free => return Ok(UsdNanos::ZERO),
+            Pricing::Reported => None,
+            Pricing::Catalog { author, slug } => Some((author, slug)),
+        };
+        let catalog = self.prices.catalog().await.map_err(Unpriced::NoPriceList)?;
+        let priced = match priced_as {
+            Some((author, slug)) => pricing::find(&catalog, author, slug, model),
+            None => catalog.iter().find(|listed| listed.summary.id == model),
+        };
+        priced
+            .and_then(|priced| pricing::worst_case(priced, prompt_tokens, output_tokens))
+            .ok_or(Unpriced::NoPrice)
+    }
+
     /// What Anthropic's model list says of `model`, read when `anthropic_models` doesn't name it.
     /// A model the fresh list doesn't name either gets the default: no adaptive thinking (the
     /// call goes without asking for it), no known window. When the list can't be read, that is
@@ -855,6 +902,72 @@ mod tests {
 
     fn down() -> Reply {
         Reply::json(503, json!({ "error": { "message": "down" } }))
+    }
+
+    /// The most a call of 1000 prompt tokens and 100 reply tokens to `model` at `provider_id`
+    /// can cost.
+    async fn worst(
+        inference: &Inference,
+        provider_id: &str,
+        model: &str,
+    ) -> Result<UsdNanos, Unpriced> {
+        let route = on(Team::FIRST, provider(provider_id));
+        inference.worst_case(&route, model, 1_000, 100).await
+    }
+
+    #[tokio::test]
+    async fn a_calls_worst_case_is_priced_as_the_call_would_be_and_a_free_providers_is_zero() {
+        let entry = |id: &str, prompt: &str| {
+            json!({
+                "id": id,
+                "name": id,
+                "context_length": 200000,
+                "architecture": { "input_modalities": ["text"], "output_modalities": ["text"] },
+                "pricing": { "prompt": prompt, "completion": "0.000005" },
+                "supported_parameters": ["tools"],
+            })
+        };
+        let fake = FakeEndpoint::start(vec![Reply::json(
+            200,
+            json!({ "data": [
+                entry("vendor/model", "0.000001"),
+                entry("anthropic/claude-haiku-5.5", "0.000002"),
+                entry("openrouter/auto", "-1"),
+            ] }),
+        )])
+        .await;
+        let priced = inference(&fake, all_keys());
+        let usd = |nanos| UsdNanos::from_nanos(nanos).unwrap();
+
+        // 1000 at $1/M and 100 at $5/M.
+        let openrouter = worst(&priced, "openrouter", "vendor/model").await;
+        assert_eq!(openrouter.unwrap(), usd(1_500_000));
+        // A dated Claude id is priced as its undated entry: 1000 at $2/M and 100 at $5/M.
+        let claude = worst(&priced, "anthropic", "claude-haiku-5-5-20261007").await;
+        assert_eq!(claude.unwrap(), usd(2_500_000));
+        // A router's price varies, and a model the list lacks has none.
+        let router = worst(&priced, "openrouter", "openrouter/auto").await;
+        assert!(matches!(router, Err(Unpriced::NoPrice)), "{router:?}");
+        let unlisted = worst(&priced, "openai", "gpt-unlisted").await;
+        assert!(matches!(unlisted, Err(Unpriced::NoPrice)), "{unlisted:?}");
+        assert_eq!(
+            worst(&priced, "ollama", "llama3").await.unwrap(),
+            UsdNanos::ZERO
+        );
+        assert_eq!(fake.seen().len(), 1, "one read of the price list");
+
+        let unreadable = FakeEndpoint::start(vec![down()]).await;
+        let why = worst(
+            &inference(&unreadable, all_keys()),
+            "openrouter",
+            "vendor/model",
+        )
+        .await;
+        assert!(matches!(why, Err(Unpriced::NoPriceList(_))), "{why:?}");
+        assert_eq!(
+            why.unwrap_err().to_string(),
+            "OpenRouter's price list is unavailable: HTTP 503: down"
+        );
     }
 
     #[tokio::test]

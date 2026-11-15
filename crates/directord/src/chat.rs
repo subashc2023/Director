@@ -47,6 +47,7 @@ use tokio::time::Instant;
 use ts_rs::TS;
 
 use crate::auth::UserId;
+use crate::budget;
 use crate::chat_completions::{
     Call, CallOptions, ChatError, Completion, Delta, FinishReason, Message, ToolCall, ToolSpec,
     tools_json,
@@ -63,8 +64,8 @@ use crate::openrouter::OpenRouter;
 use crate::providers::{self, Base, NotReady, ProviderDef};
 use crate::sentinel::{self, DENIALS_IN_A_ROW, Sentinel, Stage, Verdict};
 use crate::sessions::{
-    self, NewSession, NewSessionReply, QueuedMessage, Session, SessionContext, SessionDefaults,
-    SessionState, SessionUpdate,
+    self, NewSession, NewSessionReply, QueuedMessage, Role, Session, SessionContext,
+    SessionDefaults, SessionState, SessionUpdate,
 };
 use crate::teams::{self, Team};
 use crate::tools::{self, Policy, Tool, ToolSettings, ToolsetInfo};
@@ -97,8 +98,7 @@ const TURN_LIMITS: TurnLimits = TurnLimits {
 const MODEL_ATTEMPTS: u32 = 4;
 /// The longest wait before a retry, whatever a provider's `Retry-After` asks.
 const MAX_RETRY_WAIT: Duration = Duration::from_secs(60);
-/// Why a chat can't use its team's keys or projects. Only possible once an account can leave a
-/// team.
+/// Why a chat can't use its team's keys. Only possible once an account can leave a team.
 const NOT_IN_TEAM: &str = "this chat's account is no longer in the team that pays for it";
 /// Why a session can't be on provider `machine` as asked.
 const NEEDS_MODEL_MACHINE: &str = "a session on provider machine needs model_machine_id: one of \
@@ -220,9 +220,11 @@ pub struct LiveUpdate {
     pub waiting: bool,
 }
 
-/// The chat's context as its settings give it: where its tools run, its folders, and the tools
-/// it is offered. The date is filled in when it is stored (`chat_store::refresh_context`).
+/// The chat's context as its settings give it: its role, where its tools run, its folders, and
+/// the tools it is offered. The date is filled in when it is stored
+/// (`chat_store::refresh_context`).
 fn chat_context(
+    role: Option<Role>,
     machine: Option<&OnMachine>,
     folders: &[String],
     offered: Vec<ToolSpec>,
@@ -236,6 +238,7 @@ fn chat_context(
     };
     ChatContext {
         snapshot: ContextSnapshot {
+            role,
             computer,
             os,
             folders: folders.to_vec(),
@@ -255,6 +258,7 @@ fn fallback_prompt(
     settings: &sessions::Settings,
 ) -> rusqlite::Result<String> {
     let mut context = chat_context(
+        settings.role,
         settings.machine.as_ref(),
         &settings.folders,
         offered_tools(settings),
@@ -579,6 +583,8 @@ pub enum SessionError {
     AwaitingDecision,
     /// The queued message was already stored by its turn, or taken back.
     NotQueued,
+    /// The account has a foreman already: this session.
+    HasForeman(i64),
     /// The session's machine couldn't check its folders: offline, busy, no answer in time, or a
     /// wrong answer. The message says which.
     Machine(String),
@@ -618,6 +624,10 @@ impl IntoResponse for SessionError {
                 StatusCode::NOT_FOUND,
                 "that message isn't queued any more: its turn took it, or it was taken back"
                     .to_owned(),
+            ),
+            SessionError::HasForeman(id) => (
+                StatusCode::CONFLICT,
+                format!("you have a foreman already: chat {id}"),
             ),
             SessionError::Machine(message) => (StatusCode::SERVICE_UNAVAILABLE, message),
             SessionError::Db(err) => return ApiError::from(err).into_response(),
@@ -802,12 +812,13 @@ impl Chat {
     /// this computer's disk (`Settings::this_computer`).
     async fn read_context(
         &self,
+        role: Option<Role>,
         machine: Option<&OnMachine>,
         folders: &[String],
         offered: Vec<ToolSpec>,
         this_computer: bool,
     ) -> (ChatContext, Option<String>) {
-        let mut context = chat_context(machine, folders, offered);
+        let mut context = chat_context(role, machine, folders, offered);
         if folders.is_empty() {
             return (context, None);
         }
@@ -863,6 +874,7 @@ impl Chat {
             .await?;
         Ok(self
             .read_context(
+                settings.role,
                 settings.machine.as_ref(),
                 &settings.folders,
                 offered_tools(&settings),
@@ -966,6 +978,28 @@ impl Chat {
         if let Some(tokens) = input.max_output_tokens {
             sessions::check_max_output_tokens(tokens).map_err(SessionError::Invalid)?;
         }
+        let foreman_budget = match (input.role, input.budget) {
+            (None, None) => None,
+            (Some(Role::Foreman), Some(budget)) => {
+                sessions::check_budget(budget).map_err(SessionError::Invalid)?;
+                Some(budget)
+            }
+            (Some(Role::Foreman), None) => {
+                return Err(SessionError::Invalid("a foreman needs a budget".into()));
+            }
+            (Some(Role::Manager | Role::Worker), _) => {
+                return Err(SessionError::Invalid(
+                    "only a foreman is started here; managers and workers are hired by agents"
+                        .into(),
+                ));
+            }
+            (None, Some(_)) => {
+                return Err(SessionError::Invalid(
+                    "only an agent has a budget: give the role too".into(),
+                ));
+            }
+        };
+        let role = foreman_budget.map(|_| Role::Foreman);
         let team = self.team(user, input.team_id).await?;
         let model_machine = self
             .model_machine(user, provider, input.model_machine_id)
@@ -987,7 +1021,7 @@ impl Chat {
         let offered = tools::offered_specs(&tools.hidden_toolsets, !folders.is_empty());
         // Folders on this computer passed its check above, so the account may use it.
         let (context, unread) = self
-            .read_context(machine.as_ref(), &folders, offered, true)
+            .read_context(role, machine.as_ref(), &folders, offered, true)
             .await;
         let machine_id = machine.map(|machine| machine.id);
 
@@ -1018,6 +1052,12 @@ impl Chat {
                 let owner = sessions::Owner { user, team };
                 let mut session =
                     sessions::create(&tx, owner, &title, &model, &tools, provider.id, options)?;
+                if let Some(budget) = foreman_budget {
+                    match sessions::make_foreman(&tx, user, session.id, budget)? {
+                        Ok(foreman) => session = foreman,
+                        Err(existing) => return Ok(Err(SessionError::HasForeman(existing))),
+                    }
+                }
                 if !folders.is_empty() || machine_id.is_some() || model_machine_id.is_some() {
                     let changes = sessions::Changes {
                         folders: (!folders.is_empty() || machine_id.is_some()).then_some(
@@ -1046,11 +1086,11 @@ impl Chat {
         Ok(NewSessionReply { session, entry })
     }
 
-    /// Changes the session's provider, model, thinking level, reply limit, folders, team and/or
-    /// tool settings; applies from its next model call. A new provider or model is checked against the other as
-    /// they will be after the change: an OpenRouter session can't take `claude-haiku-5-5`, nor
-    /// move to OpenRouter while it keeps that model. A new provider must be one the session's team
-    /// may use (`Inference::base_for`).
+    /// Changes the session's provider, model, thinking level, reply limit, folders, team, tool
+    /// settings and/or an agent's budget; applies from its next model call. A new provider or
+    /// model is checked against the other as they will be after the change: an OpenRouter session
+    /// can't take `claude-haiku-5-5`, nor move to OpenRouter while it keeps that model. A new
+    /// provider must be one the session's team may use (`Inference::base_for`).
     pub async fn update(
         &self,
         user: UserId,
@@ -1072,6 +1112,10 @@ impl Chat {
         let effort = update.effort;
         let max_output_tokens = update.max_output_tokens;
         let team_id = update.team_id;
+        let budget = update.budget;
+        if let Some(budget) = budget {
+            sessions::check_budget(budget).map_err(SessionError::Invalid)?;
+        }
         if let Some(provider) = &provider {
             providers::check_provider(provider).map_err(SessionError::Invalid)?;
         }
@@ -1114,6 +1158,11 @@ impl Chat {
                 let Some(current) = sessions::get(&tx, user, id)? else {
                     return Ok(Ok(None));
                 };
+                if budget.is_some() && current.role.is_none() {
+                    return Ok(Err(
+                        "only an agent has a budget, and this is a plain chat".into()
+                    ));
+                }
                 if model.is_some() || provider.is_some() {
                     let pair =
                         providers::check_provider(provider.as_deref().unwrap_or(&current.provider))
@@ -1190,6 +1239,7 @@ impl Chat {
                             paths,
                         }),
                     team_id,
+                    budget,
                 };
                 let session = sessions::update(&tx, user, id, &changes)?;
                 tx.commit()?;
@@ -2088,6 +2138,7 @@ async fn drive_turn(
                     )
                     .await
                 }
+                Compacted::Refused(why) => notice(db, session, why).await,
             };
         }
     }
@@ -2180,6 +2231,7 @@ async fn drive_turn(
                     );
                     return notice(db, session, why).await;
                 }
+                Compacted::Refused(why) => return notice(db, session, why).await,
             }
         };
         let messages = request_messages(system, history);
@@ -2196,6 +2248,9 @@ async fn drive_turn(
             tools: &specs,
             on_delta: &on_delta,
         };
+        if let Err(why) = turn.reserve(&settings, &route, estimate).await? {
+            return notice(db, session, why).await;
+        }
         let (reply, cut) = match turn.call_model(&route, &call).await? {
             Called::Replied(reply) => (reply, false),
             Called::Cut { cost } => (cut_reply(&live.borrow(), &settings.model, cost), true),
@@ -2214,6 +2269,7 @@ async fn drive_turn(
                         continue 'calls;
                     }
                     Compacted::Stopped => return Ok(()),
+                    Compacted::Refused(why) => return notice(db, session, why).await,
                     Compacted::NothingToDo | Compacted::Failed(_) => {
                         let why = format!(
                             "The model call failed: {}. Compacting the conversation didn't \
@@ -2235,7 +2291,12 @@ async fn drive_turn(
         let (team, provider) = (route.team.id, route.provider.id);
         let entry = db
             .call(move |conn| {
-                chat_store::insert_assistant(conn, session, Some(team), provider, &stored)
+                let tx = conn.transaction()?;
+                let entry =
+                    chat_store::insert_assistant(&tx, session, Some(team), provider, &stored)?;
+                budget::release(&tx, session)?;
+                tx.commit()?;
+                Ok(entry)
             })
             .await?;
         live.send_modify(|live| live.entry = Some(entry));
@@ -2356,6 +2417,9 @@ enum Compacted {
     Stopped,
     /// The summary call failed, or gave no summary: why, for a notice.
     Failed(String),
+    /// The summary call wasn't made: the session's budget can't hold it (`Turn::reserve`). The
+    /// notice to write.
+    Refused(String),
 }
 
 impl Turn<'_> {
@@ -2402,6 +2466,53 @@ impl Turn<'_> {
         }
     }
 
+    /// Holds the most the next model call can cost against the session's budget, when it has
+    /// one (`budget::reserve`): a prompt of about `prompt_tokens`, and the session's reply limit.
+    /// Storing the call's reply, or the turn's end, lets go of it. `Err` with the notice when the
+    /// call can't be made: what it could cost isn't known, or doesn't fit what is left.
+    async fn reserve(
+        &self,
+        settings: &sessions::Settings,
+        route: &Route,
+        prompt_tokens: u32,
+    ) -> rusqlite::Result<Result<(), String>> {
+        if settings.budget.is_none() {
+            return Ok(Ok(()));
+        }
+        let output_tokens = settings.options.output_limit();
+        let worst = self
+            .inference
+            .worst_case(route, &settings.model, prompt_tokens, output_tokens)
+            .await;
+        let worst = match worst {
+            Ok(worst) => worst,
+            Err(why) => {
+                return Ok(Err(format!(
+                    "Stopped: what a call to {} could cost isn't known, so this chat's budget \
+                     can't hold it: {why}.",
+                    settings.model
+                )));
+            }
+        };
+        let session = self.session;
+        let held = self
+            .db
+            .call(move |conn| {
+                let tx = conn.transaction()?;
+                let held = budget::reserve(&tx, session, worst)?;
+                tx.commit()?;
+                Ok(held)
+            })
+            .await?;
+        Ok(held.map_err(|short| {
+            format!(
+                "Stopped: the next call could cost up to ${worst}, and this chat's budget of ${} \
+                 has ${} left. Raise the budget, then send a message to go on.",
+                short.budget, short.left
+            )
+        }))
+    }
+
     /// The branch's context size as the next call would send it (`chat_store::context_estimate`),
     /// for a compaction's `tokens_before`.
     async fn estimate(&self) -> rusqlite::Result<u32> {
@@ -2446,6 +2557,13 @@ impl Turn<'_> {
             window,
             output_limit,
         );
+        let prompt_chars = compaction::SUMMARY_PROMPT.chars().count() + request.chars().count();
+        if let Err(why) = self
+            .reserve(settings, route, compaction::tokens(prompt_chars))
+            .await?
+        {
+            return Ok(Compacted::Refused(why));
+        }
         let messages = [
             Message::System(compaction::SUMMARY_PROMPT.to_owned()),
             Message::User(request),
@@ -2516,6 +2634,7 @@ impl Turn<'_> {
                     &reply,
                     &new,
                 )?;
+                budget::release(&tx, session)?;
                 tx.commit()?;
                 Ok(id)
             })
@@ -3238,6 +3357,7 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
+    use crate::budget::AgentBudget;
     use crate::chat_completions::fake::{FakeEndpoint, Reply};
     use crate::keys::Keys;
     use crate::openrouter::INFERENCE_KEY_VAR;
@@ -9663,5 +9783,383 @@ mod tests {
         let response = app.oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
         assert_eq!(awaiting(&h).await.as_deref(), Some("a"));
+    }
+
+    // Foremen and budgets.
+
+    fn usd(nanos: i64) -> UsdNanos {
+        UsdNanos::from_nanos(nanos).unwrap()
+    }
+
+    /// OpenRouter's price list with the harness's model, `vendor/model`, at $1 per million prompt
+    /// tokens and $5 per million reply tokens.
+    fn vendor_model_prices() -> Reply {
+        Reply::json(
+            200,
+            json!({ "data": [{
+                "id": "vendor/model",
+                "name": "Vendor Model",
+                "context_length": 200000,
+                "architecture": { "input_modalities": ["text"], "output_modalities": ["text"] },
+                "pricing": { "prompt": "0.000001", "completion": "0.000005" },
+                "supported_parameters": ["tools"],
+            }] }),
+        )
+    }
+
+    /// Gives `h` a chat whose price list is read from `h.fake`, as the next reply of its script,
+    /// so calls to `vendor/model` have a price (`vendor_model_prices`). Read before the first call
+    /// (for the model's window), then kept.
+    fn read_prices_from_the_fake(h: &mut Harness) {
+        let keys = Keys::detached(&[(INFERENCE_KEY_VAR, "sk-test")]);
+        let price_list = OpenRouter::new(h.fake.base.clone(), Arc::clone(&keys)).unwrap();
+        let base = h.fake.base.clone();
+        let machines = Arc::clone(&h.chat.env.machines);
+        let inference = Inference::new(
+            keys,
+            PriceBook::new(Arc::new(price_list)),
+            "vendor/model".into(),
+            Arc::clone(&machines),
+            move |_| Some(base.clone()),
+        );
+        h.chat = Arc::new(
+            Chat::new(
+                h.db.clone(),
+                Arc::new(inference),
+                keyless_openrouter(),
+                machines,
+                DEFAULT_MAX_TURNS,
+            )
+            .with_limits(retrying_after(Duration::ZERO)),
+        );
+    }
+
+    /// Makes `session` its account's foreman with a budget of `budget` nanodollars, and a reply
+    /// limit of 1000 tokens: a call to `vendor/model` with a prompt under 2000 tokens can then
+    /// cost between $0.005 and $0.007.
+    async fn make_foreman(h: &Harness, session: i64, budget: i64) {
+        h.db.call(move |conn| {
+            conn.execute(
+                "UPDATE chat_sessions
+                 SET role = 'foreman', budget_nanos = ?2, max_output_tokens = 1000 WHERE id = ?1",
+                rusqlite::params![session, budget],
+            )
+        })
+        .await
+        .unwrap();
+    }
+
+    /// A reply that calls `calculate` once and reports costing `cost` dollars.
+    fn calculate_costing(cost: f64) -> Reply {
+        Reply::json(
+            200,
+            json!({
+                "model": "vendor/model-answered",
+                "choices": [{ "index": 0, "finish_reason": "tool_calls", "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{ "id": "c1", "type": "function",
+                                     "function": { "name": "calculate", "arguments": ONE } }],
+                } }],
+                "usage": { "prompt_tokens": 100, "completion_tokens": 20, "cost": cost },
+            }),
+        )
+    }
+
+    async fn agent_budget(h: &Harness, session: i64) -> Option<AgentBudget> {
+        h.chat.context(h.user, session).await.unwrap().agent
+    }
+
+    #[tokio::test]
+    async fn a_foreman_stops_before_a_call_its_budget_cant_hold_and_goes_on_once_it_is_raised() {
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            calculate_costing(0.006),
+            text_reply("Done."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 10_000_000).await;
+
+        // The first call fits $0.01; the second, after $0.006 spent, can't.
+        let entries = h.say("go").await;
+        assert_eq!(
+            kinds(&entries),
+            ["user", "assistant", "tool_result", "notice"]
+        );
+        let notice = notice_text(&entries[3]);
+        assert!(
+            notice.starts_with("Stopped: the next call could cost up to $0.00"),
+            "{notice}"
+        );
+        assert!(
+            notice.ends_with(
+                "and this chat's budget of $0.01 has $0.004 left. Raise the budget, then send a \
+                 message to go on."
+            ),
+            "{notice}"
+        );
+        assert_eq!(h.fake.seen().len(), 2, "the price list and one call");
+        assert_eq!(
+            agent_budget(&h, SESSION).await,
+            Some(AgentBudget {
+                budget: usd(10_000_000),
+                spent: usd(6_000_000),
+                reserved: UsdNanos::ZERO,
+                left: usd(4_000_000),
+            })
+        );
+
+        let uri = format!("/sessions/{SESSION}");
+        let raise = Some(json!({ "budget": 20_000_000 }));
+        let (status, body) = call(&app(&h), Method::PATCH, &uri, raise).await;
+        assert_eq!(
+            (status, &body["budget"]),
+            (StatusCode::OK, &json!(20_000_000))
+        );
+        let entries = h.say("go on").await;
+        assert_eq!(kinds(&entries)[4..], ["user", "assistant"]);
+        assert_eq!(h.fake.seen().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_model_whose_price_isnt_known_is_refused_to_a_foreman_and_runs_in_a_plain_chat() {
+        // The harness's price list can't be read.
+        let h = harness(vec![text_reply("Plain.")]).await;
+        let plain = h.new_session("vendor/model").await;
+        make_foreman(&h, SESSION, 10_000_000).await;
+
+        let entries = h.say("go").await;
+        assert_eq!(kinds(&entries), ["user", "notice"]);
+        let notice = notice_text(&entries[1]);
+        assert!(
+            notice.starts_with(
+                "Stopped: what a call to vendor/model could cost isn't known, so this chat's \
+                 budget can't hold it: OpenRouter's price list "
+            ),
+            "{notice}"
+        );
+        assert!(h.fake.seen().is_empty());
+
+        let entries = h.say_in(plain, "go").await;
+        assert_eq!(kinds(&entries), ["user", "assistant"]);
+        assert_eq!(agent_budget(&h, plain).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_call_in_flight_holds_its_worst_case_until_its_reply_takes_its_place() {
+        let g = gated(vec![text_reply("Done.")]);
+        let mut script = vec![vendor_model_prices()];
+        script.extend(g.replies);
+        let mut h = harness(script).await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 10_000_000).await;
+
+        h.chat
+            .send(h.user, SESSION, "go".into(), None)
+            .await
+            .unwrap();
+        g.arrived.wait(0).await;
+        let held = agent_budget(&h, SESSION).await.unwrap();
+        assert!(
+            (usd(5_000_000)..=usd(7_000_000)).contains(&held.reserved),
+            "{held:?}"
+        );
+        assert_eq!(
+            (held.spent, held.left),
+            (UsdNanos::ZERO, usd(10_000_000 - held.reserved.nanos()))
+        );
+
+        g.gates[0].notify_one();
+        h.chat.wait_for_turn(SESSION).await;
+        // The reply reported $0.0000125.
+        assert_eq!(
+            agent_budget(&h, SESSION).await,
+            Some(AgentBudget {
+                budget: usd(10_000_000),
+                spent: usd(12_500),
+                reserved: UsdNanos::ZERO,
+                left: usd(10_000_000 - 12_500),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stored_reply_lets_go_of_its_hold_before_its_tool_calls_run() {
+        let hello = json!({ "command": "echo hello" }).to_string();
+        // The sentinel's first stage, held while the test looks.
+        let screen = gated(vec![flagged()]);
+        let mut script = vec![
+            vendor_model_prices(),
+            calls_reply(&[("s1", "shell", &hello)]),
+        ];
+        script.extend(screen.replies);
+        script.extend([review_reply("deny", "high"), text_reply("Understood.")]);
+        let mut h = harness(script).await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 10_000_000).await;
+        let ws = h.files.path().join("ws");
+        let folders = json!([dunce::canonicalize(&ws).unwrap()]).to_string();
+        h.db.call(move |conn| {
+            conn.execute(
+                "UPDATE chat_sessions SET folders = ?1 WHERE id = ?2",
+                rusqlite::params![folders, SESSION],
+            )
+        })
+        .await
+        .unwrap();
+
+        h.chat
+            .send(h.user, SESSION, "say hello".into(), None)
+            .await
+            .unwrap();
+        screen.arrived.wait(0).await;
+        // The reply that asked for the call is stored with its cost, and holds nothing.
+        let between = agent_budget(&h, SESSION).await.unwrap();
+        assert_eq!(
+            (between.spent, between.reserved),
+            (usd(12_500), UsdNanos::ZERO)
+        );
+
+        screen.gates[0].notify_one();
+        h.chat.wait_for_turn(SESSION).await;
+        assert_eq!(
+            kinds(&h.transcript().await),
+            ["user", "assistant", "tool_result", "assistant"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_compaction_whose_call_the_budget_cant_hold_isnt_made() {
+        let long = "a".repeat(100_000);
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            text_reply(&long),
+            text_reply("ok"),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        h.say("first").await;
+        h.say("second").await;
+        // Its summary call can cost more than $0.005: its reply limit alone is 1000 tokens at $5
+        // per million.
+        make_foreman(&h, SESSION, 4_000_000).await;
+
+        let uri = format!("/sessions/{SESSION}/compact");
+        let (status, _) = call(&app(&h), Method::POST, &uri, Some(json!({}))).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        h.chat.wait_for_turn(SESSION).await;
+
+        let entries = h.transcript().await;
+        let notice = notice_text(entries.last().unwrap());
+        assert!(
+            notice.starts_with("Stopped: the next call could cost up to $0.0"),
+            "{notice}"
+        );
+        // The two replies cost $0.0000125 each.
+        assert!(
+            notice.contains("this chat's budget of $0.004 has $0.003975 left."),
+            "{notice}"
+        );
+        assert_eq!(h.fake.seen().len(), 3, "no summary call");
+    }
+
+    #[tokio::test]
+    async fn a_foreman_is_started_once_per_account_with_a_budget_and_is_told_its_role() {
+        // Its first turn stops before any call: the harness's prices can't be read.
+        let h = harness(vec![]).await;
+        let app = app(&h);
+        let new = |fields: Value| {
+            let mut body = json!({ "text": "hi", "hidden_toolsets": [], "tool_policies": {} });
+            body.as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            Some(body)
+        };
+        for (fields, why) in [
+            (json!({ "role": "foreman" }), "a foreman needs a budget"),
+            (
+                json!({ "role": "foreman", "budget": 0 }),
+                "budget must be more than 0",
+            ),
+            (json!({ "budget": 1 }), "only an agent has a budget"),
+            (
+                json!({ "role": "worker", "budget": 1 }),
+                "only a foreman is started here",
+            ),
+        ] {
+            let (status, body) = call(&app, Method::POST, "/sessions", new(fields.clone())).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{fields}");
+            assert!(body["error"].as_str().unwrap().starts_with(why), "{body}");
+        }
+
+        let foreman = json!({ "role": "foreman", "budget": 2_000_000_000 });
+        let (status, body) = call(&app, Method::POST, "/sessions", new(foreman.clone())).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(body["session"]["role"], "foreman");
+        assert_eq!(body["session"]["budget"], 2_000_000_000);
+        let id = body["session"]["id"].as_i64().unwrap();
+        h.chat.wait_for_turn(id).await;
+        let prompt = |session: i64| h.db.call(move |conn| chat_store::frozen(conn, session));
+        let told = prompt(id).await.unwrap().unwrap().system;
+        assert!(
+            told.starts_with(&format!(
+                "{}\n\n{}\n\nEnvironment:",
+                context::BASE_PROMPT,
+                context::FOREMAN_PROMPT
+            )),
+            "{told}"
+        );
+
+        // A second one is refused, and nothing of it is stored.
+        let (status, body) = call(&app, Method::POST, "/sessions", new(foreman)).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(
+            body["error"],
+            format!("you have a foreman already: chat {id}")
+        );
+        let (_, listed) = call(&app, Method::GET, "/sessions", None).await;
+        assert_eq!(listed.as_array().unwrap().len(), 2);
+
+        // Its budget changes; a plain chat has none to change.
+        let patch = |session: i64, fields: Value| {
+            let app = app.clone();
+            async move {
+                call(
+                    &app,
+                    Method::PATCH,
+                    &format!("/sessions/{session}"),
+                    Some(fields),
+                )
+                .await
+            }
+        };
+        let (status, body) = patch(id, json!({ "budget": 3_000_000_000_i64 })).await;
+        assert_eq!(
+            (status, &body["budget"]),
+            (StatusCode::OK, &json!(3_000_000_000_i64))
+        );
+        let (status, _) = patch(id, json!({ "budget": 0 })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, body) = patch(SESSION, json!({ "budget": 1 })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body["error"],
+            "only an agent has a budget, and this is a plain chat"
+        );
+        let (_, context) = call(&app, Method::GET, &format!("/sessions/{id}/context"), None).await;
+        assert_eq!(
+            context["agent"],
+            json!({ "budget": 3_000_000_000_i64, "spent": 0, "reserved": 0,
+                    "left": 3_000_000_000_i64 })
+        );
+        let (_, context) = call(
+            &app,
+            Method::GET,
+            &format!("/sessions/{SESSION}/context"),
+            None,
+        )
+        .await;
+        assert_eq!(context["agent"], Value::Null);
     }
 }

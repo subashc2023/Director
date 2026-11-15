@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use ts_rs::TS;
 
 use crate::chat_completions::ToolSpec;
+use crate::sessions::Role;
 
 /// The start of every system prompt. It names no tool: the tools offered are in the request's
 /// own `tools`, and a chat may have none of the file tools.
@@ -28,6 +29,11 @@ rewritten in full.
 returns an error, say so.
 - When a wrong guess would be costly or hard to undo, ask first; otherwise act.
 - Keep replies short and plain, and show file paths in full.";
+
+/// What a foreman is told of its role, after `BASE_PROMPT`.
+pub const FOREMAN_PROMPT: &str = "\
+You are the user's foreman: the agent they hand their work to. Your model calls spend from a \
+budget the user set, so make each step worth its cost.";
 
 /// What "Computer" says for a chat whose tools run on the server itself.
 pub const THIS_COMPUTER: &str = "the Director's own server";
@@ -80,7 +86,13 @@ pub fn system_text(context: &ChatContext) -> String {
         lines.push(tools_line(snapshot));
     }
     lines.push(date_line(snapshot));
-    let mut text = format!("{BASE_PROMPT}\n\nEnvironment:\n{}", lines.join("\n"));
+    let mut text = BASE_PROMPT.to_owned();
+    match snapshot.role {
+        Some(Role::Foreman) => text.push_str(&format!("\n\n{FOREMAN_PROMPT}")),
+        // Managers and workers are hired by agents, which nothing does yet (`plans/foreman.md`).
+        Some(Role::Manager | Role::Worker) | None => {}
+    }
+    text.push_str(&format!("\n\nEnvironment:\n{}", lines.join("\n")));
     if !context.texts.is_empty() {
         text.push_str("\n\nProject instructions, from the chat's folders. Follow them:");
         for (file, body) in snapshot.instructions.iter().zip(&context.texts) {
@@ -195,6 +207,10 @@ fn skills_block(skills: &[Skill]) -> String {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct ContextSnapshot {
+    /// The chat's role, which the prompt describes after the base prompt; `null` for a plain
+    /// chat. A chat's role never changes. (Left out of entries from before roles.)
+    #[serde(default)]
+    pub role: Option<Role>,
     /// Where the chat's tools run: a machine's name, or the Director's own server.
     pub computer: String,
     /// That computer's OS, as Rust names it (`windows`, `linux`, `macos`).
@@ -294,6 +310,27 @@ mod tests {
              - Tools: none in this chat; you can only talk\n\
              - Date: 2026-11-14"
         ));
+    }
+
+    #[test]
+    fn a_foremans_prompt_says_its_role_after_the_base_prompt() {
+        let mut foreman = context(&["C:\\w"], true);
+        foreman.snapshot.role = Some(Role::Foreman);
+        let prompt = system_text(&foreman);
+        assert!(
+            prompt.starts_with(&format!(
+                "{BASE_PROMPT}\n\n{FOREMAN_PROMPT}\n\nEnvironment:\n"
+            )),
+            "{prompt}"
+        );
+        assert!(!system_text(&context(&["C:\\w"], true)).contains(FOREMAN_PROMPT));
+        // A snapshot stored before roles is a plain chat's.
+        let old: ContextSnapshot = serde_json::from_str(
+            r#"{"computer":"TOWER","os":"windows","folders":[],"tools":true,"date":"2026-11-14",
+                "instructions":[],"skills":[],"problems":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(old.role, None);
     }
 
     #[test]

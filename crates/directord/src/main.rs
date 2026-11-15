@@ -3,6 +3,7 @@
 
 mod anthropic;
 mod auth;
+mod budget;
 mod chat;
 mod chat_completions;
 mod chat_store;

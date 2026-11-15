@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::auth::UserId;
+use crate::budget::{self, AgentBudget};
 use crate::chat_completions::{CallOptions, Effort};
 use crate::chat_store::{self, ChatEntry};
 use crate::compaction;
@@ -26,12 +27,46 @@ use crate::tools::{self, Policy, ToolSettings};
 /// Longest session title before the ellipsis, in characters.
 const TITLE_MAX_CHARS: usize = 80;
 
+/// An agent's place in its tree (`chat_sessions.role`, `plans/foreman.md`). A plain chat has
+/// none. The foreman is the account's agent that takes its work; managers and workers are hired
+/// by agents. `AgentRole` in TypeScript, where `Role` is a member's role in an org.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, rename = "AgentRole")]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    Foreman,
+    Manager,
+    Worker,
+}
+
+impl Role {
+    /// The name stored in `chat_sessions.role`, as the API writes it.
+    fn as_str(self) -> &'static str {
+        match self {
+            Role::Foreman => "foreman",
+            Role::Manager => "manager",
+            Role::Worker => "worker",
+        }
+    }
+
+    fn parse(name: &str) -> Option<Self> {
+        [Role::Foreman, Role::Manager, Role::Worker]
+            .into_iter()
+            .find(|role| role.as_str() == name)
+    }
+}
+
 #[derive(Debug, Serialize, TS)]
 #[ts(export)]
 pub struct Session {
     pub id: i64,
     /// The first line of the first message, cut to 80 characters (then "…").
     pub title: String,
+    /// `null`: a plain chat.
+    pub role: Option<Role>,
+    /// What an agent may spend, in nanodollars; `null` on a plain chat. A model call that could
+    /// take it past this isn't made (`budget`).
+    pub budget: Option<UsdNanos>,
     /// A model id of the session's provider (`providers::check_model`). A change applies from
     /// the session's next model call.
     pub model: String,
@@ -133,6 +168,13 @@ pub struct NewSession {
     /// The team whose keys pay, one the caller may use; `null` or left out: their personal team.
     #[ts(optional = nullable)]
     pub team_id: Option<i64>,
+    /// `foreman` starts the account's foreman, which needs `budget`: 409 when the account has
+    /// one. Managers and workers aren't started here. `null` or left out: a plain chat.
+    #[ts(optional = nullable)]
+    pub role: Option<Role>,
+    /// With `role`, and only then: more than 0, in nanodollars.
+    #[ts(optional = nullable)]
+    pub budget: Option<UsdNanos>,
 }
 
 /// What a new session starts with when `NewSession` leaves a field out.
@@ -198,6 +240,10 @@ pub struct SessionUpdate {
     /// from its next model call; what it spent so far stays with the team that paid.
     #[ts(optional)]
     pub team_id: Option<i64>,
+    /// Left out: unchanged. An agent's new budget: more than 0, in nanodollars. Refused on a
+    /// plain chat, which has none.
+    #[ts(optional)]
+    pub budget: Option<UsdNanos>,
 }
 
 /// A field whose `null` isn't the same as leaving it out: `Some(None)` for `null`, `None` (by
@@ -241,6 +287,8 @@ pub struct SessionContext {
     /// The session's model calls, newest first, at most `MAX_LISTED_CALLS`; `spend.model_calls`
     /// counts them all.
     pub calls: Vec<ModelCall>,
+    /// An agent's budget and what is left of it; `null` for a plain chat.
+    pub agent: Option<AgentBudget>,
 }
 
 /// Most calls `SessionContext::calls` lists.
@@ -312,17 +360,24 @@ pub struct Settings {
     /// Whether its account is the operator, the one account this computer may serve
     /// (`teams::is_operator`); on a server with a public URL it serves nobody (`Machines`).
     pub this_computer: bool,
+    /// `None`: a plain chat.
+    pub role: Option<Role>,
+    /// An agent's budget, which each model call is checked against (`budget`); `None` for a
+    /// plain chat.
+    pub budget: Option<UsdNanos>,
 }
 
-const COLUMNS: &str = "id, title, model, hidden_toolsets, tool_policies, awaiting_call_id, \
-                       provider, model_machine_id, effort, max_output_tokens, folders, \
-                       machine_id, team_id, created_at, updated_at";
+const COLUMNS: &str = "id, title, role, budget_nanos, model, hidden_toolsets, tool_policies, \
+                       awaiting_call_id, provider, model_machine_id, effort, max_output_tokens, \
+                       folders, machine_id, team_id, created_at, updated_at";
 
 fn session_from_row(row: &rusqlite::Row) -> rusqlite::Result<Session> {
     let tools = tool_settings_from_row(row)?;
     Ok(Session {
         id: row.get("id")?,
         title: row.get("title")?,
+        role: role_from_row(row)?,
+        budget: money_from_row(row, "budget_nanos")?,
         model: row.get("model")?,
         tool_policies: tools.all_policies(),
         hidden_toolsets: tools.hidden_toolsets,
@@ -337,6 +392,34 @@ fn session_from_row(row: &rusqlite::Row) -> rusqlite::Result<Session> {
         running: false,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
+    })
+}
+
+/// The column's CHECK keeps it to `Role`'s names.
+fn role_from_row(row: &rusqlite::Row) -> rusqlite::Result<Option<Role>> {
+    let name: Option<String> = row.get("role")?;
+    name.map(|name| {
+        Role::parse(&name).ok_or_else(|| {
+            rusqlite::Error::FromSqlConversionFailure(
+                0,
+                rusqlite::types::Type::Text,
+                format!("chat_sessions.role: unknown role {name:?}").into(),
+            )
+        })
+    })
+    .transpose()
+}
+
+/// An amount of money stored as nanodollars in `column`, which this build only writes in range.
+fn money_from_row(row: &rusqlite::Row, column: &str) -> rusqlite::Result<Option<UsdNanos>> {
+    let nanos: Option<i64> = row.get(column)?;
+    nanos.map(money_from_nanos).transpose()
+}
+
+/// `nanos` read from the database, which this build only writes in range.
+pub fn money_from_nanos(nanos: i64) -> rusqlite::Result<UsdNanos> {
+    UsdNanos::from_nanos(nanos).map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Integer, err.into())
     })
 }
 
@@ -461,10 +544,51 @@ pub fn create(
     )
 }
 
+/// Makes `user`'s session `id`, just created, their foreman with `budget` (which passed
+/// `check_budget`). `Err` with the account's foreman when it has one already: the session is left
+/// as it was.
+pub fn make_foreman(
+    conn: &Connection,
+    user: UserId,
+    id: i64,
+    budget: UsdNanos,
+) -> rusqlite::Result<Result<Session, i64>> {
+    if let Some(foreman) = foreman_of(conn, user)? {
+        return Ok(Err(foreman));
+    }
+    conn.query_row(
+        &format!(
+            "UPDATE chat_sessions SET role = 'foreman', budget_nanos = ?3
+             WHERE id = ?1 AND user_id = ?2 RETURNING {COLUMNS}"
+        ),
+        params![id, user.0, budget.nanos()],
+        session_from_row,
+    )
+    .map(Ok)
+}
+
+/// `user`'s foreman, if they have one.
+fn foreman_of(conn: &Connection, user: UserId) -> rusqlite::Result<Option<i64>> {
+    conn.query_row(
+        "SELECT id FROM chat_sessions WHERE user_id = ?1 AND role = 'foreman'",
+        [user.0],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
 /// Whether `tokens` can be a session's reply limit.
 pub fn check_max_output_tokens(tokens: u32) -> Result<(), String> {
     if tokens == 0 {
         return Err("max_output_tokens must be at least 1".into());
+    }
+    Ok(())
+}
+
+/// Whether `budget` can be an agent's.
+pub fn check_budget(budget: UsdNanos) -> Result<(), String> {
+    if budget <= UsdNanos::ZERO {
+        return Err("budget must be more than 0".into());
     }
     Ok(())
 }
@@ -510,6 +634,9 @@ pub struct Changes<'a> {
     pub folders: Option<Folders<'a>>,
     /// A team the session's account may use (`teams::usable`).
     pub team_id: Option<i64>,
+    /// An agent's new budget, which passed `check_budget`. The table's CHECK refuses one on a
+    /// plain chat.
+    pub budget: Option<UsdNanos>,
 }
 
 /// A session's folders and the machine they are on, stored together: the machine checked them
@@ -546,6 +673,7 @@ pub fn update(
                                          WHEN COALESCE(?6, provider) = 'machine'
                                              THEN model_machine_id
                                          ELSE NULL END,
+                 budget_nanos = COALESCE(?16, budget_nanos),
                  updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
              WHERE id = ?1 AND user_id = ?2 RETURNING {COLUMNS}"
         ),
@@ -564,7 +692,8 @@ pub fn update(
             changes.folders.and_then(|folders| folders.machine_id),
             changes.team_id,
             changes.model_machine_id.is_some(),
-            changes.model_machine_id.flatten()
+            changes.model_machine_id.flatten(),
+            changes.budget.map(UsdNanos::nanos)
         ],
         session_from_row,
     )
@@ -618,7 +747,7 @@ pub fn settings(conn: &Connection, id: i64) -> rusqlite::Result<Settings> {
         "SELECT s.model, s.hidden_toolsets, s.tool_policies, s.provider, s.effort,
                 s.max_output_tokens, s.folders, s.machine_id, m.name AS machine_name,
                 m.os AS machine_os, s.model_machine_id, mm.name AS model_machine_name,
-                mm.os AS model_machine_os, s.user_id
+                mm.os AS model_machine_os, s.user_id, s.role, s.budget_nanos
          FROM chat_sessions s LEFT JOIN machines m ON m.id = s.machine_id
               LEFT JOIN machines mm ON mm.id = s.model_machine_id
          WHERE s.id = ?1",
@@ -650,6 +779,8 @@ pub fn settings(conn: &Connection, id: i64) -> rusqlite::Result<Settings> {
                 model_machine,
                 team: None,
                 this_computer: false,
+                role: role_from_row(row)?,
+                budget: money_from_row(row, "budget_nanos")?,
             };
             Ok((settings, row.get::<_, Option<i64>>("user_id")?))
         },
@@ -712,6 +843,7 @@ pub fn context(
         last_call: last_call(conn, id)?,
         spend: spend(conn, id)?,
         calls: calls(conn, id)?,
+        agent: budget::of(conn, id)?,
     })
 }
 
@@ -778,7 +910,7 @@ fn last_call(conn: &Connection, id: i64) -> rusqlite::Result<Option<CallTokens>>
 
 /// What the session's model calls reported: each assistant or compaction entry is one call, and
 /// each review (`tool_reviews`) its own count of them.
-fn spend(conn: &Connection, id: i64) -> rusqlite::Result<SessionSpend> {
+pub fn spend(conn: &Connection, id: i64) -> rusqlite::Result<SessionSpend> {
     let (total, calls, unpriced, prompt, completion, cached): (i64, i64, i64, i64, i64, i64) = conn
         .query_row(
             "SELECT c.total + r.total, c.calls + r.calls, c.unpriced + r.unpriced,

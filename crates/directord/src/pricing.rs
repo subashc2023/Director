@@ -125,6 +125,37 @@ pub fn estimate(model: &PricedModel, completion: &Completion) -> Option<UsdNanos
     UsdNanos::from_nanos(i64::try_from(nanos).ok()?).ok()
 }
 
+/// The most a call to `model` can cost when its prompt is about `prompt_tokens` and its reply at
+/// most `output_tokens`, at the tier that prompt size falls in: the prompt at the higher of the
+/// prompt and cache write prices (a call may write all of it to the cache), and the reply at the
+/// completion price. Rounded up to the nanodollar. `None` when a price it needs is variable, or
+/// the sum is past what a `UsdNanos` holds.
+pub fn worst_case(model: &PricedModel, prompt_tokens: u32, output_tokens: u32) -> Option<UsdNanos> {
+    let base = &model.summary.prices;
+    let (prompt_price, completion_price, write_price) = match model
+        .tiers
+        .iter()
+        .rev()
+        .find(|tier| prompt_tokens > tier.above_prompt_tokens)
+    {
+        Some(tier) => (tier.prompt, tier.completion, tier.cache_write),
+        None => (base.prompt, base.completion, base.cache_write),
+    };
+    let per_million = |price: Price| match price {
+        Price::PerMillionTokens { usd_nanos } => Some(i128::from(usd_nanos.nanos())),
+        Price::Variable => None,
+    };
+    let prompt_per_million = match write_price {
+        Some(write) => per_million(prompt_price)?.max(per_million(write)?),
+        None => per_million(prompt_price)?,
+    };
+    let nanos_times_million = prompt_per_million * i128::from(prompt_tokens)
+        + per_million(completion_price)? * i128::from(output_tokens);
+    // Catalog prices are never negative, so this rounds up.
+    let nanos = (nanos_times_million + 999_999) / 1_000_000;
+    UsdNanos::from_nanos(i64::try_from(nanos).ok()?).ok()
+}
+
 /// OpenRouter's catalog, read when first needed and again once it is an hour old.
 pub struct PriceBook {
     openrouter: Arc<OpenRouter>,
@@ -381,6 +412,48 @@ mod tests {
             estimate(&no_cache_prices, &call(10, None, Some(5), 0)),
             None
         );
+    }
+
+    #[test]
+    fn a_worst_case_prices_the_prompt_at_the_dearer_of_prompt_and_cache_write_and_rounds_up() {
+        let m = model("a/m", vec![]);
+        // 1000 prompt tokens at the cache write's $1.25/M, dearer than the prompt's $1/M, and 200
+        // reply tokens at $5/M: 1_250_000 + 1_000_000 nanodollars.
+        assert_eq!(worst_case(&m, 1_000, 200), usd(2_250_000));
+        let mut no_write = m.clone();
+        no_write.summary.prices.cache_write = None;
+        assert_eq!(worst_case(&no_write, 1_000, 200), usd(2_000_000));
+        let mut cheap_write = m.clone();
+        cheap_write.summary.prices.cache_write = Some(per_million(0.5));
+        assert_eq!(worst_case(&cheap_write, 1_000, 200), usd(2_000_000));
+        // A millionth of a nanodollar is a nanodollar.
+        let mut tiny = no_write.clone();
+        tiny.summary.prices.prompt = Price::PerMillionTokens {
+            usd_nanos: UsdNanos::from_nanos(1).unwrap(),
+        };
+        assert_eq!(worst_case(&tiny, 1, 0), usd(1));
+    }
+
+    #[test]
+    fn a_worst_case_is_priced_at_the_tier_its_prompt_falls_in_and_a_variable_price_has_none() {
+        let tier = PriceTier {
+            above_prompt_tokens: 100_000,
+            prompt: per_million(2.0),
+            completion: per_million(10.0),
+            cache_read: None,
+            cache_write: None,
+        };
+        let m = model("a/m", vec![tier]);
+        // At the base prices: 100_000 at $1.25/M and 1 at $5/M.
+        assert_eq!(worst_case(&m, 100_000, 1), usd(125_005_000));
+        // At the tier's: 100_001 at $2/M (it has no cache write price) and 1 at $10/M.
+        assert_eq!(worst_case(&m, 100_001, 1), usd(200_012_000));
+        let mut variable = model("a/m", vec![]);
+        variable.summary.prices.completion = Price::Variable;
+        assert_eq!(worst_case(&variable, 10, 1), None);
+        let mut variable_write = model("a/m", vec![]);
+        variable_write.summary.prices.cache_write = Some(Price::Variable);
+        assert_eq!(worst_case(&variable_write, 10, 1), None);
     }
 
     fn catalog_reply() -> Reply {

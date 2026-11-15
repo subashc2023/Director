@@ -490,6 +490,20 @@ Each step leaves `cargo test --workspace`, fmt, clippy and `pnpm check` green, a
    - the check and the reservation before each call;
    - `budget` in updates;
    - the Config tab's numbers in the API.
+
+   *Built* (`budget.rs`): 622 tests (558 in directord), and each of 15 mutants (the check, the
+   hold, its release, the worst case, the foreman's start and prompt) fails one. Where it differs
+   from the plan above, for now:
+   - **One hold per call,** kept through its retries, where the plan says "before each attempt":
+     a retry adds no spend, so the hold taken for the first attempt still fits.
+   - **A short budget ends the turn with a notice,** without pausing: `paused` is step 6's.
+   - **The foreman's paragraph is short** ("the agent they hand their work to", within a budget):
+     the plan's names `delegate` and `overview`, which come with step 5 and its paragraph.
+   - **`AgentBudget`** has the budget, spent, held and left; its agents and the budget above that
+     caps it come with step 5, as does naming that budget in the notice.
+   - **`Role` is `AgentRole` in TypeScript,** where `Role` is already a member's role in an org.
+   - **A budget already passed** (by reviews, or lowered) refuses free calls too: the check is
+     spent + held + worst case within the budget, as written above.
 4. **The sentinel hears only you.**
 5. **Delegating and reports,** with migration 30:
    - `delegate` and `overview`;

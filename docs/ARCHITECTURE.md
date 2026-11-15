@@ -135,6 +135,24 @@ features:
     - **Ask** ends the turn and stores the waiting call on the session. Nothing waits in memory.
     - The user's decision goes to `POST /api/sessions/:id/decision`. Allow resumes the turn with
       that call. Deny answers it and ends the turn. A new message instead answers it "not run".
+  - **The foreman and budgets** (`budget.rs`, migration 29, `plans/foreman.md`). A chat with a
+    role is an agent, and has a budget in nanodollars; a plain chat has neither and is never
+    checked. Each account may start one foreman (`POST /api/sessions` with `role: "foreman"` and
+    a `budget`; a second is a 409), whose system prompt says what it is after the base prompt.
+    Managers and workers are hired by agents, which comes later in that plan.
+    - **Before each model call** of an agent, compaction's included, the most the call can cost
+      is worked out (`Inference::worst_case`): the prompt's estimate at the dearer of the prompt
+      and cache-write prices, at the tier it falls in, plus the reply limit at the completion
+      price. A free provider's call costs nothing.
+    - **The check and the hold are one transaction** on the one writer connection: what is spent
+      (calls and reviews), what is held, and the worst case must fit the budget, and the worst
+      case is then held (`reserved_nanos`). The reply's real cost takes its place when it is
+      stored; the turn's end, and startup, let go of whatever is left.
+    - **When it doesn't fit,** or the model's price isn't fixed (a router) or can't be read, the
+      turn ends with a notice that says what's left. `PATCH /api/sessions/:id` changes an
+      agent's budget.
+    - Unknown costs count as zero, as in the spend, and a review counts once it has run, so a
+      budget can be passed by those.
   - **Turns.** A turn runs as a background task that appends every step to `chat_entries` as it
     happens, and the UI follows it over the session's events stream (below). One turn runs per
     session, at most four per team, and at most `DIRECTOR_MAX_TURNS` (16) across the server. A
@@ -201,8 +219,9 @@ features:
     Ollama cuts long prompts itself at its own `num_ctx`, unseen. The estimate is the newest
     call's reported tokens since the last compaction plus characters ÷ 4 of what came after.
     Summary calls count in the spend.
-  - **Context.** `GET /api/sessions/:id/context` returns three things:
+  - **Context.** `GET /api/sessions/:id/context` returns four things:
     - the session's spend;
+    - an agent's budget: what is spent, held and left;
     - the context window: the model's window (and whether it is assumed), where it compacts, and
       what the next call sends, split into system prompt, tool definitions and messages (the
       estimate above; the split at characters ÷ 4);

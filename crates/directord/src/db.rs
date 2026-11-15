@@ -636,6 +636,18 @@ const MIGRATIONS: &[&str] = &[
         SET tool_policies = json_remove(tool_policies, '$.list_projects', '$.create_project')
         WHERE EXISTS (SELECT 1 FROM json_each(chat_sessions.tool_policies) AS p
                       WHERE p.key IN ('list_projects', 'create_project'));",
+    // 29: agents (`plans/foreman.md`). A chat with a role is an agent and has a budget: what it
+    // may spend, in nanodollars; a plain chat has neither. `reserved_nanos` is the most its call
+    // in flight can cost, held against its budget until the reply is stored (`budget`). One
+    // foreman per account.
+    "ALTER TABLE chat_sessions ADD COLUMN role TEXT
+        CHECK (role IN ('foreman', 'manager', 'worker'));
+    ALTER TABLE chat_sessions ADD COLUMN budget_nanos INTEGER
+        CHECK ((budget_nanos IS NULL) = (role IS NULL) AND budget_nanos > 0);
+    ALTER TABLE chat_sessions ADD COLUMN reserved_nanos INTEGER NOT NULL DEFAULT 0
+        CHECK (reserved_nanos >= 0);
+    CREATE UNIQUE INDEX chat_sessions_one_foreman ON chat_sessions (user_id)
+        WHERE role = 'foreman';",
 ];
 
 /// The schema version this build writes: the number of migrations.
@@ -1586,6 +1598,67 @@ mod tests {
             ]
         );
         assert_eq!(query::<String>(&db, "SELECT name FROM projects"), ["Kept"]);
+    }
+
+    #[test]
+    fn migration_29_keeps_chats_plain_and_holds_agents_to_a_role_a_budget_and_one_foreman() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("director.db");
+        let conn = Connection::open(&path).unwrap();
+        for sql in &MIGRATIONS[..28] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 28).unwrap();
+        conn.execute_batch(
+            "INSERT INTO users (id, email, name, password_hash) VALUES (1, 'a@x', 'A', 'x');
+             INSERT INTO users (id, email, name, password_hash) VALUES (2, 'b@x', 'B', 'x');
+             INSERT INTO orgs (id, name, personal_of, operator) VALUES (1, 'Personal', 1, 1);
+             INSERT INTO orgs (id, name, personal_of) VALUES (2, 'Personal', 2);
+             INSERT INTO teams (id, org_id, name) VALUES (1, 1, 'Personal'), (2, 2, 'Personal');
+             INSERT INTO chat_sessions (user_id, team_id, title, model) VALUES (1, 1, 'Old', 'a/b');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let db = Db::open(&path).unwrap();
+
+        assert_eq!(
+            query::<String>(
+                &db,
+                "SELECT title || '|' || COALESCE(role, '-') || '|' || COALESCE(budget_nanos, '-')
+                        || '|' || reserved_nanos FROM chat_sessions"
+            ),
+            ["Old|-|-|0"]
+        );
+        let conn = db.0.lock().unwrap();
+        let insert = |user: i64, role: &str, budget: &str| {
+            conn.execute(
+                &format!(
+                    "INSERT INTO chat_sessions (user_id, team_id, title, model, role, budget_nanos)
+                     VALUES ({user}, {user}, 'New', 'a/b', {role}, {budget})"
+                ),
+                [],
+            )
+        };
+        for (role, budget) in [
+            ("'boss'", "1"),
+            ("'foreman'", "NULL"),
+            ("NULL", "1"),
+            ("'foreman'", "0"),
+            ("'worker'", "-1"),
+        ] {
+            assert!(insert(1, role, budget).is_err(), "{role} {budget}");
+        }
+        insert(1, "'foreman'", "1").unwrap();
+        // A second foreman for the same account, but another account may have its own.
+        assert!(insert(1, "'foreman'", "2").is_err());
+        insert(2, "'foreman'", "2").unwrap();
+        insert(1, "'manager'", "1").unwrap();
+        insert(1, "'worker'", "1").unwrap();
+        assert!(
+            conn.execute("UPDATE chat_sessions SET reserved_nanos = -1", [])
+                .is_err()
+        );
     }
 
     /// A database as version 19 left it, with `inserts` run against it.
