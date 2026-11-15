@@ -633,6 +633,19 @@ Each step leaves `cargo test --workspace`, fmt, clippy and `pnpm check` green, a
 10. **The end-to-end checks,** with their numbers recorded here, and the paid check if you approve
     it.
 
+    **The free run,** on a debug build of step 9's last commit (d9916fa), passed whole. Its
+    script now also checks the ledger, and gives the QA daemon no keys at all: it had let
+    `OPENROUTER_MANAGEMENT_KEY` through, which no step of the run used.
+    - **The small job:** 9 model requests, both files written, both reports, $0 spent, 9 list
+      events, then no request for 30 s. The ledger: one tree, 9 calls on Ollama, as many as the
+      fake model saw, $0.
+    - **Stop all:** both worker calls cut 63 ms after Stop, all three paused, no request for
+      20 s, and your message resuming the foreman alone, with the stopped reports first.
+    - **The restart:** both interruption reports, and the foreman's turn on them; its transcript
+      ends with 33 entries.
+
+    **The paid check** waits for your approval.
+
 Steps 5 and 6 go out together: step 5 alone has no Stop for a tree. Nothing is pushed or deployed
 without your approval. No new dependencies.
 
