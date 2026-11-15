@@ -554,6 +554,27 @@ Each step leaves `cargo test --workspace`, fmt, clippy and `pnpm check` green, a
      outside the team's 4, an agent slot taken after the team's) fails one.
 6. **Stop, pausing and the unattended count,** with migration 31, plus restart and shutdown
    reports.
+
+   *Built in parts,* each its own commit:
+   - **6a:** the stop signal carries why (`StopReason`: `User` or `Shutdown`). A shutdown's
+     notices begin "Stopped as the server shut down" (the plan's "stopped: the server stopped"
+     reads badly before "while the model was replying"), its skipped calls say "not run: the
+     server shut down", and a worker it stops reports that. Each of 3 mutants fails a test.
+   - **6b,** pausing and the unattended count in one commit, since both are migration 31. Where
+     it differs from the plan above:
+     - **A short budget pauses only when the call can't fit even once the calls in flight
+       land** (`budget::Short::held_up`). Short only for what other agents' calls hold, the turn
+       ends without pausing, and the next report starts it again; pausing there would stall the
+       tree until you came back, behind a notice telling you to raise a budget that isn't short.
+     - **An unknown price pauses as `budget`** too: its notice says the budget can't hold it.
+     - **Your message queued into a running turn counts as your word,** as a sent one does.
+     - **The 101st turn's notice** is in the chat whose wake was refused, not the root's.
+
+     *Built:* 651 tests (587 in directord); each of 12 mutants (Stop pausing nothing, or only
+     its own chat; a wake starting a paused chat; a stopped agent's report waking its parent;
+     your message not unpausing, or keeping the count; a brief not unpausing; one turn more, or
+     none counted; a short budget not pausing, a held-up one pausing, and `held_up` counting the
+     holds) fails one.
 7. **The session list stream.**
 8. **The web app.**
 9. **The ledger,** with migration 32, the Usage tab, and OpenRouter's pages moved.

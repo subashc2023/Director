@@ -44,25 +44,28 @@ pub struct Short {
     pub agent: AgentRef,
     pub budget: UsdNanos,
     pub left: UsdNanos,
+    /// Whether the call would fit every cap once the calls in flight land: only what they hold
+    /// is short, for now.
+    pub held_up: bool,
 }
 
 /// Whether a call that can cost up to `worst` fits every cap in `chain` (the chat's own budget
 /// first, then each above it): when what is spent, what is held and `worst` together are within
 /// each one's budget. `Err` with the first it doesn't fit.
 pub fn decide(chain: &[Cap], worst: UsdNanos) -> Result<(), Short> {
-    for cap in chain {
-        let total = i128::from(cap.spent.nanos())
-            + i128::from(cap.reserved.nanos())
-            + i128::from(worst.nanos());
-        if total > i128::from(cap.budget.nanos()) {
-            return Err(Short {
-                agent: cap.agent.clone(),
-                budget: cap.budget,
-                left: cap.left(),
-            });
-        }
-    }
-    Ok(())
+    let fits = |cap: &Cap, held: UsdNanos| {
+        i128::from(cap.spent.nanos()) + i128::from(held.nanos()) + i128::from(worst.nanos())
+            <= i128::from(cap.budget.nanos())
+    };
+    let Some(short) = chain.iter().find(|cap| !fits(cap, cap.reserved)) else {
+        return Ok(());
+    };
+    Err(Short {
+        agent: short.agent.clone(),
+        budget: short.budget,
+        left: short.left(),
+        held_up: chain.iter().all(|cap| fits(cap, UsdNanos::ZERO)),
+    })
 }
 
 /// Holds `worst` for session `id`'s next model call, in place of what it held, when the call fits
@@ -222,8 +225,8 @@ mod tests {
     }
 
     /// Every chain of up to three caps on a small grid of amounts, and every worst case on it: a
-    /// call is allowed exactly when it takes no cap past its budget, and a refusal names the
-    /// first cap it would.
+    /// call is allowed exactly when it takes no cap past its budget, a refusal names the first
+    /// cap it would, and says whether only what calls in flight hold is short.
     #[test]
     fn a_call_is_allowed_exactly_when_it_fits_every_cap_and_a_refusal_names_the_first_short() {
         let amounts = [0, 1, 2, 5];
@@ -253,12 +256,16 @@ mod tests {
         for chain in &chains {
             for worst in amounts {
                 let first_short = chain.iter().find(|cap| !fits(cap, worst));
+                let held_up = chain
+                    .iter()
+                    .all(|cap| cap.spent.nanos() + worst <= cap.budget.nanos());
                 let expected = first_short.map(|cap| Short {
                     agent: cap.agent.clone(),
                     budget: cap.budget,
                     left: usd(
                         (cap.budget.nanos() - cap.spent.nanos() - cap.reserved.nanos()).max(0),
                     ),
+                    held_up,
                 });
                 assert_eq!(
                     decide(chain, usd(worst)).err(),
@@ -279,6 +286,8 @@ mod tests {
                 agent: chain[0].agent.clone(),
                 budget: usd(10),
                 left: usd(5),
+                // Without the 2 held, 3 + 6 fits.
+                held_up: true,
             })
         );
         // A budget already passed (a review counts once it has run, or the budget was lowered)
@@ -290,6 +299,7 @@ mod tests {
                 agent: passed[0].agent.clone(),
                 budget: usd(10),
                 left: usd(0),
+                held_up: false,
             })
         );
     }
@@ -364,6 +374,7 @@ mod tests {
                 agent: worker,
                 budget: usd(8),
                 left: usd(8),
+                held_up: false,
             })
         );
         // The foreman spent 5 of its 10, and the worker holds 7 of it.
@@ -383,6 +394,7 @@ mod tests {
                 agent: foreman,
                 budget: usd(10),
                 left: usd(5),
+                held_up: false,
             })
         );
     }

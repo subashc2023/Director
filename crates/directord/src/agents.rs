@@ -15,6 +15,9 @@ pub const MAX_DEPTH: u32 = 3;
 pub const MAX_MANAGER_DEPTH: u32 = MAX_DEPTH - 1;
 /// Longest report, in characters; the rest is cut, saying how much.
 pub const MAX_REPORT_CHARS: usize = 20_000;
+/// Most turns agents' messages may start in a tree since the user's last word in it: the next
+/// pauses its chat (`sessions::Paused::Unattended`), so free models can't loop unwatched.
+pub const MAX_UNATTENDED_TURNS: i64 = 100;
 /// What `overview` calls the server's own disk, and `delegate` takes for it.
 pub const THIS_COMPUTER: &str = "this computer";
 

@@ -20,7 +20,7 @@ end to end. They support three features:
   answer, or with its thinking too); editing or retrying a message keeps the earlier versions,
   with arrows to switch between them. One chat per account can be its foreman (started through
   the API for now), which hires managers and workers that report back to it, all within the
-  budgets set above them.
+  budgets set above them. Stop on an agent stops and pauses everything below it too.
 - **Usage:** what a team's chats spent, and read-only OpenRouter balance, spend, usage, BYOK keys,
   prices and providers.
 

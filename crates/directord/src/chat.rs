@@ -67,8 +67,8 @@ use crate::pins;
 use crate::providers::{self, Base, NotReady, ProviderDef};
 use crate::sentinel::{self, DENIALS_IN_A_ROW, Sentinel, Stage, Verdict};
 use crate::sessions::{
-    self, AgentRef, NewSession, NewSessionReply, QueuedMessage, Role, Session, SessionContext,
-    SessionDefaults, SessionState, SessionUpdate,
+    self, AgentRef, NewSession, NewSessionReply, Paused, QueuedMessage, Role, Session,
+    SessionContext, SessionDefaults, SessionState, SessionUpdate,
 };
 use crate::teams::{self, Team};
 use crate::tools::{self, Delegation, Hire, NewAgent, Policy, Tool, ToolSettings, ToolsetInfo};
@@ -1375,7 +1375,15 @@ impl Chat {
             None if self.lock().is_busy(id) => {
                 let queued = self
                     .db
-                    .call(move |conn| Ok(chat_store::queue(conn, id, &text)?.ok_or(text)))
+                    .call(move |conn| {
+                        let tx = conn.transaction()?;
+                        let queued = chat_store::queue(&tx, id, &text)?;
+                        if queued.is_some() {
+                            sessions::attended(&tx, id)?;
+                        }
+                        tx.commit()?;
+                        Ok(queued.ok_or(text))
+                    })
                     .await?;
                 match queued {
                     Ok(message) => return Ok(SendReply::Queued { message }),
@@ -1409,6 +1417,7 @@ impl Chat {
                 let entry = chat_store::insert_user(&tx, id, &text, version_of)?;
                 chat_store::refresh_context(&tx, id, context, unread)?;
                 sessions::touch(&tx, id)?;
+                sessions::attended(&tx, id)?;
                 chat_store::begin_turn(&tx, id, TurnKind::Messages)?;
                 tx.commit()?;
                 Ok(entry)
@@ -1614,6 +1623,7 @@ impl Chat {
                     // interrupted turn, and the next message would say so.
                     chat_store::insert_notice(&tx, id, "Stopped: a tool call was denied.")?;
                     sessions::touch(&tx, id)?;
+                    sessions::attended(&tx, id)?;
                     tx.commit()?;
                     Ok(true)
                 })
@@ -1634,6 +1644,7 @@ impl Chat {
                 let tx = conn.transaction()?;
                 let cleared = sessions::clear_awaiting(&tx, id, &waiting)?;
                 if cleared {
+                    sessions::attended(&tx, id)?;
                     chat_store::begin_turn(&tx, id, TurnKind::Messages)?;
                 }
                 tx.commit()?;
@@ -1678,6 +1689,7 @@ impl Chat {
                 let entry = chat_store::insert_user(&tx, id, &text, None)?;
                 chat_store::refresh_context(&tx, id, context, unread)?;
                 sessions::touch(&tx, id)?;
+                sessions::attended(&tx, id)?;
                 chat_store::begin_turn(&tx, id, TurnKind::Messages)?;
                 tx.commit()?;
                 Ok(Ok(entry))
@@ -1767,10 +1779,25 @@ impl Chat {
     /// Stops the session's running turn. A model call in flight is cut at once: its request is
     /// dropped and what had streamed is kept as the reply (see `cut_reply`). Otherwise the turn
     /// stops at its next checkpoint, before its next model call or tool call; a tool call already
-    /// running runs to its end. Does nothing when no turn is running.
+    /// running runs to its end. Does nothing more when no turn is running. On an agent, it stops
+    /// every agent below it the same way, and pauses them all (`Paused::Stopped`): their reports
+    /// are queued and wake no one, and none starts a turn on its own until the user's next word
+    /// in its chat, or a brief from the agent that hired it.
     pub async fn stop(&self, user: UserId, id: i64) -> Result<(), SessionError> {
         self.owned(user, id).await?;
-        self.stop_turn(id);
+        // Paused before any turn is told to stop, so each sees it when it ends.
+        let tree = self
+            .db
+            .call(move |conn| {
+                let tx = conn.transaction()?;
+                let tree = sessions::stop_tree(&tx, id)?;
+                tx.commit()?;
+                Ok(tree)
+            })
+            .await?;
+        for session in tree {
+            self.stop_turn(session);
+        }
         Ok(())
     }
 
@@ -1900,10 +1927,11 @@ impl Chat {
 
     /// Starts a turn in session `id` on what agents queued for it (`chat_store::queue_from`), in
     /// an agent slot (`Start::Woken`), or, while a turn starts or runs there, marks it to wake
-    /// the session again when it ends. Starts
-    /// nothing while the session waits for the user's decision on a tool call, which resumes a
-    /// turn that takes the queue, or when nothing is queued: a wake the running turn already
-    /// answered costs no model call.
+    /// the session again when it ends. Starts nothing while the session is paused, or waits for
+    /// the user's decision on a tool call (which resumes a turn that takes the queue), or when
+    /// nothing is queued: a wake the running turn already answered costs no model call. The turn
+    /// counts against its tree's unattended turns (`sessions::count_unattended`); past the most,
+    /// the session pauses (`Paused::Unattended`) with a notice instead.
     pub(crate) async fn wake(self: &Arc<Self>, id: i64) -> rusqlite::Result<()> {
         let Some(reservation) = self.reserve_or_mark(id, true) else {
             return Ok(());
@@ -1916,30 +1944,48 @@ impl Chat {
                     [id],
                     |row| row.get(0),
                 )?;
-                Ok(awaiting.is_none() && !chat_store::queued(conn, id)?.is_empty())
+                Ok(awaiting.is_none()
+                    && sessions::paused(conn, id)?.is_none()
+                    && !chat_store::queued(conn, id)?.is_empty())
             })
             .await?;
         if !due {
             return Ok(());
         }
         let (context, unread) = self.session_context(id).await?;
-        self.db
+        let started = self
+            .db
             .call(move |conn| {
                 let tx = conn.transaction()?;
                 chat_store::repair(&tx, id)?;
+                if !sessions::count_unattended(&tx, id)? {
+                    sessions::pause(&tx, id, Paused::Unattended)?;
+                    let why = format!(
+                        "Paused: agents in this chat's tree have run {} turns on their own since \
+                         your last message there. Send a message to go on.",
+                        agents::MAX_UNATTENDED_TURNS
+                    );
+                    chat_store::insert_notice(&tx, id, &why)?;
+                    tx.commit()?;
+                    return Ok(false);
+                }
                 chat_store::deliver_queued(&tx, id)?;
                 chat_store::refresh_context(&tx, id, context, unread)?;
                 chat_store::begin_turn(&tx, id, TurnKind::Messages)?;
-                tx.commit()
+                tx.commit()?;
+                Ok(true)
             })
             .await?;
-        self.launch(reservation, id, Start::Woken);
+        if started {
+            self.launch(reservation, id, Start::Woken);
+        }
         Ok(())
     }
 
     /// When session `id` is a hired agent whose own agents have all stopped working: queues the
     /// report of its turn that just ended for the agent that hired it (`agents::report`), and
-    /// returns that agent, to wake. While one of its agents works, it doesn't report: that
+    /// returns that agent, to wake, unless the user stopped this one (`Paused::Stopped`): then
+    /// the report waits for its next turn. While one of its agents works, it doesn't report: that
     /// agent's report wakes it, and it reports when that turn ends.
     async fn report(&self, id: i64) -> rusqlite::Result<Option<i64>> {
         let found = self
@@ -1960,17 +2006,17 @@ impl Chat {
                 return Ok(None);
             }
         }
-        let queued = self
+        let wakes = self
             .db
             .call(move |conn| {
                 let Some(text) = agents::report(conn, &agent)? else {
                     return Ok(false);
                 };
                 chat_store::queue_from(conn, parent, agent.id, &text)?;
-                Ok(true)
+                Ok(sessions::paused(conn, agent.id)? != Some(Paused::Stopped))
             })
             .await?;
-        Ok(queued.then_some(parent))
+        Ok(wakes.then_some(parent))
     }
 
     /// Runs `call`, a `delegate` of agent `session` (whose `settings` these are): hires a new
@@ -2188,9 +2234,9 @@ impl Chat {
         Ok(Ok(()))
     }
 
-    /// Briefs agent `id`, which agent `session` hired, with `brief` (naming `session`), and gives
-    /// it a new `budget` when one is given: queued for its running turn's next step, or a turn on
-    /// it starts (`wake`).
+    /// Briefs agent `id`, which agent `session` hired, with `brief` (naming `session`), gives it
+    /// a new `budget` when one is given, and resumes it if it was paused: queued for its running
+    /// turn's next step, or a turn on it starts (`wake`).
     async fn brief(
         self: &Arc<Self>,
         session: i64,
@@ -2226,6 +2272,9 @@ impl Chat {
                     ..Default::default()
                 };
                 sessions::update(&tx, user, id, &changes)?;
+                // A paused agent's parent may resume it: the user resumed the parent, or it had
+                // stopped for a budget the brief raises.
+                sessions::unpause(&tx, id)?;
                 chat_store::queue_from(
                     &tx,
                     id,
@@ -3143,7 +3192,10 @@ impl Turn<'_> {
     /// Holds the most the next model call can cost against the session's budget, when it has
     /// one (`budget::reserve`): a prompt of about `prompt_tokens`, and the session's reply limit.
     /// Storing the call's reply, or the turn's end, lets go of it. `Err` with the notice when the
-    /// call can't be made: what it could cost isn't known, or doesn't fit what is left.
+    /// call can't be made: what it could cost isn't known, or doesn't fit what is left. The
+    /// session is then paused (`Paused::Budget`), so no agent's message starts its next turn,
+    /// unless only what other calls in flight hold is short: their agents' reports, once they
+    /// land, start it again.
     async fn reserve(
         &self,
         settings: &sessions::Settings,
@@ -3158,9 +3210,13 @@ impl Turn<'_> {
             .inference
             .worst_case(route, &settings.model, prompt_tokens, output_tokens)
             .await;
+        let session = self.session;
         let worst = match worst {
             Ok(worst) => worst,
             Err(why) => {
+                self.db
+                    .call(move |conn| sessions::pause(conn, session, Paused::Budget))
+                    .await?;
                 return Ok(Err(format!(
                     "Stopped: what a call to {} could cost isn't known, so this chat's budget \
                      can't hold it: {why}.",
@@ -3168,12 +3224,14 @@ impl Turn<'_> {
                 )));
             }
         };
-        let session = self.session;
         let held = self
             .db
             .call(move |conn| {
                 let tx = conn.transaction()?;
                 let held = budget::reserve(&tx, session, worst)?;
+                if held.as_ref().is_err_and(|short| !short.held_up) {
+                    sessions::pause(&tx, session, Paused::Budget)?;
+                }
                 tx.commit()?;
                 Ok(held)
             })
@@ -3184,9 +3242,16 @@ impl Turn<'_> {
             } else {
                 format!("the budget of {}", short.agent)
             };
+            let what_next = match short.held_up {
+                true => {
+                    "while other calls in flight hold the rest. The next report from an agent \
+                         goes on once they land, as does your next message."
+                }
+                false => "left. Raise the budget, then send a message to go on.",
+            };
             format!(
                 "Stopped: the next call could cost up to ${worst}, and {whose} of ${} has ${} \
-                 left. Raise the budget, then send a message to go on.",
+                 {what_next}",
                 short.budget, short.left
             )
         }))
@@ -10987,6 +11052,184 @@ mod tests {
             2,
             "the price list and the worker's call"
         );
+    }
+
+    async fn paused_of(h: &Harness, session: i64) -> Option<Paused> {
+        h.db.call(move |conn| sessions::paused(conn, session))
+            .await
+            .unwrap()
+    }
+
+    async fn unattended_of(h: &Harness, session: i64) -> i64 {
+        h.db.call(move |conn| {
+            conn.query_row(
+                "SELECT unattended_turns FROM chat_sessions WHERE id = ?1",
+                [session],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .unwrap()
+    }
+
+    /// Stop on the foreman cuts its worker's call and pauses both. The worker's report is queued
+    /// and wakes no one; your next message to the foreman resumes it alone, report first.
+    #[tokio::test]
+    async fn stop_on_the_foreman_pauses_its_tree_and_your_next_message_resumes_the_foreman() {
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            streams_then_holds(&[delta(json!({ "content": "Hel" }))]),
+            text_reply("Noted."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let worker = hire(&h, SESSION, "worker", 10_000_000).await;
+        brief_by_hand(&h, worker, SESSION).await;
+        h.streamed(worker, "Hel").await;
+
+        h.chat.stop(h.user, SESSION).await.unwrap();
+        h.ended(worker).await;
+        h.chat.wait_idle().await;
+        assert_eq!(paused_of(&h, SESSION).await, Some(Paused::Stopped));
+        assert_eq!(paused_of(&h, worker).await, Some(Paused::Stopped));
+        let queued =
+            h.db.call(|conn| chat_store::queued(conn, SESSION))
+                .await
+                .unwrap();
+        assert_eq!(queued.len(), 1, "{queued:?}");
+        let report =
+            format!("Worker #{worker} (hired) stopped without a final answer: Stopped while");
+        assert!(queued[0].text.starts_with(&report), "{}", queued[0].text);
+        assert!(h.transcript().await.is_empty(), "the foreman wasn't woken");
+        let (_, state) = call(&app(&h), Method::GET, &format!("/sessions/{SESSION}"), None).await;
+        assert_eq!(state["session"]["paused"], "stopped");
+
+        let entries = h.say("go on").await;
+        assert_eq!(kinds(&entries), ["user", "user", "assistant"]);
+        assert_eq!(paused_of(&h, SESSION).await, None);
+        assert_eq!(paused_of(&h, worker).await, Some(Paused::Stopped));
+        assert_eq!(
+            h.fake.seen().len(),
+            3,
+            "the price list, the worker's call and yours"
+        );
+    }
+
+    /// Stop on a worker pauses it alone, and its report wakes no one, not even its foreman, which
+    /// isn't paused. A brief from the foreman resumes it.
+    #[tokio::test]
+    async fn a_stopped_workers_report_wakes_no_one_and_a_brief_from_its_foreman_resumes_it() {
+        let mut h = harness(vec![]).await;
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let worker = hire(&h, SESSION, "worker", 10_000_000).await;
+        let again = json!({ "brief": "Again.", "agent": worker });
+        // After the brief, the foreman's and the worker's calls race to the fake.
+        h.fake = FakeEndpoint::start(vec![
+            vendor_model_prices(),
+            streams_then_holds(&[delta(json!({ "content": "Hel" }))]),
+            calls_reply(&[("a", "delegate", &again.to_string())]),
+            text_reply("Done."),
+            text_reply("Done."),
+            text_reply("Done."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        brief_by_hand(&h, worker, SESSION).await;
+        h.streamed(worker, "Hel").await;
+
+        h.chat.stop(h.user, worker).await.unwrap();
+        h.ended(worker).await;
+        h.chat.wait_idle().await;
+        assert_eq!(paused_of(&h, worker).await, Some(Paused::Stopped));
+        assert_eq!(paused_of(&h, SESSION).await, None);
+        assert!(h.transcript().await.is_empty(), "the foreman wasn't woken");
+        // A wake alone starts nothing in a paused chat.
+        brief_by_hand(&h, worker, SESSION).await;
+        assert_eq!(
+            kinds(&h.transcript_of(worker).await),
+            ["user", "assistant", "notice"]
+        );
+
+        // The foreman takes the report with your message, and briefs the worker again.
+        let entries = h.say("brief it again").await;
+        assert_eq!(&kinds(&entries)[..2], ["user", "user"]);
+        until(
+            &h,
+            worker,
+            &["user", "assistant", "notice", "user", "user", "assistant"],
+        )
+        .await;
+        assert_eq!(paused_of(&h, worker).await, None);
+        h.chat.wait_idle().await;
+    }
+
+    /// Past `MAX_UNATTENDED_TURNS` in a tree since your last word in it, an agent's message
+    /// pauses its chat with a notice, and no call. Your message there resumes it and starts the
+    /// count again.
+    #[tokio::test]
+    async fn too_many_unattended_turns_pause_with_a_notice_and_your_message_resets_the_count() {
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            text_reply("Done."),
+            text_reply("Noted."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let worker = hire(&h, SESSION, "worker", 10_000_000).await;
+        h.db.call(|conn| {
+            conn.execute(
+                "UPDATE chat_sessions SET unattended_turns = ?2 WHERE id = ?1",
+                rusqlite::params![SESSION, agents::MAX_UNATTENDED_TURNS],
+            )
+        })
+        .await
+        .unwrap();
+
+        brief_by_hand(&h, worker, SESSION).await;
+        assert_eq!(paused_of(&h, worker).await, Some(Paused::Unattended));
+        let entries = h.transcript_of(worker).await;
+        assert_eq!(kinds(&entries), ["notice"]);
+        assert_eq!(
+            notice_text(&entries[0]),
+            "Paused: agents in this chat's tree have run 100 turns on their own since your last \
+             message there. Send a message to go on."
+        );
+        assert_eq!(h.fake.seen().len(), 0, "no call, so no price list either");
+
+        // Your message takes the brief too; the worker's report then wakes the foreman, which
+        // counts one turn.
+        let entries = h.say_in(worker, "carry on").await;
+        assert_eq!(kinds(&entries), ["notice", "user", "user", "assistant"]);
+        until(&h, SESSION, &["user", "assistant"]).await;
+        h.chat.wait_idle().await;
+        assert_eq!(paused_of(&h, worker).await, None);
+        assert_eq!(unattended_of(&h, SESSION).await, 1);
+    }
+
+    /// A call past what the budget can ever hold pauses the chat; one short only for what
+    /// another call in flight holds doesn't (`of_two_workers_that_each_fit_alone…`).
+    #[tokio::test]
+    async fn a_foreman_whose_budget_runs_short_pauses_and_a_report_doesnt_wake_it() {
+        let mut h = harness(vec![vendor_model_prices(), text_reply("Done.")]).await;
+        read_prices_from_the_fake(&mut h);
+        // Less than one call's worst case ($0.005 for its 1,000 reply tokens).
+        make_foreman(&h, SESSION, 1_000_000).await;
+        let worker = hire(&h, SESSION, "worker", 1_000_000).await;
+
+        let entries = h.say("go").await;
+        assert!(
+            notice_text(entries.last().unwrap())
+                .ends_with("left. Raise the budget, then send a message to go on."),
+            "{entries:?}"
+        );
+        assert_eq!(paused_of(&h, SESSION).await, Some(Paused::Budget));
+        h.db.call(move |conn| chat_store::queue_from(conn, SESSION, worker, "Report."))
+            .await
+            .unwrap();
+        h.chat.wake(SESSION).await.unwrap();
+        assert_eq!(kinds(&h.transcript().await), ["user", "notice"]);
     }
 
     /// The ids of the agents `parent` hired.

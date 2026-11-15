@@ -672,6 +672,15 @@ const MIGRATIONS: &[&str] = &[
     BEGIN
         SELECT RAISE(ABORT, 'an agent is in the account of the agent that hired it');
     END;",
+    // 31: pausing (`plans/foreman.md`). Why an agent starts no turn on its own until the user's
+    // next message: the user stopped it or a tree it is in, its tree ran too many turns since the
+    // user's last word, or its budget ran short. A plain chat never pauses. `unattended_turns` is
+    // kept on a tree's root: the turns agents' messages started in the tree since then.
+    "ALTER TABLE chat_sessions ADD COLUMN paused TEXT
+        CHECK (paused IS NULL
+               OR (paused IN ('stopped', 'unattended', 'budget') AND role IS NOT NULL));
+    ALTER TABLE chat_sessions ADD COLUMN unattended_turns INTEGER NOT NULL DEFAULT 0
+        CHECK (unattended_turns >= 0);",
 ];
 
 /// The schema version this build writes: the number of migrations.
@@ -1776,6 +1785,47 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(left, [1]);
+    }
+
+    #[test]
+    fn migration_31_pauses_only_agents_for_one_of_three_reasons() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("director.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        for sql in &MIGRATIONS[..30] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 30).unwrap();
+        conn.execute_batch(
+            "INSERT INTO chat_sessions (id, title, model) VALUES (1, 'Old', 'a/b');
+             INSERT INTO chat_sessions (id, title, model, role, budget_nanos)
+                 VALUES (2, 'Foreman', 'a/b', 'foreman', 10);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let db = Db::open(&path).unwrap();
+
+        // Nothing is paused, and nothing has run unattended.
+        assert_eq!(
+            query::<String>(
+                &db,
+                "SELECT ifnull(paused, 'none') || '|' || unattended_turns FROM chat_sessions"
+            ),
+            ["none|0", "none|0"]
+        );
+        let conn = db.0.lock().unwrap();
+        let set = |sql: &str| conn.execute(sql, []);
+        for paused in ["stopped", "unattended", "budget"] {
+            set(&format!(
+                "UPDATE chat_sessions SET paused = '{paused}' WHERE id = 2"
+            ))
+            .unwrap();
+        }
+        assert!(set("UPDATE chat_sessions SET paused = 'tired' WHERE id = 2").is_err());
+        assert!(set("UPDATE chat_sessions SET paused = 'stopped' WHERE id = 1").is_err());
+        assert!(set("UPDATE chat_sessions SET unattended_turns = -1 WHERE id = 2").is_err());
     }
 
     /// A database as version 19 left it, with `inserts` run against it.

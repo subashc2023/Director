@@ -155,7 +155,9 @@ features:
       refused. The reply's real cost takes the hold's place when it is stored; the turn's end,
       and startup, let go of whatever is left.
     - **When it doesn't fit,** or the model's price isn't fixed (a router) or can't be read, the
-      turn ends with a notice that says whose budget is short and what's left. `PATCH
+      turn ends with a notice that says whose budget is short and what's left, and the chat
+      pauses (`paused: "budget"`, below). When only what other calls in flight hold is short, it
+      doesn't pause: once those calls land, their agents' reports start it again. `PATCH
       /api/sessions/:id` changes an agent's budget. A parent may hand out more than it has: its
       agents then share what's left.
     - Unknown costs count as zero, as in the spend, and a review counts once it has run, so a
@@ -178,6 +180,14 @@ features:
       chat starts a turn on it, and one waiting for the user's decision on a tool call waits. A
       wake that finds a turn starting or ending marks it, under the turns lock, to wake the chat
       again when it ends; a wake that finds nothing left queued makes no model call.
+    - **Pausing** (`Session::paused`, migration 31). A paused agent starts no turn on an agent's
+      message until the user's next message, decision or run anyway in its chat, or a brief from
+      the agent that hired it. Stop on an agent stops it and every agent below it and pauses them
+      all (`stopped`); the stopped agent's report is queued for its parent but wakes no one. A
+      short budget pauses (`budget`). And every turn an agent's message starts counts on its
+      tree's root (`unattended_turns`), which the user's word anywhere in the tree sets back to
+      0: past 100, the woken chat pauses with a notice (`unattended`), so free models can't loop
+      unwatched.
   - **Turns.** A turn runs as a background task that appends every step to `chat_entries` as it
     happens, and the UI follows it over the session's events stream (below). One turn runs per
     session, at most four per team, and at most `DIRECTOR_MAX_TURNS` (16) across the server. Of

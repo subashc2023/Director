@@ -56,6 +56,38 @@ impl Role {
     }
 }
 
+/// Why an agent starts no turn on its own until the user's next message, decision or run anyway
+/// in its chat, or a brief from the agent that hired it (`chat_sessions.paused`). A plain chat
+/// never pauses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum Paused {
+    /// The user stopped it, or an agent above it.
+    Stopped,
+    /// Its tree ran `agents::MAX_UNATTENDED_TURNS` turns since the user's last word in it.
+    Unattended,
+    /// Its next call didn't fit its budget, or one above it, or had no known price.
+    Budget,
+}
+
+impl Paused {
+    /// The name stored in `chat_sessions.paused`, as the API writes it.
+    fn as_str(self) -> &'static str {
+        match self {
+            Paused::Stopped => "stopped",
+            Paused::Unattended => "unattended",
+            Paused::Budget => "budget",
+        }
+    }
+
+    fn parse(name: &str) -> Option<Self> {
+        [Paused::Stopped, Paused::Unattended, Paused::Budget]
+            .into_iter()
+            .find(|paused| paused.as_str() == name)
+    }
+}
+
 /// An agent, as a budget, a brief or a report names it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
 #[ts(export)]
@@ -101,6 +133,8 @@ pub struct Session {
     pub budget: Option<UsdNanos>,
     /// The agent that hired a manager or a worker; `null` for a foreman or a plain chat.
     pub parent_id: Option<i64>,
+    /// Why an agent starts no turn on its own; `null` when it isn't paused, and on a plain chat.
+    pub paused: Option<Paused>,
     /// A model id of the session's provider (`providers::check_model`). A change applies from
     /// the session's next model call.
     pub model: String,
@@ -408,7 +442,7 @@ pub struct Settings {
     pub parent: Option<i64>,
 }
 
-const COLUMNS: &str = "id, title, role, budget_nanos, parent_id, model, hidden_toolsets, \
+const COLUMNS: &str = "id, title, role, budget_nanos, parent_id, paused, model, hidden_toolsets, \
                        tool_policies, awaiting_call_id, provider, model_machine_id, effort, \
                        max_output_tokens, folders, machine_id, team_id, created_at, updated_at";
 
@@ -420,6 +454,7 @@ fn session_from_row(row: &rusqlite::Row) -> rusqlite::Result<Session> {
         role: role_from_row(row)?,
         budget: money_from_row(row, "budget_nanos")?,
         parent_id: row.get("parent_id")?,
+        paused: paused_from_row(row)?,
         model: row.get("model")?,
         tool_policies: tools.all_policies(),
         hidden_toolsets: tools.hidden_toolsets,
@@ -446,6 +481,21 @@ fn role_from_row(row: &rusqlite::Row) -> rusqlite::Result<Option<Role>> {
                 0,
                 rusqlite::types::Type::Text,
                 format!("chat_sessions.role: unknown role {name:?}").into(),
+            )
+        })
+    })
+    .transpose()
+}
+
+/// The column's CHECK keeps it to `Paused`'s names.
+fn paused_from_row(row: &rusqlite::Row) -> rusqlite::Result<Option<Paused>> {
+    let name: Option<String> = row.get("paused")?;
+    name.map(|name| {
+        Paused::parse(&name).ok_or_else(|| {
+            rusqlite::Error::FromSqlConversionFailure(
+                0,
+                rusqlite::types::Type::Text,
+                format!("chat_sessions.paused: unknown reason {name:?}").into(),
             )
         })
     })
@@ -626,6 +676,85 @@ pub fn make_hired(
         params![id, role.as_str(), budget.nanos(), parent],
         session_from_row,
     )
+}
+
+/// The root of session ?1's tree, as a subquery: the foreman, or the session itself for a foreman
+/// or a plain chat.
+const ROOT: &str = "(WITH RECURSIVE up(id, parent_id) AS (
+                         SELECT id, parent_id FROM chat_sessions WHERE id = ?1
+                         UNION ALL
+                         SELECT s.id, s.parent_id FROM chat_sessions s JOIN up ON s.id = up.parent_id
+                     )
+                     SELECT id FROM up WHERE parent_id IS NULL)";
+
+/// Why session `id` is paused, if it is.
+pub fn paused(conn: &Connection, id: i64) -> rusqlite::Result<Option<Paused>> {
+    conn.query_row(
+        "SELECT paused FROM chat_sessions WHERE id = ?1",
+        [id],
+        paused_from_row,
+    )
+}
+
+/// Pauses session `id` for `why` when it is an agent: a plain chat never pauses.
+pub fn pause(conn: &Connection, id: i64, why: Paused) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE chat_sessions SET paused = ?2 WHERE id = ?1 AND role IS NOT NULL",
+        params![id, why.as_str()],
+    )?;
+    Ok(())
+}
+
+/// The user stopped session `id`: when it is an agent, it and every agent below it are paused
+/// (`Paused::Stopped`). Every session in its tree from it down, whose turns are to stop: just
+/// `id` for a plain chat.
+pub fn stop_tree(conn: &Connection, id: i64) -> rusqlite::Result<Vec<i64>> {
+    let tree: Vec<i64> = conn
+        .prepare(
+            "WITH RECURSIVE down(id) AS (
+                 SELECT ?1
+                 UNION ALL
+                 SELECT s.id FROM chat_sessions s JOIN down ON s.parent_id = down.id
+             )
+             SELECT id FROM down",
+        )?
+        .query_map([id], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for &session in &tree {
+        pause(conn, session, Paused::Stopped)?;
+    }
+    Ok(tree)
+}
+
+/// A brief from the agent that hired session `id` resumes it.
+pub fn unpause(conn: &Connection, id: i64) -> rusqlite::Result<()> {
+    conn.execute("UPDATE chat_sessions SET paused = NULL WHERE id = ?1", [id])?;
+    Ok(())
+}
+
+/// The user acted in session `id` (a message, a decision, run anyway): it is no longer paused,
+/// and its tree has run no turn unattended (`count_unattended`).
+pub fn attended(conn: &Connection, id: i64) -> rusqlite::Result<()> {
+    unpause(conn, id)?;
+    conn.execute(
+        &format!("UPDATE chat_sessions SET unattended_turns = 0 WHERE id = {ROOT}"),
+        [id],
+    )?;
+    Ok(())
+}
+
+/// Counts a turn an agent's message starts in session `id` against its tree, on the root. False,
+/// counting nothing, once the tree has run `agents::MAX_UNATTENDED_TURNS` since the user's last
+/// word in it (`attended`).
+pub fn count_unattended(conn: &Connection, id: i64) -> rusqlite::Result<bool> {
+    let counted = conn.execute(
+        &format!(
+            "UPDATE chat_sessions SET unattended_turns = unattended_turns + 1
+             WHERE id = {ROOT} AND unattended_turns < ?2"
+        ),
+        params![id, crate::agents::MAX_UNATTENDED_TURNS],
+    )?;
+    Ok(counted == 1)
 }
 
 /// `user`'s foreman, if they have one.
