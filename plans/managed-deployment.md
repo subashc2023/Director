@@ -1,7 +1,34 @@
 # Phase E: managed deployment
 
-Status: **proposed 2026-11-15, waiting for approval.** Parent plan: `plans/v1-roadmap.md`, phase E.
+Status: **approved 2026-11-15 with the four picks; being built.** Parent plan: `plans/v1-roadmap.md`,
+phase E.
 Follows phase D (`plans/foreman.md`), which is built, pushed and deployed to TOWER's 7777.
+
+## Progress
+
+- **Step 1, stopping cleanly: done** (cda1a5d moves serving into `serve()`; the next commit is
+  the fix).
+  - **E1 was real.** The test, run against the old order, failed at the server's return: still
+    serving 7 s after the signal. With the fix it passes (2.4 s in all, most of it signing up).
+  - **Built as planned, with these differences:**
+    - `shutdown_signal()` returns `io::Result<impl Future>` and is called before binding, so a
+      failure to listen is a startup error rather than a panic later.
+    - `Chat::shutdown` no longer takes the turns out of the map. It stops them in place and
+      waits on the list's change signal until none is busy, so a start that was still storing
+      its message when the shutdown began is waited for too. That start begins already stopped
+      (`Turns::closing`), and stores "Stopped as the server shut down."
+    - A chat's own event stream needed no change. It ends by itself once its turn's final
+      `state` goes out, which happens now that turns stop first. Only the list's stream gained
+      an end (`Chat::closed`).
+    - A chat created at the very moment of a shutdown can be stored, then refused with the
+      503. The next start repairs its turn as interrupted, as after a crash.
+  - **Proof:**
+    - 598 tests pass; fmt and clippy are clean on Windows and on Linux (`rust:1.98-trixie`,
+      which also compiles the Unix signal code).
+    - Each of 6 mutants fails at least one test: the list stream never ends; a send while
+      shutting down is let through; a start reserved before the shutdown runs unstopped; only
+      running turns are waited for; turns aren't stopped; the server waits for connections
+      before the chat shuts down.
 
 ## Goal
 

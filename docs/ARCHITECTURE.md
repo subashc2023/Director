@@ -438,6 +438,10 @@ dependency plus a string type in the UI.
   with everything it started. Shutdown stops turns the same way
   (`plans/stop-cancels-the-call.md`), and their notices and skipped calls say the server shut
   down, as a hired agent's report then does.
+- **Stopping the daemon** (Ctrl+C, or SIGTERM on Unix) refuses new turns with a 503 and stops
+  the running ones, giving them up to 5 s. It then ends the event streams and machines' links.
+  Only after that does it wait for open connections, which those streams would otherwise hold
+  open for good.
 - **A failed model call is tried again, visibly.** A network failure, rate limit, 5xx or
   overloaded provider gets up to three retries, after 2, 4 and 8 s, or the provider's
   `Retry-After` (at most 60 s). Each retry writes a notice, and Stop cuts the wait. The wire

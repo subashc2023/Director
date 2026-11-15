@@ -121,7 +121,7 @@ pub const DEFAULT_MAX_TURNS: usize = 16;
 pub const MAX_USER_CHARS: usize = 20_000;
 /// How long `shutdown` lets stopped turns end before aborting them. A model call is cut at once;
 /// a tool call runs to its end.
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 /// What stopped a turn, which its notices and the calls it skips say.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum StopReason {
@@ -410,6 +410,8 @@ pub struct Chat {
     /// Sent when a turn starts or ends and when chats pause without one (`list_changed`): the
     /// session list streams read the list again (`SessionsFollow`).
     list_changed: watch::Sender<()>,
+    /// Set once `shutdown` has stopped every turn: the session list streams end.
+    closed: watch::Sender<bool>,
 }
 
 /// What the tools and the turn loop need besides the database and the model.
@@ -604,6 +606,9 @@ struct Turns {
     /// Sessions with a turn starting or running. A turn takes itself out as it ends; one whose
     /// task panicked is dropped on the next start.
     sessions: HashMap<i64, TurnState>,
+    /// The server is shutting down (`Chat::shutdown`): no turn starts, and one whose start was
+    /// already storing its message starts stopped.
+    closing: bool,
 }
 
 /// `again` on either: an agent queued a message for the session meanwhile (`Chat::wake`), which
@@ -667,6 +672,8 @@ pub enum SessionError {
     /// The session's machine couldn't check its folders: offline, busy, no answer in time, or a
     /// wrong answer. The message says which.
     Machine(String),
+    /// The server is shutting down, so no turn starts (`Chat::shutdown`).
+    ShuttingDown,
     Db(rusqlite::Error),
 }
 
@@ -721,6 +728,10 @@ impl SessionError {
                 format!("you have a foreman already: chat {id}"),
             ),
             SessionError::Machine(message) => (StatusCode::SERVICE_UNAVAILABLE, message),
+            SessionError::ShuttingDown => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "the server is shutting down; send it again once it's back".to_owned(),
+            ),
             SessionError::Db(err) => return Err(err),
         })
     }
@@ -769,6 +780,7 @@ impl Chat {
             inference,
             turns: Mutex::new(Turns::default()),
             list_changed: watch::channel(()).0,
+            closed: watch::channel(false).0,
         }
     }
 
@@ -1182,7 +1194,9 @@ impl Chat {
                 Ok(Ok((session, entry)))
             })
             .await??;
-        // Nothing else knows the new session yet, so it can't be busy.
+        // Nothing else knows the new session yet, so it can't be busy. A shutdown that began
+        // since the message was stored refuses it, and the next start repairs the turn as
+        // interrupted (`agents::repair_interrupted`), as after a crash.
         let reservation = self.reserve(session.id)?;
         self.launch(reservation, session.id, Start::Message);
         session.running = true;
@@ -1890,25 +1904,29 @@ impl Chat {
     /// branch is on screen: no other turn starts in it until the claim is dropped, or `launch`
     /// takes it over. A turn waits for its slots later, in its own task (`Slots`).
     fn reserve(self: &Arc<Self>, id: i64) -> Result<Reservation, SessionError> {
-        self.reserve_or_mark(id, false).ok_or(SessionError::Busy)
+        self.reserve_or_mark(id, false)
     }
 
     /// `reserve`; or, while a turn is starting or running in session `id` and `mark` is set,
     /// marks it to wake the session again when it ends (`TurnState`), in the same lock hold, so
-    /// no wake is lost between a turn's last look at the queue and its end.
-    fn reserve_or_mark(self: &Arc<Self>, id: i64, mark: bool) -> Option<Reservation> {
+    /// no wake is lost between a turn's last look at the queue and its end. `Busy` then, and
+    /// `ShuttingDown` while the server shuts down.
+    fn reserve_or_mark(self: &Arc<Self>, id: i64, mark: bool) -> Result<Reservation, SessionError> {
         let mut turns = self.lock();
+        if turns.closing {
+            return Err(SessionError::ShuttingDown);
+        }
         turns.sessions.retain(|_, turn| turn.is_busy());
         match turns.sessions.get_mut(&id) {
             Some(TurnState::Starting { again } | TurnState::Running { again, .. }) => {
                 *again |= mark;
-                None
+                Err(SessionError::Busy)
             }
             None => {
                 turns
                     .sessions
                     .insert(id, TurnState::Starting { again: false });
-                Some(Reservation {
+                Ok(Reservation {
                     chat: Arc::clone(self),
                     held: Some(id),
                 })
@@ -1925,7 +1943,9 @@ impl Chat {
             turns.sessions.get(&id),
             Some(TurnState::Starting { again: true })
         );
-        let (stop, stopped) = watch::channel(None);
+        // Reserved before the shutdown began, it starts stopped: it stores that, and ends.
+        let stopping = turns.closing.then_some(StopReason::Shutdown);
+        let (stop, stopped) = watch::channel(stopping);
         let (sender, live) = watch::channel(Live::default());
         let task = tokio::spawn(run_turn(Arc::clone(self), id, stopped, sender, start));
         let running = TurnState::Running {
@@ -1948,7 +1968,9 @@ impl Chat {
     /// counts against its tree's unattended turns (`sessions::count_unattended`); past the most,
     /// the session pauses (`Paused::Unattended`) with a notice instead.
     pub(crate) async fn wake(self: &Arc<Self>, id: i64) -> rusqlite::Result<()> {
-        let Some(reservation) = self.reserve_or_mark(id, true) else {
+        // Busy, or shutting down: what is queued waits for the turn's end, or the next start
+        // (`wake_agents`).
+        let Ok(reservation) = self.reserve_or_mark(id, true) else {
             return Ok(());
         };
         let due = self
@@ -2499,25 +2521,46 @@ impl Chat {
         Ok(Outcome::ok(overview.to_string()))
     }
 
-    /// Stops every running turn, as `stop` does, and waits up to `SHUTDOWN_GRACE` in total for
-    /// them to end, then aborts the rest. An aborted turn is repaired by the next message in its
-    /// session.
+    /// Refuses new turns (`ShuttingDown`), stops every running turn as `stop` does, and waits up
+    /// to `SHUTDOWN_GRACE` in total for them, and for starts still storing their message, to
+    /// end; then aborts the rest. An aborted turn is repaired by the next message in its session.
+    /// Last, it ends the session list streams. A session's events stream ends by itself, after
+    /// its turn's final `state`. Runs before the server waits for its connections, which these
+    /// streams would otherwise hold open for good.
     pub async fn shutdown(&self) {
-        let running = std::mem::take(&mut self.lock().sessions);
-        let mut tasks = Vec::new();
-        for (_, turn) in running {
-            if let TurnState::Running { task, stop, .. } = turn {
-                stop.send_replace(Some(StopReason::Shutdown));
-                tasks.push(task);
+        let mut changed = self.list_changed.subscribe();
+        {
+            let mut turns = self.lock();
+            turns.closing = true;
+            for turn in turns.sessions.values() {
+                if let TurnState::Running { stop, .. } = turn {
+                    stop.send_replace(Some(StopReason::Shutdown));
+                }
             }
         }
         let deadline = Instant::now() + SHUTDOWN_GRACE;
-        for mut task in tasks {
-            if tokio::time::timeout_at(deadline, &mut task).await.is_err() {
-                tracing::warn!("a running chat turn didn't stop in time; aborting it");
-                task.abort();
+        // Each turn says so as it takes itself out (`list_changed`). Marked seen before the
+        // look, so an end between the two still wakes the wait.
+        loop {
+            changed.borrow_and_update();
+            if !self.lock().sessions.values().any(TurnState::is_busy) {
+                break;
+            }
+            if let Ok(woke) = tokio::time::timeout_at(deadline, changed.changed()).await {
+                woke.expect("the chat holds the sender");
+            } else {
+                for turn in self.lock().sessions.values() {
+                    if let TurnState::Running { task, .. } = turn
+                        && !task.is_finished()
+                    {
+                        tracing::warn!("a running chat turn didn't stop in time; aborting it");
+                        task.abort();
+                    }
+                }
+                break;
             }
         }
+        self.closed.send_replace(true);
     }
 
     /// Turns starting or running.
@@ -2581,19 +2624,24 @@ struct SessionsFollow {
     chat: Arc<Chat>,
     user: UserId,
     changed: watch::Receiver<()>,
+    /// `Chat::closed`.
+    closed: watch::Receiver<bool>,
     /// The list last sent, as sent.
     sent: Option<String>,
 }
 
 impl SessionsFollow {
-    /// The next `sessions` event; `None` when the list can't be read (a client reconnects).
+    /// The next `sessions` event; `None` when the list can't be read (a client reconnects), and
+    /// once the server has stopped every turn on its way down (one that opens later still gets
+    /// the list once).
     async fn next(&mut self) -> Option<Event> {
         loop {
             if self.sent.is_some() {
                 tokio::select! {
-                    // The sender lives as long as the chat this stream holds.
+                    // The senders live as long as the chat this stream holds.
                     _ = self.changed.changed() => {}
                     () = tokio::time::sleep(SESSIONS_CHECK) => {}
+                    _ = self.closed.wait_for(|closed| *closed) => return None,
                 }
             }
             // Marked seen before the read, so a change during it brings another.
@@ -2837,8 +2885,8 @@ async fn run_turn(
         }),
         false => None,
     };
-    // The turn takes itself out, so another may start. `None`: shutdown took every turn, and
-    // nothing is woken while it stops them.
+    // The turn takes itself out, so another may start. While the server shuts down, `wake`
+    // starts nothing.
     let again = match chat.lock().sessions.remove(&session) {
         Some(TurnState::Running { again, .. }) => Some(again),
         _ => None,
@@ -3522,8 +3570,8 @@ fn stop_asked(stop: &watch::Receiver<Option<StopReason>>) -> Option<StopReason> 
     *stop.borrow()
 }
 
-/// Why the turn was stopped, once it was. A sender gone without a reason is the server stopping
-/// too: only `shutdown` drops a running turn's sender, after setting it.
+/// Why the turn was stopped, once it was. A sender gone without a reason counts as the server
+/// stopping; nothing drops a running turn's sender before the turn ends.
 fn stop_reason(stop: &watch::Receiver<Option<StopReason>>) -> StopReason {
     stop.borrow().unwrap_or(StopReason::Shutdown)
 }
@@ -4037,6 +4085,7 @@ async fn sessions_events(
 ) -> Response {
     let follow = SessionsFollow {
         changed: chat.list_changed.subscribe(),
+        closed: chat.closed.subscribe(),
         chat,
         user,
         sent: None,
@@ -5659,6 +5708,43 @@ mod tests {
             );
         }
         assert_eq!(h.chat.running_turns(), 0);
+    }
+
+    #[tokio::test]
+    async fn once_shutdown_begins_a_message_is_a_503_and_stores_nothing() {
+        let h = harness(vec![]).await;
+        h.chat.shutdown().await;
+        let (status, body) = call(
+            &app(&h),
+            Method::POST,
+            &messages_uri(SESSION),
+            Some(json!({ "text": "hi" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert!(h.transcript().await.is_empty());
+        assert!(h.fake.seen().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_start_storing_its_message_as_shutdown_begins_starts_stopped_and_is_waited_for() {
+        let h = harness(vec![]).await;
+        let reservation = h.chat.reserve(SESSION).unwrap();
+        let chat = Arc::clone(&h.chat);
+        let shutdown = tokio::spawn(async move { chat.shutdown().await });
+        // Shutdown waits for the start.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!shutdown.is_finished());
+
+        h.chat.launch(reservation, SESSION, Start::Message);
+        tokio::time::timeout(Duration::from_secs(1), shutdown)
+            .await
+            .expect("shutdown returns once the start's turn has ended")
+            .unwrap();
+        let entries = h.transcript().await;
+        assert_eq!(kinds(&entries), ["notice"]);
+        assert_eq!(notice_text(&entries[0]), "Stopped as the server shut down.");
+        assert!(h.fake.seen().is_empty(), "no model call");
     }
 
     // Routes.

@@ -216,6 +216,8 @@ async fn run() -> Result<(), BoxError> {
     )
     .map_err(|err| format!("reading the web UI's index.html: {err}"))?;
 
+    let signal =
+        shutdown_signal().map_err(|err| format!("listening for the signals to stop: {err}"))?;
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .map_err(|err| format!("binding {addr}: {err}"))?;
@@ -223,16 +225,15 @@ async fn run() -> Result<(), BoxError> {
     chat.wake_agents()
         .await
         .map_err(|err| format!("waking the agents with messages waiting: {err}"))?;
-    let signal = async {
-        tokio::signal::ctrl_c()
-            .await
-            .expect("failed to listen for Ctrl+C");
-    };
     serve(listener, app, chat, machines, signal).await?;
+    tracing::info!("directord stopped");
     Ok(())
 }
 
-/// Serves `app` on `listener` until `signal`, then shuts down.
+/// Serves `app` on `listener` until `signal`, then shuts down: stops the chat's turns and ends
+/// its event streams (`Chat::shutdown`), closes machines' links, and only then waits for the
+/// connections, which have all ended or are about to. Until the chat is shut down, requests are
+/// still served, and new turns are refused.
 async fn serve(
     listener: tokio::net::TcpListener,
     app: axum::Router,
@@ -243,12 +244,37 @@ async fn serve(
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             signal.await;
+            tracing::info!("shutting down");
+            chat.shutdown().await;
             // Machines' links stay open until closed; close them, and fail the calls waiting.
             machines.close();
         })
-        .await?;
-    chat.shutdown().await;
-    Ok(())
+        .await
+}
+
+/// Resolves on Ctrl+C, or on SIGTERM on Unix (what systemd and Docker send to stop a service).
+/// It listens from the moment it's called, so a failure to listen is a startup error.
+#[cfg(unix)]
+fn shutdown_signal() -> std::io::Result<impl Future<Output = ()>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    Ok(async move {
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
+        }
+    })
+}
+
+/// Resolves on Ctrl+C. It listens from the moment it's called, so a failure to listen is a
+/// startup error.
+#[cfg(windows)]
+fn shutdown_signal() -> std::io::Result<impl Future<Output = ()>> {
+    let mut ctrl_c = tokio::signal::windows::ctrl_c()?;
+    Ok(async move {
+        ctrl_c.recv().await;
+    })
 }
 
 /// Loads `path` into the environment without overriding variables that are already set, so a
@@ -403,6 +429,153 @@ mod tests {
         for bad in ["0", "1001", "-1", "4.5", "many", " 4"] {
             assert!(max_turns(bad).is_err(), "{bad:?}");
         }
+    }
+
+    /// A stop while a turn's model call is held and a browser follows both the chat list and that
+    /// chat: the server returns well inside the turns' grace, the turn is stored as stopped by
+    /// the shutdown, and both streams end, the chat's after its final `state`.
+    #[tokio::test]
+    async fn stopping_stops_the_turns_ends_the_streams_and_returns() {
+        use std::time::Duration;
+
+        use crate::chat_completions::fake::{FakeEndpoint, Reply};
+        use serde_json::{Value, json};
+        use tokio::sync::Notify;
+
+        // A model call that arrives and is never answered.
+        let arrived = Arc::new(Notify::new());
+        let arriving = Arc::clone(&arrived);
+        let fake = FakeEndpoint::start(vec![
+            Reply::json(200, json!({}))
+                .on_request(move || arriving.notify_one())
+                .wait_for(Arc::new(Notify::new())),
+        ])
+        .await;
+        let db = db::Db::open_in_memory().unwrap();
+        let keys = Arc::new(keys::Keys::for_test(
+            db.clone(),
+            &[(openrouter::INFERENCE_KEY_VAR, "sk-test")],
+        ));
+        // Prices can't be read: OpenRouter is at an address nothing listens on.
+        let openrouter = Arc::new(
+            openrouter::OpenRouter::new(
+                "http://127.0.0.1:9/api/v1".parse().unwrap(),
+                Arc::clone(&keys),
+            )
+            .unwrap(),
+        );
+        let machines = Arc::new(machines::Machines::new(db.clone(), None));
+        let inference = Arc::new(inference::Inference::new(
+            Arc::clone(&keys),
+            pricing::PriceBook::new(Arc::clone(&openrouter)),
+            "vendor/model".to_owned(),
+            Arc::clone(&machines),
+            |_| Some(fake.base.clone()),
+        ));
+        let chat = Arc::new(chat::Chat::new(
+            db.clone(),
+            Arc::clone(&inference),
+            Arc::clone(&openrouter),
+            Arc::clone(&machines),
+            chat::DEFAULT_MAX_TURNS,
+        ));
+        let accounts = auth::Config {
+            secure_cookies: false,
+            sign_up: auth::SignUpRule::Closed,
+        };
+        let state = http::AppState {
+            auth: Arc::new(auth::Auth::new(db.clone(), Arc::clone(&keys), accounts)),
+            orgs: Arc::new(orgs::Orgs::new(db.clone(), keys)),
+            db,
+            openrouter,
+            chat: Arc::clone(&chat),
+            inference,
+            machines: Arc::clone(&machines),
+            public_url: None,
+        };
+        let app = http::router(state, None).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (stop, stopping) = tokio::sync::oneshot::channel::<()>();
+        let signal = async move { stopping.await.expect("the test sends the signal") };
+        let server = tokio::spawn(serve(listener, app, chat, machines, signal));
+
+        let client = reqwest::Client::new();
+        let post = |path: &str, body: Value| {
+            client
+                .post(format!("{base}{path}"))
+                .header("content-type", "application/json")
+                .body(body.to_string())
+        };
+        let signed_up = post(
+            "/api/auth/signup",
+            json!({ "name": "Ada", "email": "ada@example.com", "password": "correct horse battery" }),
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(signed_up.status(), 201);
+        let set_cookie = signed_up.headers()["set-cookie"].to_str().unwrap();
+        let cookie = set_cookie.split(';').next().unwrap().to_owned();
+        let new_session = json!({ "text": "go", "hidden_toolsets": [], "tool_policies": {} });
+        let created = post("/api/sessions", new_session)
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(created.status(), 202);
+        let created: Value = serde_json::from_str(&created.text().await.unwrap()).unwrap();
+        let session = created["session"]["id"].as_i64().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), arrived.notified())
+            .await
+            .expect("the turn's model call arrives within 10 s");
+
+        // Each stream is read to its end in the background.
+        let follow = |path: String| {
+            let request = client
+                .get(format!("{base}{path}"))
+                .header("cookie", &cookie);
+            tokio::spawn(async move {
+                let response = request.send().await.unwrap();
+                assert_eq!(response.status(), 200, "{path}");
+                response.text().await.unwrap()
+            })
+        };
+        let list = follow("/api/sessions/events".to_owned());
+        let one = follow(format!("/api/sessions/{session}/events"));
+        // Both streams have sent their first event: the list shows the turn running.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        stop.send(()).unwrap();
+        tokio::time::timeout(chat::SHUTDOWN_GRACE + Duration::from_secs(2), server)
+            .await
+            .expect("the server returns within the turns' grace and 2 s more")
+            .unwrap()
+            .unwrap();
+        let limit = Duration::from_secs(2);
+        let list = tokio::time::timeout(limit, list).await.unwrap().unwrap();
+        assert!(list.contains("event: sessions"), "{list}");
+        let one = tokio::time::timeout(limit, one).await.unwrap().unwrap();
+        let last: Value = one
+            .lines()
+            .rev()
+            .find_map(|line| line.strip_prefix("data: "))
+            .map(|data| serde_json::from_str(data).unwrap())
+            .unwrap_or_else(|| panic!("no state event: {one}"));
+        assert_eq!(last["session"]["running"], false, "{one}");
+        let notice = last["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["kind"] == "notice")
+            .unwrap_or_else(|| panic!("no notice in the final state: {one}"));
+        assert!(
+            notice["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("Stopped as the server shut down"),
+            "{notice}"
+        );
     }
 
     #[test]
