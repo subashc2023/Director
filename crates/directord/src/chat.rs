@@ -357,7 +357,7 @@ pub struct Decision {
 pub struct Chat {
     db: Db,
     inference: Arc<Inference>,
-    env: Arc<ToolEnv>,
+    env: ToolEnv,
     turns: Mutex<Turns>,
 }
 
@@ -653,13 +653,13 @@ impl Chat {
     ) -> Self {
         Self {
             db,
-            env: Arc::new(ToolEnv {
+            env: ToolEnv {
                 openrouter,
                 machines,
                 sentinel: Sentinel::new(Arc::clone(&inference)),
                 limits: TURN_LIMITS,
                 slots: Slots::new(max_turns),
-            }),
+            },
             inference,
             turns: Mutex::new(Turns::default()),
         }
@@ -668,9 +668,7 @@ impl Chat {
     /// The same, with other turn limits, so a test can reach one quickly.
     #[cfg(test)]
     fn with_limits(mut self, limits: TurnLimits) -> Self {
-        Arc::get_mut(&mut self.env)
-            .expect("no turn has started")
-            .limits = limits;
+        self.env.limits = limits;
         self
     }
 
@@ -931,7 +929,7 @@ impl Chat {
     /// Creates `user`'s session, in the team it names or their personal team, from its first
     /// message and starts that message's turn.
     pub async fn create(
-        &self,
+        self: &Arc<Self>,
         user: UserId,
         input: NewSession,
     ) -> Result<NewSessionReply, SessionError> {
@@ -1214,7 +1212,7 @@ impl Chat {
     /// `chat_store::insert_user`); an edit is never queued, since it forks what a running turn
     /// works on.
     pub async fn send(
-        &self,
+        self: &Arc<Self>,
         user: UserId,
         id: i64,
         text: String,
@@ -1431,7 +1429,7 @@ impl Chat {
     /// ends it: no model call. Either way the wait ends in one transaction, so of two answers to
     /// the same call only one counts.
     pub async fn decide(
-        &self,
+        self: &Arc<Self>,
         user: UserId,
         id: i64,
         decision: Decision,
@@ -1505,7 +1503,7 @@ impl Chat {
     /// `send` does; the same call then runs once without review. `Invalid` when the call has no
     /// such denial on the branch on screen, or Run anyway was already chosen on it.
     pub async fn run_anyway(
-        &self,
+        self: &Arc<Self>,
         user: UserId,
         id: i64,
         call_id: String,
@@ -1545,7 +1543,7 @@ impl Chat {
     /// should keep, at most `compaction::MAX_FOCUS_CHARS`. Refused while a turn runs or a call
     /// waits for a decision; an interrupted turn is repaired first, as `send` does.
     pub async fn compact(
-        &self,
+        self: &Arc<Self>,
         user: UserId,
         id: i64,
         focus: Option<String>,
@@ -1717,20 +1715,12 @@ impl Chat {
 
     /// Spawns the turn in the session `reservation` holds a slot for, beginning with `start`. A
     /// call the user has just allowed (`Start::Approved`) runs without asking again.
-    fn launch(&self, mut reservation: Reservation<'_>, id: i64, start: Start) {
+    fn launch(self: &Arc<Self>, mut reservation: Reservation<'_>, id: i64, start: Start) {
         // Spawning and recording the task happen under one lock hold, with no await between.
         let mut turns = self.lock();
         let (stop, stopped) = watch::channel(false);
         let (sender, live) = watch::channel(Live::default());
-        let task = tokio::spawn(run_turn(
-            self.db.clone(),
-            Arc::clone(&self.inference),
-            Arc::clone(&self.env),
-            id,
-            stopped,
-            sender,
-            start,
-        ));
+        let task = tokio::spawn(run_turn(Arc::clone(self), id, stopped, sender, start));
         turns
             .sessions
             .insert(id, TurnState::Running { task, stop, live });
@@ -1981,14 +1971,15 @@ enum Start {
 /// The turn task. Its outcome is in the transcript; the only thing left to do with a database
 /// failure is to log it.
 async fn run_turn(
-    db: Db,
-    inference: Arc<Inference>,
-    env: Arc<ToolEnv>,
+    chat: Arc<Chat>,
     session: i64,
     stop: watch::Receiver<bool>,
     live: watch::Sender<Live>,
     start: Start,
 ) {
+    let Chat {
+        db, inference, env, ..
+    } = &*chat;
     let mut stats = TurnStats {
         session,
         model_calls: 0,
@@ -1996,7 +1987,7 @@ async fn run_turn(
         unpriced_calls: 0,
         denials_in_a_row: 0,
     };
-    let driven = drive_turn(&db, &inference, &env, &stop, &live, start, &mut stats).await;
+    let driven = drive_turn(db, inference, env, &stop, &live, start, &mut stats).await;
     // However it ended; what is still queued waits for the next message. Left marked, the
     // session's next message still starts a turn (`Chat::send`).
     if let Err(err) = db
@@ -2007,12 +1998,7 @@ async fn run_turn(
     }
     if let Err(err) = driven {
         tracing::error!(session, error = %err, "chat turn aborted by a database error");
-        if let Err(err) = notice(
-            &db,
-            session,
-            "The turn stopped because of a database error.",
-        )
-        .await
+        if let Err(err) = notice(db, session, "The turn stopped because of a database error.").await
         {
             tracing::error!(session, error = %err, "couldn't record the database error either");
         }

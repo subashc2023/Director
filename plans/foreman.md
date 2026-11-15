@@ -1,6 +1,6 @@
 # Phase D: the foreman
 
-Status: **proposed 2026-11-15, waiting for your approval.** Parent plan: `plans/v1-roadmap.md`,
+Status: **approved 2026-11-15 with the four picks below; being built.** Parent plan: `plans/v1-roadmap.md`,
 phase D. Follows phase C (`plans/machines-as-supply.md`), built and pushed, not deployed.
 
 ## Goal
@@ -371,8 +371,10 @@ impl Inference {
 }
 
 impl Chat {
-    /// Now returns `Arc<Chat>` (`Arc::new_cyclic`), so a turn can start another turn.
-    pub fn new(/* as now */) -> Arc<Chat>;
+    /// The methods that start a turn (`create`, `send`, `decide`, `run_anyway`, `compact`) take
+    /// `self: &Arc<Self>`, as `follow` already did, and the turn task holds that `Arc`, so a turn
+    /// can start another turn. (Built in step 1 in place of `Arc::new_cyclic`, which needed a
+    /// `Weak` field for the same thing.)
 }
 ```
 
@@ -476,8 +478,8 @@ $0.15.
 Each step leaves `cargo test --workspace`, fmt, clippy and `pnpm check` green, and carries its docs
 (`docs/ARCHITECTURE.md`, `README.md`):
 
-1. **Structural: a turn holds its `Chat`** (`Arc::new_cyclic`), with no change in behavior and the
-   existing tests unchanged apart from building a `Chat`.
+1. **Structural: a turn holds its `Chat`**, with no change in behavior and the existing tests
+   unchanged. *Built:* the turn task gets an `Arc<Chat>`; 608 tests pass unchanged.
 2. **Projects out,** with migration 28.
 3. **The foreman and budgets,** with migration 29:
    - the role and its paragraph;
