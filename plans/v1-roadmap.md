@@ -2,7 +2,7 @@
 
 Status: **approved 2026-11-14.** Phases A to D are built and deployed to TOWER's 7777
 (`plans/harness-core.md`, `plans/host-load-and-tenancy.md`, `plans/machines-as-supply.md`,
-`plans/foreman.md`).
+`plans/foreman.md`). Phase E is planned in `plans/managed-deployment.md`, waiting for approval.
 
 ## Goal
 

@@ -1,0 +1,349 @@
+# Phase E: managed deployment
+
+Status: **proposed 2026-11-15, waiting for approval.** Parent plan: `plans/v1-roadmap.md`, phase E.
+Follows phase D (`plans/foreman.md`), which is built, pushed and deployed to TOWER's 7777.
+
+## Goal
+
+Director runs as a managed service: one VM behind Caddy, reached at a public `https://` address,
+that you and the people you invite use from any browser. TOWER and your other computers join it as
+machines. It is:
+
+- **Recoverable.** Snapshots are taken while it runs, copied off the VM, and a restore has been
+  done for real, not just written down.
+- **Observable.** It answers a health check that covers the database. It logs each request, and
+  logs a line of load numbers once a minute.
+- **Upgradable in one command.** The script takes a snapshot first, and rolls back when the new
+  build doesn't come up healthy.
+- **Measured.** We know how many turns at once one VM holds. That number decides whether the
+  roadmap's options B or C (Cloudflare) are ever needed.
+
+## What holds today
+
+- **Hosting behind a proxy is built.**
+  - `DIRECTOR_PUBLIC_URL` sets the host and origin checks, Secure cookies, and turns the server's
+    own disk off.
+  - Machines link over WebSockets, which Caddy passes on by itself.
+  - Per-address limits are in place, and static files are precompressed.
+  - It all runs on TOWER through `tailscale serve`, and the machine link went through it today.
+- **Crashes are repaired at startup** (`main.rs:129-142`): turns a dead process left are reported
+  as interrupted.
+- **Load is low.**
+  - In phase B's load test, 16 streaming turns at once kept the p99 of a database read at about
+    3 ms, against a 20 ms bar.
+  - The daemon used 16 to 30 MB of memory.
+  - Your real database is 258 KB, plus a 1.4 MB WAL file.
+
+## What doesn't hold
+
+| # | Gap | Evidence |
+|---|---|---|
+| E1 | **Stopping the daemon hangs while any tab shows the chat list.** Found by reading the code; not reproduced yet. | `axum::serve(...).with_graceful_shutdown` (`main.rs:226`) waits for every open response to end. `GET /api/sessions/events` (`chat.rs:4034`) never ends: its loop (`chat.rs:2590`) waits on a sender that lives as long as the chat it holds. Running turns are stopped only after serving returns (`main.rs:235`). So a chat's own event stream also waits for a turn nobody stops. |
+| E2 | **SIGTERM isn't handled.** systemd and Docker stop a service with it. | Only `ctrl_c()` is awaited (`main.rs:228`). On Linux, SIGTERM kills the process outright, so every stop or upgrade looks like a crash. Startup repair covers it, but the calls in flight are just cut. |
+| E3 | **`/health` doesn't touch the database.** | `http.rs:166` returns the version only. An uptime check can't see a stuck database. |
+| E4 | **No request logs at `info`, and no load numbers.** | `TraceLayer::new_for_http()` (`http.rs:156`) logs at `debug`. The one number that decides whether the read pool is needed (waits for the database connection) was measured once, from outside, by phase B's script. |
+| E5 | **Backups mean stopping the daemon.** | README, "To back up, stop the daemon, then copy…". Nothing is scheduled, nothing goes off the machine, and no restore has been tried. |
+| E6 | **No way to build for Linux, install or upgrade.** | No release build, service unit, Caddyfile or scripts. The README shows a two-line Caddyfile. |
+| E7 | **The ceiling is unknown.** | Phase B stopped at the default cap of 16 turns. |
+
+## Assumptions and open questions (my pick first)
+
+1. **Where it runs.**
+   - *Pick: a new small VM.* Debian 13 with 2 vCPU and 4 GB, at Hetzner or netcup, for about €4
+     to €6 a month. Caddy and the daemon run on the VM itself, not in Docker, as the roadmap's
+     "one VM behind Caddy" says. Creating the VM, spending the money and adding the DNS record
+     are yours to approve.
+   - *Else, the netcup box beside the old Director.* It costs nothing. But the old stack's Caddy
+     runs in Docker, holds ports 80 and 443, and is deployed from `director-kit` by CI on every
+     push to `main`. So the new site block, plus a way for that container to reach a daemon that
+     only listens on loopback, would land in production through the old product's repo.
+   - *Else, replace the old Director on the netcup box.* Its ports become free, but the site and
+     docs on `subash.us` move or go dark.
+   - *Else, stay on TOWER* behind `tailscale serve`. That's tailnet-only, so it isn't a managed
+     service for anyone you invite.
+   - **The domain:** a subdomain of `subash.us` that you name. It must be a DNS-only record:
+     Cloudflare's proxy fights Caddy's certificate requests, as it did on the netcup box.
+2. **Your data.**
+   - *Pick: move TOWER's database to the VM,* with one snapshot and `secret.key`, during a short
+     stop. Chats, accounts, saved keys and the ledger carry over. TOWER then joins the new server
+     as a machine, and its 7777 goes back to being a development daemon on a fresh data folder.
+   - *Else, start the VM empty* and keep TOWER's data where it is.
+3. **Off-VM copies.**
+   - *Pick: TOWER pulls the newest snapshot nightly over Tailscale.* A scheduled task keeps 30
+     copies. It costs nothing and needs no new account. A night when TOWER is off is caught up
+     at its next start.
+   - *Else, restic to an S3-compatible bucket.* It's encrypted and deduplicated, and needs an
+     account (R2 or B2).
+   - *Else, the provider's daily disk snapshots.* They're whole-disk, cost about 20% more, and
+     need no scripts.
+   - **Either way, `secret.key` goes off the VM once, by you, kept apart from the snapshots.** It
+     never changes, and a snapshot plus the key opens every saved provider key. The README's
+     "back the two up together" becomes "keep both, store them apart".
+4. **Load numbers.**
+   - *Pick: one `load` line a minute in the log,* readable with `journalctl -u directord | grep
+     load`. It has:
+     - turns running and waiting;
+     - event streams open;
+     - machines linked;
+     - requests by status class;
+     - the p50 and p99 of database waits.
+
+     There's no new port, nothing to secure and no scraper to run.
+   - *Else, Prometheus text on a second loopback-only port* (`DIRECTOR_METRICS_ADDR`, off by
+     default), for when a scraper exists. Adding that now would be a port with no caller.
+   - *Else, request logs only.*
+
+Sign-up stays `closed` (invites only), as it is by default.
+
+## Options for shipping the build
+
+1. **Pick: build a release on this PC in Docker.** `scripts/release-linux.ps1` runs `cargo build
+   --release` in the official `rust:1.98-trixie` image, pinned by digest. It packs a tarball:
+   - `directord` and `director-machine`;
+   - the web build (`pnpm` on Windows; the output is the same on every OS);
+   - `deploy/`;
+   - a SHA-256 sum.
+
+   You copy it to the VM, where `upgrade.sh` installs it. Docker Desktop is already installed.
+   Building for Linux from Windows directly would need a Linux C toolchain for aws-lc-sys.
+2. **Build on the VM.** That puts Rust and Node on a production box and loads its CPU during each
+   deploy.
+3. **GitHub Actions.** That's a CI change, which needs your approval, and it uses the private
+   repo's minutes. It's a later step, once deploys are routine.
+
+## How it works
+
+### Stopping cleanly (E1, E2)
+
+- **The signal.** `shutdown_signal()` resolves on Ctrl+C, or on SIGTERM on Unix.
+- **What happens on it, in this order:**
+  1. The chat refuses new turns with a 503.
+  2. Running turns stop as Stop does (`StopReason::Shutdown`), with up to `SHUTDOWN_GRACE` (5 s)
+     to finish.
+  3. Every event stream ends: a chat's after its last `state`, and the chat list's at once.
+  4. Machines' links close.
+  5. Only then does axum wait for connections, which now end.
+- **Browsers** reconnect their event streams by themselves. While the daemon is down they get
+  errors, then catch up once it's back.
+- **The systemd unit** stops it with SIGTERM and allows 15 s before forcing it.
+
+### Health (E3)
+
+- `GET /api/health` runs `SELECT 1` through the database connection with a 1 s deadline.
+- **On success:** 200 with `{version}`, as today.
+- **Otherwise:** 503 with the usual error body, "the database didn't answer within 1 s".
+- It stays public, like today. It tells an outsider nothing more than whether the server is up.
+
+### Logs (E4)
+
+- **One `info` line per request:** method, route pattern (`/api/sessions/{id}`, never the id or
+  the query), status, and milliseconds to the response headers.
+  - UI files log as `web`.
+  - Streams and links log when they open.
+  - Tokens never appear in paths today: invite and reset tokens travel in the URL fragment or a
+    POST body. Logging the pattern keeps folder paths and ids out of the log too.
+- **The `load` line** (question 4) is written once a minute by a task that ends with the server.
+- **Database waits** are the time from `Db::call` to taking the connection. They're counted in a
+  fixed-bucket histogram: 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 20, 50, 100, 250 and 1,000 ms, plus
+  over 1,000 ms. The percentiles are read from the buckets and reset each minute.
+- **Where logs go:** journald, which also rotates them. No log files.
+
+### Backups (E5)
+
+- **Taking snapshots.** `deploy/backup.sh` runs as the `director` user, from a systemd timer every
+  hour.
+  - It runs `sqlite3 director.db ".timeout 10000" "VACUUM INTO '<tmp>'"`. That's one read
+    transaction: a consistent copy, compacted, taken while the daemon writes, since WAL readers
+    don't block the writer.
+  - It runs `PRAGMA integrity_check` on the copy, which must answer `ok`, then fsyncs it and
+    renames it to `backups/director-<UTC time>.db`.
+- **What's kept:**
+  - the last 48 hourly snapshots, plus the first of each day for 14 days;
+  - snapshots named `pre-upgrade-*` until a later upgrade succeeds.
+
+  That's at most 62 snapshots: about 6 GB if the database ever reaches 100 MB, and under 100 MB
+  in total at today's size.
+- **Restoring.** `deploy/restore.sh <snapshot>`:
+  1. stops the daemon;
+  2. moves the current `director.db` and its `-wal` and `-shm` files aside (it never deletes
+     them);
+  3. copies the snapshot in;
+  4. starts the daemon;
+  5. waits up to 30 s for `/api/health` to answer 200.
+- **What a loss costs.** At most an hour of data on the VM, or a day if the VM's disk is lost.
+  Recovering takes a fresh VM, `install.sh`, `restore.sh` and the DNS record: about 15 minutes.
+  Step 7 times it.
+
+### Install and upgrade (E6)
+
+`deploy/` holds:
+
+- **`directord.service`:**
+  - `User=director`, `StateDirectory=director` (`/var/lib/director`, mode 0700), and
+    `EnvironmentFile=/etc/director/env` (mode 0640, root:director), which holds the keys.
+  - `WorkingDirectory=/var/lib/director`, which has no `.env` in it.
+  - Hardening: `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`,
+    `PrivateDevices`, `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX`,
+    `SystemCallFilter=@system-service`.
+  - Limits and restarts: `LimitNOFILE=65536` (each link and stream is a socket),
+    `Restart=on-failure`, `TimeoutStopSec=15`.
+  - With a public URL the server's own disk is off, so the hardening takes away nothing the
+    daemon uses.
+- **`director-backup.service` and `director-backup.timer`.**
+- **`Caddyfile`:** the README's two lines plus the address.
+- **`env.example`:** every variable from the README's table, with no values.
+- **`install.sh`,** idempotent and run once as root: it makes the user and folders, installs
+  Caddy (Debian's package, or Caddy's documented apt repository if trixie's is missing), and
+  enables the units. It never writes keys.
+- **`upgrade.sh <tarball>`:**
+  1. Checks the SHA-256 sum.
+  2. Unpacks the tarball to `/opt/director/releases/<version>-<commit>/`.
+  3. Takes a `pre-upgrade` snapshot.
+  4. Points `/opt/director/current` at the new release and restarts.
+  5. Waits for `/api/health` to answer 200 for up to 30 s. If it doesn't, it stops the daemon,
+     restores the `pre-upgrade` snapshot (the new build may have migrated the schema, which old
+     builds refuse), points `current` back and starts again.
+  6. Keeps the last three releases.
+- **`pull-backup.ps1`:** TOWER's nightly copy (question 3).
+- **The README's Hosting section** points to `deploy/` and replaces "stop, then copy" with the
+  snapshot and restore steps.
+
+**One constraint on how this gets run:** in this environment I can copy files to a server over
+`scp` but can't run commands that change it. So on deploy day you run the scripts as root
+(`sudo bash install.sh`, and so on), and I read the results.
+
+## Interfaces
+
+```rust
+// main.rs
+/// Resolves on Ctrl+C, or on SIGTERM on Unix (what systemd and Docker send to stop a service).
+async fn shutdown_signal();
+
+// chat.rs
+impl Chat {
+    /// Refuses new turns (503), stops every running turn as `stop` does and waits up to
+    /// `SHUTDOWN_GRACE` in total, then ends every event stream: a chat's after its last `state`,
+    /// the list's at once. Runs before the server waits for its connections, which it lets end.
+    pub async fn shutdown(&self);
+}
+
+// db.rs
+impl Db {
+    /// How long calls waited for the connection since the last `take_waits`, and resets the count.
+    pub fn take_waits(&self) -> Waits;
+}
+/// Counts per fixed bucket; `percentile(0.99)` is the upper bound of the bucket it falls in.
+pub struct Waits { /* [u64; 13] */ }
+```
+
+- **HTTP:**
+  - `GET /api/health` gains a 503: its `Health` body and TS binding are unchanged.
+  - No new routes. No schema change and no migration.
+- **Config:** none. The unit's environment file holds the variables the README already lists.
+- **Files:** `deploy/*` and `scripts/release-linux.ps1`, all new.
+
+## Tests
+
+- **Stopping (E1, E2):** an in-crate test that serves the real router on a TCP listener, with the
+  fake model. It holds a running turn, its chat's event stream and the chat list's stream open,
+  then triggers shutdown. The server must return within `SHUTDOWN_GRACE` plus 2 s; the turn is
+  stored as stopped by shutdown, and a send during shutdown gets 503.
+  - This test is written first and must fail (time out) on today's code. That reproduces E1
+    before it's fixed. If it doesn't fail, E1 is wrong, and I'll say so and drop that half of the
+    step.
+  - SIGTERM itself is checked in step 5's container run, since a unit test can't signal its own
+    process safely.
+- **Health:**
+  - 200 with the version;
+  - 503 while another call holds the connection past the 1 s deadline (a test that takes about
+    1 s);
+  - 200 again once the connection is released.
+- **Logs:**
+  - A request to `/api/sessions/7?x=secret` logs `route=/api/sessions/{id}` and its status, and
+    neither `7` nor `secret`. This is checked by capturing the log in the test.
+  - The `load` line's percentiles are tested on the bucket arithmetic: empty, one call, all in
+    the top bucket, and the 99th exactly on a bucket edge.
+- **Mutation checks,** as in the earlier phases: each of these must fail a test:
+  - the stream end removed;
+  - the 503 during shutdown removed;
+  - the health deadline removed;
+  - the raw path logged instead of the pattern;
+  - an off-by-one in the percentile arithmetic.
+- **The kit, in a `debian:trixie` container (free):**
+  - Build the tarball and install it there.
+  - `systemd-analyze verify` passes on the three units, and `systemd-analyze security
+    directord.service` shows its exposure score. A container can't run systemd itself, so the
+    units first run for real on the VM.
+  - Start `directord` by hand as `director`, with the unit's environment: `/api/health` answers
+    200.
+  - `kill -TERM` makes it exit 0 within 7 s, with its shutdown logged.
+  - `backup.sh` makes a snapshot that passes `integrity_check`. `restore.sh` puts it into a fresh
+    data folder, and the daemon starts on it with the same number of accounts and chats.
+  - `upgrade.sh` on a deliberately broken build (one that exits at once) rolls back to the
+    previous one.
+- **The ceiling (free, on this PC):**
+  - A release build with phase B's harness (`run-load.ps1`, `load-test.mjs` and
+    `add-load-teams.mjs` in the scratchpad), at 16, 64 and 256 turns at once. That's 4 per team,
+    so up to 64 teams written into the QA database.
+  - Recorded at each level: the p50 and p99 of the read sample, the `load` line's database wait
+    p99, memory, CPU, and any errors.
+  - The ceiling is the first level whose p99 passes 20 ms, or the first error. Step 7 repeats it
+    on the VM.
+
+## Steps
+
+Each step leaves `pnpm check` green. Steps 1 to 3 change behavior, 4 and 5 add tooling and
+documentation, 6 measures, and 7 is deploy day.
+
+1. **Stopping cleanly.** The test first, failing on today's code; then the fix (E1, E2). Committed
+   as one behavior change, with the test.
+2. **Health checks the database** (E3).
+3. **Request logs and the `load` line,** with the database-wait histogram (E4).
+4. **The Linux release build:** `scripts/release-linux.ps1`. Checked by building the tarball,
+   starting `directord` from it in a `debian:trixie` container, and asking `/api/health`.
+5. **The deploy kit and the README** (E5, E6). Checked by the container run above.
+6. **The ceiling on this PC** (E7), with its numbers recorded here.
+7. **Deploy day.** Every item needs your approval at the time:
+   - the VM, the DNS record and Tailscale on the VM;
+   - `install.sh`, `env` and the first start;
+   - moving TOWER's data (question 2);
+   - TOWER joining as a machine;
+   - the timer's first snapshots, and the first nightly pull;
+   - a restore drill on the VM, timed;
+   - the ceiling again on the VM (a QA daemon on 127.0.0.1:7787, with the fake model and the load
+     script on TOWER over Tailscale);
+   - the first invite.
+
+## Risks, rollback, observable changes
+
+- **One VM is a single point of failure.** Hourly snapshots, a nightly copy off the VM and a
+  restore that has been timed bound the loss at an hour, or a day. There's no failover.
+- **Upgrades are one-way on the schema.** `upgrade.sh` snapshots first and restores on a failed
+  start. If a bad build starts healthy but misbehaves, rolling back means `restore.sh` with the
+  `pre-upgrade` snapshot, which loses what was written since.
+- **`secret.key`** is the one secret that makes snapshots sensitive. It's kept apart, and the
+  install never copies it into `backups/`.
+- **Certificates.** Caddy needs port 80 open and a DNS-only record. A proxied record fails the
+  certificate request, as it did on the netcup box.
+- **Money.** The VM, if you pick it, costs about €4 to €6 a month. Nothing else here costs money.
+- **What changes for users:**
+  - stopping no longer hangs, and SIGTERM stops the daemon cleanly;
+  - a send during shutdown gets 503;
+  - `/api/health` can answer 503;
+  - one `info` log line per request, plus a `load` line a minute;
+  - new `deploy/` and `scripts/` files;
+  - the README's Hosting and backup text;
+  - no schema, route or binding changes.
+- **Rollback:** steps 1 to 5 are each one `git revert`. Undoing step 7 means stopping the VM,
+  and TOWER's data stays on TOWER until you approve moving it.
+
+## Not in this phase
+
+- CI builds and deploys.
+- A Docker image.
+- More than one VM, failover, Litestream.
+- A Prometheus endpoint, unless you pick it (question 4).
+- Uptime alerts from outside: they need an account somewhere, so they're for you to choose.
+  `/api/health` is ready for them.
+- `directord` as a Windows service (`director-machine install` already covers machines).
+- The polish run, which comes after this phase.
