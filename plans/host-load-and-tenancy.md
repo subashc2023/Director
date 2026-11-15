@@ -308,6 +308,10 @@ Each leaves `cargo test --workspace`, fmt, clippy and `pnpm check` green, and ca
 
 ## Decisions after approval
 
+- **2026-11-15, step 12: no read pool.** Under 16 streaming turns with an events stream each,
+  a database-backed request's p99 was about 3 ms on a release build, against the 20 ms that
+  question 4 set. The one connection stays (`db.rs` says when to revisit: lock waits in traces).
+
 - **2026-11-14, step 5: no Ollama by default.** A hosted server has no GPU, so a default of
   `127.0.0.1:11434` only makes a provider that always fails. The owner can still point
   `DIRECTOR_OLLAMA_URL` at a model server on their tailnet, such as a Qwen server: the provider
@@ -404,7 +408,23 @@ Each leaves `cargo test --workspace`, fmt, clippy and `pnpm check` green, and ca
   fake Ollama (`e2e-export.ps1`): one chat, then the download is `application/x-ndjson`, an
   attachment named `director-account-1.jsonl`, with the account, its personal org and the chat's
   three entries, and the words "password" and "token" appear nowhere in it.
-- [ ] 12. Load test and the read pool decision
+- [x] 12. Load test and the read pool decision. `run-load.ps1` + `load-test.mjs` (scratchpad):
+  QA daemon built in release, the fake Ollama streaming 240 tokens over 6 s per call, 16 turns
+  at once in 4 teams of the operator's org (a personal org takes no teams through the API, so
+  the three extra teams were written to the QA database between two runs of the daemon), an
+  events stream open on each, and `GET /api/auth` (login, user and operator reads) sampled one
+  after another every 20 ms. Two runs:
+
+  | | at rest p50 / p99 | 16 turns streaming p50 / p99 / max |
+  |---|---|---|
+  | run 1 | 0.76 / 1.48 ms (97) | 0.87 / 2.91 / 2.97 ms (145) |
+  | run 2 | 0.72 / 1.44 ms (97) | 0.79 / 3.12 / 4.04 ms (145) |
+
+  All 16 ran at once, all 16 streams ended (121 to 123 events each, open 7.5 to 8.5 s), and all
+  16 chats got their reply. A debug build gave 7.19 ms p99 under the same load. **p99 is about 3
+  ms against the 20 ms bar, so the read pool isn't built and the roadmap's L2 closes** (question
+  4). Not measured: turns heavy in tool calls or compactions (more writes per second), a slower
+  disk than this PC's, and a proxy in front.
 
 ## Not in this phase
 
