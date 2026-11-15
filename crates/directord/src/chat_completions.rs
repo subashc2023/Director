@@ -17,6 +17,7 @@
 use std::fmt;
 use std::time::Duration;
 
+use axum::body::Bytes;
 use reqwest::header::{HeaderMap, HeaderValue};
 use reqwest::{Client, RequestBuilder, Response, Url, header, redirect};
 use serde::{Deserialize, Serialize};
@@ -491,23 +492,30 @@ pub async fn complete(
         .post(endpoint.url("chat/completions"))
         .header(header::CONTENT_TYPE, "application/json")
         .body(request_body(dialect, call).to_string());
+    let response = Direct::send(endpoint.bearer(request)?, call.options.timeout()).await?;
+    read_completion(response, dialect, call, endpoint.slot()).await
+}
+
+/// Reads the response to `call`'s request: an event stream goes to `call.on_delta` as it arrives
+/// and is put back together, a reply in one piece is parsed as it is, and anything else is the
+/// endpoint's error. `key`: the slot of the key the request carried.
+pub(crate) async fn read_completion(
+    incoming: impl Incoming,
+    dialect: Dialect,
+    call: &Call<'_>,
+    key: Option<&'static str>,
+) -> Result<Completion, ChatError> {
     let mut assembly = Assembly::default();
     let (status, answer) =
-        send_streaming(endpoint.bearer(request)?, call.options.timeout(), |event| {
-            assembly.add(&event.data, call.on_delta)
-        })
-        .await?;
+        read_answer(incoming, |event| assembly.add(&event.data, call.on_delta)).await?;
     match answer {
-        Answer::Streamed => assembly.finish(call.model, dialect, endpoint.slot()),
+        Answer::Streamed => assembly.finish(call.model, dialect, key),
         Answer::Whole { body, .. } if (200..300).contains(&status) => {
-            parse_completion(&body, call.model, dialect, endpoint.slot())
+            parse_completion(&body, call.model, dialect, key)
         }
-        Answer::Whole { body, retry_after } => Err(error_for_answer(
-            status,
-            &body,
-            retry_after,
-            endpoint.slot(),
-        )),
+        Answer::Whole { body, retry_after } => {
+            Err(error_for_answer(status, &body, retry_after, key))
+        }
     }
 }
 
@@ -561,6 +569,17 @@ pub(crate) fn request_body(dialect: Dialect, call: &Call<'_>) -> Value {
 /// The ids `GET {base}/models` lists, in the shape OpenAI and Ollama share:
 /// `{"data": [{"id": ...}, ...]}`.
 pub async fn list_models(http: &Client, endpoint: &Endpoint<'_>) -> Result<Vec<String>, ChatError> {
+    let request = http.get(endpoint.url("models"));
+    let response = Direct::send(endpoint.bearer(request)?, LIST_TIMEOUT).await?;
+    read_model_list(response, endpoint.slot()).await
+}
+
+/// The ids in the response to `GET {base}/models`, or the endpoint's error. `key`: the slot of the
+/// key the request carried.
+pub(crate) async fn read_model_list(
+    mut incoming: impl Incoming,
+    key: Option<&'static str>,
+) -> Result<Vec<String>, ChatError> {
     #[derive(Deserialize)]
     struct List {
         data: Vec<Entry>,
@@ -569,14 +588,10 @@ pub async fn list_models(http: &Client, endpoint: &Endpoint<'_>) -> Result<Vec<S
     struct Entry {
         id: String,
     }
-    let request = http.get(endpoint.url("models"));
-    let (status, bytes) = send(endpoint.bearer(request)?, LIST_TIMEOUT).await?;
+    let status = incoming.status();
+    let bytes = read_capped(&mut incoming).await?;
     if !(200..300).contains(&status) {
-        return Err(error_for_status(
-            status,
-            error_message(&bytes),
-            endpoint.slot(),
-        ));
+        return Err(error_for_status(status, error_message(&bytes), key));
     }
     let list: List = serde_json::from_slice(&bytes)
         .map_err(|err| ChatError::BadResponse(format!("not a model list: {err}")))?;
@@ -633,16 +648,82 @@ pub async fn structured(
     parse_completion(&bytes, question.model, Dialect::OpenRouter, endpoint.slot())
 }
 
+/// A response to a model call or a model list as it arrives: from the endpoint itself (`Direct`),
+/// or relayed from a machine's model server. `read_answer` and `read_capped` read both the same
+/// way, so what an endpoint sends is checked by one piece of code wherever it came from.
+pub(crate) trait Incoming {
+    fn status(&self) -> u16;
+    /// Whether the body is an event stream (`Content-Type: text/event-stream`).
+    fn is_event_stream(&self) -> bool;
+    /// `Retry-After`, when it was given in seconds.
+    fn retry_after(&self) -> Option<Duration>;
+    /// The body's length, when the response announced it: an announced body over the cap is
+    /// refused before any of it is read.
+    fn content_length(&self) -> Option<u64> {
+        None
+    }
+    /// The body's next piece; `None` once it has all arrived.
+    async fn chunk(&mut self) -> Result<Option<Bytes>, ChatError>;
+}
+
+/// A response from the endpoint itself. `timeout` is the request's, which its errors name.
+pub(crate) struct Direct {
+    response: Response,
+    timeout: Duration,
+}
+
+impl Direct {
+    /// Sends `request`, which must finish within `timeout`, body included.
+    pub(crate) async fn send(
+        request: RequestBuilder,
+        timeout: Duration,
+    ) -> Result<Self, ChatError> {
+        let response = request
+            .timeout(timeout)
+            .send()
+            .await
+            .map_err(|err| transport_error(err, timeout))?;
+        Ok(Self { response, timeout })
+    }
+}
+
+impl Incoming for Direct {
+    fn status(&self) -> u16 {
+        self.response.status().as_u16()
+    }
+
+    fn is_event_stream(&self) -> bool {
+        self.response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.to_ascii_lowercase().starts_with("text/event-stream"))
+    }
+
+    fn retry_after(&self) -> Option<Duration> {
+        retry_after(self.response.headers())
+    }
+
+    fn content_length(&self) -> Option<u64> {
+        self.response.content_length()
+    }
+
+    async fn chunk(&mut self) -> Result<Option<Bytes>, ChatError> {
+        self.response
+            .chunk()
+            .await
+            .map_err(|err| transport_error(err, self.timeout))
+    }
+}
+
 /// Sends `request`, which must finish within `timeout`; its status and body, read up to
 /// `MAX_BODY_BYTES`.
 pub(crate) async fn send(
     request: RequestBuilder,
     timeout: Duration,
 ) -> Result<(u16, Vec<u8>), ChatError> {
-    let failed = |err| transport_error(err, timeout);
-    let response = request.timeout(timeout).send().await.map_err(failed)?;
-    let status = response.status().as_u16();
-    Ok((status, read_capped(response, timeout).await?))
+    let mut response = Direct::send(request, timeout).await?;
+    Ok((response.status(), read_capped(&mut response).await?))
 }
 
 /// How a 2xx to a streaming request came: as an event stream, already read through `on_event`,
@@ -656,31 +737,33 @@ pub(crate) enum Answer {
     },
 }
 
-/// Sends `request`, which asked for a stream and must finish within `timeout`. A 2xx event stream
-/// is read as it arrives, each event going to `on_event`, whose error ends the call. Any other
-/// response is read whole, up to `MAX_BODY_BYTES`.
+/// Sends `request`, which asked for a stream and must finish within `timeout`, and reads its
+/// response (`read_answer`).
 pub(crate) async fn send_streaming(
     request: RequestBuilder,
     timeout: Duration,
+    on_event: impl FnMut(sse::Event) -> Result<(), ChatError>,
+) -> Result<(u16, Answer), ChatError> {
+    read_answer(Direct::send(request, timeout).await?, on_event).await
+}
+
+/// Reads the response to a request that asked for a stream. A 2xx event stream is read as it
+/// arrives, each event going to `on_event`, whose error ends the call. Any other response is read
+/// whole, up to `MAX_BODY_BYTES`.
+pub(crate) async fn read_answer(
+    mut incoming: impl Incoming,
     mut on_event: impl FnMut(sse::Event) -> Result<(), ChatError>,
 ) -> Result<(u16, Answer), ChatError> {
-    let failed = |err| transport_error(err, timeout);
-    let mut response = request.timeout(timeout).send().await.map_err(failed)?;
-    let status = response.status().as_u16();
-    let is_stream = response
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.to_ascii_lowercase().starts_with("text/event-stream"));
-    if !(200..300).contains(&status) || !is_stream {
-        let retry_after = retry_after(response.headers());
-        let body = read_capped(response, timeout).await?;
+    let status = incoming.status();
+    if !(200..300).contains(&status) || !incoming.is_event_stream() {
+        let retry_after = incoming.retry_after();
+        let body = read_capped(&mut incoming).await?;
         return Ok((status, Answer::Whole { body, retry_after }));
     }
     let bad = ChatError::BadResponse;
     let mut parser = sse::Parser::default();
     let mut read = 0;
-    while let Some(chunk) = response.chunk().await.map_err(failed)? {
+    while let Some(chunk) = incoming.chunk().await? {
         read += chunk.len();
         if read > MAX_STREAM_BYTES {
             return Err(bad(format!("stream over {MAX_STREAM_BYTES} bytes")));
@@ -709,20 +792,16 @@ fn retry_after(headers: &HeaderMap) -> Option<Duration> {
 }
 
 /// Reads the body, failing once it exceeds `MAX_BODY_BYTES`.
-async fn read_capped(mut response: Response, timeout: Duration) -> Result<Vec<u8>, ChatError> {
+async fn read_capped(incoming: &mut impl Incoming) -> Result<Vec<u8>, ChatError> {
     let too_big = || ChatError::BadResponse(format!("body over {MAX_BODY_BYTES} bytes"));
-    if response
+    if incoming
         .content_length()
         .is_some_and(|len| len > MAX_BODY_BYTES as u64)
     {
         return Err(too_big());
     }
     let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|err| transport_error(err, timeout))?
-    {
+    while let Some(chunk) = incoming.chunk().await? {
         if body.len() + chunk.len() > MAX_BODY_BYTES {
             return Err(too_big());
         }

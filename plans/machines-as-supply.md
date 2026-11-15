@@ -1,6 +1,6 @@
 # Phase C: machines as supply
 
-Status: **proposed 2026-11-15, waiting for approval.** Parent plan: `plans/v1-roadmap.md`, phase C.
+Status: **approved 2026-11-15 with the four picks below.** Parent plan: `plans/v1-roadmap.md`, phase C.
 Follows phase B (`plans/host-load-and-tenancy.md`), built and pushed, not deployed.
 
 ## Goal
