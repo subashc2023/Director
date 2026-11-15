@@ -18,9 +18,9 @@ end to end. They support three features:
   model has), replies as long as the model allows, tool settings (allow, ask or deny per tool), context and spend. Each one is an agent loop with tools, a persisted transcript, and the
   cost of every call. Replies stream in, thinking first. Any message can be copied (a reply's
   answer, or with its thinking too); editing or retrying a message keeps the earlier versions,
-  with arrows to switch between them. One chat per account can be its foreman (started through
-  the API for now), which hires managers and workers that report back to it, all within the
-  budgets set above them. Stop on an agent stops and pauses everything below it too.
+  with arrows to switch between them. One chat per account can be its foreman ("Start your
+  foreman" in the chat list), which hires managers and workers that report back to it, all within
+  the budgets set above them. Stop on an agent stops and pauses everything below it too.
 - **Usage:** what a team's chats spent, and read-only OpenRouter balance, spend, usage, BYOK keys,
   prices and providers.
 
