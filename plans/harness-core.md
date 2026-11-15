@@ -9,7 +9,7 @@ Status: **built 2026-11-14.** Approved the same day ("Approve the plan").
 | 3. Migration 24 | 2a560ab |
 | 4. The frozen system prompt | 258b550 |
 | 5. Instruction files and skills | c160bd6 (machine op), 40df100 |
-| 6. Compaction | e5608b8, 101aa39 (calls table label) |
+| 6. Compaction | e5608b8, 101aa39 (calls table label), e6dc57c and 3a31ef0 (paid-check fixes) |
 | 7. Steering | ddbce9c |
 | 8. Visibility | cdf47b5 |
 
@@ -27,8 +27,28 @@ Changes from the plan, found while building:
 - **Separators.** The machine read skill folders with a mixed-separator path on Windows. That is
   fixed in 40df100.
 
-Not done: the paid check on real providers (Anthropic with thinking, an OpenAI mini model),
-which waits for approval.
+**Paid check, 2026-11-14** (approved: "go ahead and run the paid check"). Each run was a tool
+loop of five `read_file` calls, a manual compaction, a turn with a tool call, and a one-call
+turn. The runs were Claude Haiku 5.5 at high effort (twice) and gpt-5.4-mini at medium. The
+cost was $0.0752 in all ($0.0079 + $0.0099 + $0.0575), as estimated from OpenRouter's price list.
+- No signature or reasoning errors, and no retry without thinking. After the cut, Claude's next
+  call carried the thinking from the call before it, and OpenAI accepted the kept replies'
+  encrypted reasoning items.
+- Cache reads: every call after the first in a turn read the cache, and so did the first call of
+  a turn without a compaction before it.
+- **Two bugs found, fixed and checked again live:**
+  - e6dc57c: after a manual compaction, the next message was reported as an interruption.
+  - 3a31ef0: the summarizer took the 2,000-character cut of a tool result for what the agent
+    saw. It wrote that the code words were never seen, and the agent disowned its own correct
+    answer.
+- **Found, left as follow-ups:**
+  - Earlier turns' Claude thinking is stripped, so a new turn's cache stops at the previous
+    turn's first tool call. Turn 3 re-wrote 8,829 tokens it could have read.
+  - Haiku 5.5 enforces its thinking-history check only on accounts created on or after
+    2026-08-31, and on an older account a stale block passes silently. "No errors" therefore
+    proves the between-turn case only by construction: thinking is replayed only within the
+    turn after the cut, and that history only grows. A compaction in the middle of a turn
+    (which needs a near-full window) was not reached.
 
 Parent plan: `plans/v1-roadmap.md`. You approved its six picks on 2026-11-14 ("let's go ahead
 and get started").
