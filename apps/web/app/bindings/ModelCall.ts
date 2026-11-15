@@ -32,4 +32,8 @@ cost: UsdNanos | null,
 /**
  * Names of the tools this call asked to run, in order; empty when it only replied.
  */
-tools: Array<string>, };
+tools: Array<string>, 
+/**
+ * A compaction's call (`ChatEntry::Compaction`): it wrote a summary, not a reply.
+ */
+summary: boolean, };

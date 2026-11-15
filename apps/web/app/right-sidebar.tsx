@@ -392,7 +392,7 @@ function CallRow({ call, estimated }: { call: ModelCall; estimated: boolean }) {
   return (
     <tr title={`${call.provider} · ${call.model} · ${formatDateTime(call.created_at)}`}>
       <th scope="row">
-        {call.tools.length === 0 ? "Reply" : call.tools.join(", ")}
+        {call.summary ? "Summary" : call.tools.length === 0 ? "Reply" : call.tools.join(", ")}
         <span className="muted">{cachedNote(call.cached_tokens, call.prompt_tokens)}</span>
       </th>
       <td className="num">{callTokens(call.prompt_tokens)}</td>

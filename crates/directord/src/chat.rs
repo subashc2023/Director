@@ -6318,7 +6318,14 @@ mod tests {
         )
         .await;
         assert_eq!(context["spend"]["model_calls"], 3);
-        assert_eq!(context["calls"].as_array().unwrap().len(), 3);
+        let summaries: Vec<&Value> = context["calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|call| &call["summary"])
+            .collect();
+        // Newest first: the reply, the summary, the first reply.
+        assert_eq!(summaries, [&json!(false), &json!(true), &json!(false)]);
     }
 
     #[tokio::test]
@@ -6701,7 +6708,7 @@ mod tests {
             json!({
                 "model": "vendor/model-answered", "provider": "openrouter", "prompt_tokens": 100,
                 "completion_tokens": 20, "cached_tokens": cached, "cache_write_tokens": written,
-                "cost": 12_500, "tools": tools,
+                "cost": 12_500, "tools": tools, "summary": false,
             })
         };
         let strip = |call: &Value| {

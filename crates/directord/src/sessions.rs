@@ -254,6 +254,8 @@ pub struct ModelCall {
     pub cost: Option<UsdNanos>,
     /// Names of the tools this call asked to run, in order; empty when it only replied.
     pub tools: Vec<String>,
+    /// A compaction's call (`ChatEntry::Compaction`): it wrote a summary, not a reply.
+    pub summary: bool,
 }
 
 #[derive(Debug, PartialEq, Serialize, TS)]
@@ -684,7 +686,7 @@ pub fn context(
 fn calls(conn: &Connection, id: i64) -> rusqlite::Result<Vec<ModelCall>> {
     conn.prepare_cached(
         "SELECT id, created_at, model, provider, prompt_tokens, completion_tokens, cached_tokens,
-                cache_write_tokens, cost_nanos, tool_calls
+                cache_write_tokens, cost_nanos, tool_calls, kind = 'compaction' AS summary
          FROM chat_entries WHERE session_id = ?1 AND kind IN ('assistant', 'compaction')
          ORDER BY id DESC LIMIT ?2",
     )?
@@ -713,6 +715,7 @@ fn calls(conn: &Connection, id: i64) -> rusqlite::Result<Vec<ModelCall>> {
                 })
                 .transpose()?,
             tools: chat_store::tool_names(tool_calls.as_deref().unwrap_or("[]"))?,
+            summary: row.get("summary")?,
         })
     })?
     .collect()
