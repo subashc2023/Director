@@ -204,12 +204,26 @@ fn save(path: &Path, config: &Config) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|err| format!("creating {}: {err}", dir.display()))?;
     let json = serde_json::to_string_pretty(config).expect("a config always serializes");
     let temp = path.with_extension("json.tmp");
+    // On Unix the file that is replaced keeps its owner and mode: an isolated machine's config
+    // is root's, readable by the program's own user (docs/machine-isolation.md), and a command
+    // run as root mustn't take that away. A new file is its owner's alone.
+    #[cfg(unix)]
+    let kept = std::fs::metadata(path).ok().map(|meta| {
+        use std::os::unix::fs::MetadataExt;
+        (meta.uid(), meta.gid(), meta.mode() & 0o777)
+    });
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let written = options.open(&temp).and_then(|mut file| {
         use std::io::Write;
+        #[cfg(unix)]
+        if let Some((uid, gid, mode)) = kept {
+            use std::os::unix::fs::PermissionsExt;
+            std::os::unix::fs::fchown(&file, Some(uid), Some(gid))?;
+            file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        }
         file.write_all(json.as_bytes())?;
         file.sync_all()
     });
@@ -798,6 +812,8 @@ struct ConfigWatch {
     stamp: Option<(SystemTime, u64)>,
     /// What is served now, as the server is told in `Hello` and `Changed`.
     shares: Vec<SharedFolder>,
+    /// Why the file couldn't be used when last read, while that lasts.
+    broken: Option<String>,
     /// What the program started with.
     started: Config,
 }
@@ -813,20 +829,26 @@ impl ConfigWatch {
                 .iter()
                 .map(|root| SharedFolder::of(root))
                 .collect(),
+            broken: None,
             started: started.clone(),
         }
     }
 
     /// If the file changed since it was last read, applies it to `shared` and returns what is
-    /// served now, for the server; `None` when it hasn't changed. Reads the filesystem.
+    /// served now, for the server; `None` when nothing changed. While the file can't be used it
+    /// is read again each time, since fixing its permissions changes neither its time nor its
+    /// size. Reads the filesystem.
     fn check(&mut self, shared: &Shared) -> Option<Vec<SharedFolder>> {
         let stamp = stamp_of(&self.path);
-        if stamp == self.stamp {
+        if stamp == self.stamp && self.broken.is_none() {
             return None;
         }
         self.stamp = stamp;
         match load(&self.path) {
+            // Said already.
+            Err(why) if self.broken.as_ref() == Some(&why) => return None,
             Ok(config) => {
+                self.broken = None;
                 let started = &self.started;
                 if (&config.server, &config.token, &config.models)
                     != (&started.server, &started.token, &started.models)
@@ -853,6 +875,7 @@ impl ConfigWatch {
                 eprintln!("director-machine: {why}; serving nothing until it's fixed");
                 shared.refuse_all(CONFIG_BROKEN.to_owned());
                 self.shares = Vec::new();
+                self.broken = Some(why);
             }
         }
         Some(self.shares.clone())
@@ -1952,6 +1975,72 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert_eq!(watch.check(&shared), Some(vec![]));
         assert!(matches!(listed(&a), Answer::Folders(Err(why)) if why == CONFIG_BROKEN));
+    }
+
+    #[test]
+    fn a_config_that_cant_be_used_is_read_again_until_it_can() {
+        let (dir, [a, _, _]) = folders();
+        let path = dir.path().join("machine.json");
+        let config = Config {
+            server: "http://127.0.0.1:7777".to_owned(),
+            machine_id: 3,
+            token: "ab".repeat(32),
+            roots: vec![a.clone()],
+            models: None,
+            shell: true,
+        };
+        save(&path, &config).unwrap();
+        let shared = Shared::new(dir.path().join("data"), Roots::Under(vec![a.clone()]));
+        let mut watch = ConfigWatch::new(path.clone(), stamp_of(&path), &config);
+        let good = std::fs::read(&path).unwrap();
+        // Broken, at another time: noticed, and said once.
+        let mut bad = good.clone();
+        bad[0] = b'x';
+        std::fs::write(&path, &bad).unwrap();
+        let when = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let set_time = |path: &Path| {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(when)
+                .unwrap();
+        };
+        set_time(&path);
+        assert_eq!(watch.check(&shared), Some(vec![]));
+        assert_eq!(watch.check(&shared), None);
+        // Fixed without changing its time or size, as a permission fix would be: served again.
+        std::fs::write(&path, &good).unwrap();
+        set_time(&path);
+        assert_eq!(watch.check(&shared), Some(vec![SharedFolder::of(&a)]));
+        assert_eq!(watch.check(&shared), None);
+    }
+
+    /// An isolated machine's config is root's and the program's user may only read it; a
+    /// command run as root replaces it keeping that (its owner too, which needs root to test:
+    /// the walkthrough's container run checks it).
+    #[cfg(unix)]
+    #[test]
+    fn a_config_that_is_replaced_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("machine.json");
+        let mut config = Config {
+            server: "http://127.0.0.1:7777".to_owned(),
+            machine_id: 3,
+            token: "ab".repeat(32),
+            roots: vec![],
+            models: None,
+            shell: true,
+        };
+        save(&path, &config).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        config.shell = false;
+        save(&path, &config).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o640);
+        assert!(!load(&path).unwrap().shell);
     }
 
     #[test]
