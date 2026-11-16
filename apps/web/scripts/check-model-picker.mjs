@@ -1,6 +1,7 @@
 // Tests for what the model dropdown lists and what choosing from it sets (app/model-picker.ts).
 import assert from "node:assert/strict";
 import {
+  agentMachineName,
   levelChoices,
   levelLabel,
   machineLabel,
@@ -11,6 +12,7 @@ import {
   pickOnMachine,
   pinnedList,
   sourceMachine,
+  tierChoices,
   togglePin,
 } from "../app/model-picker.ts";
 
@@ -121,6 +123,36 @@ const tests = {
   "the same model id from another provider is another pin"() {
     assert.equal(pinnedList([pin("openrouter", "x")], pin("anthropic", "x")).length, 2);
     assert.equal(togglePin([pin("openrouter", "x")], pin("anthropic", "x")).length, 2);
+  },
+
+  "a tier can be a pinned model or a machine's, named as agents name the machine"() {
+    const own = { id: 1, name: "TOWER", owner: null, online: true, offers_models: true };
+    const shared = { id: 2, name: "gufo", owner: "Ana", online: true, offers_models: true };
+    const label = (provider) => ({ openai: "OpenAI" })[provider] ?? provider;
+    const pins = [pin("openai", "gpt-6.1"), pin("machine", "qwen3:8b")];
+    const machines = [
+      { machine: own, models: ["qwen3:8b"] },
+      { machine: shared, models: ["llama4"] },
+    ];
+    const choices = tierChoices(pins, machines, null, label);
+    assert.deepEqual(
+      choices.map(({ label, group, choice }) => [label, group, choice.on]),
+      [
+        ["gpt-6.1 · OpenAI", null, null],
+        ["qwen3:8b", "TOWER", "TOWER"],
+        ["llama4", "gufo · Ana", "gufo (Ana)"],
+      ],
+    );
+    assert.equal(agentMachineName(shared), "gufo (Ana)");
+    // The tier's model stays shown while it isn't listed, and isn't listed twice when it is.
+    const gone = { provider: "machine", model: "qwen3:8b", on: "attic" };
+    assert.deepEqual(tierChoices(pins, machines, gone, label).at(-1), {
+      label: "qwen3:8b · attic (not listed now)",
+      group: null,
+      choice: gone,
+    });
+    const listed = { provider: "openai", model: "gpt-6.1", on: null };
+    assert.equal(tierChoices(pins, machines, listed, label).length, 3);
   },
 
   "pinning adds at the end and unpinning takes out only that pin"() {

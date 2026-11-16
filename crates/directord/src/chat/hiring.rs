@@ -91,7 +91,17 @@ impl Chat {
             None if same_machine => settings.folders.clone(),
             None => Vec::new(),
         };
-        let (provider, model, model_machine) = match new.model {
+        // A tier is the model the account chose for it; one it hasn't set is the hirer's own.
+        let chosen = match (new.model, new.tier) {
+            (None, Some(tier)) => self
+                .db
+                .call(move |conn| tiers::load(conn, user))
+                .await?
+                .get(tier)
+                .cloned(),
+            (model, _) => model,
+        };
+        let (provider, model, model_machine) = match chosen {
             None => match &settings.model_machine {
                 Ok(machine) => (
                     settings.provider.clone(),
@@ -354,7 +364,7 @@ impl Chat {
             .this_computer_refusal(user)
             .await?
             .is_none();
-        let (own, machines, shared, pins, hired) = self
+        let (own, machines, shared, (pins, tiers), hired) = self
             .db
             .call(move |conn| {
                 let machines: Vec<(i64, String, String)> = conn
@@ -375,7 +385,7 @@ impl Chat {
                     budget::of(conn, session)?,
                     machines,
                     shared,
-                    pins::load(conn, user)?.pins,
+                    (pins::load(conn, user)?.pins, tiers::load(conn, user)?),
                     hired,
                 ))
             })
@@ -436,8 +446,9 @@ impl Chat {
                 .map_or_else(|| machine.name.clone(), |(_, label)| label.clone());
             (machine.clone(), label)
         };
-        // Its own model first, while it may use it, then the account's pins, a machine's for each
-        // machine that offers models now.
+        // Its own model first, while it may use it, then the tiers' (a machine's while it may run
+        // models on it), then the account's pins, a machine's for each machine that offers models
+        // now.
         let mut choices: Vec<(String, String, Option<Labelled>)> = Vec::new();
         if let Ok(machine) = &settings.model_machine {
             choices.push((
@@ -445,6 +456,26 @@ impl Chat {
                 settings.model.clone(),
                 machine.as_ref().map(labelled),
             ));
+        }
+        let mut listed_tiers = serde_json::Map::new();
+        for tier in Tier::ALL {
+            let shown = match tiers.get(tier) {
+                Some(choice) => {
+                    let on = match &choice.on {
+                        None => Some(None),
+                        Some(on) => model_machines
+                            .iter()
+                            .find(|(_, label)| label == on)
+                            .map(|labelled| Some(labelled.clone())),
+                    };
+                    if let Some(on) = on {
+                        choices.push((choice.provider.clone(), choice.model.clone(), on));
+                    }
+                    json!(choice)
+                }
+                None => json!("not set: your own model"),
+            };
+            listed_tiers.insert(tier.name().to_owned(), shown);
         }
         for pin in pins {
             if pin.provider == providers::MACHINE_PROVIDER {
@@ -511,6 +542,7 @@ impl Chat {
             "your_budget": budget,
             "machines": listed,
             "models": models,
+            "tiers": listed_tiers,
             "your_agents": agents,
         });
         Ok(Outcome::ok(overview.to_string()))

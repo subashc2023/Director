@@ -2,6 +2,7 @@
 // only, so scripts/check-model-picker.mjs can run it.
 import type { Effort } from "./bindings/Effort";
 import type { Machine } from "./bindings/Machine";
+import type { ModelChoice } from "./bindings/ModelChoice";
 import type { ModelPin } from "./bindings/ModelPin";
 import type { ProviderModel } from "./bindings/ProviderModel";
 import type { TeamMachine } from "./bindings/TeamMachine";
@@ -81,6 +82,53 @@ export function modelMachines(own: readonly Machine[], shared: readonly TeamMach
 /** A machine as the model menu heads its models: its name, and for a shared one whose it is. */
 export function machineLabel(machine: ModelMachine): string {
   return machine.owner === null ? machine.name : `${machine.name} · ${machine.owner}`;
+}
+
+/** A machine as agents name it (`agents_overview`, a `ModelChoice`'s `on`): `gufo (Ana)` for a shared one. */
+export function agentMachineName(machine: ModelMachine): string {
+  return machine.owner === null ? machine.name : `${machine.name} (${machine.owner})`;
+}
+
+/** One model a tier can be: how its row reads, the machine heading it (null: none), and the choice. */
+export interface TierChoice {
+  label: string;
+  group: string | null;
+  choice: ModelChoice;
+}
+
+export function sameChoice(a: ModelChoice, b: ModelChoice): boolean {
+  return a.provider === b.provider && a.model === b.model && (a.on ?? null) === (b.on ?? null);
+}
+
+/**
+ * What a model tier can be (Settings → Models): the pinned models (a machine's pins left out, since
+ * they name no machine), then each machine's models, and last the tier's model now when it is none
+ * of those (its machine offline, a pin taken out), so the choice shown is the one stored.
+ */
+export function tierChoices(
+  pins: readonly ModelPin[],
+  machines: readonly { machine: ModelMachine; models: readonly string[] }[],
+  current: ModelChoice | null,
+  providerLabel: (provider: string) => string,
+): TierChoice[] {
+  const choices: TierChoice[] = pins
+    .filter((pin) => pin.provider !== MACHINE_PROVIDER)
+    .map((pin) => ({
+      label: `${pin.model} · ${providerLabel(pin.provider)}`,
+      group: null,
+      choice: { provider: pin.provider, model: pin.model, on: null },
+    }));
+  for (const { machine, models } of machines) {
+    for (const model of models) {
+      const choice = { provider: MACHINE_PROVIDER, model, on: agentMachineName(machine) };
+      choices.push({ label: model, group: machineLabel(machine), choice });
+    }
+  }
+  if (current !== null && !choices.some((listed) => sameChoice(listed.choice, current))) {
+    const where = current.on === null ? providerLabel(current.provider) : current.on;
+    choices.push({ label: `${current.model} · ${where} (not listed now)`, group: null, choice: current });
+  }
+  return choices;
 }
 
 export const EFFORT_LABELS: Record<Effort, string> = {

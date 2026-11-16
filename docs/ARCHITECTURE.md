@@ -199,19 +199,23 @@ features:
       agents then share what's left.
     - Unknown costs count as zero, as in the spend, and a review counts once it has run, so a
       budget can be passed by those.
-    - **Hiring** (`agents.rs`, the `agents` toolset, offered only to a foreman or a manager).
-      `agents_delegate` hires a worker or a manager, with the hirer's tool settings and, unless
-      the call names others, its machine, folders and model (and on the same model its thinking
-      level and reply limit), and a budget no larger than the hirer's own; or it briefs one the
-      hirer hired. The hire, its brief (its first message) and the call's result are one transaction,
-      and its turn starts after. It returns at once. Each agent's prompt says its role and who
-      hired it. Managers go at most two levels below the foreman, workers three.
+    - **Hiring** (`chat/hiring.rs` and `agents.rs`, the `agents` toolset, offered only to a
+      foreman or a manager). `agents_delegate` hires a worker or a manager, with the hirer's tool
+      settings and, unless the call names others, its machine, folders and model (and on the same
+      model its thinking level and reply limit), and a budget no larger than the hirer's own; or
+      it briefs one the hirer hired. The hire, its brief (its first message) and the call's result
+      are one transaction, and its turn starts after. It returns at once. Each agent's prompt says
+      its role and who hired it. Managers go at most two levels below the foreman, workers three.
       `agents_overview` shows the hirer's budget, the account's machines and those shared with its
       team (for models only, named `gufo (Ana)`, which `agents_delegate`'s `on` takes), the models
-      it may hire with (its
-      own and the account's pinned ones, each once, with list prices per million tokens and
-      windows; the budget check counts the dearer prices of long prompts and cache writes) and
-      its agents.
+      it may hire with (its own, the tiers' and the account's pinned ones, each once, with list
+      prices per million tokens and windows; the budget check counts the dearer prices of long
+      prompts and cache writes), the tiers, and its agents.
+    - **Model tiers** (`tiers.rs`, migration 37). Each account may name a model for `fast`,
+      `standard` and `strong` (`GET`/`PUT /api/models/tiers`, Settings → Models: a pinned model or
+      a machine's). A hire names a caliber with `agents_delegate`'s `tier` instead of a `model`;
+      the tier's model is then checked like any model a hire names, and an unset tier is the
+      hirer's own model.
     - **Briefs and reports** are user entries naming the agent that wrote them
       (`from_session_id`), and their text begins by naming it. When a manager's or a worker's
       turn ends and none of its own agents still works, its final answer, or how it stopped

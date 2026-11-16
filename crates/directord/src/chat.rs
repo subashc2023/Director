@@ -72,6 +72,7 @@ use crate::sessions::{
     SessionContext, SessionDefaults, SessionState, SessionUpdate,
 };
 use crate::teams::{self, Team};
+use crate::tiers::{self, Tier};
 use crate::tools::{self, Delegation, Hire, NewAgent, Policy, Tool, ToolSettings, ToolsetInfo};
 
 mod hiring;
@@ -12290,6 +12291,63 @@ mod tests {
                 "Report from worker #{worker} (Write the notes.):\n\nDone."
             ))
         );
+    }
+
+    /// A hire on a tier gets the model the account chose for it, and one on a tier it hasn't set
+    /// gets the hirer's own; `agents_overview` lists them both ways.
+    #[tokio::test]
+    async fn a_hire_on_a_tier_gets_its_model_and_one_on_an_unset_tier_the_hirers() {
+        let fast = json!({ "brief": "Quick.", "tier": "fast", "budget_usd": 0.01 }).to_string();
+        let strong = json!({ "brief": "Hard.", "tier": "strong", "budget_usd": 0.01 }).to_string();
+        let calls = [
+            ("o", "agents_overview", "{}"),
+            ("a", "agents_delegate", fast.as_str()),
+            ("b", "agents_delegate", strong.as_str()),
+        ];
+        // After the hires, the agents' calls race to the fake, so every reply after them is the
+        // same.
+        let mut script = vec![vendor_model_prices(), calls_reply(&calls)];
+        script.extend((0..6).map(|_| text_reply("Done.")));
+        let mut h = harness(script).await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let user = h.user;
+        h.db.call(move |conn| {
+            let tiers = r#"{"fast":{"provider":"openrouter","model":"vendor/fast"}}"#;
+            conn.execute(
+                "INSERT INTO model_tiers (user_id, tiers) VALUES (?1, ?2)",
+                rusqlite::params![user.0, tiers],
+            )
+        })
+        .await
+        .unwrap();
+        h.say("Hire two.").await;
+        h.chat.wait_idle().await;
+
+        let mut models = Vec::new();
+        for agent in hired_by(&h, SESSION).await {
+            let (_, listed) =
+                call(&app(&h), Method::GET, &format!("/sessions/{agent}"), None).await;
+            models.push(listed["session"]["model"].clone());
+        }
+        assert_eq!(models, [json!("vendor/fast"), json!("vendor/model")]);
+        let got = results(&h.transcript().await);
+        let overview: Value = serde_json::from_str(&got[0].1).unwrap();
+        assert_eq!(
+            overview["tiers"],
+            json!({
+                "fast": { "provider": "openrouter", "model": "vendor/fast", "on": null },
+                "standard": "not set: your own model",
+                "strong": "not set: your own model",
+            })
+        );
+        let listed: Vec<&Value> = overview["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| &m["model"])
+            .collect();
+        assert_eq!(listed, [&json!("vendor/model"), &json!("vendor/fast")]);
     }
 
     #[tokio::test]

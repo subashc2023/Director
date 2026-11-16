@@ -52,6 +52,31 @@ pushed).
     migration 36. 653 daemon tests pass.
   - Not changed: director-machine's own messages still name its tools ("use write_file"),
     which the aliases make work; installed machines say so anyway.
+  - Step 3 is `8a593e6`; comments followed in `afd8cf9`.
+- Phase 3, refactor first: `96bc999` moves `delegate`, `hire`, `brief`, `machine_named` and
+  `overview` into `chat/hiring.rs`, **not agents.rs**: a child module of `chat` keeps Chat's
+  fields and helpers private, where agents.rs would have needed about ten made `pub(crate)`.
+  The moved lines are byte-identical but for two `pub(super)`; tests unchanged.
+- Phase 3 build order (each a commit, each green):
+  - 3a tiers: migration 37 `model_tiers` (per account: tier, provider, model, machine),
+    `GET/PUT /api/models/tiers`, `agents_overview` lists them, and **`agents_delegate` gains
+    `tier`** (not in the plan's interface: without it a hirer picks a caliber only through a
+    type). Settings → Models gets the three pickers. **Built:** a tier is a `ModelChoice`, as
+    `agents_delegate`'s `model` is, stored as one JSON object like pins; the hire checks the
+    tier's model as it does any named model. Checked: `tiers` route tests, a harness hire on a
+    set tier and an unset one (fails with tier resolution disabled), `check:picker` for the
+    menu's choices, and in the browser on a QA daemon (7797): set, saved, stale "not listed
+    now" after unpinning, unset. A machine's model as a tier wasn't tried in a browser.
+  - 3b types with built-ins: `agent_types.rs` (parse, built-ins, tools and model resolution),
+    migration 38 `chat_sessions.agent_type`, `agents_delegate` gains `type`, the child's prompt
+    and tools, the hirer's prompt lists the types.
+  - 3c folder types: `Op::LoadContext` also sends `.agents/agents/*.md` and
+    `.claude/agents/*.md` (raw, capped; `serde(default)` for older machines); the daemon parses
+    them, and a folder's type beats a built-in.
+  - 3d prompts: the manager hands building to workers; the foreman names types.
+  - 3e learning: `agents_overview` shows type × model over 30 days.
+  - 3f end to end: a harness test where the foreman hires a `committer` in a temp git repo and
+    the scripted model commits through `shell_run`.
 
 ## Goal
 

@@ -1,9 +1,15 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { api, json } from "./api";
+import type { ModelChoice } from "./bindings/ModelChoice";
+import type { ModelTiers } from "./bindings/ModelTiers";
 import type { ProviderInfo } from "./bindings/ProviderInfo";
 import type { ProviderModel } from "./bindings/ProviderModel";
 import type { ProviderModels } from "./bindings/ProviderModels";
+import type { Tier } from "./bindings/Tier";
 import type { VisibilityRule } from "./bindings/VisibilityRule";
 import { EstimateInfo } from "./estimate-info";
+import { errorText } from "./load";
+import { MACHINE_PROVIDER, modelSource, sameChoice, tierChoices } from "./model-picker";
 import { isShown, setScope, tri, type Scope, type Tri } from "./model-visibility";
 import { formatPrice } from "./usage";
 import { providerReady, useLoad, useShell } from "./shell-state";
@@ -31,6 +37,7 @@ export function ModelSettings() {
   const { rules } = visibility;
   return (
     <>
+      <TierSettings />
       <p className="muted small">Hidden models stay out of the model picker. A chat keeps the model it already uses.</p>
       {visibility.error && (
         <p role="alert" className="error">
@@ -61,6 +68,105 @@ export function ModelSettings() {
           </section>
         ))}
     </>
+  );
+}
+
+const TIERS: { tier: Tier; label: string }[] = [
+  { tier: "fast", label: "Fast" },
+  { tier: "standard", label: "Standard" },
+  { tier: "strong", label: "Strong" },
+];
+
+/**
+ * The account's model tiers (`/models/tiers`): what an agent hired by caliber runs on. Each is a
+ * pinned model or a machine's; one left unset is the hirer's own model. Saved whole on each change.
+ */
+function TierSettings() {
+  const { pins, providers, modelMachines, modelLists } = useShell();
+  const [loaded, reload] = useLoad<ModelTiers>("/models/tiers");
+  const [saved, setSaved] = useState<ModelTiers | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const queue = useRef(Promise.resolve());
+  const id = useId();
+  const { wantAll } = modelLists;
+  // The machines' model lists, which the model dropdown only asks for when it opens.
+  useEffect(() => wantAll(), [wantAll]);
+
+  const tiers = saved ?? (loaded.status === "ready" ? loaded.data : null);
+  if (tiers === null) {
+    return loaded.status === "error" ? (
+      <p role="alert" className="error">
+        Couldn't load your tiers: {loaded.message}
+      </p>
+    ) : (
+      <p className="muted">Loading…</p>
+    );
+  }
+  const known = providers.status === "ready" ? providers.data : [];
+  const labelOf = (provider: string) => known.find((p) => p.id === provider)?.label ?? provider;
+  const machines = (modelMachines.status === "ready" ? modelMachines.data : [])
+    .filter((machine) => machine.online && machine.offers_models)
+    .map((machine) => {
+      const list = modelLists.get(modelSource(MACHINE_PROVIDER, machine.id) ?? "");
+      return { machine, models: list.status === "ready" ? list.data.models.map((m) => m.id) : [] };
+    });
+  const save = (tier: Tier, choice: ModelChoice | null) => {
+    const next = { ...tiers, [tier]: choice };
+    setSaved(next);
+    setError(null);
+    queue.current = queue.current.then(async () => {
+      try {
+        await api<ModelTiers>("/models/tiers", json("PUT", next));
+      } catch (cause) {
+        setError(errorText(cause));
+        setSaved(null);
+        reload();
+      }
+    });
+  };
+  return (
+    <section>
+      <h3>Tiers</h3>
+      <p className="muted small">What agents hired by caliber run on. Unset: the hirer's model.</p>
+      {error && (
+        <p role="alert" className="error">
+          Couldn't save: {error}
+        </p>
+      )}
+      {TIERS.map(({ tier, label }) => {
+        const current = tiers[tier];
+        const choices = tierChoices(pins.pins.status === "ready" ? pins.pins.data : [], machines, current, labelOf);
+        const at = current === null ? -1 : choices.findIndex((listed) => sameChoice(listed.choice, current));
+        const groups = [...new Set(choices.map((c) => c.group))];
+        return (
+          <div key={tier} className="setting">
+            <label htmlFor={`${id}-${tier}`}>{label}</label>
+            <select
+              id={`${id}-${tier}`}
+              value={at}
+              // "Not set" is -1, which no choice has.
+              onChange={(event) => save(tier, choices[Number(event.target.value)]?.choice ?? null)}
+            >
+              <option value={-1}>Not set</option>
+              {groups.map((group) => {
+                const options = choices.flatMap((choice, index) =>
+                  choice.group === group ? [
+                    <option key={index} value={index}>
+                      {choice.label}
+                    </option>,
+                  ] : [],
+                );
+                return group === null ? options : (
+                  <optgroup key={group} label={group}>
+                    {options}
+                  </optgroup>
+                );
+              })}
+            </select>
+          </div>
+        );
+      })}
+    </section>
   );
 }
 

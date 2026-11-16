@@ -21,6 +21,7 @@ use crate::money::UsdNanos;
 use crate::openrouter::{Balance, Budget, KeyStatus, OpenRouter, OpenRouterError, PeriodSpend};
 use crate::sessions::Role;
 use crate::teams::Team;
+use crate::tiers::Tier;
 
 /// Longest unknown tool name echoed back to the model, in characters.
 const MAX_ECHOED_NAME_CHARS: usize = 64;
@@ -88,12 +89,15 @@ pub struct NewAgent {
     pub machine: Option<String>,
     pub folders: Option<Vec<String>>,
     pub model: Option<ModelChoice>,
+    /// One of the account's tiers instead of `model` (`tiers`); never both.
+    pub tier: Option<Tier>,
     pub budget: UsdNanos,
 }
 
 /// A model as `agents_overview` lists it: its provider, its id, and for a machine's model the
-/// machine.
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+/// machine, by the name `agents_overview` gives it. Also what a model tier is (`tiers`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
 #[serde(deny_unknown_fields)]
 pub struct ModelChoice {
     pub provider: String,
@@ -112,6 +116,7 @@ struct DelegateArguments {
     machine: Option<String>,
     folders: Option<Vec<String>>,
     model: Option<ModelChoice>,
+    tier: Option<Tier>,
     budget_usd: Option<f64>,
 }
 
@@ -140,11 +145,15 @@ impl DelegateArguments {
                     self.machine.is_some(),
                     self.folders.is_some(),
                     self.model.is_some(),
+                    self.tier.is_some(),
                 ];
                 if new_only.contains(&true) {
                     return Err("with agent, give only brief and budget_usd".into());
                 }
                 Hire::Agent { id, budget }
+            }
+            None if self.model.is_some() && self.tier.is_some() => {
+                return Err("give model or tier, not both".into());
             }
             None => Hire::New(NewAgent {
                 role: match self.role.as_deref() {
@@ -156,6 +165,7 @@ impl DelegateArguments {
                 machine: self.machine,
                 folders: self.folders,
                 model: self.model,
+                tier: self.tier,
                 budget: budget.ok_or("budget_usd is needed to hire an agent")?,
             }),
         };
@@ -560,6 +570,11 @@ pub fn specs() -> Vec<ToolSpec> {
                         "required": ["provider", "model"],
                         "additionalProperties": false,
                         "description": "A model from agents_overview, copied as it lists it. Default: yours."
+                    },
+                    "tier": {
+                        "type": "string",
+                        "enum": ["fast", "standard", "strong"],
+                        "description": "Instead of model: a caliber, one of the user's tiers as agents_overview lists them. A tier they haven't set is your model."
                     },
                     "budget_usd": {
                         "type": "number",
@@ -1317,10 +1332,22 @@ mod tests {
                     machine: None,
                     folders: None,
                     model: None,
+                    tier: None,
                     budget: UsdNanos::from_usd(0.5).unwrap(),
                 }),
             }))
         );
+        let Ok(Tool::Delegate(Delegation {
+            to: Hire::New(fast),
+            ..
+        })) = Tool::parse(
+            "agents_delegate",
+            r#"{"brief":"Quick one.","tier":"fast","budget_usd":0.1}"#,
+        )
+        else {
+            panic!("a hire on a tier")
+        };
+        assert_eq!((fast.tier, fast.model), (Some(Tier::Fast), None));
         let manager = r#"{"brief":"Own it.","role":"manager","title":"Docs","machine":"TOWER",
                          "folders":["C:\\w"],"budget_usd":2,
                          "model":{"provider":"machine","model":"qwen","on":"TOWER"}}"#;
@@ -1338,6 +1365,7 @@ mod tests {
                         model: "qwen".into(),
                         on: Some("TOWER".into()),
                     }),
+                    tier: None,
                     budget: UsdNanos::from_usd(2.0).unwrap(),
                 }),
             }))
@@ -1375,6 +1403,18 @@ mod tests {
             (
                 r#"{"brief":"x","agent":7,"role":"worker"}"#,
                 "with agent, give only brief and budget_usd",
+            ),
+            (
+                r#"{"brief":"x","agent":7,"tier":"fast"}"#,
+                "with agent, give only brief and budget_usd",
+            ),
+            (
+                r#"{"brief":"x","budget_usd":1,"tier":"strong","model":{"provider":"openai","model":"gpt-6.1"}}"#,
+                "give model or tier, not both",
+            ),
+            (
+                r#"{"brief":"x","budget_usd":1,"tier":"huge"}"#,
+                "unknown variant `huge`",
             ),
             (
                 r#"{"brief":"x","budget_usd":1,"boss":true}"#,

@@ -31,6 +31,7 @@ use crate::orgs::{self, Orgs};
 use crate::pins;
 use crate::providers;
 use crate::public_limit::{Address, PublicLimit};
+use crate::tiers;
 use crate::visibility;
 
 /// The long-lived services the routes use. Each feature's routes get only the part they need.
@@ -110,6 +111,7 @@ pub fn router(state: AppState, web_dir: Option<&Path>) -> io::Result<Router> {
         .merge(auth::routes().with_state(Arc::clone(&state.auth)))
         .merge(visibility::routes().with_state(state.db.clone()))
         .merge(pins::routes().with_state(state.db.clone()))
+        .merge(tiers::routes().with_state(state.db.clone()))
         .merge(ledger::routes().with_state(state.db))
         .merge(machines::routes().with_state(state.machines))
         .merge(orgs::routes().with_state(state.orgs))
@@ -1305,6 +1307,8 @@ mod tests {
             (Method::PUT, "/api/models/visibility"),
             (Method::GET, "/api/models/pins"),
             (Method::PUT, "/api/models/pins"),
+            (Method::GET, "/api/models/tiers"),
+            (Method::PUT, "/api/models/tiers"),
             (Method::GET, "/api/folders"),
             (Method::GET, "/api/no-such-route"),
             (Method::GET, "/api/health/"),

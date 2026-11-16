@@ -34,6 +34,7 @@ mod sentinel_eval;
 mod sessions;
 mod sse;
 mod teams;
+mod tiers;
 mod tools;
 mod visibility;
 

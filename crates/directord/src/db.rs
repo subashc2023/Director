@@ -754,6 +754,13 @@ const MIGRATIONS: &[&str] = &[
     WHERE EXISTS (SELECT 1 FROM json_each(chat_sessions.tool_policies) AS p
                   WHERE p.key IN ('get_budget', 'list_dir', 'read_file', 'search', 'write_file',
                                   'edit_file', 'shell', 'delegate', 'overview'));",
+    // 37: an account's model tiers (`tiers`): `fast`, `standard` and `strong`, each a model it
+    // chose, as one JSON object replaced whole; no row means none chosen. Only adds.
+    "CREATE TABLE model_tiers (
+        user_id    INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        tiers      TEXT NOT NULL CHECK (json_valid(tiers) AND json_type(tiers) = 'object'),
+        updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    ) STRICT;",
 ];
 
 /// The schema version this build writes: the number of migrations.
