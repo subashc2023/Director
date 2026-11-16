@@ -1235,6 +1235,11 @@ dialog.settings::backdrop {
   font-size: 0.95rem;
 }
 
+/* The By model / By chat toggle stands where a table's heading would. */
+.settings-panel .breakdown {
+  margin: 18px 0 8px;
+}
+
 .team {
   display: flex;
   flex-direction: column;

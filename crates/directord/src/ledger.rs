@@ -1,8 +1,9 @@
 //! The ledger (`GET /api/ledger`, `plans/foreman.md`): where the model calls of an account's
 //! chats went over the last 30 days, and which chats made them. Supply is each team that paid and
 //! where its calls went: a provider's API, a machine's model server, or the sentinel's reviews.
-//! Demand is each agent tree, by its foreman, and each plain chat. Both sum the same calls, so
-//! their totals match. A deleted chat's calls go with it, as from a team's spend (`orgs`).
+//! Demand is each agent tree, by its foreman, and each plain chat. Models is each model, by where
+//! it ran. All three sum the same calls, so their totals match. A deleted chat's calls go with
+//! it, as from a team's spend (`orgs`).
 
 use axum::extract::State;
 use axum::routing::get;
@@ -29,6 +30,8 @@ pub struct Ledger {
     pub supply: Vec<SupplyRow>,
     /// Each agent tree and plain chat that made calls, most cost first.
     pub demand: Vec<DemandRow>,
+    /// Each model the calls went to, by where it ran, most cost first.
+    pub models: Vec<ModelRow>,
 }
 
 #[derive(Debug, Serialize, TS)]
@@ -80,6 +83,28 @@ pub struct DemandRow {
     pub cost: UsdNanos,
 }
 
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct ModelRow {
+    pub source: SupplySource,
+    /// The model as its provider named it; `null` for the sentinel's reviews, one row for every
+    /// model they used: a review keeps only the model whose verdict it is.
+    pub model: Option<String>,
+    pub calls: u32,
+    /// Those that came with no cost, which `cost` leaves out.
+    pub unpriced_calls: u32,
+    pub cost: UsdNanos,
+    /// As `SupplyRow`'s.
+    #[ts(type = "number | null")]
+    pub prompt_tokens: Option<u64>,
+    /// Of `prompt_tokens`, those read from the provider's prompt cache, of the calls that
+    /// reported them; `null` when none did.
+    #[ts(type = "number | null")]
+    pub cached_tokens: Option<u64>,
+    #[ts(type = "number | null")]
+    pub completion_tokens: Option<u64>,
+}
+
 pub fn routes() -> Router<Db> {
     Router::new().route("/ledger", get(show))
 }
@@ -95,7 +120,7 @@ async fn show(
 /// Every model call made in account ?1's chats since day ?2, as table `calls`: one row per
 /// assistant or compaction entry, and one per review that made any (each its own count of
 /// them), with the chat's tree root (`root`), the team that paid, and where the call went
-/// (`provider` and `machine_id`; both null for a review).
+/// (`provider`, `machine_id` and `model`; all null for a review).
 ///
 /// It reads every entry of the account's chats through `chat_entries_by_session`: there is no
 /// index by time. Fine to about a million entries an account; past that, index `created_at`.
@@ -105,15 +130,16 @@ const CALLS: &str = "WITH RECURSIVE
         UNION ALL
         SELECT s.id, mine.root FROM chat_sessions s JOIN mine ON s.parent_id = mine.id
     ),
-    calls(root, team_id, review, provider, machine_id, calls, unpriced, cost, prompt,
-          completion) AS (
-        SELECT mine.root, e.team_id, 0, e.provider, e.model_machine_id, 1, e.cost_nanos IS NULL,
-               e.cost_nanos, e.prompt_tokens, e.completion_tokens
+    calls(root, team_id, review, provider, machine_id, model, calls, unpriced, cost, prompt,
+          cached, completion) AS (
+        SELECT mine.root, e.team_id, 0, e.provider, e.model_machine_id, e.model, 1,
+               e.cost_nanos IS NULL, e.cost_nanos, e.prompt_tokens, e.cached_tokens,
+               e.completion_tokens
         FROM mine JOIN chat_entries e ON e.session_id = mine.id
         WHERE e.kind IN ('assistant', 'compaction') AND e.created_at >= ?2
         UNION ALL
-        SELECT mine.root, r.team_id, 1, NULL, NULL, r.model_calls, r.unpriced_calls, r.cost_nanos,
-               NULL, NULL
+        SELECT mine.root, r.team_id, 1, NULL, NULL, NULL, r.model_calls, r.unpriced_calls,
+               r.cost_nanos, NULL, NULL, NULL
         FROM mine JOIN tool_reviews r ON r.session_id = mine.id
         WHERE r.model_calls > 0 AND r.created_at >= ?2
     )";
@@ -160,10 +186,34 @@ pub fn ledger(conn: &Connection, user: UserId) -> rusqlite::Result<Ledger> {
             })
         })?
         .collect::<Result<_, _>>()?;
+    let models = conn
+        .prepare(&format!(
+            "{CALLS}
+             SELECT c.review, c.provider, c.machine_id, m.name, c.model, SUM(c.calls),
+                    SUM(c.unpriced), COALESCE(SUM(c.cost), 0), SUM(c.prompt), SUM(c.cached),
+                    SUM(c.completion)
+             FROM calls c LEFT JOIN machines m ON m.id = c.machine_id
+             GROUP BY c.review, c.provider, c.machine_id, c.model
+             ORDER BY 8 DESC, 6 DESC, c.review, c.provider, c.machine_id, c.model"
+        ))?
+        .query_map(rusqlite::params![user.0, since], |row| {
+            Ok(ModelRow {
+                source: call_source(row, 0)?,
+                model: row.get(4)?,
+                calls: count(row.get(5)?),
+                unpriced_calls: count(row.get(6)?),
+                cost: usd(row.get(7)?)?,
+                prompt_tokens: tokens(row.get(8)?)?,
+                cached_tokens: tokens(row.get(9)?)?,
+                completion_tokens: tokens(row.get(10)?)?,
+            })
+        })?
+        .collect::<Result<_, _>>()?;
     Ok(Ledger {
         since,
         supply,
         demand,
+        models,
     })
 }
 
@@ -257,9 +307,9 @@ mod tests {
     /// Ada's foreman and its worker, her plain chat paid by an org's team, her chat whose one
     /// review made no model call, and Bob's chat. Each kind of call: a provider's, a compaction,
     /// a machine's, a removed machine's, reviews, one unpriced, and one the day before the
-    /// ledger begins.
+    /// ledger begins; two models of one provider, and cached tokens on some calls.
     #[tokio::test]
-    async fn supply_and_demand_sum_the_same_calls_of_the_accounts_chats_in_30_days() {
+    async fn supply_demand_and_models_sum_the_same_calls_of_the_accounts_chats_in_30_days() {
         let db = Db::open_in_memory().unwrap();
         let (ada, bob, since) = db
             .call(|conn| {
@@ -317,7 +367,10 @@ mod tests {
                                                team_id, stage, verdict, reason, cost_nanos,
                                                model_calls, unpriced_calls, ms, created_at)
                          VALUES (3, 'd', 'shell', '{{}}', 51, 'screen', 'allow', 'ok', 9, 1, 0,
-                                 1, date('now', '-30 days') || 'T23:59:59.999Z');",
+                                 1, date('now', '-30 days') || 'T23:59:59.999Z');
+                     UPDATE chat_entries SET model = 'n' WHERE id = 3;
+                     UPDATE chat_entries SET cached_tokens = 4 WHERE id = 2;
+                     UPDATE chat_entries SET cached_tokens = 2 WHERE kind = 'compaction';",
                     ada = ada.0,
                     bob = bob.0,
                 ))?;
@@ -335,6 +388,12 @@ mod tests {
         let supply = |team: &str, source: Value, calls, unpriced, cost, tokens: Value| {
             json!({ "team": team, "source": source, "calls": calls, "unpriced_calls": unpriced,
                     "cost": cost, "prompt_tokens": tokens[0], "completion_tokens": tokens[1] })
+        };
+        // Tokens: prompt, cached, completion.
+        let model = |source: Value, model: Value, calls, unpriced, cost, tokens: Value| {
+            json!({ "source": source, "model": model, "calls": calls, "unpriced_calls": unpriced,
+                    "cost": cost, "prompt_tokens": tokens[0], "cached_tokens": tokens[1],
+                    "completion_tokens": tokens[2] })
         };
         assert_eq!(
             ledger,
@@ -357,6 +416,21 @@ mod tests {
                     { "session_id": 3, "title": "Notes", "tree": false, "calls": 3,
                       "unpriced_calls": 2, "cost": 0 },
                 ],
+                // Reviews are one row across teams; ties in cost and calls go by source.
+                "models": [
+                    model(provider("anthropic", "Anthropic"), json!("n"), 1, 0, 200,
+                          json!([20, null, 2])),
+                    model(provider("anthropic", "Anthropic"), json!("m"), 2, 0, 110,
+                          json!([15, 6, 2])),
+                    model(json!({ "kind": "reviews" }), json!(null), 3, 1, 50,
+                          json!([null, null, null])),
+                    model(json!({ "kind": "removed_machine" }), json!("m"), 1, 0, 0,
+                          json!([1, null, 1])),
+                    model(json!({ "kind": "machine", "id": 7, "name": "gufo" }), json!("m"), 1,
+                          0, 0, json!([30, null, 3])),
+                    model(provider("openrouter", "OpenRouter"), json!("m"), 1, 1, 0,
+                          json!([40, null, 4])),
+                ],
             })
         );
         let sum = |rows: &Value, field: &str| -> i64 {
@@ -370,6 +444,11 @@ mod tests {
             assert_eq!(
                 sum(&ledger["supply"], field),
                 sum(&ledger["demand"], field),
+                "{field}"
+            );
+            assert_eq!(
+                sum(&ledger["supply"], field),
+                sum(&ledger["models"], field),
                 "{field}"
             );
         }

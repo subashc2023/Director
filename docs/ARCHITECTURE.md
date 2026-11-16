@@ -43,7 +43,9 @@ features:
   paying team and where its calls went: a provider's API, a machine's model server (each reply
   records the machine that made it, `chat_entries.model_machine_id`, migration 32), or the
   sentinel's reviews; each row has calls, tokens, cost and unpriced calls. Demand is each agent
-  tree, by its foreman, and each plain chat. Both count the same calls, so their totals match.
+  tree, by its foreman, and each plain chat. Models is each model by where it ran, with cached
+  tokens too; the sentinel's reviews are one row there, as a review keeps only its deciding model
+  and no tokens. All three count the same calls, so their totals match.
   It reads every entry of the account's chats, as there is no index by time. The web app's
   Settings → Usage shows it, below each managed team's spend (`GET /api/teams/:id/spend`).
 - **OpenRouter's own views** (`openrouter.rs`, `/providers/openrouter` pages, linked from

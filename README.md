@@ -23,7 +23,8 @@ end to end. They support three features:
   the budgets set above them. Stop on an agent stops and pauses everything below it too.
 - **Usage** (Settings → Usage, or Usage in the account menu): what each team you manage spent,
   then the ledger, your chats' model calls over the last 30 days, by the team that paid and where
-  each went (a provider, a machine, the sentinel), and by agent tree or chat. Settings → Providers
+  each went (a provider, a machine, the sentinel), then by model (input, cached and output tokens,
+  cost) or by agent tree or chat. Settings → Providers
   links to OpenRouter's read-only balance, spend, usage, BYOK keys, prices and providers.
 
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) has the decisions behind it and where the rest of the

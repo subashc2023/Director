@@ -1,6 +1,8 @@
+import { useState } from "react";
 import { Link } from "react-router";
 import type { DemandRow } from "./bindings/DemandRow";
 import type { Ledger } from "./bindings/Ledger";
+import type { ModelRow } from "./bindings/ModelRow";
 import type { SupplyRow } from "./bindings/SupplyRow";
 import type { SupplySource } from "./bindings/SupplySource";
 import type { TeamSpend } from "./bindings/TeamSpend";
@@ -13,8 +15,8 @@ import { SpendCells } from "./usage";
  * Settings → Usage. First what each team the account manages paid for in chats, by period
  * (`GET /api/teams/:id/spend`), its members' chats included. Then the ledger (`GET /api/ledger`):
  * the account's own chats' model calls over the last 30 days, by the team that paid and where
- * each call went (supply), and by the agent tree or chat that made it (demand). Both ledger
- * tables count the same calls, so their totals match.
+ * each call went (supply), then by model or by the agent tree or chat that made it (demand). The
+ * ledger's tables count the same calls, so their totals match.
  */
 export function UsageSettings() {
   const { teams, reloadOrgs } = useShell();
@@ -57,7 +59,7 @@ export function UsageSettings() {
           ) : (
             <>
               <Supply rows={ledger.data.supply} />
-              <Demand rows={ledger.data.demand} />
+              <Breakdown ledger={ledger.data} />
             </>
           ))}
       </section>
@@ -180,44 +182,108 @@ function Supply({ rows }: { rows: SupplyRow[] }) {
   );
 }
 
+const BREAKDOWNS = [
+  { id: "model", label: "By model" },
+  { id: "chat", label: "By chat" },
+] as const;
+
+/** The same calls by model or by chat, one table at a time. */
+function Breakdown({ ledger }: { ledger: Ledger }) {
+  const [by, setBy] = useState<(typeof BREAKDOWNS)[number]["id"]>("model");
+  return (
+    <>
+      <div className="segmented compact breakdown" role="radiogroup" aria-label="Break down">
+        {BREAKDOWNS.map((option) => (
+          <label key={option.id}>
+            <input type="radio" name="ledger-breakdown" checked={by === option.id} onChange={() => setBy(option.id)} />
+            {option.label}
+          </label>
+        ))}
+      </div>
+      {by === "model" ? <Models rows={ledger.models} /> : <Demand rows={ledger.demand} />}
+    </>
+  );
+}
+
+function Models({ rows }: { rows: ModelRow[] }) {
+  return (
+    <div className="table-scroll">
+      <table>
+        <thead>
+          <tr>
+            <th>Model</th>
+            <th className="num">Calls</th>
+            <th className="num">Input tokens</th>
+            <th className="num">Cached tokens</th>
+            <th className="num">Output tokens</th>
+            <th className="num">Cost</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((row, index) => (
+            <tr key={index}>
+              <td>
+                {row.model ?? sourceLabel(row.source)}
+                {row.model !== null && <div className="muted small">{sourceLabel(row.source)}</div>}
+              </td>
+              <td className="num">{row.calls.toLocaleString()}</td>
+              <td className="num">{tokens(row.prompt_tokens)}</td>
+              <td className="num">{tokens(row.cached_tokens)}</td>
+              <td className="num">{tokens(row.completion_tokens)}</td>
+              <CostCell cost={row.cost} unpriced={row.unpriced_calls} />
+            </tr>
+          ))}
+        </tbody>
+        <tfoot>
+          <tr>
+            <th scope="row">Total</th>
+            <td className="num">{sum(rows, (row) => row.calls).toLocaleString()}</td>
+            <td className="num">{tokens(sum(rows, (row) => row.prompt_tokens ?? 0))}</td>
+            <td className="num">{tokens(sum(rows, (row) => row.cached_tokens ?? 0))}</td>
+            <td className="num">{tokens(sum(rows, (row) => row.completion_tokens ?? 0))}</td>
+            <CostCell cost={sum(rows, (row) => row.cost)} unpriced={sum(rows, (row) => row.unpriced_calls)} />
+          </tr>
+        </tfoot>
+      </table>
+    </div>
+  );
+}
+
 function Demand({ rows }: { rows: DemandRow[] }) {
   // A chat opens behind the dialog, so the dialog closes.
   const { setSettings } = useShell();
   return (
-    <>
-      <h4>By chat</h4>
-      <div className="table-scroll">
-        <table>
-          <thead>
-            <tr>
-              <th>Chat</th>
-              <th className="num">Calls</th>
-              <th className="num">Cost</th>
+    <div className="table-scroll">
+      <table>
+        <thead>
+          <tr>
+            <th>Chat</th>
+            <th className="num">Calls</th>
+            <th className="num">Cost</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((row) => (
+            <tr key={row.session_id}>
+              <td>
+                <Link to={`/chat/${row.session_id}`} onClick={() => setSettings(null)}>
+                  {row.title}
+                </Link>
+                {row.tree && <small className="muted"> and its agents</small>}
+              </td>
+              <td className="num">{row.calls.toLocaleString()}</td>
+              <CostCell cost={row.cost} unpriced={row.unpriced_calls} />
             </tr>
-          </thead>
-          <tbody>
-            {rows.map((row) => (
-              <tr key={row.session_id}>
-                <td>
-                  <Link to={`/chat/${row.session_id}`} onClick={() => setSettings(null)}>
-                    {row.title}
-                  </Link>
-                  {row.tree && <small className="muted"> and its agents</small>}
-                </td>
-                <td className="num">{row.calls.toLocaleString()}</td>
-                <CostCell cost={row.cost} unpriced={row.unpriced_calls} />
-              </tr>
-            ))}
-          </tbody>
-          <tfoot>
-            <tr>
-              <th scope="row">Total</th>
-              <td className="num">{sum(rows, (row) => row.calls).toLocaleString()}</td>
-              <CostCell cost={sum(rows, (row) => row.cost)} unpriced={sum(rows, (row) => row.unpriced_calls)} />
-            </tr>
-          </tfoot>
-        </table>
-      </div>
-    </>
+          ))}
+        </tbody>
+        <tfoot>
+          <tr>
+            <th scope="row">Total</th>
+            <td className="num">{sum(rows, (row) => row.calls).toLocaleString()}</td>
+            <CostCell cost={sum(rows, (row) => row.cost)} unpriced={sum(rows, (row) => row.unpriced_calls)} />
+          </tr>
+        </tfoot>
+      </table>
+    </div>
   );
 }
