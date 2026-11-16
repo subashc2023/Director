@@ -249,6 +249,35 @@ Follows phase D (`plans/foreman.md`), which is built, pushed and deployed to TOW
        - check the counts of accounts, chats and ledger rows against TOWER's.
 
        TOWER's `data/` stays as it is, as the fallback.
+
+       **Done 2026-11-15, with your go-ahead.**
+       - TOWER's daemon and `director-machine` were already stopped, and nothing listened on 7777.
+       - I copied `director.db` and its 1.36 MB WAL file aside, and checked the copies against the
+         originals by hash.
+       - The copies, plus `secret.key`, went to a root-only folder on the box. The hashes matched;
+         for the key I printed only match or mismatch.
+       - On the box, `VACUUM INTO` folded the WAL into one 254 KB snapshot, which passes the
+         integrity check.
+       - The box's own fresh `secret.key` was moved aside to `secret.key.fresh-<time>`, and
+         TOWER's went in as `director`'s, mode 0600. `restore.sh` then put the snapshot in place;
+         the empty database is in `replaced-<time>/`.
+       - Counted the same way at each of the three points (TOWER's copy, the snapshot, the live
+         database), the results are identical:
+         - schema 32;
+         - 1 account, 1 org, 1 team, 1 project, 1 machine, 2 logins;
+         - 5 chats and 52 chat entries, which are the rows the ledger reads;
+         - integrity `ok`.
+       - The journal shows a clean stop and start, no migration, no warnings or errors, and 0
+         restarts. From the front's container, the name gets 200.
+       - The transfer folder on the box and the scratch copies are deleted. TOWER's `data/` is
+         unchanged, with the same hashes and times.
+       - **Found:**
+         - **No saved provider keys.** `provider_keys` has 0 rows: TOWER's daemon took its keys
+           from its environment, and the box's `/etc/director/env` has none. Models won't run on
+           the box until keys go into that file, or into Settings → Providers once it's public.
+         - **All 5 chats are on "This computer"** (`machine_id` NULL), which the box doesn't offer.
+           They work again once they're moved to TOWER as a machine (item 6).
+         - **The restored database still lists TOWER as machine 1,** with the old token's hash.
     5. **Going public,** once the DNS record resolves: `/etc/director/director.caddy` into
        `conf.d/director.caddy`, owned by `deploy` like the others. Then `caddy validate` in the
        front's container, and `caddy reload` only if validation passes, as that folder's README
