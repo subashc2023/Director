@@ -518,7 +518,7 @@ pub fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "wiki_list".into(),
-            description: "List the pages of the team's wiki, which its people and agents share: each page's path, length, revision and last change, by path.".into(),
+            description: "List the pages of the team's wiki, which its people and agents share: each page's path, length, revision and last change, by path. The pages under director/ are Director's own manual, read only: roles and hiring, agent types and skills and how to add them, the wiki, tools, limits, and compaction.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {

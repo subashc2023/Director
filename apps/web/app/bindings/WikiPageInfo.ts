@@ -7,4 +7,8 @@ export type WikiPageInfo = { path: string,
 /**
  * Its length, in characters.
  */
-chars: number, revision: number, updated_at: string, };
+chars: number, revision: number, 
+/**
+ * Empty for a page of the manual.
+ */
+updated_at: string, };

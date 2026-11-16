@@ -251,6 +251,15 @@ features:
       entry, found by its SHA-256 as instruction files' changes are. The web app's Wiki page
       (`routes/wiki.tsx`, from the left strip) lists a team's pages, shows one as plain text (no
       markdown rendering) with an editor, and its history, an agent's change linking to its chat.
+      Every team's wiki also has Director's own manual under `director/`: `docs/manual/*.md`,
+      built into the binary, which `wiki::read` and `wiki::list` serve beside the team's pages,
+      so the tools, the API and the web app reach it as any page (`wiki_list`'s description
+      points to it), and `wiki::write` refuses to change (a 400 to a person; the web app shows
+      it read only). It covers roles and hiring, agent types and skills, the wiki, tools, limits,
+      and compaction and recall. A test holds it to the code: each fenced example parses with
+      the parser its info string names (`agent-type`, `skill`, or a tool's name for its
+      arguments), each tool it names is one and the tools page names them all, and each limit
+      it states is the constant's.
     - **Model tiers** (`tiers.rs`, migration 37). Each account may name a model for `fast`,
       `standard` and `strong` (`GET`/`PUT /api/models/tiers`, Settings → Models: a pinned model or
       a machine's). A hire names a caliber with `agents_delegate`'s `tier` instead of a `model`;

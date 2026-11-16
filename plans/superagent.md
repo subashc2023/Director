@@ -144,7 +144,26 @@ pushed).
     (serde default). When the folders can't be read the branch keeps the lists it had, the
     team's parts as they were then. Revert checks, each failing at its own assertion: the
     prompt's list without the team's types, the hire without them, no wiki skills, and the wiki
-    before the folders.
+    before the folders. Commit `e553b73`.
+  - 5c **built:** `6ee9689` makes the type file limits public (refactor), so the manual's test
+    can check them. Seven pages in `docs/manual/` (roles and hiring, agent types, skills, the
+    wiki, tools, limits, compaction and recall), served under `director/` by `wiki::read` and
+    `wiki::list` (revision 1, no change time) and refused by `wiki::write`, for agents and people
+    alike; `WikiPage` gains `read_only`, and the web app shows such a page without Edit, History
+    or Delete. `wiki_list`'s description points to the manual: it is offered wherever the wiki
+    is. **Changed from the plan:** the limits page states only what the test can check against
+    a constant (no turn limits or retries, which are private to `chat`), and points to each
+    tool's own description for that tool's limits. Two existing assertions changed for the
+    agreed behavior: the team's page is no longer the first listed (the manual's sort first).
+    Revert checks, each failing for its own reason: an example call, a type and a skill that
+    don't parse; a name that isn't a tool; a wrong limit; the tools page missing a tool; and
+    the manual written to, not read, and not listed. The "no pages yet" texts (`wiki_list` with
+    no prefix, the web list) went: the manual makes them unreachable. Checked in the browser
+    on a fresh QA daemon (7797, scratchpad `qa-manual-start.ps1`): the seven pages listed,
+    `director/tools` shown as "Director's manual, read only" with no Edit, History or Delete, a
+    new `director/mine` refused with the daemon's message, and a team page `how/qa` saved with
+    its buttons. Seen there, from 4e: the page list doesn't show a page just made until the
+    open page changes.
 
 ## Goal
 

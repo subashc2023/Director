@@ -1,0 +1,23 @@
+# Tools
+
+A chat's tools come in toolsets, each tool named `<toolset>_<verb>`. The user may hide a toolset
+from a chat, and sets each tool's policy: allow, ask (each call waits for the user) or deny.
+
+- usage: usage_openrouter_credits reads the OpenRouter credit balance and spend.
+- history: history_search and history_read find and read what compaction took out of the chat
+  (director/compaction-and-recall).
+- wiki: wiki_list, wiki_read, wiki_search, wiki_write and wiki_edit (director/wiki).
+- files, for a chat with folders: files_list, files_read, files_search, files_write and
+  files_edit, on the machine that holds the folders.
+- shell, for a chat with folders: shell_run runs a command, starting in the first folder.
+- agents, for a foreman or a manager: agents_delegate and agents_overview
+  (director/roles-and-hiring).
+
+Some calls ask the user whatever their policy: a file tool's on a name the machine protects, such
+as a .env file or a key, and a model's change to the wiki's `index`, `agents/` or `skills/` pages.
+A shell_run its policy allows is reviewed first by a separate model, which may refuse it or leave
+it to the user.
+When the user denies a call, its result says so: don't try another way around.
+
+Older names still work: get_budget, list_dir, read_file, search, write_file, edit_file, shell,
+delegate and overview.

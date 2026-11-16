@@ -70,7 +70,6 @@ function PageList({ team, open, at }: { team: number; open: string | null; at: (
           {list.message}
         </p>
       )}
-      {list.status === "ready" && list.data.pages.length === 0 && <p className="muted small">No pages yet.</p>}
       {list.status === "ready" && (
         <ul>
           {list.data.pages
@@ -142,7 +141,13 @@ function PageView({ team, path, at }: { team: number; path: string; at: (page: s
       <h2>{path}</h2>
       {current !== null && (
         <p className="muted small">
-          Revision {current.revision}, {formatDateTime(current.updated_at)}
+          {current.read_only ? (
+            "Director's manual, read only"
+          ) : (
+            <>
+              Revision {current.revision}, {formatDateTime(current.updated_at)}
+            </>
+          )}
         </p>
       )}
       {error && (
@@ -153,17 +158,19 @@ function PageView({ team, path, at }: { team: number; path: string; at: (page: s
       {editing === null ? (
         <>
           <pre className="wiki-text">{current?.text}</pre>
-          <div className="row">
-            <button type="button" onClick={() => setDraft(current?.text ?? "")}>
-              Edit
-            </button>
-            <button type="button" onClick={() => setHistory(!history)} aria-expanded={history}>
-              History
-            </button>
-            <button type="button" className="danger" onClick={() => void remove()}>
-              Delete
-            </button>
-          </div>
+          {!current?.read_only && (
+            <div className="row">
+              <button type="button" onClick={() => setDraft(current?.text ?? "")}>
+                Edit
+              </button>
+              <button type="button" onClick={() => setHistory(!history)} aria-expanded={history}>
+                History
+              </button>
+              <button type="button" className="danger" onClick={() => void remove()}>
+                Delete
+              </button>
+            </div>
+          )}
         </>
       ) : (
         <form

@@ -42,6 +42,54 @@ pub const SKILLS: &str = "skills/";
 /// Most pages under `TYPES`, and under `SKILLS`, read for a chat (`library`), as a machine sends
 /// at most 50 type files.
 const MAX_LIBRARY: usize = 50;
+/// Where Director's own manual is: read-only pages built into the binary (`docs/manual/*.md`),
+/// which every team's wiki has, so agents read how Director works as they read the rest.
+pub const MANUAL: &str = "director/";
+/// The manual's pages, by path.
+const MANUAL_PAGES: [(&str, &str); 7] = [
+    (
+        "director/agent-types",
+        include_str!("../../../docs/manual/agent-types.md"),
+    ),
+    (
+        "director/compaction-and-recall",
+        include_str!("../../../docs/manual/compaction-and-recall.md"),
+    ),
+    (
+        "director/limits",
+        include_str!("../../../docs/manual/limits.md"),
+    ),
+    (
+        "director/roles-and-hiring",
+        include_str!("../../../docs/manual/roles-and-hiring.md"),
+    ),
+    (
+        "director/skills",
+        include_str!("../../../docs/manual/skills.md"),
+    ),
+    (
+        "director/tools",
+        include_str!("../../../docs/manual/tools.md"),
+    ),
+    (
+        "director/wiki",
+        include_str!("../../../docs/manual/wiki.md"),
+    ),
+];
+
+/// The manual's page `path`, if there is one: revision 1, and no time it changed (`updated_at`
+/// is empty), since it changes only with Director.
+fn manual_page(path: &str) -> Option<Page> {
+    MANUAL_PAGES
+        .iter()
+        .find(|(at, _)| *at == path)
+        .map(|(path, text)| Page {
+            path: (*path).to_owned(),
+            text: (*text).to_owned(),
+            revision: 1,
+            updated_at: String::new(),
+        })
+}
 
 /// Who made a revision.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -91,8 +139,11 @@ pub fn check_path(path: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Team `team`'s page `path`; `None` when there is none, or it was deleted.
+/// Team `team`'s page `path`, the manual's included; `None` when there is none, or it was deleted.
 pub fn read(conn: &Connection, team: i64, path: &str) -> rusqlite::Result<Option<Page>> {
+    if let Some(page) = manual_page(path) {
+        return Ok(Some(page));
+    }
     conn.query_row(
         "SELECT path, text, revision, updated_at FROM wiki_pages
          WHERE team_id = ?1 AND path = ?2 AND text IS NOT NULL",
@@ -109,22 +160,36 @@ pub fn read(conn: &Connection, team: i64, path: &str) -> rusqlite::Result<Option
     .optional()
 }
 
-/// Team `team`'s pages under `prefix` (all with `""`), by path: each page's path, length in
-/// characters, revision and last change. Deleted pages are left out.
+/// Team `team`'s pages under `prefix` (all with `""`), the manual's included, by path: each
+/// page's path, length in characters, revision and last change (empty for the manual's).
+/// Deleted pages are left out.
 pub fn list(
     conn: &Connection,
     team: i64,
     prefix: &str,
 ) -> rusqlite::Result<Vec<(String, i64, i64, String)>> {
-    conn.prepare_cached(
-        "SELECT path, length(text), revision, updated_at FROM wiki_pages
-         WHERE team_id = ?1 AND text IS NOT NULL AND substr(path, 1, length(?2)) = ?2
-         ORDER BY path",
-    )?
-    .query_map(params![team, prefix], |row| {
-        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-    })?
-    .collect()
+    let mut pages = conn
+        .prepare_cached(
+            "SELECT path, length(text), revision, updated_at FROM wiki_pages
+             WHERE team_id = ?1 AND text IS NOT NULL AND substr(path, 1, length(?2)) = ?2
+             ORDER BY path",
+        )?
+        .query_map(params![team, prefix], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let manual = MANUAL_PAGES
+        .iter()
+        .filter(|(path, _)| path.starts_with(prefix))
+        .filter_map(|(path, _)| manual_page(path))
+        .map(|page| {
+            let chars = i64::try_from(page.text.chars().count()).unwrap_or(i64::MAX);
+            (page.path, chars, page.revision, page.updated_at)
+        });
+    pages.extend(manual);
+    // Byte order, as SQLite's binary collation sorts the rest.
+    pages.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(pages)
 }
 
 /// Pages of the team's library, its agent types (`TYPES`) or skills (`SKILLS`), as read for a chat.
@@ -169,6 +234,12 @@ pub fn write(
 ) -> rusqlite::Result<Result<Page, Refused>> {
     if let Err(why) = check_path(path) {
         return Ok(Err(Refused::Invalid(why)));
+    }
+    if path.starts_with(MANUAL) {
+        return Ok(Err(Refused::Invalid(format!(
+            "{MANUAL} is Director's own manual, built in: it can't be changed; write your own page \
+             outside it"
+        ))));
     }
     if let Some(text) = text
         && text.chars().count() > MAX_PAGE_CHARS
@@ -290,6 +361,7 @@ pub struct WikiPageInfo {
     /// Its length, in characters.
     pub chars: i64,
     pub revision: i64,
+    /// Empty for a page of the manual.
     pub updated_at: String,
 }
 
@@ -306,12 +378,16 @@ pub struct WikiPage {
     pub path: String,
     pub text: String,
     pub revision: i64,
+    /// Empty for a page of the manual.
     pub updated_at: String,
+    /// A page of Director's manual (`MANUAL`): it can't be changed, and has no history.
+    pub read_only: bool,
 }
 
 impl From<Page> for WikiPage {
     fn from(page: Page) -> Self {
         WikiPage {
+            read_only: page.path.starts_with(MANUAL),
             path: page.path,
             text: page.text,
             revision: page.revision,
@@ -569,19 +645,24 @@ pub fn run(
     let author = Author::Agent(session);
     Ok(match call {
         WikiCall::List { prefix } => {
+            // Never empty without a prefix: the manual's pages are listed too.
             let pages = list(conn, team, prefix)?;
             if pages.is_empty() {
-                return Ok(Outcome::ok(match prefix.as_str() {
-                    "" => "The team's wiki has no pages yet.".to_owned(),
-                    prefix => format!("No pages start with {prefix}."),
-                }));
+                return Ok(Outcome::ok(format!("No pages start with {prefix}.")));
             }
             let mut text: Vec<String> = pages
                 .iter()
                 .take(MAX_LISTED)
-                .map(|(path, chars, revision, updated)| {
-                    format!("{path} ({chars} characters, revision {revision}, {updated})")
-                })
+                .map(
+                    |(path, chars, revision, updated)| match path.starts_with(MANUAL) {
+                        true => {
+                            format!("{path} ({chars} characters, Director's manual, read only)")
+                        }
+                        false => {
+                            format!("{path} ({chars} characters, revision {revision}, {updated})")
+                        }
+                    },
+                )
                 .collect();
             if pages.len() > MAX_LISTED {
                 text.push(format!(
@@ -808,7 +889,14 @@ mod tests {
         assert_eq!(made[0], (&json!("a"), &json!(7)));
         assert!(made[1].0.is_string() && made[1].1.is_null(), "{made:?}");
         let (_, listed) = send(&as_ann, Method::GET, &format!("/teams/{team}/wiki"), None).await;
-        assert_eq!(listed["pages"][0]["path"], "how/build");
+        let paths: Vec<&str> = listed["pages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|page| page["path"].as_str().unwrap())
+            .filter(|path| !path.starts_with(MANUAL))
+            .collect();
+        assert_eq!(paths, ["how/build"]);
         // A delete names the revision too.
         let deleted = |revision| format!("{uri}&revision={revision}");
         assert_eq!(
@@ -1033,8 +1121,10 @@ mod tests {
                 prefix: String::new(),
             })?
             .0;
+            // The manual's pages are listed too (`MANUAL`).
             assert!(
-                listed.starts_with("how/build (") && listed.contains(" characters, revision 2, "),
+                listed.lines().any(|line| line.starts_with("how/build (")
+                    && line.contains(" characters, revision 2, ")),
                 "{listed}"
             );
             let none = call(WikiCall::Read {
@@ -1050,5 +1140,278 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    /// Every team's wiki has the manual: its pages list, read and search as the team's do, and
+    /// neither an agent nor a person can change them.
+    #[tokio::test]
+    async fn the_manual_reads_as_the_teams_pages_and_cant_be_written() {
+        use axum::http::Method;
+        use serde_json::json;
+        let db = crate::db::Db::open_in_memory().unwrap();
+        let (team, ann) = db.call(|conn| page(conn)).await.unwrap();
+        db.call(move |conn| {
+            let call = |call: WikiCall| run(conn, team, 7, &call).map(|o| (o.output, o.is_error));
+            let listed = call(WikiCall::List {
+                prefix: MANUAL.into(),
+            })?;
+            let paths: Vec<&str> = listed
+                .0
+                .lines()
+                .map(|line| line.split(' ').next().unwrap())
+                .collect();
+            let built_in: Vec<&str> = MANUAL_PAGES.iter().map(|(path, _)| *path).collect();
+            assert_eq!(paths, built_in);
+            assert!(
+                listed
+                    .0
+                    .lines()
+                    .all(|line| line.ends_with(" characters, Director's manual, read only)")),
+                "{listed:?}"
+            );
+            let read = call(WikiCall::Read {
+                path: "director/tools".into(),
+                offset: 1,
+                limit: 1,
+            })?;
+            assert!(read.0.starts_with("     1\t# Tools\n"), "{read:?}");
+            let found = call(WikiCall::Search {
+                pattern: Pattern::parse("shell_run runs a command").unwrap(),
+                prefix: String::new(),
+            })?;
+            assert!(found.0.starts_with("director/tools\n"), "{found:?}");
+            for change in [
+                WikiCall::Write {
+                    path: "director/tools".into(),
+                    content: "Mine.".into(),
+                },
+                WikiCall::Write {
+                    path: "director/new".into(),
+                    content: "Mine.".into(),
+                },
+                WikiCall::Edit {
+                    path: "director/tools".into(),
+                    old_text: "# Tools".into(),
+                    new_text: "# Mine".into(),
+                    replace_all: false,
+                },
+            ] {
+                let refused = call(change)?;
+                assert!(
+                    refused.1 && refused.0.contains("Director's own manual"),
+                    "{refused:?}"
+                );
+            }
+            assert!(read_page(conn, team, "director/tools")?.contains("# Tools"));
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let as_ann = routes().layer(Extension(ann)).with_state(db.clone());
+        let uri = format!("/teams/{team}/wiki/page?path=director/tools");
+        let (status, body) = send(&as_ann, Method::GET, &uri, None).await;
+        assert_eq!((status, &body["read_only"]), (StatusCode::OK, &json!(true)));
+        let change = json!({ "text": "Mine.", "revision": 1 });
+        let (status, body) = send(&as_ann, Method::PUT, &uri, Some(change)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let deleted = format!("{uri}&revision=1");
+        assert_eq!(
+            send(&as_ann, Method::DELETE, &deleted, None).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        let own = format!("/teams/{team}/wiki/page?path=how/x");
+        let (_, own) = send(
+            &as_ann,
+            Method::PUT,
+            &own,
+            Some(json!({ "text": "x", "revision": null })),
+        )
+        .await;
+        assert_eq!(own["read_only"], json!(false));
+    }
+
+    /// The text of team `team`'s page `path`.
+    fn read_page(conn: &Connection, team: i64, path: &str) -> rusqlite::Result<String> {
+        Ok(read(conn, team, path)?.expect("the page").text)
+    }
+
+    /// The manual can't drift from the code: each example in it parses with the parser Director
+    /// reads its kind with, each tool it names is one and its tools page names them all, it names
+    /// each built-in type, and the limits it states are the constants'.
+    #[test]
+    fn the_manual_holds_to_the_code() {
+        use director_machine::context as machine;
+
+        use crate::tools::{self, Tool};
+        use crate::{agent_types, agents, chat, compaction, context};
+
+        for (path, text) in MANUAL_PAGES {
+            // Every fenced block is an example, its info string naming what reads it.
+            let mut lines = text.lines();
+            while let Some(line) = lines.next() {
+                let Some(kind) = line.strip_prefix("```") else {
+                    continue;
+                };
+                let body = lines
+                    .by_ref()
+                    .take_while(|line| *line != "```")
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let parsed = match kind {
+                    "agent-type" => agent_types::parse(&body, path).and_then(|(_, notes)| {
+                        notes.is_empty().then_some(()).ok_or(notes.join("; "))
+                    }),
+                    "skill" => machine::frontmatter_name_and_description(&body).map(|_| ()),
+                    tool if tools::toolset_of(tool).is_some() => {
+                        Tool::parse(tool, &body).map(|_| ())
+                    }
+                    other => Err(format!("nothing here checks an example of {other:?}")),
+                };
+                assert_eq!(parsed, Ok(()), "{path}:\n{body}");
+            }
+            let toolsets: Vec<String> = tools::toolsets().into_iter().map(|set| set.id).collect();
+            for word in text.split(|c: char| !(c.is_ascii_lowercase() || c == '_')) {
+                if let Some((set, _)) = word.split_once('_')
+                    && toolsets.iter().any(|id| id == set)
+                {
+                    assert!(
+                        tools::toolset_of(word).is_some(),
+                        "{path} names {word}, which isn't a tool"
+                    );
+                }
+            }
+        }
+        let page = |path: &str| {
+            let text = manual_page(path).expect("a page of the manual").text;
+            text.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        let listed = page("director/tools");
+        for spec in tools::specs() {
+            assert!(listed.contains(&spec.name), "director/tools: {}", spec.name);
+        }
+        let kinds = page("director/agent-types");
+        for kind in agent_types::built_ins() {
+            assert!(
+                kinds.contains(&kind.name),
+                "director/agent-types: {}",
+                kind.name
+            );
+        }
+
+        let thousands = |n: usize| {
+            let digits = n.to_string();
+            let mut out = String::new();
+            for (i, digit) in digits.chars().enumerate() {
+                if i > 0 && (digits.len() - i).is_multiple_of(3) {
+                    out.push(',');
+                }
+                out.push(digit);
+            }
+            out
+        };
+        let usize_of = |n: u32| usize::try_from(n).unwrap();
+        let depth = format!("at most {} levels below the foreman", agents::MAX_DEPTH);
+        let unattended = format!("at most {} turns", agents::MAX_UNATTENDED_TURNS);
+        let description = format!(
+            "the first {} characters are kept",
+            thousands(machine::MAX_DESCRIPTION_CHARS)
+        );
+        let library = format!("the first {MAX_LIBRARY} by path");
+        // The limits page says a report is as long as a user message.
+        assert_eq!(agents::MAX_REPORT_CHARS, chat::MAX_USER_CHARS);
+        for (path, says) in [
+            ("director/roles-and-hiring", depth.clone()),
+            ("director/roles-and-hiring", unattended.clone()),
+            (
+                "director/roles-and-hiring",
+                format!("over the last {} days", agents::TRACK_DAYS),
+            ),
+            ("director/limits", depth),
+            ("director/limits", unattended),
+            (
+                "director/limits",
+                format!(
+                    "A user message is at most {} characters, and so is a report",
+                    thousands(chat::MAX_USER_CHARS)
+                ),
+            ),
+            (
+                "director/limits",
+                format!(
+                    "at most {} characters each and {} in all",
+                    thousands(machine::MAX_FILE_CHARS),
+                    thousands(machine::MAX_TOTAL_CHARS)
+                ),
+            ),
+            (
+                "director/agent-types",
+                format!(
+                    "digits and -, at most {} characters",
+                    agent_types::MAX_NAME_CHARS
+                ),
+            ),
+            ("director/agent-types", description.clone()),
+            (
+                "director/agent-types",
+                format!(
+                    "The body, at most {} characters",
+                    thousands(agent_types::MAX_PROMPT_CHARS)
+                ),
+            ),
+            (
+                "director/agent-types",
+                format!(
+                    "at most {} files of {} KB each",
+                    machine::MAX_TYPES,
+                    machine::MAX_TYPE_BYTES / 1024
+                ),
+            ),
+            ("director/agent-types", library.clone()),
+            ("director/skills", description),
+            ("director/skills", library),
+            (
+                "director/wiki",
+                format!("at most {MAX_PATH_CHARS} characters, such as"),
+            ),
+            (
+                "director/wiki",
+                format!("A page is at most {} characters", thousands(MAX_PAGE_CHARS)),
+            ),
+            (
+                "director/wiki",
+                format!(
+                    "keeps at most {} pages",
+                    thousands(usize::try_from(MAX_PAGES).unwrap())
+                ),
+            ),
+            (
+                "director/wiki",
+                format!("its newest {MAX_REVISIONS} revisions"),
+            ),
+            (
+                "director/wiki",
+                format!(
+                    "at most {} characters of it",
+                    thousands(context::MAX_INDEX_CHARS)
+                ),
+            ),
+            (
+                "director/compaction-and-recall",
+                format!(
+                    "within {} tokens of the window",
+                    thousands(usize_of(compaction::MIN_RESERVE_TOKENS))
+                ),
+            ),
+            (
+                "director/compaction-and-recall",
+                format!(
+                    "all but the newest {} tokens",
+                    thousands(usize_of(compaction::KEEP_RECENT_TOKENS))
+                ),
+            ),
+        ] {
+            assert!(page(path).contains(&says), "{path} doesn't say {says:?}");
+        }
     }
 }
