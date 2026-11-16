@@ -1,7 +1,8 @@
 # Phase E: managed deployment
 
 Status: **approved 2026-11-15 with the four picks. Steps 1 to 6 are built and pushed (to
-371f81f); step 7, deploy day, waits for you.** Parent plan: `plans/v1-roadmap.md`, phase E.
+371f81f). Step 7, deploy day, moved to the netcup box, and the kit change that needs waits for
+your approval (Progress, step 7).** Parent plan: `plans/v1-roadmap.md`, phase E.
 Follows phase D (`plans/foreman.md`), which is built, pushed and deployed to TOWER's 7777.
 
 ## Progress
@@ -138,39 +139,120 @@ Follows phase D (`plans/foreman.md`), which is built, pushed and deployed to TOW
     - turns heavy in tool calls or compactions, which write more;
     - a proxy in front;
     - levels above 256.
-- **Step 7, deploy day: waiting for you.** The release to deploy is
-  `director-0.1.0-8b0fd045dd-linux-x86_64.tar.gz`, or a newer one built the same way. In order,
-  with what each one needs from you:
-  1. **The VM** (you create it, and it costs money): Debian 13, 2 vCPU, 4 GB, at Hetzner or
-     netcup. You give me the address and an SSH login I may copy files with.
-  2. **The name** (you choose it and add it): a subdomain of `subash.us`, as a DNS-only record
-     (not proxied) pointing at the VM. Port 80 must be open for Caddy's certificate.
-  3. **Tailscale on the VM** (you join it to the tailnet), so TOWER can copy snapshots and
-     reach the VM without a public SSH port.
-  4. **Install:** I copy the release and its sum over. You run
-     `sudo bash director-…/deploy/install.sh <name>` and then
-     `sudo bash director-…/deploy/upgrade.sh director-…-linux-x86_64.tar.gz`. I read
-     `journalctl -u directord` and `systemctl status` with you, and check
-     `https://<name>/api/health`.
-  5. **Moving TOWER's data** (question 2, your approval at the time):
-     - stop TOWER's 7777;
-     - copy `data/director.db` with its `-wal`, and `secret.key`, to the VM;
-     - put `secret.key` in place;
-     - run `restore.sh` with the database;
-     - check the counts of accounts, chats and ledger rows against TOWER's.
+- **Step 7, deploy day: moved to the netcup box; the changes that needs wait for your
+  approval.** On 2026-11-15 you pointed deploy day at the netcup box instead of a new VM
+  (question 1's second option). The release to deploy is still
+  `director-0.1.0-8b0fd045dd-linux-x86_64.tar.gz`, or a newer one built the same way.
+  - **What the box is today** (read over SSH, nothing changed):
+    - `app` on the tailnet (100.120.30.40): Debian 13, 8 vCPU, 16 GB (13 GB free), 443 GB of
+      disk free, load 0.3. Its SSH host key matches the one in `C:\dev\VPS\netcup.txt`.
+    - Three production stacks run in Docker (starterdough, its demo and pandecta), plus
+      `gg-relay` on 7800. **starterdough's Caddy container owns ports 80 and 443** for all of
+      them.
+    - That Caddy also reads `/opt/starterdough/infra/caddy/conf.d/*.caddy`: files on disk that
+      git ignores, so starterdough's CI deploys leave them alone. pandecta is behind it that way.
+      Its own Caddy joins the `starterdough-proxy` network, 172.19.0.0/16, whose host end is
+      172.19.0.1 on `br-ec99b08e6df6`.
+    - ufw denies incoming by default. 22, 80, 443 and 7800 are open, as is everything on
+      `tailscale0`.
+    - There's no Caddy on the host itself.
+    - The other stacks' `.env` files are 0600 `deploy`, `/var/lib/docker` is root's, and pandecta
+      lives under `/home`. So, with the unit as it is, the `director` user can read none of them.
+    - `director.subash.us` has no DNS record yet. No Cloudflare CLI is set up on TOWER: there's
+      only `cloudflared`, not logged in, and no API token in the environment.
+  - **So the kit as built can't run there.**
+    - `install.sh` installs and enables Debian's Caddy, writes `/etc/caddy/Caddyfile` and reloads
+      it. If that Caddy started ahead of Docker after a reboot, it would take 80 and 443 from all
+      three stacks.
+    - The daemon listens on loopback, and a container can't reach the host's loopback.
+  - **The change (my pick): the daemon runs behind the front Caddy.**
+    - `install.sh <name> --behind-proxy <address>` leaves Caddy alone and writes
+      `DIRECTOR_ADDR=<address>` into `/etc/director/env`. Without the flag it does what it does
+      now. `upgrade.sh` and `restore.sh` already read `DIRECTOR_ADDR` for their health checks.
+    - `directord.service` gains `After=docker.service`. When the address is a Docker bridge's,
+      it exists only once Docker is up. On a box without Docker the line does nothing.
+    - `deploy/front.caddy` is the site block for the other proxy: `deploy/Caddyfile` with the
+      bridge's address as the upstream. It imports none of the front's snippets.
+      - Director's requests stay out of the other project's access log. The daemon logs its own,
+        by route pattern.
+      - Caddy's default `X-Forwarded-For` is already the single address `Address::forwarded`
+        reads.
+    - The README's Hosting section gets a paragraph on it.
+    - It's checked in the `debian:trixie` container, as in step 5. With the flag, no Caddy is
+      installed and the env file holds the address. Without it, the result is the same as today.
+    - Rejected:
+      - **Listening on 0.0.0.0, with ufw keeping it off the internet.** One firewall mistake would
+        put the daemon's plain HTTP on the internet.
+      - **Running directord in Docker on that network.** That means a new image and a second way to
+        run it, both left out of this phase.
+      - **A new VM (the earlier pick).** It costs money, and it stays possible later.
+  - **Deploy day on the box, in order.** Each item needs your approval at the time.
+    1. **The name** (yours to add): an A record `director.subash.us` → 152.53.19.145, DNS-only,
+       in Cloudflare's dashboard.
+       - Or make a token that can only edit DNS on `subash.us`, and I add the record with one API
+         call.
+       - A record only, like the box's other names, because the front Caddy doesn't listen on
+         IPv6.
+    2. **Tailscale:** already on (`app`). Nothing to do.
+    3. **Install:** I copy the release, its sum and `front.caddy` to `/root/` over Tailscale. As
+       root, you run:
+       - `bash director-…/deploy/install.sh director.subash.us --behind-proxy 172.19.0.1:7777`;
+       - `ufw allow in on br-ec99b08e6df6 to 172.19.0.1 port 7777 proto tcp`, the one rule that
+         lets the front's container reach the daemon;
+       - `bash director-…/deploy/upgrade.sh director-…-linux-x86_64.tar.gz`, which starts it;
+       - the site block into `conf.d/director.caddy`, owned by `deploy` like the others; then
+         `caddy validate` in the front's container, and `caddy reload` only if validation passes,
+         as that folder's README says.
 
-     TOWER's `data/` stays as it is, as the fallback.
-  6. **TOWER joins as a machine:** a join code from the new server's Settings → Machines, then
-     `director-machine join` on TOWER.
-  7. **Backups:**
-     - the timer's first snapshots (`ls /var/backups/director`);
-     - TOWER's account in `director-backup`;
-     - `pull-backup.ps1` scheduled on TOWER, and its first copy;
-     - `secret.key` copied off once, stored apart.
-  8. **A timed restore drill on the VM** (`restore.sh` with an hour-old snapshot).
-  9. **The ceiling again on the VM:** a QA daemon on 127.0.0.1:7787 beside the real one, with
-     the fake model and the load script run over Tailscale.
-  10. **The first invite.**
+       We read `journalctl -u directord` and `systemctl status`, and check
+       `https://director.subash.us/api/health`.
+    4. **Moving TOWER's data** (question 2):
+       - stop TOWER's 7777;
+       - copy `data/director.db` with its `-wal`, and `secret.key`, to the box;
+       - put `secret.key` in place;
+       - run `restore.sh` with the database;
+       - check the counts of accounts, chats and ledger rows against TOWER's.
+
+       TOWER's `data/` stays as it is, as the fallback.
+    5. **TOWER joins as a machine:** a join code from the new server's Settings → Machines, then
+       `director-machine join` on TOWER.
+    6. **Backups:**
+       - the timer's first snapshots (`ls /var/backups/director`);
+       - an account for TOWER's nightly pull in `director-backup`, since TOWER logs in as root
+         today;
+       - `pull-backup.ps1` scheduled on TOWER, and its first copy;
+       - `secret.key` copied off once, stored apart.
+    7. **A timed restore drill** (`restore.sh` with an hour-old snapshot).
+    8. **The ceiling on the box,** at a quiet hour:
+       - a QA daemon on 127.0.0.1:7787 with the fake model, reached from TOWER through an SSH
+         tunnel.
+       - It shares the 8 vCPU with production, so it stops at the first level that pushes the
+         box's load past 4, before 256 if need be.
+       - The read sample then includes the network trip, so the `load` line's database wait is the
+         number that counts.
+    9. **The first invite.**
+  - **Risks this adds** to the ones below:
+    - **Reloads touch every site.** Reloading the front Caddy re-reads the config for every site
+      on the box. It drops their streaming connections (WebSockets and event streams, pandecta's
+      included), which then reconnect. `caddy validate` runs first, so a bad file never loads.
+      pandecta's setup reloads the same way.
+    - **starterdough's deploys restart its Caddy** on every push to its `main`. Each time,
+      Director's event streams and machine links drop and reconnect, and the site is unreachable
+      for those seconds.
+    - **The address belongs to Docker.** If `starterdough-proxy` is ever recreated, its bridge
+      changes name, and maybe subnet. Then either the daemon can't bind and stops after five
+      tries, or the ufw rule no longer matches. Either way the site answers 502 until
+      `DIRECTOR_ADDR` and the rule are updated. `/api/health` through the public name shows it.
+    - **Problems on the box hit Director too.** A full disk, a kernel update or a reboot now
+      takes Director down with everything else. Director's load also competes with production,
+      which item 8 measures.
+  - **Rollback:**
+    - `systemctl disable --now directord`;
+    - delete `director.caddy` and reload the front Caddy;
+    - `ufw delete` the rule;
+    - delete the DNS record.
+
+    TOWER's data stays on TOWER until item 4.
 
 ## Goal
 
@@ -217,7 +299,9 @@ machines. It is:
 
 ## Assumptions and open questions (my pick first)
 
-1. **Where it runs.**
+1. **Where it runs.** On 2026-11-15 you moved it to the netcup box, the second option below.
+   Since then, that box's front Caddy has gained drop-in files that git ignores, so the site
+   block no longer goes through another repo. Progress, step 7, says what changes.
    - *Pick: a new small VM.* Debian 13 with 2 vCPU and 4 GB, at Hetzner or netcup, for about €4
      to €6 a month. Caddy and the daemon run on the VM itself, not in Docker, as the roadmap's
      "one VM behind Caddy" says. Creating the VM, spending the money and adding the DNS record
