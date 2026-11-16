@@ -450,9 +450,27 @@ fn edit(
             "{shown} isn't UTF-8 text, which edit_file needs"
         )));
     };
+    let shown = shown.to_string();
+    let (edited, replaced) = match replace_text(&text, (old, new, replace_all), ("file", &shown)) {
+        Ok(done) => done,
+        Err(why) => return Ok(Err(why)),
+    };
+    replace_file(path, edited.as_bytes(), Some(meta.permissions()))?;
+    Ok(Ok(format!("edited {shown}: {replaced}")))
+}
+
+/// `text` with `old` replaced by `new`, once or (`replace_all`) everywhere, and what was
+/// replaced ("replaced 1 occurrence, at line 3"), as `edit_file` does it: a leading byte order
+/// mark stays, and when all of the text's lines end in CRLF, `old` and `new` match and land as
+/// CRLF too. The error, for the model, names the `noun` ("file", "page") called `shown`.
+pub fn replace_text(
+    text: &str,
+    (old, new, replace_all): (&str, &str, bool),
+    (noun, shown): (&str, &str),
+) -> Result<(String, String), String> {
     let (bom, body) = match text.strip_prefix('\u{feff}') {
         Some(body) => ("\u{feff}", body),
-        None => ("", text.as_str()),
+        None => ("", text),
     };
     let crlf = body.contains("\r\n") && body.matches("\r\n").count() == body.matches('\n').count();
     let lf = |s: &str| {
@@ -466,16 +484,16 @@ fn edit(
 
     let count = body.matches(old.as_str()).count();
     if count == 0 {
-        return Ok(Err(format!(
-            "old_text isn't in {shown}; read the file again and copy the text exactly, with its \
-             whitespace and indentation"
-        )));
+        return Err(format!(
+            "old_text isn't in {shown}; read the {noun} again and copy the text exactly, with \
+             its whitespace and indentation"
+        ));
     }
     if count > 1 && !replace_all {
-        return Ok(Err(format!(
+        return Err(format!(
             "old_text is in {shown} {count} times; give more of the text around it so it \
              matches once, or set replace_all"
-        )));
+        ));
     }
     let first = body.find(old.as_str()).expect("counted above");
     let line = body[..first].matches('\n').count() + 1;
@@ -489,17 +507,12 @@ fn edit(
     } else {
         edited
     };
-    replace_file(
-        path,
-        format!("{bom}{edited}").as_bytes(),
-        Some(meta.permissions()),
-    )?;
     let replaced = if count == 1 {
         format!("replaced 1 occurrence, at line {line}")
     } else {
         format!("replaced {count} occurrences, the first at line {line}")
     };
-    Ok(Ok(format!("edited {shown}: {replaced}")))
+    Ok((format!("{bom}{edited}"), replaced))
 }
 
 /// Makes `bytes` the content of the file at `path` so that a crash leaves either the old file
