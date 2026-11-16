@@ -1,0 +1,31 @@
+# One snapshot of Director's database (backup.sh), run by director-backup.timer.
+[Unit]
+Description=Director database snapshot
+After=directord.service
+
+[Service]
+Type=oneshot
+User=director
+Group=director-backup
+ExecStart=/opt/director/current/deploy/backup.sh
+# The database is read, and its -shm file written, in the daemon's state directory.
+StateDirectory=director
+# Readable by the director-backup group (pull-backup.ps1's user), no one else: backup.sh sets
+# the umask, and the group comes from here.
+ReadWritePaths=/var/backups/director
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM

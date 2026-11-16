@@ -1,0 +1,4 @@
+# The deploy kit and the release script run on Linux: LF in every checkout, whatever
+# core.autocrlf says, so bash and systemd read them.
+deploy/** text eol=lf
+scripts/*.sh text eol=lf

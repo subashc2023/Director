@@ -1,0 +1,58 @@
+# The Director daemon. install.sh copies this to /etc/systemd/system/.
+# Logs go to journald: journalctl -u directord (and grep load for the minute's numbers).
+[Unit]
+Description=Director daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=director
+Group=director
+ExecStart=/opt/director/current/directord
+# /var/lib/director, made by systemd, the director user's alone (0700). It holds director.db and
+# secret.key, and no .env, so every setting comes from here and the environment file.
+StateDirectory=director
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/director
+# The keys and the public address (env.example lists them): root:director, 0640.
+EnvironmentFile=/etc/director/env
+# The unit owns these two, so a stray line in the file can't move the data. (Settings in an
+# EnvironmentFile override Environment= lines, so env.example leaves them out.)
+Environment=DIRECTOR_DATA_DIR=/var/lib/director
+Environment=DIRECTOR_WEB_DIR=/opt/director/current/web
+
+# Stopping sends SIGTERM: turns stop (up to 5 s), streams and links close, then it exits 0.
+TimeoutStopSec=15
+Restart=on-failure
+RestartSec=2
+# Each machine's link and each open event stream is a socket.
+LimitNOFILE=65536
+
+# Hardening. With DIRECTOR_PUBLIC_URL set the daemon never serves its own disk, so it needs no
+# file outside its state directory and its release.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+# A call outside the filter fails with EPERM, which the daemon reports, instead of killing it.
+SystemCallErrorNumber=EPERM
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

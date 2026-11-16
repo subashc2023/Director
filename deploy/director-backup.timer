@@ -1,0 +1,11 @@
+# A snapshot of Director's database every hour; one missed while the server was off runs at
+# its next start.
+[Unit]
+Description=Director database snapshot, hourly
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,7 @@
+# Caddy's site for Director: install.sh writes it to /etc/caddy/Caddyfile with the server's
+# address in place of director.example.com. Caddy gets and renews the certificate itself (it
+# needs port 80 open and a DNS record that isn't proxied), passes the browser's Host header on,
+# streams replies as they arrive, and passes machines' links (WebSockets) on by itself.
+director.example.com {
+	reverse_proxy 127.0.0.1:7777
+}
