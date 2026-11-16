@@ -61,7 +61,9 @@ switch_to() {
   mv -T -- "$current.next" "$current"
 }
 switch_to "$release"
-systemctl restart directord
+# A failed restart (one whose build can't even be run) is left to the health check, which then
+# fails, so the rollback below runs instead of `set -e` stopping here on the new release.
+systemctl restart directord || echo "upgrade.sh: restarting directord failed" >&2
 
 if healthy; then
   systemctl start director-backup.timer
