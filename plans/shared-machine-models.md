@@ -15,8 +15,26 @@ Example: you own the org Acme, which has a team Engineering. Your GPU box `gufo`
 your account and offers `qwen3`. You share gufo's models with Engineering. Bob, a member of
 Engineering, picks "qwen3 · gufo" for a chat in Engineering, and gufo serves it.
 
-Baseline (2026-11-16, at 1a947a7, on branch `shared-machine-models`): `cargo test --workspace`
-passes 724 tests (73 + 16 + 635 in the three crates that have tests), 0 failed.
+Baseline (2026-11-16, at 1a947a7; branch `shared-machine-models` starts at 168afd4, which only
+adds `plans/superagent.md`): `cargo test --workspace` passes 724 tests (73 + 16 + 635 in the
+three crates that have tests), 0 failed; fmt, clippy, typecheck and `check:picker` pass.
+
+## Progress
+
+- **Step 1** (ba4b6c5): `model_access`, owner-only; `Settings::model_machine` is a `Result`.
+  `NotReady::NotShared` came in with it rather than in step 3, since `model_access` already
+  tells a machine that isn't the chat's from one that's gone. The models route takes the `Team`
+  extractor, so `?team=` is read already (the plan put it in step 4). 724 tests pass, unchanged.
+- **Step 2:** removal checks the owner *before* changing any chat (it used to clear first, then
+  delete `AND user_id`, so a non-owner's refused `DELETE` would have cleared everyone's chats
+  once the clearing covered them), then clears every chat's model machine
+  (`machines::clear_model_machine`); account deletion does the same for each of its machines.
+  The reproducers extend two existing tests (a hand-made other account's chat on the machine).
+  Mutants, each killed: clearing only the owner's chats (500), clearing before the owner check
+  ("a refused removal changes no chat"), account deletion clearing nothing (500).
+  - A flake seen once, unrelated: `a_request_logs_its_route_pattern_and_status_never_its_path`
+    captured no lines in a full run, passed alone and in the next full run. It logs through a
+    thread-local subscriber (`load::capture::logs`), which other test threads can race.
 
 ## What the code does today
 

@@ -2910,22 +2910,48 @@ mod tests {
             (&json!("Work laptop"), &json!("linux"), &json!(true))
         );
 
-        // Someone else's machine is a 404 on every route.
-        let theirs: i64 = db
-            .call(|conn| {
+        // Someone else's machine is a 404 on every route. They have a chat whose model runs on
+        // it, and one whose model runs on this one, as a teammate's can.
+        let (theirs, on_theirs, on_mine): (i64, i64, i64) = db
+            .call(move |conn| {
                 conn.execute(
                     "INSERT INTO users (id, email, name, password_hash) VALUES (99, 'b@x', 'B', 'x')",
                     [],
                 )?;
-                conn.query_row(
+                let home = crate::teams::ensure_personal(conn, UserId(99), false)?.id;
+                let theirs = conn.query_row(
                     "INSERT INTO machines (user_id, name, os, token_hash) VALUES (99, 'Theirs', 'linux', 'h')
                      RETURNING id",
                     [],
                     |r| r.get(0),
-                )
+                )?;
+                let chat = |machine: i64| {
+                    conn.query_row(
+                        "INSERT INTO chat_sessions
+                             (title, model, provider, model_machine_id, user_id, team_id)
+                         VALUES ('c', 'qwen3:8b', 'machine', ?1, 99, ?2) RETURNING id",
+                        [machine, home],
+                        |r| r.get(0),
+                    )
+                };
+                Ok((theirs, chat(theirs)?, chat(id)?))
             })
             .await
             .unwrap();
+        let model_machine = |chat: i64| {
+            let db = db.clone();
+            async move {
+                db.call(move |conn| {
+                    conn.query_row(
+                        "SELECT provider, model_machine_id FROM chat_sessions WHERE id = ?1",
+                        [chat],
+                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?)),
+                    )
+                })
+                .await
+                .unwrap()
+            }
+        };
         for (method, uri) in [
             (Method::GET, format!("/api/machines/{theirs}/folders")),
             (Method::PATCH, format!("/api/machines/{theirs}")),
@@ -2935,10 +2961,17 @@ mod tests {
             let (status, _) = as_owner(&app, &cookie, method.clone(), &uri, Some(body)).await;
             assert_eq!(status, StatusCode::NOT_FOUND, "{method} {uri}");
         }
+        assert_eq!(
+            model_machine(on_theirs).await,
+            ("machine".to_owned(), Some(theirs)),
+            "a refused removal changes no chat"
+        );
 
-        // Removed, its link is closed and its token stops working at once.
-        let (status, _) = as_owner(&app, &cookie, Method::DELETE, &uri, None).await;
-        assert_eq!(status, StatusCode::NO_CONTENT);
+        // Removed, its link is closed and its token stops working at once. Every chat whose model
+        // ran on it, whoever's, keeps its provider and needs another model.
+        let (status, body) = as_owner(&app, &cookie, Method::DELETE, &uri, None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        assert_eq!(model_machine(on_mine).await, ("machine".to_owned(), None));
         let closed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 match link.next().await {
@@ -4243,7 +4276,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
 
         // Bob's chats at home and in Acme, his machine and a saved key; and a chat of Ada's left
-        // in Bobco's team.
+        // in Bobco's team, whose model runs on Bob's machine.
         let bob_home = db
             .call(move |conn| crate::teams::personal(conn, bob_id))
             .await
@@ -4273,6 +4306,11 @@ mod tests {
                 conn.execute(
                     "INSERT INTO machines (user_id, name, os, token_hash) VALUES (?1, 'M', 'linux', 'h')",
                     [bob_id.0],
+                )?;
+                conn.execute(
+                    "UPDATE chat_sessions SET provider = 'machine', model_machine_id = ?2
+                     WHERE id = ?1",
+                    [adas, conn.last_insert_rowid()],
                 )?;
                 Ok((bobs, adas))
             })
@@ -4348,7 +4386,7 @@ mod tests {
         );
         assert_eq!(get_me(&app, &bob).await.0, StatusCode::UNAUTHORIZED);
         assert!(keys.get(team(bob_home), "OPENAI_API_KEY").is_none());
-        let (left, orgs, adas_team, ada_home) = db
+        let (left, orgs, adas_now, ada_home) = db
             .call(move |conn| {
                 let count = |sql: &str| conn.query_row(sql, [bob_id.0], |r| r.get::<_, i64>(0));
                 let left = [
@@ -4361,19 +4399,20 @@ mod tests {
                     .prepare("SELECT id FROM orgs WHERE personal_of IS NULL ORDER BY id")?
                     .query_map([], |r| r.get(0))?
                     .collect::<Result<_, _>>()?;
-                let adas_team: i64 = conn.query_row(
-                    "SELECT team_id FROM chat_sessions WHERE id = ?1",
+                let adas_now: (i64, String, Option<i64>) = conn.query_row(
+                    "SELECT team_id, provider, model_machine_id FROM chat_sessions WHERE id = ?1",
                     [adas_chat],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )?;
                 let ada_home = crate::teams::personal(conn, UserId(1))?.unwrap().id;
-                Ok((left, orgs, adas_team, ada_home))
+                Ok((left, orgs, adas_now, ada_home))
             })
             .await
             .unwrap();
         assert_eq!(left, [0, 0, 0, 0]);
         assert_eq!(orgs, [acme, shared], "Bobco ({bobco}) is gone");
-        assert_eq!(adas_team, ada_home);
+        // Her chat is at home, and needs another model.
+        assert_eq!(adas_now, (ada_home, "machine".to_owned(), None));
     }
 
     /// The export is the account, the orgs it is in with its role and its teams there, then its

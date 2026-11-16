@@ -27,6 +27,7 @@ use webauthn_rs::prelude::{PublicKeyCredential, RequestChallengeResponse};
 use crate::db::Db;
 use crate::http::ApiError;
 use crate::keys::Keys;
+use crate::machines;
 use crate::orgs;
 use crate::passkeys::{self, Passkeys};
 use crate::teams::{self, Team};
@@ -976,7 +977,8 @@ async fn delete_me(
 /// goes with them), then the orgs it alone is in, with their teams, saved keys and projects
 /// (another account's chat still in one of those teams moves to that account's personal team, as
 /// when an org is deleted), then the account, which takes its logins, machines, memberships,
-/// invites and reset links with it. Refused (409) while a chat of its runs a turn, and while it is
+/// invites and reset links with it. Other accounts' chats whose model ran on one of its machines
+/// keep provider `machine` with no model machine, as when a machine is removed. Refused (409) while a chat of its runs a turn, and while it is
 /// the only owner of an org that others are in, which are named.
 fn delete_account(conn: &Connection, user: UserId) -> Result<(), ApiError> {
     let running: bool = conn.query_row(
@@ -1030,6 +1032,13 @@ fn delete_account(conn: &Connection, user: UserId) -> Result<(), ApiError> {
             teams::move_chats_home(conn, team)?;
         }
         conn.execute("DELETE FROM orgs WHERE id = ?1", [org])?;
+    }
+    let owned: Vec<i64> = conn
+        .prepare("SELECT id FROM machines WHERE user_id = ?1")?
+        .query_map([user.0], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for machine in owned {
+        machines::clear_model_machine(conn, machine)?;
     }
     conn.execute("DELETE FROM users WHERE id = ?1", [user.0])?;
     Ok(())

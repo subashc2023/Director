@@ -662,6 +662,16 @@ pub fn model_access(
     })
 }
 
+/// Clears the model machine of every chat whose model runs on machine `id`, whoever's chat it
+/// is, so the machine can be deleted (`chat_sessions.model_machine_id` holds it). Those chats keep
+/// provider `machine`, so they make no call until another model is picked.
+pub fn clear_model_machine(conn: &Connection, id: i64) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE chat_sessions SET model_machine_id = NULL WHERE model_machine_id = ?1",
+        [id],
+    )
+}
+
 /// What a folder change or the folder menu says when `machine` gave no answer.
 pub fn unavailable(machine: &str, err: &RelayError) -> String {
     match err {
@@ -1086,7 +1096,7 @@ async fn rename(
 
 /// `DELETE /api/machines/:id`: removes one of the caller's machines. Its token stops working at
 /// once, its link closes, calls waiting on it fail, the caller's chats on it lose their folders,
-/// and those whose model ran on it lose their model machine.
+/// and every chat whose model ran on it, whoever's, loses its model machine.
 async fn remove(
     State(machines): State<Arc<Machines>>,
     Extension(user): Extension<UserId>,
@@ -1096,26 +1106,24 @@ async fn remove(
         .db
         .call(move |conn| {
             let tx = conn.transaction()?;
+            // Before any chat is changed: someone else's machine is left as it is.
+            if find(&tx, user, id)?.is_none() {
+                return Ok(false);
+            }
+            // Only its owner's chats can have folders on it (`find`).
             tx.execute(
                 "UPDATE chat_sessions SET machine_id = NULL, folders = '[]'
                  WHERE machine_id = ?1 AND user_id = ?2",
                 params![id, user.0],
             )?;
             // They keep provider `machine`, so they make no call until another model is picked.
-            tx.execute(
-                "UPDATE chat_sessions SET model_machine_id = NULL
-                 WHERE model_machine_id = ?1 AND user_id = ?2",
-                params![id, user.0],
-            )?;
-            let removed = tx.execute(
-                "DELETE FROM machines WHERE id = ?1 AND user_id = ?2",
-                params![id, user.0],
-            )?;
+            clear_model_machine(&tx, id)?;
+            tx.execute("DELETE FROM machines WHERE id = ?1", [id])?;
             tx.commit()?;
-            Ok(removed)
+            Ok(true)
         })
         .await?;
-    if removed == 0 {
+    if !removed {
         return Err(no_such_machine());
     }
     machines.relay.remove(id);
