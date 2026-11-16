@@ -211,6 +211,13 @@ Follows phase D (`plans/foreman.md`), which is built, pushed and deployed to TOW
          call.
        - A record only, like the box's other names, because the front Caddy doesn't listen on
          IPv6.
+
+       **Done 2026-11-15** with a token you made: Cloudflare's API, the token verified as
+       active, and no `director` record existed before. The record is
+       `A director.subash.us → 152.53.19.145`, DNS only, TTL auto (id `204fcfef…`), with a comment
+       saying what it's for. It matches the box's other six names, all DNS-only A records. It
+       resolves at `ajay.ns.cloudflare.com`, 1.1.1.1 and 8.8.8.8. The token file I used is
+       deleted.
     2. **Tailscale:** already on (`app`). Nothing to do.
     3. **Install, not yet public:** I copy the release
        (`director-0.1.0-893dcdbb66`, which has the bridge) and its sum to `/root/` over
