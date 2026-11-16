@@ -139,6 +139,16 @@ pub fn personal(conn: &Connection, user: UserId) -> rusqlite::Result<Option<Team
     .optional()
 }
 
+/// Whether team `team` is a personal org's, its owner's alone (`ensure_personal`).
+pub fn is_personal(conn: &Connection, team: i64) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM teams t JOIN orgs o ON o.id = t.org_id
+                        WHERE t.id = ?1 AND o.personal_of IS NOT NULL)",
+        [team],
+        |row| row.get(0),
+    )
+}
+
 /// Moves the chats in team `team` to their accounts' personal teams (`personal`). Run it before
 /// deleting the team, in the same transaction: a chat with an account needs a team.
 pub fn move_chats_home(conn: &Connection, team: i64) -> rusqlite::Result<usize> {

@@ -1411,14 +1411,35 @@ impl Chat {
                 {
                     return Ok(Err(format!("machine {machine_id} was removed")));
                 }
+                // The model machine the session will have, in the team it will be in: checked when
+                // either changes, so a chat can't move to a team its machine isn't shared with.
                 let next_team = team_id.unwrap_or(current.team_id);
-                if let Some(machine_id) = model_machine_id.flatten()
-                    && !matches!(
-                        machines::model_access(&tx, user, next_team, machine_id)?,
-                        ModelAccess::Usable(_)
-                    )
+                let next_machine = model_machine_id.unwrap_or(current.model_machine_id);
+                if on_machine
+                    && (model_machine_id.is_some() || team_id.is_some())
+                    && let Some(machine_id) = next_machine
                 {
-                    return Ok(Err(format!("machine {machine_id} was removed")));
+                    match machines::model_access(&tx, user, next_team, machine_id)? {
+                        ModelAccess::Usable(_) => {}
+                        ModelAccess::Gone => {
+                            return Ok(Err(format!("machine {machine_id} was removed")));
+                        }
+                        // Named in this update, so checked above; unshared since.
+                        ModelAccess::NotShared if model_machine_id.is_some() => {
+                            return Ok(Err(format!("no machine {machine_id}")));
+                        }
+                        ModelAccess::NotShared => {
+                            let name: String = tx.query_row(
+                                "SELECT name FROM machines WHERE id = ?1",
+                                [machine_id],
+                                |row| row.get(0),
+                            )?;
+                            return Ok(Err(format!(
+                                "{name}'s models aren't shared with that team; pick another \
+                                 model first"
+                            )));
+                        }
+                    }
                 }
                 if let Some(team) = team_id
                     && teams::usable(&tx, user, team)?.is_none()
@@ -10426,6 +10447,212 @@ mod tests {
             Err(SessionError::NotConfigured(NotReady::NoMachine)) => {}
             other => panic!("{other:?}"),
         }
+    }
+
+    /// A teammate's chat on a machine whose owner shares its models with their team: it runs
+    /// there free while shared. Unshared, it makes no call and keeps the machine, and goes on
+    /// once shared again. It can't move to a team the machine isn't shared with; deleting the
+    /// team sends it home, where it isn't shared either; removing the machine clears it.
+    #[tokio::test]
+    async fn a_teammates_chat_runs_on_a_machine_while_its_owner_shares_it_with_their_team() {
+        use director_machine::folders::Roots;
+        use director_machine::models::ModelServer;
+        use director_machine::protocol::{Offered, Shared};
+
+        use crate::chat_completions::fake::{Part, sse_bytes};
+
+        let h = harness(vec![]).await;
+        let reply = |text: &str| {
+            let finish = json!({ "model": "qwen3:8b",
+                                 "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }] });
+            Reply::stream(vec![Part::Bytes(sse_bytes(&[
+                delta(json!({ "content": text })),
+                finish,
+                json!("[DONE]"),
+            ]))])
+        };
+        let model = FakeEndpoint::start(vec![reply("Hello"), reply("Again")]).await;
+        let ann = h.user;
+        let (bob, engineering, gufo) =
+            h.db.call(move |conn| {
+                let bob = insert_user(conn, "bob@example.com");
+                let acme: i64 = conn.query_row(
+                    "INSERT INTO orgs (name) VALUES ('Acme') RETURNING id",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let engineering: i64 = conn.query_row(
+                    "INSERT INTO teams (org_id, name) VALUES (?1, 'Engineering') RETURNING id",
+                    [acme],
+                    |r| r.get(0),
+                )?;
+                conn.execute(
+                    "INSERT INTO org_members (org_id, user_id, role)
+                     VALUES (?1, ?2, 'owner'), (?1, ?3, 'member')",
+                    rusqlite::params![acme, ann.0, bob.0],
+                )?;
+                conn.execute(
+                    "INSERT INTO team_members (team_id, user_id) VALUES (?1, ?2), (?1, ?3)",
+                    rusqlite::params![engineering, ann.0, bob.0],
+                )?;
+                let gufo: i64 = conn.query_row(
+                    "INSERT INTO machines (user_id, name, os, token_hash)
+                     VALUES (?1, 'gufo', 'linux', 'gufo') RETURNING id",
+                    [ann.0],
+                    |r| r.get(0),
+                )?;
+                Ok((bob, engineering, gufo))
+            })
+            .await
+            .unwrap();
+        let machines = Arc::clone(&h.chat.env.machines);
+        let data = dunce::canonicalize(h.files.path().join("data")).unwrap();
+        let server = Arc::new(ModelServer::new(
+            model.base.as_str().trim_end_matches('/').to_owned(),
+        ));
+        let offered = Offered {
+            window: Some(32_768),
+        };
+        let serving = tokio::spawn({
+            let machines = Arc::clone(&machines);
+            let shared = Shared::new(data, Roots::Under(Vec::new()));
+            async move {
+                machines
+                    .serve_in_process(gufo, shared, Some((server, offered)))
+                    .await;
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !machines.is_online(gufo) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("gufo links");
+        // Ann's machine routes.
+        let as_ann = |method: Method, uri: String| {
+            let app = crate::machines::routes()
+                .layer(axum::Extension(ann))
+                .with_state(Arc::clone(&machines));
+            async move {
+                let request = Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(header::HOST, "127.0.0.1:7777")
+                    .body(Body::empty())
+                    .unwrap();
+                app.oneshot(request).await.unwrap().status()
+            }
+        };
+        let sharing = format!("/machines/{gufo}/model-teams/{engineering}");
+        let refused = |sent: Result<SendReply, SessionError>| match sent {
+            Err(SessionError::NotConfigured(why)) => why,
+            other => panic!("{other:?}"),
+        };
+        let replied = |entries: &[ChatEntry]| match entries.last() {
+            Some(ChatEntry::Assistant { text, cost, .. }) => {
+                (text.clone(), cost.map(UsdNanos::nanos))
+            }
+            _ => panic!("{:?}", kinds(entries)),
+        };
+        let new_chat = json!({ "text": "hi", "provider": "machine", "model": "qwen3:8b",
+                               "model_machine_id": gufo, "team_id": engineering,
+                               "hidden_toolsets": [], "tool_policies": {} });
+
+        // Not shared yet: Bob's chat can't name it.
+        let (status, body) = call(
+            &app_as(&h, bob),
+            Method::POST,
+            "/sessions",
+            Some(new_chat.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+        // Shared with Engineering, Bob's chat there runs on gufo, free.
+        assert_eq!(
+            as_ann(Method::PUT, sharing.clone()).await,
+            StatusCode::NO_CONTENT
+        );
+        let (status, body) =
+            call(&app_as(&h, bob), Method::POST, "/sessions", Some(new_chat)).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let bobs = body["session"]["id"].as_i64().unwrap();
+        h.ended(bobs).await;
+        assert_eq!(
+            replied(&h.transcript_of(bobs).await),
+            (Some("Hello".to_owned()), Some(0))
+        );
+        let served_by: Option<i64> =
+            h.db.call(move |conn| {
+                conn.query_row(
+                    "SELECT model_machine_id FROM chat_entries
+                     WHERE session_id = ?1 AND kind = 'assistant'",
+                    [bobs],
+                    |row| row.get(0),
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(served_by, Some(gufo));
+
+        // Unshared, it makes no call and keeps gufo; shared again, it goes on.
+        assert_eq!(
+            as_ann(Method::DELETE, sharing.clone()).await,
+            StatusCode::NO_CONTENT
+        );
+        let sent = h.chat.send(bob, bobs, "more".into(), None).await;
+        assert_eq!(refused(sent), NotReady::NotShared);
+        let uri = format!("/sessions/{bobs}");
+        let (_, body) = call(&app_as(&h, bob), Method::GET, &uri, None).await;
+        assert_eq!(body["session"]["model_machine_id"], json!(gufo));
+        assert_eq!(
+            as_ann(Method::PUT, sharing.clone()).await,
+            StatusCode::NO_CONTENT
+        );
+        h.chat
+            .send(bob, bobs, "more".into(), None)
+            .await
+            .expect("the turn starts");
+        h.ended(bobs).await;
+        assert_eq!(
+            replied(&h.transcript_of(bobs).await),
+            (Some("Again".to_owned()), Some(0))
+        );
+
+        // It can't move to Bob's personal team, which gufo isn't shared with.
+        let home = team_of(&h.db, bob).id;
+        let (status, body) = call(
+            &app_as(&h, bob),
+            Method::PATCH,
+            &uri,
+            Some(json!({ "team_id": home })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["error"],
+            "gufo's models aren't shared with that team; pick another model first"
+        );
+
+        // Engineering deleted, the chat is at home, where gufo isn't shared.
+        h.db.call(move |conn| {
+            teams::move_chats_home(conn, engineering)?;
+            conn.execute("DELETE FROM teams WHERE id = ?1", [engineering])
+        })
+        .await
+        .unwrap();
+        let sent = h.chat.send(bob, bobs, "still?".into(), None).await;
+        assert_eq!(refused(sent), NotReady::NotShared);
+
+        // Removed, gufo leaves Bob's chat too: it needs another model.
+        assert_eq!(
+            as_ann(Method::DELETE, format!("/machines/{gufo}")).await,
+            StatusCode::NO_CONTENT
+        );
+        let sent = h.chat.send(bob, bobs, "and now?".into(), None).await;
+        assert_eq!(refused(sent), NotReady::NoMachine);
+        serving.abort();
     }
 
     async fn running(h: &Harness) -> Option<String> {

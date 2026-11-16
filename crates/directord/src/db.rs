@@ -710,6 +710,16 @@ const MIGRATIONS: &[&str] = &[
         last_used_at TEXT
     );
     CREATE INDEX passkeys_user ON passkeys (user_id);",
+    // 34: the teams whose chats may use a machine's models, chosen by its owner
+    // (`plans/shared-machine-models.md`). A row counts only while that owner may use the team
+    // (`machines::model_access`). Only adds.
+    "CREATE TABLE machine_model_teams (
+        machine_id INTEGER NOT NULL REFERENCES machines(id) ON DELETE CASCADE,
+        team_id    INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        PRIMARY KEY (machine_id, team_id)
+    ) STRICT;
+    CREATE INDEX machine_model_teams_by_team ON machine_model_teams (team_id);",
 ];
 
 /// The schema version this build writes: the number of migrations.
@@ -2020,6 +2030,34 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(left, [None]);
+    }
+
+    #[test]
+    fn migration_34_keeps_one_share_per_machine_and_team_and_drops_it_with_either() {
+        let db = Db::open_in_memory().unwrap();
+        let conn = db.conn.lock().unwrap();
+        conn.execute_batch(
+            "INSERT INTO users (id, email, name, password_hash) VALUES (1, 'a@x', 'A', 'x');
+             INSERT INTO orgs (id, name) VALUES (1, 'Acme');
+             INSERT INTO teams (id, org_id, name) VALUES (1, 1, 'Engineering'), (2, 1, 'Sales');
+             INSERT INTO machines (id, user_id, name, os, token_hash) VALUES
+                 (1, 1, 'gufo', 'linux', 'h1'), (2, 1, 'box', 'linux', 'h2');
+             INSERT INTO machine_model_teams (machine_id, team_id) VALUES (1, 1), (1, 2), (2, 1);",
+        )
+        .unwrap();
+        let again = "INSERT INTO machine_model_teams (machine_id, team_id) VALUES (1, 1)";
+        assert!(conn.execute(again, []).is_err());
+        conn.execute("DELETE FROM machines WHERE id = 2", [])
+            .unwrap();
+        conn.execute("DELETE FROM teams WHERE id = 2", []).unwrap();
+        drop(conn);
+        assert_eq!(
+            query::<String>(
+                &db,
+                "SELECT machine_id || '|' || team_id FROM machine_model_teams"
+            ),
+            ["1|1"]
+        );
     }
 
     /// A database as version 19 left it, with `inserts` run against it.

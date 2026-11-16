@@ -35,6 +35,17 @@ three crates that have tests), 0 failed; fmt, clippy, typecheck and `check:picke
   - A flake seen once, unrelated: `a_request_logs_its_route_pattern_and_status_never_its_path`
     captured no lines in a full run, passed alone and in the next full run. It logs through a
     thread-local subscriber (`load::capture::logs`), which other test threads can race.
+- **Step 3:** migration 34; `PUT`/`DELETE /api/machines/:id/model-teams/:team`;
+  `Machine::model_teams`; `model_access` reads shares and also requires that the *caller* may use
+  the team, not only the owner; the team-move check in `update` ("gufo's models aren't shared
+  with that team; pick another model first"); `teams::is_personal`. Tests: `model_access` cases,
+  migration 34, the share routes, and a teammate's chat end to end (runs at $0 on the owner's
+  machine; unshared → `NotShared`, keeps the machine; shared again → runs; team move refused;
+  team deleted → `NotShared` at home; machine removed → `NoMachine`). Nine mutants, all killed.
+  728 tests pass; the log flake failed once more in the first full run and passed in the next.
+  It predates this plan (`plans/machine-trust.md`, `plans/superagent.md` list it).
+  - Agents moved along with their foreman (`sessions::move_agents`) aren't checked at the move;
+    their next call is `NotShared` if their machine isn't shared with the new team.
 
 ## What the code does today
 

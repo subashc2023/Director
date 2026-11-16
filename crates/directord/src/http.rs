@@ -3115,6 +3115,102 @@ mod tests {
         }
     }
 
+    /// A machine's owner shares its models with a team of an org; its owner or the team's
+    /// managers stop sharing, and nobody else does either.
+    #[tokio::test]
+    async fn a_machines_owner_shares_its_models_and_the_owner_or_the_teams_managers_stop() {
+        let state = test_state();
+        let db = state.db.clone();
+        let app = router(state, None).unwrap();
+        let ada = sign_up_as(&app, EMAIL).await;
+        let (_, [everyone, backend], token) = acme_with_invite(&app, &ada, "member").await;
+        let (_, user, bob) = sign_up_invited(&app, "bob@example.com", &token).await;
+        let bob_id = user["id"].as_i64().unwrap();
+        let (_, orgs) = as_account(&app, &ada, Method::GET, "/api/orgs", None).await;
+        let ada_home = team_id(&orgs[0], "Personal");
+        let (gufo, bobs) = db
+            .call(move |conn| {
+                let add = |user: i64, name: &str| {
+                    conn.query_row(
+                        "INSERT INTO machines (user_id, name, os, token_hash)
+                         VALUES (?1, ?2, 'linux', ?2) RETURNING id",
+                        rusqlite::params![user, name],
+                        |r| r.get::<_, i64>(0),
+                    )
+                };
+                Ok((add(1, "gufo")?, add(bob_id, "box")?))
+            })
+            .await
+            .unwrap();
+        let share = |cookie: &str, method: Method, machine: i64, team: i64| {
+            let (app, cookie) = (app.clone(), cookie.to_owned());
+            let uri = format!("/api/machines/{machine}/model-teams/{team}");
+            async move { as_account(&app, &cookie, method, &uri, None).await.0 }
+        };
+        let model_teams = |cookie: &str| {
+            let (app, cookie) = (app.clone(), cookie.to_owned());
+            async move {
+                let (_, list) = as_account(&app, &cookie, Method::GET, "/api/machines", None).await;
+                list["machines"][0]["model_teams"].clone()
+            }
+        };
+
+        // Only its owner shares it, with a team of an org they may use.
+        assert_eq!(
+            share(&bob, Method::PUT, gufo, everyone).await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            share(&ada, Method::PUT, gufo, 9_999).await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            share(&ada, Method::PUT, gufo, ada_home).await,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            share(&bob, Method::PUT, bobs, ada_home).await,
+            StatusCode::NOT_FOUND
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                share(&ada, Method::PUT, gufo, everyone).await,
+                StatusCode::NO_CONTENT
+            );
+        }
+        assert_eq!(model_teams(&ada).await, json!([everyone]));
+
+        // A member of the team who doesn't manage it can't stop it; a stranger to both sees
+        // neither.
+        assert_eq!(
+            share(&bob, Method::DELETE, gufo, everyone).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            share(&bob, Method::DELETE, gufo, ada_home).await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(model_teams(&ada).await, json!([everyone]));
+        // The team's manager stops a member's share, and the owner their own.
+        assert_eq!(
+            share(&bob, Method::PUT, bobs, backend).await,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(model_teams(&bob).await, json!([backend]));
+        assert_eq!(
+            share(&ada, Method::DELETE, bobs, backend).await,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(model_teams(&bob).await, json!([]));
+        for _ in 0..2 {
+            assert_eq!(
+                share(&ada, Method::DELETE, gufo, everyone).await,
+                StatusCode::NO_CONTENT
+            );
+        }
+        assert_eq!(model_teams(&ada).await, json!([]));
+    }
+
     /// Two accounts that share no org: the operator signed up, and another with a team of its
     /// own (made here directly; an invite would put it in one of the operator's orgs). Whatever the other account asks, it sees nothing of the
     /// operator's chats, keys or machines, can change none of them, and spends none of

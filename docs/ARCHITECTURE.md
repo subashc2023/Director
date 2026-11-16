@@ -34,6 +34,17 @@ features:
     personal teams.
   - Each model call records the team that paid (`chat_entries.team_id`); a team's spend sums
     them, for its managers.
+  - **Shared machine models** (`plans/shared-machine-models.md`, migration 34). A machine's owner
+    can share its models with a team of an org they may use (`PUT` and `DELETE
+    /api/machines/:id/model-teams/:team`). That team's chats may then run their models on it,
+    over its link and free; its folders, shell and lock stay the owner's.
+    - `machines::model_access` alone decides who may run a model on a machine, and every model
+      call asks it again (`sessions::settings`). So stopping a share, moving a chat to another
+      team, the owner leaving the team, and deleting the team all apply from the chat's next
+      call; the chat keeps naming the machine, and goes on if the share counts again.
+    - The owner and the team's managers stop a share.
+    - Removing a machine, or deleting its owner's account, clears the model machine of every
+      chat on it, a teammate's too.
   - The first account's org is marked as the operator's. Its team uses the deployment's own keys
     (the environment), and only that account may use "This computer", the daemon's own disk. A
     server with a public URL offers that disk to nobody: `Machines` refuses everything asked of it
