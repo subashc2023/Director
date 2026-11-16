@@ -27,13 +27,7 @@ export function MachineSettings() {
   return (
     <>
       <section>
-        <h3>Your machines</h3>
-        <p className="muted small">
-          Chats work in folders on{" "}
-          {machines.status === "ready" && !machines.data.this_computer ? "a computer" : "this computer, or on another one"}{" "}
-          running <code>director-machine</code>. That program connects out to this server, and serves only the folders
-          shared on it.
-        </p>
+        <h3>Machines</h3>
         {machines.status === "loading" && <p className="muted">Loading…</p>}
         {machines.status === "error" && (
           <div>
@@ -46,7 +40,7 @@ export function MachineSettings() {
           </div>
         )}
         {machines.status === "ready" && machines.data.machines.length === 0 && (
-          <p className="muted">None yet. Add one below.</p>
+          <p className="muted">No machines yet.</p>
         )}
         {machines.status === "ready" && machines.data.machines.length > 0 && (
           <div className="table-scroll">
@@ -101,7 +95,7 @@ function MachineRow({ machine, onChange }: { machine: Machine; onChange: () => v
   }
 
   async function remove() {
-    const warning = `Remove ${machine.name}? Its token stops working now, chats on it lose their folders, and chats using its models need another.`;
+    const warning = `Remove ${machine.name}? It disconnects now, and its chats lose its folders and models.`;
     if (!window.confirm(warning)) return;
     setPending(true);
     setError(null);
@@ -195,11 +189,8 @@ function JoinCommand() {
   return (
     <div className="stack">
       <p className="muted small">
-        Build <code>director-machine</code> on the other computer (see the README), then run the command below there.
-        It asks which folders or drives to share; change that later with <code>director-machine share</code> and{" "}
-        <code>unshare</code> there.
-        To offer a model server it reaches to your chats, run <code>director-machine models &lt;url&gt;</code>. Start
-        it with <code>director-machine run</code>.
+        Install <code>director-machine</code> on the computer (see the README), run the join command there, then{" "}
+        <code>director-machine run</code>. Run it alone to list its other commands.
       </p>
       {command !== null && code !== null && (
         <>
@@ -218,13 +209,13 @@ function JoinCommand() {
             </button>
             {copied === "copied" && <span role="status">Copied.</span>}
             {copied === "failed" && <span role="status">Couldn't copy; select it instead.</span>}
-            <span className="muted small">Works once, until {formatDateTime(code.expires_at)}.</span>
+            <span className="muted small">Single use · expires {formatDateTime(code.expires_at)}</span>
           </div>
         </>
       )}
       <div className="row">
         <button type="button" onClick={() => void make()} disabled={pending}>
-          {code === null ? "Make a join code" : "Make another"}
+          {code === null ? "Get join command" : "Get another"}
         </button>
       </div>
       {error && (

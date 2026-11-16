@@ -153,13 +153,13 @@ const REGISTRY: &[ProviderDef] = &[
             KeyDef {
                 name: openrouter::INFERENCE_KEY_VAR,
                 label: "API key",
-                used_for: "Model calls, and this key's own spend and limits.",
+                used_for: "For model calls.",
                 header: None,
             },
             KeyDef {
                 name: openrouter::MANAGEMENT_KEY_VAR,
                 label: "Management key",
-                used_for: "Balance, activity and provider keys on the OpenRouter page. Read-only.",
+                used_for: "Optional. Shows balance and activity.",
                 header: None,
             },
         ],
@@ -175,14 +175,13 @@ const REGISTRY: &[ProviderDef] = &[
             KeyDef {
                 name: anthropic::KEY_VAR,
                 label: "API key",
-                used_for: "Model calls to Claude.",
+                used_for: "For model calls.",
                 header: None,
             },
             KeyDef {
                 name: anthropic::WORKSPACE_VAR,
                 label: "Workspace ID",
-                used_for: "The workspace calls run in. Needed with a key that isn't scoped to one \
-                           workspace; starts with wrkspc_.",
+                used_for: "Only for a key not scoped to one workspace. Starts with wrkspc_.",
                 header: Some(anthropic::WORKSPACE_HEADER),
             },
         ],
@@ -200,7 +199,7 @@ const REGISTRY: &[ProviderDef] = &[
         keys: &[KeyDef {
             name: OPENAI_KEY_VAR,
             label: "API key",
-            used_for: "Model calls to OpenAI's models.",
+            used_for: "For model calls.",
             header: None,
         }],
         inference_key: Some(OPENAI_KEY_VAR),

@@ -42,10 +42,7 @@ export function OrgSettings({ user }: { user: User }) {
   const shared = orgs.data.filter((org) => !org.personal);
   return (
     <>
-      <p className="muted small">
-        An organization has members and teams. Each team has its own provider keys, which its members' chats use without
-        seeing them. A chat stays private to whoever started it; its team only pays for it.
-      </p>
+      <p className="muted small">Teams share provider keys without revealing them. Chats stay private.</p>
       {shared.map((org) => (
         <OrgSection key={org.id} org={org} me={user.id} onChange={reloadOrgs} />
       ))}
@@ -146,14 +143,14 @@ function OrgSection({ org, me, onChange }: { org: Org; me: number; onChange: () 
   const base = `/orgs/${org.id}`;
 
   function leave() {
-    if (!window.confirm(`Leave ${org.name}? Your chats in its teams stop until you move them to another team.`)) return;
+    if (!window.confirm(`Leave ${org.name}? Your chats in its teams won't run until you move them.`)) return;
     void action.run(() => api<void>(`${base}/members/${me}`, { method: "DELETE" }));
   }
 
   function remove() {
     const warning =
-      `Delete ${org.name}? Its teams' saved keys are deleted, its invites stop working, and chats ` +
-      "in its teams move to their owners' personal teams. This can't be undone.";
+      `Delete ${org.name}? Its keys and invites are deleted, and its chats move to their owners' ` +
+      "personal teams. This can't be undone.";
     if (!window.confirm(warning)) return;
     void action.run(() => api<void>(base, { method: "DELETE" }));
   }
@@ -202,10 +199,6 @@ function OrgSection({ org, me, onChange }: { org: Org; me: number; onChange: () 
         </table>
       </div>
       <h4>Teams</h4>
-      <p className="muted small">
-        A chat runs in one team, whose keys pay for it. Owners and admins may use every team; members, the teams they are
-        in.
-      </p>
       {org.teams.map((team) => (
         <TeamRow key={team.id} org={org} team={team} me={me} onChange={onChange} />
       ))}
@@ -262,7 +255,7 @@ function MemberRow({
   }
 
   function remove() {
-    if (!window.confirm(`Remove ${member.name} from ${org.name}? Their chats in its teams stop until they move them.`)) {
+    if (!window.confirm(`Remove ${member.name} from ${org.name}? Their chats in its teams won't run until moved.`)) {
       return;
     }
     void action.run(() => api<void>(path, { method: "DELETE" }));
@@ -314,9 +307,7 @@ function TeamRow({ org, team, me, onChange }: { org: Org; team: OrgTeam; me: num
   const inIt = team.members.includes(me);
 
   function remove() {
-    const warning =
-      `Delete the team ${team.name}? Its saved keys are deleted, and chats in it move to their ` +
-      "owners' personal teams.";
+    const warning = `Delete ${team.name}? Its keys are deleted, and its chats move to their owners' personal teams.`;
     if (!window.confirm(warning)) return;
     void action.run(() => api<void>(path, { method: "DELETE" }));
   }
@@ -342,7 +333,7 @@ function TeamRow({ org, team, me, onChange }: { org: Org; team: OrgTeam; me: num
         )}
       </div>
       <ul className="team-members">
-        {team.members.length === 0 && <li className="muted small">Nobody is in it.</li>}
+        {team.members.length === 0 && <li className="muted small">No members</li>}
         {team.members.map((id) => (
           <li key={id}>
             {nameOf(id)}
@@ -350,8 +341,8 @@ function TeamRow({ org, team, me, onChange }: { org: Org; team: OrgTeam; me: num
               <button
                 type="button"
                 className="icon-btn"
-                aria-label={`Take ${nameOf(id)} out of ${team.name}`}
-                title="Take out of the team"
+                aria-label={`Remove ${nameOf(id)} from ${team.name}`}
+                title="Remove from team"
                 disabled={action.pending}
                 onClick={() => void action.run(() => api<void>(`${path}/members/${id}`, { method: "DELETE" }))}
               >
@@ -426,14 +417,14 @@ function Invites({ org }: { org: Org }) {
       <h4>Invites</h4>
       <form className="stack invite-form" onSubmit={make}>
         <label>
-          Joins as{" "}
+          Role{" "}
           <select name="role" defaultValue="member">
             <option value="member">Member</option>
             <option value="admin">Admin</option>
           </select>
         </label>
         <fieldset className="team-picks">
-          <legend>In the teams</legend>
+          <legend>Teams</legend>
           {org.teams.map((team) => (
             <label key={team.id}>
               <input type="checkbox" name="team" value={team.id} defaultChecked={team.name === "Everyone"} /> {team.name}
@@ -442,7 +433,7 @@ function Invites({ org }: { org: Org }) {
         </fieldset>
         <div className="row">
           <button type="submit" disabled={action.pending}>
-            Make an invite link
+            Create invite link
           </button>
         </div>
       </form>
@@ -465,8 +456,8 @@ function Invites({ org }: { org: Org }) {
             {copied === "failed" && <span role="status">Couldn't copy; select it instead.</span>}
           </div>
           <p className="muted small">
-            Works once, until {formatDateTime(created.invite.expires_at)}. Whoever opens it can join, so send it only to
-            the person you mean. It isn't shown again.
+            Anyone with this link can join. Single use · expires {formatDateTime(created.invite.expires_at)} · shown
+            once.
           </p>
         </div>
       )}
@@ -481,7 +472,7 @@ function Invites({ org }: { org: Org }) {
           <table>
             <thead>
               <tr>
-                <th>Unused invite</th>
+                <th>Pending invite</th>
                 <th>Expires</th>
                 <th>
                   <span className="visually-hidden">Revoke</span>
@@ -495,7 +486,7 @@ function Invites({ org }: { org: Org }) {
                     {ROLE_LABEL[invite.role]}
                     {invite.team_ids.length > 0 && ` in ${invite.team_ids.map(teamName).join(", ")}`}
                     <div className="muted small">
-                      By {invite.invited_by}, {formatDateTime(invite.created_at)}
+                      By {invite.invited_by} · {formatDateTime(invite.created_at)}
                     </div>
                   </td>
                   <td>{formatDateTime(invite.expires_at)}</td>

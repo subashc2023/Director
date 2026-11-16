@@ -222,7 +222,7 @@ function ProviderSettings() {
     <>
       {managed.length > 1 && (
         <label className="team-select">
-          Keys of
+          Team
           <select value={team} onChange={(event) => setPicked(Number(event.target.value))}>
             {managed.map((choice) => (
               <option key={choice.id} value={choice.id}>
@@ -243,7 +243,9 @@ function ProviderSettings() {
             </p>
           )}
           {provider.keys.length === 0 && (
-            <p className="muted small">No key needed. Calls go to {provider.base_url}.</p>
+            <p className="muted small">
+              No key needed · <code>{provider.base_url}</code>
+            </p>
           )}
           {provider.keys.map((key) => (
             <KeyForm key={key.name} team={team} provider={provider.label} info={key} onChange={changed} />
@@ -255,16 +257,16 @@ function ProviderSettings() {
 }
 
 function keyStatus(info: KeyInfo): string {
-  const ending = info.last4 === null ? "" : `, ending ${info.last4}`;
+  const ending = info.last4 === null ? "" : ` · ••••${info.last4}`;
   switch (info.source) {
     case "saved":
-      return `Saved here${ending}${info.in_environment ? `. Overrides ${info.name}.` : "."}`;
+      return `Saved${ending}${info.in_environment ? ` · overrides ${info.name}` : ""}`;
     case "environment":
-      return `From ${info.name}${ending}.`;
+      return `From ${info.name}${ending}`;
     case "missing":
-      return "Not set.";
+      return "Not set";
     case "unreadable":
-      return "Saved here, but it can't be decrypted: the data folder's secret.key changed. Save it again or remove it.";
+      return "Can't be decrypted: the server's secret.key changed. Save it again or remove it.";
   }
 }
 
@@ -289,8 +291,8 @@ function KeyForm({
   const [removing, setRemoving] = useState(false);
   const [removeError, setRemoveError] = useState<string | null>(null);
   async function remove() {
-    const after = info.in_environment ? `Calls will use ${info.name} again.` : "Nothing will be set.";
-    if (!window.confirm(`Remove the saved ${provider} ${info.label.toLowerCase()}? ${after}`)) return;
+    const after = info.in_environment ? ` ${info.name} will be used again.` : "";
+    if (!window.confirm(`Remove the ${provider} ${info.label}?${after}`)) return;
     setRemoving(true);
     setRemoveError(null);
     try {
@@ -315,7 +317,7 @@ function KeyForm({
           name="key"
           type="password"
           aria-label={`${provider} ${info.label}`}
-          placeholder={`Paste ${saved || info.source === "environment" ? "a new" : "the"} ${info.label}`}
+          placeholder={info.label}
           autoComplete="off"
           spellCheck={false}
           required
@@ -523,18 +525,18 @@ function Passkeys({ domain }: { domain: string | null }) {
     return null;
   });
   if (domain === null) {
-    return <p className="muted small">This server can't offer passkeys: its address needs a domain name.</p>;
+    return <p className="muted small">Unavailable: the server's address needs a domain name.</p>;
   }
   if (window.location.hostname !== domain) {
     return (
       <p className="muted small">
-        Passkeys work only at <code>{domain}</code>. Open this page there to add one.
+        Open this page at <code>{domain}</code> to manage passkeys.
       </p>
     );
   }
   return (
     <div className="stack">
-      <p className="muted small">With a passkey, signing in takes your password and then the passkey.</p>
+      <p className="muted small">A second sign-in step after your password.</p>
       {passkeys.status === "loading" && <p className="muted">Loading…</p>}
       {passkeys.status === "error" && (
         <div>
@@ -567,7 +569,7 @@ function Passkeys({ domain }: { domain: string | null }) {
         </div>
       )}
       {passkeys.status === "ready" && passkeys.data.length === 1 && (
-        <p className="muted small">Add a second one, on another device, in case you lose this one.</p>
+        <p className="muted small">Add a backup on another device.</p>
       )}
       <form className="stack" onSubmit={(event) => void onSubmit(event)}>
         <label>
@@ -582,7 +584,7 @@ function Passkeys({ domain }: { domain: string | null }) {
           <button type="submit" disabled={pending}>
             Add passkey
           </button>
-          {added === "first" && <span role="status">Added. Your other devices are signed out.</span>}
+          {added === "first" && <span role="status">Added. Other devices were signed out.</span>}
           {added === "more" && <span role="status">Added.</span>}
         </div>
         {error && (
@@ -625,7 +627,7 @@ function PasskeyRow({ passkey, onRemoved }: { passkey: PasskeyInfo; onRemoved: (
               Remove
             </button>
             <p className="muted small">
-              Locked machines accept it until <code>director-machine lock on</code> runs there.
+              Locked machines accept it until you rerun <code>director-machine lock on</code> on them.
             </p>
           </form>
         ) : (
