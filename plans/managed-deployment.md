@@ -222,6 +222,24 @@ Follows phase D (`plans/foreman.md`), which is built, pushed and deployed to TOW
 
        We read `journalctl -u directord` and `systemctl status`. The front Caddy doesn't know the
        name yet, so nothing is public.
+
+       **Done 2026-11-15, with your go-ahead.** I ran the commands over Tailscale after the copy
+       (sum `OK` on the box).
+       - `install.sh` installed `sqlite3`. As a side effect, apt also upgraded the host's `curl`,
+         `libcurl4t64`, `libcurl3t64-gnutls` and `libsqlite3-0` to Debian 13's current point
+         releases.
+       - `ufw --dry-run` showed one new rule and nothing else changed; it's rule 7.
+       - `upgrade.sh` answered on loopback.
+       - Checked:
+         - `directord` is active with 0 restarts, about 3.5 MB of memory;
+         - the socket listens on 172.19.0.1:7777, and its service started at the first connection,
+           under the unit's full sandbox;
+         - from inside `starterdough-caddy-1`, Host `director.subash.us` gets 200 and the bridge's
+           own address gets 403;
+         - 0 accounts; no Caddy on the host.
+       - Until then, the bridge is reachable from every container on `starterdough-proxy`, not only
+         the front's. Item 4's restore replaces the whole database, though, so nothing made before
+         it survives.
     4. **Moving TOWER's data** (question 2), before going public: a fresh server makes whoever
        signs up first its owner, so it must not face the internet empty.
        - stop TOWER's 7777;
