@@ -33,9 +33,9 @@ const MAX_FRONTMATTER_BYTES: usize = 64 * 1024;
 const TYPE_DIRS: [[&str; 2]; 2] = [[".agents", "agents"], [".claude", "agents"]];
 /// Longest agent type file sent, in bytes: past it, one is left out (a body over 32,000
 /// characters is refused anyway).
-const MAX_TYPE_BYTES: usize = 128 * 1024;
+pub const MAX_TYPE_BYTES: usize = 128 * 1024;
 /// Most agent type files sent for a chat.
-const MAX_TYPES: usize = 50;
+pub const MAX_TYPES: usize = 50;
 /// The byte order mark some editors put at the start of a UTF-8 file.
 const BOM: u32 = 0xFEFF;
 

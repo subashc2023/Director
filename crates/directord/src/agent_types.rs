@@ -19,9 +19,9 @@ use crate::tools::{self, ModelChoice, Policy, ToolSettings};
 /// A built-in type's source.
 pub const BUILT_IN: &str = "built in";
 /// Longest type name, in characters.
-const MAX_NAME_CHARS: usize = 64;
+pub const MAX_NAME_CHARS: usize = 64;
 /// Longest body, in characters, as long as an instruction file.
-const MAX_PROMPT_CHARS: usize = 32_000;
+pub const MAX_PROMPT_CHARS: usize = 32_000;
 
 const BUILT_INS: [&str; 6] = [
     include_str!("agent_types/worker.md"),
