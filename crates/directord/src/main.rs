@@ -39,6 +39,7 @@ mod visibility;
 use std::collections::HashMap;
 use std::env::{self, VarError};
 use std::error::Error;
+use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -88,7 +89,11 @@ async fn run() -> Result<(), BoxError> {
     // First, so that every setting below can come from `.env`.
     load_dotenv(Path::new(DOTENV_PATH))?;
     let filter = EnvFilter::try_new(env_or("RUST_LOG", "info")?)?;
-    tracing_subscriber::fmt().with_env_filter(filter).init();
+    // Colors on a terminal only: journald and log files get plain text, which grep can match.
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_ansi(std::io::stdout().is_terminal())
+        .init();
 
     let addr: SocketAddr = env_or("DIRECTOR_ADDR", DEFAULT_ADDR)?
         .parse()
