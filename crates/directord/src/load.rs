@@ -87,15 +87,25 @@ fn at_most(ms: Option<f64>) -> String {
 /// Test support: the log lines `f` writes, without colors, as `fmt` writes them.
 #[cfg(test)]
 pub mod capture {
+    use std::cell::RefCell;
     use std::io::Write;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Once;
 
-    #[derive(Clone, Default)]
-    struct Lines(Arc<Mutex<Vec<u8>>>);
+    thread_local! {
+        /// What is logged on this thread while `logs` runs on it.
+        static LINES: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
+    }
 
-    impl Write for Lines {
+    /// Writes to this thread's `LINES` while `logs` runs on it, and nowhere otherwise.
+    struct ThisThread;
+
+    impl Write for ThisThread {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
+            LINES.with_borrow_mut(|lines| {
+                if let Some(lines) = lines {
+                    lines.extend_from_slice(bytes);
+                }
+            });
             Ok(bytes.len())
         }
 
@@ -104,21 +114,31 @@ pub mod capture {
         }
     }
 
-    /// Runs `f` with a subscriber on this thread that keeps what is logged at `info` and above,
-    /// and returns it. A current-thread runtime's tasks log here too.
+    /// Runs `f` and returns what is logged at `info` and above on this thread meanwhile. A
+    /// current-thread runtime's tasks log here too.
+    ///
+    /// The subscriber is the test binary's global one, set once, not one per call on this thread
+    /// (`set_default`). With a single dispatcher alive, tracing works out a line's interest from
+    /// the dispatcher of the thread that first logs it, and caches it for every thread: a line
+    /// another test logged first, with no subscriber, would never be logged here.
     pub async fn logs<F: Future>(f: F) -> (F::Output, String) {
-        let lines = Lines::default();
-        let writer = lines.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::INFO)
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish();
-        let guard = tracing::subscriber::set_default(subscriber);
+        static INSTALL: Once = Once::new();
+        INSTALL.call_once(|| {
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::INFO)
+                .with_ansi(false)
+                .with_writer(|| ThisThread)
+                .finish();
+            tracing::subscriber::set_global_default(subscriber)
+                .expect("no test sets another global subscriber");
+            // A line first logged by another thread while the subscriber was being set may have
+            // cached no interest.
+            tracing::callsite::rebuild_interest_cache();
+        });
+        LINES.set(Some(Vec::new()));
         let output = f.await;
-        drop(guard);
-        let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
-        (output, text)
+        let lines = LINES.take().expect("set before `f` ran");
+        (output, String::from_utf8(lines).unwrap())
     }
 }
 
@@ -190,6 +210,20 @@ mod tests {
             second.contains("db_calls=0 db_wait_p50_ms=- db_wait_p99_ms=-"),
             "{second}"
         );
+    }
+
+    /// A line first logged on another thread, one with no subscriber, is still captured here.
+    #[tokio::test]
+    async fn a_line_first_logged_on_another_thread_is_still_captured() {
+        fn line() {
+            tracing::info!("from either thread");
+        }
+        let ((), logs) = capture::logs(async {
+            std::thread::spawn(line).join().unwrap();
+            line();
+        })
+        .await;
+        assert_eq!(logs.matches("from either thread").count(), 1, "{logs}");
     }
 
     #[test]
