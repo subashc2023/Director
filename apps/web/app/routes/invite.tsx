@@ -7,9 +7,12 @@ import type { InvitePreview } from "../bindings/InvitePreview";
 import type { InviteToken } from "../bindings/InviteToken";
 import type { Org } from "../bindings/Org";
 import type { SignIn } from "../bindings/SignIn";
+import type { SignInAnswer } from "../bindings/SignInAnswer";
+import type { SignInPasskey } from "../bindings/SignInPasskey";
 import type { SignUp } from "../bindings/SignUp";
 import type { User } from "../bindings/User";
 import { errorText } from "../load";
+import { getPasskey } from "../passkey";
 import { formatDateTime } from "../usage";
 import type { Route } from "./+types/invite";
 
@@ -38,6 +41,8 @@ export async function clientLoader() {
 
 const ROLE_WORD = { owner: "an owner", admin: "an admin", member: "a member" } as const;
 
+type PasskeyAttempt = Omit<Extract<SignInAnswer, { step: "passkey" }>, "step">;
+
 function text(form: FormData, name: string): string {
   const value = form.get(name);
   return typeof value === "string" ? value : "";
@@ -51,6 +56,8 @@ export default function InvitePage({ loaderData }: Route.ComponentProps) {
   const [error, setError] = useState<string | null>(null);
   /** Signed in on this page, so the account exists even if joining then failed. */
   const [signedIn, setSignedIn] = useState(false);
+  /** The password was right, and the account's passkey is next (as on the sign-in page). */
+  const [passkey, setPasskey] = useState<PasskeyAttempt | null>(null);
 
   async function attempt(run: () => Promise<void>) {
     setPending(true);
@@ -75,7 +82,28 @@ export default function InvitePage({ loaderData }: Route.ComponentProps) {
     const form = new FormData(event.currentTarget);
     void attempt(async () => {
       const input: SignIn = { email: text(form, "email"), password: text(form, "password") };
-      await api<User>("/auth/signin", json("POST", input));
+      const answer = await api<SignInAnswer>("/auth/signin", json("POST", input));
+      if (answer.step === "passkey") {
+        setPasskey({ attempt: answer.attempt, options: answer.options });
+        return;
+      }
+      setSignedIn(true);
+      await join();
+    });
+  }
+
+  /** A button, since Safari asks the authenticator only after a tap. */
+  function signInWithPasskey(step: PasskeyAttempt) {
+    void attempt(async () => {
+      try {
+        const credential = await getPasskey(step.options);
+        const input: SignInPasskey = { attempt: step.attempt, credential };
+        await api<User>("/auth/signin/passkey", json("POST", input));
+      } catch (cause) {
+        // An attempt works once, so the next try starts from the password.
+        setPasskey(null);
+        throw cause;
+      }
       setSignedIn(true);
       await join();
     });
@@ -133,7 +161,21 @@ export default function InvitePage({ loaderData }: Route.ComponentProps) {
             </button>
           </>
         )}
-        {preview !== null && user === null && !signedIn && (
+        {preview !== null && user === null && !signedIn && passkey !== null && (
+          <>
+            <p className="muted">Your password is right. Now your passkey.</p>
+            <button
+              type="button"
+              className="primary"
+              disabled={pending}
+              autoFocus
+              onClick={() => signInWithPasskey(passkey)}
+            >
+              {pending ? "Waiting for your passkey…" : "Continue with passkey"}
+            </button>
+          </>
+        )}
+        {preview !== null && user === null && !signedIn && passkey === null && (
           <>
             <form className="stack" onSubmit={signUp}>
               <h2>New to Director</h2>
