@@ -59,6 +59,53 @@ Follows phase D (`plans/foreman.md`), which is built, pushed and deployed to TOW
       percentile's rank one too far; a call's wait not counted; taking the waits not starting
       them again; a request not counted; an open stream not counted; a turn waiting for a slot
       not counted.
+  - **Found later by the kit's container run (9833446):** the log carried terminal color codes
+    into files and journald, so a grep for a route or for `load` missed. Colors now go to a
+    terminal only.
+- **Steps 4 and 5, the release and the deploy kit: done** (a1950e8 the kit, then the release
+  script). The kit went in first, since the release packs it.
+  - **Built as planned, with these differences:**
+    - **Snapshots go to `/var/backups/director`,** owned by `director`, mode 2750. A
+      `director-backup` group may read them, so `pull-backup.ps1`'s account never reaches
+      `/var/lib/director`, where `secret.key` is. `backup.sh` sets its own umask (0027), since
+      `upgrade.sh` runs it too.
+    - **`install.sh` takes the address** (`install.sh director.example.com`) and writes it into
+      both the environment file and Caddy's site, so neither needs editing by hand.
+    - **`env.example` leaves the optional lines commented out.** A key that is set but empty
+      stops startup, and an empty `DIRECTOR_MODEL` would be no model at all.
+    - **`.gitattributes` keeps `deploy/` and `scripts/*.sh` in LF.** `core.autocrlf` is on, so a
+      checkout would otherwise give bash CRLF. `release-linux.sh` refuses a CRLF file in
+      `deploy/` all the same.
+    - **`release-linux.ps1` refuses tracked changes, and new files in `deploy/`.** The release
+      takes `deploy/` from the working tree, so either would put something uncommitted in a
+      release named for a commit.
+    - **Debian trixie ships Caddy (2.6.2),** so `install.sh` uses it. Caddy's own repository is
+      the fallback, untested.
+  - **Proof: the kit run in a fresh `debian:trixie` container** (scratchpad `kit/test.sh`, with a
+    `systemctl` stand-in that runs the daemon as the unit does: same user, environment and
+    folder, stopped with SIGTERM). Every check passed:
+    - `install.sh` installs Caddy, the user, the group, the folders and the files with the
+      right owners and modes. A second run changes nothing.
+    - `systemd-analyze verify` finds nothing in the three units. The exposure scores
+      (`security --offline`) are 1.7 for `directord.service` and 2.2 for the backup service,
+      both "OK".
+    - The first `upgrade.sh` installs the release, and it answers `/api/health`.
+    - The log is plain text. A request logs `route="/api/sessions/{id}" status=404`, and never
+      its path.
+    - `backup.sh` takes a snapshot while the daemon runs. It passes `integrity_check`, with
+      group `director-backup` and mode 640.
+    - **SIGTERM with a chat list stream open: exit 0 in 4 ms,** with "shutting down" and
+      "directord stopped" logged.
+    - `restore.sh` puts the snapshot back over a later change, keeping the replaced database. It
+      also restores into a fresh data folder (with `secret.key` put back first), and the daemon
+      starts on it with the same accounts and orgs.
+    - `upgrade.sh` with a build that exits at once rolls back: the pre-upgrade snapshot goes
+      back in, `current` points at the previous release again, and it answers with the same
+      data.
+    - `upgrade.sh` refuses a tarball whose sum doesn't match, before unpacking anything.
+  - **Not verified here:** systemd itself running the units, the hardening's effect on the
+    daemon, Caddy's certificate, and the timer firing. A container can't run systemd, so these
+    first run on the VM (step 7). The same goes for `pull-backup.ps1`, which needs the server.
 
 ## Goal
 

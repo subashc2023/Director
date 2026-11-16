@@ -38,6 +38,8 @@ product goes.
 | `apps/web`               | The UI (React Router 8 in SPA mode, React 19, TypeScript).                   |
 | `apps/web/app/bindings`  | TypeScript types generated from the daemon's Rust API types. Don't edit.     |
 | `apps/desktop/src-tauri` | The desktop app (Tauri 2): a native window around the same UI.               |
+| `deploy/`                | Running the daemon as a service on a Debian server: units, Caddy, backups, install and upgrade (see Hosting). |
+| `scripts/`               | `release-linux.ps1`: the Linux release that `deploy/upgrade.sh` installs.    |
 | `docs/`                  | Architecture and decisions.                                                  |
 
 ## Prerequisites
@@ -126,9 +128,9 @@ doesn't have is unpriced, never counted as free. Ollama calls cost nothing.
   catalog needs no key; Anthropic's and OpenAI's model lists need theirs.
 
 Saved keys are encrypted (AES-256-GCM) in `director.db`, with a master key in
-`<data dir>/secret.key`, created at first start. Back the two up together. A copy of
-`director.db` alone has no usable keys, and without the original `secret.key` a saved key shows
-as unreadable and must be entered again. Clients only ever see where a key comes from and its last
+`<data dir>/secret.key`, created at first start. Keep a copy of both, but store them apart, since
+together they open every saved key. A copy of `director.db` alone has no usable keys, and without
+the original `secret.key` a saved key shows as unreadable and must be entered again. Clients only ever see where a key comes from and its last
 four characters.
 
 The daemon computes the UI's Content-Security-Policy from the `index.html` it finds at startup, so
@@ -214,8 +216,63 @@ how long it took; the web UI's files log as `web`. Once a minute it logs a `load
 
 Phase B's bar for adding read connections is a p99 over 20 ms.
 
-To back up, stop the daemon, then copy `director.db`, its `-wal` file and `secret.key` from the
-data directory.
+To back up by hand, while the daemon runs:
+
+```bash
+sqlite3 data/director.db "VACUUM INTO 'director-backup.db'"
+```
+
+That's one consistent copy. Keep `secret.key` as well, stored apart from the copies (see "Where a
+key comes from").
+
+### On a Linux server
+
+`deploy/` holds what runs Director as a service on a Debian server, with Caddy in front.
+
+1. **Build a release** on a computer with Docker: `scripts/release-linux.ps1`.
+   - It builds the web UI, then both programs in the official Rust image, pinned by digest.
+   - Its output is `target/release-linux/director-<version>-<commit>-linux-x86_64.tar.gz` and
+     a `.sha256` beside it.
+   - It refuses a checkout with changes, since the name says which commit it is.
+2. **Copy both files to the server and unpack the tarball.**
+3. **Run `sudo bash director-…/deploy/install.sh director.example.com`** once. It:
+   - installs sqlite3, curl and Caddy;
+   - makes the `director` user and the `director-backup` group;
+   - writes `/etc/director/env` (root:director, 0640) with `DIRECTOR_PUBLIC_URL`, and Caddy's site;
+   - enables the units.
+
+   It writes no keys: add them to `/etc/director/env`, or save them in Settings later.
+4. **Run `sudo bash director-…/deploy/upgrade.sh director-…-linux-x86_64.tar.gz`.** It installs
+   the release in `/opt/director/releases/`, points `/opt/director/current` at it and starts the
+   daemon.
+   - The data is in `/var/lib/director`: `director.db` and `secret.key`.
+   - Logs go to `journalctl -u directord`.
+   - Make the owner account over an SSH tunnel first, as above.
+
+Every later release goes in with step 4, which does the following:
+
+1. It checks the sum.
+2. It takes a `pre-upgrade` snapshot.
+3. It switches to the new release.
+4. If `/api/health` doesn't answer within 30 s, it rolls back: the snapshot goes back in, since a
+   newer build may have migrated the database, and the previous release starts again.
+
+It keeps the last three releases. Stopping sends SIGTERM: turns stop, then the daemon exits.
+
+**Backups.**
+- A timer takes a snapshot every hour (`deploy/backup.sh`), while the daemon runs, into
+  `/var/backups/director`.
+- It keeps the last 48 snapshots, plus the first of each day for 14 days. Each one passes
+  SQLite's integrity check before it's kept.
+- The `director-backup` group may read them. Add the account another computer copies them with to
+  that group, then schedule `deploy/pull-backup.ps1` there, nightly and at logon. It keeps 30
+  copies.
+- Copy `secret.key` off the server once, yourself, and keep it apart from the snapshots. It never
+  changes, and a snapshot's saved keys open only with it.
+- `sudo bash /opt/director/current/deploy/restore.sh <snapshot>` puts a snapshot back. It moves
+  the current database aside rather than deleting it.
+- On a new server, put `secret.key` in `/var/lib/director` (the `director` user's, 0600) before
+  restoring.
 
 ## Machines
 
