@@ -132,7 +132,19 @@ pushed).
     for the user on such a write whatever the tool's policy (file and shell tools already ask
     after the machine's check, so the wiki is the only new case). People's writes go through the
     API, which has no guard. The harness test fails with the guard off (the `agents/x` write
-    runs at once).
+    runs at once). Commit `a322c7d`.
+  - 5b **built:** `802385f` makes the machine's `SKILL.md` frontmatter reader public (refactor),
+    so a skill page is read by the same rules as a file. Then `wiki::library` reads the first 50
+    pages under `agents/` or `skills/` (more is a problem shown to the user); types are the
+    folders', then the team's (source `wiki:<path>`), then the built-in ones, the first of a
+    name winning (`agent_types::available`, which replaces `with_folders`), at the hire and in a
+    hirer's prompt; skills are the folders' then the team's (`context::skills`), the team's only
+    for a chat offered the wiki, shown with `page=` in place of `path=` and a sentence saying
+    to read them with `wiki_read` (prompts without one don't change). `Skill` gains `in_wiki`
+    (serde default). When the folders can't be read the branch keeps the lists it had, the
+    team's parts as they were then. Revert checks, each failing at its own assertion: the
+    prompt's list without the team's types, the hire without them, no wiki skills, and the wiki
+    before the folders.
 
 ## Goal
 

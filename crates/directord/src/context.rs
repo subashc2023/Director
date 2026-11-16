@@ -8,6 +8,7 @@
 //! stays as it was until a compaction writes a fresh one. The tools are frozen with it
 //! (`ChatContext::tool_specs`): only a tool turned on that they lack writes a fresh one sooner.
 
+use director_machine::context::{SkillRef, frontmatter_name_and_description};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use ts_rs::TS;
@@ -125,7 +126,9 @@ impl ChatContext {
 
     /// Takes `earlier`'s instruction files, skills and agent types in place of this one's, which
     /// couldn't be read; `why` joins the problems, so a failed read never looks like files
-    /// removed. An entry from before types lists none: then this one's built-in ones stay.
+    /// removed. The team wiki's skills and types are among them, as they were then: until the
+    /// folders are read again, the lists stay whole. An entry from before types lists none: then
+    /// this one's (the team's and the built-in ones) stay.
     pub fn keep_files_of(&mut self, earlier: ChatContext, why: String) {
         self.snapshot.instructions = earlier.snapshot.instructions;
         self.texts = earlier.texts;
@@ -298,9 +301,13 @@ fn skills_block(skills: &[Skill]) -> String {
     let mut text = "Skills give instructions for one kind of task. When a task matches a skill's \
                     description, read its file with files_read before you start."
         .to_owned();
+    if skills.iter().any(|skill| skill.in_wiki) {
+        text.push_str(" One with a page instead is in the team's wiki: read it with wiki_read.");
+    }
     for skill in skills {
+        let place = if skill.in_wiki { "page" } else { "path" };
         text.push_str(&format!(
-            "\n<skill name=\"{}\" path=\"{}\">{}</skill>",
+            "\n<skill name=\"{}\" {place}=\"{}\">{}</skill>",
             skill.name, skill.path, skill.description
         ));
     }
@@ -410,8 +417,45 @@ pub struct InstructionFile {
 pub struct Skill {
     pub name: String,
     pub description: String,
-    /// The skill's `SKILL.md`.
+    /// The skill's `SKILL.md`, or its page in the team wiki (`in_wiki`).
     pub path: String,
+    /// A page of the team wiki (`wiki::SKILLS`), read with `wiki_read`, not a file.
+    #[serde(default)]
+    pub in_wiki: bool,
+}
+
+/// A chat's skills: its folders' (`folders`, as `Op::LoadContext` sends them), then its team
+/// wiki's (`pages` under `wiki::SKILLS`, each path and text, in a `SKILL.md`'s format) whose names
+/// those don't take; and what of the pages couldn't be used, each "wiki:<path>: <why>", for the
+/// user.
+pub fn skills(folders: Vec<SkillRef>, pages: &[(String, String)]) -> (Vec<Skill>, Vec<String>) {
+    let mut skills: Vec<Skill> = folders
+        .into_iter()
+        .map(|skill| Skill {
+            name: skill.name,
+            description: skill.description,
+            path: skill.path,
+            in_wiki: false,
+        })
+        .collect();
+    let mut problems = Vec::new();
+    for (path, text) in pages {
+        match frontmatter_name_and_description(text) {
+            Ok((name, _)) if skills.iter().any(|skill| skill.name == name) => {
+                problems.push(format!(
+                    "wiki:{path}: a skill named {name} is already listed"
+                ));
+            }
+            Ok((name, description)) => skills.push(Skill {
+                name,
+                description,
+                path: path.clone(),
+                in_wiki: true,
+            }),
+            Err(why) => problems.push(format!("wiki:{path}: {why}")),
+        }
+    }
+    (skills, problems)
 }
 
 #[cfg(test)]
@@ -437,7 +481,52 @@ mod tests {
             name: name.into(),
             description: format!("How to {name}."),
             path: format!("C:\\w\\.agents\\skills\\{name}\\SKILL.md"),
+            in_wiki: false,
         }
+    }
+
+    #[test]
+    fn the_team_wikis_skills_follow_the_folders_and_are_read_with_wiki_read() {
+        let folder = SkillRef {
+            name: "release".into(),
+            description: "Ours.".into(),
+            path: "C:\\w\\.agents\\skills\\release\\SKILL.md".into(),
+        };
+        let page = |name: &str, front: &str| {
+            (
+                format!("skills/{name}"),
+                format!("---\nname: {name}\n{front}\n---\nSteps."),
+            )
+        };
+        let (listed, problems) = skills(
+            vec![folder],
+            &[
+                page("release", "description: The team's."),
+                page("triage", "description: Sorts issues."),
+                page("bad", ""),
+            ],
+        );
+        assert_eq!(
+            problems,
+            [
+                "wiki:skills/release: a skill named release is already listed",
+                "wiki:skills/bad: the frontmatter has no description",
+            ]
+        );
+        let mut chat = context(&["C:\\w"], true);
+        chat.snapshot.skills = listed;
+        let prompt = system_text(&chat);
+        assert!(
+            prompt.ends_with(
+                "Skills give instructions for one kind of task. When a task matches a skill's \
+                 description, read its file with files_read before you start. One with a page \
+                 instead is in the team's wiki: read it with wiki_read.\n\
+                 <skill name=\"release\" path=\"C:\\w\\.agents\\skills\\release\\SKILL.md\">\
+                 Ours.</skill>\n\
+                 <skill name=\"triage\" page=\"skills/triage\">Sorts issues.</skill>"
+            ),
+            "{prompt}"
+        );
     }
 
     #[test]

@@ -59,7 +59,7 @@ use crate::chat_completions::{
 };
 use crate::chat_store::{self, ChatEntry, NewCompaction, TurnKind};
 use crate::compaction;
-use crate::context::{self, ChatContext, ContextSnapshot, Skill};
+use crate::context::{self, ChatContext, ContextSnapshot};
 use crate::db::Db;
 use crate::http::{ApiError, ApiErrorBody};
 use crate::inference::{Ended, Inference, Route};
@@ -76,7 +76,7 @@ use crate::sessions::{
 use crate::teams::{self, Team};
 use crate::tiers::{self, Tier};
 use crate::tools::{self, Delegation, Hire, NewAgent, Policy, Tool, ToolSettings, ToolsetInfo};
-use crate::wiki;
+use crate::wiki::{self, Library};
 
 mod hiring;
 
@@ -1000,10 +1000,11 @@ impl Chat {
     }
 
     /// The chat's context as of now (`chat_context`): for a chat offered the wiki, its `team`'s
-    /// wiki index; and its folders' instruction files and skills, and for an agent that hires
-    /// their agent types, as the computer holding them reads them (`load_folders`). When those
-    /// can't be read, the second value says why, and the branch keeps the ones it had
-    /// (`chat_store::refresh_context`).
+    /// wiki index; its folders' instruction files, as the computer holding them reads them
+    /// (`load_folders`); its skills, the folders' then the team wiki's (a chat offered the wiki);
+    /// and for an agent that hires, its agent types, the folders' then the team wiki's then the
+    /// built-in ones. When the folders can't be read, the second value says why, and the branch
+    /// keeps the files, skills and types it had (`chat_store::refresh_context`).
     async fn read_context(
         &self,
         (who, team): (Who, Option<i64>),
@@ -1015,44 +1016,57 @@ impl Chat {
         let hires = agents::hires(who.0);
         let wiki = offered.iter().any(|tool| tool.name == "wiki_read");
         let mut context = chat_context(who, machine, folders, offered);
-        if let (true, Some(team)) = (wiki, team) {
-            let index = self
-                .db
-                .call(move |conn| wiki::read(conn, team, wiki::INDEX))
-                .await?;
-            if let Some(index) = index {
-                context.set_wiki_index(index.revision, &index.text);
+        let (index, types, skills): (_, Library, Library) = match team {
+            Some(team) => {
+                self.db
+                    .call(move |conn| {
+                        let index = match wiki {
+                            true => wiki::read(conn, team, wiki::INDEX)?,
+                            false => None,
+                        };
+                        let types = match hires {
+                            true => wiki::library(conn, team, wiki::TYPES)?,
+                            false => Library::default(),
+                        };
+                        let skills = match wiki {
+                            true => wiki::library(conn, team, wiki::SKILLS)?,
+                            false => Library::default(),
+                        };
+                        Ok((index, types, skills))
+                    })
+                    .await?
             }
-        }
-        if folders.is_empty() {
-            return Ok((context, None));
-        }
-        let loaded = match self.load_folders(machine, folders, this_computer).await {
-            Ok(loaded) => loaded,
-            Err(why) => {
-                let why = format!("The folders' instructions weren't read: {why}");
-                return Ok((context, Some(why)));
-            }
+            None => Default::default(),
         };
-        for file in loaded.instructions {
-            context.add_instructions(file.path, file.text, file.cut);
+        if let Some(index) = index {
+            context.set_wiki_index(index.revision, &index.text);
         }
-        context.snapshot.skills = loaded
-            .skills
-            .into_iter()
-            .map(|skill| Skill {
-                name: skill.name,
-                description: skill.description,
-                path: skill.path,
-            })
-            .collect();
-        context.snapshot.problems = loaded.skipped;
+        context
+            .snapshot
+            .problems
+            .extend(types.more.into_iter().chain(skills.more));
+        let (mut folder_types, mut folder_skills, mut unread) = (Vec::new(), Vec::new(), None);
+        if !folders.is_empty() {
+            match self.load_folders(machine, folders, this_computer).await {
+                Ok(loaded) => {
+                    for file in loaded.instructions {
+                        context.add_instructions(file.path, file.text, file.cut);
+                    }
+                    context.snapshot.problems.extend(loaded.skipped);
+                    (folder_types, folder_skills) = (loaded.agent_types, loaded.skills);
+                }
+                Err(why) => unread = Some(format!("The folders' instructions weren't read: {why}")),
+            }
+        }
+        let (listed, problems) = context::skills(folder_skills, &skills.pages);
+        context.snapshot.skills = listed;
+        context.snapshot.problems.extend(problems);
         if hires {
-            let (kinds, problems) = agent_types::with_folders(&loaded.agent_types);
+            let (kinds, problems) = agent_types::available(&folder_types, &types.pages);
             context.snapshot.agent_types = kinds.iter().map(|kind| kind.listed()).collect();
             context.snapshot.problems.extend(problems);
         }
-        Ok((context, None))
+        Ok((context, unread))
     }
 
     /// `folders`' instruction files, skills and agent types, as the computer holding them reads
@@ -1089,15 +1103,24 @@ impl Chat {
         }
     }
 
-    /// The types an agent with `settings` can hire, read from its folders now (the newest
-    /// version of each), and why its folders' couldn't be read, if they couldn't: then only the
-    /// built-in ones.
+    /// The types an agent with `settings` can hire, read from its folders and its team's wiki now
+    /// (the newest version of each), and why its folders' couldn't be read, if they couldn't:
+    /// then only the team's and the built-in ones.
     pub(super) async fn hirable(
         &self,
         settings: &sessions::Settings,
-    ) -> (Vec<agent_types::AgentType>, Option<String>) {
+    ) -> rusqlite::Result<(Vec<agent_types::AgentType>, Option<String>)> {
+        let pages = match settings.team.map(|team| team.id) {
+            Some(team) => {
+                self.db
+                    .call(move |conn| wiki::library(conn, team, wiki::TYPES))
+                    .await?
+                    .pages
+            }
+            None => Vec::new(),
+        };
         if settings.folders.is_empty() {
-            return (agent_types::built_ins(), None);
+            return Ok((agent_types::available(&[], &pages).0, None));
         }
         let loaded = self
             .load_folders(
@@ -1106,10 +1129,10 @@ impl Chat {
                 settings.this_computer,
             )
             .await;
-        match loaded {
-            Ok(loaded) => (agent_types::with_folders(&loaded.agent_types).0, None),
-            Err(why) => (agent_types::built_ins(), Some(why)),
-        }
+        Ok(match loaded {
+            Ok(loaded) => (agent_types::available(&loaded.agent_types, &pages).0, None),
+            Err(why) => (agent_types::available(&[], &pages).0, Some(why)),
+        })
     }
 
     /// `read_context` for session `id` as its settings are now.
@@ -12794,6 +12817,76 @@ mod tests {
         let prompt = prompt.await.unwrap().unwrap().system;
         assert!(
             prompt.contains("New words.\n\nYou were hired by agent #1 as a committer"),
+            "{prompt}"
+        );
+    }
+
+    /// The team wiki's agent types and skills reach a hirer's prompt after its folders' (a
+    /// folder's type beats the team's of its name), and a hire of the team's type gets its page's
+    /// text.
+    #[tokio::test]
+    async fn a_teams_wiki_types_and_skills_are_listed_and_its_type_hired() {
+        let brief = json!({ "brief": "Test it.", "type": "tester", "budget_usd": 0.01 });
+        let mut script = vec![
+            vendor_model_prices(),
+            calls_reply(&[("d", "agents_delegate", &brief.to_string())]),
+        ];
+        script.extend((0..4).map(|_| text_reply("Done.")));
+        let mut h = harness(script).await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let ws = std::path::PathBuf::from(give_folder(&h).await);
+        let path = ws.join(".claude").join("agents").join("committer.md");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            "---\nname: committer\ndescription: Ours.\n---\nMine.\n",
+        )
+        .unwrap();
+        let (team, user) = (team_of(&h.db, h.user).id, h.user);
+        h.db.call(move |conn| {
+            for (path, text) in [
+                (
+                    "agents/committer",
+                    "---\nname: committer\ndescription: The team's.\n---\nTheirs.\n",
+                ),
+                (
+                    "agents/tester",
+                    "---\nname: tester\ndescription: Tests.\n---\nTest what you're given.\n",
+                ),
+                (
+                    "skills/triage",
+                    "---\nname: triage\ndescription: Sorts issues.\n---\nSteps.\n",
+                ),
+            ] {
+                let by = wiki::Author::Person(user);
+                wiki::write(conn, team, path, Some(text), by, None)?.expect("written");
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        h.say("Test.").await;
+        h.chat.wait_idle().await;
+
+        let foreman = h.request_messages(1)[0]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        for listed in [
+            "<agent_type name=\"committer\" role=\"worker\">Ours.</agent_type>",
+            "<agent_type name=\"tester\" role=\"worker\">Tests.</agent_type>",
+            "<skill name=\"triage\" page=\"skills/triage\">Sorts issues.</skill>",
+        ] {
+            assert!(foreman.contains(listed), "{listed}: {foreman}");
+        }
+        let [tester] = hired_by(&h, SESSION).await[..] else {
+            panic!("one agent hired")
+        };
+        let prompt = h.db.call(move |conn| chat_store::frozen(conn, tester));
+        let prompt = prompt.await.unwrap().unwrap().system;
+        assert!(
+            prompt.contains("Test what you're given.\n\nYou were hired by agent #1 as a tester"),
             "{prompt}"
         );
     }

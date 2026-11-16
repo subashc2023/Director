@@ -68,7 +68,7 @@ impl Chat {
         };
         // Its type, read now from where it came from, so the newest version: one the hirer's
         // prompt lists, or with none named the plain role's.
-        let (kinds, unread) = self.hirable(settings).await;
+        let (kinds, unread) = self.hirable(settings).await?;
         let named = new.agent_type.as_deref().unwrap_or(match new.role {
             Some(Role::Manager) => "manager",
             _ => "worker",

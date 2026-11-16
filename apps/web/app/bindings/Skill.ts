@@ -5,6 +5,10 @@
  */
 export type Skill = { name: string, description: string, 
 /**
- * The skill's `SKILL.md`.
+ * The skill's `SKILL.md`, or its page in the team wiki (`in_wiki`).
  */
-path: string, };
+path: string, 
+/**
+ * A page of the team wiki (`wiki::SKILLS`), read with `wiki_read`, not a file.
+ */
+in_wiki: boolean, };

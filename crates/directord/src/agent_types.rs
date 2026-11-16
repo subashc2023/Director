@@ -216,26 +216,38 @@ fn tool_name(given: &str) -> Option<String> {
     tools::toolset_of(now).map(|_| now.to_owned())
 }
 
-/// The types a chat can hire: its folders' (`files`, as `Op::LoadContext` sends them) first, the
-/// first of a name winning, then the built-in ones whose names they don't take; and what of the
-/// files couldn't be used, each "<path>: <why>", for the user.
-pub fn with_folders(files: &[LoadedFile]) -> (Vec<AgentType>, Vec<String>) {
+/// The types a chat can hire: its folders' (`files`, as `Op::LoadContext` sends them), then its
+/// team wiki's (`pages` under `wiki::TYPES`, each path and text; their source is `wiki:<path>`),
+/// then the built-in ones, the first of a name winning; and what of the files and pages couldn't
+/// be used, each "<source>: <why>", for the user.
+pub fn available(
+    files: &[LoadedFile],
+    pages: &[(String, String)],
+) -> (Vec<AgentType>, Vec<String>) {
     let mut kinds: Vec<AgentType> = Vec::new();
     let mut problems = Vec::new();
-    for file in files {
-        match parse(&file.text, &file.path) {
+    let sources = files
+        .iter()
+        .map(|file| (file.path.clone(), file.text.as_str()))
+        .chain(
+            pages
+                .iter()
+                .map(|(path, text)| (format!("wiki:{path}"), text.as_str())),
+        );
+    for (source, text) in sources {
+        match parse(text, &source) {
             Ok((kind, notes)) => {
                 problems.extend(notes);
                 if kinds.iter().any(|listed| listed.name == kind.name) {
                     problems.push(format!(
-                        "{}: a type named {} is already listed",
-                        file.path, kind.name
+                        "{source}: a type named {} is already listed",
+                        kind.name
                     ));
                 } else {
                     kinds.push(kind);
                 }
             }
-            Err(why) => problems.push(format!("{}: {why}", file.path)),
+            Err(why) => problems.push(format!("{source}: {why}")),
         }
     }
     for kind in built_ins() {
@@ -450,17 +462,20 @@ mod tests {
             text: text.to_owned(),
             cut: false,
         };
-        let (kinds, problems) = with_folders(&[
-            file(
-                "/w/.agents/agents/c.md",
-                "---\nname: committer\ndescription: Ours.\n---\nMine.",
-            ),
-            file(
-                "/w/.claude/agents/c.md",
-                "---\nname: committer\ndescription: Again.\n---\nX.",
-            ),
-            file("/w/.claude/agents/bad.md", "---\nname: bad\n---\nX."),
-        ]);
+        let (kinds, problems) = available(
+            &[
+                file(
+                    "/w/.agents/agents/c.md",
+                    "---\nname: committer\ndescription: Ours.\n---\nMine.",
+                ),
+                file(
+                    "/w/.claude/agents/c.md",
+                    "---\nname: committer\ndescription: Again.\n---\nX.",
+                ),
+                file("/w/.claude/agents/bad.md", "---\nname: bad\n---\nX."),
+            ],
+            &[],
+        );
         let listed: Vec<(&str, &str)> = kinds
             .iter()
             .map(|kind| (kind.name.as_str(), kind.source.as_str()))
@@ -482,6 +497,55 @@ mod tests {
             [
                 "/w/.claude/agents/c.md: a type named committer is already listed",
                 "/w/.claude/agents/bad.md: the frontmatter has no description",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_team_wikis_types_come_after_the_folders_and_before_the_built_in_ones() {
+        let folder = LoadedFile {
+            path: "/w/.agents/agents/c.md".into(),
+            text: "---\nname: committer\ndescription: Ours.\n---\nMine.".into(),
+            cut: false,
+        };
+        let page = |name: &str, front: &str| {
+            (
+                format!("agents/{name}"),
+                format!("---\nname: {name}\n{front}\n---\nThe team's {name}."),
+            )
+        };
+        let (kinds, problems) = available(
+            &[folder],
+            &[
+                page("committer", "description: The team's."),
+                page("reviewer", "description: The team's."),
+                page("tester", "description: Tests.\ntools: files_read, WebFetch"),
+                page("bad", ""),
+            ],
+        );
+        let listed: Vec<(&str, &str)> = kinds
+            .iter()
+            .map(|kind| (kind.name.as_str(), kind.source.as_str()))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("committer", "/w/.agents/agents/c.md"),
+                ("reviewer", "wiki:agents/reviewer"),
+                ("tester", "wiki:agents/tester"),
+                ("worker", BUILT_IN),
+                ("manager", BUILT_IN),
+                ("pr-writer", BUILT_IN),
+                ("ci-fixer", BUILT_IN),
+            ]
+        );
+        assert_eq!(kinds[1].prompt, "The team's reviewer.");
+        assert_eq!(
+            problems,
+            [
+                "wiki:agents/committer: a type named committer is already listed",
+                "wiki:agents/tester: WebFetch isn't a Director tool; left out",
+                "wiki:agents/bad: the frontmatter has no description",
             ]
         );
     }

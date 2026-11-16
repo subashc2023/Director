@@ -218,11 +218,14 @@ features:
       `role`, `model` (a tier, `provider/model` or `inherit`; Claude Code's haiku, sonnet and opus
       read as the tiers) and `tools` (Director's names, older ones or Claude Code's). A hirer's
       folders' `.agents/agents/*.md` and `.claude/agents/*.md` (sent whole by `Op::LoadContext`,
-      at most 50 of 128 KB; parsed by the daemon), then the built-in ones whose names those don't
-      take (`agent_types/*.md`: worker, manager, reviewer, committer, pr-writer, ci-fixer), are
+      at most 50 of 128 KB; parsed by the daemon), then its team wiki's `agents/*` pages (the
+      first 50 by path; source `wiki:<path>`), then the built-in ones (`agent_types/*.md`: worker,
+      manager, reviewer, committer, pr-writer, ci-fixer), the first of a name winning, are
       listed in its system prompt, and `agents_delegate`'s `type` names one; with none, a hire is
-      a plain worker or manager. A file that isn't a type shows in the context's problems. The
-      hire reads the types again, so it gets a file's newest text, and stores the type as it is then
+      a plain worker or manager. A file or page that isn't a type shows in the context's
+      problems. So an agent adds a kind of subagent for its folder by writing a file, or for its
+      team by writing a page (which asks the user). The hire reads the types again, so it gets
+      a file's or page's newest text, and stores the type as it is then
       (`chat_sessions.agent_type`), and the agent's prompt says the type's text in place of the
       plain role's, then Director's own lines: who hired it and the report. A type's tools only
       take away from the hirer's: a toolset with none of them is hidden, and the rest of a shown
@@ -237,8 +240,9 @@ features:
       tools do (`wiki_edit` matches by `director_machine::file_tools::replace_text`); a change
       and its result are one transaction. A model's change to `index`, `agents/*` or `skills/*`,
       which shape what every agent in the team is told, asks the user first whatever its policy,
-      as a write to a protected file name does; people edit them freely. For people: `GET /api/teams/:id/wiki?prefix=`,
-      `GET/PUT/DELETE /api/teams/:id/wiki/page?path=` and `GET .../wiki/revisions?path=`; a
+      as a write to a protected file name does; people edit them freely. For people:
+      `GET /api/teams/:id/wiki?prefix=`, `GET/PUT/DELETE /api/teams/:id/wiki/page?path=` and
+      `GET .../wiki/revisions?path=`; a
       `PUT` or `DELETE` names the revision it was made from, and another one now is a 409, so
       two people's changes never overwrite each other unseen. Only the team's members reach it;
       anyone else gets a 404. A chat offered the wiki tools is told its team's `index` page in
@@ -346,8 +350,13 @@ features:
     shares (32,000 characters each, 64,000 in all, cuts marked; never one that is, or links to,
     a name the file tools protect, such as a `.env` or a key, which is skipped with the reason),
     and each folder's `.agents/skills/*/SKILL.md` and `.claude/skills/*/SKILL.md`, of which the
-    model sees the name, description and path, as in pi. When they can't be read (an offline or
-    older machine), the branch keeps the ones it had and the system entry shows why.
+    model sees the name, description and path, as in pi. A chat offered the wiki also gets its
+    team wiki's `skills/*` pages (the first 50 by path, in a `SKILL.md`'s format, read by the
+    machine's own frontmatter reader) whose names its folders' skills don't take, listed with
+    a `page` to read with `wiki_read`; and an agent that hires, the team's types (above), all
+    from the database, no machine needed. When the folders can't be read (an offline or older
+    machine), the branch keeps the files, skills and types it had, the team's as they were then,
+    and the system entry shows why.
   - **Compaction** (`compaction.rs`, as in pi). Nothing is cut silently: every call sends the
     whole branch since its last compaction. Before a call whose context would come within the
     reply limit (at least 16,384 tokens) of the model's window, and once a turn when a provider

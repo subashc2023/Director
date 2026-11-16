@@ -34,6 +34,14 @@ const MAX_MATCHES: usize = 200;
 const MAX_LISTED: usize = 500;
 /// The page every chat offered the wiki is told (`context::ChatContext::set_wiki_index`).
 pub const INDEX: &str = "index";
+/// Where the team's agent types are: page `agents/<name>` is one, in a type file's format
+/// (`agent_types`).
+pub const TYPES: &str = "agents/";
+/// Where the team's skills are: page `skills/<name>` is one, in a `SKILL.md`'s format.
+pub const SKILLS: &str = "skills/";
+/// Most pages under `TYPES`, and under `SKILLS`, read for a chat (`library`), as a machine sends
+/// at most 50 type files.
+const MAX_LIBRARY: usize = 50;
 
 /// Who made a revision.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -117,6 +125,34 @@ pub fn list(
         Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
     })?
     .collect()
+}
+
+/// Pages of the team's library, its agent types (`TYPES`) or skills (`SKILLS`), as read for a chat.
+#[derive(Debug, Default)]
+pub struct Library {
+    /// By path, each its path and text: the first `MAX_LIBRARY`.
+    pub pages: Vec<(String, String)>,
+    /// When there are more, a problem saying so, for the user.
+    pub more: Option<String>,
+}
+
+/// Team `team`'s pages under `prefix` (`TYPES` or `SKILLS`).
+pub fn library(conn: &Connection, team: i64, prefix: &str) -> rusqlite::Result<Library> {
+    // Rows are stepped lazily in the unique index's order, so only those taken are read.
+    let mut pages = conn
+        .prepare_cached(
+            "SELECT path, text FROM wiki_pages
+             WHERE team_id = ?1 AND text IS NOT NULL AND substr(path, 1, length(?2)) = ?2
+             ORDER BY path",
+        )?
+        .query_map(params![team, prefix], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .take(MAX_LIBRARY + 1)
+        .collect::<rusqlite::Result<Vec<(String, String)>>>()?;
+    let more = (pages.len() > MAX_LIBRARY).then(|| {
+        pages.truncate(MAX_LIBRARY);
+        format!("the team wiki: only the first {MAX_LIBRARY} pages under {prefix} are read")
+    });
+    Ok(Library { pages, more })
 }
 
 /// Makes `text` (`None`: deleted) page `path` of team `team`, by `author`, as a new revision; the
@@ -511,12 +547,12 @@ pub enum WikiCall {
 
 impl WikiCall {
     /// Whether it changes a page that shapes every agent in the team: the index every chat is
-    /// told, or the team's agent types and skills (`agents/`, `skills/`). A model's change to
-    /// one asks the user first (`chat::run_tool`); people edit them freely.
+    /// told, or the team's agent types and skills (`TYPES`, `SKILLS`). A model's change to one
+    /// asks the user first (`chat::run_tool`); people edit them freely.
     pub fn guarded(&self) -> bool {
         match self {
             WikiCall::Write { path, .. } | WikiCall::Edit { path, .. } => {
-                path == INDEX || path.starts_with("agents/") || path.starts_with("skills/")
+                path == INDEX || path.starts_with(TYPES) || path.starts_with(SKILLS)
             }
             _ => false,
         }
