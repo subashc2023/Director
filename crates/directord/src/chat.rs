@@ -12407,6 +12407,8 @@ mod tests {
             .map(|m| &m["model"])
             .collect();
         assert_eq!(listed, [&json!("vendor/model"), &json!("vendor/fast")]);
+        // Called before the hires: nothing done yet.
+        assert_eq!(overview["track_record_last_30_days"], json!([]));
     }
 
     /// A hire of a type is told the type's text, gets only the tools it allows of the hirer's, and

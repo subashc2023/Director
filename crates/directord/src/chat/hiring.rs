@@ -397,7 +397,7 @@ impl Chat {
             .this_computer_refusal(user)
             .await?
             .is_none();
-        let (own, machines, shared, (pins, tiers), hired) = self
+        let (own, machines, shared, (pins, tiers, record), hired) = self
             .db
             .call(move |conn| {
                 let machines: Vec<(i64, String, String)> = conn
@@ -418,7 +418,11 @@ impl Chat {
                     budget::of(conn, session)?,
                     machines,
                     shared,
-                    (pins::load(conn, user)?.pins, tiers::load(conn, user)?),
+                    (
+                        pins::load(conn, user)?.pins,
+                        tiers::load(conn, user)?,
+                        agents::track_record(conn, user)?,
+                    ),
                     hired,
                 ))
             })
@@ -571,12 +575,31 @@ impl Chat {
                 })
                 .collect()
         };
+        // How each type did on each model lately, for choosing the next hire's.
+        let record: Vec<Value> = record
+            .iter()
+            .map(|done| {
+                // A share of a valid amount is one too.
+                let each = UsdNanos::from_nanos(done.spent.nanos() / i64::from(done.hired.max(1)))
+                    .expect("a share of an amount");
+                json!({
+                    "type": done.kind,
+                    "provider": done.provider,
+                    "model": done.model,
+                    "hired": done.hired,
+                    "reports": done.reports,
+                    "without_a_final_answer": done.without_an_answer,
+                    "average_cost_per_hire": dollars(each),
+                })
+            })
+            .collect();
         let overview = json!({
             "your_budget": budget,
             "machines": listed,
             "models": models,
             "tiers": listed_tiers,
             "your_agents": agents,
+            format!("track_record_last_{}_days", agents::TRACK_DAYS): record,
         });
         Ok(Outcome::ok(overview.to_string()))
     }

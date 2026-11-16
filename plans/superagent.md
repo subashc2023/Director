@@ -86,8 +86,13 @@ pushed).
     built-ins, and a missing type's error says why. Checked: the machine's test (order, skips,
     an older machine's answer), `with_folders`' test, and a harness hire whose file changes
     after the foreman's system entry (gets the new text; fails with built-ins only).
-  - 3d prompts: the manager hands building to workers; the foreman names types.
-  - 3e learning: `agents_overview` shows type × model over 30 days.
+  - 3d prompts: the manager hands building to workers; the foreman names types. **Built**
+    `9cba241`; the wording's effect on models' choices is unmeasured.
+  - 3e learning: `agents_overview` shows type × model over 30 days. **Built:** a report is a
+    user entry or queued message from the agent in its hirer's chat; one that doesn't start
+    "Report from " (`agents::REPORT`) had no final answer. Cost is the agent's own calls and
+    reviews. Checked by a unit test with rows of two accounts, a 31-day-old hire, a queued
+    report and a brief (fails without the date filter).
   - 3f end to end: a harness test where the foreman hires a `committer` in a temp git repo and
     the scripted model commits through `shell_run`.
 

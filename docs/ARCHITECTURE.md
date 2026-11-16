@@ -210,7 +210,9 @@ features:
       team (for models only, named `gufo (Ana)`, which `agents_delegate`'s `on` takes), the models
       it may hire with (its own, the tiers' and the account's pinned ones, each once, with list
       prices per million tokens and windows; the budget check counts the dearer prices of long
-      prompts and cache writes), the tiers, and its agents.
+      prompts and cache writes), the tiers, its agents, and the account's track record over 30
+      days (`agents::track_record`): for each type on each model, the agents hired, their
+      reports, those without a final answer, and the average each spent itself.
     - **Agent types** (`agent_types.rs`, migration 38). A type is a markdown file with
       frontmatter, a superset of Claude Code's `.claude/agents/*.md`: `name`, `description`,
       `role`, `model` (a tier, `provider/model` or `inherit`; Claude Code's haiku, sonnet and opus
