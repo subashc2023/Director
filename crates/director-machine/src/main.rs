@@ -1032,6 +1032,7 @@ fn describe(op: &Op) -> String {
         Op::Cancel { .. } => "stopped a shell".to_owned(),
         Op::LoadContext { folders } => format!("read context in {} folder(s)", folders.len()),
         Op::Model { call } => describe_call(call),
+        Op::MakeFolder { .. } => "made a folder".to_owned(),
     }
 }
 

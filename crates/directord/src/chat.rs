@@ -3960,7 +3960,11 @@ async fn run_tool(
                 }
             }
             Ok(
-                Answer::Folders(_) | Answer::Checked(_) | Answer::Cancelled(_) | Answer::Context(_),
+                Answer::Folders(_)
+                | Answer::Checked(_)
+                | Answer::Cancelled(_)
+                | Answer::Context(_)
+                | Answer::Made(_),
             ) => (
                 Outcome::error("the machine's answer isn't a tool's result"),
                 None,

@@ -1,8 +1,9 @@
 # Machine trust
 
-Status: **proposed 2026-11-15, waiting for approval.** Revised the same day: you choose what each
-machine shares, whole drives included (piece 5). Nothing is built. This plan touches no
-server and doesn't change `plans/managed-deployment.md`; deploy day continues separately.
+Status: **approved 2026-11-15, with passkeys (question 1); being built.** Revised before approval
+the same day: you choose what each machine shares, whole drives included (piece 5). This plan
+touches no server and doesn't change `plans/managed-deployment.md`; deploy day continues
+separately. Progress is under "Progress" at the end.
 
 ## Goal
 
@@ -154,8 +155,10 @@ chat is then in `C:\dev\my-repo`, and an agent can run `git init` there.
 **The machine's rules.** They match `folders::check` and `fs_scope`:
 
 - **`parent`** is resolved by `folders::resolve_folder`: absolute (or starting with `~`), local,
-  existing, and a folder. It must be served (`Roots::allows`). It must not be, be inside, or
-  hold the machine's data directory.
+  existing, and a folder. It must be served (`Roots::allows`). It must not be, or be inside, the
+  machine's data directory. (Corrected while building: the plan also refused a parent that
+  *holds* the data directory, but the home folder holds `%APPDATA%\Director`, so that would have
+  refused New folder in `~`. A new, empty folder can't hold the data directory.)
 - **`name`** is one plain part:
   - not empty, `.` or `..`;
   - no separator (`/`, and on Windows also `\`) and no control character;
@@ -656,8 +659,8 @@ These are Rust unit tests in the module each change touches, and route tests in 
   - it refuses outside a share and through `..`;
   - it refuses a bad name: empty, `.`, `..`, a separator, a control character, 256 bytes, and on
     Windows a device name, a trailing dot or space, or `:`;
-  - it refuses an existing folder, a parent that's missing or a file, the data directory,
-    something inside it or holding it, and a network share;
+  - it refuses an existing folder, a parent that's missing or a file, the data directory or
+    something inside it, and a network share; a parent holding the data directory is allowed;
   - a locked machine creates nothing.
 - **The shell switch:** off refuses a shell call with how to turn it back on; `read_file` still
   runs.
@@ -876,3 +879,21 @@ server goes first: old machines refuse the new ops with "update director-machine
   (secondary; OpenAI's [own write-up](https://openai.com/index/building-codex-windows-sandbox/)
   refused the fetch).
 - `safe.directory`: `git-config` documentation installed with git 2.52.0 on TOWER.
+
+## Progress
+
+Approved 2026-11-15 with passkeys (question 1) and the other picks as written.
+
+1. **Baseline, done.** `cargo fmt --check`, clippy and every web check pass. Tests:
+   director-machine 58 + 6, directord 605. One of those,
+   `http::tests::a_request_logs_its_route_pattern_and_status_never_its_path`, failed once in the
+   full parallel run (it captured no log lines) and passed when run alone: a flaky log capture,
+   left alone. The time-limited check script and the mutant script are in the session's
+   scratchpad, outside the repo.
+2. **New folder, machine side, done.** `Op::MakeFolder`, `Answer::Made`, `folders::make_folder`;
+   `fs_scope::is_creatable` is `pub(crate)`. Five mutants of `make_folder`, all caught.
+   - A parent holding the data directory is allowed (the correction in piece 1).
+   - Found while testing: on Windows, a path past 260 characters comes back from the OS in its
+     `\\?\` form, which never compares equal to a share stored in its plain form, so such a path
+     is refused as not shared. That's true of every tool today, not just New folder; it's listed
+     under follow-ups, and the longest-name test uses `Roots::All` for that reason.

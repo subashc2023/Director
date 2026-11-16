@@ -163,6 +163,10 @@ pub enum Op {
     /// A call to the model server the machine offers (`models`), answered with `Head`, body
     /// frames and `End`, or with `Refused` when it offers none (`serve`'s answer).
     Model { call: ModelCall },
+    /// The folder menu's New folder: makes the folder `name` (one plain part) in `parent`, which
+    /// must be served and is resolved as `ListFolder`'s path is. One level only; an existing
+    /// folder is refused (`folders::make_folder`). Answered `Made`.
+    MakeFolder { parent: String, name: String },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -184,6 +188,9 @@ pub enum Answer {
     /// To `LoadContext`: what was found, or why not (a message for the client: a folder that
     /// isn't shared here).
     Context(Result<LoadedContext, String>),
+    /// To `MakeFolder`: the new folder as the OS resolves it, or why not (a message for the
+    /// client).
+    Made(Result<String, String>),
 }
 
 /// What a machine serves from.
@@ -287,6 +294,12 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
         Op::Model { .. } => Answer::Refused(
             "this machine offers no models; run `director-machine models <url>` there".to_owned(),
         ),
+        Op::MakeFolder { parent, name } => Answer::Made(folders::make_folder(
+            &parent,
+            &name,
+            data_dir,
+            &shared.roots,
+        )),
     }
 }
 
@@ -419,6 +432,10 @@ mod tests {
             Op::LoadContext {
                 folders: vec!["/w".to_owned()],
             },
+            Op::MakeFolder {
+                parent: "/w".to_owned(),
+                name: "repo".to_owned(),
+            },
             request.op,
         ] {
             let json = serde_json::to_string(&Request { id: 1, op }).unwrap();
@@ -540,6 +557,8 @@ mod tests {
                 skipped: vec!["/w/x: no".to_owned()],
             })),
             Answer::Context(Err("no".to_owned())),
+            Answer::Made(Ok("/w/repo".to_owned())),
+            Answer::Made(Err("no".to_owned())),
         ] {
             let json = serde_json::to_string(&Reply { id: 1, answer }).unwrap();
             let back: Reply = serde_json::from_str(&json).unwrap();
@@ -570,5 +589,21 @@ mod tests {
             panic!("a check answers Checked");
         };
         assert!(checked.unwrap_err().contains("data directory"));
+        // New folder: made in a served folder, refused in the data directory.
+        let made = |parent: &Path| {
+            let op = Op::MakeFolder {
+                parent: parent.to_str().unwrap().to_owned(),
+                name: "repo".to_owned(),
+            };
+            match serve(op, &data) {
+                Answer::Made(made) => made,
+                other => panic!("{other:?}"),
+            }
+        };
+        let repo = ws.join("repo");
+        assert_eq!(made(&ws), Ok(repo.to_str().unwrap().to_owned()));
+        assert!(repo.is_dir());
+        assert!(made(&data.data_dir).unwrap_err().contains("data directory"));
+        assert!(!data.data_dir.join("repo").exists());
     }
 }
