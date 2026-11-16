@@ -1,6 +1,7 @@
 # Sharing a machine's models with a team
 
-Status: **approved with the picks below** (2026-11-16); being built. Follows phase C
+Status: **approved with the picks below** (2026-11-16); built on branch `shared-machine-models`
+(steps 1-6, see Progress). Not merged, pushed or deployed. Follows phase C
 (`plans/machines-as-supply.md`), which left this out ("Not in this phase").
 
 ## Goal
@@ -55,7 +56,34 @@ three crates that have tests), 0 failed; fmt, clippy, typecheck and `check:picke
   which). The `overview` tool's description mentions them. Tests: the team list and `?team=` on
   the models route (exact keys; 404 for a team you may not use; models for the shared team only),
   and an agent test (overview shows `gufo (Test)`, both hires run on gufo, an unshared machine is
-  "no machine named"). Seven mutants.
+  "no machine named"). Seven mutants, all killed (one needed a new check: `shared_with` leaving
+  out a share whose owner left). 731 tests pass.
+- **Step 5:** `model-picker.ts`'s `modelMachines` (own first, then shared ones not `mine`) and
+  `machineLabel` ("gufo · Ana"), tested by `check:picker` (20 checks; three mutants killed, and
+  a fourth showed a redundant id check, now gone). `shell-state.tsx` loads
+  `/teams/:id/machines` for the open chat's team and asks machines' models with `?team=`. The
+  model menu, the Config tab and the chip use the merged list; a chat whose machine is gone or
+  unshared reads "machine unavailable". Settings → Machines has **Share models with** (shown
+  while the machine offers models or is shared already, so an offline machine's shares can still
+  be stopped); each team row in Settings → Organizations lists "Models on gufo · Ana" with Stop
+  sharing for the owner and managers. README documents sharing and its load ceiling.
+- **Step 6, end to end (free):** QA daemon on 127.0.0.1:7787, fresh data dir, run from the
+  scratchpad so it read no `.env`, every provider key cleared; a debug `director-machine` joined
+  as Ana's gufo (`--no-lock`, config file in the scratchpad) offering a fake streaming server on
+  11536. Ana in a browser tab at 127.0.0.1, Bob at localhost.
+  1. Ana ticked Acme · Engineering under Share models with: ticked.
+  2. Bob, Paid by Acme · Engineering, saw "On gufo · Ana" → qwen3:8b under More models; the chip
+     read "qwen3:8b · gufo"; his message got "Hello from gufo, call 1.". The API: team 3, cost 0,
+     and his ledger's supply row is Acme · Engineering on gufo, 1 call, $0.
+  3. Ana unticked it: Bob's send was refused with "This chat's model machine isn't shared with
+     its team; pick another model" (a 503, as a missing setup is) and his text stayed. Ana ticked
+     it again: the same send got "Hello from gufo, call 2.". Settings → Organizations showed
+     "Models on gufo · Ana" with Stop sharing under Engineering.
+  4. Ana removed gufo (`DELETE /api/machines/1` as Ana, 204; the button's `confirm` can stall the
+     pane): Bob's chat kept provider `machine` with no machine, his menu read "machine
+     unavailable" and "This chat's model machine was removed or isn't shared with its team now;
+     pick another.", and his ledger moved both calls to a removed machine. The daemon log has no
+     500. The fake server saw one list and two completions.
 
 ## What the code does today
 
