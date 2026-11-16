@@ -319,6 +319,10 @@ The chat's file tools and its `shell` run on that computer.
   asks you. The reviewer sees such a write first, so you're asked with what it would do, and
   its denial stands.
 - **Environment:** a command gets only an allowlisted environment, so the computer's API keys don't reach it.
+- **Shell switch:** `director-machine shell off`, run on that computer, refuses every shell call
+  there, whatever the server asks; the file tools still work. `shell on` undoes it, `status`
+  shows it, and a running `director-machine` applies either within 2 seconds. The server still
+  offers the shell tool to chats on that machine; its calls are refused with how to turn it on.
 - **Stopping:** Stop, its timeout or the command ending kills it with everything it started.
 
 ```bash

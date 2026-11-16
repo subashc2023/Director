@@ -10,6 +10,7 @@
 //!     director-machine unshare <folder>...
 //!     director-machine models <url> [--window <tokens>]
 //!     director-machine models off
+//!     director-machine shell on|off
 //!     director-machine status
 //!     director-machine run
 //!     director-machine install
@@ -34,8 +35,8 @@ use std::time::{Duration, Instant, SystemTime};
 use director_machine::folders::{self, Roots, SharedFolder};
 use director_machine::models::{self, ModelServer};
 use director_machine::protocol::{
-    self, Answer, FromMachine, Join, Joined, ModelCall, Offered, Op, Reply, Request, Sent, Shared,
-    ToMachine,
+    self, Answer, FromMachine, Join, Joined, Limits, ModelCall, Offered, Op, Reply, Request, Sent,
+    Shared, ToMachine,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -81,6 +82,7 @@ const USAGE: &str = "usage:
   director-machine unshare <folder>...
   director-machine models <url> [--window <tokens>]
   director-machine models off
+  director-machine shell on|off
   director-machine status
   director-machine run
   director-machine install
@@ -99,6 +101,25 @@ struct Config {
     /// was one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     models: Option<ModelsConfig>,
+    /// `director-machine shell on|off`. Written only when off, so a config with the shell on
+    /// reads the same in an older program; that older program ignores it when off, though.
+    #[serde(default = "shell_on", skip_serializing_if = "is_on")]
+    shell: bool,
+}
+
+fn shell_on() -> bool {
+    true
+}
+
+fn is_on(shell: &bool) -> bool {
+    *shell
+}
+
+impl Config {
+    /// What the owner set on this machine, for `Shared`.
+    fn limits(&self) -> Limits {
+        Limits { shell: self.shell }
+    }
 }
 
 /// `director-machine models`.
@@ -117,6 +138,8 @@ fn main() -> ExitCode {
         ["share", ref folders @ ..] => share(folders),
         ["unshare", ref folders @ ..] if !folders.is_empty() => unshare(folders),
         ["models", "off"] => models_off(),
+        ["shell", "on"] => set_shell(true),
+        ["shell", "off"] => set_shell(false),
         ["models", url] => models(url, None),
         ["models", url, "--window", tokens] => models(url, Some(tokens)),
         ["status"] => status(),
@@ -316,6 +339,7 @@ fn join(args: JoinArgs) -> Result<(), String> {
         token: joined.token,
         roots,
         models: None,
+        shell: true,
     };
     save(&path, &config)?;
     println!(
@@ -674,6 +698,28 @@ fn models_off() -> Result<(), String> {
     Ok(())
 }
 
+/// `shell on|off`: whether chats may run commands here at all, whatever the server asks.
+fn set_shell(on: bool) -> Result<(), String> {
+    let path = config_path()?;
+    let mut config = load(&path)?;
+    let state = if on { "on" } else { "off" };
+    if config.shell == on {
+        println!("The shell is {state} already.");
+        return Ok(());
+    }
+    config.shell = on;
+    save(&path, &config)?;
+    let what = if on {
+        "chats may run commands here again"
+    } else {
+        "chats' shell calls are refused here; the file tools still work"
+    };
+    println!(
+        "The shell is {state}: {what}. A running director-machine applies it within 2 seconds."
+    );
+    Ok(())
+}
+
 fn status() -> Result<(), String> {
     let path = config_path()?;
     let config = load(&path)?;
@@ -701,6 +747,11 @@ fn status() -> Result<(), String> {
         }
         None => println!("Offers no models: director-machine models <url>"),
     }
+    if config.shell {
+        println!("Shell:   on (director-machine shell off turns it off)");
+    } else {
+        println!("Shell:   off (director-machine shell on turns it on)");
+    }
     Ok(())
 }
 
@@ -727,7 +778,11 @@ fn run() -> Result<(), String> {
     let dir = path.parent().ok_or("the config file has no folder")?;
     let data_dir =
         dunce::canonicalize(dir).map_err(|err| format!("resolving {}: {err}", dir.display()))?;
-    let shared = Arc::new(Shared::new(data_dir, Roots::Under(config.roots.clone())));
+    let shared = Arc::new(Shared::with_limits(
+        data_dir,
+        Roots::Under(config.roots.clone()),
+        config.limits(),
+    ));
     let watch = ConfigWatch::new(path, stamp, &config);
     runtime()?.block_on(serve_server(config, &link, shared, offer, watch))
 }
@@ -782,7 +837,7 @@ impl ConfigWatch {
                         self.path.display()
                     );
                 }
-                shared.reload(Roots::Under(config.roots.clone()));
+                shared.reload(Roots::Under(config.roots.clone()), config.limits());
                 self.shares = config
                     .roots
                     .iter()
@@ -1551,10 +1606,17 @@ mod tests {
                 url: "http://127.0.0.1:11434/v1".to_owned(),
                 window: Some(32_768),
             }),
+            shell: false,
         };
         save(&path, &config).unwrap();
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("\"shell\": false")
+        );
         let back = load(&path).unwrap();
         let models = back.models.unwrap();
+        assert!(!back.shell);
         assert_eq!(
             (back.server, back.machine_id, back.token, back.roots),
             (config.server, 3, config.token, config.roots)
@@ -1570,7 +1632,12 @@ mod tests {
             r#"{"server":"http://127.0.0.1:7777","machine_id":3,"token":"t","roots":[]}"#,
         )
         .unwrap();
-        assert!(load(&path).unwrap().models.is_none());
+        // ... and before there was a shell switch, as the shell on.
+        let old = load(&path).unwrap();
+        assert!(old.models.is_none() && old.shell);
+        // On, the switch isn't written, so the file reads the same in an older program.
+        save(&path, &old).unwrap();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("shell"));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1826,6 +1893,7 @@ mod tests {
             token: "ab".repeat(32),
             roots: vec![a.clone(), b.clone()],
             models: None,
+            shell: true,
         };
         save(&path, &config).unwrap();
         let shared = Shared::new(dir.path().join("data"), Roots::Under(config.roots.clone()));
@@ -1849,6 +1917,28 @@ mod tests {
         assert!(matches!(listed(&b), Answer::Folders(Err(why)) if why.contains("isn't shared")));
         assert!(matches!(listed(&a), Answer::Folders(Ok(_))));
         assert_eq!(watch.check(&shared), None);
+
+        // `shell off`: the next shell call is refused, with no restart; `shell on` undoes it.
+        let shell = || {
+            let op = Op::Run {
+                call_id: "c1".to_owned(),
+                folders: vec![text(&a).to_owned()],
+                tool: "shell".to_owned(),
+                arguments: r#"{"command":"echo ran"}"#.to_owned(),
+                ask: false,
+                approved: true,
+            };
+            protocol::serve(op, &shared)
+        };
+        assert!(matches!(shell(), Answer::Ran(_)));
+        config.shell = false;
+        save(&path, &config).unwrap();
+        assert!(watch.check(&shared).is_some());
+        assert!(matches!(shell(), Answer::Refused(why) if why == protocol::SHELL_OFF));
+        config.shell = true;
+        save(&path, &config).unwrap();
+        assert!(watch.check(&shared).is_some());
+        assert!(matches!(shell(), Answer::Ran(_)));
 
         // A hand edit that doesn't parse serves nothing, saying so without the file's path.
         std::fs::write(&path, "{").unwrap();

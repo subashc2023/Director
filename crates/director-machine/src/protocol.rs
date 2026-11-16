@@ -204,6 +204,29 @@ pub enum Answer {
     Made(Result<String, String>),
 }
 
+/// What a machine's owner set on it, which no server can change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// `director-machine shell off` makes this false: every shell call is refused.
+    pub shell: bool,
+}
+
+impl Default for Limits {
+    /// The shell on: what a machine did before there were limits, and what the server's own
+    /// disk always does.
+    fn default() -> Self {
+        Self { shell: true }
+    }
+}
+
+/// What a machine serves, and under what limits: one set, replaced whole.
+#[derive(Debug)]
+pub struct Serving {
+    /// The folders chats may choose and work in.
+    pub roots: Roots,
+    pub limits: Limits,
+}
+
 /// What a machine serves from.
 #[derive(Debug)]
 pub struct Shared {
@@ -211,47 +234,59 @@ pub struct Shared {
     /// config directory), resolved: no chat folder holds it or is inside it, and no tool
     /// reaches it.
     pub data_dir: PathBuf,
-    /// The folders chats may choose and work in, or why it serves none (`refuse_all`). Replaced
-    /// whole (`reload`); each request takes it once, when it starts, and keeps that set.
-    roots: RwLock<Result<Arc<Roots>, String>>,
+    /// What it serves now, or why it serves nothing (`refuse_all`). Replaced whole (`reload`);
+    /// each request takes it once, when it starts, and keeps that set.
+    serving: RwLock<Result<Arc<Serving>, String>>,
     /// The shells running here, for `Cancel`.
     pub shells: Shells,
 }
 
 impl Shared {
+    /// Serving `roots` with the shell on: the server's own disk, and tests.
     pub fn new(data_dir: PathBuf, roots: Roots) -> Self {
+        Self::with_limits(data_dir, roots, Limits::default())
+    }
+
+    /// Serving `roots` under its owner's `limits`: the `director-machine` program.
+    pub fn with_limits(data_dir: PathBuf, roots: Roots, limits: Limits) -> Self {
         Self {
             data_dir,
-            roots: RwLock::new(Ok(Arc::new(roots))),
+            serving: RwLock::new(Ok(Arc::new(Serving { roots, limits }))),
             shells: Shells::default(),
         }
     }
 
-    /// The folders served now, or why none are.
-    pub fn roots(&self) -> Result<Arc<Roots>, String> {
-        self.roots
+    /// What is served now, or why nothing is.
+    pub fn serving(&self) -> Result<Arc<Serving>, String> {
+        self.serving
             .read()
-            .expect("the roots' lock is never poisoned")
+            .expect("the serving lock is never poisoned")
             .clone()
     }
 
-    /// Serves `roots` from now on. Requests already running keep the set they started with.
-    pub fn reload(&self, roots: Roots) {
+    /// Serves `roots` under `limits` from now on. Requests already running keep the set they
+    /// started with.
+    pub fn reload(&self, roots: Roots, limits: Limits) {
         *self
-            .roots
+            .serving
             .write()
-            .expect("the roots' lock is never poisoned") = Ok(Arc::new(roots));
+            .expect("the serving lock is never poisoned") = Ok(Arc::new(Serving { roots, limits }));
     }
 
     /// Refuses everything but stopping a shell, saying `why` (a config that doesn't parse),
     /// until the next `reload`.
     pub fn refuse_all(&self, why: String) {
         *self
-            .roots
+            .serving
             .write()
-            .expect("the roots' lock is never poisoned") = Err(why);
+            .expect("the serving lock is never poisoned") = Err(why);
     }
 }
+
+/// Why a shell call is refused on a machine whose owner turned the shell off: for the model.
+pub const SHELL_OFF: &str = "the shell is off on this machine: its owner turned it off there, \
+                             and can turn it on with `director-machine shell on`; the file tools \
+                             still work";
 
 /// A `Run`'s call, parsed.
 enum Call {
@@ -280,14 +315,15 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
         return Answer::Cancelled(shared.shells.cancel(call_id));
     }
     // One set for the whole request, whatever a reload does meanwhile.
-    let roots = match shared.roots() {
-        Ok(roots) => roots,
+    let serving = match shared.serving() {
+        Ok(serving) => serving,
         Err(why) => return refusal(op, why),
     };
+    let roots = &serving.roots;
     let data_dir = shared.data_dir.as_path();
     match op {
-        Op::ListFolder { path } => Answer::Folders(folders::list_folder(path.as_deref(), &roots)),
-        Op::CheckFolders { folders } => Answer::Checked(folders::check(&folders, data_dir, &roots)),
+        Op::ListFolder { path } => Answer::Folders(folders::list_folder(path.as_deref(), roots)),
+        Op::CheckFolders { folders } => Answer::Checked(folders::check(&folders, data_dir, roots)),
         Op::Run {
             call_id,
             folders,
@@ -300,6 +336,9 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
                 Ok(call) => call,
                 Err(why) => return Answer::Refused(why),
             };
+            if matches!(call, Call::Shell(_)) && !serving.limits.shell {
+                return Answer::Refused(SHELL_OFF.to_owned());
+            }
             if let Some(folder) = folders
                 .iter()
                 .find(|folder| !roots.allows(Path::new(folder)))
@@ -329,13 +368,13 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
             })
         }
         Op::Cancel { call_id } => Answer::Cancelled(shared.shells.cancel(&call_id)),
-        Op::LoadContext { folders } => Answer::Context(context::load(&folders, data_dir, &roots)),
+        Op::LoadContext { folders } => Answer::Context(context::load(&folders, data_dir, roots)),
         // A machine that offers a model server answers these before they get here.
         Op::Model { .. } => Answer::Refused(
             "this machine offers no models; run `director-machine models <url>` there".to_owned(),
         ),
         Op::MakeFolder { parent, name } => {
-            Answer::Made(folders::make_folder(&parent, &name, data_dir, &roots))
+            Answer::Made(folders::make_folder(&parent, &name, data_dir, roots))
         }
     }
 }
@@ -442,9 +481,10 @@ mod tests {
         assert!(refused(serve(unknown, &data)).contains("update director-machine"));
 
         // A folder the machine doesn't share is refused, whatever the server sends with the call.
-        data.reload(Roots::Under(vec![
-            data.data_dir.parent().unwrap().join("other"),
-        ]));
+        data.reload(
+            Roots::Under(vec![data.data_dir.parent().unwrap().join("other")]),
+            Limits::default(),
+        );
         let why = refused(serve(write(&ws, "c.txt", false, true), &data));
         assert!(why.contains("isn't shared on this machine"), "{why}");
         assert!(!ws.join("c.txt").exists());
@@ -637,6 +677,42 @@ mod tests {
     }
 
     #[test]
+    fn with_the_shell_off_a_shell_call_is_refused_and_the_file_tools_still_run() {
+        let (_root, ws, data) = tree();
+        fs::write(ws.join("a.txt"), "hi").unwrap();
+        let run = |tool: &str, arguments: serde_json::Value| Op::Run {
+            call_id: "c1".to_owned(),
+            folders: vec![ws.to_str().unwrap().to_owned()],
+            tool: tool.to_owned(),
+            arguments: arguments.to_string(),
+            ask: false,
+            approved: true,
+        };
+        let shell = || run("shell", serde_json::json!({ "command": "echo ran" }));
+        let read = || run("read_file", serde_json::json!({ "path": "a.txt" }));
+        assert!(matches!(
+            serve(shell(), &data),
+            Answer::Ran(Outcome {
+                is_error: false,
+                ..
+            })
+        ));
+        // Off, even approved: refused, saying how to turn it back on; nothing runs.
+        data.reload(Roots::All, Limits { shell: false });
+        match serve(shell(), &data) {
+            Answer::Refused(why) => assert!(why.contains("director-machine shell on"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        match serve(read(), &data) {
+            Answer::Ran(outcome) => assert!(outcome.output.contains("hi"), "{outcome:?}"),
+            other => panic!("{other:?}"),
+        }
+        // On again, with no restart.
+        data.reload(Roots::All, Limits::default());
+        assert!(matches!(serve(shell(), &data), Answer::Ran(_)));
+    }
+
+    #[test]
     fn a_reload_applies_to_the_next_request_and_a_refusal_to_all_but_stopping() {
         let (_root, ws, data) = tree();
         let ws_str = ws.to_str().unwrap().to_owned();
@@ -651,11 +727,11 @@ mod tests {
         };
         assert_eq!(list(&data), Ok(ws_str.clone()));
         // A request takes the set it starts with: one taken before the reload keeps serving ws.
-        let before = data.roots().unwrap();
-        data.reload(Roots::Under(vec![]));
-        assert!(before.allows(&ws));
+        let before = data.serving().unwrap();
+        data.reload(Roots::Under(vec![]), Limits::default());
+        assert!(before.roots.allows(&ws));
         assert!(list(&data).unwrap_err().contains("isn't shared"));
-        data.reload(Roots::Under(vec![ws.clone()]));
+        data.reload(Roots::Under(vec![ws.clone()]), Limits::default());
         assert_eq!(list(&data), Ok(ws_str.clone()));
 
         // A config that doesn't parse: everything that touches the disk says why, until a reload.
@@ -695,7 +771,7 @@ mod tests {
             call_id: "c1".to_owned(),
         };
         assert!(matches!(serve(cancel, &data), Answer::Cancelled(false)));
-        data.reload(Roots::Under(vec![ws.clone()]));
+        data.reload(Roots::Under(vec![ws.clone()]), Limits::default());
         assert_eq!(list(&data), Ok(ws_str));
     }
 

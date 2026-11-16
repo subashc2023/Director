@@ -927,3 +927,11 @@ Approved 2026-11-15 with passkeys (question 1) and the other picks as written.
    under the status, tagging whole drives; the join help says `join` asks what to share.
    - The README's machine section changed in step 4, with the commands it describes.
    - The page's look is checked in the end-to-end run (item 6), with a real machine.
+6. **The shell switch, done.** `director-machine shell on|off`; `machine.json`'s `shell`
+   (written only when off); `Limits`, `Shared::with_limits`, and `reload(roots, limits)`; the
+   refusal (`SHELL_OFF`) comes before any path check; `status` shows it. Three mutants, all
+   caught.
+   - The set a request takes is now `Serving { roots, limits }`; step 10 adds the lock to
+     `Limits`.
+   - An older program ignores `"shell": false`, as it will the lock: downgrading turns the
+     shell back on. Listed under risks already, for the lock.
