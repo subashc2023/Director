@@ -18,8 +18,9 @@ use crate::budget::{self, AgentBudget};
 use crate::chat_completions::{CallOptions, Effort};
 use crate::chat_store::{self, ChatEntry};
 use crate::compaction;
-use crate::machines::OnMachine;
+use crate::machines::{self, ModelAccess, OnMachine};
 use crate::money::UsdNanos;
+use crate::providers::NotReady;
 use crate::sentinel::ToolReview;
 use crate::teams::{self, Team};
 use crate::tools::{self, Policy, ToolSettings};
@@ -423,9 +424,10 @@ pub struct Settings {
     pub folders: Vec<String>,
     /// The machine they are on; `None`: this computer.
     pub machine: Option<OnMachine>,
-    /// The machine its model runs on, for provider `machine`; `None` otherwise, or once it was
-    /// removed.
-    pub model_machine: Option<OnMachine>,
+    /// The machine its model runs on: `Ok(Some)` for provider `machine` while the chat may use it
+    /// (`machines::model_access`); `Ok(None)` for another provider, or once it was removed;
+    /// `Err(NoMachine | NotShared)` when it names one the chat may not use now.
+    pub model_machine: Result<Option<OnMachine>, NotReady>,
     /// Whose keys pay for its calls (`team`); `None` when its account is no longer in its team.
     pub team: Option<Team>,
     /// Whether its account is the operator, the one account this computer may serve
@@ -948,28 +950,25 @@ pub fn touch(conn: &Connection, id: i64) -> rusqlite::Result<()> {
 /// The session's model and tool switches as they are now. A running turn reads them before each
 /// model call, which is how a change applies from the next call.
 pub fn settings(conn: &Connection, id: i64) -> rusqlite::Result<Settings> {
-    let (settings, user) = conn.query_row(
+    let (settings, user, team_id, model_machine_id) = conn.query_row(
         "SELECT s.model, s.hidden_toolsets, s.tool_policies, s.provider, s.effort,
                 s.max_output_tokens, s.folders, s.machine_id, m.name AS machine_name,
-                m.os AS machine_os, s.model_machine_id, mm.name AS model_machine_name,
-                mm.os AS model_machine_os, s.user_id, s.role, s.budget_nanos, s.parent_id
+                m.os AS machine_os, s.model_machine_id, s.user_id, s.team_id, s.role,
+                s.budget_nanos, s.parent_id
          FROM chat_sessions s LEFT JOIN machines m ON m.id = s.machine_id
-              LEFT JOIN machines mm ON mm.id = s.model_machine_id
          WHERE s.id = ?1",
         [id],
         |row| {
-            let on_machine = |id: Option<i64>, prefix: &str| -> rusqlite::Result<_> {
-                id.map(|id| {
-                    Ok(OnMachine {
+            let machine = row
+                .get::<_, Option<i64>>("machine_id")?
+                .map(|id| {
+                    Ok::<_, rusqlite::Error>(OnMachine {
                         id,
-                        name: row.get(format!("{prefix}_name").as_str())?,
-                        os: row.get(format!("{prefix}_os").as_str())?,
+                        name: row.get("machine_name")?,
+                        os: row.get("machine_os")?,
                     })
                 })
-                .transpose()
-            };
-            let machine = on_machine(row.get("machine_id")?, "machine")?;
-            let model_machine = on_machine(row.get("model_machine_id")?, "model_machine")?;
+                .transpose()?;
             let settings = Settings {
                 model: row.get("model")?,
                 tools: tool_settings_from_row(row)?,
@@ -981,7 +980,7 @@ pub fn settings(conn: &Connection, id: i64) -> rusqlite::Result<Settings> {
                 },
                 folders: folders_from_row(row)?,
                 machine,
-                model_machine,
+                model_machine: Ok(None),
                 team: None,
                 this_computer: false,
                 role: role_from_row(row)?,
@@ -989,14 +988,32 @@ pub fn settings(conn: &Connection, id: i64) -> rusqlite::Result<Settings> {
                 user: None,
                 parent: row.get("parent_id")?,
             };
-            Ok((settings, row.get::<_, Option<i64>>("user_id")?))
+            Ok((
+                settings,
+                row.get::<_, Option<i64>>("user_id")?,
+                row.get::<_, Option<i64>>("team_id")?,
+                row.get::<_, Option<i64>>("model_machine_id")?,
+            ))
         },
     )?;
     let this_computer = match user {
         Some(user) => teams::is_operator(conn, UserId(user))?,
         None => false,
     };
+    let model_machine = match (model_machine_id, user, team_id) {
+        (None, ..) => Ok(None),
+        (Some(machine), Some(user), Some(team)) => {
+            match machines::model_access(conn, UserId(user), team, machine)? {
+                ModelAccess::Usable(machine) => Ok(Some(machine)),
+                ModelAccess::NotShared => Err(NotReady::NotShared),
+                ModelAccess::Gone => Err(NotReady::NoMachine),
+            }
+        }
+        // A session no account owns, or with no team, makes no calls (`team` is `None`).
+        (Some(_), ..) => Err(NotReady::NotShared),
+    };
     Ok(Settings {
+        model_machine,
         team: team(conn, id)?,
         this_computer,
         user: user.map(UserId),

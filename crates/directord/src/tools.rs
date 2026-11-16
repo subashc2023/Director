@@ -552,7 +552,7 @@ pub fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "overview".into(),
-            description: "See what you can hire with and whom you've hired: the user's machines, the models you may use with their prices and windows, your budget, and your agents with what each is doing.".into(),
+            description: "See what you can hire with and whom you've hired: the user's machines and those their team shares for models only, the models you may use with their prices and windows, your budget, and your agents with what each is doing.".into(),
             parameters: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
         },
     ]

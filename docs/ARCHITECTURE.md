@@ -34,6 +34,22 @@ features:
     personal teams.
   - Each model call records the team that paid (`chat_entries.team_id`); a team's spend sums
     them, for its managers.
+  - **Shared machine models** (`plans/shared-machine-models.md`, migration 34). A machine's owner
+    can share its models with a team of an org they may use (`PUT` and `DELETE
+    /api/machines/:id/model-teams/:team`). That team's chats may then run their models on it,
+    over its link and free; its folders, shell and lock stay the owner's.
+    - `machines::model_access` alone decides who may run a model on a machine, and every model
+      call asks it again (`sessions::settings`). So stopping a share, moving a chat to another
+      team, the owner leaving the team, and deleting the team all apply from the chat's next
+      call; the chat keeps naming the machine, and goes on if the share counts again.
+    - The owner and the team's managers stop a share.
+    - Members list the team's shared machines (`GET /api/teams/:id/machines`: name, owner,
+      online, offers models; never folders, lock, OS or the model server) and one's models for
+      that team (`GET /api/machines/:id/models?team=`). The web app's model menu heads them "On
+      gufo · Ana" (`model-picker.ts`'s `modelMachines`); Settings → Machines shares them, and
+      each team's row in Settings → Organizations stops a share.
+    - Removing a machine, or deleting its owner's account, clears the model machine of every
+      chat on it, a teammate's too.
   - The first account's org is marked as the operator's. Its team uses the deployment's own keys
     (the environment), and only that account may use "This computer", the daemon's own disk. A
     server with a public URL offers that disk to nobody: `Machines` refuses everything asked of it
@@ -181,9 +197,11 @@ features:
       hired. The hire, its brief (its first message) and the call's result are one transaction,
       and its turn starts after. It returns at once. Each agent's prompt says its role and who
       hired it. Managers go at most two levels below the foreman, workers three. `overview` shows
-      the hirer's budget, the account's machines, the models it may hire with (its own and the
-      account's pinned ones, each once, with list prices per million tokens and windows; the
-      budget check counts the dearer prices of long prompts and cache writes) and its agents.
+      the hirer's budget, the account's machines and those shared with its team (for models
+      only, named `gufo (Ana)`, which `delegate`'s `on` takes), the models it may hire with (its
+      own and the account's pinned ones, each once, with list prices per million tokens and
+      windows; the budget check counts the dearer prices of long prompts and cache writes) and
+      its agents.
     - **Briefs and reports** are user entries naming the agent that wrote them
       (`from_session_id`), and their text begins by naming it. When a manager's or a worker's
       turn ends and none of its own agents still works, its final answer, or how it stopped

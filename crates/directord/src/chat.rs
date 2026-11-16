@@ -61,7 +61,7 @@ use crate::context::{self, ChatContext, ContextSnapshot, Skill};
 use crate::db::Db;
 use crate::http::{ApiError, ApiErrorBody};
 use crate::inference::{Ended, Inference, Route};
-use crate::machines::{self, Machines, OnMachine};
+use crate::machines::{self, Machines, ModelAccess, OnMachine};
 use crate::money::UsdNanos;
 use crate::openrouter::OpenRouter;
 use crate::pins;
@@ -867,7 +867,9 @@ impl Chat {
                 let route = Route {
                     team,
                     provider,
-                    machine: settings.model_machine,
+                    machine: settings
+                        .model_machine
+                        .map_err(SessionError::NotConfigured)?,
                 };
                 self.inference
                     .ready(&route)
@@ -894,20 +896,26 @@ impl Chat {
         })
     }
 
-    /// The machine a session of `user`'s on `provider` runs its model on, from `id`: one of their
-    /// machines for provider `machine`, which needs one, and none for any other provider, which
-    /// takes none. `Invalid` otherwise.
+    /// The machine a session of `user`'s in team `team` on `provider` runs its model on, from
+    /// `id`: one the session may use (`machines::model_access`) for provider `machine`, which
+    /// needs one, and none for any other provider, which takes none. `Invalid` otherwise; a
+    /// machine it may not use is "no machine", as one that doesn't exist.
     async fn model_machine(
         &self,
         user: UserId,
+        team: i64,
         provider: &ProviderDef,
         id: Option<i64>,
     ) -> Result<Option<OnMachine>, SessionError> {
         match (provider.base, id) {
-            (Base::Machine, Some(id)) => self.env.machines.find(user, id).await?.map_or_else(
-                || Err(SessionError::Invalid(format!("no machine {id}"))),
-                |machine| Ok(Some(machine)),
-            ),
+            (Base::Machine, Some(id)) => {
+                match self.env.machines.model_access(user, team, id).await? {
+                    ModelAccess::Usable(machine) => Ok(Some(machine)),
+                    ModelAccess::NotShared | ModelAccess::Gone => {
+                        Err(SessionError::Invalid(format!("no machine {id}")))
+                    }
+                }
+            }
             (Base::Machine, None) => Err(SessionError::Invalid(NEEDS_MODEL_MACHINE.to_owned())),
             (_, Some(_)) => Err(SessionError::Invalid(format!(
                 "model_machine_id is for provider {}, not {}",
@@ -1176,7 +1184,7 @@ impl Chat {
         let role = foreman_budget.map(|_| Role::Foreman);
         let team = self.team(user, input.team_id).await?;
         let model_machine = self
-            .model_machine(user, provider, input.model_machine_id)
+            .model_machine(user, team.id, provider, input.model_machine_id)
             .await?;
         let model_machine_id = model_machine.as_ref().map(|machine| machine.id);
         let route = Route {
@@ -1215,12 +1223,22 @@ impl Chat {
             .db
             .call(move |conn| {
                 let tx = conn.transaction()?;
-                for id in [machine_id, model_machine_id].into_iter().flatten() {
-                    if machines::find(&tx, user, id)?.is_none() {
-                        return Ok(Err(SessionError::Invalid(format!(
-                            "machine {id} was removed"
-                        ))));
-                    }
+                if let Some(id) = machine_id
+                    && machines::find(&tx, user, id)?.is_none()
+                {
+                    return Ok(Err(SessionError::Invalid(format!(
+                        "machine {id} was removed"
+                    ))));
+                }
+                if let Some(id) = model_machine_id
+                    && !matches!(
+                        machines::model_access(&tx, user, team.id, id)?,
+                        ModelAccess::Usable(_)
+                    )
+                {
+                    return Ok(Err(SessionError::Invalid(format!(
+                        "machine {id} was removed"
+                    ))));
                 }
                 if teams::usable(&tx, user, team.id)?.is_none() {
                     return Ok(Err(SessionError::Invalid(format!(
@@ -1300,10 +1318,24 @@ impl Chat {
         if let Some(provider) = &provider {
             providers::check_provider(provider).map_err(SessionError::Invalid)?;
         }
-        if let Some(Some(id)) = model_machine_id
-            && self.env.machines.find(user, id).await?.is_none()
-        {
-            return Err(SessionError::Invalid(format!("no machine {id}")));
+        if let Some(Some(machine)) = model_machine_id {
+            // Checked for the team the session will be in.
+            let team = match team_id {
+                Some(team) => team,
+                None => {
+                    self.db
+                        .call(move |conn| sessions::get(conn, user, id))
+                        .await?
+                        .ok_or(SessionError::NotFound)?
+                        .team_id
+                }
+            };
+            if !matches!(
+                self.env.machines.model_access(user, team, machine).await?,
+                ModelAccess::Usable(_)
+            ) {
+                return Err(SessionError::Invalid(format!("no machine {machine}")));
+            }
         }
         if let Some(Some(tokens)) = max_output_tokens {
             sessions::check_max_output_tokens(tokens).map_err(SessionError::Invalid)?;
@@ -1380,13 +1412,39 @@ impl Chat {
                 }
                 // Removed since its folders or its model machine were checked: neither can be
                 // stored on it.
-                let checked = [
-                    folders.as_ref().and_then(|(machine_id, _)| *machine_id),
-                    model_machine_id.flatten(),
-                ];
-                for machine_id in checked.into_iter().flatten() {
-                    if machines::find(&tx, user, machine_id)?.is_none() {
-                        return Ok(Err(format!("machine {machine_id} was removed")));
+                if let Some(machine_id) = folders.as_ref().and_then(|(machine_id, _)| *machine_id)
+                    && machines::find(&tx, user, machine_id)?.is_none()
+                {
+                    return Ok(Err(format!("machine {machine_id} was removed")));
+                }
+                // The model machine the session will have, in the team it will be in: checked when
+                // either changes, so a chat can't move to a team its machine isn't shared with.
+                let next_team = team_id.unwrap_or(current.team_id);
+                let next_machine = model_machine_id.unwrap_or(current.model_machine_id);
+                if on_machine
+                    && (model_machine_id.is_some() || team_id.is_some())
+                    && let Some(machine_id) = next_machine
+                {
+                    match machines::model_access(&tx, user, next_team, machine_id)? {
+                        ModelAccess::Usable(_) => {}
+                        ModelAccess::Gone => {
+                            return Ok(Err(format!("machine {machine_id} was removed")));
+                        }
+                        // Named in this update, so checked above; unshared since.
+                        ModelAccess::NotShared if model_machine_id.is_some() => {
+                            return Ok(Err(format!("no machine {machine_id}")));
+                        }
+                        ModelAccess::NotShared => {
+                            let name: String = tx.query_row(
+                                "SELECT name FROM machines WHERE id = ?1",
+                                [machine_id],
+                                |row| row.get(0),
+                            )?;
+                            return Ok(Err(format!(
+                                "{name}'s models aren't shared with that team; pick another \
+                                 model first"
+                            )));
+                        }
                     }
                 }
                 if let Some(team) = team_id
@@ -1527,6 +1585,9 @@ impl Chat {
         self.owned(user, id).await?;
         let (system, specs, history, settings) =
             self.db.call(move |conn| read_request(conn, id)).await?;
+        if let Err(why) = &settings.model_machine {
+            return Err(SessionError::NotConfigured(*why));
+        }
         let route = callable(&settings).map_err(SessionError::Invalid)?;
         let messages = request_messages(system, history);
         let call = Call {
@@ -2246,11 +2307,14 @@ impl Chat {
             None => Vec::new(),
         };
         let (provider, model, model_machine) = match new.model {
-            None => (
-                settings.provider.clone(),
-                settings.model.clone(),
-                settings.model_machine.clone(),
-            ),
+            None => match &settings.model_machine {
+                Ok(machine) => (
+                    settings.provider.clone(),
+                    settings.model.clone(),
+                    machine.clone(),
+                ),
+                Err(why) => return Ok(Err(why.to_string())),
+            },
             Some(choice) => {
                 let provider = match providers::check_provider(&choice.provider)
                     .and_then(|p| providers::check_model(p, &choice.model).map(|()| p))
@@ -2259,14 +2323,22 @@ impl Chat {
                     Err(why) => return Ok(Err(why)),
                 };
                 let on = match (provider.base, choice.on) {
-                    (Base::Machine, Some(name)) => match self.machine_named(user, &name).await? {
-                        Some(machine) => Some(machine),
-                        None => {
-                            return Ok(Err(format!(
-                                "no machine named {name:?}; overview lists them"
-                            )));
+                    (Base::Machine, Some(name)) => {
+                        let team = team.id;
+                        let named = name.clone();
+                        let found = self
+                            .db
+                            .call(move |conn| agents::model_machine_named(conn, user, team, &named))
+                            .await?;
+                        match found {
+                            Some(machine) => Some(machine),
+                            None => {
+                                return Ok(Err(format!(
+                                    "no machine named {name:?}; overview lists them"
+                                )));
+                            }
                         }
-                    },
+                    }
                     (Base::Machine, None) => {
                         return Ok(Err(
                             "a machine's model needs on: its machine, as overview lists it".into(),
@@ -2296,8 +2368,9 @@ impl Chat {
         }
         let same_model = provider == settings.provider
             && model == settings.model
-            && model_machine.as_ref().map(|m| m.id)
-                == settings.model_machine.as_ref().map(|m| m.id);
+            && settings.model_machine.as_ref().is_ok_and(|own| {
+                own.as_ref().map(|m| m.id) == model_machine.as_ref().map(|m| m.id)
+            });
         // Its thinking level and reply limit are the hirer's, when it's on the hirer's model.
         let options = if same_model {
             settings.options
@@ -2305,6 +2378,17 @@ impl Chat {
             CallOptions::default()
         };
         let role = new.role;
+        let model_place = match model_machine.clone() {
+            Some(on) => {
+                let team = team.id;
+                let label = self
+                    .db
+                    .call(move |conn| agents::machine_label(conn, user, team, &on))
+                    .await?;
+                format!(" on {label}")
+            }
+            None => String::new(),
+        };
         let place = format!(
             "on {}{}, with {} {}{}",
             machine.as_ref().map_or(agents::THIS_COMPUTER, |m| &m.name),
@@ -2314,10 +2398,7 @@ impl Chat {
             },
             provider,
             model,
-            model_machine
-                .as_ref()
-                .map(|m| format!(" on {}", m.name))
-                .unwrap_or_default(),
+            model_place,
         );
         let title = sessions::title_from(new.title.as_deref().unwrap_or(brief));
         let text = format!("Brief from {hirer}:\n\n{brief}");
@@ -2469,8 +2550,9 @@ impl Chat {
     }
 
     /// The `overview` of agent `session` (whose `settings` these are): its budget, the account's
-    /// machines, the models it may hire with (its own and the account's pinned ones) with their
-    /// prices and windows, and the agents it hired with what each is doing. Money in dollars.
+    /// machines and those shared with its team (for models only, as `gufo (Ana)`), the models it
+    /// may hire with (its own and the account's pinned ones) with their prices and windows, and
+    /// the agents it hired with what each is doing. Money in dollars.
     async fn overview(
         &self,
         session: i64,
@@ -2485,13 +2567,14 @@ impl Chat {
             .this_computer_refusal(user)
             .await?
             .is_none();
-        let (own, machines, pins, hired) = self
+        let (own, machines, shared, pins, hired) = self
             .db
             .call(move |conn| {
                 let machines: Vec<(i64, String, String)> = conn
                     .prepare("SELECT id, name, os FROM machines WHERE user_id = ?1 ORDER BY name")?
                     .query_map([user.0], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
                     .collect::<rusqlite::Result<_>>()?;
+                let shared = agents::shared_machines(conn, user, team.id)?;
                 let mut hired = Vec::new();
                 for agent in agents::hired_by(conn, session)? {
                     let awaiting: Option<String> = conn.query_row(
@@ -2504,6 +2587,7 @@ impl Chat {
                 Ok((
                     budget::of(conn, session)?,
                     machines,
+                    shared,
                     pins::load(conn, user)?.pins,
                     hired,
                 ))
@@ -2532,23 +2616,55 @@ impl Chat {
                                 "offers_models": self.env.machines.offered(*id).is_some() }),
             );
         }
-        // Its own model first, then the account's pins, a machine's for each machine that offers
-        // models now.
-        let mut choices: Vec<(String, String, Option<OnMachine>)> = vec![(
-            settings.provider.clone(),
-            settings.model.clone(),
-            settings.model_machine.clone(),
-        )];
+        // Shared with its team: for models only, and named with their owner.
+        for machine in &shared {
+            let id = machine.machine.id;
+            listed.push(json!({ "name": agents::shared_label(machine),
+                                "online": self.env.machines.is_online(id),
+                                "offers_models": self.env.machines.offered(id).is_some(),
+                                "models_only": true }));
+        }
+        /// A machine it may run a model on, with the name it knows it by.
+        type Labelled = (OnMachine, String);
+        let model_machines: Vec<Labelled> = machines
+            .iter()
+            .map(|(id, name, os)| {
+                let machine = OnMachine {
+                    id: *id,
+                    name: name.clone(),
+                    os: os.clone(),
+                };
+                (machine, name.clone())
+            })
+            .chain(
+                shared
+                    .iter()
+                    .map(|machine| (machine.machine.clone(), agents::shared_label(machine))),
+            )
+            .collect();
+        let labelled = |machine: &OnMachine| {
+            let label = model_machines
+                .iter()
+                .find(|(listed, _)| listed.id == machine.id)
+                .map_or_else(|| machine.name.clone(), |(_, label)| label.clone());
+            (machine.clone(), label)
+        };
+        // Its own model first, while it may use it, then the account's pins, a machine's for each
+        // machine that offers models now.
+        let mut choices: Vec<(String, String, Option<Labelled>)> = Vec::new();
+        if let Ok(machine) = &settings.model_machine {
+            choices.push((
+                settings.provider.clone(),
+                settings.model.clone(),
+                machine.as_ref().map(labelled),
+            ));
+        }
         for pin in pins {
             if pin.provider == providers::MACHINE_PROVIDER {
-                for (id, name, os) in &machines {
-                    if self.env.machines.offered(*id).is_some() {
-                        let on = OnMachine {
-                            id: *id,
-                            name: name.clone(),
-                            os: os.clone(),
-                        };
-                        choices.push((pin.provider.clone(), pin.model.clone(), Some(on)));
+                for (machine, label) in &model_machines {
+                    if self.env.machines.offered(machine.id).is_some() {
+                        let on = Some((machine.clone(), label.clone()));
+                        choices.push((pin.provider.clone(), pin.model.clone(), on));
                     }
                 }
             } else {
@@ -2569,13 +2685,13 @@ impl Chat {
             let route = Route {
                 team,
                 provider: def,
-                machine: on.clone(),
+                machine: on.as_ref().map(|(machine, _)| machine.clone()),
             };
             let prices = self.inference.list_prices(&route, &model).await.ok();
             models.push(json!({
                 "provider": provider,
                 "model": model,
-                "on": on.map(|machine| machine.name),
+                "on": on.map(|(_, label)| label),
                 "usd_per_million_prompt_tokens": prices.map(|(prompt, _)| prompt.to_string()),
                 "usd_per_million_reply_tokens": prices.map(|(_, reply)| reply.to_string()),
                 "window_tokens": self.inference.context_window(&route, &model).await,
@@ -3657,10 +3773,14 @@ fn callable(settings: &sessions::Settings) -> Result<Route, String> {
     let Some(team) = settings.team else {
         return Err(format!("The model call wasn't made: {NOT_IN_TEAM}."));
     };
+    let machine = settings
+        .model_machine
+        .clone()
+        .map_err(|why| format!("{why}."))?;
     Ok(Route {
         team,
         provider,
-        machine: settings.model_machine.clone(),
+        machine,
     })
 }
 
@@ -10617,6 +10737,411 @@ mod tests {
             Err(SessionError::NotConfigured(NotReady::NoMachine)) => {}
             other => panic!("{other:?}"),
         }
+    }
+
+    /// A teammate's chat on a machine whose owner shares its models with their team: it runs
+    /// there free while shared. Unshared, it makes no call and keeps the machine, and goes on
+    /// once shared again. It can't move to a team the machine isn't shared with; deleting the
+    /// team sends it home, where it isn't shared either; removing the machine clears it.
+    #[tokio::test]
+    async fn a_teammates_chat_runs_on_a_machine_while_its_owner_shares_it_with_their_team() {
+        use director_machine::folders::Roots;
+        use director_machine::models::ModelServer;
+        use director_machine::protocol::{Offered, Shared};
+
+        use crate::chat_completions::fake::{Part, sse_bytes};
+
+        let h = harness(vec![]).await;
+        let reply = |text: &str| {
+            let finish = json!({ "model": "qwen3:8b",
+                                 "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }] });
+            Reply::stream(vec![Part::Bytes(sse_bytes(&[
+                delta(json!({ "content": text })),
+                finish,
+                json!("[DONE]"),
+            ]))])
+        };
+        let model = FakeEndpoint::start(vec![reply("Hello"), reply("Again")]).await;
+        let ann = h.user;
+        let (bob, engineering, gufo) =
+            h.db.call(move |conn| {
+                let bob = insert_user(conn, "bob@example.com");
+                let acme: i64 = conn.query_row(
+                    "INSERT INTO orgs (name) VALUES ('Acme') RETURNING id",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let engineering: i64 = conn.query_row(
+                    "INSERT INTO teams (org_id, name) VALUES (?1, 'Engineering') RETURNING id",
+                    [acme],
+                    |r| r.get(0),
+                )?;
+                conn.execute(
+                    "INSERT INTO org_members (org_id, user_id, role)
+                     VALUES (?1, ?2, 'owner'), (?1, ?3, 'member')",
+                    rusqlite::params![acme, ann.0, bob.0],
+                )?;
+                conn.execute(
+                    "INSERT INTO team_members (team_id, user_id) VALUES (?1, ?2), (?1, ?3)",
+                    rusqlite::params![engineering, ann.0, bob.0],
+                )?;
+                let gufo: i64 = conn.query_row(
+                    "INSERT INTO machines (user_id, name, os, token_hash)
+                     VALUES (?1, 'gufo', 'linux', 'gufo') RETURNING id",
+                    [ann.0],
+                    |r| r.get(0),
+                )?;
+                Ok((bob, engineering, gufo))
+            })
+            .await
+            .unwrap();
+        let machines = Arc::clone(&h.chat.env.machines);
+        let data = dunce::canonicalize(h.files.path().join("data")).unwrap();
+        let server = Arc::new(ModelServer::new(
+            model.base.as_str().trim_end_matches('/').to_owned(),
+        ));
+        let offered = Offered {
+            window: Some(32_768),
+        };
+        let serving = tokio::spawn({
+            let machines = Arc::clone(&machines);
+            let shared = Shared::new(data, Roots::Under(Vec::new()));
+            async move {
+                machines
+                    .serve_in_process(gufo, shared, Some((server, offered)))
+                    .await;
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !machines.is_online(gufo) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("gufo links");
+        // Ann's machine routes.
+        let as_ann = |method: Method, uri: String| {
+            let app = crate::machines::routes()
+                .layer(axum::Extension(ann))
+                .with_state(Arc::clone(&machines));
+            async move {
+                let request = Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(header::HOST, "127.0.0.1:7777")
+                    .body(Body::empty())
+                    .unwrap();
+                app.oneshot(request).await.unwrap().status()
+            }
+        };
+        let sharing = format!("/machines/{gufo}/model-teams/{engineering}");
+        let refused = |sent: Result<SendReply, SessionError>| match sent {
+            Err(SessionError::NotConfigured(why)) => why,
+            other => panic!("{other:?}"),
+        };
+        let replied = |entries: &[ChatEntry]| match entries.last() {
+            Some(ChatEntry::Assistant { text, cost, .. }) => {
+                (text.clone(), cost.map(UsdNanos::nanos))
+            }
+            _ => panic!("{:?}", kinds(entries)),
+        };
+        let new_chat = json!({ "text": "hi", "provider": "machine", "model": "qwen3:8b",
+                               "model_machine_id": gufo, "team_id": engineering,
+                               "hidden_toolsets": [], "tool_policies": {} });
+
+        // Not shared yet: Bob's chat can't name it.
+        let (status, body) = call(
+            &app_as(&h, bob),
+            Method::POST,
+            "/sessions",
+            Some(new_chat.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+        // Shared with Engineering, Bob's chat there runs on gufo, free.
+        assert_eq!(
+            as_ann(Method::PUT, sharing.clone()).await,
+            StatusCode::NO_CONTENT
+        );
+        let (status, body) =
+            call(&app_as(&h, bob), Method::POST, "/sessions", Some(new_chat)).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let bobs = body["session"]["id"].as_i64().unwrap();
+        h.ended(bobs).await;
+        assert_eq!(
+            replied(&h.transcript_of(bobs).await),
+            (Some("Hello".to_owned()), Some(0))
+        );
+        let served_by: Option<i64> =
+            h.db.call(move |conn| {
+                conn.query_row(
+                    "SELECT model_machine_id FROM chat_entries
+                     WHERE session_id = ?1 AND kind = 'assistant'",
+                    [bobs],
+                    |row| row.get(0),
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(served_by, Some(gufo));
+
+        // Unshared, it makes no call and keeps gufo; shared again, it goes on.
+        assert_eq!(
+            as_ann(Method::DELETE, sharing.clone()).await,
+            StatusCode::NO_CONTENT
+        );
+        let sent = h.chat.send(bob, bobs, "more".into(), None).await;
+        assert_eq!(refused(sent), NotReady::NotShared);
+        let uri = format!("/sessions/{bobs}");
+        let (_, body) = call(&app_as(&h, bob), Method::GET, &uri, None).await;
+        assert_eq!(body["session"]["model_machine_id"], json!(gufo));
+        assert_eq!(
+            as_ann(Method::PUT, sharing.clone()).await,
+            StatusCode::NO_CONTENT
+        );
+        h.chat
+            .send(bob, bobs, "more".into(), None)
+            .await
+            .expect("the turn starts");
+        h.ended(bobs).await;
+        assert_eq!(
+            replied(&h.transcript_of(bobs).await),
+            (Some("Again".to_owned()), Some(0))
+        );
+
+        // It can't move to Bob's personal team, which gufo isn't shared with.
+        let home = team_of(&h.db, bob).id;
+        let (status, body) = call(
+            &app_as(&h, bob),
+            Method::PATCH,
+            &uri,
+            Some(json!({ "team_id": home })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["error"],
+            "gufo's models aren't shared with that team; pick another model first"
+        );
+
+        // Engineering deleted, the chat is at home, where gufo isn't shared.
+        h.db.call(move |conn| {
+            teams::move_chats_home(conn, engineering)?;
+            conn.execute("DELETE FROM teams WHERE id = ?1", [engineering])
+        })
+        .await
+        .unwrap();
+        let sent = h.chat.send(bob, bobs, "still?".into(), None).await;
+        assert_eq!(refused(sent), NotReady::NotShared);
+
+        // Removed, gufo leaves Bob's chat too: it needs another model.
+        assert_eq!(
+            as_ann(Method::DELETE, format!("/machines/{gufo}")).await,
+            StatusCode::NO_CONTENT
+        );
+        let sent = h.chat.send(bob, bobs, "and now?".into(), None).await;
+        assert_eq!(refused(sent), NotReady::NoMachine);
+        serving.abort();
+    }
+
+    /// A teammate's foreman on a machine shared with its team sees it in `overview` as
+    /// `gufo (Test)`, for models only; a hire on its model, or naming it so, runs there; a machine
+    /// that isn't shared can't be named.
+    #[tokio::test]
+    async fn an_agent_hires_onto_a_machine_shared_with_its_team_named_with_its_owner() {
+        use director_machine::folders::Roots;
+        use director_machine::models::ModelServer;
+        use director_machine::protocol::{Offered, Shared};
+
+        use crate::chat_completions::fake::{Part, sse_bytes};
+
+        let h = harness(vec![]).await;
+        let streamed = |events: Vec<Value>| Reply::stream(vec![Part::Bytes(sse_bytes(&events))]);
+        let finish = |reason: &str| {
+            json!({ "model": "qwen3:8b",
+                    "choices": [{ "index": 0, "delta": {}, "finish_reason": reason }] })
+        };
+        let calls = |calls: &[(&str, &str, Value)]| {
+            let mut events: Vec<Value> = calls
+                .iter()
+                .enumerate()
+                .map(|(index, (id, name, arguments))| {
+                    delta(
+                        json!({ "tool_calls": [{ "index": index, "id": id, "type": "function",
+                        "function": { "name": name, "arguments": arguments.to_string() } }] }),
+                    )
+                })
+                .collect();
+            events.extend([finish("tool_calls"), json!("[DONE]")]);
+            streamed(events)
+        };
+        let on =
+            |machine: &str| json!({ "provider": "machine", "model": "qwen3:8b", "on": machine });
+        // The foreman's two calls, then whatever asks next (its next call, the workers', the
+        // reports' turns) is answered with a final one.
+        let mut script = vec![
+            calls(&[("o", "overview", json!({}))]),
+            calls(&[
+                (
+                    "d1",
+                    "delegate",
+                    json!({ "brief": "On my model.", "budget_usd": 0.01 }),
+                ),
+                (
+                    "d2",
+                    "delegate",
+                    json!({ "brief": "Named.", "budget_usd": 0.01, "model": on("gufo (Test)") }),
+                ),
+                (
+                    "d3",
+                    "delegate",
+                    json!({ "brief": "Unshared.", "budget_usd": 0.01, "model": on("attic (Test)") }),
+                ),
+            ]),
+        ];
+        script.extend((0..8).map(|_| {
+            streamed(vec![
+                delta(json!({ "content": "Done." })),
+                finish("stop"),
+                json!("[DONE]"),
+            ])
+        }));
+        let model = FakeEndpoint::start(script).await;
+        let ann = h.user;
+        let (bob, foreman, gufo) =
+            h.db.call(move |conn| {
+                let bob = insert_user(conn, "bob@example.com");
+                let acme: i64 = conn.query_row(
+                    "INSERT INTO orgs (name) VALUES ('Acme') RETURNING id",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let engineering: i64 = conn.query_row(
+                    "INSERT INTO teams (org_id, name) VALUES (?1, 'Engineering') RETURNING id",
+                    [acme],
+                    |r| r.get(0),
+                )?;
+                conn.execute(
+                    "INSERT INTO org_members (org_id, user_id, role)
+                     VALUES (?1, ?2, 'owner'), (?1, ?3, 'member')",
+                    rusqlite::params![acme, ann.0, bob.0],
+                )?;
+                conn.execute(
+                    "INSERT INTO team_members (team_id, user_id) VALUES (?1, ?2), (?1, ?3)",
+                    rusqlite::params![engineering, ann.0, bob.0],
+                )?;
+                let add = |name: &str| {
+                    conn.query_row(
+                        "INSERT INTO machines (user_id, name, os, token_hash)
+                         VALUES (?1, ?2, 'linux', ?2) RETURNING id",
+                        rusqlite::params![ann.0, name],
+                        |r| r.get::<_, i64>(0),
+                    )
+                };
+                let (gufo, _attic) = (add("gufo")?, add("attic")?);
+                conn.execute(
+                    "INSERT INTO machine_model_teams (machine_id, team_id) VALUES (?1, ?2)",
+                    [gufo, engineering],
+                )?;
+                let team = teams::usable(conn, bob, engineering)?.expect("its member may use it");
+                let foreman = sessions::create(
+                    conn,
+                    sessions::Owner { user: bob, team },
+                    "bob's",
+                    "qwen3:8b",
+                    &Default::default(),
+                    "machine",
+                    CallOptions::default(),
+                )?
+                .id;
+                conn.execute(
+                    "UPDATE chat_sessions SET model_machine_id = ?2, role = 'foreman',
+                         budget_nanos = 100000000, max_output_tokens = 1000
+                     WHERE id = ?1",
+                    [foreman, gufo],
+                )?;
+                Ok((bob, foreman, gufo))
+            })
+            .await
+            .unwrap();
+        let machines = Arc::clone(&h.chat.env.machines);
+        let data = dunce::canonicalize(h.files.path().join("data")).unwrap();
+        let server = Arc::new(ModelServer::new(
+            model.base.as_str().trim_end_matches('/').to_owned(),
+        ));
+        let offered = Offered {
+            window: Some(32_768),
+        };
+        let serving = tokio::spawn({
+            let machines = Arc::clone(&machines);
+            let shared = Shared::new(data, Roots::Under(Vec::new()));
+            async move {
+                machines
+                    .serve_in_process(gufo, shared, Some((server, offered)))
+                    .await;
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !machines.is_online(gufo) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("gufo links");
+
+        h.chat
+            .send(bob, foreman, "hire".into(), None)
+            .await
+            .expect("the turn starts");
+        h.chat.wait_for_turn(foreman).await;
+        let got = results(&h.transcript_of(foreman).await);
+        let seen: Value = serde_json::from_str(&got[0].1).unwrap();
+        assert_eq!(
+            seen["machines"],
+            json!([{ "name": "gufo (Test)", "online": true, "offers_models": true,
+                     "models_only": true }])
+        );
+        assert_eq!(
+            (
+                &seen["models"][0]["on"],
+                &seen["models"][0]["window_tokens"]
+            ),
+            (&json!("gufo (Test)"), &json!(32_768))
+        );
+        for (hired, result) in [&got[1], &got[2]].into_iter().enumerate() {
+            assert!(
+                result.1.contains("with machine qwen3:8b on gufo (Test)") && !result.2,
+                "{hired}: {result:?}"
+            );
+        }
+        assert_eq!(
+            (got[3].1.as_str(), got[3].2),
+            (
+                "no machine named \"attic (Test)\"; overview lists them",
+                true
+            )
+        );
+        let workers: Vec<(i64, Option<i64>)> =
+            h.db.call(move |conn| {
+                conn.prepare(
+                    "SELECT id, model_machine_id FROM chat_sessions WHERE parent_id = ?1
+                     ORDER BY id",
+                )?
+                .query_map([foreman], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            workers.iter().map(|(_, on)| *on).collect::<Vec<_>>(),
+            [Some(gufo), Some(gufo)]
+        );
+        for (worker, _) in workers {
+            until(&h, worker, &["user", "assistant"]).await;
+        }
+        h.chat.wait_idle().await;
+        serving.abort();
     }
 
     async fn running(h: &Harness) -> Option<String> {

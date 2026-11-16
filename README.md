@@ -372,8 +372,8 @@ folder** makes one in it, if that folder is shared, and adds it to the chat: fro
 can start in a repo that doesn't exist yet. The machine makes one level only, and refuses a name
 that already exists. The server must be `https://`, or plain
 `http://` to the same computer. Removing the machine (Settings → Machines) stops its token at
-once, its chats lose their folders, and those whose model ran on it need another; the program
-then exits saying so.
+once, its chats lose their folders, and every chat whose model ran on it, a teammate's too,
+needs another; the program then exits saying so.
 
 ### Models on a machine
 
@@ -399,6 +399,22 @@ director-machine models http://127.0.0.1:11434/v1 --window 32768
 A chat picks one of its models in the model dropdown, under More models → On \<machine\>; the
 model's chip then names the machine. The machine must be online for the chat's calls, and
 Settings → Machines shows which machines offer models.
+
+**Sharing its models with a team.** In Settings → Machines, a machine that offers models has
+**Share models with**: a box for each team of an organization you may use.
+
+- The team's members then find its models under More models → On \<machine\> · \<you\>, and their
+  chats in that team run them on your machine, free. Their agents can hire onto it too; to them
+  it is `<machine> (<you>)`.
+- Its folders, shell and lock stay yours alone. Members see its name, yours, and whether it is
+  online; nothing else of it.
+- Their conversations reach your machine and its model server, which can log them.
+- You, or the organization's owners and admins, stop a share there or in Settings →
+  Organizations. The team's chats on it then make no call until it's shared again or they pick
+  another model. The same holds while you're out of the team.
+- One model server shared by many people queues their calls, and a long reply's wait counts
+  toward its time limit: with more than a few people on one GPU at once, long replies can time
+  out.
 
 Its config, holding the machine's token, is `machine.json`:
 

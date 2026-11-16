@@ -1,7 +1,6 @@
 import { Building2, Check, ChevronLeft, ChevronRight, ChevronUp, Pin } from "lucide-react";
 import { useEffect, useId, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
 import type { Effort } from "./bindings/Effort";
-import type { Machine } from "./bindings/Machine";
 import type { ModelPin } from "./bindings/ModelPin";
 import type { ProviderInfo } from "./bindings/ProviderInfo";
 import type { ProviderModel } from "./bindings/ProviderModel";
@@ -10,6 +9,7 @@ import {
   MACHINE_PROVIDER,
   levelChoices,
   levelLabel,
+  machineLabel,
   modelSource,
   moreRows,
   pickConfig,
@@ -17,6 +17,7 @@ import {
   pinnedList,
   samePin,
   togglePin,
+  type ModelMachine,
   type Pick,
 } from "./model-picker";
 import { pickable } from "./model-visibility";
@@ -37,12 +38,14 @@ type Side = "thinking" | "more";
  * The bottom bar's model dropdown: the team whose keys pay (when there is a choice), the pinned
  * models (and the chat's own, always), the chat's thinking level in a side menu, and every
  * provider's models under More models, where they are pinned and unpinned, then the models each
- * of the account's online machines offers (not pinned, in this version). Plain buttons rather
+ * online machine the chat may use offers: the account's, then those shared with its team, headed
+ * with their owner (not pinned, in this version). Plain buttons rather
  * than ARIA menu roles, since a More models row holds a pin button; a row that opens a side menu
  * says so with `aria-expanded`.
  */
 export function ModelMenu({ view }: { view: ChatView }) {
-  const { providers, modelLists, pins, visibility, setSettings, teams, machines, reloadMachines } = useShell();
+  const { providers, modelLists, pins, visibility, setSettings, teams, modelMachines, reloadModelMachines } =
+    useShell();
   const teamChoices = teams.status === "ready" ? teams.data : [];
   // A chat whose team its account may no longer use shows it, so it can move.
   const teamGone = view.teamId !== null && teams.status === "ready" && !teamChoices.some((t) => t.id === view.teamId);
@@ -80,8 +83,8 @@ export function ModelMenu({ view }: { view: ChatView }) {
       setOpen(opened);
       if (opened) {
         wantAll();
-        // Which machines are online and offer models now.
-        reloadMachines();
+        // Which machines are online and offer models now, and which are shared with the team.
+        reloadModelMachines();
         focusNext.current = ["[data-panel='main'] [aria-current='true']", "[data-panel='main'] [data-row]"];
       } else {
         setSide(null);
@@ -95,7 +98,7 @@ export function ModelMenu({ view }: { view: ChatView }) {
       element.removeEventListener("toggle", toggled);
       window.clearTimeout(closeTimer.current);
     };
-  }, [wantAll, reloadMachines]);
+  }, [wantAll, reloadModelMachines]);
 
   useEffect(() => {
     const root = menu.current;
@@ -117,9 +120,12 @@ export function ModelMenu({ view }: { view: ChatView }) {
     const list = source === null ? null : modelLists.get(source);
     return list?.status === "ready" ? list.data.models.find((m) => m.id === model) : undefined;
   };
-  const linked = machines.status === "ready" ? machines.data.machines : [];
+  const linked = modelMachines.status === "ready" ? modelMachines.data : [];
   const onMachine = view.provider === MACHINE_PROVIDER;
-  /** The machine the chat's model runs on; undefined for a provider's model, or once it was removed. */
+  /**
+   * The machine the chat's model runs on; undefined for a provider's model, or once it was removed
+   * or is no longer shared with the chat's team.
+   */
   const modelMachine = onMachine ? linked.find((m) => m.id === view.modelMachineId) : undefined;
   const current: ModelPin | null =
     view.provider !== null && view.model !== null ? { provider: view.provider, model: view.model } : null;
@@ -284,7 +290,7 @@ export function ModelMenu({ view }: { view: ChatView }) {
   };
 
   /** One machine's part of More models: the models its model server lists; nothing when a search leaves it empty. */
-  const machineSection = (machine: Machine): ReactNode => {
+  const machineSection = (machine: ModelMachine): ReactNode => {
     const list = modelLists.get(`machine:${machine.id}`);
     const needle = query.trim().toLowerCase();
     const rows = (list.status === "ready" ? list.data.models : [])
@@ -307,8 +313,8 @@ export function ModelMenu({ view }: { view: ChatView }) {
     }
     if (note === null && rows.length === 0) return null;
     return (
-      <section key={`machine:${machine.id}`} aria-label={`Models on ${machine.name}`}>
-        <h3 className="menu-heading">On {machine.name}</h3>
+      <section key={`machine:${machine.id}`} aria-label={`Models on ${machineLabel(machine)}`}>
+        <h3 className="menu-heading">On {machineLabel(machine)}</h3>
         {note}
         {rows.map((model) => (
           <button
@@ -389,7 +395,11 @@ export function ModelMenu({ view }: { view: ChatView }) {
                 const listed = source !== null && modelLists.get(source).status === "ready";
                 const label =
                   isCurrent && onMachine
-                    ? (modelMachine?.name ?? (machines.status === "ready" ? "removed machine" : ""))
+                    ? modelMachine === undefined
+                      ? modelMachines.status === "ready"
+                        ? "machine unavailable"
+                        : ""
+                      : machineLabel(modelMachine)
                     : labelOf(pin.provider);
                 return (
                   <button
@@ -416,12 +426,20 @@ export function ModelMenu({ view }: { view: ChatView }) {
                   </button>
                 );
               })}
-              {onMachine && modelMachine === undefined && machines.status === "ready" && (
-                <p className="menu-note error">This chat's model was on a machine that was removed; pick another.</p>
+              {onMachine && modelMachine === undefined && modelMachines.status === "ready" && (
+                <p className="menu-note error">
+                  This chat's model machine was removed or isn't shared with its team now; pick another.
+                </p>
               )}
               {modelMachine !== undefined && !modelMachine.online && (
                 <p className="menu-note muted small">
-                  {modelMachine.name} is offline: start <code>director-machine run</code> there.
+                  {modelMachine.owner === null ? (
+                    <>
+                      {modelMachine.name} is offline: start <code>director-machine run</code> there.
+                    </>
+                  ) : (
+                    `${machineLabel(modelMachine)} is offline.`
+                  )}
                 </p>
               )}
               {pins.pins.status === "error" && (

@@ -21,11 +21,12 @@ import type { ProviderModels } from "./bindings/ProviderModels";
 import type { Session } from "./bindings/Session";
 import type { SessionContext } from "./bindings/SessionContext";
 import type { SessionDefaults } from "./bindings/SessionDefaults";
+import type { TeamMachine } from "./bindings/TeamMachine";
 import type { ToolsetInfo } from "./bindings/ToolsetInfo";
 import type { User } from "./bindings/User";
 import type { VisibilityRule } from "./bindings/VisibilityRule";
 import { errorText } from "./load";
-import { modelSource, sourceMachine } from "./model-picker";
+import { modelMachines, modelSource, sourceMachine, type ModelMachine } from "./model-picker";
 import { usePrefs } from "./prefs";
 import type { SettingsTab } from "./settings-dialog";
 import { usableTeams, type UsableTeam } from "./teams";
@@ -37,6 +38,8 @@ export type Loadable<T> =
   | { status: "error"; message: string };
 
 const LOADING = { status: "loading" } as const;
+/** One empty list, so a hook that depends on the machines doesn't rerun for a new one each render. */
+const NO_MACHINES: readonly ModelMachine[] = [];
 
 /**
  * GET `path` when the component mounts, when `path` or `key` change, and when the returned
@@ -296,15 +299,15 @@ export interface ModelLists {
 }
 
 /**
- * The models `team`'s keys reach, and the account's machines offer. The open chat's list
- * (`current`) is always wanted; the others once `wantAll` is called. A list is asked for again
- * when its provider's readiness changes (a key saved or removed) or its machine comes online or
- * starts offering models, and on `reload`; until the answer comes, the last one for that team
- * shows.
+ * The models `team`'s keys reach, and the machines `linked` (the account's, and those shared with
+ * the team) offer. The open chat's list (`current`) is always wanted; the others once `wantAll`
+ * is called. A list is asked for again when its provider's readiness changes (a key saved or
+ * removed) or its machine comes online or starts offering models, and on `reload`; until the
+ * answer comes, the last one for that team shows.
  */
 function useModelLists(
   providers: Loadable<ProviderInfo[]>,
-  machines: Loadable<MachineList>,
+  linked: readonly ModelMachine[],
   current: string | null,
   team: number | null,
 ): ModelLists {
@@ -317,7 +320,6 @@ function useModelLists(
   const wanted = useMemo(() => {
     if (team === null) return [];
     const known = providers.status === "ready" ? providers.data : [];
-    const linked = machines.status === "ready" ? machines.data.machines : [];
     const ids = new Set(
       all
         ? [
@@ -337,11 +339,11 @@ function useModelLists(
           : `${info === undefined ? "unknown" : providerReady(info)}`;
       const path =
         machineId !== null
-          ? `/machines/${machineId}/models`
+          ? `/machines/${machineId}/models?team=${team}`
           : `/providers/${encodeURIComponent(id)}/models?team=${team}`;
       return { key: `${team}:${id}`, path, request: `${state}:${ticks[id] ?? 0}` };
     });
-  }, [providers, machines, current, all, ticks, team]);
+  }, [providers, linked, current, all, ticks, team]);
   useEffect(() => {
     for (const { key, path, request } of wanted) {
       if (asked.current[key] === request) continue;
@@ -404,6 +406,14 @@ interface ShellState {
    */
   machines: Loadable<MachineList>;
   reloadMachines: () => void;
+  /**
+   * The machines the open chat (with none open, the personal team) may run its model on: the
+   * account's, then those shared with its team (`modelMachines`); loading until the account's
+   * are, and without the shared ones while they can't be read.
+   */
+  modelMachines: Loadable<ModelMachine[]>;
+  /** Loads both of those lists again. */
+  reloadModelMachines: () => void;
   /** The orgs the account is in, its personal one first, with their members and teams. */
   orgs: Loadable<Org[]>;
   reloadOrgs: () => void;
@@ -446,11 +456,26 @@ export function ShellProvider({ user, children }: { user: User; children: ReactN
   );
   const team = view?.teamId ?? (teams.status === "ready" ? (teams.data[0]?.id ?? null) : null);
   const [providers, reloadProviders] = useLoad<ProviderInfo[]>(team === null ? null : `/providers?team=${team}`);
+  const [teamMachines, reloadTeamMachines] = useLoad<TeamMachine[]>(team === null ? null : `/teams/${team}/machines`);
   const visibility = useVisibility();
   const pins = usePins();
 
+  const usableMachines = useMemo<Loadable<ModelMachine[]>>(() => {
+    if (machines.status !== "ready") return machines;
+    const shared = teamMachines.status === "ready" ? teamMachines.data : [];
+    return { status: "ready", data: modelMachines(machines.data.machines, shared) };
+  }, [machines, teamMachines]);
+  const reloadModelMachines = useCallback(() => {
+    reloadMachines();
+    reloadTeamMachines();
+  }, [reloadMachines, reloadTeamMachines]);
   const source = view?.provider == null ? null : modelSource(view.provider, view.modelMachineId);
-  const modelLists = useModelLists(providers, machines, source, team);
+  const modelLists = useModelLists(
+    providers,
+    usableMachines.status === "ready" ? usableMachines.data : NO_MACHINES,
+    source,
+    team,
+  );
   const models = source === null ? LOADING : modelLists.get(source);
   const reloadModels = useCallback(() => {
     if (source !== null) modelLists.reload(source);
@@ -483,6 +508,8 @@ export function ShellProvider({ user, children }: { user: User; children: ReactN
       reloadProviders,
       machines,
       reloadMachines,
+      modelMachines: usableMachines,
+      reloadModelMachines,
       orgs,
       reloadOrgs,
       teams,
@@ -508,6 +535,8 @@ export function ShellProvider({ user, children }: { user: User; children: ReactN
       reloadProviders,
       machines,
       reloadMachines,
+      usableMachines,
+      reloadModelMachines,
       orgs,
       reloadOrgs,
       teams,

@@ -19,7 +19,7 @@ use crate::auth::UserId;
 use crate::chat_completions::ChatError;
 use crate::http::ApiError;
 use crate::inference::{Inference, ProviderModels, list_failure};
-use crate::machines;
+use crate::machines::{self, ModelAccess};
 use crate::openrouter::{self, ModelId};
 use crate::pricing;
 use crate::relay::RelayError;
@@ -83,6 +83,8 @@ pub enum NotReady {
     OwnersOnly { label: &'static str },
     /// Provider `machine` with no machine: the one its model was on was removed.
     NoMachine,
+    /// Provider `machine`, on a machine the chat may not use now (`machines::model_access`).
+    NotShared,
     /// The machine is linked but offers no model server.
     NoModels,
 }
@@ -99,6 +101,9 @@ impl fmt::Display for NotReady {
             }
             NotReady::NoMachine => f.write_str(
                 "This chat's model was on a machine that was removed; pick another model",
+            ),
+            NotReady::NotShared => f.write_str(
+                "This chat's model machine isn't shared with its team; pick another model",
             ),
             NotReady::NoModels => f.write_str(
                 "the machine offers no models; run `director-machine models <url>` on it",
@@ -459,20 +464,23 @@ async fn models(
     ))
 }
 
-/// `GET /api/machines/:id/models`: the models one of the caller's machines offers (`director-machine
-/// models`), free, each with the window its owner stated. 404 when the machine isn't the caller's;
-/// 503 while it is offline or offers no models; 504 when it doesn't answer in 20 s; 502 for any
-/// other failure.
+/// `GET /api/machines/:id/models?team=`: the models a machine offers (`director-machine models`),
+/// free, each with the window its owner stated, for the caller's chats in the team (`Team`: their
+/// personal team without `?team=`). 404 when those chats may not use it
+/// (`machines::model_access`); 503 while it is offline or offers no models; 504 when it doesn't
+/// answer in 20 s; 502 for any other failure.
 async fn machine_models(
     State(inference): State<Arc<Inference>>,
     Extension(user): Extension<UserId>,
+    team: Team,
     Path(id): Path<i64>,
 ) -> Result<Json<ProviderModels>, ApiError> {
-    let machine = inference
-        .machines()
-        .find(user, id)
-        .await?
-        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such machine"))?;
+    let machine = match inference.machines().model_access(user, team.id, id).await? {
+        ModelAccess::Usable(machine) => machine,
+        ModelAccess::NotShared | ModelAccess::Gone => {
+            return Err(ApiError::new(StatusCode::NOT_FOUND, "no such machine"));
+        }
+    };
     if !inference.machines().is_online(id) {
         let why = machines::unavailable(&machine.name, &RelayError::Offline);
         return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, why));

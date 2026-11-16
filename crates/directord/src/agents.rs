@@ -6,7 +6,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::auth::UserId;
 use crate::chat_store::{self, PATH};
-use crate::machines::OnMachine;
+use crate::machines::{self, OnMachine, SharedMachine};
 use crate::sessions::{AgentRef, Role};
 
 /// Most levels of agents below a foreman: managers on the first two, workers on any of the three.
@@ -74,6 +74,56 @@ pub fn machine_named(
         },
     )
     .optional()
+}
+
+/// How an agent names a machine whose models it may run on (`overview`, `delegate`'s `on`): one of
+/// its account's by name, one shared with its team as `gufo (Ana)`, so neither is taken for the
+/// other.
+pub fn shared_label(shared: &SharedMachine) -> String {
+    format!("{} ({})", shared.machine.name, shared.owner_name)
+}
+
+/// The machines shared with team `team` whose models an agent of `user`'s there may run on, its
+/// account's own left out, as `machines::shared_with` lists them.
+pub fn shared_machines(
+    conn: &Connection,
+    user: UserId,
+    team: i64,
+) -> rusqlite::Result<Vec<SharedMachine>> {
+    let mut shared = machines::shared_with(conn, user, team)?;
+    shared.retain(|machine| machine.owner != user);
+    Ok(shared)
+}
+
+/// The machine `on` names for a model of an agent of `user`'s in team `team`, as `overview` lists
+/// it: one of `user`'s by name (`machine_named`), else one shared with the team by its label.
+pub fn model_machine_named(
+    conn: &Connection,
+    user: UserId,
+    team: i64,
+    on: &str,
+) -> rusqlite::Result<Option<OnMachine>> {
+    if let Some(own) = machine_named(conn, user, on)? {
+        return Ok(Some(own));
+    }
+    Ok(shared_machines(conn, user, team)?
+        .into_iter()
+        .find(|shared| shared_label(shared) == on)
+        .map(|shared| shared.machine))
+}
+
+/// `machine`'s name as an agent of `user`'s in team `team` sees it: its own name for one of
+/// `user`'s, `shared_label` for one shared with the team.
+pub fn machine_label(
+    conn: &Connection,
+    user: UserId,
+    team: i64,
+    machine: &OnMachine,
+) -> rusqlite::Result<String> {
+    Ok(shared_machines(conn, user, team)?
+        .iter()
+        .find(|shared| shared.machine.id == machine.id)
+        .map_or_else(|| machine.name.clone(), shared_label))
 }
 
 /// Session `id` as an agent, and the agent that hired it; `None` for a plain chat.

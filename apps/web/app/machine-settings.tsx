@@ -14,8 +14,9 @@ const REFRESH_MS = 5000;
 /**
  * Settings → Machines: the computers running `director-machine` whose folders chats can work in,
  * whether each is online and offers models, what each shares (whole drives tagged), its lock with
- * Unlock or Lock now, and how to add one. Shares and the lock itself are set on the machine. Removing one stops its token at once, its
- * chats lose their folders, and those whose model ran on it need another.
+ * Unlock or Lock now, the teams its models are shared with, and how to add one. Shares and the
+ * lock itself are set on the machine. Removing one stops its token at once, its chats lose their
+ * folders, and every chat whose model ran on it, a teammate's too, needs another.
  */
 export function MachineSettings() {
   const { machines, reloadMachines } = useShell();
@@ -95,7 +96,7 @@ function MachineRow({ machine, onChange }: { machine: Machine; onChange: () => v
   }
 
   async function remove() {
-    const warning = `Remove ${machine.name}? It disconnects now, and its chats lose its folders and models.`;
+    const warning = `Remove ${machine.name}? It disconnects now. Your chats lose its folders, and every chat on its models, teammates' too, needs another.`;
     if (!window.confirm(warning)) return;
     setPending(true);
     setError(null);
@@ -125,6 +126,7 @@ function MachineRow({ machine, onChange }: { machine: Machine; onChange: () => v
             {error}
           </p>
         )}
+        <ModelTeams machine={machine} onChange={onChange} />
       </td>
       <td>
         {machine.online ? (
@@ -161,6 +163,54 @@ function MachineRow({ machine, onChange }: { machine: Machine; onChange: () => v
         </button>
       </td>
     </tr>
+  );
+}
+
+/**
+ * Which teams' chats may run their models on `machine`: a box for each team of an org the account
+ * may use. Shown while the machine offers models, or is shared with one of those teams already.
+ */
+function ModelTeams({ machine, onChange }: { machine: Machine; onChange: () => void }) {
+  const { teams } = useShell();
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const choices = teams.status === "ready" ? teams.data.filter((team) => !team.personal) : [];
+  const shared = choices.some((team) => machine.model_teams.includes(team.id));
+  if (choices.length === 0 || !(machine.offers_models || shared)) return null;
+
+  async function toggle(team: number, share: boolean) {
+    setPending(true);
+    setError(null);
+    try {
+      await api<void>(`/machines/${machine.id}/model-teams/${team}`, { method: share ? "PUT" : "DELETE" });
+      onChange();
+    } catch (cause) {
+      setError(errorText(cause));
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return (
+    <fieldset className="team-picks small">
+      <legend>Share models with</legend>
+      {choices.map((team) => (
+        <label key={team.id}>
+          <input
+            type="checkbox"
+            checked={machine.model_teams.includes(team.id)}
+            disabled={pending}
+            onChange={(event) => void toggle(team.id, event.target.checked)}
+          />{" "}
+          {team.label}
+        </label>
+      ))}
+      {error && (
+        <p role="alert" className="error">
+          {error}
+        </p>
+      )}
+    </fieldset>
   );
 }
 

@@ -28,6 +28,12 @@ shares: Array<SharedFolder>,
  */
 lock: LockState, 
 /**
+ * The teams (`GET /api/orgs`) its models are shared with, by id, ascending
+ * (`PUT /api/machines/:id/model-teams/:team`): their members' chats in that team may run
+ * their models on it, while its owner may still use the team. Only its owner gets `Machine`.
+ */
+model_teams: Array<number>, 
+/**
  * When its link last opened or closed. UTC, RFC 3339 with milliseconds.
  */
 last_seen_at: string, created_at: string, };

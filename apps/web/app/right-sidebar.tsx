@@ -12,7 +12,7 @@ import { contextUsage, meterRows, usageLabel } from "./context-usage";
 import { ESTIMATE_NOTE, EstimateInfo } from "./estimate-info";
 import { compactTokens } from "./format";
 import { errorText } from "./load";
-import { MACHINE_PROVIDER } from "./model-picker";
+import { MACHINE_PROVIDER, machineLabel } from "./model-picker";
 import { formatCost, formatUsd } from "./money";
 import { openRight, setPrefs, usePrefs, type RightTab } from "./prefs";
 import { formatDateTime, formatPrice, formatTokens } from "./usage";
@@ -120,12 +120,18 @@ function Pending({ what, state, retry }: { what: string; state: Loadable<unknown
  * in the top bar.
  */
 function ConfigTab({ view }: { view: ChatView }) {
-  const { models, reloadModels, providers, machines } = useShell();
+  const { models, reloadModels, providers, modelMachines } = useShell();
   const provider = providers.status === "ready" ? providers.data.find((p) => p.id === view.provider) : undefined;
   const onMachine = view.provider === MACHINE_PROVIDER;
   const machine =
-    onMachine && machines.status === "ready" ? machines.data.machines.find((m) => m.id === view.modelMachineId) : undefined;
-  const providerLabel = onMachine ? (machine?.name ?? "a removed machine") : (provider?.label ?? view.provider ?? "");
+    onMachine && modelMachines.status === "ready"
+      ? modelMachines.data.find((m) => m.id === view.modelMachineId)
+      : undefined;
+  const providerLabel = onMachine
+    ? machine === undefined
+      ? "an unavailable machine"
+      : machineLabel(machine)
+    : (provider?.label ?? view.provider ?? "");
   const listed = models.status === "ready" ? models.data : null;
   const current = listed?.models.find((m) => m.id === view.model);
   return (
