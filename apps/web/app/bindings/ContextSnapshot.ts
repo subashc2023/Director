@@ -4,6 +4,7 @@ import type { HiredAs } from "./HiredAs";
 import type { InstructionFile } from "./InstructionFile";
 import type { Skill } from "./Skill";
 import type { TypeRef } from "./TypeRef";
+import type { WikiIndex } from "./WikiIndex";
 
 /**
  * What a `system` or `context` entry describes: the chat's computer, folders, date, instruction
@@ -30,6 +31,11 @@ hired_as: HiredAs | null,
  * For an agent that hires: the types it can hire (`agent_types`), which the prompt lists.
  */
 agent_types: Array<TypeRef>, 
+/**
+ * The team wiki's index page as the model was told it, for a chat offered the wiki tools;
+ * `null` when the team has none.
+ */
+wiki_index: WikiIndex | null, 
 /**
  * Where the chat's tools run: a machine's name, or the Director's own server.
  */

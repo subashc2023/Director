@@ -112,7 +112,11 @@ pushed).
     pinned tool lists (scratchpad `wiki_pins.py`, exact replacements, counted), the foreman's
     worst case (prompt now about 2,400 tokens: the `make_foreman` range is $0.005 to $0.008),
     and `a_huge_unknown_tool_name_is_not_echoed_whole` now checks the echo is the name's first
-    64 characters, where it bounded the whole message, which lists every tool.
+    64 characters, where it bounded the whole message, which lists every tool. Commit `c1b98f5`.
+  - 4c **built:** the index only for a chat offered the wiki tools (it asks the model to keep it
+    current). `read_context` takes the team and loads it, so it is fallible now; the fallback
+    prompt for branches from before system entries leaves it out, as it leaves folder files out.
+    The harness test fails with the change detection off.
 
 ## Goal
 

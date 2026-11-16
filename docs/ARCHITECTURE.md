@@ -239,7 +239,10 @@ features:
       `GET/PUT/DELETE /api/teams/:id/wiki/page?path=` and `GET .../wiki/revisions?path=`; a
       `PUT` or `DELETE` names the revision it was made from, and another one now is a 409, so
       two people's changes never overwrite each other unseen. Only the team's members reach it;
-      anyone else gets a 404.
+      anyone else gets a 404. A chat offered the wiki tools is told its team's `index` page in
+      its system entry (8,000 characters at most, cut with a marker), labelled as the team's
+      shared knowledge to consult and keep current; a new revision of it comes as a context
+      entry, found by its SHA-256 as instruction files' changes are.
     - **Model tiers** (`tiers.rs`, migration 37). Each account may name a model for `fast`,
       `standard` and `strong` (`GET`/`PUT /api/models/tiers`, Settings → Models: a pinned model or
       a machine's). A hire names a caliber with `agents_delegate`'s `tier` instead of a `model`;

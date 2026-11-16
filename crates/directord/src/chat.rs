@@ -312,6 +312,7 @@ fn chat_context(
         },
         texts: Vec::new(),
         tool_specs: offered,
+        index: None,
     }
 }
 
@@ -998,28 +999,39 @@ impl Chat {
         }
     }
 
-    /// The chat's context as of now (`chat_context`), with its folders' instruction files and
-    /// skills, and for an agent that hires their agent types, as the computer holding them reads
-    /// them (`load_folders`). When they can't be read, the second value says why, and the branch
-    /// keeps the ones it had (`chat_store::refresh_context`).
+    /// The chat's context as of now (`chat_context`): for a chat offered the wiki, its `team`'s
+    /// wiki index; and its folders' instruction files and skills, and for an agent that hires
+    /// their agent types, as the computer holding them reads them (`load_folders`). When those
+    /// can't be read, the second value says why, and the branch keeps the ones it had
+    /// (`chat_store::refresh_context`).
     async fn read_context(
         &self,
-        who: Who,
+        (who, team): (Who, Option<i64>),
         machine: Option<&OnMachine>,
         folders: &[String],
         offered: Vec<ToolSpec>,
         this_computer: bool,
-    ) -> (ChatContext, Option<String>) {
+    ) -> rusqlite::Result<(ChatContext, Option<String>)> {
         let hires = agents::hires(who.0);
+        let wiki = offered.iter().any(|tool| tool.name == "wiki_read");
         let mut context = chat_context(who, machine, folders, offered);
+        if let (true, Some(team)) = (wiki, team) {
+            let index = self
+                .db
+                .call(move |conn| wiki::read(conn, team, wiki::INDEX))
+                .await?;
+            if let Some(index) = index {
+                context.set_wiki_index(index.revision, &index.text);
+            }
+        }
         if folders.is_empty() {
-            return (context, None);
+            return Ok((context, None));
         }
         let loaded = match self.load_folders(machine, folders, this_computer).await {
             Ok(loaded) => loaded,
             Err(why) => {
                 let why = format!("The folders' instructions weren't read: {why}");
-                return (context, Some(why));
+                return Ok((context, Some(why)));
             }
         };
         for file in loaded.instructions {
@@ -1040,7 +1052,7 @@ impl Chat {
             context.snapshot.agent_types = kinds.iter().map(|kind| kind.listed()).collect();
             context.snapshot.problems.extend(problems);
         }
-        (context, None)
+        Ok((context, None))
     }
 
     /// `folders`' instruction files, skills and agent types, as the computer holding them reads
@@ -1106,15 +1118,15 @@ impl Chat {
             .db
             .call(move |conn| sessions::settings(conn, id))
             .await?;
-        Ok(self
-            .read_context(
-                (settings.role, settings.parent, settings.agent_type.clone()),
-                settings.machine.as_ref(),
-                &settings.folders,
-                offered_tools(&settings),
-                settings.this_computer,
-            )
-            .await)
+        let who = (settings.role, settings.parent, settings.agent_type.clone());
+        self.read_context(
+            (who, settings.team.map(|team| team.id)),
+            settings.machine.as_ref(),
+            &settings.folders,
+            offered_tools(&settings),
+            settings.this_computer,
+        )
+        .await
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Turns> {
@@ -1266,13 +1278,13 @@ impl Chat {
         // Folders on this computer passed its check above, so the account may use it.
         let (context, unread) = self
             .read_context(
-                (role, None, None),
+                ((role, None, None), Some(team.id)),
                 machine.as_ref(),
                 &folders,
                 offered,
                 true,
             )
-            .await;
+            .await?;
         let machine_id = machine.map(|machine| machine.id);
 
         let title = sessions::title_from(&input.text);
@@ -9034,6 +9046,54 @@ mod tests {
             got[5],
             ("c6".to_owned(), "     1\tTOKEN=x\n".to_owned(), false)
         );
+    }
+
+    /// A chat offered the wiki is told its team's index in its system prompt, and a new revision
+    /// of it with its next message; one with the wiki hidden isn't told.
+    #[tokio::test]
+    async fn a_chat_is_told_its_teams_wiki_index_and_its_changes() {
+        let h = harness(vec![text_reply("a"), text_reply("b"), text_reply("c")]).await;
+        let (team, user) = (team_of(&h.db, h.user).id, h.user);
+        let index = move |text: &'static str| {
+            let by = wiki::Author::Person(user);
+            move |conn: &mut rusqlite::Connection| {
+                wiki::write(conn, team, wiki::INDEX, Some(text), by, None).map(|_| ())
+            }
+        };
+        h.db.call(index("- how/build: building")).await.unwrap();
+        h.say("one").await;
+        let prompt = h.request_messages(0)[0]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            prompt.ends_with("<wiki_index revision=\"1\">\n- how/build: building\n</wiki_index>"),
+            "{prompt}"
+        );
+
+        h.db.call(index("- how/build: building\n- how/release: releasing"))
+            .await
+            .unwrap();
+        h.say("two").await;
+        let told = h.request_messages(1).last().unwrap()["content"].clone();
+        let told = told.as_str().unwrap();
+        assert!(
+            told.starts_with("The chat's context changed:\n")
+                && told.ends_with(
+                    "<wiki_index revision=\"2\">\n- how/build: building\n- how/release: \
+                 releasing\n</wiki_index>\n\ntwo"
+                ),
+            "{told}"
+        );
+
+        let other = h.new_session("vendor/model").await;
+        patch_tools(&h, other, json!({ "hidden_toolsets": ["wiki"] })).await;
+        h.say_in(other, "three").await;
+        let prompt = h.request_messages(2)[0]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(!prompt.contains("wiki_index"), "{prompt}");
     }
 
     /// A chat writes, edits and reads its team's wiki; each change is a revision by its chat.

@@ -32,6 +32,8 @@ pub const MAX_PATH_CHARS: usize = 200;
 const MAX_MATCHES: usize = 200;
 /// Most pages `wiki_list` lists.
 const MAX_LISTED: usize = 500;
+/// The page every chat offered the wiki is told (`context::ChatContext::set_wiki_index`).
+pub const INDEX: &str = "index";
 
 /// Who made a revision.
 #[derive(Clone, Copy, Debug, PartialEq)]

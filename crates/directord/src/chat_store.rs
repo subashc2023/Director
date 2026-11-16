@@ -2287,6 +2287,7 @@ mod tests {
             },
             texts: Vec::new(),
             tool_specs: tools.iter().map(|name| spec(name)).collect(),
+            index: None,
         }
     }
 

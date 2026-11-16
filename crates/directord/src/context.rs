@@ -78,9 +78,37 @@ pub struct ChatContext {
     /// (Not `tools`: the snapshot's flag has that key.)
     #[serde(default)]
     pub tool_specs: Vec<ToolSpec>,
+    /// The team wiki's index as sent (`snapshot.wiki_index`), cut at `MAX_INDEX_CHARS`.
+    #[serde(default)]
+    pub index: Option<String>,
 }
 
+/// Longest the team wiki's index is told, in characters; the rest is cut, with a marker.
+pub const MAX_INDEX_CHARS: usize = 8_000;
+
 impl ChatContext {
+    /// Tells the chat the team wiki's index, at `revision`, whose text is `text`.
+    pub fn set_wiki_index(&mut self, revision: i64, text: &str) {
+        let (sent, cut) = match text.char_indices().nth(MAX_INDEX_CHARS) {
+            Some((end, _)) => (
+                format!(
+                    "{}\n[cut: the index is longer than {MAX_INDEX_CHARS} characters; wiki_read \
+                     reads it whole]",
+                    &text[..end]
+                ),
+                true,
+            ),
+            None => (text.to_owned(), false),
+        };
+        self.snapshot.wiki_index = Some(WikiIndex {
+            revision,
+            chars: u32::try_from(text.chars().count()).unwrap_or(u32::MAX),
+            sha256: format!("{:x}", Sha256::digest(text.as_bytes())),
+            cut,
+        });
+        self.index = Some(sent);
+    }
+
     /// Adds an instruction file whose text, as sent, is `text`.
     pub fn add_instructions(&mut self, path: String, text: String, cut: bool) {
         self.snapshot.instructions.push(InstructionFile {
@@ -146,6 +174,10 @@ pub fn system_text(context: &ChatContext) -> String {
             text.push_str(&instructions_block(&file.path, body));
         }
     }
+    if let (Some(index), Some(sent)) = (&snapshot.wiki_index, &context.index) {
+        text.push_str("\n\n");
+        text.push_str(&index_block(index.revision, sent));
+    }
     if !snapshot.skills.is_empty() {
         text.push_str("\n\n");
         text.push_str(&skills_block(&snapshot.skills));
@@ -195,6 +227,13 @@ pub fn change_text(before: &ContextSnapshot, now: &ChatContext) -> Option<String
         if !after.instructions.iter().any(|file| file.path == old.path) {
             parts.push(format!("- Instructions removed: {}", old.path));
         }
+    }
+    let sha = |index: &Option<WikiIndex>| index.as_ref().map(|index| index.sha256.clone());
+    if sha(&before.wiki_index) != sha(&after.wiki_index) {
+        parts.push(match (&after.wiki_index, &now.index) {
+            (Some(index), Some(sent)) => index_block(index.revision, sent),
+            _ => "- The team wiki's index: none now".to_owned(),
+        });
     }
     if before.skills != after.skills {
         parts.push(if after.skills.is_empty() {
@@ -265,6 +304,15 @@ fn skills_block(skills: &[Skill]) -> String {
     text
 }
 
+fn index_block(revision: i64, text: &str) -> String {
+    format!(
+        "The team's wiki: knowledge its people and agents share, in pages every chat in the team \
+         can read. Look in it before working something out again, and keep it current with \
+         wiki_write and wiki_edit; this index should list what is there.\n\
+         <wiki_index revision=\"{revision}\">\n{text}\n</wiki_index>"
+    )
+}
+
 fn types_block(types: &[TypeRef]) -> String {
     let mut text = "Agent types you can hire, by agents_delegate's type: each says what the agent \
                     is told, and may set its tools and model."
@@ -303,6 +351,10 @@ pub struct ContextSnapshot {
     /// For an agent that hires: the types it can hire (`agent_types`), which the prompt lists.
     #[serde(default)]
     pub agent_types: Vec<TypeRef>,
+    /// The team wiki's index page as the model was told it, for a chat offered the wiki tools;
+    /// `null` when the team has none.
+    #[serde(default)]
+    pub wiki_index: Option<WikiIndex>,
     /// Where the chat's tools run: a machine's name, or the Director's own server.
     pub computer: String,
     /// That computer's OS, as Rust names it (`windows`, `linux`, `macos`).
@@ -322,6 +374,18 @@ pub struct ContextSnapshot {
     pub skills: Vec<Skill>,
     /// What couldn't be read, and why: shown to the user, never sent to the model.
     pub problems: Vec<String>,
+}
+
+/// The team wiki's index as a chat was told it, without its text (the entry has it).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct WikiIndex {
+    pub revision: i64,
+    /// Its length, in characters.
+    pub chars: u32,
+    pub sha256: String,
+    /// Longer than `MAX_INDEX_CHARS`: the rest wasn't told.
+    pub cut: bool,
 }
 
 /// An instruction file the model was given, without its text (the entry has it).
