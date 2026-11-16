@@ -384,7 +384,19 @@ Its config, holding the machine's token, is `machine.json`:
 
 - **Where:** `%APPDATA%\Director` on Windows; `$XDG_CONFIG_HOME/director` or `~/.config/director` elsewhere; or the file `DIRECTOR_MACHINE_CONFIG` names.
 - **Access:** only its owner can read it on Unix, and `%APPDATA%` is the user's own on Windows.
-- **Served:** nothing in that folder is ever served.
+  Replacing it (`share`, `shell`, ...) keeps its owner and mode on Unix.
+- **Served:** the file tools never reach that folder. The shell runs as the program's user, so
+  it can read whatever that user can, this file included, unless the program runs as a user of
+  its own.
+
+### Running it as its own user
+
+[docs/machine-isolation.md](docs/machine-isolation.md) sets `director-machine` up to run as a
+separate, unprivileged user, on Windows and on Linux, so its shell reaches only what you share:
+not your profile, your SSH keys or other folders, and not its own config or program, which only
+an administrator can change. It covers whole-drive shares, git's ownership check
+(`safe.directory`) and the account's own push credentials. The Linux steps were checked in a
+container; the Windows steps haven't run yet.
 
 To start it at login, with the config in use now:
 

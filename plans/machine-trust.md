@@ -935,3 +935,22 @@ Approved 2026-11-15 with passkeys (question 1) and the other picks as written.
      `Limits`.
    - An older program ignores `"shell": false`, as it will the lock: downgrading turns the
      shell back on. Listed under risks already, for the lock.
+7. **The isolation walkthrough, done for Linux; Windows not run.** `docs/machine-isolation.md`
+   and the README's "Running it as its own user".
+   - **Found and fixed while writing it (730b663):** `save` replaced `machine.json` as a new
+     0600 file owned by whoever ran the command, so a root `share` would have locked the
+     isolated program out of its config. It now keeps the owner and mode on Unix. And the watch
+     re-reads an unusable config every check, since a permission fix changes neither the file's
+     time nor its size.
+   - **Linux, checked** in the pinned `rust:1.98-trixie` container: the crate's tests (61 + 14,
+     the Unix-only ones included), then steps 1-3 and 5-6 with a config written in place of
+     `join`. Every check came out as the doc says; the results are in the doc. The systemd
+     unit, and a push with a real GitHub token, are not checked.
+   - **Windows, not run:** Windows Sandbox isn't enabled on TOWER, and turning it on is a
+     Windows feature change for the owner, so I didn't. The doc says which steps are
+     unverified: whether a `C:\` grant reaches the profile, and the batch logon right for the
+     scheduled task. To check: enable Windows Sandbox (Turn Windows features on or off), or run
+     the steps in another disposable Windows VM.
+   - A second flaky test turned up under load,
+     `tests::stopping_stops_the_turns_ends_the_streams_and_returns`; it passed three times
+     alone, and the next full run passed it. Both flaky tests predate this plan.
