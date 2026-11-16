@@ -31,7 +31,9 @@ use crate::orgs::{self, Orgs};
 use crate::pins;
 use crate::providers;
 use crate::public_limit::{Address, PublicLimit};
+use crate::tiers;
 use crate::visibility;
+use crate::wiki;
 
 /// The long-lived services the routes use. Each feature's routes get only the part they need.
 pub struct AppState {
@@ -110,6 +112,8 @@ pub fn router(state: AppState, web_dir: Option<&Path>) -> io::Result<Router> {
         .merge(auth::routes().with_state(Arc::clone(&state.auth)))
         .merge(visibility::routes().with_state(state.db.clone()))
         .merge(pins::routes().with_state(state.db.clone()))
+        .merge(tiers::routes().with_state(state.db.clone()))
+        .merge(wiki::routes().with_state(state.db.clone()))
         .merge(ledger::routes().with_state(state.db))
         .merge(machines::routes().with_state(state.machines))
         .merge(orgs::routes().with_state(state.orgs))
@@ -1305,6 +1309,16 @@ mod tests {
             (Method::PUT, "/api/models/visibility"),
             (Method::GET, "/api/models/pins"),
             (Method::PUT, "/api/models/pins"),
+            (Method::GET, "/api/models/tiers"),
+            (Method::PUT, "/api/models/tiers"),
+            (Method::GET, "/api/teams/1/wiki"),
+            (Method::GET, "/api/teams/1/wiki/page?path=index"),
+            (Method::PUT, "/api/teams/1/wiki/page?path=index"),
+            (
+                Method::DELETE,
+                "/api/teams/1/wiki/page?path=index&revision=1",
+            ),
+            (Method::GET, "/api/teams/1/wiki/revisions?path=index"),
             (Method::GET, "/api/folders"),
             (Method::GET, "/api/no-such-route"),
             (Method::GET, "/api/health/"),

@@ -149,10 +149,21 @@ features:
       the session's limit to the model's own, or unset where the provider doesn't say (Ollama).
       A chat keeps the limit it has until a model is chosen. The daemon checks only that
       it is at least 1. A call's timeout grows with its limit (`plans/reply-length.md`).
-  - **Tools come in toolsets:**
-    - `usage`: `get_budget`, which reads Usage;
-    - `calculator`: `calculate`, arithmetic in 64-bit floating point, for testing tool calls;
-    - `agents`: `delegate` and `overview`, offered only to a foreman or a manager (below).
+  - **Tools come in toolsets,** and each tool is named `<toolset>_<verb>` (a toolset id is
+    lowercase letters, and `mcp` is left for MCP servers' tools, `mcp__<server>__<tool>`):
+    - `usage`: `usage_openrouter_credits`, which reads OpenRouter's credits and this key's spend;
+    - `history`: `history_search` and `history_read`, which find and read what a compaction took
+      out of the model's context (below);
+    - `files`: `files_list`, `files_read`, `files_search`, `files_write` and `files_edit`, and
+      `shell`: `shell_run`, both run by the machine holding the chat's folders;
+    - `agents`: `agents_delegate` and `agents_overview`, offered only to a foreman or a manager
+      (below).
+  - **Old tool names** (before `plans/superagent.md` Phase 2: `read_file`, `shell`, `delegate`,
+    `get_budget`…) still reach their tool (`tools::canonical`), for good: chats under way froze
+    them, stored calls keep them, and machines' messages use them. Policies are looked up by the
+    name now (migration 36 moved stored ones). A machine is sent its own name for each of its
+    tools (`tools::machine_name`), so installed `director-machine`s need no update, and the
+    sentinel is shown that name too, as its prompt and evaluation use.
   - **Tool settings per session:**
     - A hidden toolset's tools aren't offered to a new chat or branch, and are refused if called
       anyway. A chat already under way keeps sending them until its next system entry (below),
@@ -188,18 +199,72 @@ features:
       agents then share what's left.
     - Unknown costs count as zero, as in the spend, and a review counts once it has run, so a
       budget can be passed by those.
-    - **Hiring** (`agents.rs`, the `agents` toolset, offered only to a foreman or a manager).
-      `delegate` hires a worker or a manager, with the hirer's tool settings and, unless the call
-      names others, its machine, folders and model (and on the same model its thinking level and
-      reply limit), and a budget no larger than the hirer's own; or it briefs one the hirer
-      hired. The hire, its brief (its first message) and the call's result are one transaction,
-      and its turn starts after. It returns at once. Each agent's prompt says its role and who
-      hired it. Managers go at most two levels below the foreman, workers three. `overview` shows
-      the hirer's budget, the account's machines and those shared with its team (for models
-      only, named `gufo (Ana)`, which `delegate`'s `on` takes), the models it may hire with (its
-      own and the account's pinned ones, each once, with list prices per million tokens and
-      windows; the budget check counts the dearer prices of long prompts and cache writes) and
-      its agents.
+    - **Hiring** (`chat/hiring.rs` and `agents.rs`, the `agents` toolset, offered only to a
+      foreman or a manager). `agents_delegate` hires a worker or a manager, with the hirer's tool
+      settings and, unless the call names others, its machine, folders and model (and on the same
+      model its thinking level and reply limit), and a budget no larger than the hirer's own; or
+      it briefs one the hirer hired. The hire, its brief (its first message) and the call's result
+      are one transaction, and its turn starts after. It returns at once. Each agent's prompt says
+      its role and who hired it. Managers go at most two levels below the foreman, workers three.
+      `agents_overview` shows the hirer's budget, the account's machines and those shared with its
+      team (for models only, named `gufo (Ana)`, which `agents_delegate`'s `on` takes), the models
+      it may hire with (its own, the tiers' and the account's pinned ones, each once, with list
+      prices per million tokens and windows; the budget check counts the dearer prices of long
+      prompts and cache writes), the tiers, its agents, and the account's track record over 30
+      days (`agents::track_record`): for each type on each model, the agents hired, their
+      reports, those without a final answer, and the average each spent itself.
+    - **Agent types** (`agent_types.rs`, migration 38). A type is a markdown file with
+      frontmatter, a superset of Claude Code's `.claude/agents/*.md`: `name`, `description`,
+      `role`, `model` (a tier, `provider/model` or `inherit`; Claude Code's haiku, sonnet and opus
+      read as the tiers) and `tools` (Director's names, older ones or Claude Code's). A hirer's
+      folders' `.agents/agents/*.md` and `.claude/agents/*.md` (sent whole by `Op::LoadContext`,
+      at most 50 of 128 KB; parsed by the daemon), then its team wiki's `agents/*` pages (the
+      first 50 by path; source `wiki:<path>`), then the built-in ones (`agent_types/*.md`: worker,
+      manager, reviewer, committer, pr-writer, ci-fixer), the first of a name winning, are
+      listed in its system prompt, and `agents_delegate`'s `type` names one; with none, a hire is
+      a plain worker or manager. A file or page that isn't a type shows in the context's
+      problems. So an agent adds a kind of subagent for its folder by writing a file, or for its
+      team by writing a page (which asks the user). The hire reads the types again, so it gets
+      a file's or page's newest text, and stores the type as it is then
+      (`chat_sessions.agent_type`), and the agent's prompt says the type's text in place of the
+      plain role's, then Director's own lines: who hired it and the report. A type's tools only
+      take away from the hirer's: a toolset with none of them is hidden, and the rest of a shown
+      one are denied. Its model comes after the call's `model` or `tier`, and a tier left unset
+      is the hirer's model.
+    - **The team wiki** (`wiki.rs`, migration 39). Pages a team's people and agents share, in
+      the database so every member reaches them whatever machine they use: a path (lowercase
+      segments of `a-z0-9._-` joined by `/`, at most 200 characters) and its text (at most 64,000
+      characters; 2,000 pages a team), with every revision (the newest 200) and who made it, a
+      person or an agent's chat. The `wiki` toolset, in the chat's team, has `wiki_list`,
+      `wiki_read`, `wiki_search`, `wiki_write` and `wiki_edit`, which read and edit as the file
+      tools do (`wiki_edit` matches by `director_machine::file_tools::replace_text`); a change
+      and its result are one transaction. A model's change to `index`, `agents/*` or `skills/*`,
+      which shape what every agent in the team is told, asks the user first whatever its policy,
+      as a write to a protected file name does; people edit them freely. For people:
+      `GET /api/teams/:id/wiki?prefix=`, `GET/PUT/DELETE /api/teams/:id/wiki/page?path=` and
+      `GET .../wiki/revisions?path=`; a
+      `PUT` or `DELETE` names the revision it was made from, and another one now is a 409, so
+      two people's changes never overwrite each other unseen. Only the team's members reach it;
+      anyone else gets a 404. A chat offered the wiki tools is told its team's `index` page in
+      its system entry (8,000 characters at most, cut with a marker), labelled as the team's
+      shared knowledge to consult and keep current; a new revision of it comes as a context
+      entry, found by its SHA-256 as instruction files' changes are. The web app's Wiki page
+      (`routes/wiki.tsx`, from the left strip) lists a team's pages, shows one as plain text (no
+      markdown rendering) with an editor, and its history, an agent's change linking to its chat.
+      Every team's wiki also has Director's own manual under `director/`: `docs/manual/*.md`,
+      built into the binary, which `wiki::read` and `wiki::list` serve beside the team's pages,
+      so the tools, the API and the web app reach it as any page (`wiki_list`'s description
+      points to it), and `wiki::write` refuses to change (a 400 to a person; the web app shows
+      it read only). It covers roles and hiring, agent types and skills, the wiki, tools, limits,
+      and compaction and recall. A test holds it to the code: each fenced example parses with
+      the parser its info string names (`agent-type`, `skill`, or a tool's name for its
+      arguments), each tool it names is one and the tools page names them all, and each limit
+      it states is the constant's.
+    - **Model tiers** (`tiers.rs`, migration 37). Each account may name a model for `fast`,
+      `standard` and `strong` (`GET`/`PUT /api/models/tiers`, Settings → Models: a pinned model or
+      a machine's). A hire names a caliber with `agents_delegate`'s `tier` instead of a `model`;
+      the tier's model is then checked like any model a hire names, and an unset tier is the
+      hirer's own model.
     - **Briefs and reports** are user entries naming the agent that wrote them
       (`from_session_id`), and their text begins by naming it. When a manager's or a worker's
       turn ends and none of its own agents still works, its final answer, or how it stopped
@@ -212,8 +277,10 @@ features:
     - **Pausing** (`Session::paused`, migration 31). A paused agent starts no turn on an agent's
       message until the user's next message, decision or run anyway in its chat, or a brief from
       the agent that hired it. Stop on an agent stops it and every agent below it and pauses them
-      all (`stopped`); the stopped agent's report is queued for its parent but wakes no one. A
-      short budget pauses (`budget`). And every turn an agent's message starts counts on its
+      all (`stopped`); the stopped agent's report is queued for its parent but wakes no one. An
+      `agents_delegate` that was already running when its agent paused hires and briefs no one,
+      since the hire and the brief check for the pause in their own transaction. A short budget pauses
+      (`budget`). And every turn an agent's message starts counts on its
       tree's root (`unattended_turns`), which the user's word anywhere in the tree sets back to
       0: past 100, the woken chat pauses with a notice (`unattended`), so free models can't loop
       unwatched.
@@ -224,8 +291,8 @@ features:
     - **In the web app,** the chat list comes from the session list stream and shows the
       foreman's tree first, with a dot for each agent working, asking or paused
       (`left-sidebar.tsx`); "Start your foreman" opens a draft with a budget field. Briefs and
-      reports show as cards linking to their sender, a `delegate` result links to its agent, a
-      paused chat says why above the composer, and Stop on an agent with agents is "Stop all",
+      reports show as cards linking to their sender, an `agents_delegate` result links to its
+      agent, a paused chat says why above the composer, and Stop on an agent with agents is "Stop all",
       shown beside Send while only its agents work (`conversation.tsx`, `composer.tsx`). The
       Config tab shows an agent's role and hirer, its budget (editable), spend and agents
       (`right-sidebar.tsx`). An open chat starts following its events when the list says a
@@ -263,7 +330,9 @@ features:
     way, for agents that start and stop with nobody on their page: a `sessions` event (the
     whole list, as `GET /api/sessions`) at once, and again only when it changes. It reads the
     list as soon as any turn starts or ends, or a chat pauses without one, and every 5 s for
-    the rest (chats made or renamed elsewhere).
+    the rest (chats made or renamed elsewhere). Both streams end with a `renew` event after 15
+    minutes, and the client opens them again: a stream checks the login only when it opens, so
+    one outlives a sign-out or a revoked login by at most that.
   - **Versions and branches.** A session's entries form a tree (`parent_id`). Editing or retrying
     a user message stores a new version of it (`version_of`), which follows the same entry, and
     the turn continues from there. The session's `head_id` is the newest entry of the branch on
@@ -290,8 +359,13 @@ features:
     shares (32,000 characters each, 64,000 in all, cuts marked; never one that is, or links to,
     a name the file tools protect, such as a `.env` or a key, which is skipped with the reason),
     and each folder's `.agents/skills/*/SKILL.md` and `.claude/skills/*/SKILL.md`, of which the
-    model sees the name, description and path, as in pi. When they can't be read (an offline or
-    older machine), the branch keeps the ones it had and the system entry shows why.
+    model sees the name, description and path, as in pi. A chat offered the wiki also gets its
+    team wiki's `skills/*` pages (the first 50 by path, in a `SKILL.md`'s format, read by the
+    machine's own frontmatter reader) whose names its folders' skills don't take, listed with
+    a `page` to read with `wiki_read`; and an agent that hires, the team's types (above), all
+    from the database, no machine needed. When the folders can't be read (an offline or older
+    machine), the branch keeps the files, skills and types it had, the team's as they were then,
+    and the system entry shows why.
   - **Compaction** (`compaction.rs`, as in pi). Nothing is cut silently: every call sends the
     whole branch since its last compaction. Before a call whose context would come within the
     reply limit (at least 16,384 tokens) of the model's window, and once a turn when a provider
@@ -303,7 +377,18 @@ features:
     catalog, the catalog entry OpenAI's model is priced as), else assumed to be 128,000 tokens;
     Ollama cuts long prompts itself at its own `num_ctx`, unseen. The estimate is the newest
     call's reported tokens since the last compaction plus characters ÷ 4 of what came after.
-    Summary calls count in the spend.
+    Summary calls count in the spend, and one that writes no summary is stored as an empty reply,
+    which no request sends, so it counts too.
+  - **Recall after compaction** (`tools.rs`, `chat_store.rs`). Compaction removes nothing from
+    the store, so when the `history` toolset is offered, the summary ends with a note saying the
+    words before it can be found again. `history_search` runs a regex over the branch's user
+    messages, replies (with their calls) and tool results from before the newest compaction,
+    newest first, and lists each hit as `#id`, kind, minute and a line around the match.
+    `history_read` reads the branch on screen from an id onward, each entry cut at 20,000
+    characters and 40,000 in all, ending with where to read on. The daemon has one database
+    connection, so a search reads 100 entries or about 2 MB per query and stops after 64 MB,
+    saying so. A chat under way gets these tools with its next message (a fresh system entry,
+    as for any tool a new build adds), and the note with its next compaction.
   - **Context.** `GET /api/sessions/:id/context` returns four things:
     - the session's spend;
     - an agent's budget: what its tree spent and holds, and what is left of it or of a budget
@@ -456,7 +541,10 @@ dependency plus a string type in the UI.
   provider's cue to stop generating. What had streamed is stored as the reply: its text and
   thinking, never tool calls or native content. The cost is unknown, so the spend counts the call
   as unpriced. A tool call in progress runs to its end, except a shell command, which Stop kills
-  with everything it started. Shutdown stops turns the same way
+  with everything it started; on Unix, what it started in a session of its own (`setsid`) escapes
+  that, and its output is read for 2 s more at most, so the call still ends. A turn still
+  starting (storing its message, or reading its folders'
+  instructions) starts stopped. Shutdown stops turns the same way
   (`plans/stop-cancels-the-call.md`), and their notices and skipped calls say the server shut
   down, as a hired agent's report then does.
 - **Stopping the daemon** (Ctrl+C, or SIGTERM on Unix) refuses new turns with a 503 and stops

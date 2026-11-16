@@ -12,6 +12,7 @@ use std::collections::BTreeSet;
 use serde_json::Value;
 
 use crate::chat_completions::ToolCall;
+use crate::tools;
 
 /// What compaction keeps unsummarized, at least, in tokens: the newest entries, so the model
 /// keeps the detail of what it is doing.
@@ -123,11 +124,11 @@ impl Transcript {
             let path = serde_json::from_str::<Value>(&call.arguments)
                 .ok()
                 .and_then(|args| Some(args.get("path")?.as_str()?.to_owned()));
-            match (call.name.as_str(), path) {
-                ("read_file", Some(path)) => {
+            match (tools::canonical(&call.name), path) {
+                ("files_read", Some(path)) => {
                     self.read.insert(path);
                 }
-                ("write_file" | "edit_file", Some(path)) => {
+                ("files_write" | "files_edit", Some(path)) => {
                     self.changed.insert(path);
                 }
                 _ => {}
@@ -225,6 +226,12 @@ pub fn entry_text(summary: &str, transcript: &Transcript, omitted: usize) -> Str
     }
     text
 }
+
+/// Ends a compaction entry's text when the chat has the history tools, so the model knows the
+/// detail is still there. Only new compactions get it: an old entry reworded would change the
+/// prefix its later requests were cached with.
+pub const RECALL_NOTE: &str = "\n\n(Everything before this summary is still stored, word for \
+                               word: history_search finds it, and history_read reads it.)";
 
 /// How the model is sent a compaction's summary: as the first message, in place of what it
 /// summarizes.

@@ -720,6 +720,74 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (machine_id, team_id)
     ) STRICT;
     CREATE INDEX machine_model_teams_by_team ON machine_model_teams (team_id);",
+    // 35: the Calculator toolset is gone (`plans/superagent.md`, Phase 2): as migration 28 did for
+    // Projects, its id leaves the hidden toolsets and `calculate` leaves the tool policies, so
+    // stored settings name only toolsets and tools that exist.
+    "UPDATE chat_sessions SET hidden_toolsets = (
+        SELECT json_group_array(h.value) FROM json_each(chat_sessions.hidden_toolsets) AS h
+        WHERE h.value <> 'calculator')
+        WHERE EXISTS (SELECT 1 FROM json_each(chat_sessions.hidden_toolsets) AS h
+                      WHERE h.value = 'calculator');
+    UPDATE chat_sessions SET tool_policies = json_remove(tool_policies, '$.calculate')
+        WHERE EXISTS (SELECT 1 FROM json_each(chat_sessions.tool_policies) AS p
+                      WHERE p.key = 'calculate');",
+    // 36: tools are named `<toolset>_<verb>` (`plans/superagent.md`, Phase 2): each stored policy
+    // moves to its tool's new name, in the order it had. Toolset ids stay as they were. Stored
+    // calls and frozen system entries keep the names they were made under, which
+    // `tools::canonical` maps.
+    "UPDATE chat_sessions SET tool_policies = (
+        SELECT json_group_object(
+            CASE p.key
+                WHEN 'get_budget' THEN 'usage_openrouter_credits'
+                WHEN 'list_dir' THEN 'files_list'
+                WHEN 'read_file' THEN 'files_read'
+                WHEN 'search' THEN 'files_search'
+                WHEN 'write_file' THEN 'files_write'
+                WHEN 'edit_file' THEN 'files_edit'
+                WHEN 'shell' THEN 'shell_run'
+                WHEN 'delegate' THEN 'agents_delegate'
+                WHEN 'overview' THEN 'agents_overview'
+                ELSE p.key
+            END,
+            p.value)
+        FROM json_each(chat_sessions.tool_policies) AS p)
+    WHERE EXISTS (SELECT 1 FROM json_each(chat_sessions.tool_policies) AS p
+                  WHERE p.key IN ('get_budget', 'list_dir', 'read_file', 'search', 'write_file',
+                                  'edit_file', 'shell', 'delegate', 'overview'));",
+    // 37: an account's model tiers (`tiers`): `fast`, `standard` and `strong`, each a model it
+    // chose, as one JSON object replaced whole; no row means none chosen. Only adds.
+    "CREATE TABLE model_tiers (
+        user_id    INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        tiers      TEXT NOT NULL CHECK (json_valid(tiers) AND json_type(tiers) = 'object'),
+        updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    ) STRICT;",
+    // 38: a hired agent's type as it was at the hire (`agent_types::HiredAs`, JSON: name, source,
+    // prompt), whose text its prompt says in place of the plain role's. NULL for a chat that
+    // wasn't hired, and one hired before types. Only adds.
+    "ALTER TABLE chat_sessions ADD COLUMN agent_type TEXT
+        CHECK (agent_type IS NULL OR (json_valid(agent_type) AND role IN ('manager', 'worker')));",
+    // 39: the team wiki (`wiki`). A page is a team's path and its text (NULL: deleted; its
+    // history stays) at its newest revision; each revision names who made it, a person or an
+    // agent's chat (NULL once that is gone). Only adds.
+    "CREATE TABLE wiki_pages (
+        id         INTEGER PRIMARY KEY,
+        team_id    INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+        path       TEXT NOT NULL CHECK (length(path) BETWEEN 1 AND 200),
+        text       TEXT,
+        revision   INTEGER NOT NULL CHECK (revision >= 1),
+        updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        UNIQUE (team_id, path)
+    ) STRICT;
+    CREATE TABLE wiki_revisions (
+        page_id    INTEGER NOT NULL REFERENCES wiki_pages(id) ON DELETE CASCADE,
+        revision   INTEGER NOT NULL,
+        text       TEXT,
+        user_id    INTEGER REFERENCES users(id) ON DELETE SET NULL,
+        session_id INTEGER REFERENCES chat_sessions(id) ON DELETE SET NULL,
+        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        PRIMARY KEY (page_id, revision),
+        CHECK (user_id IS NULL OR session_id IS NULL)
+    ) STRICT;",
 ];
 
 /// The schema version this build writes: the number of migrations.
@@ -1732,16 +1800,13 @@ mod tests {
         for (title, hidden, policies) in [
             ("none", "[]", "{}"),
             ("projects alone", r#"["projects"]"#, "{}"),
-            (
-                "projects and more",
-                r#"["calculator","projects","usage"]"#,
-                "{}",
-            ),
-            ("others only", r#"["usage"]"#, r#"{"get_budget":"deny"}"#),
+            ("projects and more", r#"["files","projects","usage"]"#, "{}"),
+            // Other tools as later migrations leave them, since opening runs those too.
+            ("others only", r#"["usage"]"#, r#"{"history_read":"deny"}"#),
             (
                 "policies",
                 "[]",
-                r#"{"create_project":"ask","get_budget":"deny","list_projects":"deny"}"#,
+                r#"{"create_project":"ask","history_read":"deny","list_projects":"deny"}"#,
             ),
             (
                 "projects policies alone",
@@ -1769,13 +1834,120 @@ mod tests {
             [
                 "none|[]|{}",
                 "projects alone|[]|{}",
-                r#"projects and more|["calculator","usage"]|{}"#,
-                r#"others only|["usage"]|{"get_budget":"deny"}"#,
-                r#"policies|[]|{"get_budget":"deny"}"#,
+                r#"projects and more|["files","usage"]|{}"#,
+                r#"others only|["usage"]|{"history_read":"deny"}"#,
+                r#"policies|[]|{"history_read":"deny"}"#,
                 "projects policies alone|[]|{}",
             ]
         );
         assert_eq!(query::<String>(&db, "SELECT name FROM projects"), ["Kept"]);
+    }
+
+    #[test]
+    fn migration_35_takes_the_calculator_out_of_stored_tool_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("director.db");
+        let conn = Connection::open(&path).unwrap();
+        for sql in &MIGRATIONS[..34] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 34).unwrap();
+        for (title, hidden, policies) in [
+            ("none", "[]", "{}"),
+            (
+                "calculator alone",
+                r#"["calculator"]"#,
+                r#"{"calculate":"ask"}"#,
+            ),
+            (
+                "calculator and more",
+                r#"["agents","calculator","files"]"#,
+                r#"{"calculate":"deny","history_read":"ask"}"#,
+            ),
+            (
+                "others only",
+                r#"["files"]"#,
+                r#"{"history_search":"deny"}"#,
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO chat_sessions (title, model, hidden_toolsets, tool_policies)
+                 VALUES (?1, 'a/b', ?2, ?3)",
+                [title, hidden, policies],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let db = Db::open(&path).unwrap();
+
+        assert_eq!(
+            query::<String>(
+                &db,
+                "SELECT title || '|' || hidden_toolsets || '|' || tool_policies
+                 FROM chat_sessions ORDER BY id"
+            ),
+            [
+                "none|[]|{}",
+                "calculator alone|[]|{}",
+                r#"calculator and more|["agents","files"]|{"history_read":"ask"}"#,
+                r#"others only|["files"]|{"history_search":"deny"}"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn migration_36_moves_stored_policies_to_the_tools_new_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("director.db");
+        let conn = Connection::open(&path).unwrap();
+        for sql in &MIGRATIONS[..35] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 35).unwrap();
+        for (title, hidden, policies) in [
+            ("none", "[]", "{}"),
+            (
+                "files",
+                r#"["shell"]"#,
+                r#"{"edit_file":"deny","list_dir":"deny","read_file":"ask","search":"deny","write_file":"ask"}"#,
+            ),
+            (
+                "the rest",
+                "[]",
+                r#"{"delegate":"ask","get_budget":"deny","history_read":"deny","overview":"deny","shell":"ask"}"#,
+            ),
+            (
+                "new names only",
+                r#"["usage"]"#,
+                r#"{"history_search":"ask"}"#,
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO chat_sessions (title, model, hidden_toolsets, tool_policies)
+                 VALUES (?1, 'a/b', ?2, ?3)",
+                [title, hidden, policies],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let db = Db::open(&path).unwrap();
+
+        assert_eq!(
+            query::<String>(
+                &db,
+                "SELECT title || '|' || hidden_toolsets || '|' || tool_policies
+                 FROM chat_sessions ORDER BY id"
+            ),
+            [
+                "none|[]|{}",
+                // The Shell toolset keeps its id; its tool is renamed.
+                r#"files|["shell"]|{"files_edit":"deny","files_list":"deny","files_read":"ask","files_search":"deny","files_write":"ask"}"#,
+                r#"the rest|[]|{"agents_delegate":"ask","usage_openrouter_credits":"deny","history_read":"deny","agents_overview":"deny","shell_run":"ask"}"#,
+                r#"new names only|["usage"]|{"history_search":"ask"}"#,
+            ]
+        );
     }
 
     #[test]

@@ -193,7 +193,8 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
   // While a turn runs, follow the session's events: a `state` whenever the session changes (its
   // new entries, the queue, the title), and a `live` update as the call in flight streams. The
   // daemon sends a stored reply's entry before the next call replaces its live copy. The stream
-  // ends with the turn, and EventSource reconnects by itself from the newest entry it was sent.
+  // ends with the turn, and EventSource reconnects by itself from the newest entry it was sent,
+  // as it does after a `renew`: the daemon ends every stream after a while, so a sign-out ends it.
   useEffect(() => {
     if (!running || sessionId === null) {
       setStopping(false);
@@ -203,7 +204,11 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
     let cancelled = false;
     let retry: ReturnType<typeof setTimeout> | undefined;
     let current: LiveCall | null = null;
+    let renewing = false;
     const source = new EventSource(`/api/sessions/${sessionId}/events?after=${lastId.current}`);
+    source.addEventListener("renew", () => {
+      renewing = true;
+    });
     const apply = (state: SessionState) => {
       setEntries((entries) => append(entries, state.entries));
       setSession(state.session);
@@ -231,7 +236,8 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
     });
     source.onerror = () => {
       if (source.readyState !== EventSource.CLOSED) {
-        setStreamError("the connection dropped");
+        if (!renewing) setStreamError("the connection dropped");
+        renewing = false;
         return;
       }
       // Refused rather than dropped: signed out, the session gone, or a proxy whose daemon is
@@ -1403,7 +1409,7 @@ function ToolRow({
             : pairs.map(([key, value], index) => (
                 <span key={key} className="arg">
                   {!whole && index > 0 && ", "}
-                  {/* One argument needs no name: "calculate 7 + 8". */}
+                  {/* One argument needs no name: "history_search plum". */}
                   {pairs.length > 1 && <span className="muted">{key}: </span>}
                   {valueText(value, whole)}
                 </span>
@@ -1429,7 +1435,8 @@ function ToolRow({
           <div ref={resultLine} className="call-result">
             {whole ? prettyJson(output) : output}
           </div>
-          {name === "delegate" && <AgentLink output={output} />}
+          {/* Calls from before the tools were renamed keep the old name. */}
+          {(name === "agents_delegate" || name === "delegate") && <AgentLink output={output} />}
           {/* Outside the part cut to fit, so it always shows. None when the tool didn't run. */}
           {ranFor !== null && (
             <span className="call-time" title="How long the tool ran">

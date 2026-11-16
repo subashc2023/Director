@@ -52,7 +52,9 @@ touch -- "$release"
 previous=$(readlink -e -- "$current" || true)
 snapshot=
 if [[ -n $previous ]]; then
-  snapshot=$(runuser -u director -g director-backup -- "$previous/deploy/backup.sh" pre-upgrade)
+  # From /, which the director user may enter: the caller's folder (often /root) it can't, and
+  # its find would warn it can't go back there.
+  snapshot=$(cd / && runuser -u director -g director-backup -- "$previous/deploy/backup.sh" pre-upgrade)
   echo "upgrade.sh: snapshot $snapshot"
 fi
 
@@ -61,7 +63,9 @@ switch_to() {
   mv -T -- "$current.next" "$current"
 }
 switch_to "$release"
-systemctl restart directord
+# A failed restart (one whose build can't even be run) is left to the health check, which then
+# fails, so the rollback below runs instead of `set -e` stopping here on the new release.
+systemctl restart directord || echo "upgrade.sh: restarting directord failed" >&2
 
 if healthy; then
   systemctl start director-backup.timer

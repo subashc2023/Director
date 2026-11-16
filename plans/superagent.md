@@ -1,7 +1,169 @@
 # The super agent: recall, agent types, a team wiki, namespaced tools, self-extension
 
-Status: **proposed 2026-11-16, waiting for approval.** Nothing below is built. Phase 0's three
-first fixes are committed (`f47927a`, `bdff6e2`, `1a947a7`, local, not pushed).
+Status: **approved 2026-11-16 with every pick below** (order 0 → 1 → 2 → 3 → 4 → 5; each phase
+needs its own approval before a deploy). Built on branch `superagent`, in the worktree
+`C:\dev\Director-wt\superagent`, because the main checkout holds another session's uncommitted
+work. Phase 0's three first fixes are committed (`f47927a`, `bdff6e2`, `1a947a7`, local, not
+pushed).
+
+## Progress
+
+- 2026-11-16: approved; worktree and branch made from `direct-providers` at `168afd4`.
+- Phase 0, each with a check that failed first:
+  - F1 `7b48881`: Stop also reaches a turn still starting (it starts stopped), and a running
+    `delegate` refuses once its hirer is paused.
+  - Flaky log test `634efd9`: capture uses one global subscriber.
+  - F3 `ab0bb5d`: an empty summary is stored as an empty reply, so it counts.
+  - P1 `22c3ca7`: a new id under a reused index starts a new call.
+  - S2 `e7f8bb2`: both event streams end with `renew` after 15 minutes; the chat page doesn't
+    flash an error for it.
+  - D3 `cf52e0f`, and the `cd /` warning `53fe507`: checked in a debian:trixie container with
+    stand-ins (scratchpad `d3/check.sh`).
+  - D2 `577608b`: **changed from the pick.** systemd's manual says StateDirectory= also chowns
+    the directory recursively to the unit's group on each run, which `StateDirectoryMode=0700`
+    alone wouldn't stop, so the backup unit uses `ReadWritePaths=` instead.
+  - W6 `b7adc96`: the right panel is keyed by chat (the budget draft and a shown next request
+    no longer carry over). W1 `d242d73`: the invite page does the passkey step. Both checked in
+    headless Chrome over CDP with a virtual authenticator on a QA daemon at localhost:7797
+    (scratchpad `qa-sa-*.mjs`): failing on the old build, passing on the new.
+  - Found on the way, `5f7917c`: director-machine's tests didn't compile on Linux (a `#[path]`
+    through a missing `src/tests`).
+  - S3 `07b053f`: output is read for 2 s at most after the kill. Its test is Linux-only; in
+    rust:1.98-trixie it took 30 s before and passes after.
+  - Left: P2 needs one paid call (approval); the lows wait for the polish run.
+- Phase 1, the `history` toolset: built as below, with two changes from the plan (see "As
+  built" under Phase 1). Its harness test fails when the search is let past the compaction
+  (it finds 3 entries, not 1). `cargo test -p directord`: 645 passed, three runs in a row.
+- Before Phase 2, `direct-providers` merged in (`f4ff365`, clean, `pnpm check` passed): the rename
+  must see the shared-machine-models work, which took migration 34. So this plan's migrations
+  are 35 on.
+- Phase 2, in three commits, **steps 2 and 3 swapped**: dropping the calculator before the
+  rename saves renaming its 112 test literals only to delete them.
+  - Step 1 `6014abb`: every lookup goes through `tools::canonical`; `Op::Run` and the sentinel
+    get the machine's own name (`tools::machine_name`). Tests unchanged.
+  - Step 2 `cfc8521`: the Calculator is gone, with migration 35 (its test fails with the policy
+    cleanup disabled). The tests use `history_search` as their cheap tool instead.
+  - Step 3: the new names, the 9 aliases, migration 36, and the prompts, descriptions and
+    messages that name tools. The tests' literals were renamed by a script of exact replacements
+    with expected counts (scratchpad `rename_tools.py`), which left the toolset id `shell` and
+    the sentinel's input alone. Revert checks, each failing for the right reason: no
+    `canonical` (an old name is an unknown tool), the model's name on `Op::Run` (the machine
+    refuses `files_list`), the model's name to the sentinel (it sees `files_write`), and no
+    migration 36. 653 daemon tests pass.
+  - Not changed: director-machine's own messages still name its tools ("use write_file"),
+    which the aliases make work; installed machines say so anyway.
+  - Step 3 is `8a593e6`; comments followed in `afd8cf9`.
+- Phase 3, refactor first: `96bc999` moves `delegate`, `hire`, `brief`, `machine_named` and
+  `overview` into `chat/hiring.rs`, **not agents.rs**: a child module of `chat` keeps Chat's
+  fields and helpers private, where agents.rs would have needed about ten made `pub(crate)`.
+  The moved lines are byte-identical but for two `pub(super)`; tests unchanged.
+- Phase 3 build order (each a commit, each green):
+  - 3a tiers: migration 37 `model_tiers` (per account: tier, provider, model, machine),
+    `GET/PUT /api/models/tiers`, `agents_overview` lists them, and **`agents_delegate` gains
+    `tier`** (not in the plan's interface: without it a hirer picks a caliber only through a
+    type). Settings → Models gets the three pickers. **Built:** a tier is a `ModelChoice`, as
+    `agents_delegate`'s `model` is, stored as one JSON object like pins; the hire checks the
+    tier's model as it does any named model. Checked: `tiers` route tests, a harness hire on a
+    set tier and an unset one (fails with tier resolution disabled), `check:picker` for the
+    menu's choices, and in the browser on a QA daemon (7797): set, saved, stale "not listed
+    now" after unpinning, unset. A machine's model as a tier wasn't tried in a browser.
+  - 3b types with built-ins: `agent_types.rs` (parse, built-ins, tools and model resolution),
+    migration 38 `chat_sessions.agent_type`, `agents_delegate` gains `type`, the child's prompt
+    and tools, the hirer's prompt lists the types. **Built:** the frontmatter reader moved into a
+    public `director_machine::context::frontmatter` first (`7ac945b`, refactor). Every new hire
+    stores a type, the plain role's when none is named, so `hired_as` is `None` only for agents
+    hired before types. The worker and manager prompts are now the built-in type's text plus
+    Director's lines ("You were hired by agent #3 [as a committer] for one job..."): new system
+    entries only. Revert checks: tools not narrowed, the type's model skipped, and the type's
+    text dropped from the prompt each fail the harness test. **Not built:** `Session.agent_type`
+    and showing the type in the web app's Config tab (the hire's result and the agent's system
+    entry show it).
+  - 3c folder types: `Op::LoadContext` also sends `.agents/agents/*.md` and
+    `.claude/agents/*.md` (raw, capped; `serde(default)` for older machines); the daemon parses
+    them, and a folder's type beats a built-in. **Built:** at most 50 files of 128 KB, read like
+    instruction files (shared roots, no data dir, no protected names). The hire reads them again
+    through the same `Op::LoadContext` (`Chat::hirable`); when the folders can't be read, only
+    built-ins, and a missing type's error says why. Checked: the machine's test (order, skips,
+    an older machine's answer), `with_folders`' test, and a harness hire whose file changes
+    after the foreman's system entry (gets the new text; fails with built-ins only).
+  - 3d prompts: the manager hands building to workers; the foreman names types. **Built**
+    `9cba241`; the wording's effect on models' choices is unmeasured.
+  - 3e learning: `agents_overview` shows type × model over 30 days. **Built:** a report is a
+    user entry or queued message from the agent in its hirer's chat; one that doesn't start
+    "Report from " (`agents::REPORT`) had no final answer. Cost is the agent's own calls and
+    reviews. Checked by a unit test with rows of two accounts, a 31-day-old hire, a queued
+    report and a brief (fails without the date filter).
+  - 3f end to end: a harness test where the foreman hires a `committer` in a temp git repo and
+    the scripted model commits through `shell_run`. **Built**
+    (`a_committer_hired_into_a_repo_commits_through_shell_run`): a real `git init` in the
+    chat's folder, the hire through `agents_delegate` with the type, the committer's offered
+    tools and policies and prompt checked, its commit run by the real shell once allowed
+    (`git log -1` shows it), and its report back in the foreman's chat. One model call a turn,
+    so no two calls race to the fake. Not on a QA daemon: the harness runs the same path, and
+    the plan's QA run would add only the HTTP layer the other tests cover.
+- Phase 3 is done; Phases 4 (team wiki) and 5 (manual and library) are next.
+- Phase 4 build order: `f64fcf6` makes `files_edit`'s matching public (`replace_text`,
+  refactor); then 4a+b the storage, the `wiki` toolset and the API in one commit (the API is what
+  uses a person's revisions, and dead code fails clippy); 4c the index in every chat's system
+  entry; 4d the prompts' learning loop; 4e the web app's Wiki page; 4f end to end.
+  - 4a+b **built:** migration 39 (the plan's two tables, numbered 39). A `PUT`/`DELETE` names the
+    revision it was made from (0 or `null` for a new page); an agent's writes don't, since it
+    reads and writes in one call. Toolset order: after history. The new toolset moved the tests'
+    pinned tool lists (scratchpad `wiki_pins.py`, exact replacements, counted), the foreman's
+    worst case (prompt now about 2,400 tokens: the `make_foreman` range is $0.005 to $0.008),
+    and `a_huge_unknown_tool_name_is_not_echoed_whole` now checks the echo is the name's first
+    64 characters, where it bounded the whole message, which lists every tool. Commit `c1b98f5`.
+  - 4c **built:** the index only for a chat offered the wiki tools (it asks the model to keep it
+    current). `read_context` takes the team and loads it, so it is fallible now; the fallback
+    prompt for branches from before system entries leaves it out, as it leaves folder files out.
+    The harness test fails with the change detection off. Commit `1f84643`.
+  - 4d **built** `69cffaf`: the foreman's and manager's prompts file knowledge; every hired
+    agent's report lines ask what it filed.
+  - 4e+f **built:** `routes/wiki.tsx` and a Wiki tab on the left strip. Checked in the browser
+    on a fresh QA daemon (7797) whose server Ollama was a scripted model (scratchpad
+    `fake-model.py`, `qa-wiki-start.ps1`): the chat's model called `wiki_write` through a real
+    turn and the page showed; an edit in the page made revision 2; the history named the person
+    and linked the agent's revision to `/chat/1`; a page `index` written then reached a new
+    chat's system prompt; the layout stacks at phone width. Seen there: an agent's `wiki_write`
+    replaces a page whole without seeing a person's edit, as `files_write` does a file.
+- Phase 5 build order: 5a the guard; 5b the team library (`agents/*` types, `skills/*` skills);
+  5c the manual under `director/`.
+  - 5a **built:** `WikiCall::guarded` names `index`, `agents/*` and `skills/*`; `run_tool` waits
+    for the user on such a write whatever the tool's policy (file and shell tools already ask
+    after the machine's check, so the wiki is the only new case). People's writes go through the
+    API, which has no guard. The harness test fails with the guard off (the `agents/x` write
+    runs at once). Commit `a322c7d`.
+  - 5b **built:** `802385f` makes the machine's `SKILL.md` frontmatter reader public (refactor),
+    so a skill page is read by the same rules as a file. Then `wiki::library` reads the first 50
+    pages under `agents/` or `skills/` (more is a problem shown to the user); types are the
+    folders', then the team's (source `wiki:<path>`), then the built-in ones, the first of a
+    name winning (`agent_types::available`, which replaces `with_folders`), at the hire and in a
+    hirer's prompt; skills are the folders' then the team's (`context::skills`), the team's only
+    for a chat offered the wiki, shown with `page=` in place of `path=` and a sentence saying
+    to read them with `wiki_read` (prompts without one don't change). `Skill` gains `in_wiki`
+    (serde default). When the folders can't be read the branch keeps the lists it had, the
+    team's parts as they were then. Revert checks, each failing at its own assertion: the
+    prompt's list without the team's types, the hire without them, no wiki skills, and the wiki
+    before the folders. Commit `e553b73`.
+  - 5c **built:** `6ee9689` makes the type file limits public (refactor), so the manual's test
+    can check them. Seven pages in `docs/manual/` (roles and hiring, agent types, skills, the
+    wiki, tools, limits, compaction and recall), served under `director/` by `wiki::read` and
+    `wiki::list` (revision 1, no change time) and refused by `wiki::write`, for agents and people
+    alike; `WikiPage` gains `read_only`, and the web app shows such a page without Edit, History
+    or Delete. `wiki_list`'s description points to the manual: it is offered wherever the wiki
+    is. **Changed from the plan:** the limits page states only what the test can check against
+    a constant (no turn limits or retries, which are private to `chat`), and points to each
+    tool's own description for that tool's limits. Two existing assertions changed for the
+    agreed behavior: the team's page is no longer the first listed (the manual's sort first).
+    Revert checks, each failing for its own reason: an example call, a type and a skill that
+    don't parse; a name that isn't a tool; a wrong limit; the tools page missing a tool; and
+    the manual written to, not read, and not listed. The "no pages yet" texts (`wiki_list` with
+    no prefix, the web list) went: the manual makes them unreachable. Checked in the browser
+    on a fresh QA daemon (7797, scratchpad `qa-manual-start.ps1`): the seven pages listed,
+    `director/tools` shown as "Director's manual, read only" with no Edit, History or Delete, a
+    new `director/mine` refused with the daemon's message, and a team page `how/qa` saved with
+    its buttons. Seen there, from 4e: the page list doesn't show a page just made until the
+    open page changes.
 
 ## Goal
 
@@ -112,7 +274,8 @@ detail: pi's doc says the entries "remain stored" but names no tool for the mode
   live on machines.
 
 **Pick (b).** A chat's compacted part is at most tens of MB, scanned on the read pool, so the
-writer never waits. The ceiling, marked in code: about 1 s at 100 MB. Past that, (a).
+writer never waits (wrong: there is no read pool, see "As built"). The ceiling, marked in code:
+about 1 s at 100 MB. Past that, (a).
 
 **Interfaces.** A `history` toolset, offered to every chat (no folder needed):
 
@@ -153,6 +316,24 @@ pub fn read_branch(conn: &Connection, session: i64, from: i64, limit: usize)
 **End to end.** A free scripted run on the QA daemon (port 7787) with a fake model: a chat
 compacts, and the next turn's `history_search` finds a fact that only the compacted part held.
 
+**As built.**
+
+- **No read pool.** The daemon has one database connection (`Db` is one connection behind a
+  mutex), so the plan's "scanned on the read pool, so the writer never waits" was wrong. The
+  scan is chunked instead: `chat_store::entries_before` reads at most 100 entries or about 2 MB
+  per query, newest first, and `tools::history_search` loops over it, so other queries get the
+  connection in between, and stops after 64 MB, saying so. `chat_store` has the three queries
+  (`compacted_before`, `entries_before`, `entries_from`); the matching and formatting are in
+  `tools.rs`.
+- **The end-to-end run** is the harness test
+  `chat::tests::after_a_compaction_the_history_tools_find_and_read_what_it_took_out`: the real
+  turn engine, compaction and tool loop over a scripted model, the same path a QA daemon would
+  run. A search finds the compacted message and not the kept one that also matches; a read pages
+  and says where to go on; an unknown id is an error; the summary sent ends with the note.
+- **Existing chats** get the tools with their next message (a tool their system entry didn't
+  freeze writes a fresh one, so that message misses the prompt cache once), and the note with
+  their next compaction.
+
 ## Phase 2: tool names in namespaces
 
 **Rule.** Every tool is `<toolset>_<verb>`, and toolset ids are lowercase letters only (a test
@@ -179,8 +360,9 @@ the two can't collide.
   will carry the machine's own name for the call (`read_file`, `shell`), taken from the parsed
   `FileTool`/`ShellCall`, so every `director-machine` already installed keeps working. A test
   checks that a `files_read` call reaches the machine as `read_file`.
-- **Stored settings.** Migration 34 renames the keys of `chat_sessions.tool_policies` and drops
-  `calculator` from `hidden_toolsets`, as migration 28 did for Projects.
+- **Stored settings.** Migration 35 drops `calculator` from `hidden_toolsets` and `calculate`
+  from `tool_policies`, as migration 28 did for Projects, and migration 36 renames the keys of
+  `chat_sessions.tool_policies` (numbers as built: 34 is the shared machine models').
 - **History is never rewritten.** Old tool calls and results keep the names they were made under.
 
 **Steps.**
@@ -425,9 +607,10 @@ models with a team. It is supply-side, and touches none of the above.
 
 ## Rollback and observable changes
 
-- **Rollback.** Each step is one `git revert`. Migrations 35 and 36 only add. Migration 34
-  rewrites stored tool policies, so a rollback after it is deployed means restoring the
-  pre-upgrade snapshot `upgrade.sh` takes, as with every migration.
+- **Rollback.** Each step is one `git revert`. Migrations 35 and 36 rewrite stored tool settings
+  (the calculator dropped, policies renamed), so a rollback after they are deployed means
+  restoring the pre-upgrade snapshot `upgrade.sh` takes, as with every migration. Later phases'
+  migrations (37 on) only add.
 - **Observable changes:**
   - new tools (`history_*`, `wiki_*`), the renames, and Calculator gone;
   - routes `/api/models/tiers` and `/api/teams/:id/wiki...`;

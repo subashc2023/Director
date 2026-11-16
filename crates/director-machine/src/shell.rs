@@ -17,7 +17,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -36,6 +36,13 @@ const MAX_COMMAND_CHARS: usize = 20_000;
 const KEPT_BYTES: usize = 4_500;
 /// How often a running command is checked for its end, a Stop or its timeout.
 const CHECK_EVERY: Duration = Duration::from_millis(50);
+/// How long the output is still read once the command's tree is killed. On Unix, a process it
+/// started in a session of its own (`setsid`) escapes the kill, and holds the pipes open for as
+/// long as it runs.
+const READ_AFTER_KILL: Duration = Duration::from_secs(2);
+/// Ends the output when something still held the pipes open then.
+const HELD: &str = "(Something it started still runs and holds its output open; what that \
+                    writes now isn't read.)";
 
 /// The environment variables a command gets, from the serving program's own; names are matched
 /// ignoring case on Windows. Paths and locale only: nothing that holds a secret.
@@ -248,10 +255,15 @@ fn run_tree(call: &ShellCall, dir: &Path, stopped: &AtomicBool) -> Outcome {
     let stdout = capture(child.stdout.take());
     let stderr = capture(child.stderr.take());
     let ended = wait(&mut child, &tree, call.timeout, stopped);
-    // Whatever it left running in the background goes with it, which also closes the pipes.
+    // Whatever it left running in the background goes with it, which also closes the pipes,
+    // unless it escaped the kill (`READ_AFTER_KILL`).
     tree.kill();
-    let stdout = stdout.join().unwrap_or_default();
-    let stderr = stderr.join().unwrap_or_default();
+    let read_until = Instant::now() + READ_AFTER_KILL;
+    while !(stdout.done() && stderr.done()) && Instant::now() < read_until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let held = !(stdout.done() && stderr.done());
+    let (stdout, stderr) = (stdout.take(), stderr.take());
     let took = format_seconds(started.elapsed());
     let (head, is_error) = match ended {
         Ended::Exited(status) => match status.code() {
@@ -289,6 +301,10 @@ fn run_tree(call: &ShellCall, dir: &Path, stopped: &AtomicBool) -> Outcome {
     }
     if !output.contains('\n') {
         output.push_str("\n(no output)");
+    }
+    if held {
+        output.push('\n');
+        output.push_str(HELD);
     }
     if is_error {
         Outcome::error(output)
@@ -404,14 +420,48 @@ impl Captured {
             String::from_utf8_lossy(&self.tail)
         )
     }
+
+    fn add(&mut self, mut bytes: &[u8]) {
+        self.total += bytes.len();
+        let room = KEPT_BYTES - self.head.len();
+        if room > 0 {
+            let taken = room.min(bytes.len());
+            self.head.extend_from_slice(&bytes[..taken]);
+            bytes = &bytes[taken..];
+        }
+        self.tail.extend_from_slice(bytes);
+        if self.tail.len() > KEPT_BYTES {
+            let extra = self.tail.len() - KEPT_BYTES;
+            self.tail.drain(..extra);
+        }
+    }
 }
 
-/// Reads `pipe` to its end on its own thread, so the command never blocks on a full pipe.
-fn capture(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Captured> {
-    std::thread::spawn(move || {
-        let mut captured = Captured::default();
+/// One stream, read to its end on its own thread, so the command never blocks on a full pipe.
+struct Reader {
+    captured: Arc<Mutex<Captured>>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl Reader {
+    /// Whether the stream has ended.
+    fn done(&self) -> bool {
+        self.thread.is_finished()
+    }
+
+    /// What was read so far. A thread still reading is left to end with its pipe.
+    fn take(self) -> Captured {
+        let mut captured = self.captured.lock().unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut captured)
+    }
+}
+
+fn capture(pipe: Option<impl Read + Send + 'static>) -> Reader {
+    let captured = Arc::new(Mutex::new(Captured::default()));
+    let filled = Arc::clone(&captured);
+    let thread = std::thread::spawn(move || {
         let Some(mut pipe) = pipe else {
-            return captured;
+            return;
         };
         let mut buffer = [0u8; 8192];
         // A read error ends the stream like its end does: what was read so far is kept.
@@ -419,22 +469,11 @@ fn capture(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<
             if read == 0 {
                 break;
             }
-            let mut bytes = &buffer[..read];
-            captured.total += read;
-            let room = KEPT_BYTES - captured.head.len();
-            if room > 0 {
-                let taken = room.min(bytes.len());
-                captured.head.extend_from_slice(&bytes[..taken]);
-                bytes = &bytes[taken..];
-            }
-            captured.tail.extend_from_slice(bytes);
-            if captured.tail.len() > KEPT_BYTES {
-                let extra = captured.tail.len() - KEPT_BYTES;
-                captured.tail.drain(..extra);
-            }
+            let mut captured = filled.lock().unwrap_or_else(PoisonError::into_inner);
+            captured.add(&buffer[..read]);
         }
-        captured
-    })
+    });
+    Reader { captured, thread }
 }
 
 /// A command's process tree, killed whole.
@@ -618,6 +657,37 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(20));
         let pid = std::fs::read_to_string(dir.path().join("pid.txt")).unwrap();
         assert!(!alive(pid.trim()), "the child {pid} outlived the timeout");
+    }
+
+    /// A child in a session of its own (`setsid`) escapes the kill and keeps the output pipes
+    /// open; the call returns anyway, with what was written before and a note. Linux only: macOS
+    /// has no `setsid` command, and on Windows the job holds every child.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_child_that_escapes_the_kill_with_the_output_open_doesnt_hold_the_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = "echo before; setsid sleep 30 & echo $! > pid.txt; echo after";
+        let started = Instant::now();
+        let ran = run(&call(command, 10), dir.path(), &Shells::default(), "c1");
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "took {:?}",
+            started.elapsed()
+        );
+        assert!(!ran.is_error, "{}", ran.output);
+        assert!(
+            ran.output.contains("stdout:\nbefore\nafter"),
+            "{}",
+            ran.output
+        );
+        assert!(ran.output.ends_with(HELD), "{}", ran.output);
+        let pid = std::fs::read_to_string(dir.path().join("pid.txt")).unwrap();
+        run(
+            &call(&format!("kill {}", pid.trim()), 10),
+            dir.path(),
+            &Shells::default(),
+            "c2",
+        );
     }
 
     #[test]

@@ -8,10 +8,12 @@
 //! stays as it was until a compaction writes a fresh one. The tools are frozen with it
 //! (`ChatContext::tool_specs`): only a tool turned on that they lack writes a fresh one sooner.
 
+use director_machine::context::{SkillRef, frontmatter_name_and_description};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use ts_rs::TS;
 
+use crate::agent_types::{self, HiredAs, TypeRef};
 use crate::chat_completions::ToolSpec;
 use crate::sessions::Role;
 
@@ -33,30 +35,32 @@ returns an error, say so.
 /// What a foreman is told of its role, after `BASE_PROMPT`.
 pub const FOREMAN_PROMPT: &str = "\
 You are the user's foreman. You run their work across their computers by hiring agents with \
-delegate: a manager to own a folder for ongoing work, a worker for one job. See their machines, \
-the models you may use, your budget and your agents with overview. A brief must stand alone: the \
-agent sees nothing of this chat. Give parallel workers separate folders. Reports come back as \
-messages when an agent's turn ends, so you needn't wait in a turn. Use cheaper models for simple \
-jobs. Tell the user what you hired and why, and what came back.";
+agents_delegate: a manager to own a folder for ongoing work, a worker for one job. Give each \
+hire the agent type below that fits its job, and a tier for its caliber: fast for simple jobs, \
+strong only where it pays. See their machines, the models and tiers you may use, your budget and \
+your agents with agents_overview. A brief must stand alone: the agent sees nothing of this chat. \
+Give parallel workers separate folders. Reports come back as messages when an agent's turn ends, \
+so you needn't wait in a turn. File what the team will want again (decisions, how-tos, gotchas) \
+in its wiki, and keep the index current. Tell the user what you hired and why, and what came \
+back.";
 
-/// What a manager hired by `hirer` ("agent #3") is told of its role.
-fn manager_prompt(hirer: &str) -> String {
-    format!(
-        "You are a manager, hired by {hirer}. You own this chat's folders across briefs. Do small \
-         jobs yourself, and hire workers with delegate for jobs that can run on their own or in \
-         parallel. Keep what later work here needs to know in .director/notes.md in your first \
-         folder, and read it when a brief arrives. End each turn with a short report for \
-         {hirer}: what was done, how it was checked, what is left."
-    )
-}
-
-/// What a worker hired by `hirer` is told of its role.
-fn worker_prompt(hirer: &str) -> String {
-    format!(
-        "You are a worker, hired by {hirer} for one job: the brief. You can't ask the user \
-         anything; if you're blocked or need a decision, stop and say so in your report. End \
-         with a short report: what you did, how you checked it, what is left."
-    )
+/// Director's own lines for an agent of `role` hired by `hirer` ("agent #3"), after its type's
+/// text (`as_kind`: " as a committer", or nothing for the plain role): who hired it, and the
+/// report. A type's text can't change them.
+fn hired_lines(role: Role, hirer: &str, as_kind: &str) -> String {
+    match role {
+        Role::Manager => format!(
+            "You were hired by {hirer}{as_kind}, and own this chat's folders across briefs. End \
+             each turn with a short report for {hirer}: what was done, how it was checked, what \
+             you filed in the team's wiki, and what is left."
+        ),
+        Role::Worker | Role::Foreman => format!(
+            "You were hired by {hirer}{as_kind} for one job: the brief. You can't ask the user \
+             anything; if you're blocked or need a decision, stop and say so in your report. \
+             End with a short report: what you did, how you checked it, what you filed in the \
+             team's wiki, and what is left."
+        ),
+    }
 }
 
 /// What "Computer" says for a chat whose tools run on the server itself.
@@ -78,9 +82,37 @@ pub struct ChatContext {
     /// (Not `tools`: the snapshot's flag has that key.)
     #[serde(default)]
     pub tool_specs: Vec<ToolSpec>,
+    /// The team wiki's index as sent (`snapshot.wiki_index`), cut at `MAX_INDEX_CHARS`.
+    #[serde(default)]
+    pub index: Option<String>,
 }
 
+/// Longest the team wiki's index is told, in characters; the rest is cut, with a marker.
+pub const MAX_INDEX_CHARS: usize = 8_000;
+
 impl ChatContext {
+    /// Tells the chat the team wiki's index, at `revision`, whose text is `text`.
+    pub fn set_wiki_index(&mut self, revision: i64, text: &str) {
+        let (sent, cut) = match text.char_indices().nth(MAX_INDEX_CHARS) {
+            Some((end, _)) => (
+                format!(
+                    "{}\n[cut: the index is longer than {MAX_INDEX_CHARS} characters; wiki_read \
+                     reads it whole]",
+                    &text[..end]
+                ),
+                true,
+            ),
+            None => (text.to_owned(), false),
+        };
+        self.snapshot.wiki_index = Some(WikiIndex {
+            revision,
+            chars: u32::try_from(text.chars().count()).unwrap_or(u32::MAX),
+            sha256: format!("{:x}", Sha256::digest(text.as_bytes())),
+            cut,
+        });
+        self.index = Some(sent);
+    }
+
     /// Adds an instruction file whose text, as sent, is `text`.
     pub fn add_instructions(&mut self, path: String, text: String, cut: bool) {
         self.snapshot.instructions.push(InstructionFile {
@@ -92,12 +124,18 @@ impl ChatContext {
         self.texts.push(text);
     }
 
-    /// Takes `earlier`'s instruction files and skills in place of this one's, which couldn't be
-    /// read; `why` joins the problems, so a failed read never looks like files removed.
+    /// Takes `earlier`'s instruction files, skills and agent types in place of this one's, which
+    /// couldn't be read; `why` joins the problems, so a failed read never looks like files
+    /// removed. The team wiki's skills and types are among them, as they were then: until the
+    /// folders are read again, the lists stay whole. An entry from before types lists none: then
+    /// this one's (the team's and the built-in ones) stay.
     pub fn keep_files_of(&mut self, earlier: ChatContext, why: String) {
         self.snapshot.instructions = earlier.snapshot.instructions;
         self.texts = earlier.texts;
         self.snapshot.skills = earlier.snapshot.skills;
+        if !earlier.snapshot.agent_types.is_empty() {
+            self.snapshot.agent_types = earlier.snapshot.agent_types;
+        }
         self.snapshot.problems.push(why);
     }
 }
@@ -115,10 +153,20 @@ pub fn system_text(context: &ChatContext) -> String {
         Some(id) => format!("agent #{id}"),
         None => "the agent that hired you".to_owned(),
     };
+    // A hired agent's role text is its type's (an agent hired before types: the plain role's),
+    // then Director's own lines.
     let role = match snapshot.role {
         Some(Role::Foreman) => Some(FOREMAN_PROMPT.to_owned()),
-        Some(Role::Manager) => Some(manager_prompt(&hirer)),
-        Some(Role::Worker) => Some(worker_prompt(&hirer)),
+        Some(role) => {
+            let (body, as_kind) = match &snapshot.hired_as {
+                Some(kind) if kind.name != plain_name(role) => {
+                    (kind.prompt.clone(), format!(" as a {}", kind.name))
+                }
+                Some(kind) => (kind.prompt.clone(), String::new()),
+                None => (agent_types::untyped_prompt(role), String::new()),
+            };
+            Some(format!("{body}\n\n{}", hired_lines(role, &hirer, &as_kind)))
+        }
         None => None,
     };
     if let Some(role) = role {
@@ -132,11 +180,27 @@ pub fn system_text(context: &ChatContext) -> String {
             text.push_str(&instructions_block(&file.path, body));
         }
     }
+    if let (Some(index), Some(sent)) = (&snapshot.wiki_index, &context.index) {
+        text.push_str("\n\n");
+        text.push_str(&index_block(index.revision, sent));
+    }
     if !snapshot.skills.is_empty() {
         text.push_str("\n\n");
         text.push_str(&skills_block(&snapshot.skills));
     }
+    if !snapshot.agent_types.is_empty() {
+        text.push_str("\n\n");
+        text.push_str(&types_block(&snapshot.agent_types));
+    }
     text
+}
+
+/// The type name of an agent of `role` hired with no other.
+fn plain_name(role: Role) -> &'static str {
+    match role {
+        Role::Manager => "manager",
+        Role::Worker | Role::Foreman => "worker",
+    }
 }
 
 /// What changed from `before` to `now`, as the model is told it; `None` when nothing it is told
@@ -170,11 +234,25 @@ pub fn change_text(before: &ContextSnapshot, now: &ChatContext) -> Option<String
             parts.push(format!("- Instructions removed: {}", old.path));
         }
     }
+    let sha = |index: &Option<WikiIndex>| index.as_ref().map(|index| index.sha256.clone());
+    if sha(&before.wiki_index) != sha(&after.wiki_index) {
+        parts.push(match (&after.wiki_index, &now.index) {
+            (Some(index), Some(sent)) => index_block(index.revision, sent),
+            _ => "- The team wiki's index: none now".to_owned(),
+        });
+    }
     if before.skills != after.skills {
         parts.push(if after.skills.is_empty() {
             "- Skills: none now".to_owned()
         } else {
             skills_block(&after.skills)
+        });
+    }
+    if before.agent_types != after.agent_types {
+        parts.push(if after.agent_types.is_empty() {
+            "- Agent types: none now".to_owned()
+        } else {
+            types_block(&after.agent_types)
         });
     }
     (!parts.is_empty()).then(|| format!("The chat's context changed:\n{}", parts.join("\n")))
@@ -221,12 +299,42 @@ fn instructions_block(path: &str, body: &str) -> String {
 
 fn skills_block(skills: &[Skill]) -> String {
     let mut text = "Skills give instructions for one kind of task. When a task matches a skill's \
-                    description, read its file with read_file before you start."
+                    description, read its file with files_read before you start."
         .to_owned();
+    if skills.iter().any(|skill| skill.in_wiki) {
+        text.push_str(" One with a page instead is in the team's wiki: read it with wiki_read.");
+    }
     for skill in skills {
+        let place = if skill.in_wiki { "page" } else { "path" };
         text.push_str(&format!(
-            "\n<skill name=\"{}\" path=\"{}\">{}</skill>",
+            "\n<skill name=\"{}\" {place}=\"{}\">{}</skill>",
             skill.name, skill.path, skill.description
+        ));
+    }
+    text
+}
+
+fn index_block(revision: i64, text: &str) -> String {
+    format!(
+        "The team's wiki: knowledge its people and agents share, in pages every chat in the team \
+         can read. Look in it before working something out again, and keep it current with \
+         wiki_write and wiki_edit; this index should list what is there.\n\
+         <wiki_index revision=\"{revision}\">\n{text}\n</wiki_index>"
+    )
+}
+
+fn types_block(types: &[TypeRef]) -> String {
+    let mut text = "Agent types you can hire, by agents_delegate's type: each says what the agent \
+                    is told, and may set its tools and model."
+        .to_owned();
+    for kind in types {
+        let role = match kind.role {
+            Role::Manager => "manager",
+            Role::Worker | Role::Foreman => "worker",
+        };
+        text.push_str(&format!(
+            "\n<agent_type name=\"{}\" role=\"{role}\">{}</agent_type>",
+            kind.name, kind.description
         ));
     }
     text
@@ -246,6 +354,17 @@ pub struct ContextSnapshot {
     /// The agent that hired a manager or a worker, which its prompt names.
     #[serde(default)]
     pub hired_by: Option<i64>,
+    /// A hired agent's type, as it was at the hire: its text is the prompt's role text. `null`
+    /// for a chat that wasn't hired, and one hired before types.
+    #[serde(default)]
+    pub hired_as: Option<HiredAs>,
+    /// For an agent that hires: the types it can hire (`agent_types`), which the prompt lists.
+    #[serde(default)]
+    pub agent_types: Vec<TypeRef>,
+    /// The team wiki's index page as the model was told it, for a chat offered the wiki tools;
+    /// `null` when the team has none.
+    #[serde(default)]
+    pub wiki_index: Option<WikiIndex>,
     /// Where the chat's tools run: a machine's name, or the Director's own server.
     pub computer: String,
     /// That computer's OS, as Rust names it (`windows`, `linux`, `macos`).
@@ -267,6 +386,18 @@ pub struct ContextSnapshot {
     pub problems: Vec<String>,
 }
 
+/// The team wiki's index as a chat was told it, without its text (the entry has it).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct WikiIndex {
+    pub revision: i64,
+    /// Its length, in characters.
+    pub chars: u32,
+    pub sha256: String,
+    /// Longer than `MAX_INDEX_CHARS`: the rest wasn't told.
+    pub cut: bool,
+}
+
 /// An instruction file the model was given, without its text (the entry has it).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
@@ -286,8 +417,45 @@ pub struct InstructionFile {
 pub struct Skill {
     pub name: String,
     pub description: String,
-    /// The skill's `SKILL.md`.
+    /// The skill's `SKILL.md`, or its page in the team wiki (`in_wiki`).
     pub path: String,
+    /// A page of the team wiki (`wiki::SKILLS`), read with `wiki_read`, not a file.
+    #[serde(default)]
+    pub in_wiki: bool,
+}
+
+/// A chat's skills: its folders' (`folders`, as `Op::LoadContext` sends them), then its team
+/// wiki's (`pages` under `wiki::SKILLS`, each path and text, in a `SKILL.md`'s format) whose names
+/// those don't take; and what of the pages couldn't be used, each "wiki:<path>: <why>", for the
+/// user.
+pub fn skills(folders: Vec<SkillRef>, pages: &[(String, String)]) -> (Vec<Skill>, Vec<String>) {
+    let mut skills: Vec<Skill> = folders
+        .into_iter()
+        .map(|skill| Skill {
+            name: skill.name,
+            description: skill.description,
+            path: skill.path,
+            in_wiki: false,
+        })
+        .collect();
+    let mut problems = Vec::new();
+    for (path, text) in pages {
+        match frontmatter_name_and_description(text) {
+            Ok((name, _)) if skills.iter().any(|skill| skill.name == name) => {
+                problems.push(format!(
+                    "wiki:{path}: a skill named {name} is already listed"
+                ));
+            }
+            Ok((name, description)) => skills.push(Skill {
+                name,
+                description,
+                path: path.clone(),
+                in_wiki: true,
+            }),
+            Err(why) => problems.push(format!("wiki:{path}: {why}")),
+        }
+    }
+    (skills, problems)
 }
 
 #[cfg(test)]
@@ -313,7 +481,52 @@ mod tests {
             name: name.into(),
             description: format!("How to {name}."),
             path: format!("C:\\w\\.agents\\skills\\{name}\\SKILL.md"),
+            in_wiki: false,
         }
+    }
+
+    #[test]
+    fn the_team_wikis_skills_follow_the_folders_and_are_read_with_wiki_read() {
+        let folder = SkillRef {
+            name: "release".into(),
+            description: "Ours.".into(),
+            path: "C:\\w\\.agents\\skills\\release\\SKILL.md".into(),
+        };
+        let page = |name: &str, front: &str| {
+            (
+                format!("skills/{name}"),
+                format!("---\nname: {name}\n{front}\n---\nSteps."),
+            )
+        };
+        let (listed, problems) = skills(
+            vec![folder],
+            &[
+                page("release", "description: The team's."),
+                page("triage", "description: Sorts issues."),
+                page("bad", ""),
+            ],
+        );
+        assert_eq!(
+            problems,
+            [
+                "wiki:skills/release: a skill named release is already listed",
+                "wiki:skills/bad: the frontmatter has no description",
+            ]
+        );
+        let mut chat = context(&["C:\\w"], true);
+        chat.snapshot.skills = listed;
+        let prompt = system_text(&chat);
+        assert!(
+            prompt.ends_with(
+                "Skills give instructions for one kind of task. When a task matches a skill's \
+                 description, read its file with files_read before you start. One with a page \
+                 instead is in the team's wiki: read it with wiki_read.\n\
+                 <skill name=\"release\" path=\"C:\\w\\.agents\\skills\\release\\SKILL.md\">\
+                 Ours.</skill>\n\
+                 <skill name=\"triage\" page=\"skills/triage\">Sorts issues.</skill>"
+            ),
+            "{prompt}"
+        );
     }
 
     #[test]
@@ -331,7 +544,7 @@ mod tests {
                  Project instructions, from the chat's folders. Follow them:\n\
                  <instructions path=\"C:\\w\\AGENTS.md\">\nUse tabs.\n</instructions>\n\n\
                  Skills give instructions for one kind of task. When a task matches a skill's \
-                 description, read its file with read_file before you start.\n\
+                 description, read its file with files_read before you start.\n\
                  <skill name=\"release\" path=\"C:\\w\\.agents\\skills\\release\\SKILL.md\">How \
                  to release.</skill>"
             )
@@ -359,20 +572,47 @@ mod tests {
             "{prompt}"
         );
         assert!(!system_text(&context(&["C:\\w"], true)).contains(FOREMAN_PROMPT));
-        // A hired agent's names the agent that hired it.
+        // A hired agent's says its type's text (one hired before types: the plain role's), then
+        // who hired it and the report.
         let mut worker = context(&["C:\\w"], true);
         worker.snapshot.role = Some(Role::Worker);
         worker.snapshot.hired_by = Some(3);
         let prompt = system_text(&worker);
         assert!(
             prompt.starts_with(&format!(
-                "{BASE_PROMPT}\n\nYou are a worker, hired by agent #3 for one job: the brief."
+                "{BASE_PROMPT}\n\n{}\n\nYou were hired by agent #3 for one job: the brief.",
+                agent_types::untyped_prompt(Role::Worker)
             )),
             "{prompt}"
         );
         worker.snapshot.role = Some(Role::Manager);
+        let prompt = system_text(&worker);
         assert!(
-            system_text(&worker).contains("You are a manager, hired by agent #3."),
+            prompt.contains(&format!(
+                "{}\n\nYou were hired by agent #3, and own this chat's folders across briefs.",
+                agent_types::untyped_prompt(Role::Manager)
+            )),
+            "{prompt}"
+        );
+        let committer = agent_types::built_ins().swap_remove(3);
+        worker.snapshot.role = Some(Role::Worker);
+        worker.snapshot.hired_as = Some(committer.hired_as());
+        let prompt = system_text(&worker);
+        assert!(
+            prompt.starts_with(&format!(
+                "{BASE_PROMPT}\n\n{}\n\nYou were hired by agent #3 as a committer for one job: the \
+                 brief. You can't ask the user anything;",
+                committer.prompt
+            )),
+            "{prompt}"
+        );
+        // A hirer's lists the types it can hire.
+        foreman.snapshot.agent_types = vec![committer.listed()];
+        assert!(
+            system_text(&foreman).ends_with(&format!(
+                "\n<agent_type name=\"committer\" role=\"worker\">{}</agent_type>",
+                committer.description
+            )),
             "{prompt}"
         );
         // A snapshot stored before roles is a plain chat's.

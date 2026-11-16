@@ -782,6 +782,11 @@ mod tests {
                     description: "d".to_owned(),
                     path: "/w/.agents/skills/n/SKILL.md".to_owned(),
                 }],
+                agent_types: vec![LoadedFile {
+                    path: "/w/.claude/agents/t.md".to_owned(),
+                    text: "---\nname: t\n---\nDo.".to_owned(),
+                    cut: false,
+                }],
                 skipped: vec!["/w/x: no".to_owned()],
             })),
             Answer::Context(Err("no".to_owned())),

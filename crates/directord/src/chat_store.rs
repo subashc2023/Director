@@ -1062,6 +1062,112 @@ pub fn compaction_source(
     }))
 }
 
+/// Most entries `entries_before` reads in one call, and about the most bytes: each call holds the
+/// daemon's one connection, so a long search goes in many short calls with other queries between.
+pub const SCAN_ROWS: usize = 100;
+pub const SCAN_BYTES: usize = 2 << 20;
+
+/// The kinds the history tools show, as SQL: what a conversation is made of.
+const HISTORY_KINDS: &str = "('user', 'assistant', 'tool_result')";
+
+/// A user message, a reply or a tool result of a branch, as the history tools show it.
+#[derive(Debug, PartialEq)]
+pub struct HistoryEntry {
+    pub id: i64,
+    /// `user`, `assistant` or `tool_result`.
+    pub kind: String,
+    pub created_at: String,
+    pub text: Option<String>,
+    /// A reply's calls.
+    pub calls: Vec<ToolCall>,
+    /// A tool result's tool.
+    pub tool: Option<String>,
+}
+
+impl HistoryEntry {
+    fn from_row(row: &Row) -> rusqlite::Result<HistoryEntry> {
+        let calls: Option<String> = row.get("tool_calls")?;
+        Ok(HistoryEntry {
+            id: row.get("id")?,
+            kind: row.get("kind")?,
+            created_at: row.get("created_at")?,
+            text: row.get("text")?,
+            calls: calls.map_or(Ok(Vec::new()), |json| parse_tool_calls(&json))?,
+            tool: row.get("tool_name")?,
+        })
+    }
+
+    /// Bytes it holds, about.
+    pub fn bytes(&self) -> usize {
+        let calls: usize = self
+            .calls
+            .iter()
+            .map(|call| call.name.len() + call.arguments.len())
+            .sum();
+        self.text.as_ref().map_or(0, String::len) + calls
+    }
+}
+
+/// Where the model's view of the branch starts: its newest compaction's first kept entry, before
+/// which it is sent only the summary. `None` before any compaction.
+pub fn compacted_before(conn: &Connection, session: i64) -> rusqlite::Result<Option<i64>> {
+    Ok(newest_compaction(conn, session)?.map(|compacted| compacted.first_kept))
+}
+
+/// The branch's user messages, replies and tool results before entry `before`, newest first: at
+/// most `SCAN_ROWS`, and none after the one that passes `SCAN_BYTES`.
+pub fn entries_before(
+    conn: &Connection,
+    session: i64,
+    before: i64,
+) -> rusqlite::Result<Vec<HistoryEntry>> {
+    let mut rows = conn.prepare_cached(&format!(
+        "{PATH} SELECT id, kind, created_at, text, tool_calls, tool_name FROM chat_entries
+         WHERE id IN path AND id < ?2 AND kind IN {HISTORY_KINDS} ORDER BY id DESC LIMIT ?3"
+    ))?;
+    let mut found = rows.query(params![session, before, SCAN_ROWS as i64])?;
+    let (mut entries, mut bytes) = (Vec::new(), 0);
+    while bytes < SCAN_BYTES
+        && let Some(row) = found.next()?
+    {
+        let entry = HistoryEntry::from_row(row)?;
+        bytes += entry.bytes();
+        entries.push(entry);
+    }
+    Ok(entries)
+}
+
+/// The branch's user messages, replies and tool results from entry `from` on, oldest first, at
+/// most `limit`. `None` when `from` isn't an entry of the branch.
+pub fn entries_from(
+    conn: &Connection,
+    session: i64,
+    from: i64,
+    limit: usize,
+) -> rusqlite::Result<Option<Vec<HistoryEntry>>> {
+    let on_branch = conn
+        .query_row(
+            &format!("{PATH} SELECT 1 FROM path WHERE id = ?2"),
+            params![session, from],
+            |_| Ok(()),
+        )
+        .optional()?;
+    if on_branch.is_none() {
+        return Ok(None);
+    }
+    let mut rows = conn.prepare_cached(&format!(
+        "{PATH} SELECT id, kind, created_at, text, tool_calls, tool_name FROM chat_entries
+         WHERE id IN path AND id >= ?2 AND kind IN {HISTORY_KINDS} ORDER BY id LIMIT ?3"
+    ))?;
+    let entries = rows
+        .query_map(
+            params![session, from, i64::try_from(limit).unwrap_or(i64::MAX)],
+            HistoryEntry::from_row,
+        )?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(Some(entries))
+}
+
 /// A compaction to store (`insert_compaction`).
 pub struct NewCompaction {
     /// The summary, with its file lists (`compaction::entry_text`).
@@ -2181,6 +2287,7 @@ mod tests {
             },
             texts: Vec::new(),
             tool_specs: tools.iter().map(|name| spec(name)).collect(),
+            index: None,
         }
     }
 
@@ -2311,6 +2418,57 @@ mod tests {
             Some(&Message::User("q3".into())),
             "nothing changed for the model"
         );
+    }
+
+    /// The history tools read the branch on screen only: newest first in pages of `SCAN_ROWS`
+    /// before an entry, or oldest first from one on it.
+    #[tokio::test]
+    async fn the_history_pages_read_the_branch_on_screen_only() {
+        let db = open().await;
+        let (before, newest, from, off, compacted) = db
+            .call(|conn| {
+                insert_user(conn, S, "q1", None)?; // 1
+                insert_notice(conn, S, "a notice")?; // 2: not a message
+                insert_assistant(
+                    conn,
+                    S,
+                    None,
+                    "openrouter",
+                    None,
+                    &reply(Some("a1"), vec![call("c")]),
+                )?; // 3
+                insert_tool_result(conn, S, &call("c"), &Outcome::ok("r1".into()), None)?; // 4
+                insert_user(conn, S, "q2", None)?; // 5
+                // A version of q2 forks the branch: 5 is off screen now.
+                insert_user(conn, S, "q2, again", Some(5))?; // 6
+                for i in 0..SCAN_ROWS {
+                    insert_user(conn, S, &format!("m{i}"), None)?; // 7 on
+                }
+                Ok((
+                    entries_before(conn, S, 7)?,
+                    entries_before(conn, S, i64::MAX)?,
+                    entries_from(conn, S, 3, 2)?,
+                    entries_from(conn, S, 5, 2)?,
+                    compacted_before(conn, S)?,
+                ))
+            })
+            .await
+            .unwrap();
+        let ids = |entries: &[HistoryEntry]| entries.iter().map(|e| e.id).collect::<Vec<_>>();
+        assert_eq!(ids(&before), [6, 4, 3, 1]);
+        assert_eq!(
+            (before[1].tool.as_deref(), before[1].text.as_deref()),
+            (Some("list_projects"), Some("r1"))
+        );
+        assert_eq!(before[2].calls, [call("c")]);
+        assert_eq!(newest.len(), SCAN_ROWS);
+        assert_eq!(
+            newest[0].text.as_deref(),
+            Some(format!("m{}", SCAN_ROWS - 1).as_str())
+        );
+        assert_eq!(ids(&from.unwrap()), [3, 4]);
+        assert_eq!(off, None, "an entry off the branch isn't read from");
+        assert_eq!(compacted, None, "nothing compacted yet");
     }
 
     #[tokio::test]

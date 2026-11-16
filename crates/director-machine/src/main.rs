@@ -1783,6 +1783,13 @@ impl JsonBody for reqwest::RequestBuilder {
     }
 }
 
+/// The library's software passkey: its own tests build it, this program's tests compile it here.
+/// Declared out here, not in `tests`: a path from there would go through a `src/tests` folder,
+/// which Linux needs to exist.
+#[cfg(test)]
+#[path = "lock/soft.rs"]
+mod soft;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2188,11 +2195,6 @@ mod tests {
         assert_eq!(watch.check(&shared), Some(vec![]));
         assert!(matches!(listed(&a), Answer::Folders(Err(why)) if why == CONFIG_BROKEN));
     }
-
-    /// The library's software passkey: its own tests build it, this program's tests compile it
-    /// here.
-    #[path = "../lock/soft.rs"]
-    mod soft;
 
     /// One of the account's passkeys for `server`, as `GET /api/machine/passkeys` lists it, and
     /// the authenticator that holds it.

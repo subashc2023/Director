@@ -1,6 +1,7 @@
 //! directord: the always-on Director daemon. It owns all state; every client (web UI, desktop
 //! app, and later the TUI and chat channels) talks to it over HTTP.
 
+mod agent_types;
 mod agents;
 mod anthropic;
 mod auth;
@@ -34,8 +35,10 @@ mod sentinel_eval;
 mod sessions;
 mod sse;
 mod teams;
+mod tiers;
 mod tools;
 mod visibility;
+mod wiki;
 
 use std::collections::HashMap;
 use std::env::{self, VarError};

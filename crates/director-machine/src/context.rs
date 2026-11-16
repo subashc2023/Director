@@ -29,6 +29,13 @@ const INSTRUCTION_NAMES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
 const SKILL_DIRS: [[&str; 2]; 2] = [[".agents", "skills"], [".claude", "skills"]];
 /// A skill's frontmatter is read from this many bytes of its file; a longer one counts as unclosed.
 const MAX_FRONTMATTER_BYTES: usize = 64 * 1024;
+/// Where a chat folder keeps agent types, each a `<name>.md`, as Claude Code keeps its agents.
+const TYPE_DIRS: [[&str; 2]; 2] = [[".agents", "agents"], [".claude", "agents"]];
+/// Longest agent type file sent, in bytes: past it, one is left out (a body over 32,000
+/// characters is refused anyway).
+pub const MAX_TYPE_BYTES: usize = 128 * 1024;
+/// Most agent type files sent for a chat.
+pub const MAX_TYPES: usize = 50;
 /// The byte order mark some editors put at the start of a UTF-8 file.
 const BOM: u32 = 0xFEFF;
 
@@ -38,6 +45,10 @@ pub struct LoadedContext {
     pub instructions: Vec<LoadedFile>,
     /// Skills found in the chat folders, ordered by folder then by name.
     pub skills: Vec<SkillRef>,
+    /// Agent type files in the chat folders, whole and unread (the daemon reads them), ordered by
+    /// folder then by path. None from a machine older than types.
+    #[serde(default)]
+    pub agent_types: Vec<LoadedFile>,
     /// What was found but couldn't be used, each "<path>: <why>" (unreadable, not UTF-8, a skill
     /// without a name or description, ...). Shown to the user, not the model.
     pub skipped: Vec<String>,
@@ -75,11 +86,70 @@ pub(crate) fn load(
     let mut skipped = Vec::new();
     let instructions = load_instructions(folders, data_dir, roots, &mut skipped);
     let skills = load_skills(folders, data_dir, roots, &mut skipped);
+    let agent_types = load_types(folders, data_dir, roots, &mut skipped);
     Ok(LoadedContext {
         instructions,
         skills,
+        agent_types,
         skipped,
     })
+}
+
+/// The agent type files (`TYPE_DIRS`) in the chat folders, whole, ordered by folder then by path:
+/// at most `MAX_TYPES`, each at most `MAX_TYPE_BYTES`, read as instruction files are. What can't
+/// be sent goes to `skipped`.
+fn load_types(
+    folders: &[String],
+    data_dir: &Path,
+    roots: &Roots,
+    skipped: &mut Vec<String>,
+) -> Vec<LoadedFile> {
+    let mut files = Vec::new();
+    for folder in folders {
+        let mut found = Vec::new();
+        for [parent, kinds] in TYPE_DIRS {
+            let dir = Path::new(folder).join(parent).join(kinds);
+            let entries = match fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    skipped.push(format!("{}: {err}", dir.display()));
+                    continue;
+                }
+            };
+            for entry in entries {
+                match entry {
+                    Ok(entry) => {
+                        let path = entry.path();
+                        if path.extension().is_some_and(|ext| ext == "md") && path.is_file() {
+                            found.push(path);
+                        }
+                    }
+                    Err(err) => skipped.push(format!("{}: {err}", dir.display())),
+                }
+            }
+        }
+        found.sort();
+        for path in found {
+            let shown = path.display().to_string();
+            if files.len() == MAX_TYPES {
+                skipped.push(format!("{shown}: more than {MAX_TYPES} agent types"));
+                continue;
+            }
+            match in_scope(&path, data_dir, roots).and_then(|()| read_text(&path, MAX_TYPE_BYTES)) {
+                Ok((_, true)) => {
+                    skipped.push(format!("{shown}: longer than {} KB", MAX_TYPE_BYTES / 1024))
+                }
+                Ok((text, false)) => files.push(LoadedFile {
+                    path: shown,
+                    text,
+                    cut: false,
+                }),
+                Err(why) => skipped.push(format!("{shown}: {why}")),
+            }
+        }
+    }
+    files
 }
 
 /// Each chat folder's chain of directories up to the edge of what's shared, outermost first
@@ -295,55 +365,92 @@ fn read_text(path: &Path, max_bytes: usize) -> Result<(String, bool), String> {
     Ok((text, more))
 }
 
-/// The `name` and `description` in a `SKILL.md`'s frontmatter (between a first line `---` and the
-/// next one), or why they can't be had. A small reader for these two keys only: plain, single-
-/// and double-quoted values, plain values continued on indented lines, and block scalars (`>`
-/// folded, joining lines with spaces; `|` literal, keeping line breaks). Other keys and YAML
-/// features are ignored. The description is cut at `MAX_DESCRIPTION_CHARS`.
-fn frontmatter_name_and_description(text: &str) -> Result<(String, String), String> {
+/// A Markdown file's frontmatter (between a first line `---` and the next one): its top-level keys
+/// with their values, in the file's order, and the text after it.
+#[derive(Debug, PartialEq)]
+pub struct Frontmatter {
+    pub keys: Vec<(String, String)>,
+    pub body: String,
+}
+
+impl Frontmatter {
+    /// The value of `key`; the last one when the file repeats it.
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.keys
+            .iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+/// `text`'s frontmatter, or why it has none. A small reader: plain, single- and double-quoted
+/// values, plain values continued on indented lines, and block scalars (`>` folded, joining lines
+/// with spaces; `|` literal, keeping line breaks). Other YAML features aren't read: a list under a
+/// key comes back as its lines joined, as a plain value continued would.
+pub fn frontmatter(text: &str) -> Result<Frontmatter, String> {
     let text = text.strip_prefix(|c| u32::from(c) == BOM).unwrap_or(text);
-    let mut lines = text.lines();
-    if lines.next().map(str::trim_end) != Some("---") {
+    let mut lines = text.split_inclusive('\n');
+    let line_of = |line: &'_ str| {
+        let line = line.strip_suffix('\n').unwrap_or(line);
+        line.strip_suffix('\r').unwrap_or(line).to_owned()
+    };
+    let Some(first) = lines.next() else {
+        return Err("no frontmatter (the file must start with ---)".to_owned());
+    };
+    if line_of(first).trim_end() != "---" {
         return Err("no frontmatter (the file must start with ---)".to_owned());
     }
-    let mut front: Vec<&str> = Vec::new();
-    let mut closed = false;
+    let mut front: Vec<String> = Vec::new();
+    let mut read = first.len();
+    let mut body_at = None;
     for line in lines {
+        read += line.len();
+        let line = line_of(line);
         if line.trim_end() == "---" {
-            closed = true;
+            body_at = Some(read);
             break;
         }
         front.push(line);
     }
-    if !closed {
+    let Some(body_at) = body_at else {
         return Err("the frontmatter isn't closed with ---".to_owned());
-    }
+    };
 
-    let (mut name, mut description) = (None, None);
+    let mut keys = Vec::new();
     let mut at = 0;
     while at < front.len() {
-        let line = front[at];
+        let line = &front[at];
         at += 1;
         let indented = |line: &str| line.starts_with([' ', '\t']);
         if indented(line) {
             continue;
         }
         let mut rest = Vec::new();
-        while at < front.len() && (front[at].trim().is_empty() || indented(front[at])) {
-            rest.push(front[at]);
+        while at < front.len() && (front[at].trim().is_empty() || indented(&front[at])) {
+            rest.push(front[at].as_str());
             at += 1;
         }
         let Some((key, value)) = line.split_once(':') else {
             continue;
         };
-        match key.trim() {
-            "name" => name = Some(scalar(value, &rest)),
-            "description" => description = Some(scalar(value, &rest)),
-            _ => {}
-        }
+        keys.push((key.trim().to_owned(), scalar(value, &rest)));
     }
-    let name = name.filter(|name| !name.is_empty());
-    let description = description.filter(|description| !description.is_empty());
+    Ok(Frontmatter {
+        keys,
+        body: text[body_at..].to_owned(),
+    })
+}
+
+/// The `name` and `description` in a `SKILL.md`'s frontmatter (`frontmatter`), or why they can't
+/// be had. Other keys are ignored. The description is cut at `MAX_DESCRIPTION_CHARS`.
+pub fn frontmatter_name_and_description(text: &str) -> Result<(String, String), String> {
+    let front = frontmatter(text)?;
+    let name = front.get("name").filter(|name| !name.is_empty());
+    let description = front
+        .get("description")
+        .filter(|description| !description.is_empty());
+    let (name, description) = (name.map(str::to_owned), description.map(str::to_owned));
     match (name, description) {
         (Some(name), Some(description)) => {
             let description = match description.char_indices().nth(MAX_DESCRIPTION_CHARS) {
@@ -720,8 +827,88 @@ mod tests {
         );
     }
 
+    #[test]
+    fn agent_type_files_are_sent_whole_and_what_cant_be_is_skipped() {
+        let t = tree();
+        let ws = t.top.join("ws");
+        put(
+            &ws.join(".claude/agents/committer.md"),
+            "---\nname: committer\n---\nMine.",
+        );
+        put(
+            &ws.join(".agents/agents/reviewer.md"),
+            "---\nname: reviewer\n---\nLook.",
+        );
+        put(&ws.join(".agents/agents/notes.txt"), "not a type");
+        put(
+            &ws.join(".agents/agents/huge.md"),
+            "x".repeat(MAX_TYPE_BYTES + 1),
+        );
+        let context = load_all(&t, &[&ws]);
+        let sent: Vec<(String, &str)> = context
+            .agent_types
+            .iter()
+            .map(|file| {
+                let name = Path::new(&file.path).file_name().unwrap();
+                (name.to_string_lossy().into_owned(), file.text.as_str())
+            })
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                ("reviewer.md".to_owned(), "---\nname: reviewer\n---\nLook."),
+                (
+                    "committer.md".to_owned(),
+                    "---\nname: committer\n---\nMine."
+                ),
+            ]
+        );
+        let skipped = |name: &str, why: &str| {
+            context
+                .skipped
+                .iter()
+                .any(|line| line.contains(name) && line.contains(why))
+        };
+        assert!(
+            skipped("huge.md", "longer than 128 KB"),
+            "{:?}",
+            context.skipped
+        );
+        // An older machine's answer has no types: it still reads.
+        let older: LoadedContext =
+            serde_json::from_str(r#"{"instructions":[],"skills":[],"skipped":[]}"#).unwrap();
+        assert!(older.agent_types.is_empty());
+    }
+
     fn skill(t: &Tree, folder: &str, dir: &str, text: &str) {
         put(&t.top.join(folder).join(dir).join("SKILL.md"), text);
+    }
+
+    #[test]
+    fn frontmatter_gives_every_key_in_order_and_the_text_after_it() {
+        let front = frontmatter(
+            "---\r\nname: committer\r\ntools: files_read, shell_run\r\nlist:\r\n  - a\r\n  - b\r\n\
+             name: again\r\n---\r\nRead the log.\r\n\r\nThen commit.\r\n",
+        )
+        .unwrap();
+        let keys: Vec<(&str, &str)> = front
+            .keys
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                ("name", "committer"),
+                ("tools", "files_read, shell_run"),
+                ("list", "- a - b"),
+                ("name", "again"),
+            ]
+        );
+        assert_eq!(front.get("name"), Some("again"), "the last one wins");
+        assert_eq!(front.body, "Read the log.\r\n\r\nThen commit.\r\n");
+        assert_eq!(frontmatter("---\nname: x\n---").unwrap().body, "");
+        assert!(frontmatter("").is_err() && frontmatter("name: x\n").is_err());
     }
 
     #[test]

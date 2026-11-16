@@ -13,7 +13,7 @@
 //! resumes the turn at that call (allow) or answers it with an error and ends it (deny); a new
 //! message instead answers the waiting calls with "not run" (`chat_store::repair`).
 //!
-//! A `shell` call whose policy is allow is reviewed first (`sentinel`): it runs, waits for the
+//! A `shell_run` call whose policy is allow is reviewed first (`sentinel`): it runs, waits for the
 //! user as an ask does, or is denied with the reason, which the model sees. Three denials in a
 //! row end the turn. `POST /api/sessions/:id/run-anyway` lets a denied call run once: the model
 //! is asked to make it again, and the same call then runs without review.
@@ -38,6 +38,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
 use director_machine::Outcome;
+use director_machine::context::LoadedContext;
 use director_machine::lock::LockState;
 use director_machine::protocol::{Answer, Op};
 use futures_util::{FutureExt, StreamExt, stream};
@@ -48,6 +49,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use ts_rs::TS;
 
+use crate::agent_types::{self, HiredAs};
 use crate::agents;
 use crate::auth::UserId;
 use crate::budget;
@@ -57,7 +59,7 @@ use crate::chat_completions::{
 };
 use crate::chat_store::{self, ChatEntry, NewCompaction, TurnKind};
 use crate::compaction;
-use crate::context::{self, ChatContext, ContextSnapshot, Skill};
+use crate::context::{self, ChatContext, ContextSnapshot};
 use crate::db::Db;
 use crate::http::{ApiError, ApiErrorBody};
 use crate::inference::{Ended, Inference, Route};
@@ -72,7 +74,11 @@ use crate::sessions::{
     SessionContext, SessionDefaults, SessionState, SessionUpdate,
 };
 use crate::teams::{self, Team};
+use crate::tiers::{self, Tier};
 use crate::tools::{self, Delegation, Hire, NewAgent, Policy, Tool, ToolSettings, ToolsetInfo};
+use crate::wiki::{self, Library};
+
+mod hiring;
 
 /// How far one turn may go before it stops and says so, and how long it waits to retry a failed
 /// model call. A new message starts a new turn with fresh limits, as does a resumed one.
@@ -104,6 +110,8 @@ const MODEL_ATTEMPTS: u32 = 4;
 const MAX_RETRY_WAIT: Duration = Duration::from_secs(60);
 /// Why a chat can't use its team's keys. Only possible once an account can leave a team.
 const NOT_IN_TEAM: &str = "this chat's account is no longer in the team that pays for it";
+/// Why an `agents_delegate` that was running when its agent was paused (a Stop) took no effect.
+const PAUSED_MEANWHILE: &str = "not run: you were paused while this call ran";
 /// Why a session can't be on provider `machine` as asked.
 const NEEDS_MODEL_MACHINE: &str = "a session on provider machine needs model_machine_id: one of \
                                    your machines, whose model server runs its model";
@@ -168,6 +176,9 @@ const EVENTS_CHECK: Duration = Duration::from_secs(1);
 const EVENTS_ENDED_WAIT: Duration = Duration::from_millis(5);
 /// How often an idle events stream sends a comment, so proxies keep its connection open.
 const EVENTS_KEEPALIVE: Duration = Duration::from_secs(15);
+/// How long an events stream lasts before a `renew` event ends it, and the client opens it again,
+/// signed in by its cookie: a stream outlives a sign-out, or a login revoked, by at most this.
+const EVENTS_LIFETIME: Duration = Duration::from_secs(15 * 60);
 /// How often a session list stream reads the list when nothing told it to: for chats made,
 /// changed or deleted elsewhere. One query per open tab; `Chat::list_changed` covers turns.
 const SESSIONS_CHECK: Duration = Duration::from_secs(5);
@@ -261,12 +272,14 @@ pub struct LiveUpdate {
     pub waiting: bool,
 }
 
-/// The chat's context as its settings give it: its role and the agent that hired it, where its
-/// tools run, its folders, and the tools it is offered. The date is filled in when it is stored
-/// (`chat_store::refresh_context`).
+/// Who a chat is: its role, the agent that hired it, and its type as it was at the hire.
+type Who = (Option<Role>, Option<i64>, Option<HiredAs>);
+
+/// The chat's context as its settings give it: who it is, where its tools run, its folders, the
+/// tools it is offered, and for an agent that hires, the types it can hire. The date is filled
+/// in when it is stored (`chat_store::refresh_context`).
 fn chat_context(
-    role: Option<Role>,
-    hired_by: Option<i64>,
+    (role, hired_by, hired_as): Who,
     machine: Option<&OnMachine>,
     folders: &[String],
     offered: Vec<ToolSpec>,
@@ -278,10 +291,19 @@ fn chat_context(
             std::env::consts::OS.to_owned(),
         ),
     };
+    let agent_types = match agents::hires(role) {
+        true => agent_types::built_ins()
+            .iter()
+            .map(|kind| kind.listed())
+            .collect(),
+        false => Vec::new(),
+    };
     ChatContext {
         snapshot: ContextSnapshot {
             role,
             hired_by,
+            hired_as,
+            agent_types,
             computer,
             os,
             folders: folders.to_vec(),
@@ -290,6 +312,7 @@ fn chat_context(
         },
         texts: Vec::new(),
         tool_specs: offered,
+        index: None,
     }
 }
 
@@ -301,8 +324,7 @@ fn fallback_prompt(
     settings: &sessions::Settings,
 ) -> rusqlite::Result<String> {
     let mut context = chat_context(
-        settings.role,
-        settings.parent,
+        (settings.role, settings.parent, settings.agent_type.clone()),
         settings.machine.as_ref(),
         &settings.folders,
         offered_tools(settings),
@@ -435,7 +457,7 @@ impl Drop for OpenStream {
 
 /// What the tools and the turn loop need besides the database and the model.
 struct ToolEnv {
-    /// For `get_budget`.
+    /// For `usage_openrouter_credits`.
     openrouter: Arc<OpenRouter>,
     /// Where file tools and folder checks run: this computer or the session's machine.
     machines: Arc<Machines>,
@@ -633,8 +655,9 @@ struct Turns {
 /// `again` on either: an agent queued a message for the session meanwhile (`Chat::wake`), which
 /// the turn may have passed its last chance to take; when it ends, it wakes the session again.
 enum TurnState {
-    /// A start is storing its user message. Held so a second start can't slip in.
-    Starting { again: bool },
+    /// A start is storing its user message. Held so a second start can't slip in. `stopped`: the
+    /// user's Stop came meanwhile, so the turn starts stopped (`Chat::launch`).
+    Starting { again: bool, stopped: bool },
     Running {
         task: JoinHandle<()>,
         /// Set to stop the turn, with why; the turn holds the receiver.
@@ -976,27 +999,88 @@ impl Chat {
         }
     }
 
-    /// The chat's context as of now (`chat_context`), with its folders' instruction files and
-    /// skills as the computer holding them reads them (`Op::LoadContext`). When they can't be
-    /// read, the second value says why, and the branch keeps the ones it had
-    /// (`chat_store::refresh_context`). `this_computer`: whether the session's account may use
-    /// this computer's disk (`Settings::this_computer`).
+    /// The chat's context as of now (`chat_context`): for a chat offered the wiki, its `team`'s
+    /// wiki index; its folders' instruction files, as the computer holding them reads them
+    /// (`load_folders`); its skills, the folders' then the team wiki's (a chat offered the wiki);
+    /// and for an agent that hires, its agent types, the folders' then the team wiki's then the
+    /// built-in ones. When the folders can't be read, the second value says why, and the branch
+    /// keeps the files, skills and types it had (`chat_store::refresh_context`).
     async fn read_context(
         &self,
-        (role, hired_by): (Option<Role>, Option<i64>),
+        (who, team): (Who, Option<i64>),
         machine: Option<&OnMachine>,
         folders: &[String],
         offered: Vec<ToolSpec>,
         this_computer: bool,
-    ) -> (ChatContext, Option<String>) {
-        let mut context = chat_context(role, hired_by, machine, folders, offered);
-        if folders.is_empty() {
-            return (context, None);
+    ) -> rusqlite::Result<(ChatContext, Option<String>)> {
+        let hires = agents::hires(who.0);
+        let wiki = offered.iter().any(|tool| tool.name == "wiki_read");
+        let mut context = chat_context(who, machine, folders, offered);
+        let (index, types, skills): (_, Library, Library) = match team {
+            Some(team) => {
+                self.db
+                    .call(move |conn| {
+                        let index = match wiki {
+                            true => wiki::read(conn, team, wiki::INDEX)?,
+                            false => None,
+                        };
+                        let types = match hires {
+                            true => wiki::library(conn, team, wiki::TYPES)?,
+                            false => Library::default(),
+                        };
+                        let skills = match wiki {
+                            true => wiki::library(conn, team, wiki::SKILLS)?,
+                            false => Library::default(),
+                        };
+                        Ok((index, types, skills))
+                    })
+                    .await?
+            }
+            None => Default::default(),
+        };
+        if let Some(index) = index {
+            context.set_wiki_index(index.revision, &index.text);
         }
+        context
+            .snapshot
+            .problems
+            .extend(types.more.into_iter().chain(skills.more));
+        let (mut folder_types, mut folder_skills, mut unread) = (Vec::new(), Vec::new(), None);
+        if !folders.is_empty() {
+            match self.load_folders(machine, folders, this_computer).await {
+                Ok(loaded) => {
+                    for file in loaded.instructions {
+                        context.add_instructions(file.path, file.text, file.cut);
+                    }
+                    context.snapshot.problems.extend(loaded.skipped);
+                    (folder_types, folder_skills) = (loaded.agent_types, loaded.skills);
+                }
+                Err(why) => unread = Some(format!("The folders' instructions weren't read: {why}")),
+            }
+        }
+        let (listed, problems) = context::skills(folder_skills, &skills.pages);
+        context.snapshot.skills = listed;
+        context.snapshot.problems.extend(problems);
+        if hires {
+            let (kinds, problems) = agent_types::available(&folder_types, &types.pages);
+            context.snapshot.agent_types = kinds.iter().map(|kind| kind.listed()).collect();
+            context.snapshot.problems.extend(problems);
+        }
+        Ok((context, unread))
+    }
+
+    /// `folders`' instruction files, skills and agent types, as the computer holding them reads
+    /// them (`Op::LoadContext`), or why they can't be read. `this_computer`: whether the
+    /// session's account may use this computer's disk (`Settings::this_computer`).
+    async fn load_folders(
+        &self,
+        machine: Option<&OnMachine>,
+        folders: &[String],
+        this_computer: bool,
+    ) -> Result<LoadedContext, String> {
         let name = machine.map_or("this computer", |machine| &machine.name);
-        let unread = |why: &str| Some(format!("The folders' instructions weren't read: {why}"));
         if machine.is_none() && !this_computer {
-            return (context, unread(teams::NOT_THE_OPERATOR));
+            return Err(teams::NOT_THE_OPERATOR.to_owned());
         }
         let op = Op::LoadContext {
             folders: folders.to_vec(),
@@ -1010,31 +1094,45 @@ impl Chat {
                 machines::FOLDER_TIMEOUT,
             )
             .await;
-        let loaded = match answer {
-            Ok(Answer::Context(Ok(loaded))) => loaded,
-            Ok(Answer::Context(Err(why)) | Answer::Refused(why)) => {
-                return (context, unread(&format!("{name}: {why}")));
-            }
-            Ok(Answer::NeedsUnlock) => {
-                return (context, unread(&format!("{name} is locked")));
-            }
-            Ok(_) => return (context, unread(&format!("{name} answered something else"))),
-            Err(err) => return (context, unread(&machines::unavailable(name, &err))),
-        };
-        for file in loaded.instructions {
-            context.add_instructions(file.path, file.text, file.cut);
+        match answer {
+            Ok(Answer::Context(Ok(loaded))) => Ok(loaded),
+            Ok(Answer::Context(Err(why)) | Answer::Refused(why)) => Err(format!("{name}: {why}")),
+            Ok(Answer::NeedsUnlock) => Err(format!("{name} is locked")),
+            Ok(_) => Err(format!("{name} answered something else")),
+            Err(err) => Err(machines::unavailable(name, &err)),
         }
-        context.snapshot.skills = loaded
-            .skills
-            .into_iter()
-            .map(|skill| Skill {
-                name: skill.name,
-                description: skill.description,
-                path: skill.path,
-            })
-            .collect();
-        context.snapshot.problems = loaded.skipped;
-        (context, None)
+    }
+
+    /// The types an agent with `settings` can hire, read from its folders and its team's wiki now
+    /// (the newest version of each), and why its folders' couldn't be read, if they couldn't:
+    /// then only the team's and the built-in ones.
+    pub(super) async fn hirable(
+        &self,
+        settings: &sessions::Settings,
+    ) -> rusqlite::Result<(Vec<agent_types::AgentType>, Option<String>)> {
+        let pages = match settings.team.map(|team| team.id) {
+            Some(team) => {
+                self.db
+                    .call(move |conn| wiki::library(conn, team, wiki::TYPES))
+                    .await?
+                    .pages
+            }
+            None => Vec::new(),
+        };
+        if settings.folders.is_empty() {
+            return Ok((agent_types::available(&[], &pages).0, None));
+        }
+        let loaded = self
+            .load_folders(
+                settings.machine.as_ref(),
+                &settings.folders,
+                settings.this_computer,
+            )
+            .await;
+        Ok(match loaded {
+            Ok(loaded) => (agent_types::available(&loaded.agent_types, &pages).0, None),
+            Err(why) => (agent_types::available(&[], &pages).0, Some(why)),
+        })
     }
 
     /// `read_context` for session `id` as its settings are now.
@@ -1043,15 +1141,15 @@ impl Chat {
             .db
             .call(move |conn| sessions::settings(conn, id))
             .await?;
-        Ok(self
-            .read_context(
-                (settings.role, settings.parent),
-                settings.machine.as_ref(),
-                &settings.folders,
-                offered_tools(&settings),
-                settings.this_computer,
-            )
-            .await)
+        let who = (settings.role, settings.parent, settings.agent_type.clone());
+        self.read_context(
+            (who, settings.team.map(|team| team.id)),
+            settings.machine.as_ref(),
+            &settings.folders,
+            offered_tools(&settings),
+            settings.this_computer,
+        )
+        .await
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Turns> {
@@ -1202,8 +1300,14 @@ impl Chat {
         );
         // Folders on this computer passed its check above, so the account may use it.
         let (context, unread) = self
-            .read_context((role, None), machine.as_ref(), &folders, offered, true)
-            .await;
+            .read_context(
+                ((role, None, None), Some(team.id)),
+                machine.as_ref(),
+                &folders,
+                offered,
+                true,
+            )
+            .await?;
         let machine_id = machine.map(|machine| machine.id);
 
         let title = sessions::title_from(&input.text);
@@ -1929,10 +2033,11 @@ impl Chat {
     /// Stops the session's running turn. A model call in flight is cut at once: its request is
     /// dropped and what had streamed is kept as the reply (see `cut_reply`). Otherwise the turn
     /// stops at its next checkpoint, before its next model call or tool call; a tool call already
-    /// running runs to its end. Does nothing more when no turn is running. On an agent, it stops
-    /// every agent below it the same way, and pauses them all (`Paused::Stopped`): their reports
-    /// are queued and wake no one, and none starts a turn on its own until the user's next word
-    /// in its chat, or a brief from the agent that hired it.
+    /// running runs to its end. A turn still starting starts stopped. Does nothing more when no
+    /// turn is running. On an agent, it stops every agent below it the same way, and pauses them
+    /// all (`Paused::Stopped`): their reports are queued and wake no one, and none starts a turn
+    /// on its own until the user's next word in its chat, or a brief from the agent that hired
+    /// it. An `agents_delegate` still running hires and briefs no one (`PAUSED_MEANWHILE`).
     pub async fn stop(&self, user: UserId, id: i64) -> Result<(), SessionError> {
         self.owned(user, id).await?;
         // Paused before any turn is told to stop, so each sees it when it ends.
@@ -1953,10 +2058,12 @@ impl Chat {
     }
 
     fn stop_turn(&self, id: i64) {
-        if let Some(TurnState::Running { task, stop, .. }) = self.lock().sessions.get(&id)
-            && !task.is_finished()
-        {
-            stop.send_replace(Some(StopReason::User));
+        match self.lock().sessions.get_mut(&id) {
+            Some(TurnState::Running { task, stop, .. }) if !task.is_finished() => {
+                stop.send_replace(Some(StopReason::User));
+            }
+            Some(TurnState::Starting { stopped, .. }) => *stopped = true,
+            _ => {}
         }
     }
 
@@ -2043,14 +2150,16 @@ impl Chat {
         }
         turns.sessions.retain(|_, turn| turn.is_busy());
         match turns.sessions.get_mut(&id) {
-            Some(TurnState::Starting { again } | TurnState::Running { again, .. }) => {
+            Some(TurnState::Starting { again, .. } | TurnState::Running { again, .. }) => {
                 *again |= mark;
                 Err(SessionError::Busy)
             }
             None => {
-                turns
-                    .sessions
-                    .insert(id, TurnState::Starting { again: false });
+                let starting = TurnState::Starting {
+                    again: false,
+                    stopped: false,
+                };
+                turns.sessions.insert(id, starting);
                 Ok(Reservation {
                     chat: Arc::clone(self),
                     held: Some(id),
@@ -2064,12 +2173,17 @@ impl Chat {
     fn launch(self: &Arc<Self>, mut reservation: Reservation, id: i64, start: Start) {
         // Spawning and recording the task happen under one lock hold, with no await between.
         let mut turns = self.lock();
-        let again = matches!(
-            turns.sessions.get(&id),
-            Some(TurnState::Starting { again: true })
-        );
-        // Reserved before the shutdown began, it starts stopped: it stores that, and ends.
-        let stopping = turns.closing.then_some(StopReason::Shutdown);
+        let (again, stopped) = match turns.sessions.get(&id) {
+            Some(&TurnState::Starting { again, stopped }) => (again, stopped),
+            _ => (false, false),
+        };
+        // Reserved before the shutdown began, or stopped while it started, it starts stopped: it
+        // stores that, and ends.
+        let stopping = match (turns.closing, stopped) {
+            (true, _) => Some(StopReason::Shutdown),
+            (false, true) => Some(StopReason::User),
+            (false, false) => None,
+        };
         let (stop, stopped) = watch::channel(stopping);
         let (sender, live) = watch::channel(Live::default());
         let task = tokio::spawn(run_turn(Arc::clone(self), id, stopped, sender, start));
@@ -2201,504 +2315,6 @@ impl Chat {
             })
             .await?;
         Ok(wakes.then_some(parent))
-    }
-
-    /// Runs `call`, a `delegate` of agent `session` (whose `settings` these are): hires a new
-    /// agent (`hire`) or briefs one the session hired (`brief`). Each stores the call's result
-    /// with its effect in one transaction, so after a crash the call either took effect or never
-    /// ran. What it names that can't be is an error result the model can read, and changes
-    /// nothing.
-    async fn delegate(
-        self: &Arc<Self>,
-        session: i64,
-        settings: &sessions::Settings,
-        call: &ToolCall,
-        delegation: Delegation,
-    ) -> rusqlite::Result<()> {
-        let done = match delegation.to {
-            Hire::New(new) => {
-                self.hire(session, settings, call, &delegation.brief, new)
-                    .await?
-            }
-            Hire::Agent { id, budget } => {
-                let brief = (id, budget, delegation.brief.as_str());
-                self.brief(session, settings, call, brief).await?
-            }
-        };
-        if let Err(why) = done {
-            store_result(&self.db, session, call, Outcome::error(why), None).await?;
-        }
-        Ok(())
-    }
-
-    /// Hires `new` for agent `parent`: a chat in its account and team, with its tool settings,
-    /// and its machine, folders and model unless `new` names others. The brief, naming `parent`,
-    /// is queued with the hire and the call's result, and wakes it (`wake`) once they're stored.
-    async fn hire(
-        self: &Arc<Self>,
-        parent: i64,
-        settings: &sessions::Settings,
-        call: &ToolCall,
-        brief: &str,
-        new: NewAgent,
-    ) -> rusqlite::Result<Result<(), String>> {
-        let started = Instant::now();
-        let (Some(user), Some(team), Some(own)) = (settings.user, settings.team, settings.budget)
-        else {
-            return Ok(Err(format!("not run: {NOT_IN_TEAM}")));
-        };
-        if new.budget > own {
-            return Ok(Err(format!(
-                "budget_usd is more than your own budget of ${own}"
-            )));
-        }
-        let (hirer, depth) = self
-            .db
-            .call(move |conn| {
-                Ok((
-                    agents::agent(conn, parent)?,
-                    agents::depth(conn, parent)? + 1,
-                ))
-            })
-            .await?;
-        let Some((hirer, _)) = hirer else {
-            return Ok(Err("only an agent hires".into()));
-        };
-        if let Err(why) = agents::check_depth(depth, new.role) {
-            return Ok(Err(why));
-        }
-        let machine = match new.machine {
-            None => settings.machine.clone(),
-            Some(name) if name == agents::THIS_COMPUTER => None,
-            Some(name) => match self.machine_named(user, &name).await? {
-                Some(machine) => Some(machine),
-                None => {
-                    return Ok(Err(format!(
-                        "no machine named {name:?}; overview lists them"
-                    )));
-                }
-            },
-        };
-        let same_machine =
-            machine.as_ref().map(|m| m.id) == settings.machine.as_ref().map(|m| m.id);
-        let folders = match new.folders {
-            Some(raw) => match self.check_folders(user, machine.as_ref(), raw).await {
-                Ok(folders) => folders,
-                Err(err) => return told(err).map(Err),
-            },
-            None if same_machine => settings.folders.clone(),
-            None => Vec::new(),
-        };
-        let (provider, model, model_machine) = match new.model {
-            None => match &settings.model_machine {
-                Ok(machine) => (
-                    settings.provider.clone(),
-                    settings.model.clone(),
-                    machine.clone(),
-                ),
-                Err(why) => return Ok(Err(why.to_string())),
-            },
-            Some(choice) => {
-                let provider = match providers::check_provider(&choice.provider)
-                    .and_then(|p| providers::check_model(p, &choice.model).map(|()| p))
-                {
-                    Ok(provider) => provider,
-                    Err(why) => return Ok(Err(why)),
-                };
-                let on = match (provider.base, choice.on) {
-                    (Base::Machine, Some(name)) => {
-                        let team = team.id;
-                        let named = name.clone();
-                        let found = self
-                            .db
-                            .call(move |conn| agents::model_machine_named(conn, user, team, &named))
-                            .await?;
-                        match found {
-                            Some(machine) => Some(machine),
-                            None => {
-                                return Ok(Err(format!(
-                                    "no machine named {name:?}; overview lists them"
-                                )));
-                            }
-                        }
-                    }
-                    (Base::Machine, None) => {
-                        return Ok(Err(
-                            "a machine's model needs on: its machine, as overview lists it".into(),
-                        ));
-                    }
-                    (_, Some(_)) => {
-                        return Ok(Err(format!(
-                            "on is for a machine's model, not {}'s",
-                            provider.label
-                        )));
-                    }
-                    (_, None) => None,
-                };
-                (provider.id.to_owned(), choice.model, on)
-            }
-        };
-        let Some(provider_def) = providers::find(&provider) else {
-            return Ok(Err(format!("provider {provider} is no longer available")));
-        };
-        let route = Route {
-            team,
-            provider: provider_def,
-            machine: model_machine.clone(),
-        };
-        if let Err(why) = self.inference.ready(&route) {
-            return Ok(Err(why.to_string()));
-        }
-        let same_model = provider == settings.provider
-            && model == settings.model
-            && settings.model_machine.as_ref().is_ok_and(|own| {
-                own.as_ref().map(|m| m.id) == model_machine.as_ref().map(|m| m.id)
-            });
-        // Its thinking level and reply limit are the hirer's, when it's on the hirer's model.
-        let options = if same_model {
-            settings.options
-        } else {
-            CallOptions::default()
-        };
-        let role = new.role;
-        let model_place = match model_machine.clone() {
-            Some(on) => {
-                let team = team.id;
-                let label = self
-                    .db
-                    .call(move |conn| agents::machine_label(conn, user, team, &on))
-                    .await?;
-                format!(" on {label}")
-            }
-            None => String::new(),
-        };
-        let place = format!(
-            "on {}{}, with {} {}{}",
-            machine.as_ref().map_or(agents::THIS_COMPUTER, |m| &m.name),
-            match folders.is_empty() {
-                true => " with no folders".to_owned(),
-                false => format!(" in {}", folders.join(", ")),
-            },
-            provider,
-            model,
-            model_place,
-        );
-        let title = sessions::title_from(new.title.as_deref().unwrap_or(brief));
-        let text = format!("Brief from {hirer}:\n\n{brief}");
-        let tools = settings.tools.clone();
-        let budget = new.budget;
-        let machine_id = machine.as_ref().map(|m| m.id);
-        let model_machine_id = model_machine.as_ref().map(|m| m.id);
-        let call = call.clone();
-        let child = self
-            .db
-            .call(move |conn| {
-                let tx = conn.transaction()?;
-                let owner = sessions::Owner { user, team };
-                let created =
-                    sessions::create(&tx, owner, &title, &model, &tools, &provider, options)?;
-                let mut child = sessions::make_hired(&tx, created.id, role, budget, parent)?;
-                if !folders.is_empty() || machine_id.is_some() || model_machine_id.is_some() {
-                    let changes = sessions::Changes {
-                        folders: (!folders.is_empty() || machine_id.is_some()).then_some(
-                            sessions::Folders {
-                                machine_id,
-                                paths: &folders,
-                            },
-                        ),
-                        model_machine_id: model_machine_id.map(Some),
-                        ..Default::default()
-                    };
-                    child = sessions::update(&tx, user, child.id, &changes)?
-                        .expect("the session was created in this transaction");
-                }
-                chat_store::queue_from(&tx, child.id, parent, &text)?;
-                let agent = AgentRef {
-                    id: child.id,
-                    title: child.title,
-                    role,
-                };
-                let result = format!(
-                    "Hired {agent} {place}, and a budget of ${budget}. Its report comes back to \
-                     you as a message when its turn ends."
-                );
-                let outcome = Outcome::ok(result);
-                chat_store::insert_tool_result(
-                    &tx,
-                    parent,
-                    &call,
-                    &outcome,
-                    Some(started.elapsed()),
-                )?;
-                tx.commit()?;
-                Ok(child.id)
-            })
-            .await?;
-        self.wake(child).await?;
-        Ok(Ok(()))
-    }
-
-    /// Briefs agent `id`, which agent `session` hired, with `brief` (naming `session`), gives it
-    /// a new `budget` when one is given, and resumes it if it was paused: queued for its running
-    /// turn's next step, or a turn on it starts (`wake`).
-    async fn brief(
-        self: &Arc<Self>,
-        session: i64,
-        settings: &sessions::Settings,
-        call: &ToolCall,
-        (id, budget, brief): (i64, Option<UsdNanos>, &str),
-    ) -> rusqlite::Result<Result<(), String>> {
-        let started = Instant::now();
-        let (Some(user), Some(own)) = (settings.user, settings.budget) else {
-            return Ok(Err(format!("not run: {NOT_IN_TEAM}")));
-        };
-        if budget.is_some_and(|budget| budget > own) {
-            return Ok(Err(format!(
-                "budget_usd is more than your own budget of ${own}"
-            )));
-        }
-        let brief = brief.to_owned();
-        let call = call.clone();
-        let briefed = self
-            .db
-            .call(move |conn| {
-                let tx = conn.transaction()?;
-                let (Some((agent, Some(parent))), Some((hirer, _))) =
-                    (agents::agent(&tx, id)?, agents::agent(&tx, session)?)
-                else {
-                    return Ok(false);
-                };
-                if parent != session {
-                    return Ok(false);
-                }
-                let changes = sessions::Changes {
-                    budget,
-                    ..Default::default()
-                };
-                sessions::update(&tx, user, id, &changes)?;
-                // A paused agent's parent may resume it: the user resumed the parent, or it had
-                // stopped for a budget the brief raises.
-                sessions::unpause(&tx, id)?;
-                chat_store::queue_from(
-                    &tx,
-                    id,
-                    session,
-                    &format!("Brief from {hirer}:\n\n{brief}"),
-                )?;
-                let new_budget = budget
-                    .map(|budget| format!(", with a budget of ${budget}"))
-                    .unwrap_or_default();
-                let result = format!(
-                    "Briefed {agent}{new_budget}. Its report comes back to you as a message when \
-                     its turn ends."
-                );
-                let outcome = Outcome::ok(result);
-                chat_store::insert_tool_result(
-                    &tx,
-                    session,
-                    &call,
-                    &outcome,
-                    Some(started.elapsed()),
-                )?;
-                tx.commit()?;
-                Ok(true)
-            })
-            .await?;
-        if !briefed {
-            return Ok(Err(format!(
-                "agent {id} isn't one you hired; overview lists yours"
-            )));
-        }
-        self.wake(id).await?;
-        Ok(Ok(()))
-    }
-
-    /// `user`'s machine called `name`.
-    async fn machine_named(&self, user: UserId, name: &str) -> rusqlite::Result<Option<OnMachine>> {
-        let name = name.to_owned();
-        self.db
-            .call(move |conn| agents::machine_named(conn, user, &name))
-            .await
-    }
-
-    /// The `overview` of agent `session` (whose `settings` these are): its budget, the account's
-    /// machines and those shared with its team (for models only, as `gufo (Ana)`), the models it
-    /// may hire with (its own and the account's pinned ones) with their prices and windows, and
-    /// the agents it hired with what each is doing. Money in dollars.
-    async fn overview(
-        &self,
-        session: i64,
-        settings: &sessions::Settings,
-    ) -> rusqlite::Result<Outcome> {
-        let (Some(user), Some(team)) = (settings.user, settings.team) else {
-            return Ok(Outcome::error(format!("not run: {NOT_IN_TEAM}")));
-        };
-        let this_computer = self
-            .env
-            .machines
-            .this_computer_refusal(user)
-            .await?
-            .is_none();
-        let (own, machines, shared, pins, hired) = self
-            .db
-            .call(move |conn| {
-                let machines: Vec<(i64, String, String)> = conn
-                    .prepare("SELECT id, name, os FROM machines WHERE user_id = ?1 ORDER BY name")?
-                    .query_map([user.0], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-                    .collect::<rusqlite::Result<_>>()?;
-                let shared = agents::shared_machines(conn, user, team.id)?;
-                let mut hired = Vec::new();
-                for agent in agents::hired_by(conn, session)? {
-                    let awaiting: Option<String> = conn.query_row(
-                        "SELECT awaiting_call_id FROM chat_sessions WHERE id = ?1",
-                        [agent.id],
-                        |row| row.get(0),
-                    )?;
-                    hired.push((budget::of(conn, agent.id)?, awaiting.is_some(), agent));
-                }
-                Ok((
-                    budget::of(conn, session)?,
-                    machines,
-                    shared,
-                    pins::load(conn, user)?.pins,
-                    hired,
-                ))
-            })
-            .await?;
-        let dollars = |usd: UsdNanos| format!("${usd}");
-        let budget = own.map(|own| {
-            json!({
-                "budget": dollars(own.budget),
-                "spent": dollars(own.spent),
-                "held_for_calls_in_flight": dollars(own.reserved),
-                "left": dollars(own.left),
-                "capped_by": own.capped_by.map(|agent| agent.to_string()),
-            })
-        });
-        let mut listed = Vec::new();
-        if this_computer {
-            listed.push(
-                json!({ "name": agents::THIS_COMPUTER, "os": std::env::consts::OS,
-                                "online": true, "offers_models": false }),
-            );
-        }
-        for (id, name, os) in &machines {
-            listed.push(
-                json!({ "name": name, "os": os, "online": self.env.machines.is_online(*id),
-                                "offers_models": self.env.machines.offered(*id).is_some() }),
-            );
-        }
-        // Shared with its team: for models only, and named with their owner.
-        for machine in &shared {
-            let id = machine.machine.id;
-            listed.push(json!({ "name": agents::shared_label(machine),
-                                "online": self.env.machines.is_online(id),
-                                "offers_models": self.env.machines.offered(id).is_some(),
-                                "models_only": true }));
-        }
-        /// A machine it may run a model on, with the name it knows it by.
-        type Labelled = (OnMachine, String);
-        let model_machines: Vec<Labelled> = machines
-            .iter()
-            .map(|(id, name, os)| {
-                let machine = OnMachine {
-                    id: *id,
-                    name: name.clone(),
-                    os: os.clone(),
-                };
-                (machine, name.clone())
-            })
-            .chain(
-                shared
-                    .iter()
-                    .map(|machine| (machine.machine.clone(), agents::shared_label(machine))),
-            )
-            .collect();
-        let labelled = |machine: &OnMachine| {
-            let label = model_machines
-                .iter()
-                .find(|(listed, _)| listed.id == machine.id)
-                .map_or_else(|| machine.name.clone(), |(_, label)| label.clone());
-            (machine.clone(), label)
-        };
-        // Its own model first, while it may use it, then the account's pins, a machine's for each
-        // machine that offers models now.
-        let mut choices: Vec<(String, String, Option<Labelled>)> = Vec::new();
-        if let Ok(machine) = &settings.model_machine {
-            choices.push((
-                settings.provider.clone(),
-                settings.model.clone(),
-                machine.as_ref().map(labelled),
-            ));
-        }
-        for pin in pins {
-            if pin.provider == providers::MACHINE_PROVIDER {
-                for (machine, label) in &model_machines {
-                    if self.env.machines.offered(machine.id).is_some() {
-                        let on = Some((machine.clone(), label.clone()));
-                        choices.push((pin.provider.clone(), pin.model.clone(), on));
-                    }
-                }
-            } else {
-                choices.push((pin.provider, pin.model, None));
-            }
-        }
-        let mut listed_models = Vec::new();
-        for choice in choices {
-            if !listed_models.contains(&choice) {
-                listed_models.push(choice);
-            }
-        }
-        let mut models = Vec::new();
-        for (provider, model, on) in listed_models {
-            let Some(def) = providers::find(&provider) else {
-                continue;
-            };
-            let route = Route {
-                team,
-                provider: def,
-                machine: on.as_ref().map(|(machine, _)| machine.clone()),
-            };
-            let prices = self.inference.list_prices(&route, &model).await.ok();
-            models.push(json!({
-                "provider": provider,
-                "model": model,
-                "on": on.map(|(_, label)| label),
-                "usd_per_million_prompt_tokens": prices.map(|(prompt, _)| prompt.to_string()),
-                "usd_per_million_reply_tokens": prices.map(|(_, reply)| reply.to_string()),
-                "window_tokens": self.inference.context_window(&route, &model).await,
-            }));
-        }
-        let agents: Vec<Value> = {
-            let turns = self.lock();
-            hired
-                .into_iter()
-                .map(|(budget, awaiting, agent)| {
-                    let doing = if turns.is_busy(agent.id) {
-                        "working"
-                    } else if awaiting {
-                        "waiting for the user to decide on a tool call"
-                    } else {
-                        "idle"
-                    };
-                    json!({
-                        "id": agent.id,
-                        "role": agent.role,
-                        "title": agent.title,
-                        "doing": doing,
-                        "budget": budget.as_ref().map(|b| dollars(b.budget)),
-                        "spent": budget.as_ref().map(|b| dollars(b.spent)),
-                    })
-                })
-                .collect()
-        };
-        let overview = json!({
-            "your_budget": budget,
-            "machines": listed,
-            "models": models,
-            "your_agents": agents,
-        });
-        Ok(Outcome::ok(overview.to_string()))
     }
 
     /// Refuses new turns (`ShuttingDown`), stops every running turn as `stop` does, and waits up
@@ -2975,7 +2591,7 @@ impl Drop for Reservation {
         };
         let released = self.chat.lock().sessions.remove(&id);
         self.chat.list_changed();
-        if let Some(TurnState::Starting { again: true }) = released {
+        if let Some(TurnState::Starting { again: true, .. }) = released {
             let chat = Arc::clone(&self.chat);
             tokio::spawn(async move {
                 if let Err(err) = chat.wake(id).await {
@@ -3149,13 +2765,16 @@ async fn drive_turn(
             let window = window_of(inference, &route, &settings.model).await;
             let estimate = turn.estimate().await?;
             let compacted = turn
-                .compact(&settings, &route, window, focus.as_deref(), estimate)
+                .compact(
+                    &settings,
+                    &route,
+                    window,
+                    (focus.as_deref(), estimate),
+                    stats,
+                )
                 .await?;
             return match compacted {
-                Compacted::Done { cost } => {
-                    stats.count(cost);
-                    Ok(())
-                }
+                Compacted::Done => Ok(()),
                 Compacted::NothingToDo => {
                     let why = "Nothing to compact yet: the conversation is no longer than what a \
                                compaction keeps.";
@@ -3241,10 +2860,10 @@ async fn drive_turn(
             }
             compacted = true;
             match turn
-                .compact(&settings, &route, window, None, estimate)
+                .compact(&settings, &route, window, (None, estimate), stats)
                 .await?
             {
-                Compacted::Done { cost } => stats.count(cost),
+                Compacted::Done => {}
                 Compacted::NothingToDo => {
                     let why = format!(
                         "Stopped: the conversation is about {estimate} tokens, past the {limit} \
@@ -3293,13 +2912,10 @@ async fn drive_turn(
                 // Longer than the estimate said: compact, then make the call again.
                 overflowed = true;
                 match turn
-                    .compact(&settings, &route, window, None, estimate)
+                    .compact(&settings, &route, window, (None, estimate), stats)
                     .await?
                 {
-                    Compacted::Done { cost } => {
-                        stats.count(cost);
-                        continue 'calls;
-                    }
+                    Compacted::Done => continue 'calls,
                     Compacted::Stopped => return Ok(()),
                     Compacted::Refused(why) => return notice(db, session, why).await,
                     Compacted::NothingToDo | Compacted::Failed(_) => {
@@ -3444,8 +3060,8 @@ enum Called {
 
 /// How a compaction ended.
 enum Compacted {
-    /// Stored; its call cost `cost`, when reported.
-    Done { cost: Option<UsdNanos> },
+    /// Stored.
+    Done,
     /// The branch is no longer than what a compaction keeps (`compaction::first_kept`).
     NothingToDo,
     /// Stop came; a notice says so, and nothing was stored.
@@ -3588,14 +3204,15 @@ impl Turn<'_> {
     /// Compacts the branch (`compaction`): the session's model summarizes all but its newest
     /// entries, and the summary is stored in their place with a fresh system prompt. The summary
     /// streams like a reply. `window`: the model's, which the request must fit; `focus`: what
-    /// the user asked the summary to keep; `tokens_before`: the estimate that set it off.
+    /// the user asked the summary to keep; `tokens_before`: the estimate that set it off. A
+    /// summary call that replies is counted in `stats`, and in the spend, summary or not.
     async fn compact(
         &self,
         settings: &sessions::Settings,
         route: &Route,
         window: u32,
-        focus: Option<&str>,
-        tokens_before: u32,
+        (focus, tokens_before): (Option<&str>, u32),
+        stats: &mut TurnStats,
     ) -> rusqlite::Result<Compacted> {
         let session = self.session;
         let source = self
@@ -3656,32 +3273,57 @@ impl Turn<'_> {
                 return Ok(Compacted::Failed(format!("the summary call failed: {err}")));
             }
         };
+        stats.count(reply.cost);
+        let (team, provider) = (route.team.id, route.provider.id);
+        let machine = route.machine.as_ref().map(|machine| machine.id);
         let summary = reply
             .text
             .as_deref()
             .map(str::trim)
             .filter(|text| !text.is_empty());
         let Some(summary) = summary else {
-            // Nothing to store it on: the cost reaches the log, not the spend.
-            tracing::warn!(session, cost = ?reply.cost, "a compaction's summary call wrote nothing");
-            return Ok(Compacted::Failed(format!(
+            let why = format!(
                 "the model wrote no summary (finish reason: {:?})",
                 reply.finish_reason
-            )));
+            );
+            // Stored as an empty reply, so its cost counts. No request sends one
+            // (`chat_store::history`), and no native content goes back to the model.
+            let empty = Completion {
+                text: None,
+                native: None,
+                ..reply
+            };
+            self.db
+                .call(move |conn| {
+                    let tx = conn.transaction()?;
+                    chat_store::insert_assistant(
+                        &tx,
+                        session,
+                        Some(team),
+                        provider,
+                        machine,
+                        &empty,
+                    )?;
+                    budget::release(&tx, session)?;
+                    tx.commit()
+                })
+                .await?;
+            return Ok(Compacted::Failed(why));
         };
         let mut text = compaction::entry_text(summary, &source.transcript, omitted);
         if reply.finish_reason == FinishReason::Length {
             text.push_str("\n\n(The summary was cut off at the reply's token limit.)");
         }
+        let tools = offered_tools(settings);
+        if tools.iter().any(|tool| tool.name == "history_search") {
+            text.push_str(compaction::RECALL_NOTE);
+        }
         let new = NewCompaction {
             text,
             first_kept: source.first_kept,
             tokens_before,
-            tools: offered_tools(settings),
+            tools,
         };
-        let cost = reply.cost;
-        let (team, provider) = (route.team.id, route.provider.id);
-        let machine = route.machine.as_ref().map(|machine| machine.id);
         let id = self
             .db
             .call(move |conn| {
@@ -3701,7 +3343,7 @@ impl Turn<'_> {
             })
             .await?;
         self.live.send_modify(|live| live.entry = Some(id));
-        Ok(Compacted::Done { cost })
+        Ok(Compacted::Done)
     }
 }
 
@@ -3914,21 +3556,21 @@ enum CallStep {
 /// hides, or that needs a folder the session doesn't hold, gets an error result and doesn't run,
 /// even though the model called it anyway; then a denied tool; then invalid arguments; then a file
 /// tool or the shell on this computer for an account that isn't the operator; then, for a shell
-/// call its policy allows, the sentinel's review (`Sentinel::review`), which runs it, denies it,
-/// or leaves it to the user like an ask; then a file tool's path, which the machine must allow
-/// (`protocol::serve`); then, unless the user already `approved` this call, an ask stops here,
-/// and so does a file tool on a protected name whatever its policy. A write to a protected name
-/// that its policy allows is reviewed before it stops: the sentinel may deny it instead, and Run
+/// call its policy allows, the sentinel's review (`Sentinel::review`), which runs it, denies it, or
+/// leaves it to the user like an ask; then a file tool's path, which the machine must allow
+/// (`protocol::serve`); then, unless the user already `approved` this call, an ask stops here, and
+/// so does a file tool on a protected name whatever its policy. A write to a protected name that
+/// its policy allows is reviewed before it stops: the sentinel may deny it instead, and Run
 /// anyway's allowance runs it. Otherwise the tool runs. An approved call skips only the deny,
 /// review and ask checks; its result keeps the review that left it to the user.
-/// `get_budget`, `calculate` and the read-only file tools change nothing, so they run first and
-/// their result is stored after. A file tool that writes can't share a transaction with the disk,
-/// so the session marks it running before asking the machine (`running_call_id`) and clears the
-/// mark with its result, or when the machine asks for approval: a crash in between leaves
-/// "outcome unknown" (`chat_store::repair`). `shell` counts as writing, and is the one call `stop`
-/// cuts: the machine kills it (`Op::Cancel`) and answers that it was stopped. A tool that runs is
-/// timed around its run alone (a machine's tool: the machine's answer): not the wait for
-/// approval, for the database connection, or for storing the result.
+/// `usage_openrouter_credits`, the history tools and the read-only file tools change nothing, so
+/// they run first and their result is stored after. A file tool that writes can't share a
+/// transaction with the disk, so the session marks it running before asking the machine
+/// (`running_call_id`) and clears the mark with its result, or when the machine asks for approval:
+/// a crash in between leaves "outcome unknown" (`chat_store::repair`). `shell_run` counts as
+/// writing, and is the one call `stop` cuts: the machine kills it (`Op::Cancel`) and answers that
+/// it was stopped. A tool that runs is timed around its run alone (a machine's tool: the machine's
+/// answer): not the wait for approval, for the database connection, or for storing the result.
 async fn run_tool(
     chat: &Arc<Chat>,
     session: i64,
@@ -3938,12 +3580,14 @@ async fn run_tool(
     stop: &watch::Receiver<Option<StopReason>>,
 ) -> rusqlite::Result<CallStep> {
     let Chat { db, env, .. } = &**chat;
-    let Some(toolset) = tools::toolset_of(&call.name) else {
+    // A call by a name the tool had before is a call to the tool as it is now.
+    let name = tools::canonical(&call.name);
+    let Some(toolset) = tools::toolset_of(name) else {
         let outcome = Outcome::error(tools::unknown_tool(&call.name));
         store_result(db, session, call, outcome, None).await?;
         return Ok(CallStep::Answered);
     };
-    let policy = settings.tools.policy(&call.name);
+    let policy = settings.tools.policy(name);
     if settings.tools.is_hidden(toolset) {
         let why = format!("{} isn't offered in this session", call.name);
         skip(db, session, call, &why).await?;
@@ -3967,15 +3611,21 @@ async fn run_tool(
         skip(db, session, call, &why).await?;
         return Ok(CallStep::Answered);
     }
-    let tool = match Tool::parse(&call.name, &call.arguments) {
+    let tool = match Tool::parse(name, &call.arguments) {
         Ok(tool) => tool,
         Err(message) => {
             store_result(db, session, call, Outcome::error(message), None).await?;
             return Ok(CallStep::Answered);
         }
     };
-    // A file tool or the shell asks once the machine has checked its path (`Op::Run`).
-    if policy == Policy::Ask && !approved && !matches!(tool, Tool::File(_) | Tool::Shell(_)) {
+    // A file tool or the shell asks once the machine has checked its path (`Op::Run`). A change
+    // to the wiki pages that shape every agent in the team asks whatever its policy, as a write
+    // to a protected file name does.
+    let guarded = matches!(&tool, Tool::Wiki(call) if call.guarded());
+    if (policy == Policy::Ask || guarded)
+        && !approved
+        && !matches!(tool, Tool::File(_) | Tool::Shell(_))
+    {
         return Ok(CallStep::Waiting);
     }
     let command = match &tool {
@@ -3999,13 +3649,6 @@ async fn run_tool(
             store_result(db, session, call, outcome, Some(ran_for)).await?;
             return Ok(CallStep::Answered);
         }
-        Tool::Calculate { expression } => {
-            let started = Instant::now();
-            let outcome = tools::calculate(&expression);
-            let ran_for = started.elapsed();
-            store_result(db, session, call, outcome, Some(ran_for)).await?;
-            return Ok(CallStep::Answered);
-        }
         Tool::Delegate(delegation) => {
             chat.delegate(session, settings, call, delegation).await?;
             return Ok(CallStep::Answered);
@@ -4015,6 +3658,38 @@ async fn run_tool(
             let outcome = chat.overview(session, settings).await?;
             let ran_for = started.elapsed();
             store_result(db, session, call, outcome, Some(ran_for)).await?;
+            return Ok(CallStep::Answered);
+        }
+        Tool::HistorySearch { pattern, limit } => {
+            let started = Instant::now();
+            let outcome = tools::history_search(db, session, &pattern, limit).await?;
+            let ran_for = started.elapsed();
+            store_result(db, session, call, outcome, Some(ran_for)).await?;
+            return Ok(CallStep::Answered);
+        }
+        Tool::HistoryRead { from, limit } => {
+            let started = Instant::now();
+            let outcome = tools::history_read(db, session, from, limit).await?;
+            let ran_for = started.elapsed();
+            store_result(db, session, call, outcome, Some(ran_for)).await?;
+            return Ok(CallStep::Answered);
+        }
+        Tool::Wiki(wiki) => {
+            let Some(team) = settings.team else {
+                skip(db, session, call, &format!("not run: {NOT_IN_TEAM}")).await?;
+                return Ok(CallStep::Answered);
+            };
+            // A change and its result land together, so a crash leaves both or neither.
+            let call = call.clone();
+            db.call(move |conn| {
+                let started = Instant::now();
+                let tx = conn.transaction()?;
+                let outcome = wiki::run(&tx, team.id, session, &wiki)?;
+                let ran_for = Some(started.elapsed());
+                chat_store::insert_tool_result(&tx, session, &call, &outcome, ran_for)?;
+                tx.commit()
+            })
+            .await?;
             return Ok(CallStep::Answered);
         }
     };
@@ -4052,6 +3727,8 @@ async fn run_tool(
         _ => None,
     };
     let machine_id = settings.machine.as_ref().map(|machine| machine.id);
+    // Only a machine's tool gets this far: it parsed by its machine's name.
+    let machine_tool = tools::machine_name(name).expect("a machine's tool has a machine name");
     let mut approved = approved;
     // Asks the machine a second time only for a protected write that Run anyway allows.
     let (outcome, ran_for) = loop {
@@ -4063,7 +3740,7 @@ async fn run_tool(
         let op = Op::Run {
             call_id: call.id.clone(),
             folders: settings.folders.clone(),
-            tool: call.name.clone(),
+            tool: machine_tool.to_owned(),
             arguments: call.arguments.clone(),
             ask: policy == Policy::Ask,
             approved,
@@ -4249,6 +3926,7 @@ pub fn routes() -> Router<Arc<Chat>> {
 /// - `state`: a `SessionState` with the entries after the last one sent; its id is the newest
 ///   entry sent, which a reconnecting `EventSource` sends back as `Last-Event-ID`.
 /// - `live`: a `LiveUpdate`, what's new of the call in flight.
+/// - `renew`: the stream has lasted `EVENTS_LIFETIME`, and ends; open it again.
 ///
 /// The first event is a `state`, and the stream ends after a `state` whose session isn't running
 /// (at once without a running turn). `Last-Event-ID` takes precedence over `after`.
@@ -4278,9 +3956,26 @@ async fn events(
         ))
     })
     .flatten();
-    Ok(Sse::new(events)
+    Ok(Sse::new(renewing(events))
         .keep_alive(KeepAlive::new().interval(EVENTS_KEEPALIVE))
         .into_response())
+}
+
+/// `events` until they end, or until they have lasted `EVENTS_LIFETIME`: then a `renew` event
+/// ends them. Its data is `{}`, since a browser drops an event with no data.
+fn renewing<S>(events: S) -> impl futures_util::Stream<Item = Result<Event, Infallible>> + Send
+where
+    S: futures_util::Stream<Item = Result<Event, Infallible>> + Send + 'static,
+{
+    let due = Box::pin(tokio::time::sleep(EVENTS_LIFETIME));
+    stream::unfold(Some((Box::pin(events), due)), |state| async move {
+        let (mut events, mut due) = state?;
+        tokio::select! {
+            biased;
+            () = &mut due => Some((Ok(Event::default().event("renew").data("{}")), None)),
+            event = events.next() => Some((event?, Some((events, due)))),
+        }
+    })
 }
 
 async fn list(
@@ -4291,7 +3986,7 @@ async fn list(
 }
 
 /// Server-sent events: `sessions`, the whole list as `GET /api/sessions` gives it, at once and
-/// then whenever it changes (`SessionsFollow`).
+/// then whenever it changes (`SessionsFollow`), until a `renew` ends it (`renewing`).
 async fn sessions_events(
     State(chat): State<Arc<Chat>>,
     Extension(user): Extension<UserId>,
@@ -4308,7 +4003,7 @@ async fn sessions_events(
         let event = follow.next().await?;
         Some((Ok::<_, Infallible>(event), follow))
     });
-    Sse::new(events)
+    Sse::new(renewing(events))
         .keep_alive(KeepAlive::new().interval(EVENTS_KEEPALIVE))
         .into_response()
 }
@@ -4519,9 +4214,9 @@ mod tests {
     /// The id of the session `harness` creates for its user.
     const SESSION: i64 = 1;
 
-    /// The arguments of a `calculate` call that answers "1": a tool any chat may call, which needs
-    /// no folder and changes nothing.
-    const ONE: &str = r#"{"expression":"1"}"#;
+    /// The arguments of a `history_search` call, which answers `tools::NOTHING_COMPACTED` before a
+    /// compaction: a tool any chat may call, which needs no folder and changes nothing.
+    const SEARCH: &str = r#"{"pattern":"x"}"#;
 
     /// The notice after the user's Stop cut a call whose provider reports costs.
     const STOPPED_UNPRICED: &str =
@@ -4918,7 +4613,7 @@ mod tests {
     #[tokio::test]
     async fn get_budget_reads_openrouter_and_its_result_reaches_the_model() {
         let h = harness(vec![
-            calls_reply(&[("b1", "get_budget", "{}")]),
+            calls_reply(&[("b1", "usage_openrouter_credits", "{}")]),
             text_reply("No OpenRouter keys are set."),
         ])
         .await;
@@ -4937,7 +4632,7 @@ mod tests {
         else {
             panic!("expected a tool result, got {:?}", entries[2]);
         };
-        assert_eq!(tool_name, "get_budget");
+        assert_eq!(tool_name, "usage_openrouter_credits");
         // Both sections failed, each naming the variable to set, so the call is an error.
         assert!(is_error);
         assert!(output.contains("OPENROUTER_MANAGEMENT_KEY"), "{output}");
@@ -4989,17 +4684,29 @@ mod tests {
         assert!(prompt.starts_with(context::BASE_PROMPT), "{prompt}");
         assert!(prompt.contains("\n- Folders: none; "), "{prompt}");
         assert_eq!(messages[1], json!({ "role": "user", "content": "hi" }));
-        assert_eq!(h.request_tools(0).unwrap(), ["get_budget", "calculate"]);
+        assert_eq!(
+            h.request_tools(0).unwrap(),
+            [
+                "usage_openrouter_credits",
+                "history_search",
+                "history_read",
+                "wiki_list",
+                "wiki_read",
+                "wiki_search",
+                "wiki_write",
+                "wiki_edit"
+            ]
+        );
     }
 
     #[tokio::test]
     async fn a_tool_call_runs_stores_its_result_and_the_model_answers() {
         let h = harness(vec![
             calls_reply(&[
-                ("c1", "calculate", r#"{"expression":"2 + 3"}"#),
-                ("c2", "calculate", r#"{"expression":"2 * 3"}"#),
+                ("c1", "history_search", SEARCH),
+                ("c2", "history_read", r#"{"from":1,"limit":1}"#),
             ]),
-            text_reply("5 and 6."),
+            text_reply("Nothing compacted, and your message."),
         ])
         .await;
         let entries = h.say("work it out").await;
@@ -5032,7 +4739,7 @@ mod tests {
                 output.as_str(),
                 *is_error
             ),
-            ("c1", "calculate", "5", false)
+            ("c1", "history_search", tools::NOTHING_COMPACTED, false)
         );
         let ChatEntry::ToolResult {
             tool_call_id,
@@ -5042,7 +4749,8 @@ mod tests {
         else {
             panic!()
         };
-        assert_eq!((tool_call_id.as_str(), output.as_str()), ("c2", "6"));
+        assert_eq!(tool_call_id, "c2");
+        assert!(output.contains("\nwork it out\n"), "{output}");
 
         // The second request carries the first reply (tool calls and reasoning, passed back
         // unchanged) and both results.
@@ -5058,7 +4766,7 @@ mod tests {
     #[tokio::test]
     async fn folders_on_this_computer_run_nothing_for_anyone_but_the_operator() {
         let h = harness(vec![
-            calls_reply(&[("c1", "list_dir", r#"{"path":"."}"#)]),
+            calls_reply(&[("c1", "files_list", r#"{"path":"."}"#)]),
             text_reply("Couldn't."),
         ])
         .await;
@@ -5132,9 +4840,9 @@ mod tests {
     async fn bad_arguments_and_unknown_tools_become_error_results_and_the_loop_goes_on() {
         let h = harness(vec![
             calls_reply(&[
-                ("a", "calculate", "{"),
+                ("a", "history_search", "{"),
                 ("b", "frobnicate", "{}"),
-                ("c", "calculate", r#"{"expression":1}"#),
+                ("c", "history_search", r#"{"pattern":1}"#),
             ]),
             text_reply("Sorry, that failed."),
         ])
@@ -5169,7 +4877,7 @@ mod tests {
     async fn the_200th_model_call_is_the_last_and_a_notice_says_how_to_go_on() {
         let calls = TURN_LIMITS.model_calls;
         let script = (0..=calls)
-            .map(|i| calls_reply(&[(&format!("c{i}"), "calculate", ONE)]))
+            .map(|i| calls_reply(&[(&format!("c{i}"), "history_search", SEARCH)]))
             .collect();
         let h = harness(script).await;
         let entries = h.say("loop forever").await;
@@ -5355,7 +5063,7 @@ mod tests {
     #[tokio::test]
     async fn more_tool_calls_than_the_cap_get_not_run_results() {
         let calls: Vec<(String, &str, &str)> = (0..MAX_TOOL_CALLS_PER_REPLY + 1)
-            .map(|i| (format!("c{i}"), "calculate", ONE))
+            .map(|i| (format!("c{i}"), "history_search", SEARCH))
             .collect();
         let refs: Vec<(&str, &str, &str)> = calls
             .iter()
@@ -5383,9 +5091,12 @@ mod tests {
         let hook_slot = Arc::clone(&slot);
         let h = harness(vec![
             // Stopped as it arrives, and never answered.
-            calls_reply(&[("a", "calculate", ONE), ("b", "calculate", ONE)])
-                .on_request(move || hook_slot.get().unwrap().stop_turn(SESSION))
-                .wait_for(Arc::new(Notify::new())),
+            calls_reply(&[
+                ("a", "history_search", SEARCH),
+                ("b", "history_search", SEARCH),
+            ])
+            .on_request(move || hook_slot.get().unwrap().stop_turn(SESSION))
+            .wait_for(Arc::new(Notify::new())),
             text_reply("back again"),
         ])
         .await;
@@ -5494,7 +5205,7 @@ mod tests {
         let h = harness(vec![streams_then_holds(&[
             delta(json!({ "content": "Let me check" })),
             delta(json!({ "tool_calls": [{ "index": 0, "id": "c1", "type": "function",
-                                           "function": { "name": "calculate", "arguments": "{\"expression\":" } }] })),
+                                           "function": { "name": "history_search", "arguments": "{\"pattern\":" } }] })),
             // Text after the call's first part, so the test knows that part has arrived.
             delta(json!({ "content": "." })),
         ])])
@@ -5533,8 +5244,8 @@ mod tests {
                 "type": "message",
                 "model": "claude-haiku-5-5-20261007",
                 "content": [
-                    { "type": "tool_use", "id": "toolu_a", "name": "calculate", "input": { "expression": "1" } },
-                    { "type": "tool_use", "id": "toolu_b", "name": "calculate", "input": { "expression": "1" } },
+                    { "type": "tool_use", "id": "toolu_a", "name": "history_search", "input": { "pattern": "x" } },
+                    { "type": "tool_use", "id": "toolu_b", "name": "history_search", "input": { "pattern": "x" } },
                 ],
                 "stop_reason": "tool_use",
                 "usage": { "input_tokens": 30, "output_tokens": 5 },
@@ -5710,7 +5421,7 @@ mod tests {
         assert!(notice_text(&entries[3]).contains("empty reply"));
     }
 
-    /// A reply from the model that has called `write_file` and nothing else: what an
+    /// A reply from the model that has called `files_write` and nothing else: what an
     /// interrupted turn leaves behind.
     fn dangling_call() -> crate::chat_completions::Completion {
         crate::chat_completions::Completion {
@@ -5718,7 +5429,7 @@ mod tests {
             thinking: None,
             tool_calls: vec![ToolCall {
                 id: "x".into(),
-                name: "write_file".into(),
+                name: "files_write".into(),
                 arguments: "{}".into(),
             }],
             native: None,
@@ -5846,8 +5557,8 @@ mod tests {
     #[tokio::test]
     async fn stopping_one_session_leaves_another_session_running() {
         let g = gated(vec![
-            calls_reply(&[("a", "calculate", ONE)]),
-            calls_reply(&[("b", "calculate", ONE)]),
+            calls_reply(&[("a", "history_search", SEARCH)]),
+            calls_reply(&[("b", "history_search", SEARCH)]),
         ]);
         // The session that runs on makes one more call, which answers.
         let mut script = g.replies;
@@ -5889,14 +5600,14 @@ mod tests {
             .into_iter()
             .map(|(_, output, is_error)| (output, is_error))
             .collect();
-        assert_eq!(ran, [("1".to_owned(), false)]);
+        assert_eq!(ran, [(tools::NOTHING_COMPACTED.to_owned(), false)]);
     }
 
     #[tokio::test]
     async fn shutdown_stops_every_running_turn() {
         let g = gated(vec![
-            calls_reply(&[("a", "calculate", ONE)]),
-            calls_reply(&[("b", "calculate", ONE)]),
+            calls_reply(&[("a", "history_search", SEARCH)]),
+            calls_reply(&[("b", "history_search", SEARCH)]),
         ]);
         let h = harness(g.replies).await;
         let other = h.new_session("vendor/model").await;
@@ -5961,6 +5672,21 @@ mod tests {
         assert!(h.fake.seen().is_empty(), "no model call");
     }
 
+    /// Stop while a turn is starting (storing its message, or reading its folders' instructions
+    /// on a machine) reaches it: it starts stopped, and makes no call.
+    #[tokio::test]
+    async fn stop_while_a_turn_starts_reaches_it_and_no_call_is_made() {
+        let h = harness(vec![]).await;
+        let reservation = h.chat.reserve(SESSION).unwrap();
+        h.chat.stop(h.user, SESSION).await.unwrap();
+        h.chat.launch(reservation, SESSION, Start::Message);
+        h.ended(SESSION).await;
+        let entries = h.transcript().await;
+        assert_eq!(kinds(&entries), ["notice"]);
+        assert_eq!(notice_text(&entries[0]), "Stopped.");
+        assert!(h.fake.seen().is_empty(), "no model call");
+    }
+
     // Routes.
 
     async fn call(
@@ -6016,7 +5742,7 @@ mod tests {
     #[tokio::test]
     async fn the_next_request_view_is_the_body_the_call_sends() {
         let g = gated(vec![
-            calls_reply(&[("c1", "calculate", ONE)]),
+            calls_reply(&[("c1", "history_search", SEARCH)]),
             text_reply("1."),
         ]);
         let h = harness(g.replies).await;
@@ -6594,7 +6320,7 @@ mod tests {
     #[tokio::test]
     async fn the_events_stream_sends_a_stored_reply_before_the_next_call_replaces_it() {
         let g = gated(vec![
-            calls_reply(&[("c1", "calculate", ONE)]),
+            calls_reply(&[("c1", "history_search", SEARCH)]),
             text_reply("1."),
         ]);
         let h = harness(g.replies).await;
@@ -6676,6 +6402,19 @@ mod tests {
         assert!(more.is_err(), "{more:?}");
     }
 
+    /// An events stream that has lasted `EVENTS_LIFETIME` ends with `renew`: the client opens it
+    /// again with its cookie, which a sign-out has made worthless.
+    #[tokio::test]
+    async fn an_events_stream_ends_with_renew_once_it_has_lasted_its_lifetime() {
+        let h = harness(vec![]).await;
+        let mut stream = EventStream::open_at(&app(&h), "/sessions/events", &[]).await;
+        assert_eq!(stream.next().await.unwrap().kind, "sessions");
+        tokio::time::pause();
+        tokio::time::advance(EVENTS_LIFETIME).await;
+        let rest: Vec<String> = stream.rest().await.into_iter().map(|e| e.kind).collect();
+        assert_eq!(rest, ["renew"]);
+    }
+
     #[tokio::test]
     async fn another_users_session_is_404_everywhere_and_nothing_happens() {
         let h = harness(vec![text_reply("never sent")]).await;
@@ -6727,7 +6466,7 @@ mod tests {
     #[tokio::test]
     async fn a_message_queued_mid_turn_reaches_the_model_after_the_tool_results() {
         let g = gated(vec![
-            calls_reply(&[("c1", "calculate", ONE)]),
+            calls_reply(&[("c1", "history_search", SEARCH)]),
             text_reply("Noted, and done."),
         ]);
         let h = harness(g.replies).await;
@@ -6883,7 +6622,7 @@ mod tests {
         let g = gated(vec![
             text_reply("hi"),
             text_reply("and hi again"),
-            calls_reply(&[("a", "calculate", ONE)]),
+            calls_reply(&[("a", "history_search", SEARCH)]),
             text_reply("Made."),
             text_reply("Said so."),
         ]);
@@ -6919,7 +6658,7 @@ mod tests {
         patch_tools(
             &h,
             SESSION,
-            json!({ "tool_policies": { "calculate": "ask" } }),
+            json!({ "tool_policies": { "history_search": "ask" } }),
         )
         .await;
         h.say("make one").await;
@@ -7206,7 +6945,7 @@ mod tests {
                 "text": long,
                 "model": "other/model",
                 "hidden_toolsets": ["usage", "usage"],
-                "tool_policies": { "write_file": "ask", "calculate": "allow" },
+                "tool_policies": { "files_write": "ask", "history_read": "allow" },
             })),
         )
         .await;
@@ -7219,7 +6958,7 @@ mod tests {
         assert_eq!(session["hidden_toolsets"], json!(["usage"]));
         assert_eq!(
             session["tool_policies"],
-            json!({ "calculate": "allow", "get_budget": "allow", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "ask", "edit_file": "allow", "shell": "allow", "delegate": "allow", "overview": "allow" })
+            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "agents_delegate": "allow", "agents_overview": "allow" })
         );
         assert_eq!(session["awaiting_approval"], Value::Null);
         assert_eq!(session["running"], true);
@@ -7229,7 +6968,18 @@ mod tests {
         h.chat.wait_for_turn(2).await;
         // The turn ran on the session's model with only the shown toolsets on.
         assert_eq!(h.fake.seen()[0].body["model"], "other/model");
-        assert_eq!(h.request_tools(0).unwrap(), ["calculate"]);
+        assert_eq!(
+            h.request_tools(0).unwrap(),
+            [
+                "history_search",
+                "history_read",
+                "wiki_list",
+                "wiki_read",
+                "wiki_search",
+                "wiki_write",
+                "wiki_edit"
+            ]
+        );
         assert_eq!(kinds(&h.transcript_of(2).await), ["user", "assistant"]);
         assert!(h.transcript().await.is_empty());
 
@@ -7256,7 +7006,7 @@ mod tests {
             json!({ "text": "hi", "model": "not a model", "hidden_toolsets": [], "tool_policies": {} }),
             json!({ "text": "hi", "model": null, "hidden_toolsets": ["frobnicate"], "tool_policies": {} }),
             // A tool's name is not a toolset's, and a toolset's is not a tool's.
-            json!({ "text": "hi", "model": null, "hidden_toolsets": ["get_budget"], "tool_policies": {} }),
+            json!({ "text": "hi", "model": null, "hidden_toolsets": ["usage_openrouter_credits"], "tool_policies": {} }),
             json!({ "text": "hi", "model": null, "hidden_toolsets": [], "tool_policies": { "usage": "deny" } }),
         ];
         for body in bad {
@@ -7276,7 +7026,7 @@ mod tests {
         // ignored (a typo would leave a tool on).
         for body in [
             json!({ "text": "hi", "model": null, "hidden_toolsets": [], "tool_policies": {}, "hiddenToolsets": [] }),
-            json!({ "text": "hi", "model": null, "hidden_toolsets": [], "tool_policies": { "get_budget": "never" } }),
+            json!({ "text": "hi", "model": null, "hidden_toolsets": [], "tool_policies": { "usage_openrouter_credits": "never" } }),
         ] {
             let (status, _) = call(&app, Method::POST, "/sessions", Some(body.clone())).await;
             assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
@@ -7302,11 +7052,11 @@ mod tests {
             &app,
             Method::PATCH,
             &uri,
-            Some(json!({ "hidden_toolsets": ["usage", "calculator", "usage"] })),
+            Some(json!({ "hidden_toolsets": ["usage", "history", "usage"] })),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["hidden_toolsets"], json!(["calculator", "usage"]));
+        assert_eq!(body["hidden_toolsets"], json!(["history", "usage"]));
         assert_eq!(body["model"], "vendor/model", "the model stays");
         assert!(body["updated_at"].as_str().unwrap() > long_ago);
 
@@ -7321,7 +7071,7 @@ mod tests {
         assert_eq!(body["model"], "~anthropic/claude-sonnet-latest");
         assert_eq!(
             body["hidden_toolsets"],
-            json!(["calculator", "usage"]),
+            json!(["history", "usage"]),
             "the hidden toolsets stay"
         );
         let (_, body) = call(
@@ -7338,8 +7088,8 @@ mod tests {
             json!({ "model": "no slash" }),
             json!({ "model": "a/b/c" }),
             json!({ "model": "" }),
-            json!({ "hidden_toolsets": ["calculator", "frobnicate"] }),
-            json!({ "tool_policies": { "get_budget": "ask", "frobnicate": "deny" } }),
+            json!({ "hidden_toolsets": ["history", "frobnicate"] }),
+            json!({ "tool_policies": { "usage_openrouter_credits": "ask", "frobnicate": "deny" } }),
         ] {
             let (status, reply) = call(&app, Method::PATCH, &uri, Some(bad.clone())).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
@@ -7357,7 +7107,7 @@ mod tests {
         assert_eq!(state["session"]["model"], "~anthropic/claude-sonnet-latest");
         assert_eq!(state["session"]["hidden_toolsets"], json!([]));
         assert_eq!(
-            state["session"]["tool_policies"]["get_budget"], "allow",
+            state["session"]["tool_policies"]["usage_openrouter_credits"], "allow",
             "a refused PATCH applied none of its policies"
         );
     }
@@ -7442,31 +7192,32 @@ mod tests {
         };
         assert_eq!(
             patch(json!({})).await,
-            json!({ "calculate": "allow", "get_budget": "allow", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "allow", "delegate": "allow", "overview": "allow" }),
+            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "agents_delegate": "allow", "agents_overview": "allow" }),
             "every tool shows, allow by default"
         );
         assert_eq!(
-            patch(json!({ "tool_policies": { "write_file": "ask" } })).await,
-            json!({ "calculate": "allow", "get_budget": "allow", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "ask", "edit_file": "allow", "shell": "allow", "delegate": "allow", "overview": "allow" })
+            patch(json!({ "tool_policies": { "files_write": "ask" } })).await,
+            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "agents_delegate": "allow", "agents_overview": "allow" })
         );
         // The next PATCH names other tools: write_file keeps its policy.
         assert_eq!(
-            patch(json!({ "tool_policies": { "get_budget": "deny", "calculate": "ask" } })).await,
-            json!({ "calculate": "ask", "get_budget": "deny", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "ask", "edit_file": "allow", "shell": "allow", "delegate": "allow", "overview": "allow" })
+            patch(json!({ "tool_policies": { "usage_openrouter_credits": "deny", "history_search": "ask" } }))
+                .await,
+            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "agents_delegate": "allow", "agents_overview": "allow" })
         );
         // Naming a tool sets it, allow included, and the others stay.
         assert_eq!(
-            patch(json!({ "tool_policies": { "write_file": "allow" } })).await,
-            json!({ "calculate": "ask", "get_budget": "deny", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "allow", "delegate": "allow", "overview": "allow" })
+            patch(json!({ "tool_policies": { "files_write": "allow" } })).await,
+            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "agents_delegate": "allow", "agents_overview": "allow" })
         );
         // Other fields, and an empty map, leave them be.
         assert_eq!(
             patch(json!({ "model": "a/b", "hidden_toolsets": ["usage"] })).await,
-            json!({ "calculate": "ask", "get_budget": "deny", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "allow", "delegate": "allow", "overview": "allow" })
+            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "agents_delegate": "allow", "agents_overview": "allow" })
         );
         assert_eq!(
             patch(json!({ "tool_policies": {} })).await,
-            json!({ "calculate": "ask", "get_budget": "deny", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "allow", "delegate": "allow", "overview": "allow" })
+            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "agents_delegate": "allow", "agents_overview": "allow" })
         );
     }
 
@@ -7496,7 +7247,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_model_change_during_a_turn_applies_from_the_turns_next_call() {
-        let g = gated(vec![calls_reply(&[("a", "calculate", ONE)])]);
+        let g = gated(vec![calls_reply(&[("a", "history_search", SEARCH)])]);
         let mut script = g.replies;
         script.push(text_reply("done"));
         let h = harness(script).await;
@@ -8081,14 +7832,14 @@ mod tests {
     #[tokio::test]
     async fn an_edit_while_a_call_waits_answers_it_on_the_old_branch() {
         let h = harness(vec![
-            calls_reply(&[("a", "calculate", ONE)]),
+            calls_reply(&[("a", "history_search", SEARCH)]),
             text_reply("fresh"),
         ])
         .await;
         patch_tools(
             &h,
             SESSION,
-            json!({ "tool_policies": { "calculate": "ask" } }),
+            json!({ "tool_policies": { "history_search": "ask" } }),
         )
         .await;
         h.say("work it out").await;
@@ -8137,7 +7888,7 @@ mod tests {
     #[tokio::test]
     async fn a_hidden_toolset_is_not_offered_not_listed_and_not_run_if_called_anyway() {
         let h = harness(vec![
-            calls_reply(&[("c1", "calculate", ONE)]),
+            calls_reply(&[("c1", "history_search", SEARCH)]),
             text_reply("I couldn't."),
         ])
         .await;
@@ -8145,18 +7896,28 @@ mod tests {
             &app(&h),
             Method::PATCH,
             &format!("/sessions/{SESSION}"),
-            Some(json!({ "hidden_toolsets": ["calculator"] })),
+            Some(json!({ "hidden_toolsets": ["history"] })),
         )
         .await;
         let entries = h.say("work it out").await;
 
         // The request left the toolset's tools out of `tools`; the prompt names no tool.
-        assert_eq!(h.request_tools(0).unwrap(), ["get_budget"]);
+        assert_eq!(
+            h.request_tools(0).unwrap(),
+            [
+                "usage_openrouter_credits",
+                "wiki_list",
+                "wiki_read",
+                "wiki_search",
+                "wiki_write",
+                "wiki_edit"
+            ]
+        );
         let prompt = h.request_messages(0)[0]["content"]
             .as_str()
             .unwrap()
             .to_owned();
-        assert!(!prompt.contains("calculate"), "{prompt}");
+        assert!(!prompt.contains("history_search"), "{prompt}");
         // The model called it anyway: an error result, which says it didn't run.
         assert_eq!(
             kinds(&entries),
@@ -8169,11 +7930,11 @@ mod tests {
             panic!()
         };
         assert!(*is_error);
-        assert_eq!(output, "calculate isn't offered in this session");
+        assert_eq!(output, "history_search isn't offered in this session");
         // ...and the model was shown that error.
         assert_eq!(
             h.request_messages(1).last().unwrap()["content"],
-            "calculate isn't offered in this session"
+            "history_search isn't offered in this session"
         );
     }
 
@@ -8185,13 +7946,24 @@ mod tests {
             &app(&h),
             Method::PATCH,
             &format!("/sessions/{other}"),
-            Some(json!({ "hidden_toolsets": ["usage"], "tool_policies": { "calculate": "deny" } })),
+            Some(json!({ "hidden_toolsets": ["usage"], "tool_policies": { "history_search": "deny" } })),
         )
         .await;
         h.say("one").await;
-        assert_eq!(h.request_tools(0).unwrap().len(), 2);
+        assert_eq!(h.request_tools(0).unwrap().len(), 8);
         h.say_in(other, "two").await;
-        assert_eq!(h.request_tools(1).unwrap(), ["calculate"]);
+        assert_eq!(
+            h.request_tools(1).unwrap(),
+            [
+                "history_search",
+                "history_read",
+                "wiki_list",
+                "wiki_read",
+                "wiki_search",
+                "wiki_write",
+                "wiki_edit"
+            ]
+        );
     }
 
     #[tokio::test]
@@ -8201,7 +7973,7 @@ mod tests {
             &app(&h),
             Method::PATCH,
             &format!("/sessions/{SESSION}"),
-            Some(json!({ "hidden_toolsets": ["usage", "calculator"] })),
+            Some(json!({ "hidden_toolsets": ["usage", "history", "wiki"] })),
         )
         .await;
         h.say("hi").await;
@@ -8221,7 +7993,7 @@ mod tests {
     async fn a_toolset_hidden_between_turns_stays_in_the_request_and_is_refused() {
         let h = harness(vec![
             text_reply("a"),
-            calls_reply(&[("c1", "get_budget", "{}")]),
+            calls_reply(&[("c1", "usage_openrouter_credits", "{}")]),
             text_reply("couldn't"),
         ])
         .await;
@@ -8237,13 +8009,13 @@ mod tests {
         assert_eq!(
             seen[1].body["messages"].as_array().unwrap().last().unwrap()["content"],
             "The chat's context changed:\n\
-             - Tools off now, so calls to them are refused: get_budget\n\ntwo"
+             - Tools off now, so calls to them are refused: usage_openrouter_credits\n\ntwo"
         );
         assert_eq!(
             results(&entries),
             [(
                 "c1".to_owned(),
-                "get_budget isn't offered in this session".to_owned(),
+                "usage_openrouter_credits isn't offered in this session".to_owned(),
                 true
             )]
         );
@@ -8258,8 +8030,20 @@ mod tests {
         h.say("two").await;
         h.say("three").await;
 
-        assert_eq!(h.request_tools(0).unwrap(), ["calculate"]);
-        assert_eq!(h.request_tools(1).unwrap(), ["get_budget", "calculate"]);
+        let history = [
+            "history_search",
+            "history_read",
+            "wiki_list",
+            "wiki_read",
+            "wiki_search",
+            "wiki_write",
+            "wiki_edit",
+        ];
+        assert_eq!(h.request_tools(0).unwrap(), history);
+        assert_eq!(
+            h.request_tools(1).unwrap(),
+            [&["usage_openrouter_credits"][..], &history].concat()
+        );
         {
             let seen = h.fake.seen();
             assert_eq!(seen[2].body["tools"], seen[1].body["tools"]);
@@ -8280,7 +8064,7 @@ mod tests {
     async fn the_tools_go_as_the_system_entry_froze_them_not_as_this_build_words_them() {
         let h = harness(vec![text_reply("a"), text_reply("b")]).await;
         h.say("one").await;
-        // As an earlier build that worded calculate differently froze it.
+        // As an earlier build that worded history_search differently froze it.
         h.db.call(|conn| {
             conn.execute(
                 "UPDATE chat_entries
@@ -8294,7 +8078,10 @@ mod tests {
         h.say("two").await;
 
         let seen = h.fake.seen();
-        assert_eq!(seen[1].body["tools"][1]["function"]["name"], "calculate");
+        assert_eq!(
+            seen[1].body["tools"][1]["function"]["name"],
+            "history_search"
+        );
         assert_eq!(seen[1].body["tools"][1]["function"]["description"], "Old.");
         assert_ne!(seen[0].body["tools"][1]["function"]["description"], "Old.");
     }
@@ -8322,11 +8109,20 @@ mod tests {
             .iter()
             .map(|t| t["function"]["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, ["calculate"]);
+        let offered = [
+            "history_search",
+            "history_read",
+            "wiki_list",
+            "wiki_read",
+            "wiki_search",
+            "wiki_write",
+            "wiki_edit",
+        ];
+        assert_eq!(names, offered);
 
         // Its next message freezes them.
         h.say("two").await;
-        assert_eq!(h.request_tools(1).unwrap(), ["calculate"]);
+        assert_eq!(h.request_tools(1).unwrap(), offered);
         let kinds = kinds(&h.full_transcript_of(SESSION).await);
         assert_eq!(
             kinds,
@@ -8337,7 +8133,7 @@ mod tests {
     #[tokio::test]
     async fn the_system_prompt_is_the_same_on_every_call_of_every_turn() {
         let h = harness(vec![
-            calls_reply(&[("c1", "calculate", r#"{"expression":"1+1"}"#)]),
+            calls_reply(&[("c1", "history_search", SEARCH)]),
             text_reply("two"),
             text_reply("again"),
         ])
@@ -8424,14 +8220,14 @@ mod tests {
         // The prompt holds the change, so the message comes as it was written.
         assert_eq!(second.last().unwrap()["content"], "second");
         assert_eq!(
-            h.request_tools(1).unwrap()[2..],
+            h.request_tools(1).unwrap()[8..],
             [
-                "list_dir",
-                "read_file",
-                "search",
-                "write_file",
-                "edit_file",
-                "shell"
+                "files_list",
+                "files_read",
+                "files_search",
+                "files_write",
+                "files_edit",
+                "shell_run"
             ]
         );
         assert_eq!(
@@ -8526,9 +8322,11 @@ mod tests {
         // Then the call it made room for: the summary, the request the cut fell inside of, and
         // what was kept.
         let after = h.request_messages(2);
+        // The summary ends saying the rest can still be found (`compaction::RECALL_NOTE`).
+        let summary = format!("Summary of it.{}", compaction::RECALL_NOTE);
         assert_eq!(
             after[1]["content"],
-            compaction::summary_message("Summary of it.").as_str()
+            compaction::summary_message(&summary).as_str()
         );
         assert_eq!(after[2]["content"], "first");
         assert_eq!(after[3]["content"], long.as_str());
@@ -8552,6 +8350,44 @@ mod tests {
         assert_eq!(summaries, [&json!(false), &json!(true), &json!(false)]);
     }
 
+    /// A summary call that writes nothing still counts in the spend: its empty reply is stored,
+    /// where no request sends it, and the turn stops with a notice.
+    #[tokio::test]
+    async fn a_summary_call_that_writes_nothing_still_counts_in_the_spend() {
+        let long = "a".repeat(100_000);
+        let h = harness(vec![
+            text_reply_with_tokens(&long, 120_000, 20),
+            text_reply(" "),
+        ])
+        .await;
+        h.say("first").await;
+        h.say("second").await;
+
+        let entries = h.full_transcript_of(SESSION).await;
+        assert_eq!(
+            kinds(&entries),
+            ["user", "system", "assistant", "user", "assistant", "notice"]
+        );
+        assert_eq!(
+            notice_text(entries.last().unwrap()),
+            "Stopped: the conversation is too long for vendor/model, and compacting it failed: \
+             the model wrote no summary (finish reason: Stop)."
+        );
+        let (_, context) = call(
+            &app(&h),
+            Method::GET,
+            &format!("/sessions/{SESSION}/context"),
+            None,
+        )
+        .await;
+        assert_eq!(context["spend"]["model_calls"], 2);
+        let history =
+            h.db.call(|conn| chat_store::history(conn, SESSION))
+                .await
+                .unwrap();
+        assert_eq!(history.messages.len(), 3, "first, its answer, second");
+    }
+
     #[tokio::test]
     async fn a_call_refused_as_too_long_is_compacted_and_made_again() {
         let long = "a".repeat(100_000);
@@ -8567,9 +8403,73 @@ mod tests {
 
         assert_eq!(kinds(&h.full_transcript_of(SESSION).await), COMPACTED);
         assert_eq!(h.fake.seen().len(), 4);
+        let summary = format!("Summary.{}", compaction::RECALL_NOTE);
         assert_eq!(
             h.request_messages(3)[1]["content"],
-            compaction::summary_message("Summary.").as_str()
+            compaction::summary_message(&summary).as_str()
+        );
+    }
+
+    /// After a compaction the model finds what only the compacted part held, reads it word for
+    /// word, and is told when an id isn't in the conversation. Before one, a search says there
+    /// is nothing to search.
+    #[tokio::test]
+    async fn after_a_compaction_the_history_tools_find_and_read_what_it_took_out() {
+        let long = "a".repeat(100_000);
+        let early = [("h0", "history_search", r#"{"pattern":"x"}"#)];
+        let later = [
+            ("h1", "history_search", r#"{"pattern":"code word"}"#),
+            ("h2", "history_read", r#"{"from":1,"limit":2}"#),
+            ("h3", "history_read", r#"{"from":999}"#),
+        ];
+        let h = harness(vec![
+            calls_reply(&early),
+            text_reply("Noted."),
+            text_reply_with_tokens(&long, 120_000, 20),
+            text_reply("Summary."),
+            calls_reply(&later),
+            text_reply("It was PLUM."),
+        ])
+        .await;
+        h.say("The code word is PLUM.").await; // 1, and its system entry 2
+        h.say("next").await;
+        // Compacted: everything before the long reply, which is kept with its request.
+        let entries = h.say("What was the code word?").await;
+
+        let got = results(&entries);
+        assert_eq!(got.len(), 4, "{got:?}");
+        assert_eq!(
+            got[0].1,
+            "Nothing in this conversation has been compacted: all of it is still in your \
+             context."
+        );
+        let (search, read, missing) = (&got[1].1, &got[2].1, &got[3]);
+        assert!(
+            search.starts_with("1 entry of what was compacted, newest first:\n#1 user, "),
+            "{search}"
+        );
+        assert!(search.contains(": The code word is PLUM.\n"), "{search}");
+        assert!(read.starts_with("#1 user, "), "{read}");
+        assert!(
+            read.contains("\nThe code word is PLUM.\n\n#3 reply, "),
+            "{read}"
+        );
+        assert!(
+            read.ends_with("\n[call] history_search {\"pattern\":\"x\"}\n\n(Read on with from 4.)"),
+            "{read}"
+        );
+        assert!(
+            missing.2
+                && missing
+                    .1
+                    .starts_with("there is no entry #999 in this conversation"),
+            "{missing:?}"
+        );
+        // The summary the model was sent says the tools are there.
+        let summary = format!("Summary.{}", compaction::RECALL_NOTE);
+        assert_eq!(
+            h.request_messages(4)[1]["content"],
+            compaction::summary_message(&summary).as_str()
         );
     }
 
@@ -8730,7 +8630,8 @@ mod tests {
             sets,
             [
                 ("usage", "Usage"),
-                ("calculator", "Calculator"),
+                ("history", "History"),
+                ("wiki", "Wiki"),
                 ("files", "Files"),
                 ("shell", "Shell"),
                 ("agents", "Agents")
@@ -8752,6 +8653,7 @@ mod tests {
             [
                 (false, false),
                 (false, false),
+                (false, false),
                 (true, false),
                 (true, false),
                 (false, true)
@@ -8770,19 +8672,25 @@ mod tests {
         assert_eq!(
             summary,
             [
-                ("get_budget", false),
-                ("calculate", false),
-                ("list_dir", false),
-                ("read_file", false),
-                ("search", false),
-                ("write_file", true),
-                ("edit_file", true),
-                ("shell", true),
-                ("delegate", true),
-                ("overview", false)
+                ("usage_openrouter_credits", false),
+                ("history_search", false),
+                ("history_read", false),
+                ("wiki_list", false),
+                ("wiki_read", false),
+                ("wiki_search", false),
+                ("wiki_write", true),
+                ("wiki_edit", true),
+                ("files_list", false),
+                ("files_read", false),
+                ("files_search", false),
+                ("files_write", true),
+                ("files_edit", true),
+                ("shell_run", true),
+                ("agents_delegate", true),
+                ("agents_overview", false)
             ]
         );
-        assert_eq!(body[2]["tools"].as_array().unwrap().len(), 5);
+        assert_eq!(body[3]["tools"].as_array().unwrap().len(), 5);
         assert!(
             tools
                 .iter()
@@ -8896,7 +8804,7 @@ mod tests {
             &app,
             Method::PATCH,
             &format!("/sessions/{SESSION}"),
-            Some(json!({ "tool_policies": { "get_budget": "deny" } })),
+            Some(json!({ "tool_policies": { "usage_openrouter_credits": "deny" } })),
         )
         .await;
         let (_, denied) = call(&app, Method::GET, &uri, None).await;
@@ -8905,7 +8813,7 @@ mod tests {
             &app,
             Method::PATCH,
             &format!("/sessions/{SESSION}"),
-            Some(json!({ "hidden_toolsets": ["usage", "calculator"] })),
+            Some(json!({ "hidden_toolsets": ["usage", "history", "wiki"] })),
         )
         .await;
         let (_, hidden) = call(&app, Method::GET, &uri, None).await;
@@ -8930,8 +8838,8 @@ mod tests {
             )
         };
         let calls = json!([
-            { "id": "a", "type": "function", "function": { "name": "get_budget", "arguments": "{}" } },
-            { "id": "b", "type": "function", "function": { "name": "calculate", "arguments": ONE } },
+            { "id": "a", "type": "function", "function": { "name": "usage_openrouter_credits", "arguments": "{}" } },
+            { "id": "b", "type": "function", "function": { "name": "history_search", "arguments": SEARCH } },
         ]);
         let h = harness(vec![
             with_cache(
@@ -8975,7 +8883,11 @@ mod tests {
         assert_eq!(strip(&listed[0]), expect(80, Value::Null, json!([])));
         assert_eq!(
             strip(&listed[1]),
-            expect(60, json!(10), json!(["get_budget", "calculate"]))
+            expect(
+                60,
+                json!(10),
+                json!(["usage_openrouter_credits", "history_search"])
+            )
         );
         assert!(listed[0]["created_at"].is_string());
         assert_eq!(after["spend"]["cached_tokens"], 140);
@@ -8992,7 +8904,7 @@ mod tests {
         );
         let h = harness(vec![
             text_reply("a"),
-            calls_reply(&[("c", "calculate", ONE)]),
+            calls_reply(&[("c", "history_search", SEARCH)]),
             text_reply("b"),
             unpriced,
         ])
@@ -9066,14 +8978,14 @@ mod tests {
     #[tokio::test]
     async fn the_file_tools_work_only_in_the_chats_folders_and_protected_names_ask() {
         let h = harness(vec![
-            calls_reply(&[("c1", "read_file", r#"{"path":"notes.md"}"#)]),
+            calls_reply(&[("c1", "files_read", r#"{"path":"notes.md"}"#)]),
             text_reply("no folders"),
             calls_reply(&[
-                ("c2", "list_dir", r#"{"path":"."}"#),
-                ("c3", "read_file", r#"{"path":"notes.md","offset":2}"#),
-                ("c4", "read_file", r#"{"path":"../data/secret.key"}"#),
-                ("c5", "search", r#"{"pattern":"first|TOKEN"}"#),
-                ("c6", "read_file", r#"{"path":".env"}"#),
+                ("c2", "files_list", r#"{"path":"."}"#),
+                ("c3", "files_read", r#"{"path":"notes.md","offset":2}"#),
+                ("c4", "files_read", r#"{"path":"../data/secret.key"}"#),
+                ("c5", "files_search", r#"{"pattern":"first|TOKEN"}"#),
+                ("c6", "files_read", r#"{"path":".env"}"#),
             ]),
             text_reply("done"),
         ])
@@ -9088,13 +9000,13 @@ mod tests {
         assert!(
             !h.request_tools(0)
                 .unwrap()
-                .contains(&"read_file".to_owned())
+                .contains(&"files_read".to_owned())
         );
         assert_eq!(
             results(&entries),
             [(
                 "c1".to_owned(),
-                "read_file needs a folder, and the chat has none".to_owned(),
+                "files_read needs a folder, and the chat has none".to_owned(),
                 true
             )]
         );
@@ -9110,17 +9022,17 @@ mod tests {
         .unwrap();
 
         // With one: they're offered and read inside it; the data directory is refused, a search
-        // passes over a protected name, and reading one waits for the user although read_file
+        // passes over a protected name, and reading one waits for the user although files_read
         // is allowed.
         let entries = h.say("now?").await;
         let offered = h.request_tools(2).unwrap();
         assert!(offered.ends_with(&[
-            "list_dir".to_owned(),
-            "read_file".to_owned(),
-            "search".to_owned(),
-            "write_file".to_owned(),
-            "edit_file".to_owned(),
-            "shell".to_owned()
+            "files_list".to_owned(),
+            "files_read".to_owned(),
+            "files_search".to_owned(),
+            "files_write".to_owned(),
+            "files_edit".to_owned(),
+            "shell_run".to_owned()
         ]));
         let got = results(&entries);
         assert_eq!(got.len(), 5, "c1 to c5 answered, c6 waiting: {got:?}");
@@ -9165,24 +9077,181 @@ mod tests {
         );
     }
 
+    /// A chat offered the wiki is told its team's index in its system prompt, and a new revision
+    /// of it with its next message; one with the wiki hidden isn't told.
+    #[tokio::test]
+    async fn a_chat_is_told_its_teams_wiki_index_and_its_changes() {
+        let h = harness(vec![text_reply("a"), text_reply("b"), text_reply("c")]).await;
+        let (team, user) = (team_of(&h.db, h.user).id, h.user);
+        let index = move |text: &'static str| {
+            let by = wiki::Author::Person(user);
+            move |conn: &mut rusqlite::Connection| {
+                wiki::write(conn, team, wiki::INDEX, Some(text), by, None).map(|_| ())
+            }
+        };
+        h.db.call(index("- how/build: building")).await.unwrap();
+        h.say("one").await;
+        let prompt = h.request_messages(0)[0]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            prompt.ends_with("<wiki_index revision=\"1\">\n- how/build: building\n</wiki_index>"),
+            "{prompt}"
+        );
+
+        h.db.call(index("- how/build: building\n- how/release: releasing"))
+            .await
+            .unwrap();
+        h.say("two").await;
+        let told = h.request_messages(1).last().unwrap()["content"].clone();
+        let told = told.as_str().unwrap();
+        assert!(
+            told.starts_with("The chat's context changed:\n")
+                && told.ends_with(
+                    "<wiki_index revision=\"2\">\n- how/build: building\n- how/release: \
+                 releasing\n</wiki_index>\n\ntwo"
+                ),
+            "{told}"
+        );
+
+        let other = h.new_session("vendor/model").await;
+        patch_tools(&h, other, json!({ "hidden_toolsets": ["wiki"] })).await;
+        h.say_in(other, "three").await;
+        let prompt = h.request_messages(2)[0]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(!prompt.contains("wiki_index"), "{prompt}");
+    }
+
+    /// A model's change to a page that shapes every agent in the team (`agents/`, `skills/`, the
+    /// index) waits for the user, whatever its policy; other pages it writes freely.
+    #[tokio::test]
+    async fn a_models_write_to_the_teams_agent_types_waits_for_the_user() {
+        let free = json!({ "path": "how/x", "content": "x" });
+        let kind = json!({ "path": "agents/x", "content": "---\nname: x\n---\nDo." });
+        let h = harness(vec![
+            calls_reply(&[
+                ("a", "wiki_write", &free.to_string()),
+                ("b", "wiki_write", &kind.to_string()),
+            ]),
+            text_reply("Done."),
+        ])
+        .await;
+        let team = team_of(&h.db, h.user).id;
+        let page = move |path: &'static str| {
+            move |conn: &mut rusqlite::Connection| wiki::read(conn, team, path)
+        };
+        h.say("File a type.").await;
+        assert_eq!(awaiting(&h).await.as_deref(), Some("b"));
+        assert!(h.db.call(page("how/x")).await.unwrap().is_some());
+        assert_eq!(h.db.call(page("agents/x")).await.unwrap(), None);
+
+        decide_call(&h, "b", true).await;
+        assert!(h.db.call(page("agents/x")).await.unwrap().is_some());
+    }
+
+    /// A chat writes, edits and reads its team's wiki; each change is a revision by its chat.
+    #[tokio::test]
+    async fn a_chat_writes_edits_and_reads_its_teams_wiki() {
+        let write = json!({ "path": "how/build", "content": "Run pnpm check.\n" });
+        let edit = json!({ "path": "how/build", "old_text": "pnpm check", "new_text": "pnpm check, 2 min" });
+        let read = json!({ "path": "how/build" });
+        let h = harness(vec![
+            calls_reply(&[
+                ("w", "wiki_write", &write.to_string()),
+                ("e", "wiki_edit", &edit.to_string()),
+                ("r", "wiki_read", &read.to_string()),
+            ]),
+            text_reply("Filed."),
+        ])
+        .await;
+        let entries = h.say("File how to build.").await;
+
+        assert_eq!(
+            results(&entries),
+            [
+                ("w".into(), "wrote how/build: revision 1".into(), false),
+                (
+                    "e".into(),
+                    "edited how/build: replaced 1 occurrence, at line 1; revision 2".into(),
+                    false
+                ),
+                ("r".into(), "     1\tRun pnpm check, 2 min.\n".into(), false),
+            ]
+        );
+        let team = team_of(&h.db, h.user).id;
+        let history =
+            h.db.call(move |conn| wiki::revisions(conn, team, "how/build"))
+                .await
+                .unwrap();
+        assert!(
+            history
+                .iter()
+                .all(|r| r.author == Some(wiki::Author::Agent(SESSION)))
+        );
+    }
+
+    /// A chat under way offers the names its system entry froze, older ones included: a call by
+    /// an old name runs the tool as it is named now, under that tool's policy, and the machine
+    /// gets its own name for it.
+    #[tokio::test]
+    async fn a_call_by_a_tools_old_name_runs_the_tool_as_named_now() {
+        let h = harness(vec![
+            calls_reply(&[
+                ("a", "list_dir", r#"{"path":"."}"#),
+                ("b", "write_file", r#"{"path":"new.txt","content":"x"}"#),
+            ]),
+            text_reply("Listed it; the write is denied."),
+        ])
+        .await;
+        let ws = std::path::PathBuf::from(give_folder(&h).await);
+        std::fs::write(ws.join("notes.md"), "hi").unwrap();
+        patch_tools(
+            &h,
+            SESSION,
+            json!({ "tool_policies": { "files_write": "deny" } }),
+        )
+        .await;
+        let entries = h.say("look").await;
+
+        let got = results(&entries);
+        let (_, listing, failed) = &got[0];
+        assert!(!failed && listing.contains("f notes.md 2"), "{listing}");
+        assert_eq!(
+            got[1],
+            (
+                "b".to_owned(),
+                "write_file is denied in this session's tool settings".to_owned(),
+                true
+            )
+        );
+        assert!(!ws.join("new.txt").exists());
+    }
+
     #[tokio::test]
     async fn the_writing_tools_change_files_in_the_folders_and_ask_inside_git() {
         let h = harness(vec![
             calls_reply(&[
                 (
                     "w1",
-                    "write_file",
+                    "files_write",
                     r#"{"path":"src/new.rs","content":"fn a() {}\n"}"#,
                 ),
                 (
                     "w2",
-                    "edit_file",
+                    "files_edit",
                     r#"{"path":"src/new.rs","old_text":"a()","new_text":"b()"}"#,
                 ),
-                ("w3", "write_file", r#"{"path":"../out.txt","content":"x"}"#),
+                (
+                    "w3",
+                    "files_write",
+                    r#"{"path":"../out.txt","content":"x"}"#,
+                ),
                 (
                     "w4",
-                    "write_file",
+                    "files_write",
                     r#"{"path":".git/hooks/pre-commit","content":"echo hi"}"#,
                 ),
             ]),
@@ -9237,8 +9306,8 @@ mod tests {
     async fn a_file_tool_set_to_ask_waits_only_once_its_path_is_allowed() {
         let h = harness(vec![
             calls_reply(&[
-                ("r1", "read_file", r#"{"path":"../outside.txt"}"#),
-                ("r2", "read_file", r#"{"path":"notes.md"}"#),
+                ("r1", "files_read", r#"{"path":"../outside.txt"}"#),
+                ("r2", "files_read", r#"{"path":"notes.md"}"#),
             ]),
             text_reply("done"),
         ])
@@ -9258,7 +9327,7 @@ mod tests {
         patch_tools(
             &h,
             SESSION,
-            json!({ "tool_policies": { "read_file": "ask" } }),
+            json!({ "tool_policies": { "files_read": "ask" } }),
         )
         .await;
 
@@ -9290,11 +9359,11 @@ mod tests {
         let hello = json!({ "command": hello }).to_string();
         let long = json!({ "command": long }).to_string();
         let h = harness(vec![
-            calls_reply(&[("s1", "shell", &hello)]),
+            calls_reply(&[("s1", "shell_run", &hello)]),
             flagged(),
             review_reply("ask_user", "medium"),
             text_reply("said hello"),
-            calls_reply(&[("s2", "shell", &long)]),
+            calls_reply(&[("s2", "shell_run", &long)]),
             flagged(),
             review_reply("allow", "low"),
             text_reply("stopped"),
@@ -9394,10 +9463,10 @@ mod tests {
         // Prints marker-2, which the command itself doesn't contain.
         let marker = shell_args(r#"Write-Output "marker-$(1+1)""#, "echo marker-$((1+1))");
         let h = harness(vec![
-            calls_reply(&[("s1", "shell", &marker)]),
+            calls_reply(&[("s1", "shell_run", &marker)]),
             flagged(),
             review_reply("allow", "low"),
-            calls_reply(&[("s2", "shell", &marker)]),
+            calls_reply(&[("s2", "shell_run", &marker)]),
             flagged(),
             review_reply("allow", "low"),
             text_reply("done"),
@@ -9482,7 +9551,7 @@ mod tests {
             "echo hello-from-the-shell",
         );
         let review = gated(vec![review_reply("allow", "low")]);
-        let mut script = vec![calls_reply(&[("s1", "shell", &hello)]), flagged()];
+        let mut script = vec![calls_reply(&[("s1", "shell_run", &hello)]), flagged()];
         script.extend(review.replies);
         let h = harness(script).await;
         give_folder(&h).await;
@@ -9513,15 +9582,15 @@ mod tests {
             "echo hello-from-the-shell",
         );
         let h = harness(vec![
-            calls_reply(&[("d1", "shell", &hello)]),
+            calls_reply(&[("d1", "shell_run", &hello)]),
             flagged(),
             review_reply("deny", "high"),
             text_reply("I won't"),
             // After Run anyway: the same call runs without a review.
-            calls_reply(&[("d2", "shell", &hello)]),
+            calls_reply(&[("d2", "shell_run", &hello)]),
             text_reply("ran it"),
             // The allowance is used up: the same call again is reviewed again.
-            calls_reply(&[("d3", "shell", &hello)]),
+            calls_reply(&[("d3", "shell_run", &hello)]),
             flagged(),
             review_reply("deny", "high"),
             text_reply("denied again"),
@@ -9552,7 +9621,8 @@ mod tests {
         assert_eq!(status, StatusCode::ACCEPTED);
         assert_eq!(
             entry["text"],
-            "Run anyway: I allow the shell call you were denied. Make it again, exactly as before."
+            "Run anyway: I allow the shell_run call you were denied. Make it again, exactly as \
+             before."
         );
         h.chat.wait_for_turn(SESSION).await;
         let entries = h.transcript().await;
@@ -9587,18 +9657,22 @@ mod tests {
         let edit = r#"{"path":".env","old_text":"TOKEN=1","new_text":"TOKEN=2"}"#;
         let h = harness(vec![
             // Reviewed, past the cheap stage, and asked about although the reviewer allows it.
-            calls_reply(&[("p1", "write_file", write)]),
+            calls_reply(&[("p1", "files_write", write)]),
             review_reply("allow", "low"),
             text_reply("wrote it"),
             // A denial stands.
-            calls_reply(&[("p2", "edit_file", edit)]),
+            calls_reply(&[("p2", "files_edit", edit)]),
             review_reply("deny", "high"),
             text_reply("I won't"),
             // After Run anyway: the same edit runs, with no review and no question.
-            calls_reply(&[("p3", "edit_file", edit)]),
+            calls_reply(&[("p3", "files_edit", edit)]),
             text_reply("edited"),
             // Set to ask, a protected write asks without a review.
-            calls_reply(&[("p4", "write_file", r#"{"path":".env.local","content":"x"}"#)]),
+            calls_reply(&[(
+                "p4",
+                "files_write",
+                r#"{"path":".env.local","content":"x"}"#,
+            )]),
         ])
         .await;
         give_folder(&h).await;
@@ -9626,6 +9700,7 @@ mod tests {
             assert_eq!(body["model"], sentinel::REVIEW_MODEL);
             let input: Value =
                 serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+            // The reviewer is shown the machine's own name for the tool, as its prompt names it.
             assert_eq!(
                 (&input["tool"], &input["arguments"]),
                 (
@@ -9671,7 +9746,7 @@ mod tests {
         patch_tools(
             &h,
             SESSION,
-            json!({ "tool_policies": { "write_file": "ask" } }),
+            json!({ "tool_policies": { "files_write": "ask" } }),
         )
         .await;
         h.say("and .env.local").await;
@@ -9686,7 +9761,7 @@ mod tests {
         let review = gated(vec![review_reply("allow", "low")]);
         let mut script = vec![calls_reply(&[(
             "p1",
-            "write_file",
+            "files_write",
             r#"{"path":".env","content":"x"}"#,
         )])];
         script.extend(review.replies);
@@ -9717,7 +9792,7 @@ mod tests {
     async fn a_shell_call_in_a_protected_folder_is_reviewed_once_then_asks() {
         let call = json!({ "command": "echo hi", "cwd": ".ssh" }).to_string();
         let h = harness(vec![
-            calls_reply(&[("s1", "shell", &call)]),
+            calls_reply(&[("s1", "shell_run", &call)]),
             flagged(),
             review_reply("allow", "low"),
         ])
@@ -9733,21 +9808,21 @@ mod tests {
     #[tokio::test]
     async fn the_rules_deny_without_a_review_and_three_denials_in_a_row_end_the_turn() {
         // Never run: the rules deny each before any machine is asked (and nothing here is root).
-        // The calculation in between runs, so the denials in a row start again after it.
+        // The search in between runs, so the denials in a row start again after it.
         let h = harness(vec![
             calls_reply(&[
-                ("h1", "shell", r#"{"command":"rm -rf /"}"#),
-                ("c1", "calculate", r#"{"expression":"1+1"}"#),
+                ("h1", "shell_run", r#"{"command":"rm -rf /"}"#),
+                ("c1", "history_search", SEARCH),
             ]),
-            calls_reply(&[("h2", "shell", r#"{"command":"mkfs.ext4 /dev/sda1"}"#)]),
+            calls_reply(&[("h2", "shell_run", r#"{"command":"mkfs.ext4 /dev/sda1"}"#)]),
             calls_reply(&[
                 (
                     "h3",
-                    "shell",
+                    "shell_run",
                     r#"{"command":"dd if=/dev/zero of=/dev/sda"}"#,
                 ),
-                ("h4", "shell", r#"{"command":"rm -rf /"}"#),
-                ("h5", "shell", r#"{"command":"echo never"}"#),
+                ("h4", "shell_run", r#"{"command":"rm -rf /"}"#),
+                ("h5", "shell_run", r#"{"command":"echo never"}"#),
             ]),
         ])
         .await;
@@ -9798,11 +9873,11 @@ mod tests {
             "echo hello-from-the-shell",
         );
         let h = harness(vec![
-            calls_reply(&[("u1", "shell", &hello)]),
+            calls_reply(&[("u1", "shell_run", &hello)]),
             flagged(),
             Reply::json(500, json!({ "error": { "message": "upstream is down" } })),
             text_reply("said hello"),
-            calls_reply(&[("c1", "shell", &hello)]),
+            calls_reply(&[("c1", "shell_run", &hello)]),
             flagged(),
             review_reply("allow", "critical"),
         ])
@@ -9864,18 +9939,18 @@ mod tests {
             "echo hello-from-the-shell",
         );
         let h = harness(vec![
-            calls_reply(&[("q1", "shell", &hello)]),
+            calls_reply(&[("q1", "shell_run", &hello)]),
             screen_reply(0.1),
             // At the threshold, it goes on.
-            calls_reply(&[("q2", "shell", &hello)]),
+            calls_reply(&[("q2", "shell_run", &hello)]),
             screen_reply(sentinel::SCREEN_THRESHOLD),
             review_reply("allow", "low"),
             // A cheap stage that fails lets nothing through: the reviewer decides.
-            calls_reply(&[("q3", "shell", &hello)]),
+            calls_reply(&[("q3", "shell_run", &hello)]),
             Reply::json(500, json!({ "error": { "message": "jev is down" } })),
             review_reply("allow", "low"),
             // What may dump secrets skips the cheap stage.
-            calls_reply(&[("q4", "shell", r#"{"command":"printenv"}"#)]),
+            calls_reply(&[("q4", "shell_run", r#"{"command":"printenv"}"#)]),
             review_reply("deny", "high"),
             text_reply("done"),
         ])
@@ -9972,10 +10047,10 @@ mod tests {
 
         let h = harness(vec![
             calls_reply(&[
-                ("w1", "write_file", r#"{"path":"a.txt","content":"x"}"#),
-                ("w2", "write_file", r#"{"path":"b.txt","content":"x"}"#),
+                ("w1", "files_write", r#"{"path":"a.txt","content":"x"}"#),
+                ("w2", "files_write", r#"{"path":"b.txt","content":"x"}"#),
             ]),
-            calls_reply(&[("w3", "write_file", r#"{"path":"c.txt","content":"x"}"#)]),
+            calls_reply(&[("w3", "files_write", r#"{"path":"c.txt","content":"x"}"#)]),
             text_reply("done"),
         ])
         .await;
@@ -10120,11 +10195,11 @@ mod tests {
     async fn a_chat_on_a_machine_works_in_its_folders_there_and_says_when_it_is_offline() {
         let h = harness(vec![
             calls_reply(&[
-                ("w", "write_file", r#"{"path":"a.txt","content":"hi\n"}"#),
-                ("r", "read_file", r#"{"path":"a.txt"}"#),
+                ("w", "files_write", r#"{"path":"a.txt","content":"hi\n"}"#),
+                ("r", "files_read", r#"{"path":"a.txt"}"#),
             ]),
             text_reply("done"),
-            calls_reply(&[("x", "write_file", r#"{"path":"b.txt","content":"x"}"#)]),
+            calls_reply(&[("x", "files_write", r#"{"path":"b.txt","content":"x"}"#)]),
             text_reply("it's offline"),
         ])
         .await;
@@ -10703,7 +10778,7 @@ mod tests {
         serving.abort();
     }
 
-    /// A teammate's foreman on a machine shared with its team sees it in `overview` as
+    /// A teammate's foreman on a machine shared with its team sees it in `agents_overview` as
     /// `gufo (Test)`, for models only; a hire on its model, or naming it so, runs there; a machine
     /// that isn't shared can't be named.
     #[tokio::test]
@@ -10739,21 +10814,21 @@ mod tests {
         // The foreman's two calls, then whatever asks next (its next call, the workers', the
         // reports' turns) is answered with a final one.
         let mut script = vec![
-            calls(&[("o", "overview", json!({}))]),
+            calls(&[("o", "agents_overview", json!({}))]),
             calls(&[
                 (
                     "d1",
-                    "delegate",
+                    "agents_delegate",
                     json!({ "brief": "On my model.", "budget_usd": 0.01 }),
                 ),
                 (
                     "d2",
-                    "delegate",
+                    "agents_delegate",
                     json!({ "brief": "Named.", "budget_usd": 0.01, "model": on("gufo (Test)") }),
                 ),
                 (
                     "d3",
-                    "delegate",
+                    "agents_delegate",
                     json!({ "brief": "Unshared.", "budget_usd": 0.01, "model": on("attic (Test)") }),
                 ),
             ]),
@@ -10876,7 +10951,7 @@ mod tests {
         assert_eq!(
             (got[3].1.as_str(), got[3].2),
             (
-                "no machine named \"attic (Test)\"; overview lists them",
+                "no machine named \"attic (Test)\"; agents_overview lists them",
                 true
             )
         );
@@ -10952,8 +11027,8 @@ mod tests {
     async fn a_hidden_tool_is_refused_before_its_policy_and_a_denied_one_before_its_arguments() {
         let h = harness(vec![
             calls_reply(&[
-                ("c1", "get_budget", "{}"),
-                ("c2", "calculate", "{"),
+                ("c1", "usage_openrouter_credits", "{}"),
+                ("c2", "history_search", "{"),
                 ("c3", "frobnicate", "{}"),
             ]),
             text_reply("Sorry."),
@@ -10963,7 +11038,7 @@ mod tests {
             &h,
             SESSION,
             json!({ "hidden_toolsets": ["usage"],
-                    "tool_policies": { "get_budget": "deny", "calculate": "deny" } }),
+                    "tool_policies": { "usage_openrouter_credits": "deny", "history_search": "deny" } }),
         )
         .await;
         let entries = h.say("go").await;
@@ -10971,11 +11046,14 @@ mod tests {
         let got = results(&entries);
         assert_eq!(got.len(), 3);
         // Hidden beats deny.
-        assert_eq!(got[0].1, "get_budget isn't offered in this session");
+        assert_eq!(
+            got[0].1,
+            "usage_openrouter_credits isn't offered in this session"
+        );
         // Deny comes before the arguments are looked at (they are not valid JSON).
         assert_eq!(
             got[1].1,
-            "calculate is denied in this session's tool settings"
+            "history_search is denied in this session's tool settings"
         );
         assert!(
             got[2].1.starts_with("unknown tool \"frobnicate\""),
@@ -10984,7 +11062,18 @@ mod tests {
         );
         assert!(got.iter().all(|(_, _, is_error)| *is_error));
         // A denied tool stays offered; a hidden one doesn't.
-        assert_eq!(h.request_tools(0).unwrap(), ["calculate"]);
+        assert_eq!(
+            h.request_tools(0).unwrap(),
+            [
+                "history_search",
+                "history_read",
+                "wiki_list",
+                "wiki_read",
+                "wiki_search",
+                "wiki_write",
+                "wiki_edit"
+            ]
+        );
         assert_valid(&entries);
         assert_eq!(
             h.fake.seen().len(),
@@ -10996,16 +11085,16 @@ mod tests {
     #[tokio::test]
     async fn invalid_arguments_are_refused_before_asking_and_the_first_valid_ask_stops_the_turn() {
         let h = harness(vec![calls_reply(&[
-            ("a", "calculate", "{"),
-            ("b", "get_budget", r#"{"x":1}"#),
-            ("c", "calculate", ONE),
-            ("d", "get_budget", "{}"),
+            ("a", "history_search", "{"),
+            ("b", "usage_openrouter_credits", r#"{"x":1}"#),
+            ("c", "history_search", SEARCH),
+            ("d", "usage_openrouter_credits", "{}"),
         ])])
         .await;
         patch_tools(
             &h,
             SESSION,
-            json!({ "tool_policies": { "calculate": "ask", "get_budget": "ask" } }),
+            json!({ "tool_policies": { "history_search": "ask", "usage_openrouter_credits": "ask" } }),
         )
         .await;
         let entries = h.say("go").await;
@@ -11028,7 +11117,7 @@ mod tests {
         let mut calls: Vec<(String, &str, &str)> = (0..MAX_TOOL_CALLS_PER_REPLY)
             .map(|i| (format!("c{i}"), "frobnicate", "{}"))
             .collect();
-        calls.push(("last".into(), "calculate", ONE));
+        calls.push(("last".into(), "history_search", SEARCH));
         let refs: Vec<(&str, &str, &str)> = calls
             .iter()
             .map(|(id, n, a)| (id.as_str(), *n, *a))
@@ -11037,7 +11126,7 @@ mod tests {
         patch_tools(
             &h,
             SESSION,
-            json!({ "tool_policies": { "calculate": "ask" } }),
+            json!({ "tool_policies": { "history_search": "ask" } }),
         )
         .await;
         let entries = h.say("many").await;
@@ -11054,17 +11143,17 @@ mod tests {
     async fn allowing_a_waiting_call_runs_it_and_the_rest_and_a_second_ask_stops_again() {
         let h = harness(vec![
             calls_reply(&[
-                ("a", "calculate", r#"{"expression":"2 + 2"}"#),
-                ("b", "get_budget", "{}"),
-                ("c", "calculate", r#"{"expression":"3 + 3"}"#),
+                ("a", "history_search", SEARCH),
+                ("b", "usage_openrouter_credits", "{}"),
+                ("c", "history_search", r#"{"pattern":"y"}"#),
             ]),
-            text_reply("4 and 6."),
+            text_reply("Nothing compacted."),
         ])
         .await;
         patch_tools(
             &h,
             SESSION,
-            json!({ "tool_policies": { "calculate": "ask" } }),
+            json!({ "tool_policies": { "history_search": "ask" } }),
         )
         .await;
 
@@ -11080,7 +11169,8 @@ mod tests {
             kinds(&entries),
             ["user", "assistant", "tool_result", "tool_result"]
         );
-        assert_eq!(results(&entries)[0], ("a".into(), "4".into(), false));
+        let nothing = tools::NOTHING_COMPACTED.to_owned();
+        assert_eq!(results(&entries)[0], ("a".into(), nothing.clone(), false));
         // `b` ran (it has a time), though with no OpenRouter key its answer is an error.
         assert_eq!(timed(&entries), [("a", true), ("b", true)]);
         assert_eq!(awaiting(&h).await.as_deref(), Some("c"));
@@ -11102,7 +11192,7 @@ mod tests {
         );
         assert_valid(&entries);
         assert_eq!(awaiting(&h).await, None);
-        assert_eq!(results(&entries)[2], ("c".into(), "6".into(), false));
+        assert_eq!(results(&entries)[2], ("c".into(), nothing, false));
         let second = h.request_messages(1);
         let tool_ids: Vec<&str> = second
             .iter()
@@ -11126,16 +11216,16 @@ mod tests {
 
     #[tokio::test]
     async fn a_resumed_turn_gets_a_fresh_model_call_budget() {
-        let mut script = vec![calls_reply(&[("ask", "calculate", ONE)])];
+        let mut script = vec![calls_reply(&[("ask", "history_search", SEARCH)])];
         script.extend(
             (0..=TURN_LIMITS.model_calls)
-                .map(|i| calls_reply(&[(&format!("g{i}"), "get_budget", "{}")])),
+                .map(|i| calls_reply(&[(&format!("g{i}"), "usage_openrouter_credits", "{}")])),
         );
         let h = harness(script).await;
         patch_tools(
             &h,
             SESSION,
-            json!({ "tool_policies": { "calculate": "ask" } }),
+            json!({ "tool_policies": { "history_search": "ask" } }),
         )
         .await;
         h.say("go").await;
@@ -11152,24 +11242,24 @@ mod tests {
     #[tokio::test]
     async fn an_approved_call_is_still_refused_if_its_toolset_was_hidden_meanwhile() {
         let h = harness(vec![
-            calls_reply(&[("a", "calculate", ONE)]),
+            calls_reply(&[("a", "history_search", SEARCH)]),
             text_reply("Couldn't."),
         ])
         .await;
         patch_tools(
             &h,
             SESSION,
-            json!({ "tool_policies": { "calculate": "ask" } }),
+            json!({ "tool_policies": { "history_search": "ask" } }),
         )
         .await;
         h.say("go").await;
-        patch_tools(&h, SESSION, json!({ "hidden_toolsets": ["calculator"] })).await;
+        patch_tools(&h, SESSION, json!({ "hidden_toolsets": ["history"] })).await;
         decide_call(&h, "a", true).await;
 
         let entries = h.transcript().await;
         assert_eq!(
             results(&entries)[0].1,
-            "calculate isn't offered in this session"
+            "history_search isn't offered in this session"
         );
         assert_valid(&entries);
     }
@@ -11177,14 +11267,17 @@ mod tests {
     #[tokio::test]
     async fn denying_a_waiting_call_answers_it_and_the_rest_without_a_model_call() {
         let h = harness(vec![
-            calls_reply(&[("a", "calculate", ONE), ("b", "get_budget", "{}")]),
+            calls_reply(&[
+                ("a", "history_search", SEARCH),
+                ("b", "usage_openrouter_credits", "{}"),
+            ]),
             text_reply("Understood."),
         ])
         .await;
         patch_tools(
             &h,
             SESSION,
-            json!({ "tool_policies": { "calculate": "ask" } }),
+            json!({ "tool_policies": { "history_search": "ask" } }),
         )
         .await;
         h.say("work it out").await;
@@ -11252,12 +11345,12 @@ mod tests {
     async fn a_result_says_how_long_its_tool_ran_and_one_that_didnt_run_has_no_time() {
         let h = harness(vec![
             calls_reply(&[
-                ("calc", "calculate", r#"{"expression":"7 + 8"}"#),
-                ("zero", "calculate", r#"{"expression":"1 / 0"}"#),
-                ("bad", "calculate", "{"),
+                ("files_search", "history_search", SEARCH),
+                ("missing", "history_read", r#"{"from":999}"#),
+                ("bad", "history_search", "{"),
                 ("unknown", "frobnicate", "{}"),
-                ("denied", "get_budget", "{}"),
-                ("hidden", "list_dir", r#"{"path":"."}"#),
+                ("denied", "usage_openrouter_credits", "{}"),
+                ("hidden", "files_list", r#"{"path":"."}"#),
             ]),
             text_reply("Done."),
         ])
@@ -11266,17 +11359,18 @@ mod tests {
             &h,
             SESSION,
             json!({ "hidden_toolsets": ["files"],
-                    "tool_policies": { "get_budget": "deny" } }),
+                    "tool_policies": { "usage_openrouter_credits": "deny" } }),
         )
         .await;
         let entries = h.say("go").await;
 
-        // An error the tool itself returned (dividing by zero) ran, so it has a time too.
+        // An error the tool itself returned (an entry not in the conversation) ran, so it has a
+        // time too.
         assert_eq!(
             timed(&entries),
             [
-                ("calc", true),
-                ("zero", true),
+                ("files_search", true),
+                ("missing", true),
                 ("bad", false),
                 ("unknown", false),
                 ("denied", false),
@@ -11288,14 +11382,14 @@ mod tests {
     #[tokio::test]
     async fn an_approved_calls_time_leaves_out_the_wait_for_approval() {
         let h = harness(vec![
-            calls_reply(&[("a", "calculate", r#"{"expression":"1 + 1"}"#)]),
-            text_reply("2."),
+            calls_reply(&[("a", "history_search", SEARCH)]),
+            text_reply("Nothing compacted."),
         ])
         .await;
         patch_tools(
             &h,
             SESSION,
-            json!({ "tool_policies": { "calculate": "ask" } }),
+            json!({ "tool_policies": { "history_search": "ask" } }),
         )
         .await;
         h.say("add").await;
@@ -11316,9 +11410,9 @@ mod tests {
     async fn a_message_while_waiting_answers_the_waiting_calls_as_not_approved() {
         let h = harness(vec![
             calls_reply(&[
-                ("a", "calculate", ONE),
-                ("b", "get_budget", "{}"),
-                ("c", "calculate", ONE),
+                ("a", "history_search", SEARCH),
+                ("b", "usage_openrouter_credits", "{}"),
+                ("c", "history_search", SEARCH),
             ]),
             text_reply("Sure, something else."),
         ])
@@ -11326,7 +11420,7 @@ mod tests {
         patch_tools(
             &h,
             SESSION,
-            json!({ "tool_policies": { "get_budget": "ask" } }),
+            json!({ "tool_policies": { "usage_openrouter_credits": "ask" } }),
         )
         .await;
         h.say("check the budget").await;
@@ -11646,6 +11740,11 @@ mod tests {
     /// so calls to `vendor/model` have a price (`vendor_model_prices`). Read before the first call
     /// (for the model's window), then kept.
     fn read_prices_from_the_fake(h: &mut Harness) {
+        read_prices_from_the_fake_limited(h, retrying_after(Duration::ZERO));
+    }
+
+    /// `read_prices_from_the_fake`, with turns limited by `limits`.
+    fn read_prices_from_the_fake_limited(h: &mut Harness, limits: TurnLimits) {
         let keys = Keys::detached(&[(INFERENCE_KEY_VAR, "sk-test")]);
         let price_list = OpenRouter::new(h.fake.base.clone(), Arc::clone(&keys)).unwrap();
         let base = h.fake.base.clone();
@@ -11665,13 +11764,13 @@ mod tests {
                 machines,
                 DEFAULT_MAX_TURNS,
             )
-            .with_limits(retrying_after(Duration::ZERO)),
+            .with_limits(limits),
         );
     }
 
     /// Makes `session` its account's foreman with a budget of `budget` nanodollars, and a reply
-    /// limit of 1000 tokens: a call to `vendor/model` with a prompt under 2000 tokens can then
-    /// cost between $0.005 and $0.007.
+    /// limit of 1000 tokens: a call to `vendor/model` with a prompt under 3000 tokens can then
+    /// cost between $0.005 and $0.008.
     async fn make_foreman(h: &Harness, session: i64, budget: i64) {
         h.db.call(move |conn| {
             conn.execute(
@@ -11684,8 +11783,8 @@ mod tests {
         .unwrap();
     }
 
-    /// A reply that calls `calculate` once and reports costing `cost` dollars.
-    fn calculate_costing(cost: f64) -> Reply {
+    /// A reply that calls `history_search` once and reports costing `cost` dollars.
+    fn search_costing(cost: f64) -> Reply {
         Reply::json(
             200,
             json!({
@@ -11694,7 +11793,7 @@ mod tests {
                     "role": "assistant",
                     "content": null,
                     "tool_calls": [{ "id": "c1", "type": "function",
-                                     "function": { "name": "calculate", "arguments": ONE } }],
+                                     "function": { "name": "history_search", "arguments": SEARCH } }],
                 } }],
                 "usage": { "prompt_tokens": 100, "completion_tokens": 20, "cost": cost },
             }),
@@ -11709,7 +11808,7 @@ mod tests {
     async fn a_foreman_stops_before_a_call_its_budget_cant_hold_and_goes_on_once_it_is_raised() {
         let mut h = harness(vec![
             vendor_model_prices(),
-            calculate_costing(0.006),
+            search_costing(0.006),
             text_reply("Done."),
         ])
         .await;
@@ -11798,7 +11897,7 @@ mod tests {
         g.arrived.wait(0).await;
         let held = agent_budget(&h, SESSION).await.unwrap();
         assert!(
-            (usd(5_000_000)..=usd(7_000_000)).contains(&held.reserved),
+            (usd(5_000_000)..=usd(8_000_000)).contains(&held.reserved),
             "{held:?}"
         );
         assert_eq!(
@@ -11828,7 +11927,7 @@ mod tests {
         let screen = gated(vec![flagged()]);
         let mut script = vec![
             vendor_model_prices(),
-            calls_reply(&[("s1", "shell", &hello)]),
+            calls_reply(&[("s1", "shell_run", &hello)]),
         ];
         script.extend(screen.replies);
         script.extend([review_reply("deny", "high"), text_reply("Understood.")]);
@@ -11992,7 +12091,7 @@ mod tests {
         script.push(text_reply("Noted."));
         let mut h = harness(script).await;
         read_prices_from_the_fake(&mut h);
-        // Each call can cost $0.005 to $0.007: one fits the foreman's $0.01, two don't.
+        // Each call can cost $0.005 to $0.008: one fits the foreman's $0.01, two don't.
         make_foreman(&h, SESSION, 10_000_000).await;
         let first = hire(&h, SESSION, "worker", 10_000_000).await;
         let second = hire(&h, SESSION, "worker", 10_000_000).await;
@@ -12039,7 +12138,7 @@ mod tests {
         }
     }
 
-    /// Queues a brief from `parent` for `agent`, as `delegate` does, and wakes it.
+    /// Queues a brief from `parent` for `agent`, as `agents_delegate` does, and wakes it.
     async fn brief_by_hand(h: &Harness, agent: i64, parent: i64) {
         h.db.call(move |conn| chat_store::queue_from(conn, agent, parent, "Go."))
             .await
@@ -12054,7 +12153,7 @@ mod tests {
     async fn a_worker_whose_waiting_call_is_denied_reports_and_wakes_its_foreman() {
         let mut h = harness(vec![
             vendor_model_prices(),
-            calls_reply(&[("a", "calculate", r#"{"expression":"1+1"}"#)]),
+            calls_reply(&[("a", "history_search", SEARCH)]),
             text_reply("Noted."),
         ])
         .await;
@@ -12064,7 +12163,7 @@ mod tests {
         patch_tools(
             &h,
             worker,
-            json!({ "tool_policies": { "calculate": "ask" } }),
+            json!({ "tool_policies": { "history_search": "ask" } }),
         )
         .await;
         brief_by_hand(&h, worker, SESSION).await;
@@ -12248,7 +12347,7 @@ mod tests {
         h.fake = FakeEndpoint::start(vec![
             vendor_model_prices(),
             streams_then_holds(&[delta(json!({ "content": "Hel" }))]),
-            calls_reply(&[("a", "delegate", &again.to_string())]),
+            calls_reply(&[("a", "agents_delegate", &again.to_string())]),
             text_reply("Done."),
             text_reply("Done."),
             text_reply("Done."),
@@ -12282,6 +12381,52 @@ mod tests {
         .await;
         assert_eq!(paused_of(&h, worker).await, None);
         h.chat.wait_idle().await;
+    }
+
+    /// Stop can pause a foreman while an `agents_delegate` of its already runs, past the turn's
+    /// last look for Stop. The hire and the brief see the pause where they would take effect, and
+    /// refuse: neither a new agent nor the worker Stop just paused starts a turn.
+    #[tokio::test]
+    async fn a_delegate_running_as_stop_pauses_its_hirer_hires_and_briefs_no_one() {
+        let mut h = harness(vec![]).await;
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let worker = hire(&h, SESSION, "worker", 10_000_000).await;
+        let new = json!({ "brief": "Help.", "budget_usd": 0.01 }).to_string();
+        let again = json!({ "brief": "Again.", "agent": worker }).to_string();
+        let g = gated(vec![calls_reply(&[
+            ("a", "agents_delegate", &new),
+            ("b", "agents_delegate", &again),
+        ])]);
+        let mut script = vec![vendor_model_prices()];
+        script.extend(g.replies);
+        script.push(text_reply("Noted."));
+        h.fake = FakeEndpoint::start(script).await;
+        read_prices_from_the_fake(&mut h);
+
+        h.chat
+            .send(h.user, SESSION, "go".into(), None)
+            .await
+            .unwrap();
+        g.arrived.wait(0).await;
+        // Stop's pause, committed while the reply with the calls is on its way. Its signal to the
+        // turn is left out: the turn would see it at its next checkpoint, after the calls.
+        h.db.call(|conn| sessions::stop_tree(conn, SESSION))
+            .await
+            .unwrap();
+        g.gates[0].notify_one();
+        h.chat.wait_for_turn(SESSION).await;
+        h.chat.wait_idle().await;
+
+        let refused = |id: &str| (id.to_owned(), PAUSED_MEANWHILE.to_owned(), true);
+        assert_eq!(results(&h.transcript().await), [refused("a"), refused("b")]);
+        assert_eq!(hired_by(&h, SESSION).await, [worker]);
+        assert_eq!(paused_of(&h, worker).await, Some(Paused::Stopped));
+        assert!(h.transcript_of(worker).await.is_empty());
+        assert_eq!(
+            h.fake.seen().len(),
+            3,
+            "the price list and the foreman's two calls"
+        );
     }
 
     /// Past `MAX_UNATTENDED_TURNS` in a tree since your last word in it, an agent's message
@@ -12369,7 +12514,7 @@ mod tests {
         // after it is the same.
         let mut h = harness(vec![
             vendor_model_prices(),
-            calls_reply(&[("d1", "delegate", &brief.to_string())]),
+            calls_reply(&[("d1", "agents_delegate", &brief.to_string())]),
             text_reply("Done."),
             text_reply("Done."),
             text_reply("Done."),
@@ -12379,7 +12524,9 @@ mod tests {
         make_foreman(&h, SESSION, 100_000_000).await;
         h.say("Get the notes written.").await;
         let foreman_tools = h.request_tools(1).unwrap();
-        assert!(foreman_tools.ends_with(&["delegate".to_owned(), "overview".to_owned()]));
+        assert!(
+            foreman_tools.ends_with(&["agents_delegate".to_owned(), "agents_overview".to_owned()])
+        );
         let [worker] = hired_by(&h, SESSION).await[..] else {
             panic!("one worker hired")
         };
@@ -12423,7 +12570,7 @@ mod tests {
         let prompt = h.db.call(move |conn| chat_store::frozen(conn, worker));
         let prompt = prompt.await.unwrap().unwrap().system;
         assert!(
-            prompt.contains("You are a worker, hired by agent #1 for one job"),
+            prompt.contains("You were hired by agent #1 for one job"),
             "{prompt}"
         );
         // The foreman's call said whom it hired, and the worker's report came back to it.
@@ -12452,12 +12599,409 @@ mod tests {
         );
     }
 
+    /// A hire on a tier gets the model the account chose for it, and one on a tier it hasn't set
+    /// gets the hirer's own; `agents_overview` lists them both ways.
+    #[tokio::test]
+    async fn a_hire_on_a_tier_gets_its_model_and_one_on_an_unset_tier_the_hirers() {
+        let fast = json!({ "brief": "Quick.", "tier": "fast", "budget_usd": 0.01 }).to_string();
+        let strong = json!({ "brief": "Hard.", "tier": "strong", "budget_usd": 0.01 }).to_string();
+        let calls = [
+            ("o", "agents_overview", "{}"),
+            ("a", "agents_delegate", fast.as_str()),
+            ("b", "agents_delegate", strong.as_str()),
+        ];
+        // After the hires, the agents' calls race to the fake, so every reply after them is the
+        // same.
+        let mut script = vec![vendor_model_prices(), calls_reply(&calls)];
+        script.extend((0..6).map(|_| text_reply("Done.")));
+        let mut h = harness(script).await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let user = h.user;
+        h.db.call(move |conn| {
+            let tiers = r#"{"fast":{"provider":"openrouter","model":"vendor/fast"}}"#;
+            conn.execute(
+                "INSERT INTO model_tiers (user_id, tiers) VALUES (?1, ?2)",
+                rusqlite::params![user.0, tiers],
+            )
+        })
+        .await
+        .unwrap();
+        h.say("Hire two.").await;
+        h.chat.wait_idle().await;
+
+        let mut models = Vec::new();
+        for agent in hired_by(&h, SESSION).await {
+            let (_, listed) =
+                call(&app(&h), Method::GET, &format!("/sessions/{agent}"), None).await;
+            models.push(listed["session"]["model"].clone());
+        }
+        assert_eq!(models, [json!("vendor/fast"), json!("vendor/model")]);
+        let got = results(&h.transcript().await);
+        let overview: Value = serde_json::from_str(&got[0].1).unwrap();
+        assert_eq!(
+            overview["tiers"],
+            json!({
+                "fast": { "provider": "openrouter", "model": "vendor/fast", "on": null },
+                "standard": "not set: your own model",
+                "strong": "not set: your own model",
+            })
+        );
+        let listed: Vec<&Value> = overview["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| &m["model"])
+            .collect();
+        assert_eq!(listed, [&json!("vendor/model"), &json!("vendor/fast")]);
+        // Called before the hires: nothing done yet.
+        assert_eq!(overview["track_record_last_30_days"], json!([]));
+    }
+
+    /// A hire of a type is told the type's text, gets only the tools it allows of the hirer's, and
+    /// the type's model: a tier's, or the hirer's own when that tier isn't set. A type that
+    /// doesn't exist, or a role the type isn't, is refused.
+    #[tokio::test]
+    async fn a_hire_of_a_type_gets_its_text_its_tools_and_its_model() {
+        let hire = |kind: &str, role: Option<&str>| {
+            let mut call = json!({ "brief": "Commit it.", "type": kind, "budget_usd": 0.01 });
+            if let Some(role) = role {
+                call["role"] = json!(role);
+            }
+            call.to_string()
+        };
+        let calls = [
+            hire("committer", None),
+            hire("reviewer", None),
+            hire("nope", None),
+            hire("committer", Some("manager")),
+        ];
+        let calls: Vec<(String, &str, &str)> = calls
+            .iter()
+            .enumerate()
+            .map(|(i, call)| (format!("d{i}"), "agents_delegate", call.as_str()))
+            .collect();
+        let calls: Vec<(&str, &str, &str)> = calls
+            .iter()
+            .map(|(id, name, args)| (id.as_str(), *name, *args))
+            .collect();
+        let mut script = vec![vendor_model_prices(), calls_reply(&calls)];
+        script.extend((0..6).map(|_| text_reply("Done.")));
+        let mut h = harness(script).await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let user = h.user;
+        h.db.call(move |conn| {
+            let tiers = r#"{"fast":{"provider":"openrouter","model":"vendor/fast"}}"#;
+            conn.execute(
+                "INSERT INTO model_tiers (user_id, tiers) VALUES (?1, ?2)",
+                rusqlite::params![user.0, tiers],
+            )
+        })
+        .await
+        .unwrap();
+        h.say("Commit and review.").await;
+        h.chat.wait_idle().await;
+
+        // The foreman's prompt listed the types it can hire.
+        let foreman_prompt = h.request_messages(1)[0]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            foreman_prompt.contains("<agent_type name=\"committer\" role=\"worker\">"),
+            "{foreman_prompt}"
+        );
+        let [committer, reviewer] = hired_by(&h, SESSION).await[..] else {
+            panic!("two agents hired")
+        };
+        let got = results(&h.transcript().await);
+        assert!(
+            got[0].1.contains(" as a committer on this computer"),
+            "{got:?}"
+        );
+        assert_eq!(
+            got[2].1,
+            "no agent type named \"nope\"; your system prompt lists them"
+        );
+        assert_eq!(
+            got[3].1,
+            "committer is a worker type: leave role out, or name another type"
+        );
+
+        let (_, listed) = call(
+            &app(&h),
+            Method::GET,
+            &format!("/sessions/{committer}"),
+            None,
+        )
+        .await;
+        let session = &listed["session"];
+        assert_eq!(session["model"], "vendor/fast", "its tier's model");
+        // Its tools: files_read, files_search and shell_run, of the hirer's.
+        assert_eq!(
+            session["hidden_toolsets"],
+            json!(["agents", "history", "usage", "wiki"])
+        );
+        assert_eq!(
+            (
+                &session["tool_policies"]["files_read"],
+                &session["tool_policies"]["files_write"],
+                &session["tool_policies"]["shell_run"]
+            ),
+            (&json!("allow"), &json!("deny"), &json!("allow"))
+        );
+        let (_, listed) = call(
+            &app(&h),
+            Method::GET,
+            &format!("/sessions/{reviewer}"),
+            None,
+        )
+        .await;
+        assert_eq!(
+            listed["session"]["model"], "vendor/model",
+            "strong isn't set: the hirer's"
+        );
+
+        let prompt = h.db.call(move |conn| chat_store::frozen(conn, committer));
+        let prompt = prompt.await.unwrap().unwrap().system;
+        let kind = agent_types::built_ins().swap_remove(3);
+        assert!(
+            prompt.contains(&format!(
+                "{}\n\nYou were hired by agent #1 as a committer for one job: the brief.",
+                kind.prompt
+            )),
+            "{prompt}"
+        );
+    }
+
+    /// A type in the hirer's folders beats the built-in one of its name and is listed in the
+    /// hirer's prompt, and the hire reads it again, so the agent gets its newest text.
+    #[tokio::test]
+    async fn a_folders_type_beats_a_built_in_one_and_is_read_again_at_the_hire() {
+        let words = |body: &str| format!("---\nname: committer\ndescription: Ours.\n---\n{body}\n");
+        let brief = json!({ "brief": "Commit it.", "type": "committer", "budget_usd": 0.01 });
+        // The file changes after the foreman's system entry, while its call is answered.
+        let file: Arc<std::sync::Mutex<Option<std::path::PathBuf>>> = Arc::default();
+        let (changed, newer) = (Arc::clone(&file), words("New words."));
+        let hire =
+            calls_reply(&[("d", "agents_delegate", &brief.to_string())]).on_request(move || {
+                let path = changed.lock().unwrap().clone().expect("the type's file");
+                std::fs::write(path, newer).unwrap();
+            });
+        let mut script = vec![vendor_model_prices(), hire];
+        script.extend((0..4).map(|_| text_reply("Done.")));
+        let mut h = harness(script).await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let ws = std::path::PathBuf::from(give_folder(&h).await);
+        let path = ws.join(".claude").join("agents").join("committer.md");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, words("Old words.")).unwrap();
+        *file.lock().unwrap() = Some(path);
+        h.say("Commit.").await;
+        h.chat.wait_idle().await;
+
+        let foreman = h.request_messages(1)[0]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            foreman.contains("<agent_type name=\"committer\" role=\"worker\">Ours.</agent_type>"),
+            "{foreman}"
+        );
+        let [committer] = hired_by(&h, SESSION).await[..] else {
+            panic!("one agent hired")
+        };
+        let prompt = h.db.call(move |conn| chat_store::frozen(conn, committer));
+        let prompt = prompt.await.unwrap().unwrap().system;
+        assert!(
+            prompt.contains("New words.\n\nYou were hired by agent #1 as a committer"),
+            "{prompt}"
+        );
+    }
+
+    /// The team wiki's agent types and skills reach a hirer's prompt after its folders' (a
+    /// folder's type beats the team's of its name), and a hire of the team's type gets its page's
+    /// text.
+    #[tokio::test]
+    async fn a_teams_wiki_types_and_skills_are_listed_and_its_type_hired() {
+        let brief = json!({ "brief": "Test it.", "type": "tester", "budget_usd": 0.01 });
+        let mut script = vec![
+            vendor_model_prices(),
+            calls_reply(&[("d", "agents_delegate", &brief.to_string())]),
+        ];
+        script.extend((0..4).map(|_| text_reply("Done.")));
+        let mut h = harness(script).await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let ws = std::path::PathBuf::from(give_folder(&h).await);
+        let path = ws.join(".claude").join("agents").join("committer.md");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            "---\nname: committer\ndescription: Ours.\n---\nMine.\n",
+        )
+        .unwrap();
+        let (team, user) = (team_of(&h.db, h.user).id, h.user);
+        h.db.call(move |conn| {
+            for (path, text) in [
+                (
+                    "agents/committer",
+                    "---\nname: committer\ndescription: The team's.\n---\nTheirs.\n",
+                ),
+                (
+                    "agents/tester",
+                    "---\nname: tester\ndescription: Tests.\n---\nTest what you're given.\n",
+                ),
+                (
+                    "skills/triage",
+                    "---\nname: triage\ndescription: Sorts issues.\n---\nSteps.\n",
+                ),
+            ] {
+                let by = wiki::Author::Person(user);
+                wiki::write(conn, team, path, Some(text), by, None)?.expect("written");
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        h.say("Test.").await;
+        h.chat.wait_idle().await;
+
+        let foreman = h.request_messages(1)[0]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        for listed in [
+            "<agent_type name=\"committer\" role=\"worker\">Ours.</agent_type>",
+            "<agent_type name=\"tester\" role=\"worker\">Tests.</agent_type>",
+            "<skill name=\"triage\" page=\"skills/triage\">Sorts issues.</skill>",
+        ] {
+            assert!(foreman.contains(listed), "{listed}: {foreman}");
+        }
+        let [tester] = hired_by(&h, SESSION).await[..] else {
+            panic!("one agent hired")
+        };
+        let prompt = h.db.call(move |conn| chat_store::frozen(conn, tester));
+        let prompt = prompt.await.unwrap().unwrap().system;
+        assert!(
+            prompt.contains("Test what you're given.\n\nYou were hired by agent #1 as a tester"),
+            "{prompt}"
+        );
+    }
+
+    /// End to end (`plans/superagent.md`, Phase 3): the foreman hires a committer into its git
+    /// repo, which is offered the committer's tools of the foreman's, is told the committer's
+    /// text, and commits through `shell_run` once the user allows the call; its report wakes the
+    /// foreman. One model call a turn, so the foreman's turn ends at the hire and no two calls
+    /// race to the fake; an allowed call's turn gets a fresh one.
+    #[tokio::test]
+    async fn a_committer_hired_into_a_repo_commits_through_shell_run() {
+        let brief = json!({ "brief": "Commit notes.md as \"Add notes\".", "type": "committer",
+                            "budget_usd": 0.01 });
+        let commit = json!({ "command": "git add notes.md; git commit -q -m \"Add notes\"" });
+        let limits = TurnLimits {
+            model_calls: 1,
+            ..retrying_after(Duration::ZERO)
+        };
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            calls_reply(&[("d", "agents_delegate", &brief.to_string())]),
+            calls_reply(&[("s1", "shell_run", &commit.to_string())]),
+            text_reply("Committed."),
+            text_reply("Noted."),
+        ])
+        .await;
+        read_prices_from_the_fake_limited(&mut h, limits);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let ws = std::path::PathBuf::from(give_folder(&h).await);
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&ws)
+                .output()
+                .expect("git runs");
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.test"]);
+        std::fs::write(ws.join("notes.md"), "notes\n").unwrap();
+        // The committer gets the foreman's policies: its commit waits for the user.
+        patch_tools(
+            &h,
+            SESSION,
+            json!({ "tool_policies": { "shell_run": "ask" } }),
+        )
+        .await;
+        h.say("Commit the notes.").await;
+        let [committer] = hired_by(&h, SESSION).await[..] else {
+            panic!("one agent hired")
+        };
+        until(&h, committer, &["user", "assistant"]).await;
+        // Both turns end: the foreman's at its one call, the committer's waiting on its commit.
+        h.chat.wait_idle().await;
+
+        let decision = Decision {
+            call_id: "s1".into(),
+            allow: true,
+        };
+        h.chat.decide(h.user, committer, decision).await.unwrap();
+        h.chat.wait_idle().await;
+
+        assert_eq!(git(&["log", "-1", "--format=%s"]), "Add notes\n");
+        let offered = h.request_tools(2).unwrap();
+        assert_eq!(
+            offered,
+            [
+                "files_list",
+                "files_read",
+                "files_search",
+                "files_write",
+                "files_edit",
+                "shell_run"
+            ]
+        );
+        let (_, listed) = call(
+            &app(&h),
+            Method::GET,
+            &format!("/sessions/{committer}"),
+            None,
+        )
+        .await;
+        let policies = &listed["session"]["tool_policies"];
+        assert_eq!(
+            (&policies["files_write"], &policies["shell_run"]),
+            (&json!("deny"), &json!("ask"))
+        );
+        let prompt = h.request_messages(2)[0]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            prompt.contains("You were hired by agent #1 as a committer for one job"),
+            "{prompt}"
+        );
+        let foreman = h.transcript().await;
+        assert!(
+            foreman
+                .iter()
+                .any(|e| matches!(e, ChatEntry::User { text, .. }
+                if text.starts_with(&format!("Report from worker #{committer}"))
+                    && text.ends_with("Committed."))),
+            "{:?}",
+            kinds(&foreman)
+        );
+    }
+
     #[tokio::test]
     async fn a_worker_isnt_offered_delegate_and_a_call_anyway_is_refused() {
         let brief = json!({ "brief": "Help.", "budget_usd": 0.01 }).to_string();
         let mut h = harness(vec![
             vendor_model_prices(),
-            calls_reply(&[("d1", "delegate", &brief)]),
+            calls_reply(&[("d1", "agents_delegate", &brief)]),
             text_reply("Alone."),
             text_reply("Noted."),
         ])
@@ -12469,11 +13013,13 @@ mod tests {
         let entries = h.say_in(worker, "go").await;
         assert_eq!(
             results(&entries)[0].1,
-            "delegate is for a foreman or a manager; a worker does its job itself"
+            "agents_delegate is for a foreman or a manager; a worker does its job itself"
         );
         let tools = h.request_tools(1).unwrap();
         assert!(
-            !tools.iter().any(|t| t == "delegate" || t == "overview"),
+            !tools
+                .iter()
+                .any(|t| t == "agents_delegate" || t == "agents_overview"),
             "{tools:?}"
         );
         assert!(hired_by(&h, worker).await.is_empty());
@@ -12503,7 +13049,7 @@ mod tests {
         .map(|(id, args)| (id, args.to_string()));
         let refs: Vec<(&str, &str, &str)> = calls
             .iter()
-            .map(|(id, args)| (*id, "delegate", args.as_str()))
+            .map(|(id, args)| (*id, "agents_delegate", args.as_str()))
             .collect();
         let mut h = harness(vec![
             vendor_model_prices(),
@@ -12518,15 +13064,18 @@ mod tests {
         assert!(got.iter().all(|(_, _, is_error)| *is_error), "{got:?}");
         let said: Vec<&str> = got.iter().map(|(_, output, _)| output.as_str()).collect();
         assert_eq!(said[0], "budget_usd is more than your own budget of $0.10");
-        assert_eq!(said[1], "no machine named \"nowhere\"; overview lists them");
+        assert_eq!(
+            said[1],
+            "no machine named \"nowhere\"; agents_overview lists them"
+        );
         assert_eq!(
             said[2],
-            "a machine's model needs on: its machine, as overview lists it"
+            "a machine's model needs on: its machine, as agents_overview lists it"
         );
         assert!(said[3].contains("relative"), "{}", said[3]);
         assert_eq!(
             said[4],
-            "agent 99 isn't one you hired; overview lists yours"
+            "agent 99 isn't one you hired; agents_overview lists yours"
         );
         assert!(hired_by(&h, SESSION).await.is_empty());
     }
@@ -12536,7 +13085,7 @@ mod tests {
         let brief = json!({ "brief": "x", "budget_usd": 0.01 }).to_string();
         let mut h = harness(vec![
             vendor_model_prices(),
-            calls_reply(&[("d1", "delegate", &brief)]),
+            calls_reply(&[("d1", "agents_delegate", &brief)]),
         ])
         .await;
         read_prices_from_the_fake(&mut h);
@@ -12576,8 +13125,8 @@ mod tests {
         let script = vec![
             vendor_model_prices(),
             calls_reply(&[
-                ("a", "delegate", &ours.to_string()),
-                ("b", "delegate", &not_ours.to_string()),
+                ("a", "agents_delegate", &ours.to_string()),
+                ("b", "agents_delegate", &not_ours.to_string()),
             ]),
             text_reply("Done."),
             text_reply("Done."),
@@ -12596,7 +13145,7 @@ mod tests {
         );
         assert_eq!(
             got[1].1,
-            format!("agent {theirs} isn't one you hired; overview lists yours")
+            format!("agent {theirs} isn't one you hired; agents_overview lists yours")
         );
         until(&h, worker, &["user", "assistant"]).await;
         let ChatEntry::User { text, from, .. } = &h.transcript_of(worker).await[0] else {
@@ -12663,7 +13212,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_wake_the_running_turn_already_answered_makes_no_model_call() {
-        let g = gated(vec![calls_reply(&[("c", "calculate", ONE)])]);
+        let g = gated(vec![calls_reply(&[("c", "history_search", SEARCH)])]);
         let mut script = g.replies;
         script.push(text_reply("Both."));
         let h = harness(script).await;
@@ -12784,7 +13333,7 @@ mod tests {
         );
         let mut h = harness(vec![
             prices,
-            calls_reply(&[("o", "overview", "{}")]),
+            calls_reply(&[("o", "agents_overview", "{}")]),
             text_reply("Seen."),
         ])
         .await;
@@ -12902,7 +13451,7 @@ mod tests {
         let hello = json!({ "command": "echo hello" }).to_string();
         let mut h = harness(vec![
             vendor_model_prices(),
-            calls_reply(&[("s1", "shell", &hello)]),
+            calls_reply(&[("s1", "shell_run", &hello)]),
             flagged(),
             review_reply("allow", "low"),
             text_reply("Done."),

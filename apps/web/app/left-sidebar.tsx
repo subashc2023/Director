@@ -1,4 +1,5 @@
 import {
+  BookOpen,
   ChartColumn,
   ChevronUp,
   LogOut,
@@ -52,6 +53,9 @@ export function LeftSidebar() {
       <nav className="strip" aria-label="Sections">
         <NavLink to="/chat" className="square" aria-label="Chat" title="Chat">
           <MessagesSquare size={22} aria-hidden="true" />
+        </NavLink>
+        <NavLink to="/wiki" className="square" aria-label="Wiki" title="Wiki">
+          <BookOpen size={22} aria-hidden="true" />
         </NavLink>
       </nav>
       {leftOpen && (

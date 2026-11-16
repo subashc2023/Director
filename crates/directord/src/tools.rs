@@ -8,17 +8,21 @@
 use std::collections::BTreeMap;
 
 use director_machine::Outcome;
-use director_machine::file_tools::{self, FileTool};
+use director_machine::file_tools::{self, FileTool, Pattern};
 use director_machine::shell::{self, ShellCall};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use ts_rs::TS;
 
 use crate::chat_completions::ToolSpec;
+use crate::chat_store;
+use crate::db::Db;
 use crate::money::UsdNanos;
 use crate::openrouter::{Balance, Budget, KeyStatus, OpenRouter, OpenRouterError, PeriodSpend};
 use crate::sessions::Role;
 use crate::teams::Team;
+use crate::tiers::Tier;
+use crate::wiki::{self, WikiCall};
 
 /// Longest unknown tool name echoed back to the model, in characters.
 const MAX_ECHOED_NAME_CHARS: usize = 64;
@@ -30,8 +34,6 @@ pub enum Tool {
     /// reads, so it runs outside any transaction: if the daemon dies before its result is stored,
     /// running it again is harmless.
     GetBudget,
-    /// Evaluates arithmetic (see `calculate`). Reads and changes nothing.
-    Calculate { expression: String },
     /// Works on a file or directory in the session's folders, on the machine that holds them
     /// (`director_machine::protocol::serve`).
     File(FileTool),
@@ -43,12 +45,27 @@ pub enum Tool {
     Delegate(Delegation),
     /// Shows the caller's machines, models, budget and agents (`chat::Chat::overview`).
     Overview,
+    /// Searches what compaction took out of the chat's own conversation (`history_search`).
+    /// Reads only.
+    HistorySearch { pattern: Pattern, limit: usize },
+    /// Reads the chat's own conversation from an entry on (`history_read`). Reads only.
+    HistoryRead { from: i64, limit: usize },
+    /// Reads or changes the chat's team's wiki (`wiki`). A change is one transaction with its
+    /// result.
+    Wiki(WikiCall),
 }
+
+/// Most entries `history_search` lists, and its default.
+const MAX_HISTORY_HITS: usize = 50;
+const DEFAULT_HISTORY_HITS: usize = 20;
+/// Most entries `history_read` returns, and its default.
+const MAX_HISTORY_READ: usize = 100;
+const DEFAULT_HISTORY_READ: usize = 20;
 
 /// Longest brief, in characters, as long as a user's message.
 const MAX_BRIEF_CHARS: usize = 20_000;
 
-/// A `delegate` call.
+/// An `agents_delegate` call.
 #[derive(Debug, PartialEq)]
 pub struct Delegation {
     /// What the agent is told: not blank, at most 20,000 characters, as written.
@@ -56,7 +73,7 @@ pub struct Delegation {
     pub to: Hire,
 }
 
-/// Whom a `delegate` call briefs.
+/// Whom an `agents_delegate` call briefs.
 #[derive(Debug, PartialEq)]
 pub enum Hire {
     New(NewAgent),
@@ -70,17 +87,24 @@ pub enum Hire {
 /// A new agent, each choice left out being the caller's own.
 #[derive(Debug, PartialEq)]
 pub struct NewAgent {
-    pub role: Role,
+    /// `None`: its type's role, else a worker.
+    pub role: Option<Role>,
+    /// An agent type's name (`agent_types`); `None`: the plain role's.
+    pub agent_type: Option<String>,
     pub title: Option<String>,
     /// A machine's name, or `agents::THIS_COMPUTER`.
     pub machine: Option<String>,
     pub folders: Option<Vec<String>>,
     pub model: Option<ModelChoice>,
+    /// One of the account's tiers instead of `model` (`tiers`); never both.
+    pub tier: Option<Tier>,
     pub budget: UsdNanos,
 }
 
-/// A model as `overview` lists it: its provider, its id, and for a machine's model the machine.
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+/// A model as `agents_overview` lists it: its provider, its id, and for a machine's model the
+/// machine, by the name `agents_overview` gives it. Also what a model tier is (`tiers`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
 #[serde(deny_unknown_fields)]
 pub struct ModelChoice {
     pub provider: String,
@@ -95,10 +119,13 @@ struct DelegateArguments {
     brief: String,
     agent: Option<i64>,
     role: Option<String>,
+    #[serde(rename = "type")]
+    kind: Option<String>,
     title: Option<String>,
     machine: Option<String>,
     folders: Option<Vec<String>>,
     model: Option<ModelChoice>,
+    tier: Option<Tier>,
     budget_usd: Option<f64>,
 }
 
@@ -123,26 +150,34 @@ impl DelegateArguments {
             Some(id) => {
                 let new_only = [
                     self.role.is_some(),
+                    self.kind.is_some(),
                     self.title.is_some(),
                     self.machine.is_some(),
                     self.folders.is_some(),
                     self.model.is_some(),
+                    self.tier.is_some(),
                 ];
                 if new_only.contains(&true) {
                     return Err("with agent, give only brief and budget_usd".into());
                 }
                 Hire::Agent { id, budget }
             }
+            None if self.model.is_some() && self.tier.is_some() => {
+                return Err("give model or tier, not both".into());
+            }
             None => Hire::New(NewAgent {
                 role: match self.role.as_deref() {
-                    None | Some("worker") => Role::Worker,
-                    Some("manager") => Role::Manager,
+                    None => None,
+                    Some("worker") => Some(Role::Worker),
+                    Some("manager") => Some(Role::Manager),
                     Some(_) => return Err("role must be worker or manager".into()),
                 },
+                agent_type: self.kind,
                 title: self.title.filter(|title| !title.trim().is_empty()),
                 machine: self.machine,
                 folders: self.folders,
                 model: self.model,
+                tier: self.tier,
                 budget: budget.ok_or("budget_usd is needed to hire an agent")?,
             }),
         };
@@ -159,8 +194,114 @@ struct NoArguments {}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CalculateArguments {
-    expression: String,
+struct HistorySearchArguments {
+    pattern: String,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryReadArguments {
+    from: i64,
+    limit: Option<usize>,
+}
+
+/// The arguments of any wiki tool: each takes the ones its spec names (`WikiArguments::check`),
+/// and refuses the others.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WikiArguments {
+    path: Option<String>,
+    prefix: Option<String>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+    pattern: Option<String>,
+    content: Option<String>,
+    old_text: Option<String>,
+    new_text: Option<String>,
+    replace_all: Option<bool>,
+}
+
+impl WikiArguments {
+    /// The call to wiki tool `name` these make; the error is a message for the model.
+    fn check(self, name: &str) -> Result<WikiCall, String> {
+        let given = [
+            ("path", self.path.is_some()),
+            ("prefix", self.prefix.is_some()),
+            ("offset", self.offset.is_some()),
+            ("limit", self.limit.is_some()),
+            ("pattern", self.pattern.is_some()),
+            ("content", self.content.is_some()),
+            ("old_text", self.old_text.is_some()),
+            ("new_text", self.new_text.is_some()),
+            ("replace_all", self.replace_all.is_some()),
+        ];
+        let takes: &[&str] = match name {
+            "wiki_list" => &["prefix"],
+            "wiki_read" => &["path", "offset", "limit"],
+            "wiki_search" => &["pattern", "prefix"],
+            "wiki_write" => &["path", "content"],
+            _ => &["path", "old_text", "new_text", "replace_all"],
+        };
+        if let Some((field, _)) = given
+            .iter()
+            .find(|(field, set)| *set && !takes.contains(field))
+        {
+            return Err(format!(
+                "invalid arguments for {name}: unknown field `{field}`"
+            ));
+        }
+        let needed = |value: Option<String>, field: &str| {
+            value.ok_or_else(|| format!("invalid arguments for {name}: missing field `{field}`"))
+        };
+        let path = |value: Option<String>| {
+            let path = needed(value, "path")?;
+            wiki::check_path(&path)?;
+            Ok::<_, String>(path)
+        };
+        Ok(match name {
+            "wiki_list" => WikiCall::List {
+                prefix: self.prefix.unwrap_or_default(),
+            },
+            "wiki_read" => {
+                let offset = self.offset.unwrap_or(1);
+                if offset == 0 {
+                    return Err("offset counts from 1".to_owned());
+                }
+                WikiCall::Read {
+                    path: path(self.path)?,
+                    offset,
+                    limit: limit_of(self.limit, file_tools::MAX_LINES, file_tools::MAX_LINES)?,
+                }
+            }
+            "wiki_search" => WikiCall::Search {
+                pattern: Pattern::parse(&needed(self.pattern, "pattern")?)?,
+                prefix: self.prefix.unwrap_or_default(),
+            },
+            "wiki_write" => WikiCall::Write {
+                path: path(self.path)?,
+                content: needed(self.content, "content")?,
+            },
+            _ => {
+                let (old_text, new_text) = (
+                    needed(self.old_text, "old_text")?,
+                    needed(self.new_text, "new_text")?,
+                );
+                if old_text.is_empty() {
+                    return Err("old_text is empty; to write a whole page, use wiki_write".into());
+                }
+                if old_text == new_text {
+                    return Err("old_text and new_text are the same: nothing would change".into());
+                }
+                WikiCall::Edit {
+                    path: path(self.path)?,
+                    old_text,
+                    new_text,
+                    replace_all: self.replace_all.unwrap_or(false),
+                }
+            }
+        })
+    }
 }
 
 /// What a session does when the model calls a tool. A new session allows every tool.
@@ -193,41 +334,104 @@ const TOOLSETS: &[Toolset] = &[
     Toolset {
         id: "usage",
         label: "Usage",
-        tools: &["get_budget"],
+        tools: &["usage_openrouter_credits"],
         needs_folder: false,
         hirers_only: false,
     },
     Toolset {
-        id: "calculator",
-        label: "Calculator",
-        tools: &["calculate"],
+        id: "history",
+        label: "History",
+        tools: &["history_search", "history_read"],
+        needs_folder: false,
+        hirers_only: false,
+    },
+    Toolset {
+        id: "wiki",
+        label: "Wiki",
+        tools: &[
+            "wiki_list",
+            "wiki_read",
+            "wiki_search",
+            "wiki_write",
+            "wiki_edit",
+        ],
         needs_folder: false,
         hirers_only: false,
     },
     Toolset {
         id: "files",
         label: "Files",
-        tools: &["list_dir", "read_file", "search", "write_file", "edit_file"],
+        tools: &[
+            "files_list",
+            "files_read",
+            "files_search",
+            "files_write",
+            "files_edit",
+        ],
         needs_folder: true,
         hirers_only: false,
     },
     Toolset {
         id: "shell",
         label: "Shell",
-        tools: &["shell"],
+        tools: &["shell_run"],
         needs_folder: true,
         hirers_only: false,
     },
     Toolset {
         id: "agents",
         label: "Agents",
-        tools: &["delegate", "overview"],
+        tools: &["agents_delegate", "agents_overview"],
         needs_folder: false,
         hirers_only: true,
     },
 ];
 
-/// Every tool's policy until a session sets another. `shell` is allowed too: the sentinel
+/// Names a model may still call a tool by, and the tool each is now: a chat under way keeps the
+/// names its system entry froze until its next one, stored calls keep theirs, and a machine's
+/// messages name its own tools ("use write_file"). Kept for good (`plans/superagent.md`, Phase 2).
+const RENAMED: [(&str, &str); 9] = [
+    ("get_budget", "usage_openrouter_credits"),
+    ("list_dir", "files_list"),
+    ("read_file", "files_read"),
+    ("search", "files_search"),
+    ("write_file", "files_write"),
+    ("edit_file", "files_edit"),
+    ("shell", "shell_run"),
+    ("delegate", "agents_delegate"),
+    ("overview", "agents_overview"),
+];
+
+/// The tool `name` is now: itself, or the tool an old name became (`RENAMED`). Everything that
+/// looks up a tool a model called goes through this.
+pub fn canonical(name: &str) -> &str {
+    RENAMED
+        .iter()
+        .find(|(old, _)| *old == name)
+        .map_or(name, |(_, new)| new)
+}
+
+/// Each tool a machine runs, and the machine's own name for it (`director_machine::protocol`):
+/// what `Op::Run` carries, so every `director-machine` already installed keeps working, and what
+/// the sentinel is shown, since its prompt and its evaluation name these.
+const MACHINE_TOOLS: [(&str, &str); 6] = [
+    ("files_list", "list_dir"),
+    ("files_read", "read_file"),
+    ("files_search", "search"),
+    ("files_write", "write_file"),
+    ("files_edit", "edit_file"),
+    ("shell_run", "shell"),
+];
+
+/// The machine's own name for tool `tool` (`MACHINE_TOOLS`); `None` for a tool the daemon runs.
+pub fn machine_name(tool: &str) -> Option<&'static str> {
+    MACHINE_TOOLS
+        .iter()
+        .find(|(name, _)| *name == tool)
+        .map(|(_, machine)| *machine)
+}
+
+/// Every tool's policy until a session sets another. `shell_run` is allowed too: the sentinel
 /// reviews each of its calls first (`sentinel`), and leaves any it can't review to the user.
 pub const DEFAULT_POLICY: Policy = Policy::Allow;
 
@@ -266,27 +470,128 @@ impl ToolSettings {
 pub fn specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
-            name: "get_budget".into(),
+            name: "usage_openrouter_credits".into(),
             description: "Read the OpenRouter credit balance and this key's spend and spending limits.".into(),
             parameters: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
         },
         ToolSpec {
-            name: "calculate".into(),
-            description: "Evaluate an arithmetic expression in 64-bit floating point.".into(),
+            name: "history_search".into(),
+            description: "Search what compaction took out of this conversation: the messages, replies, tool calls and results that the summary at its start replaced. Lists matching entries newest first, as `#id kind, time: …the matching line…`; read one in full with history_read. Before any compaction everything is still in your context, and it says so.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "expression": {
+                    "pattern": {
                         "type": "string",
-                        "description": "Numbers, + - * / % ^, parentheses, sqrt(x), abs(x), pi and e. Example: (2 + 3) * sqrt(16) ^ 2"
+                        "description": "Rust regex syntax, matched against each entry's text. Case-sensitive; start with (?i) to ignore case."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_HISTORY_HITS,
+                        "description": "Most entries to list, 1 to 50. Default 20."
                     }
                 },
-                "required": ["expression"],
+                "required": ["pattern"],
                 "additionalProperties": false,
             }),
         },
         ToolSpec {
-            name: "list_dir".into(),
+            name: "history_read".into(),
+            description: "Read this conversation's own messages, replies, tool calls and results in full, oldest first, from an entry id that history_search gave. Each entry is cut at 20,000 characters, 40,000 in all, and the result says which id to read from next.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "from": {
+                        "type": "integer",
+                        "description": "The entry to start at, as history_search lists it: #1234 is 1234."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_HISTORY_READ,
+                        "description": "Most entries to read, 1 to 100. Default 20."
+                    }
+                },
+                "required": ["from"],
+                "additionalProperties": false,
+            }),
+        },
+        ToolSpec {
+            name: "wiki_list".into(),
+            description: "List the pages of the team's wiki, which its people and agents share: each page's path, length, revision and last change, by path. The pages under director/ are Director's own manual, read only: roles and hiring, agent types and skills and how to add them, the wiki, tools, limits, and compaction.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "prefix": {
+                        "type": "string",
+                        "description": "List only the pages whose path starts with this, e.g. how/. Default: all."
+                    }
+                },
+                "additionalProperties": false,
+            }),
+        },
+        ToolSpec {
+            name: "wiki_read".into(),
+            description: "Read a page of the team's wiki as numbered lines. A long page stops early and says which offset to read from next.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "The page's path, as wiki_list shows it." },
+                    "offset": { "type": "integer", "minimum": 1, "description": "The first line to show, from 1. Default 1." },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": file_tools::MAX_LINES,
+                        "description": "How many lines to show, at most 2,000. Default 2,000."
+                    }
+                },
+                "required": ["path"],
+                "additionalProperties": false,
+            }),
+        },
+        ToolSpec {
+            name: "wiki_search".into(),
+            description: "Find the lines matching a regular expression in the team's wiki: each page's path, then its matching lines as `number: text`; at most 200 matches.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "pattern": { "type": "string", "description": "Rust regex syntax, matched against each line. Case-sensitive; start with (?i) to ignore case." },
+                    "prefix": { "type": "string", "description": "Search only the pages whose path starts with this. Default: all." }
+                },
+                "required": ["pattern"],
+                "additionalProperties": false,
+            }),
+        },
+        ToolSpec {
+            name: "wiki_write".into(),
+            description: "Create a page of the team's wiki, or replace one whole, with the given text: knowledge the team will want again, such as decisions, how-tos and gotchas. The page index lists the others; keep it current. To change part of a page, use wiki_edit.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Lowercase letters, digits, . _ and -, in segments joined by /, e.g. how/release. At most 200 characters." },
+                    "content": { "type": "string", "description": "The page's whole new text, at most 64,000 characters." }
+                },
+                "required": ["path", "content"],
+                "additionalProperties": false,
+            }),
+        },
+        ToolSpec {
+            name: "wiki_edit".into(),
+            description: "Replace exact text in a page of the team's wiki. old_text must match the page exactly, whitespace included, and only once unless replace_all is set: read the page first.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "The page's path." },
+                    "old_text": { "type": "string", "description": "The text to replace, as it is in the page. Include enough around it to match once." },
+                    "new_text": { "type": "string", "description": "The text to put in its place." },
+                    "replace_all": { "type": "boolean", "description": "Replace every occurrence instead of exactly one. Default false." }
+                },
+                "required": ["path", "old_text", "new_text"],
+                "additionalProperties": false,
+            }),
+        },
+        ToolSpec {
+            name: "files_list".into(),
             description: "List a directory in the chat's folders: one entry a line, sorted, as `d name/`, `f name size` (bytes) or `l name` (a link); at most 1,000.".into(),
             parameters: json!({
                 "type": "object",
@@ -301,7 +606,7 @@ pub fn specs() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
-            name: "read_file".into(),
+            name: "files_read".into(),
             description: "Read a text file in the chat's folders as numbered lines. Long output stops early and says which offset to read from next.".into(),
             parameters: json!({
                 "type": "object",
@@ -327,7 +632,7 @@ pub fn specs() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
-            name: "search".into(),
+            name: "files_search".into(),
             description: "Find the lines matching a regular expression in a file, or in every file under a directory, in the chat's folders. Shows each file's path, then its matching lines as `number: text`; at most 200 matches. Skips what .gitignore ignores, .git, binary files, files over 4 MB and names that usually hold secrets; links aren't followed.".into(),
             parameters: json!({
                 "type": "object",
@@ -350,8 +655,8 @@ pub fn specs() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
-            name: "write_file".into(),
-            description: "Create a file in the chat's folders, or replace one whole, with the given text. Missing parent directories are created. To change part of a file, use edit_file.".into(),
+            name: "files_write".into(),
+            description: "Create a file in the chat's folders, or replace one whole, with the given text. Missing parent directories are created. To change part of a file, use files_edit.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -369,7 +674,7 @@ pub fn specs() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
-            name: "edit_file".into(),
+            name: "files_edit".into(),
             description: "Replace exact text in a text file in the chat's folders. old_text must match the file exactly, whitespace and indentation included, and only once unless replace_all is set: read the file first. Line endings follow the file's.".into(),
             parameters: json!({
                 "type": "object",
@@ -396,7 +701,7 @@ pub fn specs() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
-            name: "shell".into(),
+            name: "shell_run".into(),
             description: "Run a command in a shell in one of the chat's folders: PowerShell on Windows machines, /bin/sh on Linux and macOS (the result names which). Returns its exit code and output, the start and end of each stream when long. It gets a minimal environment, no input, and is killed with everything it started when it ends, times out or the user stops it, so nothing keeps running in the background. Prefer the file tools for reading and editing files.".into(),
             parameters: json!({
                 "type": "object",
@@ -421,7 +726,7 @@ pub fn specs() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
-            name: "delegate".into(),
+            name: "agents_delegate".into(),
             description: "Hire an agent to work on its own, or give one you hired more work. It returns at once, and the agent's report comes back to you as a message when its turn ends. The agent sees nothing of this chat: put everything it needs in the brief.".into(),
             parameters: json!({
                 "type": "object",
@@ -432,12 +737,16 @@ pub fn specs() -> Vec<ToolSpec> {
                     },
                     "agent": {
                         "type": "integer",
-                        "description": "One of your agents, from overview, to brief instead of hiring a new one. Then give only brief and budget_usd."
+                        "description": "One of your agents, from agents_overview, to brief instead of hiring a new one. Then give only brief and budget_usd."
+                    },
+                    "type": {
+                        "type": "string",
+                        "description": "An agent type your system prompt lists: what the agent is told of its job, and maybe its tools and model. Default: a plain worker or manager."
                     },
                     "role": {
                         "type": "string",
                         "enum": ["worker", "manager"],
-                        "description": "A worker does one job. A manager owns its folders across briefs and may hire workers. Default worker."
+                        "description": "A worker does one job. A manager owns its folders across briefs and may hire workers. Default: the type's, else worker."
                     },
                     "title": {
                         "type": "string",
@@ -445,7 +754,7 @@ pub fn specs() -> Vec<ToolSpec> {
                     },
                     "machine": {
                         "type": "string",
-                        "description": "A machine's name, from overview. Default: yours."
+                        "description": "A machine's name, from agents_overview. Default: yours."
                     },
                     "folders": {
                         "type": "array",
@@ -461,7 +770,12 @@ pub fn specs() -> Vec<ToolSpec> {
                         },
                         "required": ["provider", "model"],
                         "additionalProperties": false,
-                        "description": "A model from overview, copied as it lists it. Default: yours."
+                        "description": "A model from agents_overview, copied as it lists it. Default: yours."
+                    },
+                    "tier": {
+                        "type": "string",
+                        "enum": ["fast", "standard", "strong"],
+                        "description": "Instead of model: a caliber, one of the user's tiers as agents_overview lists them. A tier they haven't set is your model."
                     },
                     "budget_usd": {
                         "type": "number",
@@ -474,7 +788,7 @@ pub fn specs() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
-            name: "overview".into(),
+            name: "agents_overview".into(),
             description: "See what you can hire with and whom you've hired: the user's machines and those their team shares for models only, the models you may use with their prices and windows, your budget, and your agents with what each is doing.".into(),
             parameters: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
         },
@@ -482,21 +796,34 @@ pub fn specs() -> Vec<ToolSpec> {
 }
 
 /// The tools that change state when they run. Every other tool only reads.
-const WRITING_TOOLS: [&str; 4] = ["write_file", "edit_file", "shell", "delegate"];
+const WRITING_TOOLS: [&str; 6] = [
+    "wiki_write",
+    "wiki_edit",
+    "files_write",
+    "files_edit",
+    "shell_run",
+    "agents_delegate",
+];
 
 /// The few words a client shows for each tool. The model reads the tool's `description`
 /// instead, which also carries the rules for calling it.
-const SUMMARIES: [(&str, &str); 10] = [
-    ("get_budget", "Check credit balance and spend"),
-    ("calculate", "Do arithmetic"),
-    ("list_dir", "List folder contents"),
-    ("read_file", "Read a file"),
-    ("search", "Find text matching a pattern"),
-    ("write_file", "Create or overwrite a file"),
-    ("edit_file", "Replace text in a file"),
-    ("shell", "Run a command"),
-    ("delegate", "Hire or brief an agent"),
-    ("overview", "See machines, models and agents"),
+const SUMMARIES: [(&str, &str); 16] = [
+    ("usage_openrouter_credits", "Check credit balance and spend"),
+    ("history_search", "Search what was compacted"),
+    ("history_read", "Read earlier messages"),
+    ("wiki_list", "List the team's wiki pages"),
+    ("wiki_read", "Read a wiki page"),
+    ("wiki_search", "Search the team's wiki"),
+    ("wiki_write", "Create or replace a wiki page"),
+    ("wiki_edit", "Replace text in a wiki page"),
+    ("files_list", "List folder contents"),
+    ("files_read", "Read a file"),
+    ("files_search", "Find text matching a pattern"),
+    ("files_write", "Create or overwrite a file"),
+    ("files_edit", "Replace text in a file"),
+    ("shell_run", "Run a command"),
+    ("agents_delegate", "Hire or brief an agent"),
+    ("agents_overview", "See machines, models and agents"),
 ];
 
 /// What a client shows about a tool, in the order the model is offered them.
@@ -631,8 +958,9 @@ pub fn check_policies(policies: &BTreeMap<String, Policy>) -> Result<(), String>
 }
 
 impl Tool {
-    /// Parses a call as the model wrote it. The error is a message for the model. Blank
-    /// `arguments` count as `{}`, since some endpoints send that for a tool with no arguments.
+    /// Parses a call to tool `name`, as tools are named now (`canonical`), with the arguments as
+    /// the model wrote them. The error is a message for the model. Blank `arguments` count as
+    /// `{}`, since some endpoints send that for a tool with no arguments.
     pub fn parse(name: &str, arguments: &str) -> Result<Tool, String> {
         let arguments = if arguments.trim().is_empty() {
             "{}"
@@ -641,29 +969,47 @@ impl Tool {
         };
         let invalid = |err: serde_json::Error| format!("invalid arguments for {name}: {err}");
         match name {
-            "get_budget" => {
+            "usage_openrouter_credits" => {
                 serde_json::from_str::<NoArguments>(arguments).map_err(invalid)?;
                 Ok(Tool::GetBudget)
             }
-            "calculate" => {
-                let args: CalculateArguments = serde_json::from_str(arguments).map_err(invalid)?;
-                Ok(Tool::Calculate {
-                    expression: args.expression,
-                })
-            }
-            "delegate" => {
+            "agents_delegate" => {
                 let args: DelegateArguments = serde_json::from_str(arguments).map_err(invalid)?;
                 Ok(Tool::Delegate(args.check()?))
             }
-            "overview" => {
+            "agents_overview" => {
                 serde_json::from_str::<NoArguments>(arguments).map_err(invalid)?;
                 Ok(Tool::Overview)
             }
+            "history_search" => {
+                let args: HistorySearchArguments =
+                    serde_json::from_str(arguments).map_err(invalid)?;
+                Ok(Tool::HistorySearch {
+                    pattern: Pattern::parse(&args.pattern)?,
+                    limit: limit_of(args.limit, DEFAULT_HISTORY_HITS, MAX_HISTORY_HITS)?,
+                })
+            }
+            "history_read" => {
+                let args: HistoryReadArguments =
+                    serde_json::from_str(arguments).map_err(invalid)?;
+                Ok(Tool::HistoryRead {
+                    from: args.from,
+                    limit: limit_of(args.limit, DEFAULT_HISTORY_READ, MAX_HISTORY_READ)?,
+                })
+            }
+            "wiki_list" | "wiki_read" | "wiki_search" | "wiki_write" | "wiki_edit" => {
+                let args: WikiArguments = serde_json::from_str(arguments).map_err(invalid)?;
+                Ok(Tool::Wiki(args.check(name)?))
+            }
             _ => {
-                if let Some(file) = FileTool::parse(name, arguments)? {
+                // A machine's tool, parsed by the name the machine knows it by.
+                let Some(machine) = machine_name(name) else {
+                    return Err(unknown_tool(name));
+                };
+                if let Some(file) = FileTool::parse(machine, arguments)? {
                     return Ok(Tool::File(file));
                 }
-                match ShellCall::parse(name, arguments)? {
+                match ShellCall::parse(machine, arguments)? {
                     Some(shell) => Ok(Tool::Shell(shell)),
                     None => Err(unknown_tool(name)),
                 }
@@ -672,8 +1018,217 @@ impl Tool {
     }
 }
 
-/// The `get_budget` tool: reads the balance and the key's status from OpenRouter with `team`'s
-/// keys (the chat's team), both at once. Each call has OpenRouter's own 20 s timeout.
+/// A call's `limit`: `default` when it gives none, else 1 to `max`.
+fn limit_of(limit: Option<usize>, default: usize, max: usize) -> Result<usize, String> {
+    match limit {
+        None => Ok(default),
+        Some(limit) if (1..=max).contains(&limit) => Ok(limit),
+        Some(_) => Err(format!("limit must be 1 to {max}")),
+    }
+}
+
+/// Bytes of what compaction took out that one `history_search` reads at most, about a second's
+/// scan. Past it, it says where it stopped. If chats outgrow it, a full-text index over
+/// `chat_entries` (SQLite's FTS5) is the next step (`plans/superagent.md`, Phase 1).
+const MAX_SCAN_BYTES: usize = 64 << 20;
+/// Characters of a hit's line `history_search` shows: up to `SNIPPET_BEFORE` before the match,
+/// the rest from it on.
+const SNIPPET_CHARS: usize = 240;
+const SNIPPET_BEFORE: usize = 80;
+/// Characters of one entry `history_read` shows, and of everything it returns.
+const ENTRY_SHOWN_CHARS: usize = 20_000;
+const READ_SHOWN_CHARS: usize = 40_000;
+
+/// What `history_search` answers before the conversation's first compaction.
+pub const NOTHING_COMPACTED: &str =
+    "Nothing in this conversation has been compacted: all of it is still in your context.";
+
+/// The `history_search` tool: the entries of session `session`'s branch before its newest
+/// compaction's kept part (`chat_store::compacted_before`) that match `pattern`, newest first, at
+/// most `limit`. It reads them a page at a time (`chat_store::entries_before`), so other queries
+/// get the connection in between, and stops after `MAX_SCAN_BYTES`.
+pub async fn history_search(
+    db: &Db,
+    session: i64,
+    pattern: &Pattern,
+    limit: usize,
+) -> rusqlite::Result<Outcome> {
+    let Some(mut before) = db
+        .call(move |conn| chat_store::compacted_before(conn, session))
+        .await?
+    else {
+        return Ok(Outcome::ok(NOTHING_COMPACTED.to_owned()));
+    };
+    let (mut hits, mut more, mut scanned) = (Vec::new(), 0, 0);
+    let mut stopped_at = None;
+    loop {
+        let page = db
+            .call(move |conn| chat_store::entries_before(conn, session, before))
+            .await?;
+        let Some(oldest) = page.last() else { break };
+        before = oldest.id;
+        for entry in &page {
+            let text = searchable(entry);
+            scanned += text.len();
+            let Some(found) = pattern.regex().find(text.as_bytes()) else {
+                continue;
+            };
+            if hits.len() < limit {
+                hits.push(format!(
+                    "#{} {}, {}: {}",
+                    entry.id,
+                    kind_of(entry),
+                    minute(&entry.created_at),
+                    snippet(&text, found.start())
+                ));
+            } else {
+                more += 1;
+            }
+        }
+        if scanned >= MAX_SCAN_BYTES {
+            stopped_at = Some(before);
+            break;
+        }
+    }
+    let mut text = match hits.len() {
+        0 => format!(
+            "Nothing that was compacted matches {:?}.",
+            pattern.regex().as_str()
+        ),
+        n => format!(
+            "{n} {} of what was compacted, newest first:\n{}",
+            if n == 1 { "entry" } else { "entries" },
+            hits.join("\n")
+        ),
+    };
+    if more > 0 {
+        text.push_str(&format!(
+            "\n(And {more} more: narrow the pattern to see them.)"
+        ));
+    }
+    if let Some(id) = stopped_at {
+        text.push_str(&format!(
+            "\n(Searched back to #{id} only: a search reads at most {} MB.)",
+            MAX_SCAN_BYTES >> 20
+        ));
+    }
+    if !hits.is_empty() {
+        text.push_str("\nhistory_read with from set to an id reads on from that entry.");
+    }
+    Ok(Outcome::ok(text))
+}
+
+/// The `history_read` tool: session `session`'s branch from entry `from` on, oldest first, at most
+/// `limit` entries, each cut at `ENTRY_SHOWN_CHARS` and all at `READ_SHOWN_CHARS`, then the id to
+/// read on from.
+pub async fn history_read(
+    db: &Db,
+    session: i64,
+    from: i64,
+    limit: usize,
+) -> rusqlite::Result<Outcome> {
+    // One more than asked, to know whether there is a next one.
+    let entries = db
+        .call(move |conn| chat_store::entries_from(conn, session, from, limit + 1))
+        .await?;
+    let Some(entries) = entries else {
+        return Ok(Outcome::error(format!(
+            "there is no entry #{from} in this conversation; history_search lists the ids"
+        )));
+    };
+    let mut shown = Vec::new();
+    let mut chars = 0;
+    let mut next = None;
+    for (i, entry) in entries.iter().enumerate() {
+        let text = format!(
+            "#{} {}, {}\n{}",
+            entry.id,
+            kind_of(entry),
+            minute(&entry.created_at),
+            cut(&searchable(entry), ENTRY_SHOWN_CHARS)
+        );
+        let len = text.chars().count();
+        if i == limit || (!shown.is_empty() && chars + len > READ_SHOWN_CHARS) {
+            next = Some(entry.id);
+            break;
+        }
+        chars += len;
+        shown.push(text);
+    }
+    let mut text = shown.join("\n\n");
+    match next {
+        Some(id) => text.push_str(&format!("\n\n(Read on with from {id}.)")),
+        None if shown.is_empty() => text.push_str("No messages from there on."),
+        None => text.push_str("\n\n(That is the newest entry.)"),
+    }
+    Ok(Outcome::ok(text))
+}
+
+/// An entry's text as the history tools search and show it: a reply's calls after its text, each
+/// as `[call] name arguments`.
+fn searchable(entry: &chat_store::HistoryEntry) -> String {
+    let mut text = entry.text.clone().unwrap_or_default();
+    for call in &entry.calls {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&format!("[call] {} {}", call.name, call.arguments));
+    }
+    text
+}
+
+fn kind_of(entry: &chat_store::HistoryEntry) -> String {
+    match (entry.kind.as_str(), &entry.tool) {
+        ("assistant", _) => "reply".to_owned(),
+        ("tool_result", Some(tool)) => format!("result of {tool}"),
+        (kind, _) => kind.to_owned(),
+    }
+}
+
+/// A stored time (`2026-11-16T10:02:03.123Z`) to the minute.
+fn minute(created_at: &str) -> String {
+    match created_at.get(..16) {
+        Some(minute) => format!("{minute}Z"),
+        None => created_at.to_owned(),
+    }
+}
+
+/// The line of `text` holding byte `at`, cut to `SNIPPET_CHARS` around it.
+fn snippet(text: &str, mut at: usize) -> String {
+    // A bytes pattern can match inside a character.
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    let line_start = text[..at].rfind('\n').map_or(0, |i| i + 1);
+    let line_end = text[at..].find('\n').map_or(text.len(), |i| at + i);
+    let from = text[line_start..at]
+        .char_indices()
+        .rev()
+        .nth(SNIPPET_BEFORE - 1)
+        .map_or(line_start, |(i, _)| line_start + i);
+    let to = text[at..line_end]
+        .char_indices()
+        .nth(SNIPPET_CHARS - SNIPPET_BEFORE)
+        .map_or(line_end, |(i, _)| at + i);
+    let before = if from > line_start { "…" } else { "" };
+    let after = if to < line_end { "…" } else { "" };
+    format!("{before}{}{after}", &text[from..to])
+}
+
+/// `text` cut at `max` characters, saying how many more there were.
+fn cut(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((end, _)) => format!(
+            "{}… [{} more characters]",
+            &text[..end],
+            text[end..].chars().count()
+        ),
+        None => text.to_owned(),
+    }
+}
+
+/// The `usage_openrouter_credits` tool: reads the balance and the key's status from OpenRouter with
+/// `team`'s keys (the chat's team), both at once. Each call has OpenRouter's own 20 s timeout.
 pub async fn get_budget(openrouter: &OpenRouter, team: Team) -> Outcome {
     let (balance, key) = tokio::join!(openrouter.balance(team), openrouter.key_status(team));
     budget_report(balance, key)
@@ -749,241 +1304,6 @@ fn budget(budget: &Budget) -> Value {
     })
 }
 
-/// Longest expression `calculate` takes, in characters.
-const MAX_EXPRESSION_CHARS: usize = 1_000;
-/// Deepest nesting of parentheses, signs and powers `calculate` takes: each level is a stack
-/// frame, and nothing a person writes comes close.
-const MAX_EXPRESSION_DEPTH: usize = 100;
-
-/// The `calculate` tool: the expression's value, or an error saying what's wrong with it and
-/// where. A recursive-descent parser: `^` binds tightest and to the right (2^3^2 is 2^9), then
-/// signs (-2^2 is -4), then `* / %`, then `+ -`.
-pub fn calculate(expression: &str) -> Outcome {
-    match evaluate(expression) {
-        Ok(value) => Outcome::ok(format_number(value)),
-        Err(why) => Outcome::error(why),
-    }
-}
-
-fn evaluate(expression: &str) -> Result<f64, String> {
-    let chars: Vec<char> = expression.chars().collect();
-    if chars.len() > MAX_EXPRESSION_CHARS {
-        return Err(format!(
-            "the expression is longer than {MAX_EXPRESSION_CHARS} characters"
-        ));
-    }
-    let mut calc = Calc {
-        chars,
-        at: 0,
-        depth: 0,
-    };
-    let value = calc.sum()?;
-    calc.skip_space();
-    if calc.peek().is_some() {
-        return Err(calc.expected("an operator"));
-    }
-    if !value.is_finite() {
-        return Err("the result is not a finite number".into());
-    }
-    Ok(value)
-}
-
-/// Plain digits for everyday magnitudes, scientific notation beyond them (Rust's plain form of
-/// 1e300 is 301 digits).
-fn format_number(value: f64) -> String {
-    if value == 0.0 {
-        // Also -0.
-        return "0".into();
-    }
-    if (1e-6..1e15).contains(&value.abs()) {
-        format!("{value}")
-    } else {
-        format!("{value:e}")
-    }
-}
-
-struct Calc {
-    chars: Vec<char>,
-    at: usize,
-    depth: usize,
-}
-
-impl Calc {
-    fn peek(&self) -> Option<char> {
-        self.chars.get(self.at).copied()
-    }
-
-    fn skip_space(&mut self) {
-        while self.peek().is_some_and(char::is_whitespace) {
-            self.at += 1;
-        }
-    }
-
-    /// Consumes `c` if it's next, after any space.
-    fn eat(&mut self, c: char) -> bool {
-        self.skip_space();
-        let next = self.peek() == Some(c);
-        if next {
-            self.at += 1;
-        }
-        next
-    }
-
-    fn expected(&self, what: &str) -> String {
-        match self.peek() {
-            Some(found) => format!(
-                "expected {what} at character {}, found {found:?}",
-                self.at + 1
-            ),
-            None => format!("expected {what} at the end of the expression"),
-        }
-    }
-
-    /// Every recursive path (parentheses, functions, signs, powers) passes through `signed`, which
-    /// wraps itself in this, so the depth is bounded.
-    fn nested(
-        &mut self,
-        parse: impl FnOnce(&mut Self) -> Result<f64, String>,
-    ) -> Result<f64, String> {
-        if self.depth == MAX_EXPRESSION_DEPTH {
-            return Err(format!(
-                "the expression nests deeper than {MAX_EXPRESSION_DEPTH} levels"
-            ));
-        }
-        self.depth += 1;
-        let value = parse(self);
-        self.depth -= 1;
-        value
-    }
-
-    fn sum(&mut self) -> Result<f64, String> {
-        let mut value = self.product()?;
-        loop {
-            if self.eat('+') {
-                value += self.product()?;
-            } else if self.eat('-') {
-                value -= self.product()?;
-            } else {
-                return Ok(value);
-            }
-        }
-    }
-
-    fn product(&mut self) -> Result<f64, String> {
-        let mut value = self.signed()?;
-        loop {
-            if self.eat('*') {
-                value *= self.signed()?;
-            } else if self.eat('/') {
-                value /= self.divisor()?;
-            } else if self.eat('%') {
-                value %= self.divisor()?;
-            } else {
-                return Ok(value);
-            }
-        }
-    }
-
-    fn divisor(&mut self) -> Result<f64, String> {
-        let divisor = self.signed()?;
-        if divisor == 0.0 {
-            return Err("division by zero".into());
-        }
-        Ok(divisor)
-    }
-
-    fn signed(&mut self) -> Result<f64, String> {
-        self.nested(|calc| {
-            if calc.eat('-') {
-                Ok(-calc.signed()?)
-            } else if calc.eat('+') {
-                calc.signed()
-            } else {
-                calc.power()
-            }
-        })
-    }
-
-    fn power(&mut self) -> Result<f64, String> {
-        let base = self.atom()?;
-        if self.eat('^') {
-            Ok(base.powf(self.signed()?))
-        } else {
-            Ok(base)
-        }
-    }
-
-    fn atom(&mut self) -> Result<f64, String> {
-        self.skip_space();
-        match self.peek() {
-            Some('(') => {
-                self.at += 1;
-                self.parenthesized()
-            }
-            Some(c) if c.is_ascii_digit() || c == '.' => self.number(),
-            Some(c) if c.is_ascii_alphabetic() => self.name(),
-            _ => Err(self.expected("a number")),
-        }
-    }
-
-    /// The rest of a parenthesized expression, after its `(`.
-    fn parenthesized(&mut self) -> Result<f64, String> {
-        let value = self.sum()?;
-        if !self.eat(')') {
-            return Err(self.expected("')'"));
-        }
-        Ok(value)
-    }
-
-    fn number(&mut self) -> Result<f64, String> {
-        let start = self.at;
-        while self.peek().is_some_and(|c| c.is_ascii_digit() || c == '.') {
-            self.at += 1;
-        }
-        // An exponent only when digits follow, so `2e` stays a number then the name `e`.
-        if matches!(self.peek(), Some('e' | 'E')) {
-            let after_sign = match self.chars.get(self.at + 1) {
-                Some('+' | '-') => self.at + 2,
-                _ => self.at + 1,
-            };
-            if self.chars.get(after_sign).is_some_and(char::is_ascii_digit) {
-                self.at = after_sign;
-                while self.peek().is_some_and(|c| c.is_ascii_digit()) {
-                    self.at += 1;
-                }
-            }
-        }
-        let text: String = self.chars[start..self.at].iter().collect();
-        text.parse()
-            .map_err(|_| format!("{text:?} at character {} isn't a number", start + 1))
-    }
-
-    fn name(&mut self) -> Result<f64, String> {
-        let start = self.at;
-        while self.peek().is_some_and(|c| c.is_ascii_alphanumeric()) {
-            self.at += 1;
-        }
-        let name: String = self.chars[start..self.at].iter().collect();
-        let function: fn(f64) -> f64 = match name.as_str() {
-            "pi" => return Ok(std::f64::consts::PI),
-            "e" => return Ok(std::f64::consts::E),
-            "sqrt" => f64::sqrt,
-            "abs" => f64::abs,
-            _ => {
-                return Err(format!(
-                    "unknown name {:?} at character {}; the names are sqrt, abs, pi and e",
-                    shown(&name),
-                    start + 1
-                ));
-            }
-        };
-        if !self.eat('(') {
-            return Err(self.expected(&format!("'(' after {name}")));
-        }
-        Ok(function(self.parenthesized()?))
-    }
-}
-
 fn to_json(value: &impl serde::Serialize) -> String {
     serde_json::to_string(value).expect("tool results serialize to JSON")
 }
@@ -997,15 +1317,9 @@ mod tests {
     #[test]
     fn parses_valid_calls() {
         let budget = Ok(Tool::GetBudget);
-        assert_eq!(Tool::parse("get_budget", "{}"), budget);
-        assert_eq!(Tool::parse("get_budget", ""), budget);
-        assert_eq!(Tool::parse("get_budget", " \n"), budget);
-        assert_eq!(
-            Tool::parse("calculate", r#"{"expression": "1 + 1"}"#),
-            Ok(Tool::Calculate {
-                expression: "1 + 1".into()
-            })
-        );
+        assert_eq!(Tool::parse("usage_openrouter_credits", "{}"), budget);
+        assert_eq!(Tool::parse("usage_openrouter_credits", ""), budget);
+        assert_eq!(Tool::parse("usage_openrouter_credits", " \n"), budget);
     }
 
     fn dollars(usd: f64) -> UsdNanos {
@@ -1103,32 +1417,44 @@ mod tests {
     #[test]
     fn bad_calls_become_messages_for_the_model() {
         let cases = [
-            ("calculate", "{", "invalid arguments for calculate"),
-            ("calculate", "{}", "missing field"),
-            ("calculate", r#"{"expression":1}"#, "invalid type"),
             (
-                "calculate",
-                r#"{"expression":"1","extra":1}"#,
+                "history_search",
+                "{",
+                "invalid arguments for history_search",
+            ),
+            ("history_search", "{}", "missing field"),
+            ("history_search", r#"{"pattern":1}"#, "invalid type"),
+            (
+                "history_search",
+                r#"{"pattern":"x","extra":1}"#,
                 "unknown field",
             ),
             ("delete_everything", "{}", "unknown tool"),
-            // The Projects toolset is gone (migration 28).
+            // The Projects toolset is gone (migration 28), and so is the Calculator (35).
             ("list_projects", "{}", "unknown tool"),
+            ("calculate", r#"{"expression":"1"}"#, "unknown tool"),
         ];
         for (name, arguments, expected) in cases {
             let err = Tool::parse(name, arguments).unwrap_err();
             assert!(err.contains(expected), "{name} {arguments}: {err}");
         }
         let err = Tool::parse("delete_everything", "{}").unwrap_err();
-        assert!(err.contains("get_budget, calculate, list_dir"), "{err}");
-        let err = Tool::parse("get_budget", r#"{"x":1}"#).unwrap_err();
+        assert!(
+            err.contains("usage_openrouter_credits, history_search, history_read, wiki_list"),
+            "{err}"
+        );
+        let err = Tool::parse("usage_openrouter_credits", r#"{"x":1}"#).unwrap_err();
         assert!(err.contains("unknown field"), "{err}");
     }
 
     #[test]
     fn a_huge_unknown_tool_name_is_not_echoed_whole() {
         let err = Tool::parse(&"n".repeat(10_000), "{}").unwrap_err();
-        assert!(err.len() < 300, "{}", err.len());
+        let shown = "n".repeat(MAX_ECHOED_NAME_CHARS);
+        assert!(
+            err.starts_with(&format!("unknown tool \"{shown}\";")),
+            "{err}"
+        );
     }
 
     #[test]
@@ -1138,23 +1464,30 @@ mod tests {
         assert_eq!(
             names,
             [
-                "get_budget",
-                "calculate",
-                "list_dir",
-                "read_file",
-                "search",
-                "write_file",
-                "edit_file",
-                "shell",
-                "delegate",
-                "overview"
+                "usage_openrouter_credits",
+                "history_search",
+                "history_read",
+                "wiki_list",
+                "wiki_read",
+                "wiki_search",
+                "wiki_write",
+                "wiki_edit",
+                "files_list",
+                "files_read",
+                "files_search",
+                "files_write",
+                "files_edit",
+                "shell_run",
+                "agents_delegate",
+                "agents_overview"
             ]
         );
         let writes: Vec<bool> = infos.iter().map(|i| i.writes).collect();
         assert_eq!(
             writes,
             [
-                false, false, false, false, false, true, true, true, true, false
+                false, false, false, false, false, false, true, true, false, false, false, true,
+                true, true, true, false
             ]
         );
         assert!(specs().iter().all(|s| !s.description.is_empty()));
@@ -1186,10 +1519,28 @@ mod tests {
                 .map(|s| s.name)
                 .collect()
         };
-        assert_eq!(offered(&[]), ["get_budget", "calculate"]);
-        assert_eq!(offered(&["usage"]), ["calculate"]);
-        assert_eq!(offered(&["calculator"]), ["get_budget"]);
-        assert!(offered(&["usage", "calculator"]).is_empty());
+        let wiki = [
+            "wiki_list",
+            "wiki_read",
+            "wiki_search",
+            "wiki_write",
+            "wiki_edit",
+        ];
+        assert_eq!(
+            offered(&[]),
+            [
+                &["usage_openrouter_credits", "history_search", "history_read"][..],
+                &wiki
+            ]
+            .concat()
+        );
+        assert_eq!(
+            offered(&["usage", "wiki"]),
+            ["history_search", "history_read"]
+        );
+        assert_eq!(offered(&["history", "wiki"]), ["usage_openrouter_credits"]);
+        assert_eq!(offered(&["usage", "history"]), wiki);
+        assert!(offered(&["usage", "history", "wiki"]).is_empty());
     }
 
     #[test]
@@ -1200,40 +1551,57 @@ mod tests {
                 .map(|s| s.name)
                 .collect()
         };
+        // The tools every chat has, which these tests leave out to show the agents' alone.
+        let others = ["usage", "history", "wiki"];
         assert_eq!(
-            offered(&[], true),
-            ["get_budget", "calculate", "delegate", "overview"]
+            offered(&others, true),
+            ["agents_delegate", "agents_overview"]
         );
-        assert_eq!(offered(&[], false), ["get_budget", "calculate"]);
-        assert_eq!(offered(&["agents"], true), ["get_budget", "calculate"]);
+        assert!(offered(&others, false).is_empty());
+        assert!(offered(&[&others[..], &["agents"]].concat(), true).is_empty());
         assert!(hirers_only("agents") && !hirers_only("files"));
     }
 
     #[test]
     fn a_delegate_call_hires_with_defaults_or_briefs_an_agent_and_bad_ones_say_why() {
         assert_eq!(
-            Tool::parse("delegate", r#"{"brief":"Fix it.","budget_usd":0.5}"#),
+            Tool::parse("agents_delegate", r#"{"brief":"Fix it.","budget_usd":0.5}"#),
             Ok(Tool::Delegate(Delegation {
                 brief: "Fix it.".into(),
                 to: Hire::New(NewAgent {
-                    role: Role::Worker,
+                    role: None,
+                    agent_type: None,
                     title: None,
                     machine: None,
                     folders: None,
                     model: None,
+                    tier: None,
                     budget: UsdNanos::from_usd(0.5).unwrap(),
                 }),
             }))
         );
+        let Ok(Tool::Delegate(Delegation {
+            to: Hire::New(fast),
+            ..
+        })) = Tool::parse(
+            "agents_delegate",
+            r#"{"brief":"Quick one.","tier":"fast","type":"committer","budget_usd":0.1}"#,
+        )
+        else {
+            panic!("a hire on a tier")
+        };
+        assert_eq!((fast.tier, fast.model), (Some(Tier::Fast), None));
+        assert_eq!(fast.agent_type.as_deref(), Some("committer"));
         let manager = r#"{"brief":"Own it.","role":"manager","title":"Docs","machine":"TOWER",
                          "folders":["C:\\w"],"budget_usd":2,
                          "model":{"provider":"machine","model":"qwen","on":"TOWER"}}"#;
         assert_eq!(
-            Tool::parse("delegate", manager),
+            Tool::parse("agents_delegate", manager),
             Ok(Tool::Delegate(Delegation {
                 brief: "Own it.".into(),
                 to: Hire::New(NewAgent {
-                    role: Role::Manager,
+                    role: Some(Role::Manager),
+                    agent_type: None,
                     title: Some("Docs".into()),
                     machine: Some("TOWER".into()),
                     folders: Some(vec!["C:\\w".into()]),
@@ -1242,12 +1610,13 @@ mod tests {
                         model: "qwen".into(),
                         on: Some("TOWER".into()),
                     }),
+                    tier: None,
                     budget: UsdNanos::from_usd(2.0).unwrap(),
                 }),
             }))
         );
         assert_eq!(
-            Tool::parse("delegate", r#"{"brief":"More.","agent":7}"#),
+            Tool::parse("agents_delegate", r#"{"brief":"More.","agent":7}"#),
             Ok(Tool::Delegate(Delegation {
                 brief: "More.".into(),
                 to: Hire::Agent {
@@ -1281,14 +1650,30 @@ mod tests {
                 "with agent, give only brief and budget_usd",
             ),
             (
+                r#"{"brief":"x","agent":7,"tier":"fast"}"#,
+                "with agent, give only brief and budget_usd",
+            ),
+            (
+                r#"{"brief":"x","agent":7,"type":"reviewer"}"#,
+                "with agent, give only brief and budget_usd",
+            ),
+            (
+                r#"{"brief":"x","budget_usd":1,"tier":"strong","model":{"provider":"openai","model":"gpt-6.1"}}"#,
+                "give model or tier, not both",
+            ),
+            (
+                r#"{"brief":"x","budget_usd":1,"tier":"huge"}"#,
+                "unknown variant `huge`",
+            ),
+            (
                 r#"{"brief":"x","budget_usd":1,"boss":true}"#,
                 "unknown field",
             ),
         ] {
-            let err = Tool::parse("delegate", arguments).unwrap_err();
+            let err = Tool::parse("agents_delegate", arguments).unwrap_err();
             assert!(err.contains(expected), "{arguments}: {err}");
         }
-        assert_eq!(Tool::parse("overview", ""), Ok(Tool::Overview));
+        assert_eq!(Tool::parse("agents_overview", ""), Ok(Tool::Overview));
     }
 
     #[test]
@@ -1299,21 +1684,24 @@ mod tests {
                 .map(|s| s.name)
                 .collect()
         };
-        let all = ["usage", "calculator"];
+        let all = ["usage", "history", "wiki"];
         assert!(offered(&all, false).is_empty());
         assert_eq!(
             offered(&all, true),
             [
-                "list_dir",
-                "read_file",
-                "search",
-                "write_file",
-                "edit_file",
-                "shell"
+                "files_list",
+                "files_read",
+                "files_search",
+                "files_write",
+                "files_edit",
+                "shell_run"
             ]
         );
-        assert_eq!(offered(&["usage", "calculator", "files"], true), ["shell"]);
-        assert!(offered(&["usage", "calculator", "files", "shell"], true).is_empty());
+        assert_eq!(
+            offered(&["usage", "history", "wiki", "files"], true),
+            ["shell_run"]
+        );
+        assert!(offered(&["usage", "history", "wiki", "files", "shell"], true).is_empty());
         assert!(needs_folder("files") && !needs_folder("usage"));
     }
 
@@ -1337,58 +1725,147 @@ mod tests {
             .collect();
         let offered: Vec<String> = specs().into_iter().map(|spec| spec.name).collect();
         assert_eq!(listed, offered);
-        assert_eq!(toolset_of("get_budget"), Some("usage"));
+        assert_eq!(toolset_of("usage_openrouter_credits"), Some("usage"));
         assert_eq!(toolset_of("frobnicate"), None);
+    }
+
+    #[test]
+    fn every_tool_is_named_for_its_toolset_and_an_old_name_is_the_tool_named_now() {
+        // A toolset id is lowercase letters only, so a name's first `_` ends it; `mcp` is left
+        // for tools from MCP servers, named `mcp__<server>__<tool>`.
+        for set in TOOLSETS {
+            assert!(set.id.chars().all(|c| c.is_ascii_lowercase()), "{}", set.id);
+            assert_ne!(set.id, "mcp");
+            for tool in set.tools {
+                let verb = tool
+                    .strip_prefix(set.id)
+                    .and_then(|rest| rest.strip_prefix('_'));
+                assert!(
+                    verb.is_some_and(|verb| !verb.is_empty() && !verb.starts_with('_')),
+                    "{tool}"
+                );
+            }
+        }
+        for (old, new) in RENAMED {
+            assert_eq!(canonical(old), new);
+            assert!(toolset_of(new).is_some(), "{new}");
+            assert!(toolset_of(old).is_none(), "{old} names a tool now");
+        }
+        assert_eq!(canonical("files_read"), "files_read");
+        assert_eq!(canonical("frobnicate"), "frobnicate");
+        // `Op::Run` carries the machine's own name.
+        assert_eq!(machine_name("files_read"), Some("read_file"));
+        assert_eq!(machine_name("shell_run"), Some("shell"));
+        assert_eq!(machine_name("history_read"), None);
     }
 
     #[test]
     fn hidden_toolsets_are_validated_deduplicated_and_sorted() {
         assert_eq!(
-            parse_hidden(&names(&["usage", "calculator", "usage"])).unwrap(),
-            names(&["calculator", "usage"])
+            parse_hidden(&names(&["usage", "history", "usage"])).unwrap(),
+            names(&["history", "usage"])
         );
         assert_eq!(parse_hidden(&[]).unwrap(), Vec::<String>::new());
-        let err = parse_hidden(&names(&["calculator", "frobnicate"])).unwrap_err();
+        let err = parse_hidden(&names(&["history", "frobnicate"])).unwrap_err();
         assert!(err.contains("frobnicate") && err.contains("usage"), "{err}");
         // A tool's name is not a toolset's.
-        assert!(parse_hidden(&names(&["get_budget"])).is_err());
+        assert!(parse_hidden(&names(&["usage_openrouter_credits"])).is_err());
         assert!(parse_hidden(&["n".repeat(10_000)]).unwrap_err().len() < 300);
     }
 
     #[test]
     fn policy_names_are_checked_and_unset_tools_are_allowed() {
-        let ask = BTreeMap::from([("write_file".to_owned(), Policy::Ask)]);
+        let ask = BTreeMap::from([("files_write".to_owned(), Policy::Ask)]);
         assert_eq!(check_policies(&ask), Ok(()));
         let bad = BTreeMap::from([("frobnicate".to_owned(), Policy::Deny)]);
         let err = check_policies(&bad).unwrap_err();
         assert!(
-            err.contains("frobnicate") && err.contains("get_budget"),
+            err.contains("frobnicate") && err.contains("usage_openrouter_credits"),
             "{err}"
         );
 
         let settings = ToolSettings {
             hidden_toolsets: vec![],
-            tool_policies: BTreeMap::from([("get_budget".to_owned(), Policy::Deny)]),
+            tool_policies: BTreeMap::from([("usage_openrouter_credits".to_owned(), Policy::Deny)]),
         };
-        assert_eq!(settings.policy("get_budget"), Policy::Deny);
-        assert_eq!(settings.policy("calculate"), Policy::Allow);
+        assert_eq!(settings.policy("usage_openrouter_credits"), Policy::Deny);
+        assert_eq!(settings.policy("history_search"), Policy::Allow);
         // The shell is allowed like every other tool: the sentinel reviews its calls.
-        assert_eq!(settings.policy("shell"), Policy::Allow);
+        assert_eq!(settings.policy("shell_run"), Policy::Allow);
         assert_eq!(
             settings.all_policies(),
             BTreeMap::from([
-                ("get_budget".to_owned(), Policy::Deny),
-                ("calculate".to_owned(), Policy::Allow),
-                ("list_dir".to_owned(), Policy::Allow),
-                ("read_file".to_owned(), Policy::Allow),
-                ("search".to_owned(), Policy::Allow),
-                ("write_file".to_owned(), Policy::Allow),
-                ("edit_file".to_owned(), Policy::Allow),
-                ("shell".to_owned(), Policy::Allow),
-                ("delegate".to_owned(), Policy::Allow),
-                ("overview".to_owned(), Policy::Allow),
+                ("usage_openrouter_credits".to_owned(), Policy::Deny),
+                ("history_search".to_owned(), Policy::Allow),
+                ("history_read".to_owned(), Policy::Allow),
+                ("wiki_list".to_owned(), Policy::Allow),
+                ("wiki_read".to_owned(), Policy::Allow),
+                ("wiki_search".to_owned(), Policy::Allow),
+                ("wiki_write".to_owned(), Policy::Allow),
+                ("wiki_edit".to_owned(), Policy::Allow),
+                ("files_list".to_owned(), Policy::Allow),
+                ("files_read".to_owned(), Policy::Allow),
+                ("files_search".to_owned(), Policy::Allow),
+                ("files_write".to_owned(), Policy::Allow),
+                ("files_edit".to_owned(), Policy::Allow),
+                ("shell_run".to_owned(), Policy::Allow),
+                ("agents_delegate".to_owned(), Policy::Allow),
+                ("agents_overview".to_owned(), Policy::Allow),
             ])
         );
+    }
+
+    #[test]
+    fn a_history_call_is_checked_when_parsed() {
+        let Ok(Tool::HistorySearch { pattern, limit }) =
+            Tool::parse("history_search", r#"{"pattern":"(?i)plum"}"#)
+        else {
+            panic!("a history_search")
+        };
+        assert_eq!((pattern.regex().as_str(), limit), ("(?i)plum", 20));
+        assert_eq!(
+            Tool::parse("history_read", r#"{"from":12,"limit":100}"#),
+            Ok(Tool::HistoryRead {
+                from: 12,
+                limit: 100
+            })
+        );
+        // Big enough to pass the length check, too big to compile within the size limit.
+        let huge = json!({ "pattern": "(?:a{999}){999}" }).to_string();
+        for (name, arguments, expected) in [
+            (
+                "history_search",
+                r#"{"pattern":""}"#,
+                "the pattern is empty",
+            ),
+            ("history_search", r#"{"pattern":"("}"#, "invalid pattern"),
+            ("history_search", &huge, "invalid pattern"),
+            ("history_search", r#"{"pattern":"x","limit":51}"#, "1 to 50"),
+            ("history_search", r#"{"pattern":"x","limit":0}"#, "1 to 50"),
+            ("history_read", r#"{"from":1,"limit":101}"#, "1 to 100"),
+            ("history_read", "{}", "missing field `from`"),
+        ] {
+            let err = Tool::parse(name, arguments).unwrap_err();
+            assert!(err.contains(expected), "{arguments}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_snippet_is_the_matching_line_cut_around_the_match() {
+        let long = format!("{}PLUM{}", "a".repeat(200), "b".repeat(300));
+        let text = format!("first line\n{long}\nlast line");
+        let at = text.find("PLUM").unwrap();
+        let shown = snippet(&text, at);
+        assert_eq!(
+            shown,
+            format!("…{}PLUM{}…", "a".repeat(80), "b".repeat(156))
+        );
+        assert_eq!(snippet("short PLUM line", 6), "short PLUM line");
+        // A match inside a character starts at the character.
+        let text = "é PLUM";
+        assert_eq!(snippet(text, 1), "é PLUM");
+        assert_eq!(cut("abcdef", 4), "abcd… [2 more characters]");
+        assert_eq!(cut("abc", 4), "abc");
     }
 
     #[test]
@@ -1396,119 +1873,19 @@ mod tests {
         // The model is told these names; `parse` must know each of them.
         for spec in specs() {
             let args = match spec.name.as_str() {
-                "calculate" => r#"{"expression":"1"}"#,
-                "list_dir" | "read_file" => r#"{"path":"."}"#,
-                "search" => r#"{"pattern":"x"}"#,
-                "write_file" => r#"{"path":"a","content":""}"#,
-                "edit_file" => r#"{"path":"a","old_text":"x","new_text":"y"}"#,
-                "shell" => r#"{"command":"git status"}"#,
-                "delegate" => r#"{"brief":"x","budget_usd":1}"#,
+                "files_list" | "files_read" => r#"{"path":"."}"#,
+                "files_search" | "history_search" | "wiki_search" => r#"{"pattern":"x"}"#,
+                "wiki_read" => r#"{"path":"index"}"#,
+                "wiki_write" => r#"{"path":"index","content":""}"#,
+                "wiki_edit" => r#"{"path":"index","old_text":"x","new_text":"y"}"#,
+                "history_read" => r#"{"from":1}"#,
+                "files_write" => r#"{"path":"a","content":""}"#,
+                "files_edit" => r#"{"path":"a","old_text":"x","new_text":"y"}"#,
+                "shell_run" => r#"{"command":"git status"}"#,
+                "agents_delegate" => r#"{"brief":"x","budget_usd":1}"#,
                 _ => "{}",
             };
             assert!(Tool::parse(&spec.name, args).is_ok(), "{}", spec.name);
-        }
-    }
-
-    fn calc(expression: &str) -> Result<String, String> {
-        let outcome = calculate(expression);
-        if outcome.is_error {
-            Err(outcome.output)
-        } else {
-            Ok(outcome.output)
-        }
-    }
-
-    #[test]
-    fn the_calculator_follows_the_usual_precedence() {
-        let cases = [
-            ("2 + 3 * 4", "14"),
-            ("(2 + 3) * 4", "20"),
-            ("10 - 4 - 3", "3"),
-            ("2 * 3 / 4", "1.5"),
-            ("17 % 5", "2"),
-            ("-7 % 3", "-1"),
-            ("2 ^ 3 ^ 2", "512"),
-            ("-2 ^ 2", "-4"),
-            ("(-2) ^ 2", "4"),
-            ("2 ^ -1", "0.5"),
-            ("2 * -3", "-6"),
-            ("--3", "3"),
-            ("+4", "4"),
-            ("sqrt(16) ^ 2", "16"),
-            ("abs(3 - 10)", "7"),
-            ("0.1 + 0.2", "0.30000000000000004"),
-            (".5 + 1.", "1.5"),
-            ("1.5e3 + 2E-1", "1500.2"),
-            ("2 * e", "5.43656365691809"),
-            ("pi", "3.141592653589793"),
-            ("1e300 * 10", "1e301"),
-            ("1 / 3e7", "3.3333333333333334e-8"),
-            ("-0 * 5", "0"),
-            ("  ( 1 )  ", "1"),
-        ];
-        for (expression, expected) in cases {
-            assert_eq!(calc(expression).as_deref(), Ok(expected), "{expression}");
-        }
-        assert_eq!(
-            Tool::parse("calculate", r#"{"expression":"1+1"}"#),
-            Ok(Tool::Calculate {
-                expression: "1+1".into()
-            })
-        );
-    }
-
-    #[test]
-    fn a_bad_expression_says_what_and_where() {
-        let cases = [
-            ("", "expected a number at the end of the expression"),
-            ("1 +", "expected a number at the end of the expression"),
-            ("2 3", "expected an operator at character 3, found '3'"),
-            ("(1 + 2", "expected ')' at the end of the expression"),
-            ("1 + 2)", "expected an operator at character 6, found ')'"),
-            ("1.2.3", "\"1.2.3\" at character 1 isn't a number"),
-            ("2e", "expected an operator at character 2, found 'e'"),
-            ("log(2)", "unknown name \"log\" at character 1"),
-            (
-                "sqrt 4",
-                "expected '(' after sqrt at character 6, found '4'",
-            ),
-            ("1 / 0", "division by zero"),
-            ("5 % (2 - 2)", "division by zero"),
-            ("sqrt(-1)", "the result is not a finite number"),
-            ("1e308 * 10", "the result is not a finite number"),
-            ("1 # 2", "expected an operator at character 3, found '#'"),
-        ];
-        for (expression, expected) in cases {
-            let err = calc(expression).unwrap_err();
-            assert!(err.contains(expected), "{expression}: {err}");
-        }
-        assert!(
-            Tool::parse("calculate", "{}")
-                .unwrap_err()
-                .contains("missing field")
-        );
-        assert!(
-            Tool::parse("calculate", r#"{"expression":"1","x":1}"#)
-                .unwrap_err()
-                .contains("unknown field")
-        );
-    }
-
-    #[test]
-    fn the_calculator_refuses_huge_or_deeply_nested_input_without_overflowing() {
-        let long = format!("1{}", "+1".repeat(MAX_EXPRESSION_CHARS / 2));
-        assert!(calc(&long).unwrap_err().contains("longer than 1000"));
-        let fits = format!("{}1{}", "(".repeat(99), ")".repeat(99));
-        assert_eq!(calc(&fits).as_deref(), Ok("1"));
-        for deep in [
-            format!("{}1{}", "(".repeat(400), ")".repeat(400)),
-            format!("{}1", "-".repeat(999)),
-            format!("2{}", "^2".repeat(499)),
-        ] {
-            assert!(
-                calc(&deep).unwrap_err().contains("deeper than 100"),
-                "{deep}"
-            );
         }
     }
 }

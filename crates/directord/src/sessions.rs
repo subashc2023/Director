@@ -13,6 +13,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use crate::agent_types::HiredAs;
 use crate::auth::UserId;
 use crate::budget::{self, AgentBudget};
 use crate::chat_completions::{CallOptions, Effort};
@@ -442,6 +443,8 @@ pub struct Settings {
     pub user: Option<UserId>,
     /// The agent that hired it, for a manager or a worker.
     pub parent: Option<i64>,
+    /// A hired agent's type as it was at the hire; `None` for one hired before types.
+    pub agent_type: Option<HiredAs>,
 }
 
 const COLUMNS: &str = "id, title, role, budget_nanos, parent_id, paused, model, hidden_toolsets, \
@@ -662,20 +665,23 @@ pub fn make_foreman(
 }
 
 /// Makes session `id`, just created in the account and team of agent `parent`, an agent of
-/// `role` that `parent` hired, with `budget` (more than 0, as `check_budget` asks).
+/// `role` and type `kind` that `parent` hired, with `budget` (more than 0, as `check_budget`
+/// asks).
 pub fn make_hired(
     conn: &Connection,
     id: i64,
-    role: Role,
+    (role, kind): (Role, &HiredAs),
     budget: UsdNanos,
     parent: i64,
 ) -> rusqlite::Result<Session> {
+    let kind = serde_json::to_string(kind)
+        .map_err(|err| rusqlite::Error::ToSqlConversionFailure(err.into()))?;
     conn.query_row(
         &format!(
-            "UPDATE chat_sessions SET role = ?2, budget_nanos = ?3, parent_id = ?4
+            "UPDATE chat_sessions SET role = ?2, budget_nanos = ?3, parent_id = ?4, agent_type = ?5
              WHERE id = ?1 RETURNING {COLUMNS}"
         ),
-        params![id, role.as_str(), budget.nanos(), parent],
+        params![id, role.as_str(), budget.nanos(), parent, kind],
         session_from_row,
     )
 }
@@ -954,7 +960,7 @@ pub fn settings(conn: &Connection, id: i64) -> rusqlite::Result<Settings> {
         "SELECT s.model, s.hidden_toolsets, s.tool_policies, s.provider, s.effort,
                 s.max_output_tokens, s.folders, s.machine_id, m.name AS machine_name,
                 m.os AS machine_os, s.model_machine_id, s.user_id, s.team_id, s.role,
-                s.budget_nanos, s.parent_id
+                s.budget_nanos, s.parent_id, s.agent_type
          FROM chat_sessions s LEFT JOIN machines m ON m.id = s.machine_id
          WHERE s.id = ?1",
         [id],
@@ -987,6 +993,10 @@ pub fn settings(conn: &Connection, id: i64) -> rusqlite::Result<Settings> {
                 budget: money_from_row(row, "budget_nanos")?,
                 user: None,
                 parent: row.get("parent_id")?,
+                agent_type: row
+                    .get::<_, Option<String>>("agent_type")?
+                    .map(|json| parse_json("agent_type", &json))
+                    .transpose()?,
             };
             Ok((
                 settings,
@@ -1231,8 +1241,8 @@ pub mod tests {
             let tools = ToolSettings {
                 hidden_toolsets: vec![],
                 tool_policies: policies(&[
-                    ("write_file", Policy::Ask),
-                    ("get_budget", Policy::Allow),
+                    ("files_write", Policy::Ask),
+                    ("usage_openrouter_credits", Policy::Allow),
                 ]),
             };
             let session = create(
@@ -1248,20 +1258,26 @@ pub mod tests {
                 conn.query_row("SELECT tool_policies FROM chat_sessions", [], |r| r.get(0))
             };
             // An allow entry isn't stored, but every tool shows up in the session.
-            assert_eq!(stored(conn)?, r#"{"write_file":"ask"}"#);
+            assert_eq!(stored(conn)?, r#"{"files_write":"ask"}"#);
             assert_eq!(
                 session.tool_policies,
                 policies(&[
-                    ("get_budget", Policy::Allow),
-                    ("calculate", Policy::Allow),
-                    ("list_dir", Policy::Allow),
-                    ("read_file", Policy::Allow),
-                    ("search", Policy::Allow),
-                    ("write_file", Policy::Ask),
-                    ("edit_file", Policy::Allow),
-                    ("shell", Policy::Allow),
-                    ("delegate", Policy::Allow),
-                    ("overview", Policy::Allow),
+                    ("usage_openrouter_credits", Policy::Allow),
+                    ("history_search", Policy::Allow),
+                    ("history_read", Policy::Allow),
+                    ("wiki_list", Policy::Allow),
+                    ("wiki_read", Policy::Allow),
+                    ("wiki_search", Policy::Allow),
+                    ("wiki_write", Policy::Allow),
+                    ("wiki_edit", Policy::Allow),
+                    ("files_list", Policy::Allow),
+                    ("files_read", Policy::Allow),
+                    ("files_search", Policy::Allow),
+                    ("files_write", Policy::Ask),
+                    ("files_edit", Policy::Allow),
+                    ("shell_run", Policy::Allow),
+                    ("agents_delegate", Policy::Allow),
+                    ("agents_overview", Policy::Allow),
                 ])
             );
 
@@ -1277,27 +1293,30 @@ pub mod tests {
                 ann,
                 session.id,
                 &merge(&policies(&[
-                    ("get_budget", Policy::Deny),
-                    ("write_file", Policy::Allow),
+                    ("usage_openrouter_credits", Policy::Deny),
+                    ("files_write", Policy::Allow),
                 ])),
             )?
             .unwrap();
-            assert_eq!(stored(conn)?, r#"{"get_budget":"deny"}"#);
-            assert_eq!(merged.tool_policies["get_budget"], Policy::Deny);
-            assert_eq!(merged.tool_policies["write_file"], Policy::Allow);
+            assert_eq!(stored(conn)?, r#"{"usage_openrouter_credits":"deny"}"#);
+            assert_eq!(
+                merged.tool_policies["usage_openrouter_credits"],
+                Policy::Deny
+            );
+            assert_eq!(merged.tool_policies["files_write"], Policy::Allow);
             let also = update(
                 conn,
                 ann,
                 session.id,
-                &merge(&policies(&[("calculate", Policy::Ask)])),
+                &merge(&policies(&[("history_read", Policy::Ask)])),
             )?
             .unwrap();
             assert_eq!(
-                also.tool_policies["get_budget"],
+                also.tool_policies["usage_openrouter_credits"],
                 Policy::Deny,
                 "still denied"
             );
-            assert_eq!(also.tool_policies["calculate"], Policy::Ask);
+            assert_eq!(also.tool_policies["history_read"], Policy::Ask);
             // An empty merge and a missing one change nothing.
             update(conn, ann, session.id, &merge(&BTreeMap::new()))?;
             let model = Changes {
