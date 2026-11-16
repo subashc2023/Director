@@ -212,18 +212,18 @@ Follows phase D (`plans/foreman.md`), which is built, pushed and deployed to TOW
        - A record only, like the box's other names, because the front Caddy doesn't listen on
          IPv6.
     2. **Tailscale:** already on (`app`). Nothing to do.
-    3. **Install:** I copy the release and its sum to `/root/` over Tailscale. As root, you run:
+    3. **Install, not yet public:** I copy the release
+       (`director-0.1.0-893dcdbb66`, which has the bridge) and its sum to `/root/` over
+       Tailscale. As root, you run:
        - `bash director-…/deploy/install.sh director.subash.us --behind-proxy 172.19.0.1:7777`;
        - `ufw allow in on br-ec99b08e6df6 to 172.19.0.1 port 7777 proto tcp`, the one rule that
          lets the front's container reach the bridge;
-       - `bash director-…/deploy/upgrade.sh director-…-linux-x86_64.tar.gz`, which starts it;
-       - `/etc/director/director.caddy` into `conf.d/director.caddy`, owned by `deploy` like the
-         others; then `caddy validate` in the front's container, and `caddy reload` only if
-         validation passes, as that folder's README says.
+       - `bash director-…/deploy/upgrade.sh director-…-linux-x86_64.tar.gz`, which starts it.
 
-       We read `journalctl -u directord` and `systemctl status`, and check
-       `https://director.subash.us/api/health`.
-    4. **Moving TOWER's data** (question 2):
+       We read `journalctl -u directord` and `systemctl status`. The front Caddy doesn't know the
+       name yet, so nothing is public.
+    4. **Moving TOWER's data** (question 2), before going public: a fresh server makes whoever
+       signs up first its owner, so it must not face the internet empty.
        - stop TOWER's 7777;
        - copy `data/director.db` with its `-wal`, and `secret.key`, to the box;
        - put `secret.key` in place;
@@ -231,23 +231,27 @@ Follows phase D (`plans/foreman.md`), which is built, pushed and deployed to TOW
        - check the counts of accounts, chats and ledger rows against TOWER's.
 
        TOWER's `data/` stays as it is, as the fallback.
-    5. **TOWER joins as a machine:** a join code from the new server's Settings → Machines, then
+    5. **Going public,** once the DNS record resolves: `/etc/director/director.caddy` into
+       `conf.d/director.caddy`, owned by `deploy` like the others. Then `caddy validate` in the
+       front's container, and `caddy reload` only if validation passes, as that folder's README
+       says. We check `https://director.subash.us/api/health` and sign in there.
+    6. **TOWER joins as a machine:** a join code from the new server's Settings → Machines, then
        `director-machine join` on TOWER.
-    6. **Backups:**
+    7. **Backups:**
        - the timer's first snapshots (`ls /var/backups/director`);
        - an account for TOWER's nightly pull in `director-backup`, since TOWER logs in as root
          today;
        - `pull-backup.ps1` scheduled on TOWER, and its first copy;
        - `secret.key` copied off once, stored apart.
-    7. **A timed restore drill** (`restore.sh` with an hour-old snapshot).
-    8. **The ceiling on the box,** at a quiet hour:
+    8. **A timed restore drill** (`restore.sh` with an hour-old snapshot).
+    9. **The ceiling on the box,** at a quiet hour:
        - a QA daemon on 127.0.0.1:7787 with the fake model, reached from TOWER through an SSH
          tunnel.
        - It shares the 8 vCPU with production, so it stops at the first level that pushes the
          box's load past 4, before 256 if need be.
        - The read sample then includes the network trip, so the `load` line's database wait is the
          number that counts.
-    9. **The first invite.**
+    10. **The first invite.**
   - **Risks this adds** to the ones below:
     - **Reloads touch every site.** Reloading the front Caddy re-reads the config for every site
       on the box. It drops their streaming connections (WebSockets and event streams, pandecta's
@@ -265,7 +269,7 @@ Follows phase D (`plans/foreman.md`), which is built, pushed and deployed to TOW
       through the public name shows it.
     - **Problems on the box hit Director too.** A full disk, a kernel update or a reboot now
       takes Director down with everything else. Director's load also competes with production,
-      which item 8 measures.
+      which item 9 measures.
   - **Rollback:**
     - `systemctl disable --now directord director-bridge.socket director-bridge.service`;
     - delete `director.caddy` and reload the front Caddy;
