@@ -1,7 +1,14 @@
 # The super agent: recall, agent types, a team wiki, namespaced tools, self-extension
 
-Status: **proposed 2026-11-16, waiting for approval.** Nothing below is built. Phase 0's three
-first fixes are committed (`f47927a`, `bdff6e2`, `1a947a7`, local, not pushed).
+Status: **approved 2026-11-16 with every pick below** (order 0 → 1 → 2 → 3 → 4 → 5; each phase
+needs its own approval before a deploy). Built on branch `superagent`, in the worktree
+`C:\dev\Director-wt\superagent`, because the main checkout holds another session's uncommitted
+work. Phase 0's three first fixes are committed (`f47927a`, `bdff6e2`, `1a947a7`, local, not
+pushed).
+
+## Progress
+
+- 2026-11-16: approved; worktree and branch made from `direct-providers` at `168afd4`.
 
 ## Goal
 
