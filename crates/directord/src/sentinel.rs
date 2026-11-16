@@ -44,6 +44,7 @@ use crate::money::UsdNanos;
 use crate::openrouter::INFERENCE_KEY_VAR;
 use crate::providers;
 use crate::sessions::Settings;
+use crate::tools;
 
 /// The reasoning model that judges a call.
 pub const REVIEW_MODEL: &str = "google/gemini-3.8-flash";
@@ -980,9 +981,11 @@ fn review_input(
     // A call that reached review parsed, so its arguments are JSON; a string otherwise.
     let arguments = serde_json::from_str(&call.arguments)
         .unwrap_or_else(|_| Value::String(call.arguments.clone()));
+    // The reviewer is shown the machine's own name for the tool, as its prompt names them.
+    let tool = tools::machine_name(tools::canonical(&call.name));
     Ok(ReviewInput {
         user_messages,
-        tool: call.name.clone(),
+        tool: tool.map_or_else(|| call.name.clone(), str::to_owned),
         arguments: cut_strings(arguments),
         folders,
         os,
@@ -1041,8 +1044,9 @@ pub fn review_id_of(
 }
 
 /// Uses an allowance for a call of `tool` with `arguments` in the session, if there is one: a
-/// denial the user chose Run anyway on, of a call with the same tool and arguments (as JSON
-/// values, so spacing and key order don't matter), not used yet. It is marked used by `call_id`.
+/// denial the user chose Run anyway on, of a call to the same tool (as named now, so a denial
+/// under a tool's old name counts) with the same arguments (as JSON values, so spacing and key
+/// order don't matter), not used yet. It is marked used by `call_id`.
 fn take_allowance(
     conn: &Connection,
     session: i64,
@@ -1053,19 +1057,21 @@ fn take_allowance(
     let Ok(wanted) = serde_json::from_str::<Value>(arguments) else {
         return Ok(false);
     };
-    let open: Vec<(i64, String)> = conn
+    let open: Vec<(i64, String, String)> = conn
         .prepare_cached(
-            "SELECT id, arguments FROM tool_reviews
-             WHERE session_id = ?1 AND tool_name = ?2 AND allowed_at IS NOT NULL
-               AND used_by IS NULL
+            "SELECT id, tool_name, arguments FROM tool_reviews
+             WHERE session_id = ?1 AND allowed_at IS NOT NULL AND used_by IS NULL
              ORDER BY id DESC",
         )?
-        .query_map(params![session, tool], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .query_map(params![session], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?
         .collect::<rusqlite::Result<_>>()?;
-    let matching = open
-        .into_iter()
-        .find(|(_, stored)| serde_json::from_str::<Value>(stored).is_ok_and(|v| v == wanted));
-    let Some((id, _)) = matching else {
+    let matching = open.into_iter().find(|(_, name, stored)| {
+        tools::canonical(name) == tools::canonical(tool)
+            && serde_json::from_str::<Value>(stored).is_ok_and(|v| v == wanted)
+    });
+    let Some((id, ..)) = matching else {
         return Ok(false);
     };
     conn.execute(

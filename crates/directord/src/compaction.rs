@@ -12,6 +12,7 @@ use std::collections::BTreeSet;
 use serde_json::Value;
 
 use crate::chat_completions::ToolCall;
+use crate::tools;
 
 /// What compaction keeps unsummarized, at least, in tokens: the newest entries, so the model
 /// keeps the detail of what it is doing.
@@ -123,7 +124,7 @@ impl Transcript {
             let path = serde_json::from_str::<Value>(&call.arguments)
                 .ok()
                 .and_then(|args| Some(args.get("path")?.as_str()?.to_owned()));
-            match (call.name.as_str(), path) {
+            match (tools::canonical(&call.name), path) {
                 ("read_file", Some(path)) => {
                     self.read.insert(path);
                 }

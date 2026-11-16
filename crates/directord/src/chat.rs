@@ -3992,12 +3992,14 @@ async fn run_tool(
     stop: &watch::Receiver<Option<StopReason>>,
 ) -> rusqlite::Result<CallStep> {
     let Chat { db, env, .. } = &**chat;
-    let Some(toolset) = tools::toolset_of(&call.name) else {
+    // A call by a name the tool had before is a call to the tool as it is now.
+    let name = tools::canonical(&call.name);
+    let Some(toolset) = tools::toolset_of(name) else {
         let outcome = Outcome::error(tools::unknown_tool(&call.name));
         store_result(db, session, call, outcome, None).await?;
         return Ok(CallStep::Answered);
     };
-    let policy = settings.tools.policy(&call.name);
+    let policy = settings.tools.policy(name);
     if settings.tools.is_hidden(toolset) {
         let why = format!("{} isn't offered in this session", call.name);
         skip(db, session, call, &why).await?;
@@ -4021,7 +4023,7 @@ async fn run_tool(
         skip(db, session, call, &why).await?;
         return Ok(CallStep::Answered);
     }
-    let tool = match Tool::parse(&call.name, &call.arguments) {
+    let tool = match Tool::parse(name, &call.arguments) {
         Ok(tool) => tool,
         Err(message) => {
             store_result(db, session, call, Outcome::error(message), None).await?;
@@ -4120,6 +4122,8 @@ async fn run_tool(
         _ => None,
     };
     let machine_id = settings.machine.as_ref().map(|machine| machine.id);
+    // Only a machine's tool gets this far: it parsed by its machine's name.
+    let machine_tool = tools::machine_name(name).expect("a machine's tool has a machine name");
     let mut approved = approved;
     // Asks the machine a second time only for a protected write that Run anyway allows.
     let (outcome, ran_for) = loop {
@@ -4131,7 +4135,7 @@ async fn run_tool(
         let op = Op::Run {
             call_id: call.id.clone(),
             folders: settings.folders.clone(),
-            tool: call.name.clone(),
+            tool: machine_tool.to_owned(),
             arguments: call.arguments.clone(),
             ask: policy == Policy::Ask,
             approved,

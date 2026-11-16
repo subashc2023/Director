@@ -262,6 +262,40 @@ const TOOLSETS: &[Toolset] = &[
     },
 ];
 
+/// Names a model may still call a tool by, and the tool each is now: a chat under way keeps the
+/// names its system entry froze until its next one, and stored calls keep theirs. Kept for good
+/// (`plans/superagent.md`, Phase 2).
+const RENAMED: [(&str, &str); 0] = [];
+
+/// The tool `name` is now: itself, or the tool an old name became (`RENAMED`). Everything that
+/// looks up a tool a model called goes through this.
+pub fn canonical(name: &str) -> &str {
+    RENAMED
+        .iter()
+        .find(|(old, _)| *old == name)
+        .map_or(name, |(_, new)| new)
+}
+
+/// Each tool a machine runs, and the machine's own name for it (`director_machine::protocol`):
+/// what `Op::Run` carries, so every `director-machine` already installed keeps working, and what
+/// the sentinel is shown, since its prompt and its evaluation name these.
+const MACHINE_TOOLS: [(&str, &str); 6] = [
+    ("list_dir", "list_dir"),
+    ("read_file", "read_file"),
+    ("search", "search"),
+    ("write_file", "write_file"),
+    ("edit_file", "edit_file"),
+    ("shell", "shell"),
+];
+
+/// The machine's own name for tool `tool` (`MACHINE_TOOLS`); `None` for a tool the daemon runs.
+pub fn machine_name(tool: &str) -> Option<&'static str> {
+    MACHINE_TOOLS
+        .iter()
+        .find(|(name, _)| *name == tool)
+        .map(|(_, machine)| *machine)
+}
+
 /// Every tool's policy until a session sets another. `shell` is allowed too: the sentinel
 /// reviews each of its calls first (`sentinel`), and leaves any it can't review to the user.
 pub const DEFAULT_POLICY: Policy = Policy::Allow;
@@ -710,8 +744,9 @@ pub fn check_policies(policies: &BTreeMap<String, Policy>) -> Result<(), String>
 }
 
 impl Tool {
-    /// Parses a call as the model wrote it. The error is a message for the model. Blank
-    /// `arguments` count as `{}`, since some endpoints send that for a tool with no arguments.
+    /// Parses a call to tool `name`, as tools are named now (`canonical`), with the arguments as
+    /// the model wrote them. The error is a message for the model. Blank `arguments` count as
+    /// `{}`, since some endpoints send that for a tool with no arguments.
     pub fn parse(name: &str, arguments: &str) -> Result<Tool, String> {
         let arguments = if arguments.trim().is_empty() {
             "{}"
@@ -755,10 +790,14 @@ impl Tool {
                 })
             }
             _ => {
-                if let Some(file) = FileTool::parse(name, arguments)? {
+                // A machine's tool, parsed by the name the machine knows it by.
+                let Some(machine) = machine_name(name) else {
+                    return Err(unknown_tool(name));
+                };
+                if let Some(file) = FileTool::parse(machine, arguments)? {
                     return Ok(Tool::File(file));
                 }
-                match ShellCall::parse(name, arguments)? {
+                match ShellCall::parse(machine, arguments)? {
                     Some(shell) => Ok(Tool::Shell(shell)),
                     None => Err(unknown_tool(name)),
                 }
