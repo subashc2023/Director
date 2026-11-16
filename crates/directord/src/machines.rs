@@ -126,6 +126,24 @@ pub struct MachineList {
     pub machines: Vec<Machine>,
 }
 
+/// `GET /api/teams/:id/machines`: a machine whose models the team's chats may run on because its
+/// owner shares them with the team. Never its folders, lock, OS or model server.
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct TeamMachine {
+    pub id: i64,
+    pub name: String,
+    /// Its owner's account name.
+    pub owner: String,
+    /// Whether it is the caller's.
+    pub mine: bool,
+    /// Whether its link is open now.
+    pub online: bool,
+    /// Whether it is online and offers a model server, whose models
+    /// `GET /api/machines/:id/models?team=` lists.
+    pub offers_models: bool,
+}
+
 #[derive(Debug, Serialize, TS)]
 #[ts(export)]
 pub struct JoinCode {
@@ -679,6 +697,46 @@ pub fn model_access(
     })
 }
 
+/// A machine shared with a team, as `shared_with` finds it.
+pub struct SharedMachine {
+    pub machine: OnMachine,
+    pub owner: UserId,
+    /// The owner's account name.
+    pub owner_name: String,
+}
+
+/// The machines shared with team `team` whose models `user`'s chats there may use now
+/// (`model_access`), `user`'s own included: by name, then owner.
+pub fn shared_with(
+    conn: &Connection,
+    user: UserId,
+    team: i64,
+) -> rusqlite::Result<Vec<SharedMachine>> {
+    let rows = conn
+        .prepare_cached(
+            "SELECT m.id, m.user_id, u.name FROM machine_model_teams s
+             JOIN machines m ON m.id = s.machine_id
+             JOIN users u ON u.id = m.user_id
+             WHERE s.team_id = ?1
+             ORDER BY m.name COLLATE NOCASE, u.name COLLATE NOCASE, m.id",
+        )?
+        .query_map([team], |row| {
+            Ok((row.get::<_, i64>(0)?, UserId(row.get(1)?), row.get(2)?))
+        })?
+        .collect::<rusqlite::Result<Vec<(i64, UserId, String)>>>()?;
+    let mut shared = Vec::new();
+    for (id, owner, owner_name) in rows {
+        if let ModelAccess::Usable(machine) = model_access(conn, user, team, id)? {
+            shared.push(SharedMachine {
+                machine,
+                owner,
+                owner_name,
+            });
+        }
+    }
+    Ok(shared)
+}
+
 /// The teams machine `id`'s models are shared with, by id, ascending: every share its owner
 /// made, those that don't count while they are out of the team included (`model_access`).
 fn model_teams(conn: &Connection, id: i64) -> rusqlite::Result<Vec<i64>> {
@@ -734,6 +792,7 @@ pub fn routes() -> Router<Arc<Machines>> {
             "/machines/{id}/model-teams/{team}",
             put(share_models).delete(unshare_models),
         )
+        .route("/teams/{id}/machines", get(team_machines))
         .route(
             "/machines/{id}/folders",
             get(list_machine_folder).post(make_machine_folder),
@@ -1179,6 +1238,41 @@ async fn share_models(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// `GET /api/teams/:id/machines`: the machines whose models the caller's chats in team `id` may
+/// run on because their owners share them with it, the caller's own included (`shared_with`).
+/// 404 for a team the caller may not use.
+async fn team_machines(
+    State(machines): State<Arc<Machines>>,
+    Extension(user): Extension<UserId>,
+    UrlPath(team): UrlPath<i64>,
+) -> Result<Json<Vec<TeamMachine>>, ApiError> {
+    let shared = machines
+        .db
+        .call(move |conn| {
+            if teams::usable(conn, user, team)?.is_none() {
+                return Ok(None);
+            }
+            shared_with(conn, user, team).map(Some)
+        })
+        .await?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such team"))?;
+    let listed = shared
+        .into_iter()
+        .map(|shared| {
+            let id = shared.machine.id;
+            TeamMachine {
+                id,
+                name: shared.machine.name,
+                owner: shared.owner_name,
+                mine: shared.owner == user,
+                online: machines.is_online(id),
+                offers_models: machines.offered(id).is_some(),
+            }
+        })
+        .collect();
+    Ok(Json(listed))
+}
+
 /// `DELETE /api/machines/:id/model-teams/:team`: stops sharing a machine's models with a team.
 /// Its owner may, and so may the team's managers (`Team::manages`), who can already change its
 /// keys. The team's chats on it make no call from their next one (`model_access`), and go on if
@@ -1411,13 +1505,23 @@ mod tests {
                 "DELETE FROM team_members WHERE team_id = ?1 AND user_id = ?2",
                 [engineering, ana.0],
             )?;
+            let listed = |user| {
+                shared_with(conn, user, engineering).map(|shared| {
+                    shared
+                        .iter()
+                        .map(|s| (s.machine.id, s.owner))
+                        .collect::<Vec<_>>()
+                })
+            };
             assert_eq!(access(bob, engineering)?, ModelAccess::NotShared);
+            assert_eq!(listed(bob)?, []);
             assert_eq!(access(ana, ana_home)?, on_gufo);
             conn.execute(
                 "INSERT INTO team_members (team_id, user_id) VALUES (?1, ?2)",
                 [engineering, ana.0],
             )?;
             assert_eq!(access(bob, engineering)?, on_gufo);
+            assert_eq!(listed(bob)?, [(gufo, ana)]);
             // Nor for someone who may no longer use the team.
             conn.execute(
                 "DELETE FROM team_members WHERE team_id = ?1 AND user_id = ?2",

@@ -46,6 +46,16 @@ three crates that have tests), 0 failed; fmt, clippy, typecheck and `check:picke
   It predates this plan (`plans/machine-trust.md`, `plans/superagent.md` list it).
   - Agents moved along with their foreman (`sessions::move_agents`) aren't checked at the move;
     their next call is `NotShared` if their machine isn't shared with the new team.
+- **Step 4:** `GET /api/teams/:id/machines` (`TeamMachine`, from `machines::shared_with`, which
+  keeps only the shares `model_access` lets the caller use); `agents::shared_label`,
+  `model_machine_named` (`on`: own by name first, then `gufo (Ana)`), `machine_label` (the hire's
+  result names it so too). `overview` lists shared machines after the account's own, without
+  their OS, marked `"models_only": true`, and lists them whether or not they offer models now,
+  as it does the account's own (the plan said only those offering models; the flags already say
+  which). The `overview` tool's description mentions them. Tests: the team list and `?team=` on
+  the models route (exact keys; 404 for a team you may not use; models for the shared team only),
+  and an agent test (overview shows `gufo (Test)`, both hires run on gufo, an unshared machine is
+  "no machine named"). Seven mutants.
 
 ## What the code does today
 

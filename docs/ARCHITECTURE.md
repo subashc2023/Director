@@ -43,6 +43,9 @@ features:
       team, the owner leaving the team, and deleting the team all apply from the chat's next
       call; the chat keeps naming the machine, and goes on if the share counts again.
     - The owner and the team's managers stop a share.
+    - Members list the team's shared machines (`GET /api/teams/:id/machines`: name, owner,
+      online, offers models; never folders, lock, OS or the model server) and one's models for
+      that team (`GET /api/machines/:id/models?team=`).
     - Removing a machine, or deleting its owner's account, clears the model machine of every
       chat on it, a teammate's too.
   - The first account's org is marked as the operator's. Its team uses the deployment's own keys
@@ -190,9 +193,11 @@ features:
       hired. The hire, its brief (its first message) and the call's result are one transaction,
       and its turn starts after. It returns at once. Each agent's prompt says its role and who
       hired it. Managers go at most two levels below the foreman, workers three. `overview` shows
-      the hirer's budget, the account's machines, the models it may hire with (its own and the
-      account's pinned ones, each once, with list prices per million tokens and windows; the
-      budget check counts the dearer prices of long prompts and cache writes) and its agents.
+      the hirer's budget, the account's machines and those shared with its team (for models
+      only, named `gufo (Ana)`, which `delegate`'s `on` takes), the models it may hire with (its
+      own and the account's pinned ones, each once, with list prices per million tokens and
+      windows; the budget check counts the dearer prices of long prompts and cache writes) and
+      its agents.
     - **Briefs and reports** are user entries naming the agent that wrote them
       (`from_session_id`), and their text begins by naming it. When a manager's or a worker's
       turn ends and none of its own agents still works, its final answer, or how it stopped

@@ -3211,6 +3211,127 @@ mod tests {
         assert_eq!(model_teams(&ada).await, json!([]));
     }
 
+    /// A team's members see the machines shared with it, by name and owner and nothing else of
+    /// them, and list a shared machine's models for that team alone, while it is shared.
+    #[tokio::test]
+    async fn a_teams_members_see_the_machines_shared_with_it_and_their_models_there() {
+        use director_machine::folders::Roots;
+        use director_machine::models::ModelServer;
+        use director_machine::protocol::{Offered, Shared};
+
+        use crate::chat_completions::fake::{FakeEndpoint, Reply as Scripted};
+
+        let list = || Scripted::json(200, json!({ "data": [{ "id": "qwen3:8b" }] }));
+        let fake = FakeEndpoint::start(vec![list(), list()]).await;
+        let state = test_state();
+        let (db, machines) = (state.db.clone(), Arc::clone(&state.machines));
+        let app = router(state, None).unwrap();
+        let ada = sign_up_as(&app, EMAIL).await;
+        let (_, [everyone, backend], token) = acme_with_invite(&app, &ada, "member").await;
+        let (_, _, bob) = sign_up_invited(&app, "bob@example.com", &token).await;
+        let (_, orgs) = as_account(&app, &ada, Method::GET, "/api/orgs", None).await;
+        let ada_home = team_id(&orgs[0], "Personal");
+        let gufo: i64 = db
+            .call(|conn| {
+                conn.query_row(
+                    "INSERT INTO machines (user_id, name, os, token_hash)
+                     VALUES (1, 'gufo', 'linux', 'gufo') RETURNING id",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+            .await
+            .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let shared = Shared::new(dunce::canonicalize(root.path()).unwrap(), Roots::All);
+        let server = Arc::new(ModelServer::new(
+            fake.base.as_str().trim_end_matches('/').to_owned(),
+        ));
+        let offered = Offered {
+            window: Some(32_768),
+        };
+        let serving = tokio::spawn({
+            let machines = Arc::clone(&machines);
+            async move {
+                machines
+                    .serve_in_process(gufo, shared, Some((server, offered)))
+                    .await;
+            }
+        });
+        while !machines.is_online(gufo) {
+            tokio::task::yield_now().await;
+        }
+        let get = |cookie: &str, uri: String| {
+            let (app, cookie) = (app.clone(), cookie.to_owned());
+            async move { as_account(&app, &cookie, Method::GET, &uri, None).await }
+        };
+        let team_machines = |team: i64| format!("/api/teams/{team}/machines");
+        let models = |team: Option<i64>| match team {
+            Some(team) => format!("/api/machines/{gufo}/models?team={team}"),
+            None => format!("/api/machines/{gufo}/models"),
+        };
+
+        // Not shared yet: Bob sees no machine, nor its models.
+        assert_eq!(
+            get(&bob, team_machines(everyone)).await,
+            (StatusCode::OK, json!([]))
+        );
+        assert_eq!(
+            get(&bob, models(Some(everyone))).await.0,
+            StatusCode::NOT_FOUND
+        );
+        let share = format!("/api/machines/{gufo}/model-teams/{everyone}");
+        let (status, _) = as_account(&app, &ada, Method::PUT, &share, None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        // Shared with Everyone: its name, its owner, and whether it serves; nothing else of it.
+        let shared_one = |mine: bool| {
+            json!([{ "id": gufo, "name": "gufo", "owner": "Ada", "mine": mine,
+                     "online": true, "offers_models": true }])
+        };
+        assert_eq!(
+            get(&bob, team_machines(everyone)).await,
+            (StatusCode::OK, shared_one(false))
+        );
+        assert_eq!(
+            get(&ada, team_machines(everyone)).await,
+            (StatusCode::OK, shared_one(true))
+        );
+        assert_eq!(
+            get(&bob, team_machines(backend)).await,
+            (StatusCode::OK, json!([]))
+        );
+        assert_eq!(
+            get(&bob, team_machines(ada_home)).await.0,
+            StatusCode::NOT_FOUND
+        );
+        // Its models, for Everyone alone: not for Bob's personal team, nor Backend.
+        let (status, body) = get(&bob, models(Some(everyone))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["models"][0]["id"], "qwen3:8b");
+        assert_eq!(get(&bob, models(None)).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(
+            get(&bob, models(Some(backend))).await.0,
+            StatusCode::NOT_FOUND
+        );
+        // Its owner's own, in any team.
+        let (status, body) = get(&ada, models(None)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        // Unshared, it's gone from Everyone's list and its models with it.
+        let (status, _) = as_account(&app, &ada, Method::DELETE, &share, None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(
+            get(&bob, team_machines(everyone)).await,
+            (StatusCode::OK, json!([]))
+        );
+        assert_eq!(
+            get(&bob, models(Some(everyone))).await.0,
+            StatusCode::NOT_FOUND
+        );
+        serving.abort();
+    }
+
     /// Two accounts that share no org: the operator signed up, and another with a team of its
     /// own (made here directly; an invite would put it in one of the operator's orgs). Whatever the other account asks, it sees nothing of the
     /// operator's chats, keys or machines, can change none of them, and spends none of
