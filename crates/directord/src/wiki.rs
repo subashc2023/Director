@@ -509,6 +509,20 @@ pub enum WikiCall {
     },
 }
 
+impl WikiCall {
+    /// Whether it changes a page that shapes every agent in the team: the index every chat is
+    /// told, or the team's agent types and skills (`agents/`, `skills/`). A model's change to
+    /// one asks the user first (`chat::run_tool`); people edit them freely.
+    pub fn guarded(&self) -> bool {
+        match self {
+            WikiCall::Write { path, .. } | WikiCall::Edit { path, .. } => {
+                path == INDEX || path.starts_with("agents/") || path.starts_with("skills/")
+            }
+            _ => false,
+        }
+    }
+}
+
 /// Runs `call` on team `team`'s wiki for agent `session`, in the caller's transaction.
 pub fn run(
     conn: &Connection,
@@ -772,6 +786,14 @@ mod tests {
         assert_eq!(
             send(&as_ann, Method::GET, &uri, None).await.0,
             StatusCode::NOT_FOUND
+        );
+        // A person changes a page every agent is told without asking anyone: only a model's
+        // change waits (`WikiCall::guarded`).
+        let library = format!("/teams/{team}/wiki/page?path=agents/reviewer");
+        let new = json!({ "text": "Review.", "revision": null });
+        assert_eq!(
+            send(&as_ann, Method::PUT, &library, Some(new)).await.0,
+            StatusCode::OK
         );
         // Bob isn't in Ann's team: to him it doesn't exist.
         let write = json!({ "text": "x", "revision": null });

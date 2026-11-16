@@ -3595,8 +3595,14 @@ async fn run_tool(
             return Ok(CallStep::Answered);
         }
     };
-    // A file tool or the shell asks once the machine has checked its path (`Op::Run`).
-    if policy == Policy::Ask && !approved && !matches!(tool, Tool::File(_) | Tool::Shell(_)) {
+    // A file tool or the shell asks once the machine has checked its path (`Op::Run`). A change
+    // to the wiki pages that shape every agent in the team asks whatever its policy, as a write
+    // to a protected file name does.
+    let guarded = matches!(&tool, Tool::Wiki(call) if call.guarded());
+    if (policy == Policy::Ask || guarded)
+        && !approved
+        && !matches!(tool, Tool::File(_) | Tool::Shell(_))
+    {
         return Ok(CallStep::Waiting);
     }
     let command = match &tool {
@@ -9094,6 +9100,33 @@ mod tests {
             .unwrap()
             .to_owned();
         assert!(!prompt.contains("wiki_index"), "{prompt}");
+    }
+
+    /// A model's change to a page that shapes every agent in the team (`agents/`, `skills/`, the
+    /// index) waits for the user, whatever its policy; other pages it writes freely.
+    #[tokio::test]
+    async fn a_models_write_to_the_teams_agent_types_waits_for_the_user() {
+        let free = json!({ "path": "how/x", "content": "x" });
+        let kind = json!({ "path": "agents/x", "content": "---\nname: x\n---\nDo." });
+        let h = harness(vec![
+            calls_reply(&[
+                ("a", "wiki_write", &free.to_string()),
+                ("b", "wiki_write", &kind.to_string()),
+            ]),
+            text_reply("Done."),
+        ])
+        .await;
+        let team = team_of(&h.db, h.user).id;
+        let page = move |path: &'static str| {
+            move |conn: &mut rusqlite::Connection| wiki::read(conn, team, path)
+        };
+        h.say("File a type.").await;
+        assert_eq!(awaiting(&h).await.as_deref(), Some("b"));
+        assert!(h.db.call(page("how/x")).await.unwrap().is_some());
+        assert_eq!(h.db.call(page("agents/x")).await.unwrap(), None);
+
+        decide_call(&h, "b", true).await;
+        assert!(h.db.call(page("agents/x")).await.unwrap().is_some());
     }
 
     /// A chat writes, edits and reads its team's wiki; each change is a revision by its chat.

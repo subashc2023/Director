@@ -235,7 +235,9 @@ features:
       person or an agent's chat. The `wiki` toolset, in the chat's team, has `wiki_list`,
       `wiki_read`, `wiki_search`, `wiki_write` and `wiki_edit`, which read and edit as the file
       tools do (`wiki_edit` matches by `director_machine::file_tools::replace_text`); a change
-      and its result are one transaction. For people: `GET /api/teams/:id/wiki?prefix=`,
+      and its result are one transaction. A model's change to `index`, `agents/*` or `skills/*`,
+      which shape what every agent in the team is told, asks the user first whatever its policy,
+      as a write to a protected file name does; people edit them freely. For people: `GET /api/teams/:id/wiki?prefix=`,
       `GET/PUT/DELETE /api/teams/:id/wiki/page?path=` and `GET .../wiki/revisions?path=`; a
       `PUT` or `DELETE` names the revision it was made from, and another one now is a 409, so
       two people's changes never overwrite each other unseen. Only the team's members reach it;

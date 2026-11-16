@@ -126,6 +126,13 @@ pushed).
     and linked the agent's revision to `/chat/1`; a page `index` written then reached a new
     chat's system prompt; the layout stacks at phone width. Seen there: an agent's `wiki_write`
     replaces a page whole without seeing a person's edit, as `files_write` does a file.
+- Phase 5 build order: 5a the guard; 5b the team library (`agents/*` types, `skills/*` skills);
+  5c the manual under `director/`.
+  - 5a **built:** `WikiCall::guarded` names `index`, `agents/*` and `skills/*`; `run_tool` waits
+    for the user on such a write whatever the tool's policy (file and shell tools already ask
+    after the machine's check, so the wiki is the only new case). People's writes go through the
+    API, which has no guard. The harness test fails with the guard off (the `agents/x` write
+    runs at once).
 
 ## Goal
 
