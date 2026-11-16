@@ -1,6 +1,7 @@
 # Machine trust
 
-Status: **approved 2026-11-15, with passkeys (question 1); built the same day, not deployed.**
+Status: **approved 2026-11-15, with passkeys (question 1); built the same day; merged (3b16de0)
+and deployed to director.subash.us on 2026-11-16 ("Deployed", under Progress).**
 Revised before approval the same day: you choose what each machine shares, whole drives included
 (piece 5). This plan touches no server and doesn't change `plans/managed-deployment.md`; deploy
 day continues separately. Progress, what isn't verified, and follow-ups are under "Progress" at
@@ -1082,9 +1083,40 @@ second check (it takes someone already able to write there).
 - **`passkeys-off` on the deploy kit's server:** the README's command is untested there.
 - **A push with the isolated account's own GitHub token:** the container pushed to a local
   repository.
-- **Deploying:** not done, and not part of this plan. The server goes first; a machine on an old
-  program refuses the new ops with "update director-machine", and an old `Hello` reads as no
-  lock and no shares.
+- **Deploying:** not part of this plan; done 2026-11-16, below.
+
+### Deployed 2026-11-16, with your go-ahead
+
+- **Merged** as 3b16de0, a merge commit whose tree is the PR head's (subashc2023/Director#1).
+  `pnpm check` passed on it, 632 directord tests among them.
+- **Server first:**
+  - release `director-0.1.0-3b16de01ee` from `scripts/release-linux.ps1`, its sum checked on
+    the box;
+  - `upgrade.sh` took `pre-upgrade-20261116T064934Z.db` (schema 32, integrity `ok`), switched,
+    and health answered within its 30 s;
+  - the live database is at schema 33 with the `passkeys` table.
+- **TOWER:**
+  - The old program relinked first with `shares=0`, as an old `Hello` reads.
+  - The new `director-machine` was relinked once the old one stopped. It read the existing
+    `machine.json` unchanged: machine 2, `C:\Users\meeet` and `C:\` (whole drive), shell on,
+    lock off.
+  - It linked with `shares=2`.
+- **After:**
+  - public `/api/health` and `/` answer 200;
+  - the other sites give deploy day's baseline codes: `subash.us` 200, `app` 307, `api`
+    `/healthz` 200, `docs` 200, `pandecta` 307;
+  - the journal has no warnings or errors, and 0 restarts.
+- **Found:** `upgrade.sh` runs `backup.sh pre-upgrade` as the director user in the caller's
+  folder. From `/root`, its pruning `find` warns "Failed to restore initial working directory".
+  The snapshot is written before that step, and the hourly timer, which runs from `/`, does the
+  real pruning. A `cd /` in `upgrade.sh` would quiet it.
+- **Still yours:**
+  - The account has no passkey yet, so sign-in is still password only, and join codes on this
+    public server need one. Add one in Settings → Account.
+  - Then `director-machine lock on` on TOWER pins it.
+- **Rollback:** point `current` at `director-0.1.0-893dcdbb66`, which stays in `releases/`, and
+  put `pre-upgrade-20261116T064934Z.db` back, as `upgrade.sh`'s own rollback does. Anything
+  written since would be lost.
 
 ### Follow-ups found while building
 
