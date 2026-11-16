@@ -498,7 +498,7 @@ mod tests {
         // Usage stays hidden though the type names its tool; the toolsets it names nothing of go.
         assert_eq!(
             child.hidden_toolsets,
-            ["agents", "history", "shell", "usage"]
+            ["agents", "history", "shell", "usage", "wiki"]
         );
         assert_eq!(
             child.tool_policies,

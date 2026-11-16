@@ -22,6 +22,7 @@ use crate::openrouter::{Balance, Budget, KeyStatus, OpenRouter, OpenRouterError,
 use crate::sessions::Role;
 use crate::teams::Team;
 use crate::tiers::Tier;
+use crate::wiki::{self, WikiCall};
 
 /// Longest unknown tool name echoed back to the model, in characters.
 const MAX_ECHOED_NAME_CHARS: usize = 64;
@@ -49,6 +50,9 @@ pub enum Tool {
     HistorySearch { pattern: Pattern, limit: usize },
     /// Reads the chat's own conversation from an entry on (`history_read`). Reads only.
     HistoryRead { from: i64, limit: usize },
+    /// Reads or changes the chat's team's wiki (`wiki`). A change is one transaction with its
+    /// result.
+    Wiki(WikiCall),
 }
 
 /// Most entries `history_search` lists, and its default.
@@ -202,6 +206,104 @@ struct HistoryReadArguments {
     limit: Option<usize>,
 }
 
+/// The arguments of any wiki tool: each takes the ones its spec names (`WikiArguments::check`),
+/// and refuses the others.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WikiArguments {
+    path: Option<String>,
+    prefix: Option<String>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+    pattern: Option<String>,
+    content: Option<String>,
+    old_text: Option<String>,
+    new_text: Option<String>,
+    replace_all: Option<bool>,
+}
+
+impl WikiArguments {
+    /// The call to wiki tool `name` these make; the error is a message for the model.
+    fn check(self, name: &str) -> Result<WikiCall, String> {
+        let given = [
+            ("path", self.path.is_some()),
+            ("prefix", self.prefix.is_some()),
+            ("offset", self.offset.is_some()),
+            ("limit", self.limit.is_some()),
+            ("pattern", self.pattern.is_some()),
+            ("content", self.content.is_some()),
+            ("old_text", self.old_text.is_some()),
+            ("new_text", self.new_text.is_some()),
+            ("replace_all", self.replace_all.is_some()),
+        ];
+        let takes: &[&str] = match name {
+            "wiki_list" => &["prefix"],
+            "wiki_read" => &["path", "offset", "limit"],
+            "wiki_search" => &["pattern", "prefix"],
+            "wiki_write" => &["path", "content"],
+            _ => &["path", "old_text", "new_text", "replace_all"],
+        };
+        if let Some((field, _)) = given
+            .iter()
+            .find(|(field, set)| *set && !takes.contains(field))
+        {
+            return Err(format!(
+                "invalid arguments for {name}: unknown field `{field}`"
+            ));
+        }
+        let needed = |value: Option<String>, field: &str| {
+            value.ok_or_else(|| format!("invalid arguments for {name}: missing field `{field}`"))
+        };
+        let path = |value: Option<String>| {
+            let path = needed(value, "path")?;
+            wiki::check_path(&path)?;
+            Ok::<_, String>(path)
+        };
+        Ok(match name {
+            "wiki_list" => WikiCall::List {
+                prefix: self.prefix.unwrap_or_default(),
+            },
+            "wiki_read" => {
+                let offset = self.offset.unwrap_or(1);
+                if offset == 0 {
+                    return Err("offset counts from 1".to_owned());
+                }
+                WikiCall::Read {
+                    path: path(self.path)?,
+                    offset,
+                    limit: limit_of(self.limit, file_tools::MAX_LINES, file_tools::MAX_LINES)?,
+                }
+            }
+            "wiki_search" => WikiCall::Search {
+                pattern: Pattern::parse(&needed(self.pattern, "pattern")?)?,
+                prefix: self.prefix.unwrap_or_default(),
+            },
+            "wiki_write" => WikiCall::Write {
+                path: path(self.path)?,
+                content: needed(self.content, "content")?,
+            },
+            _ => {
+                let (old_text, new_text) = (
+                    needed(self.old_text, "old_text")?,
+                    needed(self.new_text, "new_text")?,
+                );
+                if old_text.is_empty() {
+                    return Err("old_text is empty; to write a whole page, use wiki_write".into());
+                }
+                if old_text == new_text {
+                    return Err("old_text and new_text are the same: nothing would change".into());
+                }
+                WikiCall::Edit {
+                    path: path(self.path)?,
+                    old_text,
+                    new_text,
+                    replace_all: self.replace_all.unwrap_or(false),
+                }
+            }
+        })
+    }
+}
+
 /// What a session does when the model calls a tool. A new session allows every tool.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
@@ -240,6 +342,19 @@ const TOOLSETS: &[Toolset] = &[
         id: "history",
         label: "History",
         tools: &["history_search", "history_read"],
+        needs_folder: false,
+        hirers_only: false,
+    },
+    Toolset {
+        id: "wiki",
+        label: "Wiki",
+        tools: &[
+            "wiki_list",
+            "wiki_read",
+            "wiki_search",
+            "wiki_write",
+            "wiki_edit",
+        ],
         needs_folder: false,
         hirers_only: false,
     },
@@ -398,6 +513,80 @@ pub fn specs() -> Vec<ToolSpec> {
                     }
                 },
                 "required": ["from"],
+                "additionalProperties": false,
+            }),
+        },
+        ToolSpec {
+            name: "wiki_list".into(),
+            description: "List the pages of the team's wiki, which its people and agents share: each page's path, length, revision and last change, by path.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "prefix": {
+                        "type": "string",
+                        "description": "List only the pages whose path starts with this, e.g. how/. Default: all."
+                    }
+                },
+                "additionalProperties": false,
+            }),
+        },
+        ToolSpec {
+            name: "wiki_read".into(),
+            description: "Read a page of the team's wiki as numbered lines. A long page stops early and says which offset to read from next.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "The page's path, as wiki_list shows it." },
+                    "offset": { "type": "integer", "minimum": 1, "description": "The first line to show, from 1. Default 1." },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": file_tools::MAX_LINES,
+                        "description": "How many lines to show, at most 2,000. Default 2,000."
+                    }
+                },
+                "required": ["path"],
+                "additionalProperties": false,
+            }),
+        },
+        ToolSpec {
+            name: "wiki_search".into(),
+            description: "Find the lines matching a regular expression in the team's wiki: each page's path, then its matching lines as `number: text`; at most 200 matches.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "pattern": { "type": "string", "description": "Rust regex syntax, matched against each line. Case-sensitive; start with (?i) to ignore case." },
+                    "prefix": { "type": "string", "description": "Search only the pages whose path starts with this. Default: all." }
+                },
+                "required": ["pattern"],
+                "additionalProperties": false,
+            }),
+        },
+        ToolSpec {
+            name: "wiki_write".into(),
+            description: "Create a page of the team's wiki, or replace one whole, with the given text: knowledge the team will want again, such as decisions, how-tos and gotchas. The page index lists the others; keep it current. To change part of a page, use wiki_edit.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Lowercase letters, digits, . _ and -, in segments joined by /, e.g. how/release. At most 200 characters." },
+                    "content": { "type": "string", "description": "The page's whole new text, at most 64,000 characters." }
+                },
+                "required": ["path", "content"],
+                "additionalProperties": false,
+            }),
+        },
+        ToolSpec {
+            name: "wiki_edit".into(),
+            description: "Replace exact text in a page of the team's wiki. old_text must match the page exactly, whitespace included, and only once unless replace_all is set: read the page first.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "The page's path." },
+                    "old_text": { "type": "string", "description": "The text to replace, as it is in the page. Include enough around it to match once." },
+                    "new_text": { "type": "string", "description": "The text to put in its place." },
+                    "replace_all": { "type": "boolean", "description": "Replace every occurrence instead of exactly one. Default false." }
+                },
+                "required": ["path", "old_text", "new_text"],
                 "additionalProperties": false,
             }),
         },
@@ -607,14 +796,26 @@ pub fn specs() -> Vec<ToolSpec> {
 }
 
 /// The tools that change state when they run. Every other tool only reads.
-const WRITING_TOOLS: [&str; 4] = ["files_write", "files_edit", "shell_run", "agents_delegate"];
+const WRITING_TOOLS: [&str; 6] = [
+    "wiki_write",
+    "wiki_edit",
+    "files_write",
+    "files_edit",
+    "shell_run",
+    "agents_delegate",
+];
 
 /// The few words a client shows for each tool. The model reads the tool's `description`
 /// instead, which also carries the rules for calling it.
-const SUMMARIES: [(&str, &str); 11] = [
+const SUMMARIES: [(&str, &str); 16] = [
     ("usage_openrouter_credits", "Check credit balance and spend"),
     ("history_search", "Search what was compacted"),
     ("history_read", "Read earlier messages"),
+    ("wiki_list", "List the team's wiki pages"),
+    ("wiki_read", "Read a wiki page"),
+    ("wiki_search", "Search the team's wiki"),
+    ("wiki_write", "Create or replace a wiki page"),
+    ("wiki_edit", "Replace text in a wiki page"),
     ("files_list", "List folder contents"),
     ("files_read", "Read a file"),
     ("files_search", "Find text matching a pattern"),
@@ -795,6 +996,10 @@ impl Tool {
                     from: args.from,
                     limit: limit_of(args.limit, DEFAULT_HISTORY_READ, MAX_HISTORY_READ)?,
                 })
+            }
+            "wiki_list" | "wiki_read" | "wiki_search" | "wiki_write" | "wiki_edit" => {
+                let args: WikiArguments = serde_json::from_str(arguments).map_err(invalid)?;
+                Ok(Tool::Wiki(args.check(name)?))
             }
             _ => {
                 // A machine's tool, parsed by the name the machine knows it by.
@@ -1235,7 +1440,7 @@ mod tests {
         }
         let err = Tool::parse("delete_everything", "{}").unwrap_err();
         assert!(
-            err.contains("usage_openrouter_credits, history_search, history_read, files_list"),
+            err.contains("usage_openrouter_credits, history_search, history_read, wiki_list"),
             "{err}"
         );
         let err = Tool::parse("usage_openrouter_credits", r#"{"x":1}"#).unwrap_err();
@@ -1245,7 +1450,11 @@ mod tests {
     #[test]
     fn a_huge_unknown_tool_name_is_not_echoed_whole() {
         let err = Tool::parse(&"n".repeat(10_000), "{}").unwrap_err();
-        assert!(err.len() < 300, "{}", err.len());
+        let shown = "n".repeat(MAX_ECHOED_NAME_CHARS);
+        assert!(
+            err.starts_with(&format!("unknown tool \"{shown}\";")),
+            "{err}"
+        );
     }
 
     #[test]
@@ -1258,6 +1467,11 @@ mod tests {
                 "usage_openrouter_credits",
                 "history_search",
                 "history_read",
+                "wiki_list",
+                "wiki_read",
+                "wiki_search",
+                "wiki_write",
+                "wiki_edit",
                 "files_list",
                 "files_read",
                 "files_search",
@@ -1272,7 +1486,8 @@ mod tests {
         assert_eq!(
             writes,
             [
-                false, false, false, false, false, false, true, true, true, true, false
+                false, false, false, false, false, false, true, true, false, false, false, true,
+                true, true, true, false
             ]
         );
         assert!(specs().iter().all(|s| !s.description.is_empty()));
@@ -1304,13 +1519,28 @@ mod tests {
                 .map(|s| s.name)
                 .collect()
         };
+        let wiki = [
+            "wiki_list",
+            "wiki_read",
+            "wiki_search",
+            "wiki_write",
+            "wiki_edit",
+        ];
         assert_eq!(
             offered(&[]),
-            ["usage_openrouter_credits", "history_search", "history_read"]
+            [
+                &["usage_openrouter_credits", "history_search", "history_read"][..],
+                &wiki
+            ]
+            .concat()
         );
-        assert_eq!(offered(&["usage"]), ["history_search", "history_read"]);
-        assert_eq!(offered(&["history"]), ["usage_openrouter_credits"]);
-        assert!(offered(&["usage", "history"]).is_empty());
+        assert_eq!(
+            offered(&["usage", "wiki"]),
+            ["history_search", "history_read"]
+        );
+        assert_eq!(offered(&["history", "wiki"]), ["usage_openrouter_credits"]);
+        assert_eq!(offered(&["usage", "history"]), wiki);
+        assert!(offered(&["usage", "history", "wiki"]).is_empty());
     }
 
     #[test]
@@ -1322,7 +1552,7 @@ mod tests {
                 .collect()
         };
         // The tools every chat has, which these tests leave out to show the agents' alone.
-        let others = ["usage", "history"];
+        let others = ["usage", "history", "wiki"];
         assert_eq!(
             offered(&others, true),
             ["agents_delegate", "agents_overview"]
@@ -1454,7 +1684,7 @@ mod tests {
                 .map(|s| s.name)
                 .collect()
         };
-        let all = ["usage", "history"];
+        let all = ["usage", "history", "wiki"];
         assert!(offered(&all, false).is_empty());
         assert_eq!(
             offered(&all, true),
@@ -1467,8 +1697,11 @@ mod tests {
                 "shell_run"
             ]
         );
-        assert_eq!(offered(&["usage", "history", "files"], true), ["shell_run"]);
-        assert!(offered(&["usage", "history", "files", "shell"], true).is_empty());
+        assert_eq!(
+            offered(&["usage", "history", "wiki", "files"], true),
+            ["shell_run"]
+        );
+        assert!(offered(&["usage", "history", "wiki", "files", "shell"], true).is_empty());
         assert!(needs_folder("files") && !needs_folder("usage"));
     }
 
@@ -1565,6 +1798,11 @@ mod tests {
                 ("usage_openrouter_credits".to_owned(), Policy::Deny),
                 ("history_search".to_owned(), Policy::Allow),
                 ("history_read".to_owned(), Policy::Allow),
+                ("wiki_list".to_owned(), Policy::Allow),
+                ("wiki_read".to_owned(), Policy::Allow),
+                ("wiki_search".to_owned(), Policy::Allow),
+                ("wiki_write".to_owned(), Policy::Allow),
+                ("wiki_edit".to_owned(), Policy::Allow),
                 ("files_list".to_owned(), Policy::Allow),
                 ("files_read".to_owned(), Policy::Allow),
                 ("files_search".to_owned(), Policy::Allow),
@@ -1636,7 +1874,10 @@ mod tests {
         for spec in specs() {
             let args = match spec.name.as_str() {
                 "files_list" | "files_read" => r#"{"path":"."}"#,
-                "files_search" | "history_search" => r#"{"pattern":"x"}"#,
+                "files_search" | "history_search" | "wiki_search" => r#"{"pattern":"x"}"#,
+                "wiki_read" => r#"{"path":"index"}"#,
+                "wiki_write" => r#"{"path":"index","content":""}"#,
+                "wiki_edit" => r#"{"path":"index","old_text":"x","new_text":"y"}"#,
                 "history_read" => r#"{"from":1}"#,
                 "files_write" => r#"{"path":"a","content":""}"#,
                 "files_edit" => r#"{"path":"a","old_text":"x","new_text":"y"}"#,

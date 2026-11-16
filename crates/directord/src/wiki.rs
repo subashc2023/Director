@@ -1,0 +1,994 @@
+//! The team wiki (`plans/superagent.md`, Phase 4): pages a team's people and agents share and
+//! keep current, in the database so every member reaches them whatever machine they use. A page
+//! is a path (lowercase segments of `a-z0-9._-` joined by `/`) and its text, with every revision
+//! and who made it: a person, or an agent (its chat). It is Karpathy's "LLM wiki": an `index`
+//! page, pages it links to, and the model keeping them up to date; agents find things in it with a
+//! regex, as in code.
+
+use axum::extract::{Path as UrlPath, Query, State};
+use axum::http::StatusCode;
+use axum::routing::get;
+use axum::{Extension, Json, Router};
+use director_machine::Outcome;
+use director_machine::file_tools::{self, Pattern};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+use crate::auth::UserId;
+use crate::db::Db;
+use crate::http::ApiError;
+use crate::teams;
+
+/// Longest page, in characters.
+pub const MAX_PAGE_CHARS: usize = 64_000;
+/// Most pages a team keeps, deleted ones not counted.
+pub const MAX_PAGES: i64 = 2_000;
+/// Most revisions a page keeps: the oldest go first.
+pub const MAX_REVISIONS: i64 = 200;
+/// Longest path, in characters.
+pub const MAX_PATH_CHARS: usize = 200;
+/// Most matches `wiki_search` shows.
+const MAX_MATCHES: usize = 200;
+/// Most pages `wiki_list` lists.
+const MAX_LISTED: usize = 500;
+
+/// Who made a revision.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Author {
+    Person(UserId),
+    /// An agent, by its chat.
+    Agent(i64),
+}
+
+/// A page as it is now.
+#[derive(Debug, PartialEq)]
+pub struct Page {
+    pub path: String,
+    pub text: String,
+    pub revision: i64,
+    pub updated_at: String,
+}
+
+/// Why a write didn't happen; each is a message for whoever asked.
+#[derive(Debug, PartialEq)]
+pub enum Refused {
+    Invalid(String),
+    /// The page is at another revision than the one the edit was made from.
+    Stale {
+        now: i64,
+    },
+}
+
+/// Whether `path` can name a page; the error says why not.
+pub fn check_path(path: &str) -> Result<(), String> {
+    if path.is_empty() || path.chars().count() > MAX_PATH_CHARS {
+        return Err(format!("a page's path is 1 to {MAX_PATH_CHARS} characters"));
+    }
+    let segment_ok = |segment: &str| {
+        !segment.is_empty()
+            && segment != "."
+            && segment != ".."
+            && segment.chars().all(|c| {
+                c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-')
+            })
+    };
+    if !path.split('/').all(segment_ok) {
+        return Err(format!(
+            "{path:?} isn't a page's path: lowercase letters, digits, . _ and -, in segments joined by /"
+        ));
+    }
+    Ok(())
+}
+
+/// Team `team`'s page `path`; `None` when there is none, or it was deleted.
+pub fn read(conn: &Connection, team: i64, path: &str) -> rusqlite::Result<Option<Page>> {
+    conn.query_row(
+        "SELECT path, text, revision, updated_at FROM wiki_pages
+         WHERE team_id = ?1 AND path = ?2 AND text IS NOT NULL",
+        params![team, path],
+        |row| {
+            Ok(Page {
+                path: row.get(0)?,
+                text: row.get(1)?,
+                revision: row.get(2)?,
+                updated_at: row.get(3)?,
+            })
+        },
+    )
+    .optional()
+}
+
+/// Team `team`'s pages under `prefix` (all with `""`), by path: each page's path, length in
+/// characters, revision and last change. Deleted pages are left out.
+pub fn list(
+    conn: &Connection,
+    team: i64,
+    prefix: &str,
+) -> rusqlite::Result<Vec<(String, i64, i64, String)>> {
+    conn.prepare_cached(
+        "SELECT path, length(text), revision, updated_at FROM wiki_pages
+         WHERE team_id = ?1 AND text IS NOT NULL AND substr(path, 1, length(?2)) = ?2
+         ORDER BY path",
+    )?
+    .query_map(params![team, prefix], |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+    })?
+    .collect()
+}
+
+/// Makes `text` (`None`: deleted) page `path` of team `team`, by `author`, as a new revision; the
+/// newest `MAX_REVISIONS` are kept. `from`: the revision the change was made from, when the caller
+/// edited one (a person's editor; 0 for a page that didn't exist): another one now is `Stale`.
+/// Run inside the caller's transaction, so the page and its revision land together.
+pub fn write(
+    conn: &Connection,
+    team: i64,
+    path: &str,
+    text: Option<&str>,
+    author: Author,
+    from: Option<i64>,
+) -> rusqlite::Result<Result<Page, Refused>> {
+    if let Err(why) = check_path(path) {
+        return Ok(Err(Refused::Invalid(why)));
+    }
+    if let Some(text) = text
+        && text.chars().count() > MAX_PAGE_CHARS
+    {
+        return Ok(Err(Refused::Invalid(format!(
+            "a page is at most {MAX_PAGE_CHARS} characters"
+        ))));
+    }
+    let now: Option<(i64, i64, bool)> = conn
+        .query_row(
+            "SELECT id, revision, text IS NOT NULL FROM wiki_pages WHERE team_id = ?1 AND path = ?2",
+            params![team, path],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let current = now.and_then(|(_, revision, live)| live.then_some(revision));
+    // A page that doesn't exist, or was deleted, is at revision 0 to an edit.
+    if let Some(from) = from
+        && from != current.unwrap_or(0)
+    {
+        return Ok(Err(Refused::Stale {
+            now: current.unwrap_or(0),
+        }));
+    }
+    if text.is_none() && current.is_none() {
+        return Ok(Err(Refused::Invalid(format!("there is no page {path}"))));
+    }
+    if text.is_some() && current.is_none() {
+        let pages: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM wiki_pages WHERE team_id = ?1 AND text IS NOT NULL",
+            [team],
+            |row| row.get(0),
+        )?;
+        if pages >= MAX_PAGES {
+            return Ok(Err(Refused::Invalid(format!(
+                "the team has {MAX_PAGES} pages, the most it keeps; delete one first"
+            ))));
+        }
+    }
+    let (id, revision): (i64, i64) = conn.query_row(
+        "INSERT INTO wiki_pages (team_id, path, text, revision) VALUES (?1, ?2, ?3, 1)
+         ON CONFLICT (team_id, path) DO UPDATE
+         SET text = excluded.text, revision = revision + 1,
+             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+         RETURNING id, revision",
+        params![team, path, text],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let (user, agent) = match author {
+        Author::Person(user) => (Some(user.0), None),
+        Author::Agent(session) => (None, Some(session)),
+    };
+    conn.execute(
+        "INSERT INTO wiki_revisions (page_id, revision, text, user_id, session_id)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![id, revision, text, user, agent],
+    )?;
+    conn.execute(
+        "DELETE FROM wiki_revisions WHERE page_id = ?1 AND revision <= ?2",
+        params![id, revision - MAX_REVISIONS],
+    )?;
+    let updated_at = conn.query_row(
+        "SELECT updated_at FROM wiki_pages WHERE id = ?1",
+        [id],
+        |row| row.get(0),
+    )?;
+    Ok(Ok(Page {
+        path: path.to_owned(),
+        text: text.unwrap_or_default().to_owned(),
+        revision,
+        updated_at,
+    }))
+}
+
+/// One of a page's revisions: its number, its text (`None`: the page was deleted), who made it
+/// (`by`: the person's name, or the agent chat's title) and when.
+#[derive(Debug, PartialEq)]
+pub struct Revision {
+    pub revision: i64,
+    pub text: Option<String>,
+    pub author: Option<Author>,
+    pub by: Option<String>,
+    pub created_at: String,
+}
+
+/// Page `path`'s revisions, newest first; empty when the team has no such page.
+pub fn revisions(conn: &Connection, team: i64, path: &str) -> rusqlite::Result<Vec<Revision>> {
+    conn.prepare_cached(
+        "SELECT r.revision, r.text, r.user_id, r.session_id, r.created_at,
+                COALESCE(u.name, s.title) AS by
+         FROM wiki_revisions r JOIN wiki_pages p ON p.id = r.page_id
+         LEFT JOIN users u ON u.id = r.user_id
+         LEFT JOIN chat_sessions s ON s.id = r.session_id
+         WHERE p.team_id = ?1 AND p.path = ?2 ORDER BY r.revision DESC",
+    )?
+    .query_map(params![team, path], |row| {
+        let user: Option<i64> = row.get(2)?;
+        let agent: Option<i64> = row.get(3)?;
+        Ok(Revision {
+            revision: row.get(0)?,
+            text: row.get(1)?,
+            author: match (user, agent) {
+                (Some(user), _) => Some(Author::Person(UserId(user))),
+                (None, Some(agent)) => Some(Author::Agent(agent)),
+                (None, None) => None,
+            },
+            by: row.get("by")?,
+            created_at: row.get(4)?,
+        })
+    })?
+    .collect()
+}
+
+/// A page as the web app lists it.
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct WikiPageInfo {
+    pub path: String,
+    /// Its length, in characters.
+    pub chars: i64,
+    pub revision: i64,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct WikiPages {
+    /// By path.
+    pub pages: Vec<WikiPageInfo>,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct WikiPage {
+    pub path: String,
+    pub text: String,
+    pub revision: i64,
+    pub updated_at: String,
+}
+
+impl From<Page> for WikiPage {
+    fn from(page: Page) -> Self {
+        WikiPage {
+            path: page.path,
+            text: page.text,
+            revision: page.revision,
+            updated_at: page.updated_at,
+        }
+    }
+}
+
+/// A person's change to a page (`PUT .../wiki/page?path=`).
+#[derive(Debug, Deserialize, TS)]
+#[ts(export)]
+#[serde(deny_unknown_fields)]
+pub struct WikiWrite {
+    pub text: String,
+    /// The revision the change was made from; `null` for a new page. Another one now is a 409, so
+    /// two people's changes never overwrite each other unseen.
+    pub revision: Option<i64>,
+}
+
+/// A revision as the web app shows it.
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct WikiRevision {
+    pub revision: i64,
+    /// `null`: the page was deleted.
+    pub text: Option<String>,
+    /// The person's name, or the agent chat's title; `null` once they're gone.
+    pub by: Option<String>,
+    /// The agent's chat, when an agent made it.
+    pub agent: Option<i64>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct WikiRevisions {
+    /// Newest first.
+    pub revisions: Vec<WikiRevision>,
+}
+
+#[derive(Deserialize)]
+struct PrefixQuery {
+    prefix: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PathQuery {
+    path: String,
+    /// For a delete: the revision it was made from.
+    revision: Option<i64>,
+}
+
+pub fn routes() -> Router<Db> {
+    Router::new()
+        .route("/teams/{id}/wiki", get(list_pages))
+        .route(
+            "/teams/{id}/wiki/page",
+            get(get_page).put(put_page).delete(delete_page),
+        )
+        .route("/teams/{id}/wiki/revisions", get(page_revisions))
+}
+
+fn no_page(path: &str) -> ApiError {
+    ApiError::new(StatusCode::NOT_FOUND, format!("there is no page {path}"))
+}
+
+/// Runs `f` on team `team`'s wiki for `user`, a member of it. A team they may not use is told as
+/// one that doesn't exist.
+async fn as_member<T: Send + 'static>(
+    db: &Db,
+    user: UserId,
+    team: i64,
+    f: impl FnOnce(&mut Connection) -> rusqlite::Result<T> + Send + 'static,
+) -> Result<T, ApiError> {
+    db.call(move |conn| match teams::usable(conn, user, team)? {
+        Some(_) => f(conn).map(Some),
+        None => Ok(None),
+    })
+    .await?
+    .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such team"))
+}
+
+/// The team's pages, under `prefix` when one is given.
+async fn list_pages(
+    State(db): State<Db>,
+    Extension(user): Extension<UserId>,
+    UrlPath(team): UrlPath<i64>,
+    Query(query): Query<PrefixQuery>,
+) -> Result<Json<WikiPages>, ApiError> {
+    let prefix = query.prefix.unwrap_or_default();
+    let pages = as_member(&db, user, team, move |conn| list(conn, team, &prefix)).await?;
+    let pages = pages
+        .into_iter()
+        .map(|(path, chars, revision, updated_at)| WikiPageInfo {
+            path,
+            chars,
+            revision,
+            updated_at,
+        })
+        .collect();
+    Ok(Json(WikiPages { pages }))
+}
+
+async fn get_page(
+    State(db): State<Db>,
+    Extension(user): Extension<UserId>,
+    UrlPath(team): UrlPath<i64>,
+    Query(query): Query<PathQuery>,
+) -> Result<Json<WikiPage>, ApiError> {
+    let path = query.path.clone();
+    let page = as_member(&db, user, team, move |conn| read(conn, team, &path)).await?;
+    Ok(Json(page.ok_or_else(|| no_page(&query.path))?.into()))
+}
+
+/// Writes a page as `user` made it. 400 for a path or text it can't have, 409 when the page is
+/// at another revision than the one the change was made from.
+async fn put_page(
+    State(db): State<Db>,
+    Extension(user): Extension<UserId>,
+    UrlPath(team): UrlPath<i64>,
+    Query(query): Query<PathQuery>,
+    Json(input): Json<WikiWrite>,
+) -> Result<Json<WikiPage>, ApiError> {
+    let path = query.path;
+    let written = as_member(&db, user, team, move |conn| {
+        // A new page's change was made from no revision: one that exists now is stale.
+        let from = Some(input.revision.unwrap_or(0));
+        let tx = conn.transaction()?;
+        let written = write(
+            &tx,
+            team,
+            &path,
+            Some(&input.text),
+            Author::Person(user),
+            from,
+        )?;
+        tx.commit()?;
+        Ok(written)
+    })
+    .await?;
+    Ok(Json(written.map_err(refusal)?.into()))
+}
+
+/// Deletes a page as of the revision named; its history stays. 404 for none, 409 as `put_page`.
+async fn delete_page(
+    State(db): State<Db>,
+    Extension(user): Extension<UserId>,
+    UrlPath(team): UrlPath<i64>,
+    Query(query): Query<PathQuery>,
+) -> Result<StatusCode, ApiError> {
+    let Some(from) = query.revision else {
+        return Err(ApiError::bad_request(
+            "revision is needed: the one the delete was made from",
+        ));
+    };
+    let path = query.path.clone();
+    let done = as_member(&db, user, team, move |conn| {
+        let tx = conn.transaction()?;
+        if read(&tx, team, &path)?.is_none() {
+            return Ok(None);
+        }
+        let written = write(&tx, team, &path, None, Author::Person(user), Some(from))?;
+        tx.commit()?;
+        Ok(Some(written))
+    })
+    .await?;
+    match done {
+        None => Err(no_page(&query.path)),
+        Some(written) => written.map(|_| StatusCode::NO_CONTENT).map_err(refusal),
+    }
+}
+
+async fn page_revisions(
+    State(db): State<Db>,
+    Extension(user): Extension<UserId>,
+    UrlPath(team): UrlPath<i64>,
+    Query(query): Query<PathQuery>,
+) -> Result<Json<WikiRevisions>, ApiError> {
+    let path = query.path;
+    let revisions = as_member(&db, user, team, move |conn| revisions(conn, team, &path)).await?;
+    let revisions = revisions
+        .into_iter()
+        .map(|done| WikiRevision {
+            revision: done.revision,
+            text: done.text,
+            by: done.by,
+            agent: match done.author {
+                Some(Author::Agent(session)) => Some(session),
+                _ => None,
+            },
+            created_at: done.created_at,
+        })
+        .collect();
+    Ok(Json(WikiRevisions { revisions }))
+}
+
+fn refusal(refused: Refused) -> ApiError {
+    match refused {
+        Refused::Invalid(why) => ApiError::bad_request(why),
+        Refused::Stale { now } => ApiError::new(
+            StatusCode::CONFLICT,
+            format!("the page changed meanwhile, to revision {now}: load it again"),
+        ),
+    }
+}
+
+/// A wiki tool's call, checked when parsed (`tools::Tool::Wiki`).
+#[derive(Debug, PartialEq)]
+pub enum WikiCall {
+    List {
+        prefix: String,
+    },
+    Read {
+        path: String,
+        offset: usize,
+        limit: usize,
+    },
+    Search {
+        pattern: Pattern,
+        prefix: String,
+    },
+    Write {
+        path: String,
+        content: String,
+    },
+    Edit {
+        path: String,
+        old_text: String,
+        new_text: String,
+        replace_all: bool,
+    },
+}
+
+/// Runs `call` on team `team`'s wiki for agent `session`, in the caller's transaction.
+pub fn run(
+    conn: &Connection,
+    team: i64,
+    session: i64,
+    call: &WikiCall,
+) -> rusqlite::Result<Outcome> {
+    let author = Author::Agent(session);
+    Ok(match call {
+        WikiCall::List { prefix } => {
+            let pages = list(conn, team, prefix)?;
+            if pages.is_empty() {
+                return Ok(Outcome::ok(match prefix.as_str() {
+                    "" => "The team's wiki has no pages yet.".to_owned(),
+                    prefix => format!("No pages start with {prefix}."),
+                }));
+            }
+            let mut text: Vec<String> = pages
+                .iter()
+                .take(MAX_LISTED)
+                .map(|(path, chars, revision, updated)| {
+                    format!("{path} ({chars} characters, revision {revision}, {updated})")
+                })
+                .collect();
+            if pages.len() > MAX_LISTED {
+                text.push(format!(
+                    "[{} more: give a prefix to see them]",
+                    pages.len() - MAX_LISTED
+                ));
+            }
+            Outcome::ok(text.join("\n"))
+        }
+        WikiCall::Read {
+            path,
+            offset,
+            limit,
+        } => match read(conn, team, path)? {
+            None => Outcome::error(missing(path)),
+            Some(page) => numbered(&page.text, path, *offset, *limit),
+        },
+        WikiCall::Search { pattern, prefix } => {
+            let mut shown = Vec::new();
+            let mut found = 0;
+            for (path, ..) in list(conn, team, prefix)? {
+                let Some(page) = read(conn, team, &path)? else {
+                    continue;
+                };
+                let mut lines = Vec::new();
+                for (n, line) in page.text.lines().enumerate() {
+                    if pattern.regex().is_match(line.as_bytes()) {
+                        found += 1;
+                        if found <= MAX_MATCHES {
+                            lines.push(format!("{}: {line}", n + 1));
+                        }
+                    }
+                }
+                if !lines.is_empty() {
+                    shown.push(format!("{path}\n{}", lines.join("\n")));
+                }
+            }
+            if found == 0 {
+                Outcome::ok("No page matches.".to_owned())
+            } else {
+                let mut text = shown.join("\n\n");
+                if found > MAX_MATCHES {
+                    text.push_str(&format!(
+                        "\n[{MAX_MATCHES} of {found} matches shown: narrow the pattern or the prefix]"
+                    ));
+                }
+                Outcome::ok(text)
+            }
+        }
+        WikiCall::Write { path, content } => {
+            match write(conn, team, path, Some(content), author, None)? {
+                Ok(page) => Outcome::ok(format!("wrote {path}: revision {}", page.revision)),
+                Err(refused) => Outcome::error(refused_text(refused)),
+            }
+        }
+        WikiCall::Edit {
+            path,
+            old_text,
+            new_text,
+            replace_all,
+        } => {
+            let Some(page) = read(conn, team, path)? else {
+                return Ok(Outcome::error(missing(path)));
+            };
+            let replaced = file_tools::replace_text(
+                &page.text,
+                (old_text, new_text, *replace_all),
+                ("page", path),
+            );
+            match replaced {
+                Err(why) => Outcome::error(why),
+                Ok((text, done)) => {
+                    match write(conn, team, path, Some(&text), author, Some(page.revision))? {
+                        Ok(page) => Outcome::ok(format!(
+                            "edited {path}: {done}; revision {}",
+                            page.revision
+                        )),
+                        Err(refused) => Outcome::error(refused_text(refused)),
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn missing(path: &str) -> String {
+    format!("there is no page {path}; wiki_list shows the team's pages")
+}
+
+fn refused_text(refused: Refused) -> String {
+    match refused {
+        Refused::Invalid(why) => why,
+        Refused::Stale { now } => {
+            format!("the page changed meanwhile, to revision {now}: read it again")
+        }
+    }
+}
+
+/// `text`'s lines `offset` on, numbered as `files_read` numbers a file's, at most `limit`, then
+/// where to read on.
+fn numbered(text: &str, path: &str, offset: usize, limit: usize) -> Outcome {
+    let lines: Vec<&str> = text.lines().collect();
+    if text.is_empty() {
+        return Outcome::ok(format!("{path} is empty"));
+    }
+    if offset > lines.len() {
+        return Outcome::error(format!(
+            "offset {offset} is past the end: the page has {} lines",
+            lines.len()
+        ));
+    }
+    let end = (offset - 1 + limit).min(lines.len());
+    let mut out: String = lines[offset - 1..end]
+        .iter()
+        .enumerate()
+        .map(|(i, line)| format!("{:>6}\t{line}\n", offset + i))
+        .collect();
+    if end < lines.len() {
+        out.push_str(&format!(
+            "[lines {offset} to {end} shown; the page goes on: read again with offset {}]\n",
+            end + 1
+        ));
+    }
+    Outcome::ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sessions::tests::{insert_user, owner};
+
+    /// Ann, her team, and her chat 7, an agent's for the revisions it makes.
+    fn page(conn: &Connection) -> rusqlite::Result<(i64, UserId)> {
+        let ann = insert_user(conn, "ann@example.com");
+        let team = owner(conn, ann).team.id;
+        conn.execute(
+            "INSERT INTO chat_sessions (id, user_id, team_id, title, model)
+             VALUES (7, ?1, ?2, 'a', 'm')",
+            params![ann.0, team],
+        )?;
+        Ok((team, ann))
+    }
+
+    async fn send(
+        app: &Router,
+        method: axum::http::Method,
+        uri: &str,
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, serde_json::Value) {
+        use axum::body::Body;
+        use axum::http::{Request, header};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+        let mut req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::HOST, "127.0.0.1:7777");
+        let body = match body {
+            Some(json) => {
+                req = req.header(header::CONTENT_TYPE, "application/json");
+                Body::from(json.to_string())
+            }
+            None => Body::empty(),
+        };
+        let res = app.clone().oneshot(req.body(body).unwrap()).await.unwrap();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, json)
+    }
+
+    #[tokio::test]
+    async fn the_api_reads_and_writes_a_teams_pages_for_its_members_only() {
+        use axum::http::Method;
+        use serde_json::{Value, json};
+        let db = Db::open_in_memory().unwrap();
+        let (team, ann, bob) = db
+            .call(|conn| {
+                let (team, ann) = page(conn)?;
+                Ok((team, ann, insert_user(conn, "bob@example.com")))
+            })
+            .await
+            .unwrap();
+        let as_ann = routes().layer(Extension(ann)).with_state(db.clone());
+        let as_bob = routes().layer(Extension(bob)).with_state(db.clone());
+        let uri = format!("/teams/{team}/wiki/page?path=how/build");
+
+        let new = json!({ "text": "One.", "revision": null });
+        let (status, body) = send(&as_ann, Method::PUT, &uri, Some(new)).await;
+        assert_eq!((status, &body["revision"]), (StatusCode::OK, &json!(1)));
+        // An agent changes it while Ann's editor still holds revision 1: hers is refused.
+        db.call(move |conn| {
+            write(
+                conn,
+                team,
+                "how/build",
+                Some("Two."),
+                Author::Agent(7),
+                None,
+            )
+            .map(|_| ())
+        })
+        .await
+        .unwrap();
+        let stale = json!({ "text": "Mine.", "revision": 1 });
+        assert_eq!(
+            send(&as_ann, Method::PUT, &uri, Some(stale)).await.0,
+            StatusCode::CONFLICT
+        );
+        let (status, body) = send(&as_ann, Method::GET, &uri, None).await;
+        assert_eq!(
+            (status, &body["text"], &body["revision"]),
+            (StatusCode::OK, &json!("Two."), &json!(2))
+        );
+        // The history names the agent's chat and the person.
+        let history = format!("/teams/{team}/wiki/revisions?path=how/build");
+        let (_, history) = send(&as_ann, Method::GET, &history, None).await;
+        let made: Vec<(&Value, &Value)> = history["revisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| (&r["by"], &r["agent"]))
+            .collect();
+        assert_eq!(made[0], (&json!("a"), &json!(7)));
+        assert!(made[1].0.is_string() && made[1].1.is_null(), "{made:?}");
+        let (_, listed) = send(&as_ann, Method::GET, &format!("/teams/{team}/wiki"), None).await;
+        assert_eq!(listed["pages"][0]["path"], "how/build");
+        // A delete names the revision too.
+        let deleted = |revision| format!("{uri}&revision={revision}");
+        assert_eq!(
+            send(&as_ann, Method::DELETE, &deleted(1), None).await.0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            send(&as_ann, Method::DELETE, &deleted(2), None).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            send(&as_ann, Method::GET, &uri, None).await.0,
+            StatusCode::NOT_FOUND
+        );
+        // Bob isn't in Ann's team: to him it doesn't exist.
+        let write = json!({ "text": "x", "revision": null });
+        for (method, path, body) in [
+            (Method::GET, format!("/teams/{team}/wiki"), None),
+            (Method::GET, uri.clone(), None),
+            (Method::PUT, uri.clone(), Some(write)),
+        ] {
+            assert_eq!(
+                send(&as_bob, method, &path, body).await.0,
+                StatusCode::NOT_FOUND
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_page_keeps_every_revision_and_who_made_it() {
+        let db = crate::db::Db::open_in_memory().unwrap();
+        db.call(|conn| {
+            let (team, ann) = page(conn)?;
+            let first = write(
+                conn,
+                team,
+                "notes/build",
+                Some("one"),
+                Author::Person(ann),
+                None,
+            )?;
+            assert_eq!(first.as_ref().map(|p| p.revision), Ok(1));
+            write(
+                conn,
+                team,
+                "notes/build",
+                Some("two"),
+                Author::Agent(7),
+                None,
+            )?
+            .unwrap();
+            // A person's editor names the revision it edited: an older one is refused.
+            assert_eq!(
+                write(
+                    conn,
+                    team,
+                    "notes/build",
+                    Some("x"),
+                    Author::Person(ann),
+                    Some(1)
+                )?,
+                Err(Refused::Stale { now: 2 })
+            );
+            write(
+                conn,
+                team,
+                "notes/build",
+                None,
+                Author::Person(ann),
+                Some(2),
+            )?
+            .unwrap();
+            assert_eq!(read(conn, team, "notes/build")?, None, "deleted");
+            let history: Vec<(i64, Option<String>, Option<Author>)> =
+                revisions(conn, team, "notes/build")?
+                    .into_iter()
+                    .map(|r| (r.revision, r.text, r.author))
+                    .collect();
+            assert_eq!(
+                history,
+                [
+                    (3, None, Some(Author::Person(ann))),
+                    (2, Some("two".into()), Some(Author::Agent(7))),
+                    (1, Some("one".into()), Some(Author::Person(ann))),
+                ]
+            );
+            // Written again after a delete, it goes on from its last revision.
+            let again = write(
+                conn,
+                team,
+                "notes/build",
+                Some("back"),
+                Author::Agent(7),
+                None,
+            )?;
+            assert_eq!(again.map(|p| p.revision), Ok(4));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_limits_hold_and_only_the_newest_revisions_stay() {
+        let db = crate::db::Db::open_in_memory().unwrap();
+        db.call(|conn| {
+            let (team, ann) = page(conn)?;
+            let by = Author::Person(ann);
+            for bad in [
+                "",
+                "Index",
+                "a//b",
+                "../x",
+                "a/./b",
+                "/a",
+                "a b",
+                &"a".repeat(201),
+            ] {
+                let refused = write(conn, team, bad, Some("x"), by, None)?;
+                assert!(matches!(refused, Err(Refused::Invalid(_))), "{bad:?}");
+            }
+            assert!(write(conn, team, "ok/a-b_c.d/9", Some("x"), by, None)?.is_ok());
+            let long = "é".repeat(MAX_PAGE_CHARS + 1);
+            assert!(matches!(
+                write(conn, team, "big", Some(&long), by, None)?,
+                Err(Refused::Invalid(_))
+            ));
+            for _ in 0..MAX_REVISIONS + 5 {
+                write(conn, team, "busy", Some("x"), by, None)?.unwrap();
+            }
+            let kept = revisions(conn, team, "busy")?;
+            assert_eq!(kept.len() as i64, MAX_REVISIONS);
+            assert_eq!(kept.last().unwrap().revision, 6, "the oldest went");
+            // The page count: deleted pages don't count, and a full wiki takes no new page.
+            conn.execute(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?2)
+                 INSERT INTO wiki_pages (team_id, path, text, revision)
+                 SELECT ?1, 'p' || i, 'x', 1 FROM n",
+                params![team, MAX_PAGES - 2],
+            )?;
+            assert!(matches!(
+                write(conn, team, "one-more", Some("x"), by, None)?,
+                Err(Refused::Invalid(_))
+            ));
+            assert!(
+                write(conn, team, "busy", Some("still"), by, None)?.is_ok(),
+                "an edit isn't a new page"
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_tools_list_read_search_write_and_edit_as_the_file_tools_do() {
+        let db = crate::db::Db::open_in_memory().unwrap();
+        db.call(|conn| {
+            let (team, _) = page(conn)?;
+            let call = |call: WikiCall| run(conn, team, 7, &call).map(|o| (o.output, o.is_error));
+            let written = call(WikiCall::Write {
+                path: "how/build".into(),
+                content: "Build with pnpm check.\r\nIt takes 2 minutes.\r\n".into(),
+            })?;
+            assert_eq!(written, ("wrote how/build: revision 1".into(), false));
+            // The edit matches as files_edit does: CRLF text, an LF old_text.
+            let edited = call(WikiCall::Edit {
+                path: "how/build".into(),
+                old_text: "2 minutes.\n".into(),
+                new_text: "3 minutes.\n".into(),
+                replace_all: false,
+            })?;
+            assert_eq!(
+                edited,
+                (
+                    "edited how/build: replaced 1 occurrence, at line 2; revision 2".into(),
+                    false
+                )
+            );
+            let missing = call(WikiCall::Edit {
+                path: "how/build".into(),
+                old_text: "nope".into(),
+                new_text: "x".into(),
+                replace_all: false,
+            })?;
+            assert!(
+                missing.1 && missing.0.contains("read the page again"),
+                "{missing:?}"
+            );
+            assert_eq!(
+                call(WikiCall::Read {
+                    path: "how/build".into(),
+                    offset: 2,
+                    limit: 1
+                })?,
+                ("     2\tIt takes 3 minutes.\n".into(), false)
+            );
+            let first = call(WikiCall::Read {
+                path: "how/build".into(),
+                offset: 1,
+                limit: 1,
+            })?
+            .0;
+            assert!(first.ends_with("read again with offset 2]\n"), "{first}");
+            let found = call(WikiCall::Search {
+                pattern: Pattern::parse("(?i)PNPM").unwrap(),
+                prefix: "how/".into(),
+            })?;
+            assert_eq!(
+                found,
+                ("how/build\n1: Build with pnpm check.".into(), false)
+            );
+            let listed = call(WikiCall::List {
+                prefix: String::new(),
+            })?
+            .0;
+            assert!(
+                listed.starts_with("how/build (") && listed.contains(" characters, revision 2, "),
+                "{listed}"
+            );
+            let none = call(WikiCall::Read {
+                path: "nope".into(),
+                offset: 1,
+                limit: 10,
+            })?;
+            assert!(
+                none.1 && none.0.starts_with("there is no page nope"),
+                "{none:?}"
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+}

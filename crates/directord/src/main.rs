@@ -38,6 +38,7 @@ mod teams;
 mod tiers;
 mod tools;
 mod visibility;
+mod wiki;
 
 use std::collections::HashMap;
 use std::env::{self, VarError};

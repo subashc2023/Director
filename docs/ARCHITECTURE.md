@@ -228,6 +228,18 @@ features:
       take away from the hirer's: a toolset with none of them is hidden, and the rest of a shown
       one are denied. Its model comes after the call's `model` or `tier`, and a tier left unset
       is the hirer's model.
+    - **The team wiki** (`wiki.rs`, migration 39). Pages a team's people and agents share, in
+      the database so every member reaches them whatever machine they use: a path (lowercase
+      segments of `a-z0-9._-` joined by `/`, at most 200 characters) and its text (at most 64,000
+      characters; 2,000 pages a team), with every revision (the newest 200) and who made it, a
+      person or an agent's chat. The `wiki` toolset, in the chat's team, has `wiki_list`,
+      `wiki_read`, `wiki_search`, `wiki_write` and `wiki_edit`, which read and edit as the file
+      tools do (`wiki_edit` matches by `director_machine::file_tools::replace_text`); a change
+      and its result are one transaction. For people: `GET /api/teams/:id/wiki?prefix=`,
+      `GET/PUT/DELETE /api/teams/:id/wiki/page?path=` and `GET .../wiki/revisions?path=`; a
+      `PUT` or `DELETE` names the revision it was made from, and another one now is a 409, so
+      two people's changes never overwrite each other unseen. Only the team's members reach it;
+      anyone else gets a 404.
     - **Model tiers** (`tiers.rs`, migration 37). Each account may name a model for `fast`,
       `standard` and `strong` (`GET`/`PUT /api/models/tiers`, Settings → Models: a pinned model or
       a machine's). A hire names a caliber with `agents_delegate`'s `tier` instead of a `model`;

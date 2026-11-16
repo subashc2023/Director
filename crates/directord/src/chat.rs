@@ -76,6 +76,7 @@ use crate::sessions::{
 use crate::teams::{self, Team};
 use crate::tiers::{self, Tier};
 use crate::tools::{self, Delegation, Hire, NewAgent, Policy, Tool, ToolSettings, ToolsetInfo};
+use crate::wiki;
 
 mod hiring;
 
@@ -3632,6 +3633,24 @@ async fn run_tool(
             store_result(db, session, call, outcome, Some(ran_for)).await?;
             return Ok(CallStep::Answered);
         }
+        Tool::Wiki(wiki) => {
+            let Some(team) = settings.team else {
+                skip(db, session, call, &format!("not run: {NOT_IN_TEAM}")).await?;
+                return Ok(CallStep::Answered);
+            };
+            // A change and its result land together, so a crash leaves both or neither.
+            let call = call.clone();
+            db.call(move |conn| {
+                let started = Instant::now();
+                let tx = conn.transaction()?;
+                let outcome = wiki::run(&tx, team.id, session, &wiki)?;
+                let ran_for = Some(started.elapsed());
+                chat_store::insert_tool_result(&tx, session, &call, &outcome, ran_for)?;
+                tx.commit()
+            })
+            .await?;
+            return Ok(CallStep::Answered);
+        }
     };
     // Its folders passed this check when they were stored; it holds however they got there.
     if settings.machine.is_none() && !settings.this_computer {
@@ -4626,7 +4645,16 @@ mod tests {
         assert_eq!(messages[1], json!({ "role": "user", "content": "hi" }));
         assert_eq!(
             h.request_tools(0).unwrap(),
-            ["usage_openrouter_credits", "history_search", "history_read"]
+            [
+                "usage_openrouter_credits",
+                "history_search",
+                "history_read",
+                "wiki_list",
+                "wiki_read",
+                "wiki_search",
+                "wiki_write",
+                "wiki_edit"
+            ]
         );
     }
 
@@ -6889,7 +6917,7 @@ mod tests {
         assert_eq!(session["hidden_toolsets"], json!(["usage"]));
         assert_eq!(
             session["tool_policies"],
-            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "agents_delegate": "allow", "agents_overview": "allow" })
+            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "agents_delegate": "allow", "agents_overview": "allow" })
         );
         assert_eq!(session["awaiting_approval"], Value::Null);
         assert_eq!(session["running"], true);
@@ -6901,7 +6929,15 @@ mod tests {
         assert_eq!(h.fake.seen()[0].body["model"], "other/model");
         assert_eq!(
             h.request_tools(0).unwrap(),
-            ["history_search", "history_read"]
+            [
+                "history_search",
+                "history_read",
+                "wiki_list",
+                "wiki_read",
+                "wiki_search",
+                "wiki_write",
+                "wiki_edit"
+            ]
         );
         assert_eq!(kinds(&h.transcript_of(2).await), ["user", "assistant"]);
         assert!(h.transcript().await.is_empty());
@@ -7115,32 +7151,32 @@ mod tests {
         };
         assert_eq!(
             patch(json!({})).await,
-            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "agents_delegate": "allow", "agents_overview": "allow" }),
+            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "agents_delegate": "allow", "agents_overview": "allow" }),
             "every tool shows, allow by default"
         );
         assert_eq!(
             patch(json!({ "tool_policies": { "files_write": "ask" } })).await,
-            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "agents_delegate": "allow", "agents_overview": "allow" })
+            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "agents_delegate": "allow", "agents_overview": "allow" })
         );
         // The next PATCH names other tools: write_file keeps its policy.
         assert_eq!(
             patch(json!({ "tool_policies": { "usage_openrouter_credits": "deny", "history_search": "ask" } }))
                 .await,
-            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "agents_delegate": "allow", "agents_overview": "allow" })
+            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "agents_delegate": "allow", "agents_overview": "allow" })
         );
         // Naming a tool sets it, allow included, and the others stay.
         assert_eq!(
             patch(json!({ "tool_policies": { "files_write": "allow" } })).await,
-            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "agents_delegate": "allow", "agents_overview": "allow" })
+            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "agents_delegate": "allow", "agents_overview": "allow" })
         );
         // Other fields, and an empty map, leave them be.
         assert_eq!(
             patch(json!({ "model": "a/b", "hidden_toolsets": ["usage"] })).await,
-            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "agents_delegate": "allow", "agents_overview": "allow" })
+            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "agents_delegate": "allow", "agents_overview": "allow" })
         );
         assert_eq!(
             patch(json!({ "tool_policies": {} })).await,
-            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "agents_delegate": "allow", "agents_overview": "allow" })
+            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "agents_delegate": "allow", "agents_overview": "allow" })
         );
     }
 
@@ -7825,7 +7861,17 @@ mod tests {
         let entries = h.say("work it out").await;
 
         // The request left the toolset's tools out of `tools`; the prompt names no tool.
-        assert_eq!(h.request_tools(0).unwrap(), ["usage_openrouter_credits"]);
+        assert_eq!(
+            h.request_tools(0).unwrap(),
+            [
+                "usage_openrouter_credits",
+                "wiki_list",
+                "wiki_read",
+                "wiki_search",
+                "wiki_write",
+                "wiki_edit"
+            ]
+        );
         let prompt = h.request_messages(0)[0]["content"]
             .as_str()
             .unwrap()
@@ -7863,11 +7909,19 @@ mod tests {
         )
         .await;
         h.say("one").await;
-        assert_eq!(h.request_tools(0).unwrap().len(), 3);
+        assert_eq!(h.request_tools(0).unwrap().len(), 8);
         h.say_in(other, "two").await;
         assert_eq!(
             h.request_tools(1).unwrap(),
-            ["history_search", "history_read"]
+            [
+                "history_search",
+                "history_read",
+                "wiki_list",
+                "wiki_read",
+                "wiki_search",
+                "wiki_write",
+                "wiki_edit"
+            ]
         );
     }
 
@@ -7878,7 +7932,7 @@ mod tests {
             &app(&h),
             Method::PATCH,
             &format!("/sessions/{SESSION}"),
-            Some(json!({ "hidden_toolsets": ["usage", "history"] })),
+            Some(json!({ "hidden_toolsets": ["usage", "history", "wiki"] })),
         )
         .await;
         h.say("hi").await;
@@ -7935,7 +7989,15 @@ mod tests {
         h.say("two").await;
         h.say("three").await;
 
-        let history = ["history_search", "history_read"];
+        let history = [
+            "history_search",
+            "history_read",
+            "wiki_list",
+            "wiki_read",
+            "wiki_search",
+            "wiki_write",
+            "wiki_edit",
+        ];
         assert_eq!(h.request_tools(0).unwrap(), history);
         assert_eq!(
             h.request_tools(1).unwrap(),
@@ -8006,7 +8068,15 @@ mod tests {
             .iter()
             .map(|t| t["function"]["name"].as_str().unwrap())
             .collect();
-        let offered = ["history_search", "history_read"];
+        let offered = [
+            "history_search",
+            "history_read",
+            "wiki_list",
+            "wiki_read",
+            "wiki_search",
+            "wiki_write",
+            "wiki_edit",
+        ];
         assert_eq!(names, offered);
 
         // Its next message freezes them.
@@ -8109,7 +8179,7 @@ mod tests {
         // The prompt holds the change, so the message comes as it was written.
         assert_eq!(second.last().unwrap()["content"], "second");
         assert_eq!(
-            h.request_tools(1).unwrap()[3..],
+            h.request_tools(1).unwrap()[8..],
             [
                 "files_list",
                 "files_read",
@@ -8520,6 +8590,7 @@ mod tests {
             [
                 ("usage", "Usage"),
                 ("history", "History"),
+                ("wiki", "Wiki"),
                 ("files", "Files"),
                 ("shell", "Shell"),
                 ("agents", "Agents")
@@ -8539,6 +8610,7 @@ mod tests {
         assert_eq!(
             needs,
             [
+                (false, false),
                 (false, false),
                 (false, false),
                 (true, false),
@@ -8562,6 +8634,11 @@ mod tests {
                 ("usage_openrouter_credits", false),
                 ("history_search", false),
                 ("history_read", false),
+                ("wiki_list", false),
+                ("wiki_read", false),
+                ("wiki_search", false),
+                ("wiki_write", true),
+                ("wiki_edit", true),
                 ("files_list", false),
                 ("files_read", false),
                 ("files_search", false),
@@ -8572,7 +8649,7 @@ mod tests {
                 ("agents_overview", false)
             ]
         );
-        assert_eq!(body[2]["tools"].as_array().unwrap().len(), 5);
+        assert_eq!(body[3]["tools"].as_array().unwrap().len(), 5);
         assert!(
             tools
                 .iter()
@@ -8695,7 +8772,7 @@ mod tests {
             &app,
             Method::PATCH,
             &format!("/sessions/{SESSION}"),
-            Some(json!({ "hidden_toolsets": ["usage", "history"] })),
+            Some(json!({ "hidden_toolsets": ["usage", "history", "wiki"] })),
         )
         .await;
         let (_, hidden) = call(&app, Method::GET, &uri, None).await;
@@ -8956,6 +9033,47 @@ mod tests {
         assert_eq!(
             got[5],
             ("c6".to_owned(), "     1\tTOKEN=x\n".to_owned(), false)
+        );
+    }
+
+    /// A chat writes, edits and reads its team's wiki; each change is a revision by its chat.
+    #[tokio::test]
+    async fn a_chat_writes_edits_and_reads_its_teams_wiki() {
+        let write = json!({ "path": "how/build", "content": "Run pnpm check.\n" });
+        let edit = json!({ "path": "how/build", "old_text": "pnpm check", "new_text": "pnpm check, 2 min" });
+        let read = json!({ "path": "how/build" });
+        let h = harness(vec![
+            calls_reply(&[
+                ("w", "wiki_write", &write.to_string()),
+                ("e", "wiki_edit", &edit.to_string()),
+                ("r", "wiki_read", &read.to_string()),
+            ]),
+            text_reply("Filed."),
+        ])
+        .await;
+        let entries = h.say("File how to build.").await;
+
+        assert_eq!(
+            results(&entries),
+            [
+                ("w".into(), "wrote how/build: revision 1".into(), false),
+                (
+                    "e".into(),
+                    "edited how/build: replaced 1 occurrence, at line 1; revision 2".into(),
+                    false
+                ),
+                ("r".into(), "     1\tRun pnpm check, 2 min.\n".into(), false),
+            ]
+        );
+        let team = team_of(&h.db, h.user).id;
+        let history =
+            h.db.call(move |conn| wiki::revisions(conn, team, "how/build"))
+                .await
+                .unwrap();
+        assert!(
+            history
+                .iter()
+                .all(|r| r.author == Some(wiki::Author::Agent(SESSION)))
         );
     }
 
@@ -10830,7 +10948,15 @@ mod tests {
         // A denied tool stays offered; a hidden one doesn't.
         assert_eq!(
             h.request_tools(0).unwrap(),
-            ["history_search", "history_read"]
+            [
+                "history_search",
+                "history_read",
+                "wiki_list",
+                "wiki_read",
+                "wiki_search",
+                "wiki_write",
+                "wiki_edit"
+            ]
         );
         assert_valid(&entries);
         assert_eq!(
@@ -11527,8 +11653,8 @@ mod tests {
     }
 
     /// Makes `session` its account's foreman with a budget of `budget` nanodollars, and a reply
-    /// limit of 1000 tokens: a call to `vendor/model` with a prompt under 2000 tokens can then
-    /// cost between $0.005 and $0.007.
+    /// limit of 1000 tokens: a call to `vendor/model` with a prompt under 3000 tokens can then
+    /// cost between $0.005 and $0.008.
     async fn make_foreman(h: &Harness, session: i64, budget: i64) {
         h.db.call(move |conn| {
             conn.execute(
@@ -11655,7 +11781,7 @@ mod tests {
         g.arrived.wait(0).await;
         let held = agent_budget(&h, SESSION).await.unwrap();
         assert!(
-            (usd(5_000_000)..=usd(7_000_000)).contains(&held.reserved),
+            (usd(5_000_000)..=usd(8_000_000)).contains(&held.reserved),
             "{held:?}"
         );
         assert_eq!(
@@ -11849,7 +11975,7 @@ mod tests {
         script.push(text_reply("Noted."));
         let mut h = harness(script).await;
         read_prices_from_the_fake(&mut h);
-        // Each call can cost $0.005 to $0.007: one fits the foreman's $0.01, two don't.
+        // Each call can cost $0.005 to $0.008: one fits the foreman's $0.01, two don't.
         make_foreman(&h, SESSION, 10_000_000).await;
         let first = hire(&h, SESSION, "worker", 10_000_000).await;
         let second = hire(&h, SESSION, "worker", 10_000_000).await;
@@ -12499,7 +12625,7 @@ mod tests {
         // Its tools: files_read, files_search and shell_run, of the hirer's.
         assert_eq!(
             session["hidden_toolsets"],
-            json!(["agents", "history", "usage"])
+            json!(["agents", "history", "usage", "wiki"])
         );
         assert_eq!(
             (

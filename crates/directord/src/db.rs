@@ -766,6 +766,28 @@ const MIGRATIONS: &[&str] = &[
     // wasn't hired, and one hired before types. Only adds.
     "ALTER TABLE chat_sessions ADD COLUMN agent_type TEXT
         CHECK (agent_type IS NULL OR (json_valid(agent_type) AND role IN ('manager', 'worker')));",
+    // 39: the team wiki (`wiki`). A page is a team's path and its text (NULL: deleted; its
+    // history stays) at its newest revision; each revision names who made it, a person or an
+    // agent's chat (NULL once that is gone). Only adds.
+    "CREATE TABLE wiki_pages (
+        id         INTEGER PRIMARY KEY,
+        team_id    INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+        path       TEXT NOT NULL CHECK (length(path) BETWEEN 1 AND 200),
+        text       TEXT,
+        revision   INTEGER NOT NULL CHECK (revision >= 1),
+        updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        UNIQUE (team_id, path)
+    ) STRICT;
+    CREATE TABLE wiki_revisions (
+        page_id    INTEGER NOT NULL REFERENCES wiki_pages(id) ON DELETE CASCADE,
+        revision   INTEGER NOT NULL,
+        text       TEXT,
+        user_id    INTEGER REFERENCES users(id) ON DELETE SET NULL,
+        session_id INTEGER REFERENCES chat_sessions(id) ON DELETE SET NULL,
+        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        PRIMARY KEY (page_id, revision),
+        CHECK (user_id IS NULL OR session_id IS NULL)
+    ) STRICT;",
 ];
 
 /// The schema version this build writes: the number of migrations.

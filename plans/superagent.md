@@ -102,6 +102,17 @@ pushed).
     so no two calls race to the fake. Not on a QA daemon: the harness runs the same path, and
     the plan's QA run would add only the HTTP layer the other tests cover.
 - Phase 3 is done; Phases 4 (team wiki) and 5 (manual and library) are next.
+- Phase 4 build order: `f64fcf6` makes `files_edit`'s matching public (`replace_text`,
+  refactor); then 4a+b the storage, the `wiki` toolset and the API in one commit (the API is what
+  uses a person's revisions, and dead code fails clippy); 4c the index in every chat's system
+  entry; 4d the prompts' learning loop; 4e the web app's Wiki page; 4f end to end.
+  - 4a+b **built:** migration 39 (the plan's two tables, numbered 39). A `PUT`/`DELETE` names the
+    revision it was made from (0 or `null` for a new page); an agent's writes don't, since it
+    reads and writes in one call. Toolset order: after history. The new toolset moved the tests'
+    pinned tool lists (scratchpad `wiki_pins.py`, exact replacements, counted), the foreman's
+    worst case (prompt now about 2,400 tokens: the `make_foreman` range is $0.005 to $0.008),
+    and `a_huge_unknown_tool_name_is_not_echoed_whole` now checks the echo is the name's first
+    64 characters, where it bounded the whole message, which lists every tool.
 
 ## Goal
 
