@@ -193,7 +193,7 @@ pub enum Op {
         challenge: u64,
         credential: Box<webauthn_rs::prelude::PublicKeyCredential>,
     },
-    /// Locks the machine now. Answered `Lock`.
+    /// Locks the machine now, stopping the shells it is running. Answered `Lock`.
     Lock,
 }
 
@@ -303,18 +303,24 @@ impl Shared {
     }
 
     /// Serves `roots` under `limits` from now on. Requests already running keep the set they
-    /// started with. A lock made from the same settings as the one in use is that one, unlock
-    /// and all; a changed lock starts locked.
+    /// started with, except shells under a new lock. A lock made from the same settings as the
+    /// one in use is that one, unlock and all; a changed lock starts locked, and stops the shells
+    /// that are running.
     pub fn reload(&self, roots: Roots, mut limits: Limits) {
         let mut serving = self
             .serving
             .write()
             .expect("the serving lock is never poisoned");
+        let mut kept = false;
         if let (Ok(current), Some(new)) = (&*serving, &limits.lock)
             && let Some(old) = &current.limits.lock
             && old.is_same(new)
         {
             limits.lock = Some(Arc::clone(old));
+            kept = true;
+        }
+        if limits.lock.is_some() && !kept {
+            self.shells.cancel_all();
         }
         *serving = Ok(Arc::new(Serving { roots, limits }));
     }
@@ -449,6 +455,8 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
         Op::Lock => {
             if let Some(lock) = &serving.limits.lock {
                 lock.close();
+                // Locked, nothing runs: shells started while it was open stop too.
+                shared.shells.cancel_all();
             }
             Answer::Lock(serving.limits.lock_state(now))
         }
@@ -984,6 +992,75 @@ mod tests {
             serve(write(&ws, "e.txt", false, true), &data),
             Answer::NeedsUnlock
         ));
+    }
+
+    /// Lock now, and a lock pinned again, stop the shells running: locked, nothing runs.
+    #[test]
+    fn locking_stops_the_shells_running() {
+        let (_root, ws, data) = tree();
+        let (lock, mut soft, passkey) = locked(12);
+        data.reload(
+            Roots::All,
+            Limits {
+                shell: true,
+                lock: Some(lock),
+            },
+        );
+        let command = if cfg!(windows) {
+            "Set-Content started.txt x; Start-Sleep 60"
+        } else {
+            "touch started.txt; sleep 60"
+        };
+        let shell = || Op::Run {
+            call_id: "c1".to_owned(),
+            folders: vec![ws.to_str().unwrap().to_owned()],
+            tool: "shell".to_owned(),
+            arguments: serde_json::json!({ "command": command }).to_string(),
+            ask: false,
+            approved: true,
+        };
+        for lock_now in [true, false] {
+            let _ = fs::remove_file(ws.join("started.txt"));
+            assert!(matches!(
+                unlock(&data, &mut soft),
+                Answer::Lock(LockState::Unlocked { .. })
+            ));
+            let started = Instant::now();
+            std::thread::scope(|scope| {
+                let running = scope.spawn(|| serve(shell(), &data));
+                let deadline = Instant::now() + std::time::Duration::from_secs(20);
+                while !ws.join("started.txt").exists() {
+                    assert!(Instant::now() < deadline, "the shell didn't start in 20 s");
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                if lock_now {
+                    assert!(matches!(
+                        serve(Op::Lock, &data),
+                        Answer::Lock(LockState::Locked)
+                    ));
+                } else {
+                    let repinned =
+                        Lock::new("http://localhost:7787", vec![passkey.clone()], 12, 1).unwrap();
+                    data.reload(
+                        Roots::All,
+                        Limits {
+                            shell: true,
+                            lock: Some(Arc::new(repinned)),
+                        },
+                    );
+                }
+                match running.join().unwrap() {
+                    Answer::Ran(outcome) => {
+                        assert!(outcome.output.starts_with("stopped"), "{outcome:?}");
+                    }
+                    other => panic!("{other:?}"),
+                }
+            });
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(40),
+                "lock now: {lock_now}"
+            );
+        }
     }
 
     #[test]

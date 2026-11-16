@@ -164,7 +164,7 @@ impl Shells {
         false
     }
 
-    /// Stops every running shell: the serving program is stopping.
+    /// Stops every running shell: the serving program is stopping, or its lock closed.
     pub fn cancel_all(&self) {
         for stopped in self.lock().running.values() {
             stopped.store(true, Ordering::SeqCst);
