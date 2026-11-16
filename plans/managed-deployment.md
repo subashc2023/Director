@@ -1,7 +1,7 @@
 # Phase E: managed deployment
 
-Status: **approved 2026-11-15 with the four picks. Steps 1 to 6 are built (not pushed); step 7,
-deploy day, waits for you.** Parent plan: `plans/v1-roadmap.md`, phase E.
+Status: **approved 2026-11-15 with the four picks. Steps 1 to 6 are built and pushed (to
+371f81f); step 7, deploy day, waits for you.** Parent plan: `plans/v1-roadmap.md`, phase E.
 Follows phase D (`plans/foreman.md`), which is built, pushed and deployed to TOWER's 7777.
 
 ## Progress
