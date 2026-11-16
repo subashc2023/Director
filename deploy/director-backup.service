@@ -8,8 +8,10 @@ Type=oneshot
 User=director
 Group=director-backup
 ExecStart=/opt/director/current/deploy/backup.sh
-# The database is read, and its -shm file written, in the daemon's state directory.
-StateDirectory=director
+# The database is read, and its -shm file written, in the daemon's state directory. Named here
+# rather than as StateDirectory=, which would set the directory to its own mode (0755 unless
+# told) and every file in it to this unit's group, on each run.
+ReadWritePaths=/var/lib/director
 # Readable by the director-backup group (pull-backup.ps1's user), no one else: backup.sh sets
 # the umask, and the group comes from here.
 ReadWritePaths=/var/backups/director
