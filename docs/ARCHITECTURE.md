@@ -151,7 +151,6 @@ features:
       it is at least 1. A call's timeout grows with its limit (`plans/reply-length.md`).
   - **Tools come in toolsets:**
     - `usage`: `get_budget`, which reads Usage;
-    - `calculator`: `calculate`, arithmetic in 64-bit floating point, for testing tool calls;
     - `history`: `history_search` and `history_read`, which find and read what a compaction took
       out of the model's context (below);
     - `agents`: `delegate` and `overview`, offered only to a foreman or a manager (below).

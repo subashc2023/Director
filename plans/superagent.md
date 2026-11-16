@@ -34,6 +34,15 @@ pushed).
 - Phase 1, the `history` toolset: built as below, with two changes from the plan (see "As
   built" under Phase 1). Its harness test fails when the search is let past the compaction
   (it finds 3 entries, not 1). `cargo test -p directord`: 645 passed, three runs in a row.
+- Before Phase 2, `direct-providers` merged in (`f4ff365`, clean, `pnpm check` passed): the rename
+  must see the shared-machine-models work, which took migration 34. So this plan's migrations
+  are 35 on.
+- Phase 2, in three commits, **steps 2 and 3 swapped**: dropping the calculator before the
+  rename saves renaming its 112 test literals only to delete them.
+  - Step 1 `6014abb`: every lookup goes through `tools::canonical`; `Op::Run` and the sentinel
+    get the machine's own name (`tools::machine_name`). Tests unchanged.
+  - Step 2: the Calculator is gone, with migration 35 (its test fails with the policy cleanup
+    disabled). The tests use `history_search` as their cheap tool instead.
 
 ## Goal
 
@@ -230,8 +239,9 @@ the two can't collide.
   will carry the machine's own name for the call (`read_file`, `shell`), taken from the parsed
   `FileTool`/`ShellCall`, so every `director-machine` already installed keeps working. A test
   checks that a `files_read` call reaches the machine as `read_file`.
-- **Stored settings.** Migration 34 renames the keys of `chat_sessions.tool_policies` and drops
-  `calculator` from `hidden_toolsets`, as migration 28 did for Projects.
+- **Stored settings.** Migration 35 drops `calculator` from `hidden_toolsets` and `calculate`
+  from `tool_policies`, as migration 28 did for Projects, and migration 36 renames the keys of
+  `chat_sessions.tool_policies` (numbers as built: 34 is the shared machine models').
 - **History is never rewritten.** Old tool calls and results keep the names they were made under.
 
 **Steps.**

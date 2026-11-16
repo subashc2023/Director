@@ -3975,8 +3975,8 @@ enum CallStep {
 /// that its policy allows is reviewed before it stops: the sentinel may deny it instead, and Run
 /// anyway's allowance runs it. Otherwise the tool runs. An approved call skips only the deny,
 /// review and ask checks; its result keeps the review that left it to the user.
-/// `get_budget`, `calculate` and the read-only file tools change nothing, so they run first and
-/// their result is stored after. A file tool that writes can't share a transaction with the disk,
+/// `get_budget`, the history tools and the read-only file tools change nothing, so they run first
+/// and their result is stored after. A file tool that writes can't share a transaction with the disk,
 /// so the session marks it running before asking the machine (`running_call_id`) and clears the
 /// mark with its result, or when the machine asks for approval: a crash in between leaves
 /// "outcome unknown" (`chat_store::repair`). `shell` counts as writing, and is the one call `stop`
@@ -4051,13 +4051,6 @@ async fn run_tool(
             };
             let started = Instant::now();
             let outcome = tools::get_budget(&env.openrouter, team).await;
-            let ran_for = started.elapsed();
-            store_result(db, session, call, outcome, Some(ran_for)).await?;
-            return Ok(CallStep::Answered);
-        }
-        Tool::Calculate { expression } => {
-            let started = Instant::now();
-            let outcome = tools::calculate(&expression);
             let ran_for = started.elapsed();
             store_result(db, session, call, outcome, Some(ran_for)).await?;
             return Ok(CallStep::Answered);
@@ -4609,9 +4602,9 @@ mod tests {
     /// The id of the session `harness` creates for its user.
     const SESSION: i64 = 1;
 
-    /// The arguments of a `calculate` call that answers "1": a tool any chat may call, which needs
-    /// no folder and changes nothing.
-    const ONE: &str = r#"{"expression":"1"}"#;
+    /// The arguments of a `history_search` call, which answers `tools::NOTHING_COMPACTED` before a
+    /// compaction: a tool any chat may call, which needs no folder and changes nothing.
+    const SEARCH: &str = r#"{"pattern":"x"}"#;
 
     /// The notice after the user's Stop cut a call whose provider reports costs.
     const STOPPED_UNPRICED: &str =
@@ -5081,7 +5074,7 @@ mod tests {
         assert_eq!(messages[1], json!({ "role": "user", "content": "hi" }));
         assert_eq!(
             h.request_tools(0).unwrap(),
-            ["get_budget", "calculate", "history_search", "history_read"]
+            ["get_budget", "history_search", "history_read"]
         );
     }
 
@@ -5089,10 +5082,10 @@ mod tests {
     async fn a_tool_call_runs_stores_its_result_and_the_model_answers() {
         let h = harness(vec![
             calls_reply(&[
-                ("c1", "calculate", r#"{"expression":"2 + 3"}"#),
-                ("c2", "calculate", r#"{"expression":"2 * 3"}"#),
+                ("c1", "history_search", SEARCH),
+                ("c2", "history_read", r#"{"from":1,"limit":1}"#),
             ]),
-            text_reply("5 and 6."),
+            text_reply("Nothing compacted, and your message."),
         ])
         .await;
         let entries = h.say("work it out").await;
@@ -5125,7 +5118,7 @@ mod tests {
                 output.as_str(),
                 *is_error
             ),
-            ("c1", "calculate", "5", false)
+            ("c1", "history_search", tools::NOTHING_COMPACTED, false)
         );
         let ChatEntry::ToolResult {
             tool_call_id,
@@ -5135,7 +5128,8 @@ mod tests {
         else {
             panic!()
         };
-        assert_eq!((tool_call_id.as_str(), output.as_str()), ("c2", "6"));
+        assert_eq!(tool_call_id, "c2");
+        assert!(output.contains("\nwork it out\n"), "{output}");
 
         // The second request carries the first reply (tool calls and reasoning, passed back
         // unchanged) and both results.
@@ -5225,9 +5219,9 @@ mod tests {
     async fn bad_arguments_and_unknown_tools_become_error_results_and_the_loop_goes_on() {
         let h = harness(vec![
             calls_reply(&[
-                ("a", "calculate", "{"),
+                ("a", "history_search", "{"),
                 ("b", "frobnicate", "{}"),
-                ("c", "calculate", r#"{"expression":1}"#),
+                ("c", "history_search", r#"{"pattern":1}"#),
             ]),
             text_reply("Sorry, that failed."),
         ])
@@ -5262,7 +5256,7 @@ mod tests {
     async fn the_200th_model_call_is_the_last_and_a_notice_says_how_to_go_on() {
         let calls = TURN_LIMITS.model_calls;
         let script = (0..=calls)
-            .map(|i| calls_reply(&[(&format!("c{i}"), "calculate", ONE)]))
+            .map(|i| calls_reply(&[(&format!("c{i}"), "history_search", SEARCH)]))
             .collect();
         let h = harness(script).await;
         let entries = h.say("loop forever").await;
@@ -5448,7 +5442,7 @@ mod tests {
     #[tokio::test]
     async fn more_tool_calls_than_the_cap_get_not_run_results() {
         let calls: Vec<(String, &str, &str)> = (0..MAX_TOOL_CALLS_PER_REPLY + 1)
-            .map(|i| (format!("c{i}"), "calculate", ONE))
+            .map(|i| (format!("c{i}"), "history_search", SEARCH))
             .collect();
         let refs: Vec<(&str, &str, &str)> = calls
             .iter()
@@ -5476,9 +5470,12 @@ mod tests {
         let hook_slot = Arc::clone(&slot);
         let h = harness(vec![
             // Stopped as it arrives, and never answered.
-            calls_reply(&[("a", "calculate", ONE), ("b", "calculate", ONE)])
-                .on_request(move || hook_slot.get().unwrap().stop_turn(SESSION))
-                .wait_for(Arc::new(Notify::new())),
+            calls_reply(&[
+                ("a", "history_search", SEARCH),
+                ("b", "history_search", SEARCH),
+            ])
+            .on_request(move || hook_slot.get().unwrap().stop_turn(SESSION))
+            .wait_for(Arc::new(Notify::new())),
             text_reply("back again"),
         ])
         .await;
@@ -5587,7 +5584,7 @@ mod tests {
         let h = harness(vec![streams_then_holds(&[
             delta(json!({ "content": "Let me check" })),
             delta(json!({ "tool_calls": [{ "index": 0, "id": "c1", "type": "function",
-                                           "function": { "name": "calculate", "arguments": "{\"expression\":" } }] })),
+                                           "function": { "name": "history_search", "arguments": "{\"pattern\":" } }] })),
             // Text after the call's first part, so the test knows that part has arrived.
             delta(json!({ "content": "." })),
         ])])
@@ -5626,8 +5623,8 @@ mod tests {
                 "type": "message",
                 "model": "claude-haiku-5-5-20261007",
                 "content": [
-                    { "type": "tool_use", "id": "toolu_a", "name": "calculate", "input": { "expression": "1" } },
-                    { "type": "tool_use", "id": "toolu_b", "name": "calculate", "input": { "expression": "1" } },
+                    { "type": "tool_use", "id": "toolu_a", "name": "history_search", "input": { "pattern": "x" } },
+                    { "type": "tool_use", "id": "toolu_b", "name": "history_search", "input": { "pattern": "x" } },
                 ],
                 "stop_reason": "tool_use",
                 "usage": { "input_tokens": 30, "output_tokens": 5 },
@@ -5939,8 +5936,8 @@ mod tests {
     #[tokio::test]
     async fn stopping_one_session_leaves_another_session_running() {
         let g = gated(vec![
-            calls_reply(&[("a", "calculate", ONE)]),
-            calls_reply(&[("b", "calculate", ONE)]),
+            calls_reply(&[("a", "history_search", SEARCH)]),
+            calls_reply(&[("b", "history_search", SEARCH)]),
         ]);
         // The session that runs on makes one more call, which answers.
         let mut script = g.replies;
@@ -5982,14 +5979,14 @@ mod tests {
             .into_iter()
             .map(|(_, output, is_error)| (output, is_error))
             .collect();
-        assert_eq!(ran, [("1".to_owned(), false)]);
+        assert_eq!(ran, [(tools::NOTHING_COMPACTED.to_owned(), false)]);
     }
 
     #[tokio::test]
     async fn shutdown_stops_every_running_turn() {
         let g = gated(vec![
-            calls_reply(&[("a", "calculate", ONE)]),
-            calls_reply(&[("b", "calculate", ONE)]),
+            calls_reply(&[("a", "history_search", SEARCH)]),
+            calls_reply(&[("b", "history_search", SEARCH)]),
         ]);
         let h = harness(g.replies).await;
         let other = h.new_session("vendor/model").await;
@@ -6124,7 +6121,7 @@ mod tests {
     #[tokio::test]
     async fn the_next_request_view_is_the_body_the_call_sends() {
         let g = gated(vec![
-            calls_reply(&[("c1", "calculate", ONE)]),
+            calls_reply(&[("c1", "history_search", SEARCH)]),
             text_reply("1."),
         ]);
         let h = harness(g.replies).await;
@@ -6702,7 +6699,7 @@ mod tests {
     #[tokio::test]
     async fn the_events_stream_sends_a_stored_reply_before_the_next_call_replaces_it() {
         let g = gated(vec![
-            calls_reply(&[("c1", "calculate", ONE)]),
+            calls_reply(&[("c1", "history_search", SEARCH)]),
             text_reply("1."),
         ]);
         let h = harness(g.replies).await;
@@ -6848,7 +6845,7 @@ mod tests {
     #[tokio::test]
     async fn a_message_queued_mid_turn_reaches_the_model_after_the_tool_results() {
         let g = gated(vec![
-            calls_reply(&[("c1", "calculate", ONE)]),
+            calls_reply(&[("c1", "history_search", SEARCH)]),
             text_reply("Noted, and done."),
         ]);
         let h = harness(g.replies).await;
@@ -7004,7 +7001,7 @@ mod tests {
         let g = gated(vec![
             text_reply("hi"),
             text_reply("and hi again"),
-            calls_reply(&[("a", "calculate", ONE)]),
+            calls_reply(&[("a", "history_search", SEARCH)]),
             text_reply("Made."),
             text_reply("Said so."),
         ]);
@@ -7040,7 +7037,7 @@ mod tests {
         patch_tools(
             &h,
             SESSION,
-            json!({ "tool_policies": { "calculate": "ask" } }),
+            json!({ "tool_policies": { "history_search": "ask" } }),
         )
         .await;
         h.say("make one").await;
@@ -7327,7 +7324,7 @@ mod tests {
                 "text": long,
                 "model": "other/model",
                 "hidden_toolsets": ["usage", "usage"],
-                "tool_policies": { "write_file": "ask", "calculate": "allow" },
+                "tool_policies": { "write_file": "ask", "history_read": "allow" },
             })),
         )
         .await;
@@ -7340,7 +7337,7 @@ mod tests {
         assert_eq!(session["hidden_toolsets"], json!(["usage"]));
         assert_eq!(
             session["tool_policies"],
-            json!({ "calculate": "allow", "get_budget": "allow", "history_search": "allow", "history_read": "allow", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "ask", "edit_file": "allow", "shell": "allow", "delegate": "allow", "overview": "allow" })
+            json!({ "get_budget": "allow", "history_search": "allow", "history_read": "allow", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "ask", "edit_file": "allow", "shell": "allow", "delegate": "allow", "overview": "allow" })
         );
         assert_eq!(session["awaiting_approval"], Value::Null);
         assert_eq!(session["running"], true);
@@ -7352,7 +7349,7 @@ mod tests {
         assert_eq!(h.fake.seen()[0].body["model"], "other/model");
         assert_eq!(
             h.request_tools(0).unwrap(),
-            ["calculate", "history_search", "history_read"]
+            ["history_search", "history_read"]
         );
         assert_eq!(kinds(&h.transcript_of(2).await), ["user", "assistant"]);
         assert!(h.transcript().await.is_empty());
@@ -7426,11 +7423,11 @@ mod tests {
             &app,
             Method::PATCH,
             &uri,
-            Some(json!({ "hidden_toolsets": ["usage", "calculator", "usage"] })),
+            Some(json!({ "hidden_toolsets": ["usage", "history", "usage"] })),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["hidden_toolsets"], json!(["calculator", "usage"]));
+        assert_eq!(body["hidden_toolsets"], json!(["history", "usage"]));
         assert_eq!(body["model"], "vendor/model", "the model stays");
         assert!(body["updated_at"].as_str().unwrap() > long_ago);
 
@@ -7445,7 +7442,7 @@ mod tests {
         assert_eq!(body["model"], "~anthropic/claude-sonnet-latest");
         assert_eq!(
             body["hidden_toolsets"],
-            json!(["calculator", "usage"]),
+            json!(["history", "usage"]),
             "the hidden toolsets stay"
         );
         let (_, body) = call(
@@ -7462,7 +7459,7 @@ mod tests {
             json!({ "model": "no slash" }),
             json!({ "model": "a/b/c" }),
             json!({ "model": "" }),
-            json!({ "hidden_toolsets": ["calculator", "frobnicate"] }),
+            json!({ "hidden_toolsets": ["history", "frobnicate"] }),
             json!({ "tool_policies": { "get_budget": "ask", "frobnicate": "deny" } }),
         ] {
             let (status, reply) = call(&app, Method::PATCH, &uri, Some(bad.clone())).await;
@@ -7566,31 +7563,32 @@ mod tests {
         };
         assert_eq!(
             patch(json!({})).await,
-            json!({ "calculate": "allow", "get_budget": "allow", "history_search": "allow", "history_read": "allow", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "allow", "delegate": "allow", "overview": "allow" }),
+            json!({ "get_budget": "allow", "history_search": "allow", "history_read": "allow", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "allow", "delegate": "allow", "overview": "allow" }),
             "every tool shows, allow by default"
         );
         assert_eq!(
             patch(json!({ "tool_policies": { "write_file": "ask" } })).await,
-            json!({ "calculate": "allow", "get_budget": "allow", "history_search": "allow", "history_read": "allow", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "ask", "edit_file": "allow", "shell": "allow", "delegate": "allow", "overview": "allow" })
+            json!({ "get_budget": "allow", "history_search": "allow", "history_read": "allow", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "ask", "edit_file": "allow", "shell": "allow", "delegate": "allow", "overview": "allow" })
         );
         // The next PATCH names other tools: write_file keeps its policy.
         assert_eq!(
-            patch(json!({ "tool_policies": { "get_budget": "deny", "calculate": "ask" } })).await,
-            json!({ "calculate": "ask", "get_budget": "deny", "history_search": "allow", "history_read": "allow", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "ask", "edit_file": "allow", "shell": "allow", "delegate": "allow", "overview": "allow" })
+            patch(json!({ "tool_policies": { "get_budget": "deny", "history_search": "ask" } }))
+                .await,
+            json!({ "get_budget": "deny", "history_search": "ask","history_read": "allow", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "ask", "edit_file": "allow", "shell": "allow", "delegate": "allow", "overview": "allow" })
         );
         // Naming a tool sets it, allow included, and the others stay.
         assert_eq!(
             patch(json!({ "tool_policies": { "write_file": "allow" } })).await,
-            json!({ "calculate": "ask", "get_budget": "deny", "history_search": "allow", "history_read": "allow", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "allow", "delegate": "allow", "overview": "allow" })
+            json!({ "get_budget": "deny", "history_search": "ask","history_read": "allow", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "allow", "delegate": "allow", "overview": "allow" })
         );
         // Other fields, and an empty map, leave them be.
         assert_eq!(
             patch(json!({ "model": "a/b", "hidden_toolsets": ["usage"] })).await,
-            json!({ "calculate": "ask", "get_budget": "deny", "history_search": "allow", "history_read": "allow", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "allow", "delegate": "allow", "overview": "allow" })
+            json!({ "get_budget": "deny", "history_search": "ask","history_read": "allow", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "allow", "delegate": "allow", "overview": "allow" })
         );
         assert_eq!(
             patch(json!({ "tool_policies": {} })).await,
-            json!({ "calculate": "ask", "get_budget": "deny", "history_search": "allow", "history_read": "allow", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "allow", "delegate": "allow", "overview": "allow" })
+            json!({ "get_budget": "deny", "history_search": "ask","history_read": "allow", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "allow", "delegate": "allow", "overview": "allow" })
         );
     }
 
@@ -7620,7 +7618,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_model_change_during_a_turn_applies_from_the_turns_next_call() {
-        let g = gated(vec![calls_reply(&[("a", "calculate", ONE)])]);
+        let g = gated(vec![calls_reply(&[("a", "history_search", SEARCH)])]);
         let mut script = g.replies;
         script.push(text_reply("done"));
         let h = harness(script).await;
@@ -8205,14 +8203,14 @@ mod tests {
     #[tokio::test]
     async fn an_edit_while_a_call_waits_answers_it_on_the_old_branch() {
         let h = harness(vec![
-            calls_reply(&[("a", "calculate", ONE)]),
+            calls_reply(&[("a", "history_search", SEARCH)]),
             text_reply("fresh"),
         ])
         .await;
         patch_tools(
             &h,
             SESSION,
-            json!({ "tool_policies": { "calculate": "ask" } }),
+            json!({ "tool_policies": { "history_search": "ask" } }),
         )
         .await;
         h.say("work it out").await;
@@ -8261,7 +8259,7 @@ mod tests {
     #[tokio::test]
     async fn a_hidden_toolset_is_not_offered_not_listed_and_not_run_if_called_anyway() {
         let h = harness(vec![
-            calls_reply(&[("c1", "calculate", ONE)]),
+            calls_reply(&[("c1", "history_search", SEARCH)]),
             text_reply("I couldn't."),
         ])
         .await;
@@ -8269,21 +8267,18 @@ mod tests {
             &app(&h),
             Method::PATCH,
             &format!("/sessions/{SESSION}"),
-            Some(json!({ "hidden_toolsets": ["calculator"] })),
+            Some(json!({ "hidden_toolsets": ["history"] })),
         )
         .await;
         let entries = h.say("work it out").await;
 
         // The request left the toolset's tools out of `tools`; the prompt names no tool.
-        assert_eq!(
-            h.request_tools(0).unwrap(),
-            ["get_budget", "history_search", "history_read"]
-        );
+        assert_eq!(h.request_tools(0).unwrap(), ["get_budget"]);
         let prompt = h.request_messages(0)[0]["content"]
             .as_str()
             .unwrap()
             .to_owned();
-        assert!(!prompt.contains("calculate"), "{prompt}");
+        assert!(!prompt.contains("history_search"), "{prompt}");
         // The model called it anyway: an error result, which says it didn't run.
         assert_eq!(
             kinds(&entries),
@@ -8296,11 +8291,11 @@ mod tests {
             panic!()
         };
         assert!(*is_error);
-        assert_eq!(output, "calculate isn't offered in this session");
+        assert_eq!(output, "history_search isn't offered in this session");
         // ...and the model was shown that error.
         assert_eq!(
             h.request_messages(1).last().unwrap()["content"],
-            "calculate isn't offered in this session"
+            "history_search isn't offered in this session"
         );
     }
 
@@ -8312,15 +8307,15 @@ mod tests {
             &app(&h),
             Method::PATCH,
             &format!("/sessions/{other}"),
-            Some(json!({ "hidden_toolsets": ["usage"], "tool_policies": { "calculate": "deny" } })),
+            Some(json!({ "hidden_toolsets": ["usage"], "tool_policies": { "history_search": "deny" } })),
         )
         .await;
         h.say("one").await;
-        assert_eq!(h.request_tools(0).unwrap().len(), 4);
+        assert_eq!(h.request_tools(0).unwrap().len(), 3);
         h.say_in(other, "two").await;
         assert_eq!(
             h.request_tools(1).unwrap(),
-            ["calculate", "history_search", "history_read"]
+            ["history_search", "history_read"]
         );
     }
 
@@ -8331,7 +8326,7 @@ mod tests {
             &app(&h),
             Method::PATCH,
             &format!("/sessions/{SESSION}"),
-            Some(json!({ "hidden_toolsets": ["usage", "calculator", "history"] })),
+            Some(json!({ "hidden_toolsets": ["usage", "history"] })),
         )
         .await;
         h.say("hi").await;
@@ -8389,13 +8384,10 @@ mod tests {
         h.say("three").await;
 
         let history = ["history_search", "history_read"];
-        assert_eq!(
-            h.request_tools(0).unwrap(),
-            [&["calculate"][..], &history].concat()
-        );
+        assert_eq!(h.request_tools(0).unwrap(), history);
         assert_eq!(
             h.request_tools(1).unwrap(),
-            [&["get_budget", "calculate"][..], &history].concat()
+            [&["get_budget"][..], &history].concat()
         );
         {
             let seen = h.fake.seen();
@@ -8417,7 +8409,7 @@ mod tests {
     async fn the_tools_go_as_the_system_entry_froze_them_not_as_this_build_words_them() {
         let h = harness(vec![text_reply("a"), text_reply("b")]).await;
         h.say("one").await;
-        // As an earlier build that worded calculate differently froze it.
+        // As an earlier build that worded history_search differently froze it.
         h.db.call(|conn| {
             conn.execute(
                 "UPDATE chat_entries
@@ -8431,7 +8423,10 @@ mod tests {
         h.say("two").await;
 
         let seen = h.fake.seen();
-        assert_eq!(seen[1].body["tools"][1]["function"]["name"], "calculate");
+        assert_eq!(
+            seen[1].body["tools"][1]["function"]["name"],
+            "history_search"
+        );
         assert_eq!(seen[1].body["tools"][1]["function"]["description"], "Old.");
         assert_ne!(seen[0].body["tools"][1]["function"]["description"], "Old.");
     }
@@ -8459,7 +8454,7 @@ mod tests {
             .iter()
             .map(|t| t["function"]["name"].as_str().unwrap())
             .collect();
-        let offered = ["calculate", "history_search", "history_read"];
+        let offered = ["history_search", "history_read"];
         assert_eq!(names, offered);
 
         // Its next message freezes them.
@@ -8475,7 +8470,7 @@ mod tests {
     #[tokio::test]
     async fn the_system_prompt_is_the_same_on_every_call_of_every_turn() {
         let h = harness(vec![
-            calls_reply(&[("c1", "calculate", r#"{"expression":"1+1"}"#)]),
+            calls_reply(&[("c1", "history_search", SEARCH)]),
             text_reply("two"),
             text_reply("again"),
         ])
@@ -8562,7 +8557,7 @@ mod tests {
         // The prompt holds the change, so the message comes as it was written.
         assert_eq!(second.last().unwrap()["content"], "second");
         assert_eq!(
-            h.request_tools(1).unwrap()[4..],
+            h.request_tools(1).unwrap()[3..],
             [
                 "list_dir",
                 "read_file",
@@ -8972,7 +8967,6 @@ mod tests {
             sets,
             [
                 ("usage", "Usage"),
-                ("calculator", "Calculator"),
                 ("history", "History"),
                 ("files", "Files"),
                 ("shell", "Shell"),
@@ -8995,7 +8989,6 @@ mod tests {
             [
                 (false, false),
                 (false, false),
-                (false, false),
                 (true, false),
                 (true, false),
                 (false, true)
@@ -9015,7 +9008,6 @@ mod tests {
             summary,
             [
                 ("get_budget", false),
-                ("calculate", false),
                 ("history_search", false),
                 ("history_read", false),
                 ("list_dir", false),
@@ -9028,7 +9020,7 @@ mod tests {
                 ("overview", false)
             ]
         );
-        assert_eq!(body[3]["tools"].as_array().unwrap().len(), 5);
+        assert_eq!(body[2]["tools"].as_array().unwrap().len(), 5);
         assert!(
             tools
                 .iter()
@@ -9151,7 +9143,7 @@ mod tests {
             &app,
             Method::PATCH,
             &format!("/sessions/{SESSION}"),
-            Some(json!({ "hidden_toolsets": ["usage", "calculator"] })),
+            Some(json!({ "hidden_toolsets": ["usage", "history"] })),
         )
         .await;
         let (_, hidden) = call(&app, Method::GET, &uri, None).await;
@@ -9177,7 +9169,7 @@ mod tests {
         };
         let calls = json!([
             { "id": "a", "type": "function", "function": { "name": "get_budget", "arguments": "{}" } },
-            { "id": "b", "type": "function", "function": { "name": "calculate", "arguments": ONE } },
+            { "id": "b", "type": "function", "function": { "name": "history_search", "arguments": SEARCH } },
         ]);
         let h = harness(vec![
             with_cache(
@@ -9221,7 +9213,7 @@ mod tests {
         assert_eq!(strip(&listed[0]), expect(80, Value::Null, json!([])));
         assert_eq!(
             strip(&listed[1]),
-            expect(60, json!(10), json!(["get_budget", "calculate"]))
+            expect(60, json!(10), json!(["get_budget", "history_search"]))
         );
         assert!(listed[0]["created_at"].is_string());
         assert_eq!(after["spend"]["cached_tokens"], 140);
@@ -9238,7 +9230,7 @@ mod tests {
         );
         let h = harness(vec![
             text_reply("a"),
-            calls_reply(&[("c", "calculate", ONE)]),
+            calls_reply(&[("c", "history_search", SEARCH)]),
             text_reply("b"),
             unpriced,
         ])
@@ -9979,11 +9971,11 @@ mod tests {
     #[tokio::test]
     async fn the_rules_deny_without_a_review_and_three_denials_in_a_row_end_the_turn() {
         // Never run: the rules deny each before any machine is asked (and nothing here is root).
-        // The calculation in between runs, so the denials in a row start again after it.
+        // The search in between runs, so the denials in a row start again after it.
         let h = harness(vec![
             calls_reply(&[
                 ("h1", "shell", r#"{"command":"rm -rf /"}"#),
-                ("c1", "calculate", r#"{"expression":"1+1"}"#),
+                ("c1", "history_search", SEARCH),
             ]),
             calls_reply(&[("h2", "shell", r#"{"command":"mkfs.ext4 /dev/sda1"}"#)]),
             calls_reply(&[
@@ -11199,7 +11191,7 @@ mod tests {
         let h = harness(vec![
             calls_reply(&[
                 ("c1", "get_budget", "{}"),
-                ("c2", "calculate", "{"),
+                ("c2", "history_search", "{"),
                 ("c3", "frobnicate", "{}"),
             ]),
             text_reply("Sorry."),
@@ -11209,7 +11201,7 @@ mod tests {
             &h,
             SESSION,
             json!({ "hidden_toolsets": ["usage"],
-                    "tool_policies": { "get_budget": "deny", "calculate": "deny" } }),
+                    "tool_policies": { "get_budget": "deny", "history_search": "deny" } }),
         )
         .await;
         let entries = h.say("go").await;
@@ -11221,7 +11213,7 @@ mod tests {
         // Deny comes before the arguments are looked at (they are not valid JSON).
         assert_eq!(
             got[1].1,
-            "calculate is denied in this session's tool settings"
+            "history_search is denied in this session's tool settings"
         );
         assert!(
             got[2].1.starts_with("unknown tool \"frobnicate\""),
@@ -11232,7 +11224,7 @@ mod tests {
         // A denied tool stays offered; a hidden one doesn't.
         assert_eq!(
             h.request_tools(0).unwrap(),
-            ["calculate", "history_search", "history_read"]
+            ["history_search", "history_read"]
         );
         assert_valid(&entries);
         assert_eq!(
@@ -11245,16 +11237,16 @@ mod tests {
     #[tokio::test]
     async fn invalid_arguments_are_refused_before_asking_and_the_first_valid_ask_stops_the_turn() {
         let h = harness(vec![calls_reply(&[
-            ("a", "calculate", "{"),
+            ("a", "history_search", "{"),
             ("b", "get_budget", r#"{"x":1}"#),
-            ("c", "calculate", ONE),
+            ("c", "history_search", SEARCH),
             ("d", "get_budget", "{}"),
         ])])
         .await;
         patch_tools(
             &h,
             SESSION,
-            json!({ "tool_policies": { "calculate": "ask", "get_budget": "ask" } }),
+            json!({ "tool_policies": { "history_search": "ask", "get_budget": "ask" } }),
         )
         .await;
         let entries = h.say("go").await;
@@ -11277,7 +11269,7 @@ mod tests {
         let mut calls: Vec<(String, &str, &str)> = (0..MAX_TOOL_CALLS_PER_REPLY)
             .map(|i| (format!("c{i}"), "frobnicate", "{}"))
             .collect();
-        calls.push(("last".into(), "calculate", ONE));
+        calls.push(("last".into(), "history_search", SEARCH));
         let refs: Vec<(&str, &str, &str)> = calls
             .iter()
             .map(|(id, n, a)| (id.as_str(), *n, *a))
@@ -11286,7 +11278,7 @@ mod tests {
         patch_tools(
             &h,
             SESSION,
-            json!({ "tool_policies": { "calculate": "ask" } }),
+            json!({ "tool_policies": { "history_search": "ask" } }),
         )
         .await;
         let entries = h.say("many").await;
@@ -11303,17 +11295,17 @@ mod tests {
     async fn allowing_a_waiting_call_runs_it_and_the_rest_and_a_second_ask_stops_again() {
         let h = harness(vec![
             calls_reply(&[
-                ("a", "calculate", r#"{"expression":"2 + 2"}"#),
+                ("a", "history_search", SEARCH),
                 ("b", "get_budget", "{}"),
-                ("c", "calculate", r#"{"expression":"3 + 3"}"#),
+                ("c", "history_search", r#"{"pattern":"y"}"#),
             ]),
-            text_reply("4 and 6."),
+            text_reply("Nothing compacted."),
         ])
         .await;
         patch_tools(
             &h,
             SESSION,
-            json!({ "tool_policies": { "calculate": "ask" } }),
+            json!({ "tool_policies": { "history_search": "ask" } }),
         )
         .await;
 
@@ -11329,7 +11321,8 @@ mod tests {
             kinds(&entries),
             ["user", "assistant", "tool_result", "tool_result"]
         );
-        assert_eq!(results(&entries)[0], ("a".into(), "4".into(), false));
+        let nothing = tools::NOTHING_COMPACTED.to_owned();
+        assert_eq!(results(&entries)[0], ("a".into(), nothing.clone(), false));
         // `b` ran (it has a time), though with no OpenRouter key its answer is an error.
         assert_eq!(timed(&entries), [("a", true), ("b", true)]);
         assert_eq!(awaiting(&h).await.as_deref(), Some("c"));
@@ -11351,7 +11344,7 @@ mod tests {
         );
         assert_valid(&entries);
         assert_eq!(awaiting(&h).await, None);
-        assert_eq!(results(&entries)[2], ("c".into(), "6".into(), false));
+        assert_eq!(results(&entries)[2], ("c".into(), nothing, false));
         let second = h.request_messages(1);
         let tool_ids: Vec<&str> = second
             .iter()
@@ -11375,7 +11368,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_resumed_turn_gets_a_fresh_model_call_budget() {
-        let mut script = vec![calls_reply(&[("ask", "calculate", ONE)])];
+        let mut script = vec![calls_reply(&[("ask", "history_search", SEARCH)])];
         script.extend(
             (0..=TURN_LIMITS.model_calls)
                 .map(|i| calls_reply(&[(&format!("g{i}"), "get_budget", "{}")])),
@@ -11384,7 +11377,7 @@ mod tests {
         patch_tools(
             &h,
             SESSION,
-            json!({ "tool_policies": { "calculate": "ask" } }),
+            json!({ "tool_policies": { "history_search": "ask" } }),
         )
         .await;
         h.say("go").await;
@@ -11401,24 +11394,24 @@ mod tests {
     #[tokio::test]
     async fn an_approved_call_is_still_refused_if_its_toolset_was_hidden_meanwhile() {
         let h = harness(vec![
-            calls_reply(&[("a", "calculate", ONE)]),
+            calls_reply(&[("a", "history_search", SEARCH)]),
             text_reply("Couldn't."),
         ])
         .await;
         patch_tools(
             &h,
             SESSION,
-            json!({ "tool_policies": { "calculate": "ask" } }),
+            json!({ "tool_policies": { "history_search": "ask" } }),
         )
         .await;
         h.say("go").await;
-        patch_tools(&h, SESSION, json!({ "hidden_toolsets": ["calculator"] })).await;
+        patch_tools(&h, SESSION, json!({ "hidden_toolsets": ["history"] })).await;
         decide_call(&h, "a", true).await;
 
         let entries = h.transcript().await;
         assert_eq!(
             results(&entries)[0].1,
-            "calculate isn't offered in this session"
+            "history_search isn't offered in this session"
         );
         assert_valid(&entries);
     }
@@ -11426,14 +11419,14 @@ mod tests {
     #[tokio::test]
     async fn denying_a_waiting_call_answers_it_and_the_rest_without_a_model_call() {
         let h = harness(vec![
-            calls_reply(&[("a", "calculate", ONE), ("b", "get_budget", "{}")]),
+            calls_reply(&[("a", "history_search", SEARCH), ("b", "get_budget", "{}")]),
             text_reply("Understood."),
         ])
         .await;
         patch_tools(
             &h,
             SESSION,
-            json!({ "tool_policies": { "calculate": "ask" } }),
+            json!({ "tool_policies": { "history_search": "ask" } }),
         )
         .await;
         h.say("work it out").await;
@@ -11501,9 +11494,9 @@ mod tests {
     async fn a_result_says_how_long_its_tool_ran_and_one_that_didnt_run_has_no_time() {
         let h = harness(vec![
             calls_reply(&[
-                ("calc", "calculate", r#"{"expression":"7 + 8"}"#),
-                ("zero", "calculate", r#"{"expression":"1 / 0"}"#),
-                ("bad", "calculate", "{"),
+                ("search", "history_search", SEARCH),
+                ("missing", "history_read", r#"{"from":999}"#),
+                ("bad", "history_search", "{"),
                 ("unknown", "frobnicate", "{}"),
                 ("denied", "get_budget", "{}"),
                 ("hidden", "list_dir", r#"{"path":"."}"#),
@@ -11520,12 +11513,13 @@ mod tests {
         .await;
         let entries = h.say("go").await;
 
-        // An error the tool itself returned (dividing by zero) ran, so it has a time too.
+        // An error the tool itself returned (an entry not in the conversation) ran, so it has a
+        // time too.
         assert_eq!(
             timed(&entries),
             [
-                ("calc", true),
-                ("zero", true),
+                ("search", true),
+                ("missing", true),
                 ("bad", false),
                 ("unknown", false),
                 ("denied", false),
@@ -11537,14 +11531,14 @@ mod tests {
     #[tokio::test]
     async fn an_approved_calls_time_leaves_out_the_wait_for_approval() {
         let h = harness(vec![
-            calls_reply(&[("a", "calculate", r#"{"expression":"1 + 1"}"#)]),
-            text_reply("2."),
+            calls_reply(&[("a", "history_search", SEARCH)]),
+            text_reply("Nothing compacted."),
         ])
         .await;
         patch_tools(
             &h,
             SESSION,
-            json!({ "tool_policies": { "calculate": "ask" } }),
+            json!({ "tool_policies": { "history_search": "ask" } }),
         )
         .await;
         h.say("add").await;
@@ -11565,9 +11559,9 @@ mod tests {
     async fn a_message_while_waiting_answers_the_waiting_calls_as_not_approved() {
         let h = harness(vec![
             calls_reply(&[
-                ("a", "calculate", ONE),
+                ("a", "history_search", SEARCH),
                 ("b", "get_budget", "{}"),
-                ("c", "calculate", ONE),
+                ("c", "history_search", SEARCH),
             ]),
             text_reply("Sure, something else."),
         ])
@@ -11933,8 +11927,8 @@ mod tests {
         .unwrap();
     }
 
-    /// A reply that calls `calculate` once and reports costing `cost` dollars.
-    fn calculate_costing(cost: f64) -> Reply {
+    /// A reply that calls `history_search` once and reports costing `cost` dollars.
+    fn search_costing(cost: f64) -> Reply {
         Reply::json(
             200,
             json!({
@@ -11943,7 +11937,7 @@ mod tests {
                     "role": "assistant",
                     "content": null,
                     "tool_calls": [{ "id": "c1", "type": "function",
-                                     "function": { "name": "calculate", "arguments": ONE } }],
+                                     "function": { "name": "history_search", "arguments": SEARCH } }],
                 } }],
                 "usage": { "prompt_tokens": 100, "completion_tokens": 20, "cost": cost },
             }),
@@ -11958,7 +11952,7 @@ mod tests {
     async fn a_foreman_stops_before_a_call_its_budget_cant_hold_and_goes_on_once_it_is_raised() {
         let mut h = harness(vec![
             vendor_model_prices(),
-            calculate_costing(0.006),
+            search_costing(0.006),
             text_reply("Done."),
         ])
         .await;
@@ -12303,7 +12297,7 @@ mod tests {
     async fn a_worker_whose_waiting_call_is_denied_reports_and_wakes_its_foreman() {
         let mut h = harness(vec![
             vendor_model_prices(),
-            calls_reply(&[("a", "calculate", r#"{"expression":"1+1"}"#)]),
+            calls_reply(&[("a", "history_search", SEARCH)]),
             text_reply("Noted."),
         ])
         .await;
@@ -12313,7 +12307,7 @@ mod tests {
         patch_tools(
             &h,
             worker,
-            json!({ "tool_policies": { "calculate": "ask" } }),
+            json!({ "tool_policies": { "history_search": "ask" } }),
         )
         .await;
         brief_by_hand(&h, worker, SESSION).await;
@@ -12958,7 +12952,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_wake_the_running_turn_already_answered_makes_no_model_call() {
-        let g = gated(vec![calls_reply(&[("c", "calculate", ONE)])]);
+        let g = gated(vec![calls_reply(&[("c", "history_search", SEARCH)])]);
         let mut script = g.replies;
         script.push(text_reply("Both."));
         let h = harness(script).await;

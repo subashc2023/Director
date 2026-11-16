@@ -1409,7 +1409,7 @@ function ToolRow({
             : pairs.map(([key, value], index) => (
                 <span key={key} className="arg">
                   {!whole && index > 0 && ", "}
-                  {/* One argument needs no name: "calculate 7 + 8". */}
+                  {/* One argument needs no name: "history_search plum". */}
                   {pairs.length > 1 && <span className="muted">{key}: </span>}
                   {valueText(value, whole)}
                 </span>

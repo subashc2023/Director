@@ -1253,7 +1253,6 @@ pub mod tests {
                 session.tool_policies,
                 policies(&[
                     ("get_budget", Policy::Allow),
-                    ("calculate", Policy::Allow),
                     ("history_search", Policy::Allow),
                     ("history_read", Policy::Allow),
                     ("list_dir", Policy::Allow),
@@ -1291,7 +1290,7 @@ pub mod tests {
                 conn,
                 ann,
                 session.id,
-                &merge(&policies(&[("calculate", Policy::Ask)])),
+                &merge(&policies(&[("history_read", Policy::Ask)])),
             )?
             .unwrap();
             assert_eq!(
@@ -1299,7 +1298,7 @@ pub mod tests {
                 Policy::Deny,
                 "still denied"
             );
-            assert_eq!(also.tool_policies["calculate"], Policy::Ask);
+            assert_eq!(also.tool_policies["history_read"], Policy::Ask);
             // An empty merge and a missing one change nothing.
             update(conn, ann, session.id, &merge(&BTreeMap::new()))?;
             let model = Changes {

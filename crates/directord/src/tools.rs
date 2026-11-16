@@ -32,8 +32,6 @@ pub enum Tool {
     /// reads, so it runs outside any transaction: if the daemon dies before its result is stored,
     /// running it again is harmless.
     GetBudget,
-    /// Evaluates arithmetic (see `calculate`). Reads and changes nothing.
-    Calculate { expression: String },
     /// Works on a file or directory in the session's folders, on the machine that holds them
     /// (`director_machine::protocol::serve`).
     File(FileTool),
@@ -173,12 +171,6 @@ struct NoArguments {}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CalculateArguments {
-    expression: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct HistorySearchArguments {
     pattern: String,
     limit: Option<usize>,
@@ -222,13 +214,6 @@ const TOOLSETS: &[Toolset] = &[
         id: "usage",
         label: "Usage",
         tools: &["get_budget"],
-        needs_folder: false,
-        hirers_only: false,
-    },
-    Toolset {
-        id: "calculator",
-        label: "Calculator",
-        tools: &["calculate"],
         needs_folder: false,
         hirers_only: false,
     },
@@ -338,21 +323,6 @@ pub fn specs() -> Vec<ToolSpec> {
             name: "get_budget".into(),
             description: "Read the OpenRouter credit balance and this key's spend and spending limits.".into(),
             parameters: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
-        },
-        ToolSpec {
-            name: "calculate".into(),
-            description: "Evaluate an arithmetic expression in 64-bit floating point.".into(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "expression": {
-                        "type": "string",
-                        "description": "Numbers, + - * / % ^, parentheses, sqrt(x), abs(x), pi and e. Example: (2 + 3) * sqrt(16) ^ 2"
-                    }
-                },
-                "required": ["expression"],
-                "additionalProperties": false,
-            }),
         },
         ToolSpec {
             name: "history_search".into(),
@@ -597,9 +567,8 @@ const WRITING_TOOLS: [&str; 4] = ["write_file", "edit_file", "shell", "delegate"
 
 /// The few words a client shows for each tool. The model reads the tool's `description`
 /// instead, which also carries the rules for calling it.
-const SUMMARIES: [(&str, &str); 12] = [
+const SUMMARIES: [(&str, &str); 11] = [
     ("get_budget", "Check credit balance and spend"),
-    ("calculate", "Do arithmetic"),
     ("history_search", "Search what was compacted"),
     ("history_read", "Read earlier messages"),
     ("list_dir", "List folder contents"),
@@ -759,12 +728,6 @@ impl Tool {
                 serde_json::from_str::<NoArguments>(arguments).map_err(invalid)?;
                 Ok(Tool::GetBudget)
             }
-            "calculate" => {
-                let args: CalculateArguments = serde_json::from_str(arguments).map_err(invalid)?;
-                Ok(Tool::Calculate {
-                    expression: args.expression,
-                })
-            }
             "delegate" => {
                 let args: DelegateArguments = serde_json::from_str(arguments).map_err(invalid)?;
                 Ok(Tool::Delegate(args.check()?))
@@ -827,6 +790,10 @@ const SNIPPET_BEFORE: usize = 80;
 const ENTRY_SHOWN_CHARS: usize = 20_000;
 const READ_SHOWN_CHARS: usize = 40_000;
 
+/// What `history_search` answers before the conversation's first compaction.
+pub const NOTHING_COMPACTED: &str =
+    "Nothing in this conversation has been compacted: all of it is still in your context.";
+
 /// The `history_search` tool: the entries of session `session`'s branch before its newest
 /// compaction's kept part (`chat_store::compacted_before`) that match `pattern`, newest first, at
 /// most `limit`. It reads them a page at a time (`chat_store::entries_before`), so other queries
@@ -841,11 +808,7 @@ pub async fn history_search(
         .call(move |conn| chat_store::compacted_before(conn, session))
         .await?
     else {
-        return Ok(Outcome::ok(
-            "Nothing in this conversation has been compacted: all of it is still in your \
-             context."
-                .to_owned(),
-        ));
+        return Ok(Outcome::ok(NOTHING_COMPACTED.to_owned()));
     };
     let (mut hits, mut more, mut scanned) = (Vec::new(), 0, 0);
     let mut stopped_at = None;
@@ -1092,241 +1055,6 @@ fn budget(budget: &Budget) -> Value {
     })
 }
 
-/// Longest expression `calculate` takes, in characters.
-const MAX_EXPRESSION_CHARS: usize = 1_000;
-/// Deepest nesting of parentheses, signs and powers `calculate` takes: each level is a stack
-/// frame, and nothing a person writes comes close.
-const MAX_EXPRESSION_DEPTH: usize = 100;
-
-/// The `calculate` tool: the expression's value, or an error saying what's wrong with it and
-/// where. A recursive-descent parser: `^` binds tightest and to the right (2^3^2 is 2^9), then
-/// signs (-2^2 is -4), then `* / %`, then `+ -`.
-pub fn calculate(expression: &str) -> Outcome {
-    match evaluate(expression) {
-        Ok(value) => Outcome::ok(format_number(value)),
-        Err(why) => Outcome::error(why),
-    }
-}
-
-fn evaluate(expression: &str) -> Result<f64, String> {
-    let chars: Vec<char> = expression.chars().collect();
-    if chars.len() > MAX_EXPRESSION_CHARS {
-        return Err(format!(
-            "the expression is longer than {MAX_EXPRESSION_CHARS} characters"
-        ));
-    }
-    let mut calc = Calc {
-        chars,
-        at: 0,
-        depth: 0,
-    };
-    let value = calc.sum()?;
-    calc.skip_space();
-    if calc.peek().is_some() {
-        return Err(calc.expected("an operator"));
-    }
-    if !value.is_finite() {
-        return Err("the result is not a finite number".into());
-    }
-    Ok(value)
-}
-
-/// Plain digits for everyday magnitudes, scientific notation beyond them (Rust's plain form of
-/// 1e300 is 301 digits).
-fn format_number(value: f64) -> String {
-    if value == 0.0 {
-        // Also -0.
-        return "0".into();
-    }
-    if (1e-6..1e15).contains(&value.abs()) {
-        format!("{value}")
-    } else {
-        format!("{value:e}")
-    }
-}
-
-struct Calc {
-    chars: Vec<char>,
-    at: usize,
-    depth: usize,
-}
-
-impl Calc {
-    fn peek(&self) -> Option<char> {
-        self.chars.get(self.at).copied()
-    }
-
-    fn skip_space(&mut self) {
-        while self.peek().is_some_and(char::is_whitespace) {
-            self.at += 1;
-        }
-    }
-
-    /// Consumes `c` if it's next, after any space.
-    fn eat(&mut self, c: char) -> bool {
-        self.skip_space();
-        let next = self.peek() == Some(c);
-        if next {
-            self.at += 1;
-        }
-        next
-    }
-
-    fn expected(&self, what: &str) -> String {
-        match self.peek() {
-            Some(found) => format!(
-                "expected {what} at character {}, found {found:?}",
-                self.at + 1
-            ),
-            None => format!("expected {what} at the end of the expression"),
-        }
-    }
-
-    /// Every recursive path (parentheses, functions, signs, powers) passes through `signed`, which
-    /// wraps itself in this, so the depth is bounded.
-    fn nested(
-        &mut self,
-        parse: impl FnOnce(&mut Self) -> Result<f64, String>,
-    ) -> Result<f64, String> {
-        if self.depth == MAX_EXPRESSION_DEPTH {
-            return Err(format!(
-                "the expression nests deeper than {MAX_EXPRESSION_DEPTH} levels"
-            ));
-        }
-        self.depth += 1;
-        let value = parse(self);
-        self.depth -= 1;
-        value
-    }
-
-    fn sum(&mut self) -> Result<f64, String> {
-        let mut value = self.product()?;
-        loop {
-            if self.eat('+') {
-                value += self.product()?;
-            } else if self.eat('-') {
-                value -= self.product()?;
-            } else {
-                return Ok(value);
-            }
-        }
-    }
-
-    fn product(&mut self) -> Result<f64, String> {
-        let mut value = self.signed()?;
-        loop {
-            if self.eat('*') {
-                value *= self.signed()?;
-            } else if self.eat('/') {
-                value /= self.divisor()?;
-            } else if self.eat('%') {
-                value %= self.divisor()?;
-            } else {
-                return Ok(value);
-            }
-        }
-    }
-
-    fn divisor(&mut self) -> Result<f64, String> {
-        let divisor = self.signed()?;
-        if divisor == 0.0 {
-            return Err("division by zero".into());
-        }
-        Ok(divisor)
-    }
-
-    fn signed(&mut self) -> Result<f64, String> {
-        self.nested(|calc| {
-            if calc.eat('-') {
-                Ok(-calc.signed()?)
-            } else if calc.eat('+') {
-                calc.signed()
-            } else {
-                calc.power()
-            }
-        })
-    }
-
-    fn power(&mut self) -> Result<f64, String> {
-        let base = self.atom()?;
-        if self.eat('^') {
-            Ok(base.powf(self.signed()?))
-        } else {
-            Ok(base)
-        }
-    }
-
-    fn atom(&mut self) -> Result<f64, String> {
-        self.skip_space();
-        match self.peek() {
-            Some('(') => {
-                self.at += 1;
-                self.parenthesized()
-            }
-            Some(c) if c.is_ascii_digit() || c == '.' => self.number(),
-            Some(c) if c.is_ascii_alphabetic() => self.name(),
-            _ => Err(self.expected("a number")),
-        }
-    }
-
-    /// The rest of a parenthesized expression, after its `(`.
-    fn parenthesized(&mut self) -> Result<f64, String> {
-        let value = self.sum()?;
-        if !self.eat(')') {
-            return Err(self.expected("')'"));
-        }
-        Ok(value)
-    }
-
-    fn number(&mut self) -> Result<f64, String> {
-        let start = self.at;
-        while self.peek().is_some_and(|c| c.is_ascii_digit() || c == '.') {
-            self.at += 1;
-        }
-        // An exponent only when digits follow, so `2e` stays a number then the name `e`.
-        if matches!(self.peek(), Some('e' | 'E')) {
-            let after_sign = match self.chars.get(self.at + 1) {
-                Some('+' | '-') => self.at + 2,
-                _ => self.at + 1,
-            };
-            if self.chars.get(after_sign).is_some_and(char::is_ascii_digit) {
-                self.at = after_sign;
-                while self.peek().is_some_and(|c| c.is_ascii_digit()) {
-                    self.at += 1;
-                }
-            }
-        }
-        let text: String = self.chars[start..self.at].iter().collect();
-        text.parse()
-            .map_err(|_| format!("{text:?} at character {} isn't a number", start + 1))
-    }
-
-    fn name(&mut self) -> Result<f64, String> {
-        let start = self.at;
-        while self.peek().is_some_and(|c| c.is_ascii_alphanumeric()) {
-            self.at += 1;
-        }
-        let name: String = self.chars[start..self.at].iter().collect();
-        let function: fn(f64) -> f64 = match name.as_str() {
-            "pi" => return Ok(std::f64::consts::PI),
-            "e" => return Ok(std::f64::consts::E),
-            "sqrt" => f64::sqrt,
-            "abs" => f64::abs,
-            _ => {
-                return Err(format!(
-                    "unknown name {:?} at character {}; the names are sqrt, abs, pi and e",
-                    shown(&name),
-                    start + 1
-                ));
-            }
-        };
-        if !self.eat('(') {
-            return Err(self.expected(&format!("'(' after {name}")));
-        }
-        Ok(function(self.parenthesized()?))
-    }
-}
-
 fn to_json(value: &impl serde::Serialize) -> String {
     serde_json::to_string(value).expect("tool results serialize to JSON")
 }
@@ -1343,12 +1071,6 @@ mod tests {
         assert_eq!(Tool::parse("get_budget", "{}"), budget);
         assert_eq!(Tool::parse("get_budget", ""), budget);
         assert_eq!(Tool::parse("get_budget", " \n"), budget);
-        assert_eq!(
-            Tool::parse("calculate", r#"{"expression": "1 + 1"}"#),
-            Ok(Tool::Calculate {
-                expression: "1 + 1".into()
-            })
-        );
     }
 
     fn dollars(usd: f64) -> UsdNanos {
@@ -1446,17 +1168,22 @@ mod tests {
     #[test]
     fn bad_calls_become_messages_for_the_model() {
         let cases = [
-            ("calculate", "{", "invalid arguments for calculate"),
-            ("calculate", "{}", "missing field"),
-            ("calculate", r#"{"expression":1}"#, "invalid type"),
             (
-                "calculate",
-                r#"{"expression":"1","extra":1}"#,
+                "history_search",
+                "{",
+                "invalid arguments for history_search",
+            ),
+            ("history_search", "{}", "missing field"),
+            ("history_search", r#"{"pattern":1}"#, "invalid type"),
+            (
+                "history_search",
+                r#"{"pattern":"x","extra":1}"#,
                 "unknown field",
             ),
             ("delete_everything", "{}", "unknown tool"),
-            // The Projects toolset is gone (migration 28).
+            // The Projects toolset is gone (migration 28), and so is the Calculator (35).
             ("list_projects", "{}", "unknown tool"),
+            ("calculate", r#"{"expression":"1"}"#, "unknown tool"),
         ];
         for (name, arguments, expected) in cases {
             let err = Tool::parse(name, arguments).unwrap_err();
@@ -1464,7 +1191,7 @@ mod tests {
         }
         let err = Tool::parse("delete_everything", "{}").unwrap_err();
         assert!(
-            err.contains("get_budget, calculate, history_search, history_read, list_dir"),
+            err.contains("get_budget, history_search, history_read, list_dir"),
             "{err}"
         );
         let err = Tool::parse("get_budget", r#"{"x":1}"#).unwrap_err();
@@ -1485,7 +1212,6 @@ mod tests {
             names,
             [
                 "get_budget",
-                "calculate",
                 "history_search",
                 "history_read",
                 "list_dir",
@@ -1502,7 +1228,7 @@ mod tests {
         assert_eq!(
             writes,
             [
-                false, false, false, false, false, false, false, true, true, true, true, false
+                false, false, false, false, false, false, true, true, true, true, false
             ]
         );
         assert!(specs().iter().all(|s| !s.description.is_empty()));
@@ -1534,18 +1260,13 @@ mod tests {
                 .map(|s| s.name)
                 .collect()
         };
-        let history = ["history_search", "history_read"];
         assert_eq!(
             offered(&[]),
-            [&["get_budget", "calculate"][..], &history].concat()
+            ["get_budget", "history_search", "history_read"]
         );
-        assert_eq!(offered(&["usage"]), [&["calculate"][..], &history].concat());
-        assert_eq!(
-            offered(&["calculator"]),
-            [&["get_budget"][..], &history].concat()
-        );
-        assert_eq!(offered(&["history"]), ["get_budget", "calculate"]);
-        assert!(offered(&["usage", "calculator", "history"]).is_empty());
+        assert_eq!(offered(&["usage"]), ["history_search", "history_read"]);
+        assert_eq!(offered(&["history"]), ["get_budget"]);
+        assert!(offered(&["usage", "history"]).is_empty());
     }
 
     #[test]
@@ -1557,7 +1278,7 @@ mod tests {
                 .collect()
         };
         // The tools every chat has, which these tests leave out to show the agents' alone.
-        let others = ["usage", "calculator", "history"];
+        let others = ["usage", "history"];
         assert_eq!(offered(&others, true), ["delegate", "overview"]);
         assert!(offered(&others, false).is_empty());
         assert!(offered(&[&others[..], &["agents"]].concat(), true).is_empty());
@@ -1654,7 +1375,7 @@ mod tests {
                 .map(|s| s.name)
                 .collect()
         };
-        let all = ["usage", "calculator", "history"];
+        let all = ["usage", "history"];
         assert!(offered(&all, false).is_empty());
         assert_eq!(
             offered(&all, true),
@@ -1667,11 +1388,8 @@ mod tests {
                 "shell"
             ]
         );
-        assert_eq!(
-            offered(&["usage", "calculator", "history", "files"], true),
-            ["shell"]
-        );
-        assert!(offered(&["usage", "calculator", "history", "files", "shell"], true).is_empty());
+        assert_eq!(offered(&["usage", "history", "files"], true), ["shell"]);
+        assert!(offered(&["usage", "history", "files", "shell"], true).is_empty());
         assert!(needs_folder("files") && !needs_folder("usage"));
     }
 
@@ -1702,11 +1420,11 @@ mod tests {
     #[test]
     fn hidden_toolsets_are_validated_deduplicated_and_sorted() {
         assert_eq!(
-            parse_hidden(&names(&["usage", "calculator", "usage"])).unwrap(),
-            names(&["calculator", "usage"])
+            parse_hidden(&names(&["usage", "history", "usage"])).unwrap(),
+            names(&["history", "usage"])
         );
         assert_eq!(parse_hidden(&[]).unwrap(), Vec::<String>::new());
-        let err = parse_hidden(&names(&["calculator", "frobnicate"])).unwrap_err();
+        let err = parse_hidden(&names(&["history", "frobnicate"])).unwrap_err();
         assert!(err.contains("frobnicate") && err.contains("usage"), "{err}");
         // A tool's name is not a toolset's.
         assert!(parse_hidden(&names(&["get_budget"])).is_err());
@@ -1729,14 +1447,13 @@ mod tests {
             tool_policies: BTreeMap::from([("get_budget".to_owned(), Policy::Deny)]),
         };
         assert_eq!(settings.policy("get_budget"), Policy::Deny);
-        assert_eq!(settings.policy("calculate"), Policy::Allow);
+        assert_eq!(settings.policy("history_search"), Policy::Allow);
         // The shell is allowed like every other tool: the sentinel reviews its calls.
         assert_eq!(settings.policy("shell"), Policy::Allow);
         assert_eq!(
             settings.all_policies(),
             BTreeMap::from([
                 ("get_budget".to_owned(), Policy::Deny),
-                ("calculate".to_owned(), Policy::Allow),
                 ("history_search".to_owned(), Policy::Allow),
                 ("history_read".to_owned(), Policy::Allow),
                 ("list_dir".to_owned(), Policy::Allow),
@@ -1809,7 +1526,6 @@ mod tests {
         // The model is told these names; `parse` must know each of them.
         for spec in specs() {
             let args = match spec.name.as_str() {
-                "calculate" => r#"{"expression":"1"}"#,
                 "list_dir" | "read_file" => r#"{"path":"."}"#,
                 "search" | "history_search" => r#"{"pattern":"x"}"#,
                 "history_read" => r#"{"from":1}"#,
@@ -1820,109 +1536,6 @@ mod tests {
                 _ => "{}",
             };
             assert!(Tool::parse(&spec.name, args).is_ok(), "{}", spec.name);
-        }
-    }
-
-    fn calc(expression: &str) -> Result<String, String> {
-        let outcome = calculate(expression);
-        if outcome.is_error {
-            Err(outcome.output)
-        } else {
-            Ok(outcome.output)
-        }
-    }
-
-    #[test]
-    fn the_calculator_follows_the_usual_precedence() {
-        let cases = [
-            ("2 + 3 * 4", "14"),
-            ("(2 + 3) * 4", "20"),
-            ("10 - 4 - 3", "3"),
-            ("2 * 3 / 4", "1.5"),
-            ("17 % 5", "2"),
-            ("-7 % 3", "-1"),
-            ("2 ^ 3 ^ 2", "512"),
-            ("-2 ^ 2", "-4"),
-            ("(-2) ^ 2", "4"),
-            ("2 ^ -1", "0.5"),
-            ("2 * -3", "-6"),
-            ("--3", "3"),
-            ("+4", "4"),
-            ("sqrt(16) ^ 2", "16"),
-            ("abs(3 - 10)", "7"),
-            ("0.1 + 0.2", "0.30000000000000004"),
-            (".5 + 1.", "1.5"),
-            ("1.5e3 + 2E-1", "1500.2"),
-            ("2 * e", "5.43656365691809"),
-            ("pi", "3.141592653589793"),
-            ("1e300 * 10", "1e301"),
-            ("1 / 3e7", "3.3333333333333334e-8"),
-            ("-0 * 5", "0"),
-            ("  ( 1 )  ", "1"),
-        ];
-        for (expression, expected) in cases {
-            assert_eq!(calc(expression).as_deref(), Ok(expected), "{expression}");
-        }
-        assert_eq!(
-            Tool::parse("calculate", r#"{"expression":"1+1"}"#),
-            Ok(Tool::Calculate {
-                expression: "1+1".into()
-            })
-        );
-    }
-
-    #[test]
-    fn a_bad_expression_says_what_and_where() {
-        let cases = [
-            ("", "expected a number at the end of the expression"),
-            ("1 +", "expected a number at the end of the expression"),
-            ("2 3", "expected an operator at character 3, found '3'"),
-            ("(1 + 2", "expected ')' at the end of the expression"),
-            ("1 + 2)", "expected an operator at character 6, found ')'"),
-            ("1.2.3", "\"1.2.3\" at character 1 isn't a number"),
-            ("2e", "expected an operator at character 2, found 'e'"),
-            ("log(2)", "unknown name \"log\" at character 1"),
-            (
-                "sqrt 4",
-                "expected '(' after sqrt at character 6, found '4'",
-            ),
-            ("1 / 0", "division by zero"),
-            ("5 % (2 - 2)", "division by zero"),
-            ("sqrt(-1)", "the result is not a finite number"),
-            ("1e308 * 10", "the result is not a finite number"),
-            ("1 # 2", "expected an operator at character 3, found '#'"),
-        ];
-        for (expression, expected) in cases {
-            let err = calc(expression).unwrap_err();
-            assert!(err.contains(expected), "{expression}: {err}");
-        }
-        assert!(
-            Tool::parse("calculate", "{}")
-                .unwrap_err()
-                .contains("missing field")
-        );
-        assert!(
-            Tool::parse("calculate", r#"{"expression":"1","x":1}"#)
-                .unwrap_err()
-                .contains("unknown field")
-        );
-    }
-
-    #[test]
-    fn the_calculator_refuses_huge_or_deeply_nested_input_without_overflowing() {
-        let long = format!("1{}", "+1".repeat(MAX_EXPRESSION_CHARS / 2));
-        assert!(calc(&long).unwrap_err().contains("longer than 1000"));
-        let fits = format!("{}1{}", "(".repeat(99), ")".repeat(99));
-        assert_eq!(calc(&fits).as_deref(), Ok("1"));
-        for deep in [
-            format!("{}1{}", "(".repeat(400), ")".repeat(400)),
-            format!("{}1", "-".repeat(999)),
-            format!("2{}", "^2".repeat(499)),
-        ] {
-            assert!(
-                calc(&deep).unwrap_err().contains("deeper than 100"),
-                "{deep}"
-            );
         }
     }
 }

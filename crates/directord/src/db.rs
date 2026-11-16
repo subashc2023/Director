@@ -720,6 +720,17 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (machine_id, team_id)
     ) STRICT;
     CREATE INDEX machine_model_teams_by_team ON machine_model_teams (team_id);",
+    // 35: the Calculator toolset is gone (`plans/superagent.md`, Phase 2): as migration 28 did for
+    // Projects, its id leaves the hidden toolsets and `calculate` leaves the tool policies, so
+    // stored settings name only toolsets and tools that exist.
+    "UPDATE chat_sessions SET hidden_toolsets = (
+        SELECT json_group_array(h.value) FROM json_each(chat_sessions.hidden_toolsets) AS h
+        WHERE h.value <> 'calculator')
+        WHERE EXISTS (SELECT 1 FROM json_each(chat_sessions.hidden_toolsets) AS h
+                      WHERE h.value = 'calculator');
+    UPDATE chat_sessions SET tool_policies = json_remove(tool_policies, '$.calculate')
+        WHERE EXISTS (SELECT 1 FROM json_each(chat_sessions.tool_policies) AS p
+                      WHERE p.key = 'calculate');",
 ];
 
 /// The schema version this build writes: the number of migrations.
@@ -1732,11 +1743,7 @@ mod tests {
         for (title, hidden, policies) in [
             ("none", "[]", "{}"),
             ("projects alone", r#"["projects"]"#, "{}"),
-            (
-                "projects and more",
-                r#"["calculator","projects","usage"]"#,
-                "{}",
-            ),
+            ("projects and more", r#"["files","projects","usage"]"#, "{}"),
             ("others only", r#"["usage"]"#, r#"{"get_budget":"deny"}"#),
             (
                 "policies",
@@ -1769,13 +1776,66 @@ mod tests {
             [
                 "none|[]|{}",
                 "projects alone|[]|{}",
-                r#"projects and more|["calculator","usage"]|{}"#,
+                r#"projects and more|["files","usage"]|{}"#,
                 r#"others only|["usage"]|{"get_budget":"deny"}"#,
                 r#"policies|[]|{"get_budget":"deny"}"#,
                 "projects policies alone|[]|{}",
             ]
         );
         assert_eq!(query::<String>(&db, "SELECT name FROM projects"), ["Kept"]);
+    }
+
+    #[test]
+    fn migration_35_takes_the_calculator_out_of_stored_tool_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("director.db");
+        let conn = Connection::open(&path).unwrap();
+        for sql in &MIGRATIONS[..34] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 34).unwrap();
+        for (title, hidden, policies) in [
+            ("none", "[]", "{}"),
+            (
+                "calculator alone",
+                r#"["calculator"]"#,
+                r#"{"calculate":"ask"}"#,
+            ),
+            (
+                "calculator and more",
+                r#"["agents","calculator","files"]"#,
+                r#"{"calculate":"deny","history_read":"ask"}"#,
+            ),
+            (
+                "others only",
+                r#"["files"]"#,
+                r#"{"history_search":"deny"}"#,
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO chat_sessions (title, model, hidden_toolsets, tool_policies)
+                 VALUES (?1, 'a/b', ?2, ?3)",
+                [title, hidden, policies],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let db = Db::open(&path).unwrap();
+
+        assert_eq!(
+            query::<String>(
+                &db,
+                "SELECT title || '|' || hidden_toolsets || '|' || tool_policies
+                 FROM chat_sessions ORDER BY id"
+            ),
+            [
+                "none|[]|{}",
+                "calculator alone|[]|{}",
+                r#"calculator and more|["agents","files"]|{"history_read":"ask"}"#,
+                r#"others only|["files"]|{"history_search":"deny"}"#,
+            ]
+        );
     }
 
     #[test]
