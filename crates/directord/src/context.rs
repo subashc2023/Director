@@ -39,7 +39,9 @@ hire the agent type below that fits its job, and a tier for its caliber: fast fo
 strong only where it pays. See their machines, the models and tiers you may use, your budget and \
 your agents with agents_overview. A brief must stand alone: the agent sees nothing of this chat. \
 Give parallel workers separate folders. Reports come back as messages when an agent's turn ends, \
-so you needn't wait in a turn. Tell the user what you hired and why, and what came back.";
+so you needn't wait in a turn. File what the team will want again (decisions, how-tos, gotchas) \
+in its wiki, and keep the index current. Tell the user what you hired and why, and what came \
+back.";
 
 /// Director's own lines for an agent of `role` hired by `hirer` ("agent #3"), after its type's
 /// text (`as_kind`: " as a committer", or nothing for the plain role): who hired it, and the
@@ -49,12 +51,13 @@ fn hired_lines(role: Role, hirer: &str, as_kind: &str) -> String {
         Role::Manager => format!(
             "You were hired by {hirer}{as_kind}, and own this chat's folders across briefs. End \
              each turn with a short report for {hirer}: what was done, how it was checked, what \
-             is left."
+             you filed in the team's wiki, and what is left."
         ),
         Role::Worker | Role::Foreman => format!(
             "You were hired by {hirer}{as_kind} for one job: the brief. You can't ask the user \
              anything; if you're blocked or need a decision, stop and say so in your report. \
-             End with a short report: what you did, how you checked it, what is left."
+             End with a short report: what you did, how you checked it, what you filed in the \
+             team's wiki, and what is left."
         ),
     }
 }
