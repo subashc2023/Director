@@ -307,6 +307,15 @@ Follows phase D (`plans/foreman.md`), which is built, pushed and deployed to TOW
          restarts.
     6. **TOWER joins as a machine:** a join code from the new server's Settings → Machines, then
        `director-machine join` on TOWER.
+
+       **Done 2026-11-15, by you.**
+       - TOWER joined as machine 2, sharing `C:\Users\meeet` and `C:\`.
+       - It runs `director-machine run` in a Terminal tab.
+       - The old machine 1 is removed: `machines` holds only TOWER.
+       - The 5 chats are still on "This computer" (`machine_id` NULL), waiting to be moved to
+         TOWER.
+       - Since 2026-11-16 the box runs machine trust (3b16de0), and TOWER runs its
+         `director-machine`. `plans/machine-trust.md`, "Deployed", has the record.
     7. **Backups:**
        - the timer's first snapshots (`ls /var/backups/director`);
        - an account for TOWER's nightly pull in `director-backup`, since TOWER logs in as root
