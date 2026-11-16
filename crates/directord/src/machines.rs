@@ -1348,7 +1348,7 @@ mod tests {
             Roots::Under(vec![resolved("dev")]),
             Limits {
                 shell: true,
-                lock: Some(Arc::new(Lock::new(server, vec![passkey], 12).unwrap())),
+                lock: Some(Arc::new(Lock::new(server, vec![passkey], 12, 0).unwrap())),
             },
         );
         let machines = Arc::new(Machines::new(db, None));

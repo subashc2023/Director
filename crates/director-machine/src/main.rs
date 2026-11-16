@@ -123,6 +123,9 @@ struct LockConfig {
     hours: u32,
     /// The account's passkeys as the server listed them when the lock was turned on.
     passkeys: Vec<AccountPasskey>,
+    /// When `lock on` pinned them, in Unix milliseconds: pinning again locks a running machine,
+    /// even with the same passkeys and hours (`Lock::is_same`).
+    pinned_at: u64,
 }
 
 fn shell_on() -> bool {
@@ -138,8 +141,13 @@ impl Config {
     fn limits(&self) -> Result<Limits, String> {
         let lock = match &self.lock {
             Some(lock) => Some(Arc::new(
-                Lock::new(&self.server, pinned(&lock.passkeys), lock.hours)
-                    .map_err(|why| format!("the lock in the config can't be used: {why}"))?,
+                Lock::new(
+                    &self.server,
+                    pinned(&lock.passkeys),
+                    lock.hours,
+                    lock.pinned_at,
+                )
+                .map_err(|why| format!("the lock in the config can't be used: {why}"))?,
             )),
             None => None,
         };
@@ -472,13 +480,21 @@ fn pin_lock(config: &mut Config, hours: u32) -> Result<String, String> {
     if passkeys.is_empty() {
         return Err("the account has no passkey yet; add one in Settings → Account".to_owned());
     }
+    let pinned_at = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_err(|_| "this computer's clock is set before 1970".to_owned())?
+        .as_millis() as u64;
     // Checked before it's kept: a lock the program can't make would stop it serving.
-    Lock::new(&config.server, pinned(&passkeys), hours)?;
+    Lock::new(&config.server, pinned(&passkeys), hours, pinned_at)?;
     let names: Vec<String> = passkeys
         .iter()
         .map(|pinned| format!("  {} (added {})", pinned.name, pinned.created_at))
         .collect();
-    config.lock = Some(LockConfig { hours, passkeys });
+    config.lock = Some(LockConfig {
+        hours,
+        passkeys,
+        pinned_at,
+    });
     Ok(format!(
         "Locked. Chats can't use this machine until one of these passkeys unlocks it from the \
          web, for {hours} hours at a time. Check they're yours:\n{}",
@@ -929,7 +945,9 @@ fn status() -> Result<(), String> {
         println!("Shell:   off (director-machine shell on turns it on)");
     }
     match &config.lock {
-        Some(LockConfig { hours, passkeys }) => {
+        Some(LockConfig {
+            hours, passkeys, ..
+        }) => {
             let names: Vec<&str> = passkeys.iter().map(|pinned| pinned.name.as_str()).collect();
             println!(
                 "Lock:    on, {hours} h per unlock, opened by {}",
@@ -2223,6 +2241,7 @@ mod tests {
             lock: Some(LockConfig {
                 hours: 12,
                 passkeys: vec![pinned],
+                pinned_at: 0,
             }),
         };
         save(&path, &config).unwrap();
@@ -2304,6 +2323,7 @@ mod tests {
         config.lock = Some(LockConfig {
             hours: 12,
             passkeys: vec![],
+            pinned_at: 0,
         });
         assert!(
             config

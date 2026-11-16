@@ -856,7 +856,7 @@ mod tests {
         let passkey = webauthn
             .finish_passkey_registration(&serde_json::from_value(answer).unwrap(), &state)
             .unwrap();
-        let lock = Lock::new(server, vec![passkey.clone()], hours).unwrap();
+        let lock = Lock::new(server, vec![passkey.clone()], hours, 0).unwrap();
         (Arc::new(lock), soft, passkey)
     }
 
@@ -1002,7 +1002,7 @@ mod tests {
             Answer::Lock(LockState::Unlocked { .. })
         ));
         // The config read again makes a new lock from the same settings: it is the same one.
-        let again = Lock::new("http://localhost:7787", vec![passkey.clone()], 12).unwrap();
+        let again = Lock::new("http://localhost:7787", vec![passkey.clone()], 12, 0).unwrap();
         data.reload(
             Roots::Under(vec![ws.clone()]),
             Limits {
@@ -1015,7 +1015,7 @@ mod tests {
             Answer::NeedsUnlock
         ));
         // Other hours: a changed lock, locked.
-        let longer = Lock::new("http://localhost:7787", vec![passkey], 13).unwrap();
+        let longer = Lock::new("http://localhost:7787", vec![passkey.clone()], 13, 0).unwrap();
         data.reload(
             Roots::All,
             Limits {
@@ -1025,6 +1025,23 @@ mod tests {
         );
         assert!(matches!(
             serve(write(&ws, "b.txt", false, true), &data),
+            Answer::NeedsUnlock
+        ));
+        // Pinned again (`lock on`), with the same keys and hours: locked too.
+        assert!(matches!(
+            unlock(&data, &mut soft),
+            Answer::Lock(LockState::Unlocked { .. })
+        ));
+        let repinned = Lock::new("http://localhost:7787", vec![passkey], 13, 1).unwrap();
+        data.reload(
+            Roots::All,
+            Limits {
+                shell: true,
+                lock: Some(Arc::new(repinned)),
+            },
+        );
+        assert!(matches!(
+            serve(write(&ws, "c.txt", false, true), &data),
             Answer::NeedsUnlock
         ));
     }

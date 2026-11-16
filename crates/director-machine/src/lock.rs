@@ -92,9 +92,15 @@ struct State {
 impl Lock {
     /// A lock opened by any of `passkeys` (at least one), made for the server at `server` (the
     /// config's origin: its https URL, or `http://localhost:<port>`, where the owner's browser
-    /// signs), open for `hours` (1 to 72) per unlock. It starts locked. Refused, saying why,
-    /// when `server` has no domain name, since a passkey belongs to one.
-    pub fn new(server: &str, passkeys: Vec<Passkey>, hours: u32) -> Result<Lock, String> {
+    /// signs), open for `hours` (1 to 72) per unlock, pinned at `pinned_at` (Unix time in ms, when
+    /// `lock on` pinned them). It starts locked. Refused, saying why, when `server` has no domain
+    /// name, since a passkey belongs to one.
+    pub fn new(
+        server: &str,
+        passkeys: Vec<Passkey>,
+        hours: u32,
+        pinned_at: u64,
+    ) -> Result<Lock, String> {
         if !(1..=MAX_HOURS).contains(&hours) {
             return Err(format!(
                 "an unlock lasts 1 to {MAX_HOURS} hours, not {hours}"
@@ -113,7 +119,7 @@ impl Lock {
         let webauthn = WebauthnBuilder::new(rp_id, &url)
             .and_then(|builder| builder.rp_name("Director").build())
             .map_err(|err| format!("passkeys can't be used for {server}: {err}"))?;
-        let made_from = serde_json::to_string(&(server, &passkeys, hours))
+        let made_from = serde_json::to_string(&(server, &passkeys, hours, pinned_at))
             .expect("a lock's settings always serialize");
         Ok(Lock {
             webauthn,
@@ -124,8 +130,9 @@ impl Lock {
         })
     }
 
-    /// Whether `other` was made from the same server, passkeys and hours: then a reload keeps
-    /// this one, and with it its unlock.
+    /// Whether `other` was made from the same server, passkeys, hours and pin: then a reload
+    /// keeps this one, and with it its unlock. Pinning again (`lock on`) makes another, which
+    /// starts locked.
     pub fn is_same(&self, other: &Lock) -> bool {
         self.made_from == other.made_from
     }
@@ -245,7 +252,7 @@ mod tests {
     #[test]
     fn a_pinned_passkey_opens_it_for_its_window_and_no_longer() {
         let (passkey, mut soft) = registered();
-        let lock = Lock::new(SERVER, vec![passkey], 12).unwrap();
+        let lock = Lock::new(SERVER, vec![passkey], 12, 0).unwrap();
         let start = Instant::now();
         assert!(!lock.is_open(start));
         assert_eq!(lock.report(start), LockState::Locked);
@@ -278,7 +285,7 @@ mod tests {
     #[test]
     fn every_bad_unlock_is_refused_and_leaves_it_locked() {
         let (passkey, mut soft) = registered();
-        let lock = Lock::new(SERVER, vec![passkey], 1).unwrap();
+        let lock = Lock::new(SERVER, vec![passkey], 1, 0).unwrap();
         let start = Instant::now();
         let refused = |lock: &Lock, id: u64, credential: PublicKeyCredential, at: Instant| {
             let err = lock.unlock(id, &credential, at).unwrap_err();
@@ -354,15 +361,16 @@ mod tests {
             ),
             ("not a url", vec![passkey.clone()], 12, "isn't a URL"),
         ] {
-            let err = Lock::new(server, passkeys, hours).unwrap_err();
+            let err = Lock::new(server, passkeys, hours, 0).unwrap_err();
             assert!(err.contains(says), "{server} {hours}: {err}");
         }
-        // The same settings make the same lock; other hours or keys don't.
-        let a = Lock::new(SERVER, vec![passkey.clone()], 12).unwrap();
-        assert!(a.is_same(&Lock::new(SERVER, vec![passkey.clone()], 12).unwrap()));
-        assert!(!a.is_same(&Lock::new(SERVER, vec![passkey.clone()], 13).unwrap()));
+        // The same settings make the same lock; other hours or keys don't, nor pinning again.
+        let a = Lock::new(SERVER, vec![passkey.clone()], 12, 0).unwrap();
+        assert!(a.is_same(&Lock::new(SERVER, vec![passkey.clone()], 12, 0).unwrap()));
+        assert!(!a.is_same(&Lock::new(SERVER, vec![passkey.clone()], 13, 0).unwrap()));
+        assert!(!a.is_same(&Lock::new(SERVER, vec![passkey.clone()], 12, 1).unwrap()));
         let (other, _) = registered();
-        assert!(!a.is_same(&Lock::new(SERVER, vec![passkey, other], 12).unwrap()));
+        assert!(!a.is_same(&Lock::new(SERVER, vec![passkey, other], 12, 0).unwrap()));
     }
 
     #[test]

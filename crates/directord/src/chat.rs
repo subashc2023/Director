@@ -9893,7 +9893,7 @@ mod tests {
             .unwrap();
         let limits = director_machine::protocol::Limits {
             shell: true,
-            lock: Some(Arc::new(Lock::new(server, vec![passkey], 12).unwrap())),
+            lock: Some(Arc::new(Lock::new(server, vec![passkey], 12, 0).unwrap())),
         };
         let shared = director_machine::protocol::Shared::with_limits(
             dunce::canonicalize(remote.join("data")).unwrap(),
