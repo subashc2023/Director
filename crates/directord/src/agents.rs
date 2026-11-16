@@ -18,7 +18,7 @@ pub const MAX_REPORT_CHARS: usize = 20_000;
 /// Most turns agents' messages may start in a tree since the user's last word in it: the next
 /// pauses its chat (`sessions::Paused::Unattended`), so free models can't loop unwatched.
 pub const MAX_UNATTENDED_TURNS: i64 = 100;
-/// What `overview` calls the server's own disk, and `delegate` takes for it.
+/// What `agents_overview` calls the server's own disk, and `agents_delegate` takes for it.
 pub const THIS_COMPUTER: &str = "this computer";
 
 /// Whether an agent of `role` may hire: a foreman or a manager. A worker does its job itself.
@@ -56,7 +56,7 @@ pub fn depth(conn: &Connection, id: i64) -> rusqlite::Result<u32> {
     )
 }
 
-/// `user`'s machine called `name`, as `overview` lists it.
+/// `user`'s machine called `name`, as `agents_overview` lists it.
 pub fn machine_named(
     conn: &Connection,
     user: UserId,
@@ -76,9 +76,9 @@ pub fn machine_named(
     .optional()
 }
 
-/// How an agent names a machine whose models it may run on (`overview`, `delegate`'s `on`): one of
-/// its account's by name, one shared with its team as `gufo (Ana)`, so neither is taken for the
-/// other.
+/// How an agent names a machine whose models it may run on (`agents_overview`, `agents_delegate`'s
+/// `on`): one of its account's by name, one shared with its team as `gufo (Ana)`, so neither is
+/// taken for the other.
 pub fn shared_label(shared: &SharedMachine) -> String {
     format!("{} ({})", shared.machine.name, shared.owner_name)
 }
@@ -95,8 +95,8 @@ pub fn shared_machines(
     Ok(shared)
 }
 
-/// The machine `on` names for a model of an agent of `user`'s in team `team`, as `overview` lists
-/// it: one of `user`'s by name (`machine_named`), else one shared with the team by its label.
+/// The machine `on` names for a model of an agent of `user`'s in team `team`, as `agents_overview`
+/// lists it: one of `user`'s by name (`machine_named`), else one shared with the team by its label.
 pub fn model_machine_named(
     conn: &Connection,
     user: UserId,

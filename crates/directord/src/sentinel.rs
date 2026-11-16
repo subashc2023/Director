@@ -1,8 +1,8 @@
 //! The sentinel: reviews a tool call whose policy is allow and that the user hasn't already
-//! allowed, before it runs (plans/workspaces-and-tools.md, "The sentinel"; `chat::run_tool`).
-//! That is a `shell` call, and a `write_file` or `edit_file` on a protected name. The machine asks
-//! the user about a protected name whatever the review says, so that review gives the question
-//! its summary, and its denial stands.
+//! allowed, before it runs (plans/workspaces-and-tools.md, "The sentinel"; `chat::run_tool`). That
+//! is a `shell_run` call, and a `files_write` or `files_edit` on a protected name. The machine asks
+//! the user about a protected name whatever the review says, so that review gives the question its
+//! summary, and its denial stands.
 //!
 //! A review goes, in order:
 //! 1. **An allowance.** The user chose Run anyway on a reviewer's denial of the same call (same
@@ -235,7 +235,7 @@ pub enum Rule {
     Pass,
 }
 
-/// What the rules make of a `write_file` or `edit_file` on a protected name. It skips the cheap
+/// What the rules make of a `files_write` or `files_edit` on a protected name. It skips the cheap
 /// stage: the user is asked about it anyway, and the question needs the reviewer's summary.
 pub const PROTECTED_WRITE: Rule =
     Rule::Escalate("it changes a file whose name usually holds secrets or runs code");

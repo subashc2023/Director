@@ -5,11 +5,10 @@
 use super::*;
 
 impl Chat {
-    /// Runs `call`, a `delegate` of agent `session` (whose `settings` these are): hires a new
-    /// agent (`hire`) or briefs one the session hired (`brief`). Each stores the call's result
+    /// Runs `call`, an `agents_delegate` of agent `session` (whose `settings` these are): hires a
+    /// new agent (`hire`) or briefs one the session hired (`brief`). Each stores the call's result
     /// with its effect in one transaction, so after a crash the call either took effect or never
-    /// ran. What it names that can't be is an error result the model can read, and changes
-    /// nothing.
+    /// ran. What it names that can't be is an error result the model can read, and changes nothing.
     pub(super) async fn delegate(
         self: &Arc<Self>,
         session: i64,
@@ -337,10 +336,10 @@ impl Chat {
             .await
     }
 
-    /// The `overview` of agent `session` (whose `settings` these are): its budget, the account's
-    /// machines and those shared with its team (for models only, as `gufo (Ana)`), the models it
-    /// may hire with (its own and the account's pinned ones) with their prices and windows, and
-    /// the agents it hired with what each is doing. Money in dollars.
+    /// The `agents_overview` of agent `session` (whose `settings` these are): its budget, the
+    /// account's machines and those shared with its team (for models only, as `gufo (Ana)`), the
+    /// models it may hire with (its own and the account's pinned ones) with their prices and
+    /// windows, and the agents it hired with what each is doing. Money in dollars.
     pub(super) async fn overview(
         &self,
         session: i64,

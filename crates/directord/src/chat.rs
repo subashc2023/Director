@@ -13,7 +13,7 @@
 //! resumes the turn at that call (allow) or answers it with an error and ends it (deny); a new
 //! message instead answers the waiting calls with "not run" (`chat_store::repair`).
 //!
-//! A `shell` call whose policy is allow is reviewed first (`sentinel`): it runs, waits for the
+//! A `shell_run` call whose policy is allow is reviewed first (`sentinel`): it runs, waits for the
 //! user as an ask does, or is denied with the reason, which the model sees. Three denials in a
 //! row end the turn. `POST /api/sessions/:id/run-anyway` lets a denied call run once: the model
 //! is asked to make it again, and the same call then runs without review.
@@ -106,7 +106,7 @@ const MODEL_ATTEMPTS: u32 = 4;
 const MAX_RETRY_WAIT: Duration = Duration::from_secs(60);
 /// Why a chat can't use its team's keys. Only possible once an account can leave a team.
 const NOT_IN_TEAM: &str = "this chat's account is no longer in the team that pays for it";
-/// Why a `delegate` that was running when its agent was paused (a Stop) took no effect.
+/// Why an `agents_delegate` that was running when its agent was paused (a Stop) took no effect.
 const PAUSED_MEANWHILE: &str = "not run: you were paused while this call ran";
 /// Why a session can't be on provider `machine` as asked.
 const NEEDS_MODEL_MACHINE: &str = "a session on provider machine needs model_machine_id: one of \
@@ -442,7 +442,7 @@ impl Drop for OpenStream {
 
 /// What the tools and the turn loop need besides the database and the model.
 struct ToolEnv {
-    /// For `get_budget`.
+    /// For `usage_openrouter_credits`.
     openrouter: Arc<OpenRouter>,
     /// Where file tools and folder checks run: this computer or the session's machine.
     machines: Arc<Machines>,
@@ -1941,7 +1941,7 @@ impl Chat {
     /// turn is running. On an agent, it stops every agent below it the same way, and pauses them
     /// all (`Paused::Stopped`): their reports are queued and wake no one, and none starts a turn
     /// on its own until the user's next word in its chat, or a brief from the agent that hired
-    /// it. A `delegate` still running hires and briefs no one (`PAUSED_MEANWHILE`).
+    /// it. An `agents_delegate` still running hires and briefs no one (`PAUSED_MEANWHILE`).
     pub async fn stop(&self, user: UserId, id: i64) -> Result<(), SessionError> {
         self.owned(user, id).await?;
         // Paused before any turn is told to stop, so each sees it when it ends.
@@ -3460,21 +3460,21 @@ enum CallStep {
 /// hides, or that needs a folder the session doesn't hold, gets an error result and doesn't run,
 /// even though the model called it anyway; then a denied tool; then invalid arguments; then a file
 /// tool or the shell on this computer for an account that isn't the operator; then, for a shell
-/// call its policy allows, the sentinel's review (`Sentinel::review`), which runs it, denies it,
-/// or leaves it to the user like an ask; then a file tool's path, which the machine must allow
-/// (`protocol::serve`); then, unless the user already `approved` this call, an ask stops here,
-/// and so does a file tool on a protected name whatever its policy. A write to a protected name
-/// that its policy allows is reviewed before it stops: the sentinel may deny it instead, and Run
+/// call its policy allows, the sentinel's review (`Sentinel::review`), which runs it, denies it, or
+/// leaves it to the user like an ask; then a file tool's path, which the machine must allow
+/// (`protocol::serve`); then, unless the user already `approved` this call, an ask stops here, and
+/// so does a file tool on a protected name whatever its policy. A write to a protected name that
+/// its policy allows is reviewed before it stops: the sentinel may deny it instead, and Run
 /// anyway's allowance runs it. Otherwise the tool runs. An approved call skips only the deny,
 /// review and ask checks; its result keeps the review that left it to the user.
-/// `usage_openrouter_credits`, the history tools and the read-only file tools change nothing, so they run first
-/// and their result is stored after. A file tool that writes can't share a transaction with the disk,
-/// so the session marks it running before asking the machine (`running_call_id`) and clears the
-/// mark with its result, or when the machine asks for approval: a crash in between leaves
-/// "outcome unknown" (`chat_store::repair`). `shell_run` counts as writing, and is the one call `stop`
-/// cuts: the machine kills it (`Op::Cancel`) and answers that it was stopped. A tool that runs is
-/// timed around its run alone (a machine's tool: the machine's answer): not the wait for
-/// approval, for the database connection, or for storing the result.
+/// `usage_openrouter_credits`, the history tools and the read-only file tools change nothing, so
+/// they run first and their result is stored after. A file tool that writes can't share a
+/// transaction with the disk, so the session marks it running before asking the machine
+/// (`running_call_id`) and clears the mark with its result, or when the machine asks for approval:
+/// a crash in between leaves "outcome unknown" (`chat_store::repair`). `shell_run` counts as
+/// writing, and is the one call `stop` cuts: the machine kills it (`Op::Cancel`) and answers that
+/// it was stopped. A tool that runs is timed around its run alone (a machine's tool: the machine's
+/// answer): not the wait for approval, for the database connection, or for storing the result.
 async fn run_tool(
     chat: &Arc<Chat>,
     session: i64,
@@ -5292,7 +5292,7 @@ mod tests {
         assert!(notice_text(&entries[3]).contains("empty reply"));
     }
 
-    /// A reply from the model that has called `write_file` and nothing else: what an
+    /// A reply from the model that has called `files_write` and nothing else: what an
     /// interrupted turn leaves behind.
     fn dangling_call() -> crate::chat_completions::Completion {
         crate::chat_completions::Completion {
@@ -10484,7 +10484,7 @@ mod tests {
         serving.abort();
     }
 
-    /// A teammate's foreman on a machine shared with its team sees it in `overview` as
+    /// A teammate's foreman on a machine shared with its team sees it in `agents_overview` as
     /// `gufo (Test)`, for models only; a hire on its model, or naming it so, runs there; a machine
     /// that isn't shared can't be named.
     #[tokio::test]
@@ -11831,7 +11831,7 @@ mod tests {
         }
     }
 
-    /// Queues a brief from `parent` for `agent`, as `delegate` does, and wakes it.
+    /// Queues a brief from `parent` for `agent`, as `agents_delegate` does, and wakes it.
     async fn brief_by_hand(h: &Harness, agent: i64, parent: i64) {
         h.db.call(move |conn| chat_store::queue_from(conn, agent, parent, "Go."))
             .await
@@ -12076,9 +12076,9 @@ mod tests {
         h.chat.wait_idle().await;
     }
 
-    /// Stop can pause a foreman while a `delegate` of its already runs, past the turn's last look
-    /// for Stop. The hire and the brief see the pause where they would take effect, and refuse:
-    /// neither a new agent nor the worker Stop just paused starts a turn.
+    /// Stop can pause a foreman while an `agents_delegate` of its already runs, past the turn's
+    /// last look for Stop. The hire and the brief see the pause where they would take effect, and
+    /// refuse: neither a new agent nor the worker Stop just paused starts a turn.
     #[tokio::test]
     async fn a_delegate_running_as_stop_pauses_its_hirer_hires_and_briefs_no_one() {
         let mut h = harness(vec![]).await;

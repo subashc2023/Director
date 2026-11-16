@@ -60,7 +60,7 @@ const DEFAULT_HISTORY_READ: usize = 20;
 /// Longest brief, in characters, as long as a user's message.
 const MAX_BRIEF_CHARS: usize = 20_000;
 
-/// A `delegate` call.
+/// An `agents_delegate` call.
 #[derive(Debug, PartialEq)]
 pub struct Delegation {
     /// What the agent is told: not blank, at most 20,000 characters, as written.
@@ -68,7 +68,7 @@ pub struct Delegation {
     pub to: Hire,
 }
 
-/// Whom a `delegate` call briefs.
+/// Whom an `agents_delegate` call briefs.
 #[derive(Debug, PartialEq)]
 pub enum Hire {
     New(NewAgent),
@@ -91,7 +91,8 @@ pub struct NewAgent {
     pub budget: UsdNanos,
 }
 
-/// A model as `overview` lists it: its provider, its id, and for a machine's model the machine.
+/// A model as `agents_overview` lists it: its provider, its id, and for a machine's model the
+/// machine.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelChoice {
@@ -994,8 +995,8 @@ fn cut(text: &str, max: usize) -> String {
     }
 }
 
-/// The `get_budget` tool: reads the balance and the key's status from OpenRouter with `team`'s
-/// keys (the chat's team), both at once. Each call has OpenRouter's own 20 s timeout.
+/// The `usage_openrouter_credits` tool: reads the balance and the key's status from OpenRouter with
+/// `team`'s keys (the chat's team), both at once. Each call has OpenRouter's own 20 s timeout.
 pub async fn get_budget(openrouter: &OpenRouter, team: Team) -> Outcome {
     let (balance, key) = tokio::join!(openrouter.balance(team), openrouter.key_status(team));
     budget_report(balance, key)
