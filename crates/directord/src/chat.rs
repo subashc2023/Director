@@ -837,6 +837,17 @@ impl Chat {
     /// `NotConfigured` when session `id`'s team can't use `provider` now (or, on provider
     /// `machine`, its model's machine was removed), and `Invalid` when its account is no longer in
     /// that team. A provider this build doesn't know passes: the turn says so in the transcript.
+    /// `Locked` when `machine` is locked, by its last report. The machine enforces its lock on
+    /// every call; this only saves starting a turn that can't use it.
+    fn check_unlocked(&self, machine: Option<i64>) -> Result<(), SessionError> {
+        match machine {
+            Some(machine) if self.env.machines.lock_state(machine) == LockState::Locked => {
+                Err(SessionError::Locked)
+            }
+            _ => Ok(()),
+        }
+    }
+
     async fn check_ready(&self, id: i64, provider: &str) -> Result<(), SessionError> {
         let settings = self
             .db
@@ -1171,6 +1182,7 @@ impl Chat {
             .ready(&route)
             .map_err(SessionError::NotConfigured)?;
         let machine = self.machine(user, input.machine_id).await?;
+        self.check_unlocked(machine.as_ref().map(|machine| machine.id))?;
         let folders = match input.folders {
             Some(raw) => self.check_folders(user, machine.as_ref(), raw).await?,
             None => Vec::new(),
@@ -1475,13 +1487,7 @@ impl Chat {
             }
         }
         self.check_ready(id, &session.provider).await?;
-        // The machine enforces its lock on every call; this only saves starting a turn that
-        // can't use it.
-        if let Some(machine) = session.machine_id
-            && self.env.machines.lock_state(machine) == LockState::Locked
-        {
-            return Err(SessionError::Locked);
-        }
+        self.check_unlocked(session.machine_id)?;
 
         let reservation = self.reserve(id)?;
         let (context, unread) = self.session_context(id).await?;
@@ -9973,6 +9979,21 @@ mod tests {
             "{got:?}"
         );
         assert!(remote.join("ws/c.txt").exists());
+
+        // Locked again, a new chat on it is refused too.
+        let locked = machines
+            .ask(Some(laptop), Op::Lock, machines::FOLDER_TIMEOUT)
+            .await;
+        assert!(matches!(
+            locked,
+            Ok(Answer::Lock(director_machine::lock::LockState::Locked))
+        ));
+        let new_chat = json!({
+            "text": "hi", "model": null, "hidden_toolsets": [], "tool_policies": {},
+            "provider": null, "machine_id": laptop,
+        });
+        let (status, body) = call(&app(&h), Method::POST, "/sessions", Some(new_chat)).await;
+        assert_eq!(status, StatusCode::LOCKED, "{body}");
         serving.abort();
     }
 
