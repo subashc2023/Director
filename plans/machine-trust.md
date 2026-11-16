@@ -954,3 +954,22 @@ Approved 2026-11-15 with passkeys (question 1) and the other picks as written.
    - A second flaky test turned up under load,
      `tests::stopping_stops_the_turns_ends_the_streams_and_returns`; it passed three times
      alone, and the next full run passed it. Both flaky tests predate this plan.
+8. **Passkeys, part 1, done.** `webauthn-rs =0.6.2` (82 new crates in `Cargo.lock`, no
+   OpenSSL, `rsa 0.10.0-rc.19` as expected; its API checked against the downloaded source: as
+   0.5's docs describe). Migration 33; `passkeys.rs`; adding, listing and removing in Settings
+   → Account.
+   - **Added to the interfaces:** `AuthState.passkeys`, the domain passkeys work at (or
+     `null`), so Settings can say "open this page at <domain>" instead of failing in the
+     browser. Three tests that compare the whole `AuthState` now expect it.
+   - The relying-party id must be a domain: on a loopback server passkeys work at
+     `http://localhost:<port>`, not `127.0.0.1`. A public URL with an IP address turns them off,
+     with a warning.
+   - A credential another account holds is refused ("added already"); one already on this
+     account is refused by webauthn-rs itself, from the exclude list.
+   - Tests use a software authenticator (`passkeys::soft`, ES256 on aws-lc-rs, hand-built CBOR),
+     which webauthn-rs accepts for registration and sign-in and refuses from another origin,
+     without user verification, or signed by another key.
+   - **Checked in a browser:** headless Chrome over CDP with its virtual authenticator, at
+     390 px, against the QA daemon at `http://localhost:7787`: Settings → Account → Passkeys →
+     Add made a passkey, listed it, and said the other devices were signed out. (The
+     scratchpad's `cdp.mjs` drives it; its Chrome profile is a fresh temp folder.)

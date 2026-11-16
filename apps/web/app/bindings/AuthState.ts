@@ -19,4 +19,9 @@ user: User | null,
  * The signed-in user owns this server (its first account): they see every account and make
  * reset links (`GET /api/accounts`).
  */
-server_owner: boolean, };
+server_owner: boolean, 
+/**
+ * The domain passkeys are made for, where the server offers them (`passkeys`): they work
+ * only on a page at that domain.
+ */
+passkeys: string | null, };

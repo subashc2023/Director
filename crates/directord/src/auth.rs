@@ -26,6 +26,7 @@ use crate::db::Db;
 use crate::http::ApiError;
 use crate::keys::Keys;
 use crate::orgs;
+use crate::passkeys::{self, Passkeys};
 use crate::teams::{self, Team};
 
 const COOKIE_NAME: &str = "director_login";
@@ -90,6 +91,9 @@ pub struct AuthState {
     /// The signed-in user owns this server (its first account): they see every account and make
     /// reset links (`GET /api/accounts`).
     pub server_owner: bool,
+    /// The domain passkeys are made for, where the server offers them (`passkeys`): they work
+    /// only on a page at that domain.
+    pub passkeys: Option<String>,
 }
 
 #[derive(Serialize, TS)]
@@ -188,6 +192,7 @@ pub struct Auth {
     hashing: Semaphore,
     /// The requests hashing or waiting to: `MAX_CONCURRENT_HASHES + MAX_WAITING_HASHES`.
     admitted: Semaphore,
+    passkeys: Passkeys,
 }
 
 /// The server's settings for accounts.
@@ -233,11 +238,12 @@ pub struct Identified {
 }
 
 impl Auth {
-    pub fn new(db: Db, keys: Arc<Keys>, config: Config) -> Self {
+    pub fn new(db: Db, keys: Arc<Keys>, config: Config, passkeys: Passkeys) -> Self {
         Self {
             db,
             keys,
             config,
+            passkeys,
             throttle: Mutex::new(Throttle::default()),
             hashing: Semaphore::new(MAX_CONCURRENT_HASHES),
             admitted: Semaphore::new(MAX_CONCURRENT_HASHES + MAX_WAITING_HASHES),
@@ -365,6 +371,40 @@ impl Auth {
             .expect("throttle is never held across a panic")
     }
 
+    pub(crate) fn db(&self) -> &Db {
+        &self.db
+    }
+
+    pub(crate) fn passkeys(&self) -> &Passkeys {
+        &self.passkeys
+    }
+
+    /// 400 unless `password` is `user`'s. A wrong one counts against the account's failures as a
+    /// sign-in's does, so a stolen login can't guess it without limit: 429 once they're used up.
+    pub(crate) async fn check_password(
+        &self,
+        user: UserId,
+        password: String,
+    ) -> Result<(), ApiError> {
+        let (email, hash) = self
+            .db
+            .call(move |conn| {
+                conn.query_row(
+                    "SELECT email, password_hash FROM users WHERE id = ?1",
+                    [user.0],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                )
+            })
+            .await?;
+        self.check_throttle(&email)?;
+        if password.chars().count() > PASSWORD_MAX_CHARS || !self.verify(password, hash).await? {
+            self.throttle().record_failure(&email, Instant::now());
+            return Err(ApiError::bad_request("the password is wrong"));
+        }
+        self.throttle().clear(&email);
+        Ok(())
+    }
+
     /// 429 while `email` has used up its failures for the current window.
     fn check_throttle(&self, email: &str) -> Result<(), ApiError> {
         match self.throttle().blocked_for(email, Instant::now()) {
@@ -438,6 +478,7 @@ pub fn routes() -> Router<Arc<Auth>> {
         .route("/auth/reset", post(reset_password))
         .route("/accounts", get(list_accounts))
         .route("/accounts/{id}/reset-link", post(make_reset_link))
+        .merge(passkeys::routes())
 }
 
 async fn auth_state(
@@ -462,10 +503,14 @@ async fn auth_state(
                 sign_up_open: needs_setup || open,
                 user,
                 server_owner,
+                passkeys: None,
             })
         })
         .await?;
-    Ok(Json(state))
+    Ok(Json(AuthState {
+        passkeys: auth.passkeys.domain().map(str::to_owned),
+        ..state
+    }))
 }
 
 async fn sign_up(
@@ -1198,6 +1243,7 @@ mod tests {
             Db::open_in_memory().unwrap(),
             Keys::detached(&[]),
             Config::default(),
+            Passkeys::new(None),
         );
         let hash = auth.hash("correct horse battery".to_owned()).await.unwrap();
         assert!(
@@ -1234,6 +1280,7 @@ mod tests {
             Db::open_in_memory().unwrap(),
             Keys::detached(&[]),
             Config::default(),
+            Passkeys::new(None),
         ));
         // Hashing held up, as by four slow hashes.
         let held = auth

@@ -22,6 +22,7 @@ mod money;
 mod openai;
 mod openrouter;
 mod orgs;
+mod passkeys;
 mod pins;
 mod pricing;
 mod providers;
@@ -216,7 +217,12 @@ async fn run() -> Result<(), BoxError> {
     };
     let app = http::router(
         http::AppState {
-            auth: Arc::new(auth::Auth::new(db.clone(), Arc::clone(&keys), accounts)),
+            auth: Arc::new(auth::Auth::new(
+                db.clone(),
+                Arc::clone(&keys),
+                accounts,
+                passkeys::Passkeys::new(public_url.as_ref().map(|url| url.origin())),
+            )),
             orgs: Arc::new(orgs::Orgs::new(db.clone(), keys)),
             db,
             openrouter,
@@ -499,7 +505,12 @@ mod tests {
             sign_up: auth::SignUpRule::Closed,
         };
         let state = http::AppState {
-            auth: Arc::new(auth::Auth::new(db.clone(), Arc::clone(&keys), accounts)),
+            auth: Arc::new(auth::Auth::new(
+                db.clone(),
+                Arc::clone(&keys),
+                accounts,
+                passkeys::Passkeys::new(None),
+            )),
             orgs: Arc::new(orgs::Orgs::new(db.clone(), keys)),
             db,
             openrouter,
