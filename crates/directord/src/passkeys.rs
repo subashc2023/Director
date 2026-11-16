@@ -4,8 +4,8 @@
 //! A passkey is made by the user's authenticator (Face ID, Windows Hello, a phone, a security
 //! key) for this server's domain alone, and every use asks the user to verify themselves (a PIN
 //! or a biometric). The server keeps its public key. A ceremony begun and not finished is kept in
-//! memory (`Pending`) under a random 256-bit token, usable once within 5 minutes, at most 256 of
-//! each kind at a time; a restart forgets them.
+//! memory (`Pending`) under a random 256-bit token, usable once within 5 minutes, one per account
+//! and at most 256 of each kind at a time; a restart forgets them.
 //!
 //! The relying party is the server's public URL; on a server without one, `localhost` on any
 //! port, which browsers treat as secure. A server reached by an IP address, a Tailscale name or
@@ -33,7 +33,7 @@ use crate::http::ApiError;
 
 /// How long a ceremony may take, from its start to its finish.
 const PENDING_FOR: Duration = Duration::from_secs(5 * 60);
-/// Most ceremonies of one kind waiting at once; past it, 503.
+/// Most ceremonies of one kind waiting at once, one per account; past it, 503.
 const MAX_PENDING: usize = 256;
 /// Longest passkey name, in characters.
 const NAME_MAX_CHARS: usize = 100;
@@ -166,7 +166,7 @@ impl Passkeys {
             .map_err(failed)?;
         let attempt = self
             .signing_in()
-            .put(SigningIn { user, state }, Instant::now())?;
+            .put(user, SigningIn { user, state }, Instant::now())?;
         Ok((attempt, options))
     }
 
@@ -229,9 +229,9 @@ pub fn sign_in_refused() -> ApiError {
     )
 }
 
-/// Ceremonies begun and not finished, under random tokens.
+/// Ceremonies begun and not finished, under random tokens: the newest of each account's.
 struct Pending<T> {
-    by_token: HashMap<String, (Instant, T)>,
+    by_token: HashMap<String, (Instant, UserId, T)>,
 }
 
 impl<T> Default for Pending<T> {
@@ -243,10 +243,11 @@ impl<T> Default for Pending<T> {
 }
 
 impl<T> Pending<T> {
-    /// Keeps `value` from `now` under a new token; 503 when `MAX_PENDING` are waiting.
-    fn put(&mut self, value: T, now: Instant) -> Result<String, ApiError> {
+    /// Keeps `user`'s `value` from `now` under a new token, in place of any earlier one of
+    /// theirs, so one account can't use up every place; 503 when `MAX_PENDING` are waiting.
+    fn put(&mut self, user: UserId, value: T, now: Instant) -> Result<String, ApiError> {
         self.by_token
-            .retain(|_, (at, _)| now.duration_since(*at) < PENDING_FOR);
+            .retain(|_, (at, of, _)| *of != user && now.duration_since(*at) < PENDING_FOR);
         if self.by_token.len() >= MAX_PENDING {
             return Err(ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -254,13 +255,13 @@ impl<T> Pending<T> {
             ));
         }
         let (token, _) = auth::new_token()?;
-        self.by_token.insert(token.clone(), (now, value));
+        self.by_token.insert(token.clone(), (now, user, value));
         Ok(token)
     }
 
     /// The value under `token`, once, if it was kept less than `PENDING_FOR` before `now`.
     fn take(&mut self, token: &str, now: Instant) -> Option<T> {
-        let (at, value) = self.by_token.remove(token)?;
+        let (at, _, value) = self.by_token.remove(token)?;
         (now.duration_since(at) < PENDING_FOR).then_some(value)
     }
 }
@@ -311,10 +312,10 @@ async fn start_adding(
     let (options, state) = webauthn
         .start_passkey_registration(handle, &email, &name, Some(existing))
         .map_err(failed)?;
-    let registration = auth
-        .passkeys()
-        .adding()
-        .put(Adding { user, state }, Instant::now())?;
+    let registration =
+        auth.passkeys()
+            .adding()
+            .put(user, Adding { user, state }, Instant::now())?;
     Ok(Json(AddingPasskey {
         registration,
         options,
@@ -558,13 +559,14 @@ mod tests {
     fn a_pending_ceremony_works_once_within_five_minutes_and_at_most_256_wait() {
         let mut pending = Pending::default();
         let start = Instant::now();
-        let token = pending.put(1, start).unwrap();
+        let ann = UserId(1);
+        let token = pending.put(ann, 1, start).unwrap();
         assert_eq!(token.len(), 64);
         assert_eq!(pending.take(&token, start), Some(1));
         assert_eq!(pending.take(&token, start), None, "used once");
-        let late = pending.put(2, start).unwrap();
+        let late = pending.put(ann, 2, start).unwrap();
         assert_eq!(pending.take(&late, start + PENDING_FOR), None, "expired");
-        let just_in_time = pending.put(3, start).unwrap();
+        let just_in_time = pending.put(ann, 3, start).unwrap();
         assert_eq!(
             pending.take(
                 &just_in_time,
@@ -572,16 +574,24 @@ mod tests {
             ),
             Some(3)
         );
+        // One account's newest alone waits, so it can't fill every place.
+        let older = pending.put(ann, 4, start).unwrap();
         for n in 0..MAX_PENDING {
-            pending.put(n, start).unwrap();
+            pending.put(ann, n, start).unwrap();
         }
-        let full = pending.put(0, start).unwrap_err();
+        assert_eq!(pending.take(&older, start), None, "replaced");
+        assert_eq!(pending.by_token.len(), 1);
+        // Ann's, and one each for 255 others.
+        for n in 1..MAX_PENDING {
+            pending.put(UserId(n as i64 + 100), n, start).unwrap();
+        }
+        let full = pending.put(UserId(99), 0, start).unwrap_err();
         assert_eq!(
             axum::response::IntoResponse::into_response(full).status(),
             StatusCode::SERVICE_UNAVAILABLE
         );
         // Expired ones make room.
-        assert!(pending.put(0, start + PENDING_FOR).is_ok());
+        assert!(pending.put(UserId(99), 0, start + PENDING_FOR).is_ok());
     }
 
     #[test]
