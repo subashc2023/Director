@@ -1,7 +1,7 @@
 # Phase E: managed deployment
 
-Status: **approved 2026-11-15 with the four picks; being built.** Parent plan: `plans/v1-roadmap.md`,
-phase E.
+Status: **approved 2026-11-15 with the four picks. Steps 1 to 6 are built (not pushed); step 7,
+deploy day, waits for you.** Parent plan: `plans/v1-roadmap.md`, phase E.
 Follows phase D (`plans/foreman.md`), which is built, pushed and deployed to TOWER's 7777.
 
 ## Progress
@@ -106,6 +106,71 @@ Follows phase D (`plans/foreman.md`), which is built, pushed and deployed to TOW
   - **Not verified here:** systemd itself running the units, the hardening's effect on the
     daemon, Caddy's certificate, and the timer firing. A container can't run systemd, so these
     first run on the VM (step 7). The same goes for `pull-backup.ps1`, which needs the server.
+- **Step 6, the ceiling on this PC: done, and none was reached at 256 turns.**
+  - **The setup** (scratchpad `run-load-e7.ps1`, `load-test-e7.mjs`, `fake-ollama-long.mjs`,
+    `add-load-teams-n.mjs`), per level:
+    - a release build on a fresh QA data folder, with `DIRECTOR_MAX_TURNS` at the level and a
+      quarter as many teams;
+    - the fake model streaming 40 tokens a second per call for 75 s, so a `load` line falls
+      inside the busy minute;
+    - an events stream open on every chat;
+    - `GET /api/auth` sampled every 20 ms for 65 s;
+    - the daemon's memory and CPU sampled each second.
+
+    This PC has 16 logical cores.
+
+  | turns | read p50 / p99 / max | failed | streams cut | replies | `load` line: DB calls, wait p50 / p99 | peak memory | CPU, all cores |
+  |---|---|---|---|---|---|---|---|
+  | 16 | 0.89 / 2.79 / 15.75 ms | 0 | 0 | 16 | 5,690, ≤0.1 / ≤2.5 ms | 44 MB | 0.2% |
+  | 64 | 0.90 / 4.17 / 7.94 ms | 0 | 0 | 64 | 11,538, ≤0.5 / ≤10 ms | 61 MB | 0.7% |
+  | 256 | 1.37 / 10.17 / 15.99 ms | 0 | 0 | 256 | 34,744, ≤2.5 / ≤50 ms | 111 MB | 2% |
+
+  - **By the plan's measure, the read sample's p99 against 20 ms, there's no ceiling up to 256.**
+    At every level all the turns ran at once, no stream was cut, every chat got its reply and no
+    request failed. At rest the p99 was 1.5 to 1.9 ms.
+  - **The `load` line shows where the pressure starts.** At 256 turns the p99 of the waits for
+    the one database connection is in the 20 to 50 ms bucket, at 580 calls a second. Most of
+    those calls are the events streams reading their chat each second. So if real use ever nears
+    that many turns, read connections come first, well before options B or C. One VM holds far
+    more turns than this deployment will run for now.
+  - **Not measured:**
+    - the VM's 2 vCPU and its disk (step 7 repeats this there);
+    - turns heavy in tool calls or compactions, which write more;
+    - a proxy in front;
+    - levels above 256.
+- **Step 7, deploy day: waiting for you.** The release to deploy is
+  `director-0.1.0-8b0fd045dd-linux-x86_64.tar.gz`, or a newer one built the same way. In order,
+  with what each one needs from you:
+  1. **The VM** (you create it, and it costs money): Debian 13, 2 vCPU, 4 GB, at Hetzner or
+     netcup. You give me the address and an SSH login I may copy files with.
+  2. **The name** (you choose it and add it): a subdomain of `subash.us`, as a DNS-only record
+     (not proxied) pointing at the VM. Port 80 must be open for Caddy's certificate.
+  3. **Tailscale on the VM** (you join it to the tailnet), so TOWER can copy snapshots and
+     reach the VM without a public SSH port.
+  4. **Install:** I copy the release and its sum over. You run
+     `sudo bash director-…/deploy/install.sh <name>` and then
+     `sudo bash director-…/deploy/upgrade.sh director-…-linux-x86_64.tar.gz`. I read
+     `journalctl -u directord` and `systemctl status` with you, and check
+     `https://<name>/api/health`.
+  5. **Moving TOWER's data** (question 2, your approval at the time):
+     - stop TOWER's 7777;
+     - copy `data/director.db` with its `-wal`, and `secret.key`, to the VM;
+     - put `secret.key` in place;
+     - run `restore.sh` with the database;
+     - check the counts of accounts, chats and ledger rows against TOWER's.
+
+     TOWER's `data/` stays as it is, as the fallback.
+  6. **TOWER joins as a machine:** a join code from the new server's Settings → Machines, then
+     `director-machine join` on TOWER.
+  7. **Backups:**
+     - the timer's first snapshots (`ls /var/backups/director`);
+     - TOWER's account in `director-backup`;
+     - `pull-backup.ps1` scheduled on TOWER, and its first copy;
+     - `secret.key` copied off once, stored apart.
+  8. **A timed restore drill on the VM** (`restore.sh` with an hour-old snapshot).
+  9. **The ceiling again on the VM:** a QA daemon on 127.0.0.1:7787 beside the real one, with
+     the fake model and the load script run over Tailscale.
+  10. **The first invite.**
 
 ## Goal
 
