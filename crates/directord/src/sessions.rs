@@ -1231,8 +1231,8 @@ pub mod tests {
             let tools = ToolSettings {
                 hidden_toolsets: vec![],
                 tool_policies: policies(&[
-                    ("write_file", Policy::Ask),
-                    ("get_budget", Policy::Allow),
+                    ("files_write", Policy::Ask),
+                    ("usage_openrouter_credits", Policy::Allow),
                 ]),
             };
             let session = create(
@@ -1248,21 +1248,21 @@ pub mod tests {
                 conn.query_row("SELECT tool_policies FROM chat_sessions", [], |r| r.get(0))
             };
             // An allow entry isn't stored, but every tool shows up in the session.
-            assert_eq!(stored(conn)?, r#"{"write_file":"ask"}"#);
+            assert_eq!(stored(conn)?, r#"{"files_write":"ask"}"#);
             assert_eq!(
                 session.tool_policies,
                 policies(&[
-                    ("get_budget", Policy::Allow),
+                    ("usage_openrouter_credits", Policy::Allow),
                     ("history_search", Policy::Allow),
                     ("history_read", Policy::Allow),
-                    ("list_dir", Policy::Allow),
-                    ("read_file", Policy::Allow),
-                    ("search", Policy::Allow),
-                    ("write_file", Policy::Ask),
-                    ("edit_file", Policy::Allow),
-                    ("shell", Policy::Allow),
-                    ("delegate", Policy::Allow),
-                    ("overview", Policy::Allow),
+                    ("files_list", Policy::Allow),
+                    ("files_read", Policy::Allow),
+                    ("files_search", Policy::Allow),
+                    ("files_write", Policy::Ask),
+                    ("files_edit", Policy::Allow),
+                    ("shell_run", Policy::Allow),
+                    ("agents_delegate", Policy::Allow),
+                    ("agents_overview", Policy::Allow),
                 ])
             );
 
@@ -1278,14 +1278,17 @@ pub mod tests {
                 ann,
                 session.id,
                 &merge(&policies(&[
-                    ("get_budget", Policy::Deny),
-                    ("write_file", Policy::Allow),
+                    ("usage_openrouter_credits", Policy::Deny),
+                    ("files_write", Policy::Allow),
                 ])),
             )?
             .unwrap();
-            assert_eq!(stored(conn)?, r#"{"get_budget":"deny"}"#);
-            assert_eq!(merged.tool_policies["get_budget"], Policy::Deny);
-            assert_eq!(merged.tool_policies["write_file"], Policy::Allow);
+            assert_eq!(stored(conn)?, r#"{"usage_openrouter_credits":"deny"}"#);
+            assert_eq!(
+                merged.tool_policies["usage_openrouter_credits"],
+                Policy::Deny
+            );
+            assert_eq!(merged.tool_policies["files_write"], Policy::Allow);
             let also = update(
                 conn,
                 ann,
@@ -1294,7 +1297,7 @@ pub mod tests {
             )?
             .unwrap();
             assert_eq!(
-                also.tool_policies["get_budget"],
+                also.tool_policies["usage_openrouter_credits"],
                 Policy::Deny,
                 "still denied"
             );

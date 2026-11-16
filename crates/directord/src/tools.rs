@@ -213,7 +213,7 @@ const TOOLSETS: &[Toolset] = &[
     Toolset {
         id: "usage",
         label: "Usage",
-        tools: &["get_budget"],
+        tools: &["usage_openrouter_credits"],
         needs_folder: false,
         hirers_only: false,
     },
@@ -227,30 +227,46 @@ const TOOLSETS: &[Toolset] = &[
     Toolset {
         id: "files",
         label: "Files",
-        tools: &["list_dir", "read_file", "search", "write_file", "edit_file"],
+        tools: &[
+            "files_list",
+            "files_read",
+            "files_search",
+            "files_write",
+            "files_edit",
+        ],
         needs_folder: true,
         hirers_only: false,
     },
     Toolset {
         id: "shell",
         label: "Shell",
-        tools: &["shell"],
+        tools: &["shell_run"],
         needs_folder: true,
         hirers_only: false,
     },
     Toolset {
         id: "agents",
         label: "Agents",
-        tools: &["delegate", "overview"],
+        tools: &["agents_delegate", "agents_overview"],
         needs_folder: false,
         hirers_only: true,
     },
 ];
 
 /// Names a model may still call a tool by, and the tool each is now: a chat under way keeps the
-/// names its system entry froze until its next one, and stored calls keep theirs. Kept for good
-/// (`plans/superagent.md`, Phase 2).
-const RENAMED: [(&str, &str); 0] = [];
+/// names its system entry froze until its next one, stored calls keep theirs, and a machine's
+/// messages name its own tools ("use write_file"). Kept for good (`plans/superagent.md`, Phase 2).
+const RENAMED: [(&str, &str); 9] = [
+    ("get_budget", "usage_openrouter_credits"),
+    ("list_dir", "files_list"),
+    ("read_file", "files_read"),
+    ("search", "files_search"),
+    ("write_file", "files_write"),
+    ("edit_file", "files_edit"),
+    ("shell", "shell_run"),
+    ("delegate", "agents_delegate"),
+    ("overview", "agents_overview"),
+];
 
 /// The tool `name` is now: itself, or the tool an old name became (`RENAMED`). Everything that
 /// looks up a tool a model called goes through this.
@@ -265,12 +281,12 @@ pub fn canonical(name: &str) -> &str {
 /// what `Op::Run` carries, so every `director-machine` already installed keeps working, and what
 /// the sentinel is shown, since its prompt and its evaluation name these.
 const MACHINE_TOOLS: [(&str, &str); 6] = [
-    ("list_dir", "list_dir"),
-    ("read_file", "read_file"),
-    ("search", "search"),
-    ("write_file", "write_file"),
-    ("edit_file", "edit_file"),
-    ("shell", "shell"),
+    ("files_list", "list_dir"),
+    ("files_read", "read_file"),
+    ("files_search", "search"),
+    ("files_write", "write_file"),
+    ("files_edit", "edit_file"),
+    ("shell_run", "shell"),
 ];
 
 /// The machine's own name for tool `tool` (`MACHINE_TOOLS`); `None` for a tool the daemon runs.
@@ -281,7 +297,7 @@ pub fn machine_name(tool: &str) -> Option<&'static str> {
         .map(|(_, machine)| *machine)
 }
 
-/// Every tool's policy until a session sets another. `shell` is allowed too: the sentinel
+/// Every tool's policy until a session sets another. `shell_run` is allowed too: the sentinel
 /// reviews each of its calls first (`sentinel`), and leaves any it can't review to the user.
 pub const DEFAULT_POLICY: Policy = Policy::Allow;
 
@@ -320,7 +336,7 @@ impl ToolSettings {
 pub fn specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
-            name: "get_budget".into(),
+            name: "usage_openrouter_credits".into(),
             description: "Read the OpenRouter credit balance and this key's spend and spending limits.".into(),
             parameters: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
         },
@@ -367,7 +383,7 @@ pub fn specs() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
-            name: "list_dir".into(),
+            name: "files_list".into(),
             description: "List a directory in the chat's folders: one entry a line, sorted, as `d name/`, `f name size` (bytes) or `l name` (a link); at most 1,000.".into(),
             parameters: json!({
                 "type": "object",
@@ -382,7 +398,7 @@ pub fn specs() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
-            name: "read_file".into(),
+            name: "files_read".into(),
             description: "Read a text file in the chat's folders as numbered lines. Long output stops early and says which offset to read from next.".into(),
             parameters: json!({
                 "type": "object",
@@ -408,7 +424,7 @@ pub fn specs() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
-            name: "search".into(),
+            name: "files_search".into(),
             description: "Find the lines matching a regular expression in a file, or in every file under a directory, in the chat's folders. Shows each file's path, then its matching lines as `number: text`; at most 200 matches. Skips what .gitignore ignores, .git, binary files, files over 4 MB and names that usually hold secrets; links aren't followed.".into(),
             parameters: json!({
                 "type": "object",
@@ -431,8 +447,8 @@ pub fn specs() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
-            name: "write_file".into(),
-            description: "Create a file in the chat's folders, or replace one whole, with the given text. Missing parent directories are created. To change part of a file, use edit_file.".into(),
+            name: "files_write".into(),
+            description: "Create a file in the chat's folders, or replace one whole, with the given text. Missing parent directories are created. To change part of a file, use files_edit.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -450,7 +466,7 @@ pub fn specs() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
-            name: "edit_file".into(),
+            name: "files_edit".into(),
             description: "Replace exact text in a text file in the chat's folders. old_text must match the file exactly, whitespace and indentation included, and only once unless replace_all is set: read the file first. Line endings follow the file's.".into(),
             parameters: json!({
                 "type": "object",
@@ -477,7 +493,7 @@ pub fn specs() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
-            name: "shell".into(),
+            name: "shell_run".into(),
             description: "Run a command in a shell in one of the chat's folders: PowerShell on Windows machines, /bin/sh on Linux and macOS (the result names which). Returns its exit code and output, the start and end of each stream when long. It gets a minimal environment, no input, and is killed with everything it started when it ends, times out or the user stops it, so nothing keeps running in the background. Prefer the file tools for reading and editing files.".into(),
             parameters: json!({
                 "type": "object",
@@ -502,7 +518,7 @@ pub fn specs() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
-            name: "delegate".into(),
+            name: "agents_delegate".into(),
             description: "Hire an agent to work on its own, or give one you hired more work. It returns at once, and the agent's report comes back to you as a message when its turn ends. The agent sees nothing of this chat: put everything it needs in the brief.".into(),
             parameters: json!({
                 "type": "object",
@@ -513,7 +529,7 @@ pub fn specs() -> Vec<ToolSpec> {
                     },
                     "agent": {
                         "type": "integer",
-                        "description": "One of your agents, from overview, to brief instead of hiring a new one. Then give only brief and budget_usd."
+                        "description": "One of your agents, from agents_overview, to brief instead of hiring a new one. Then give only brief and budget_usd."
                     },
                     "role": {
                         "type": "string",
@@ -526,7 +542,7 @@ pub fn specs() -> Vec<ToolSpec> {
                     },
                     "machine": {
                         "type": "string",
-                        "description": "A machine's name, from overview. Default: yours."
+                        "description": "A machine's name, from agents_overview. Default: yours."
                     },
                     "folders": {
                         "type": "array",
@@ -542,7 +558,7 @@ pub fn specs() -> Vec<ToolSpec> {
                         },
                         "required": ["provider", "model"],
                         "additionalProperties": false,
-                        "description": "A model from overview, copied as it lists it. Default: yours."
+                        "description": "A model from agents_overview, copied as it lists it. Default: yours."
                     },
                     "budget_usd": {
                         "type": "number",
@@ -555,7 +571,7 @@ pub fn specs() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
-            name: "overview".into(),
+            name: "agents_overview".into(),
             description: "See what you can hire with and whom you've hired: the user's machines and those their team shares for models only, the models you may use with their prices and windows, your budget, and your agents with what each is doing.".into(),
             parameters: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
         },
@@ -563,22 +579,22 @@ pub fn specs() -> Vec<ToolSpec> {
 }
 
 /// The tools that change state when they run. Every other tool only reads.
-const WRITING_TOOLS: [&str; 4] = ["write_file", "edit_file", "shell", "delegate"];
+const WRITING_TOOLS: [&str; 4] = ["files_write", "files_edit", "shell_run", "agents_delegate"];
 
 /// The few words a client shows for each tool. The model reads the tool's `description`
 /// instead, which also carries the rules for calling it.
 const SUMMARIES: [(&str, &str); 11] = [
-    ("get_budget", "Check credit balance and spend"),
+    ("usage_openrouter_credits", "Check credit balance and spend"),
     ("history_search", "Search what was compacted"),
     ("history_read", "Read earlier messages"),
-    ("list_dir", "List folder contents"),
-    ("read_file", "Read a file"),
-    ("search", "Find text matching a pattern"),
-    ("write_file", "Create or overwrite a file"),
-    ("edit_file", "Replace text in a file"),
-    ("shell", "Run a command"),
-    ("delegate", "Hire or brief an agent"),
-    ("overview", "See machines, models and agents"),
+    ("files_list", "List folder contents"),
+    ("files_read", "Read a file"),
+    ("files_search", "Find text matching a pattern"),
+    ("files_write", "Create or overwrite a file"),
+    ("files_edit", "Replace text in a file"),
+    ("shell_run", "Run a command"),
+    ("agents_delegate", "Hire or brief an agent"),
+    ("agents_overview", "See machines, models and agents"),
 ];
 
 /// What a client shows about a tool, in the order the model is offered them.
@@ -724,15 +740,15 @@ impl Tool {
         };
         let invalid = |err: serde_json::Error| format!("invalid arguments for {name}: {err}");
         match name {
-            "get_budget" => {
+            "usage_openrouter_credits" => {
                 serde_json::from_str::<NoArguments>(arguments).map_err(invalid)?;
                 Ok(Tool::GetBudget)
             }
-            "delegate" => {
+            "agents_delegate" => {
                 let args: DelegateArguments = serde_json::from_str(arguments).map_err(invalid)?;
                 Ok(Tool::Delegate(args.check()?))
             }
-            "overview" => {
+            "agents_overview" => {
                 serde_json::from_str::<NoArguments>(arguments).map_err(invalid)?;
                 Ok(Tool::Overview)
             }
@@ -1068,9 +1084,9 @@ mod tests {
     #[test]
     fn parses_valid_calls() {
         let budget = Ok(Tool::GetBudget);
-        assert_eq!(Tool::parse("get_budget", "{}"), budget);
-        assert_eq!(Tool::parse("get_budget", ""), budget);
-        assert_eq!(Tool::parse("get_budget", " \n"), budget);
+        assert_eq!(Tool::parse("usage_openrouter_credits", "{}"), budget);
+        assert_eq!(Tool::parse("usage_openrouter_credits", ""), budget);
+        assert_eq!(Tool::parse("usage_openrouter_credits", " \n"), budget);
     }
 
     fn dollars(usd: f64) -> UsdNanos {
@@ -1191,10 +1207,10 @@ mod tests {
         }
         let err = Tool::parse("delete_everything", "{}").unwrap_err();
         assert!(
-            err.contains("get_budget, history_search, history_read, list_dir"),
+            err.contains("usage_openrouter_credits, history_search, history_read, files_list"),
             "{err}"
         );
-        let err = Tool::parse("get_budget", r#"{"x":1}"#).unwrap_err();
+        let err = Tool::parse("usage_openrouter_credits", r#"{"x":1}"#).unwrap_err();
         assert!(err.contains("unknown field"), "{err}");
     }
 
@@ -1211,17 +1227,17 @@ mod tests {
         assert_eq!(
             names,
             [
-                "get_budget",
+                "usage_openrouter_credits",
                 "history_search",
                 "history_read",
-                "list_dir",
-                "read_file",
-                "search",
-                "write_file",
-                "edit_file",
-                "shell",
-                "delegate",
-                "overview"
+                "files_list",
+                "files_read",
+                "files_search",
+                "files_write",
+                "files_edit",
+                "shell_run",
+                "agents_delegate",
+                "agents_overview"
             ]
         );
         let writes: Vec<bool> = infos.iter().map(|i| i.writes).collect();
@@ -1262,10 +1278,10 @@ mod tests {
         };
         assert_eq!(
             offered(&[]),
-            ["get_budget", "history_search", "history_read"]
+            ["usage_openrouter_credits", "history_search", "history_read"]
         );
         assert_eq!(offered(&["usage"]), ["history_search", "history_read"]);
-        assert_eq!(offered(&["history"]), ["get_budget"]);
+        assert_eq!(offered(&["history"]), ["usage_openrouter_credits"]);
         assert!(offered(&["usage", "history"]).is_empty());
     }
 
@@ -1279,7 +1295,10 @@ mod tests {
         };
         // The tools every chat has, which these tests leave out to show the agents' alone.
         let others = ["usage", "history"];
-        assert_eq!(offered(&others, true), ["delegate", "overview"]);
+        assert_eq!(
+            offered(&others, true),
+            ["agents_delegate", "agents_overview"]
+        );
         assert!(offered(&others, false).is_empty());
         assert!(offered(&[&others[..], &["agents"]].concat(), true).is_empty());
         assert!(hirers_only("agents") && !hirers_only("files"));
@@ -1288,7 +1307,7 @@ mod tests {
     #[test]
     fn a_delegate_call_hires_with_defaults_or_briefs_an_agent_and_bad_ones_say_why() {
         assert_eq!(
-            Tool::parse("delegate", r#"{"brief":"Fix it.","budget_usd":0.5}"#),
+            Tool::parse("agents_delegate", r#"{"brief":"Fix it.","budget_usd":0.5}"#),
             Ok(Tool::Delegate(Delegation {
                 brief: "Fix it.".into(),
                 to: Hire::New(NewAgent {
@@ -1305,7 +1324,7 @@ mod tests {
                          "folders":["C:\\w"],"budget_usd":2,
                          "model":{"provider":"machine","model":"qwen","on":"TOWER"}}"#;
         assert_eq!(
-            Tool::parse("delegate", manager),
+            Tool::parse("agents_delegate", manager),
             Ok(Tool::Delegate(Delegation {
                 brief: "Own it.".into(),
                 to: Hire::New(NewAgent {
@@ -1323,7 +1342,7 @@ mod tests {
             }))
         );
         assert_eq!(
-            Tool::parse("delegate", r#"{"brief":"More.","agent":7}"#),
+            Tool::parse("agents_delegate", r#"{"brief":"More.","agent":7}"#),
             Ok(Tool::Delegate(Delegation {
                 brief: "More.".into(),
                 to: Hire::Agent {
@@ -1361,10 +1380,10 @@ mod tests {
                 "unknown field",
             ),
         ] {
-            let err = Tool::parse("delegate", arguments).unwrap_err();
+            let err = Tool::parse("agents_delegate", arguments).unwrap_err();
             assert!(err.contains(expected), "{arguments}: {err}");
         }
-        assert_eq!(Tool::parse("overview", ""), Ok(Tool::Overview));
+        assert_eq!(Tool::parse("agents_overview", ""), Ok(Tool::Overview));
     }
 
     #[test]
@@ -1380,15 +1399,15 @@ mod tests {
         assert_eq!(
             offered(&all, true),
             [
-                "list_dir",
-                "read_file",
-                "search",
-                "write_file",
-                "edit_file",
-                "shell"
+                "files_list",
+                "files_read",
+                "files_search",
+                "files_write",
+                "files_edit",
+                "shell_run"
             ]
         );
-        assert_eq!(offered(&["usage", "history", "files"], true), ["shell"]);
+        assert_eq!(offered(&["usage", "history", "files"], true), ["shell_run"]);
         assert!(offered(&["usage", "history", "files", "shell"], true).is_empty());
         assert!(needs_folder("files") && !needs_folder("usage"));
     }
@@ -1413,8 +1432,38 @@ mod tests {
             .collect();
         let offered: Vec<String> = specs().into_iter().map(|spec| spec.name).collect();
         assert_eq!(listed, offered);
-        assert_eq!(toolset_of("get_budget"), Some("usage"));
+        assert_eq!(toolset_of("usage_openrouter_credits"), Some("usage"));
         assert_eq!(toolset_of("frobnicate"), None);
+    }
+
+    #[test]
+    fn every_tool_is_named_for_its_toolset_and_an_old_name_is_the_tool_named_now() {
+        // A toolset id is lowercase letters only, so a name's first `_` ends it; `mcp` is left
+        // for tools from MCP servers, named `mcp__<server>__<tool>`.
+        for set in TOOLSETS {
+            assert!(set.id.chars().all(|c| c.is_ascii_lowercase()), "{}", set.id);
+            assert_ne!(set.id, "mcp");
+            for tool in set.tools {
+                let verb = tool
+                    .strip_prefix(set.id)
+                    .and_then(|rest| rest.strip_prefix('_'));
+                assert!(
+                    verb.is_some_and(|verb| !verb.is_empty() && !verb.starts_with('_')),
+                    "{tool}"
+                );
+            }
+        }
+        for (old, new) in RENAMED {
+            assert_eq!(canonical(old), new);
+            assert!(toolset_of(new).is_some(), "{new}");
+            assert!(toolset_of(old).is_none(), "{old} names a tool now");
+        }
+        assert_eq!(canonical("files_read"), "files_read");
+        assert_eq!(canonical("frobnicate"), "frobnicate");
+        // `Op::Run` carries the machine's own name.
+        assert_eq!(machine_name("files_read"), Some("read_file"));
+        assert_eq!(machine_name("shell_run"), Some("shell"));
+        assert_eq!(machine_name("history_read"), None);
     }
 
     #[test]
@@ -1427,43 +1476,43 @@ mod tests {
         let err = parse_hidden(&names(&["history", "frobnicate"])).unwrap_err();
         assert!(err.contains("frobnicate") && err.contains("usage"), "{err}");
         // A tool's name is not a toolset's.
-        assert!(parse_hidden(&names(&["get_budget"])).is_err());
+        assert!(parse_hidden(&names(&["usage_openrouter_credits"])).is_err());
         assert!(parse_hidden(&["n".repeat(10_000)]).unwrap_err().len() < 300);
     }
 
     #[test]
     fn policy_names_are_checked_and_unset_tools_are_allowed() {
-        let ask = BTreeMap::from([("write_file".to_owned(), Policy::Ask)]);
+        let ask = BTreeMap::from([("files_write".to_owned(), Policy::Ask)]);
         assert_eq!(check_policies(&ask), Ok(()));
         let bad = BTreeMap::from([("frobnicate".to_owned(), Policy::Deny)]);
         let err = check_policies(&bad).unwrap_err();
         assert!(
-            err.contains("frobnicate") && err.contains("get_budget"),
+            err.contains("frobnicate") && err.contains("usage_openrouter_credits"),
             "{err}"
         );
 
         let settings = ToolSettings {
             hidden_toolsets: vec![],
-            tool_policies: BTreeMap::from([("get_budget".to_owned(), Policy::Deny)]),
+            tool_policies: BTreeMap::from([("usage_openrouter_credits".to_owned(), Policy::Deny)]),
         };
-        assert_eq!(settings.policy("get_budget"), Policy::Deny);
+        assert_eq!(settings.policy("usage_openrouter_credits"), Policy::Deny);
         assert_eq!(settings.policy("history_search"), Policy::Allow);
         // The shell is allowed like every other tool: the sentinel reviews its calls.
-        assert_eq!(settings.policy("shell"), Policy::Allow);
+        assert_eq!(settings.policy("shell_run"), Policy::Allow);
         assert_eq!(
             settings.all_policies(),
             BTreeMap::from([
-                ("get_budget".to_owned(), Policy::Deny),
+                ("usage_openrouter_credits".to_owned(), Policy::Deny),
                 ("history_search".to_owned(), Policy::Allow),
                 ("history_read".to_owned(), Policy::Allow),
-                ("list_dir".to_owned(), Policy::Allow),
-                ("read_file".to_owned(), Policy::Allow),
-                ("search".to_owned(), Policy::Allow),
-                ("write_file".to_owned(), Policy::Allow),
-                ("edit_file".to_owned(), Policy::Allow),
-                ("shell".to_owned(), Policy::Allow),
-                ("delegate".to_owned(), Policy::Allow),
-                ("overview".to_owned(), Policy::Allow),
+                ("files_list".to_owned(), Policy::Allow),
+                ("files_read".to_owned(), Policy::Allow),
+                ("files_search".to_owned(), Policy::Allow),
+                ("files_write".to_owned(), Policy::Allow),
+                ("files_edit".to_owned(), Policy::Allow),
+                ("shell_run".to_owned(), Policy::Allow),
+                ("agents_delegate".to_owned(), Policy::Allow),
+                ("agents_overview".to_owned(), Policy::Allow),
             ])
         );
     }
@@ -1526,13 +1575,13 @@ mod tests {
         // The model is told these names; `parse` must know each of them.
         for spec in specs() {
             let args = match spec.name.as_str() {
-                "list_dir" | "read_file" => r#"{"path":"."}"#,
-                "search" | "history_search" => r#"{"pattern":"x"}"#,
+                "files_list" | "files_read" => r#"{"path":"."}"#,
+                "files_search" | "history_search" => r#"{"pattern":"x"}"#,
                 "history_read" => r#"{"from":1}"#,
-                "write_file" => r#"{"path":"a","content":""}"#,
-                "edit_file" => r#"{"path":"a","old_text":"x","new_text":"y"}"#,
-                "shell" => r#"{"command":"git status"}"#,
-                "delegate" => r#"{"brief":"x","budget_usd":1}"#,
+                "files_write" => r#"{"path":"a","content":""}"#,
+                "files_edit" => r#"{"path":"a","old_text":"x","new_text":"y"}"#,
+                "shell_run" => r#"{"command":"git status"}"#,
+                "agents_delegate" => r#"{"brief":"x","budget_usd":1}"#,
                 _ => "{}",
             };
             assert!(Tool::parse(&spec.name, args).is_ok(), "{}", spec.name);

@@ -1435,7 +1435,8 @@ function ToolRow({
           <div ref={resultLine} className="call-result">
             {whole ? prettyJson(output) : output}
           </div>
-          {name === "delegate" && <AgentLink output={output} />}
+          {/* Calls from before the tools were renamed keep the old name. */}
+          {(name === "agents_delegate" || name === "delegate") && <AgentLink output={output} />}
           {/* Outside the part cut to fit, so it always shows. None when the tool didn't run. */}
           {ranFor !== null && (
             <span className="call-time" title="How long the tool ran">

@@ -41,8 +41,17 @@ pushed).
   rename saves renaming its 112 test literals only to delete them.
   - Step 1 `6014abb`: every lookup goes through `tools::canonical`; `Op::Run` and the sentinel
     get the machine's own name (`tools::machine_name`). Tests unchanged.
-  - Step 2: the Calculator is gone, with migration 35 (its test fails with the policy cleanup
-    disabled). The tests use `history_search` as their cheap tool instead.
+  - Step 2 `cfc8521`: the Calculator is gone, with migration 35 (its test fails with the policy
+    cleanup disabled). The tests use `history_search` as their cheap tool instead.
+  - Step 3: the new names, the 9 aliases, migration 36, and the prompts, descriptions and
+    messages that name tools. The tests' literals were renamed by a script of exact replacements
+    with expected counts (scratchpad `rename_tools.py`), which left the toolset id `shell` and
+    the sentinel's input alone. Revert checks, each failing for the right reason: no
+    `canonical` (an old name is an unknown tool), the model's name on `Op::Run` (the machine
+    refuses `files_list`), the model's name to the sentinel (it sees `files_write`), and no
+    migration 36. 653 daemon tests pass.
+  - Not changed: director-machine's own messages still name its tools ("use write_file"),
+    which the aliases make work; installed machines say so anyway.
 
 ## Goal
 
@@ -486,9 +495,10 @@ models with a team. It is supply-side, and touches none of the above.
 
 ## Rollback and observable changes
 
-- **Rollback.** Each step is one `git revert`. Migrations 35 and 36 only add. Migration 34
-  rewrites stored tool policies, so a rollback after it is deployed means restoring the
-  pre-upgrade snapshot `upgrade.sh` takes, as with every migration.
+- **Rollback.** Each step is one `git revert`. Migrations 35 and 36 rewrite stored tool settings
+  (the calculator dropped, policies renamed), so a rollback after they are deployed means
+  restoring the pre-upgrade snapshot `upgrade.sh` takes, as with every migration. Later phases'
+  migrations (37 on) only add.
 - **Observable changes:**
   - new tools (`history_*`, `wiki_*`), the renames, and Calculator gone;
   - routes `/api/models/tiers` and `/api/teams/:id/wiki...`;

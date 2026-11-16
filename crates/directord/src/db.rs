@@ -731,6 +731,29 @@ const MIGRATIONS: &[&str] = &[
     UPDATE chat_sessions SET tool_policies = json_remove(tool_policies, '$.calculate')
         WHERE EXISTS (SELECT 1 FROM json_each(chat_sessions.tool_policies) AS p
                       WHERE p.key = 'calculate');",
+    // 36: tools are named `<toolset>_<verb>` (`plans/superagent.md`, Phase 2): each stored policy
+    // moves to its tool's new name, in the order it had. Toolset ids stay as they were. Stored
+    // calls and frozen system entries keep the names they were made under, which
+    // `tools::canonical` maps.
+    "UPDATE chat_sessions SET tool_policies = (
+        SELECT json_group_object(
+            CASE p.key
+                WHEN 'get_budget' THEN 'usage_openrouter_credits'
+                WHEN 'list_dir' THEN 'files_list'
+                WHEN 'read_file' THEN 'files_read'
+                WHEN 'search' THEN 'files_search'
+                WHEN 'write_file' THEN 'files_write'
+                WHEN 'edit_file' THEN 'files_edit'
+                WHEN 'shell' THEN 'shell_run'
+                WHEN 'delegate' THEN 'agents_delegate'
+                WHEN 'overview' THEN 'agents_overview'
+                ELSE p.key
+            END,
+            p.value)
+        FROM json_each(chat_sessions.tool_policies) AS p)
+    WHERE EXISTS (SELECT 1 FROM json_each(chat_sessions.tool_policies) AS p
+                  WHERE p.key IN ('get_budget', 'list_dir', 'read_file', 'search', 'write_file',
+                                  'edit_file', 'shell', 'delegate', 'overview'));",
 ];
 
 /// The schema version this build writes: the number of migrations.
@@ -1744,11 +1767,12 @@ mod tests {
             ("none", "[]", "{}"),
             ("projects alone", r#"["projects"]"#, "{}"),
             ("projects and more", r#"["files","projects","usage"]"#, "{}"),
-            ("others only", r#"["usage"]"#, r#"{"get_budget":"deny"}"#),
+            // Other tools as later migrations leave them, since opening runs those too.
+            ("others only", r#"["usage"]"#, r#"{"history_read":"deny"}"#),
             (
                 "policies",
                 "[]",
-                r#"{"create_project":"ask","get_budget":"deny","list_projects":"deny"}"#,
+                r#"{"create_project":"ask","history_read":"deny","list_projects":"deny"}"#,
             ),
             (
                 "projects policies alone",
@@ -1777,8 +1801,8 @@ mod tests {
                 "none|[]|{}",
                 "projects alone|[]|{}",
                 r#"projects and more|["files","usage"]|{}"#,
-                r#"others only|["usage"]|{"get_budget":"deny"}"#,
-                r#"policies|[]|{"get_budget":"deny"}"#,
+                r#"others only|["usage"]|{"history_read":"deny"}"#,
+                r#"policies|[]|{"history_read":"deny"}"#,
                 "projects policies alone|[]|{}",
             ]
         );
@@ -1834,6 +1858,60 @@ mod tests {
                 "calculator alone|[]|{}",
                 r#"calculator and more|["agents","files"]|{"history_read":"ask"}"#,
                 r#"others only|["files"]|{"history_search":"deny"}"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn migration_36_moves_stored_policies_to_the_tools_new_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("director.db");
+        let conn = Connection::open(&path).unwrap();
+        for sql in &MIGRATIONS[..35] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 35).unwrap();
+        for (title, hidden, policies) in [
+            ("none", "[]", "{}"),
+            (
+                "files",
+                r#"["shell"]"#,
+                r#"{"edit_file":"deny","list_dir":"deny","read_file":"ask","search":"deny","write_file":"ask"}"#,
+            ),
+            (
+                "the rest",
+                "[]",
+                r#"{"delegate":"ask","get_budget":"deny","history_read":"deny","overview":"deny","shell":"ask"}"#,
+            ),
+            (
+                "new names only",
+                r#"["usage"]"#,
+                r#"{"history_search":"ask"}"#,
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO chat_sessions (title, model, hidden_toolsets, tool_policies)
+                 VALUES (?1, 'a/b', ?2, ?3)",
+                [title, hidden, policies],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let db = Db::open(&path).unwrap();
+
+        assert_eq!(
+            query::<String>(
+                &db,
+                "SELECT title || '|' || hidden_toolsets || '|' || tool_policies
+                 FROM chat_sessions ORDER BY id"
+            ),
+            [
+                "none|[]|{}",
+                // The Shell toolset keeps its id; its tool is renamed.
+                r#"files|["shell"]|{"files_edit":"deny","files_list":"deny","files_read":"ask","files_search":"deny","files_write":"ask"}"#,
+                r#"the rest|[]|{"agents_delegate":"ask","usage_openrouter_credits":"deny","history_read":"deny","agents_overview":"deny","shell_run":"ask"}"#,
+                r#"new names only|["usage"]|{"history_search":"ask"}"#,
             ]
         );
     }

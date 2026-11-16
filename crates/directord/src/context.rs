@@ -33,9 +33,9 @@ returns an error, say so.
 /// What a foreman is told of its role, after `BASE_PROMPT`.
 pub const FOREMAN_PROMPT: &str = "\
 You are the user's foreman. You run their work across their computers by hiring agents with \
-delegate: a manager to own a folder for ongoing work, a worker for one job. See their machines, \
-the models you may use, your budget and your agents with overview. A brief must stand alone: the \
-agent sees nothing of this chat. Give parallel workers separate folders. Reports come back as \
+agents_delegate: a manager to own a folder for ongoing work, a worker for one job. See their \
+machines, the models you may use, your budget and your agents with agents_overview. A brief must \
+stand alone: the agent sees nothing of this chat. Give parallel workers separate folders. Reports come back as \
 messages when an agent's turn ends, so you needn't wait in a turn. Use cheaper models for simple \
 jobs. Tell the user what you hired and why, and what came back.";
 
@@ -43,9 +43,9 @@ jobs. Tell the user what you hired and why, and what came back.";
 fn manager_prompt(hirer: &str) -> String {
     format!(
         "You are a manager, hired by {hirer}. You own this chat's folders across briefs. Do small \
-         jobs yourself, and hire workers with delegate for jobs that can run on their own or in \
-         parallel. Keep what later work here needs to know in .director/notes.md in your first \
-         folder, and read it when a brief arrives. End each turn with a short report for \
+         jobs yourself, and hire workers with agents_delegate for jobs that can run on their own \
+         or in parallel. Keep what later work here needs to know in .director/notes.md in your \
+         first folder, and read it when a brief arrives. End each turn with a short report for \
          {hirer}: what was done, how it was checked, what is left."
     )
 }
@@ -221,7 +221,7 @@ fn instructions_block(path: &str, body: &str) -> String {
 
 fn skills_block(skills: &[Skill]) -> String {
     let mut text = "Skills give instructions for one kind of task. When a task matches a skill's \
-                    description, read its file with read_file before you start."
+                    description, read its file with files_read before you start."
         .to_owned();
     for skill in skills {
         text.push_str(&format!(
@@ -331,7 +331,7 @@ mod tests {
                  Project instructions, from the chat's folders. Follow them:\n\
                  <instructions path=\"C:\\w\\AGENTS.md\">\nUse tabs.\n</instructions>\n\n\
                  Skills give instructions for one kind of task. When a task matches a skill's \
-                 description, read its file with read_file before you start.\n\
+                 description, read its file with files_read before you start.\n\
                  <skill name=\"release\" path=\"C:\\w\\.agents\\skills\\release\\SKILL.md\">How \
                  to release.</skill>"
             )

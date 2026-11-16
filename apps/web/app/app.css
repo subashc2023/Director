@@ -2325,7 +2325,7 @@ dialog.sheet::backdrop {
 /*
  * A call asking for approval shows its arguments whole, between its name and "needs your
  * approval". Where the transcript is too narrow for the three side by side (a phone; below 40rem,
- * write_file's arguments would get under half the row), the arguments go under the name, indented
+ * files_write's arguments would get under half the row), the arguments go under the name, indented
  * like the review's text, and the status stays on the right: beside the name, or on a line of its
  * own where even those two don't fit.
  */

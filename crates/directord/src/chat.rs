@@ -2291,7 +2291,7 @@ impl Chat {
                 Some(machine) => Some(machine),
                 None => {
                     return Ok(Err(format!(
-                        "no machine named {name:?}; overview lists them"
+                        "no machine named {name:?}; agents_overview lists them"
                     )));
                 }
             },
@@ -2334,14 +2334,15 @@ impl Chat {
                             Some(machine) => Some(machine),
                             None => {
                                 return Ok(Err(format!(
-                                    "no machine named {name:?}; overview lists them"
+                                    "no machine named {name:?}; agents_overview lists them"
                                 )));
                             }
                         }
                     }
                     (Base::Machine, None) => {
                         return Ok(Err(
-                            "a machine's model needs on: its machine, as overview lists it".into(),
+                            "a machine's model needs on: its machine, as agents_overview lists it"
+                                .into(),
                         ));
                     }
                     (_, Some(_)) => {
@@ -2488,7 +2489,8 @@ impl Chat {
             .db
             .call(move |conn| {
                 let tx = conn.transaction()?;
-                let not_yours = || format!("agent {id} isn't one you hired; overview lists yours");
+                let not_yours =
+                    || format!("agent {id} isn't one you hired; agents_overview lists yours");
                 let (Some((agent, Some(parent))), Some((hirer, _))) =
                     (agents::agent(&tx, id)?, agents::agent(&tx, session)?)
                 else {
@@ -3975,11 +3977,11 @@ enum CallStep {
 /// that its policy allows is reviewed before it stops: the sentinel may deny it instead, and Run
 /// anyway's allowance runs it. Otherwise the tool runs. An approved call skips only the deny,
 /// review and ask checks; its result keeps the review that left it to the user.
-/// `get_budget`, the history tools and the read-only file tools change nothing, so they run first
+/// `usage_openrouter_credits`, the history tools and the read-only file tools change nothing, so they run first
 /// and their result is stored after. A file tool that writes can't share a transaction with the disk,
 /// so the session marks it running before asking the machine (`running_call_id`) and clears the
 /// mark with its result, or when the machine asks for approval: a crash in between leaves
-/// "outcome unknown" (`chat_store::repair`). `shell` counts as writing, and is the one call `stop`
+/// "outcome unknown" (`chat_store::repair`). `shell_run` counts as writing, and is the one call `stop`
 /// cuts: the machine kills it (`Op::Cancel`) and answers that it was stopped. A tool that runs is
 /// timed around its run alone (a machine's tool: the machine's answer): not the wait for
 /// approval, for the database connection, or for storing the result.
@@ -5001,7 +5003,7 @@ mod tests {
     #[tokio::test]
     async fn get_budget_reads_openrouter_and_its_result_reaches_the_model() {
         let h = harness(vec![
-            calls_reply(&[("b1", "get_budget", "{}")]),
+            calls_reply(&[("b1", "usage_openrouter_credits", "{}")]),
             text_reply("No OpenRouter keys are set."),
         ])
         .await;
@@ -5020,7 +5022,7 @@ mod tests {
         else {
             panic!("expected a tool result, got {:?}", entries[2]);
         };
-        assert_eq!(tool_name, "get_budget");
+        assert_eq!(tool_name, "usage_openrouter_credits");
         // Both sections failed, each naming the variable to set, so the call is an error.
         assert!(is_error);
         assert!(output.contains("OPENROUTER_MANAGEMENT_KEY"), "{output}");
@@ -5074,7 +5076,7 @@ mod tests {
         assert_eq!(messages[1], json!({ "role": "user", "content": "hi" }));
         assert_eq!(
             h.request_tools(0).unwrap(),
-            ["get_budget", "history_search", "history_read"]
+            ["usage_openrouter_credits", "history_search", "history_read"]
         );
     }
 
@@ -5145,7 +5147,7 @@ mod tests {
     #[tokio::test]
     async fn folders_on_this_computer_run_nothing_for_anyone_but_the_operator() {
         let h = harness(vec![
-            calls_reply(&[("c1", "list_dir", r#"{"path":"."}"#)]),
+            calls_reply(&[("c1", "files_list", r#"{"path":"."}"#)]),
             text_reply("Couldn't."),
         ])
         .await;
@@ -5808,7 +5810,7 @@ mod tests {
             thinking: None,
             tool_calls: vec![ToolCall {
                 id: "x".into(),
-                name: "write_file".into(),
+                name: "files_write".into(),
                 arguments: "{}".into(),
             }],
             native: None,
@@ -7324,7 +7326,7 @@ mod tests {
                 "text": long,
                 "model": "other/model",
                 "hidden_toolsets": ["usage", "usage"],
-                "tool_policies": { "write_file": "ask", "history_read": "allow" },
+                "tool_policies": { "files_write": "ask", "history_read": "allow" },
             })),
         )
         .await;
@@ -7337,7 +7339,7 @@ mod tests {
         assert_eq!(session["hidden_toolsets"], json!(["usage"]));
         assert_eq!(
             session["tool_policies"],
-            json!({ "get_budget": "allow", "history_search": "allow", "history_read": "allow", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "ask", "edit_file": "allow", "shell": "allow", "delegate": "allow", "overview": "allow" })
+            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "agents_delegate": "allow", "agents_overview": "allow" })
         );
         assert_eq!(session["awaiting_approval"], Value::Null);
         assert_eq!(session["running"], true);
@@ -7377,7 +7379,7 @@ mod tests {
             json!({ "text": "hi", "model": "not a model", "hidden_toolsets": [], "tool_policies": {} }),
             json!({ "text": "hi", "model": null, "hidden_toolsets": ["frobnicate"], "tool_policies": {} }),
             // A tool's name is not a toolset's, and a toolset's is not a tool's.
-            json!({ "text": "hi", "model": null, "hidden_toolsets": ["get_budget"], "tool_policies": {} }),
+            json!({ "text": "hi", "model": null, "hidden_toolsets": ["usage_openrouter_credits"], "tool_policies": {} }),
             json!({ "text": "hi", "model": null, "hidden_toolsets": [], "tool_policies": { "usage": "deny" } }),
         ];
         for body in bad {
@@ -7397,7 +7399,7 @@ mod tests {
         // ignored (a typo would leave a tool on).
         for body in [
             json!({ "text": "hi", "model": null, "hidden_toolsets": [], "tool_policies": {}, "hiddenToolsets": [] }),
-            json!({ "text": "hi", "model": null, "hidden_toolsets": [], "tool_policies": { "get_budget": "never" } }),
+            json!({ "text": "hi", "model": null, "hidden_toolsets": [], "tool_policies": { "usage_openrouter_credits": "never" } }),
         ] {
             let (status, _) = call(&app, Method::POST, "/sessions", Some(body.clone())).await;
             assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
@@ -7460,7 +7462,7 @@ mod tests {
             json!({ "model": "a/b/c" }),
             json!({ "model": "" }),
             json!({ "hidden_toolsets": ["history", "frobnicate"] }),
-            json!({ "tool_policies": { "get_budget": "ask", "frobnicate": "deny" } }),
+            json!({ "tool_policies": { "usage_openrouter_credits": "ask", "frobnicate": "deny" } }),
         ] {
             let (status, reply) = call(&app, Method::PATCH, &uri, Some(bad.clone())).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
@@ -7478,7 +7480,7 @@ mod tests {
         assert_eq!(state["session"]["model"], "~anthropic/claude-sonnet-latest");
         assert_eq!(state["session"]["hidden_toolsets"], json!([]));
         assert_eq!(
-            state["session"]["tool_policies"]["get_budget"], "allow",
+            state["session"]["tool_policies"]["usage_openrouter_credits"], "allow",
             "a refused PATCH applied none of its policies"
         );
     }
@@ -7563,32 +7565,32 @@ mod tests {
         };
         assert_eq!(
             patch(json!({})).await,
-            json!({ "get_budget": "allow", "history_search": "allow", "history_read": "allow", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "allow", "delegate": "allow", "overview": "allow" }),
+            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "agents_delegate": "allow", "agents_overview": "allow" }),
             "every tool shows, allow by default"
         );
         assert_eq!(
-            patch(json!({ "tool_policies": { "write_file": "ask" } })).await,
-            json!({ "get_budget": "allow", "history_search": "allow", "history_read": "allow", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "ask", "edit_file": "allow", "shell": "allow", "delegate": "allow", "overview": "allow" })
+            patch(json!({ "tool_policies": { "files_write": "ask" } })).await,
+            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "agents_delegate": "allow", "agents_overview": "allow" })
         );
         // The next PATCH names other tools: write_file keeps its policy.
         assert_eq!(
-            patch(json!({ "tool_policies": { "get_budget": "deny", "history_search": "ask" } }))
+            patch(json!({ "tool_policies": { "usage_openrouter_credits": "deny", "history_search": "ask" } }))
                 .await,
-            json!({ "get_budget": "deny", "history_search": "ask","history_read": "allow", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "ask", "edit_file": "allow", "shell": "allow", "delegate": "allow", "overview": "allow" })
+            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "agents_delegate": "allow", "agents_overview": "allow" })
         );
         // Naming a tool sets it, allow included, and the others stay.
         assert_eq!(
-            patch(json!({ "tool_policies": { "write_file": "allow" } })).await,
-            json!({ "get_budget": "deny", "history_search": "ask","history_read": "allow", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "allow", "delegate": "allow", "overview": "allow" })
+            patch(json!({ "tool_policies": { "files_write": "allow" } })).await,
+            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "agents_delegate": "allow", "agents_overview": "allow" })
         );
         // Other fields, and an empty map, leave them be.
         assert_eq!(
             patch(json!({ "model": "a/b", "hidden_toolsets": ["usage"] })).await,
-            json!({ "get_budget": "deny", "history_search": "ask","history_read": "allow", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "allow", "delegate": "allow", "overview": "allow" })
+            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "agents_delegate": "allow", "agents_overview": "allow" })
         );
         assert_eq!(
             patch(json!({ "tool_policies": {} })).await,
-            json!({ "get_budget": "deny", "history_search": "ask","history_read": "allow", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "allow", "delegate": "allow", "overview": "allow" })
+            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "agents_delegate": "allow", "agents_overview": "allow" })
         );
     }
 
@@ -8273,7 +8275,7 @@ mod tests {
         let entries = h.say("work it out").await;
 
         // The request left the toolset's tools out of `tools`; the prompt names no tool.
-        assert_eq!(h.request_tools(0).unwrap(), ["get_budget"]);
+        assert_eq!(h.request_tools(0).unwrap(), ["usage_openrouter_credits"]);
         let prompt = h.request_messages(0)[0]["content"]
             .as_str()
             .unwrap()
@@ -8346,7 +8348,7 @@ mod tests {
     async fn a_toolset_hidden_between_turns_stays_in_the_request_and_is_refused() {
         let h = harness(vec![
             text_reply("a"),
-            calls_reply(&[("c1", "get_budget", "{}")]),
+            calls_reply(&[("c1", "usage_openrouter_credits", "{}")]),
             text_reply("couldn't"),
         ])
         .await;
@@ -8362,13 +8364,13 @@ mod tests {
         assert_eq!(
             seen[1].body["messages"].as_array().unwrap().last().unwrap()["content"],
             "The chat's context changed:\n\
-             - Tools off now, so calls to them are refused: get_budget\n\ntwo"
+             - Tools off now, so calls to them are refused: usage_openrouter_credits\n\ntwo"
         );
         assert_eq!(
             results(&entries),
             [(
                 "c1".to_owned(),
-                "get_budget isn't offered in this session".to_owned(),
+                "usage_openrouter_credits isn't offered in this session".to_owned(),
                 true
             )]
         );
@@ -8387,7 +8389,7 @@ mod tests {
         assert_eq!(h.request_tools(0).unwrap(), history);
         assert_eq!(
             h.request_tools(1).unwrap(),
-            [&["get_budget"][..], &history].concat()
+            [&["usage_openrouter_credits"][..], &history].concat()
         );
         {
             let seen = h.fake.seen();
@@ -8559,12 +8561,12 @@ mod tests {
         assert_eq!(
             h.request_tools(1).unwrap()[3..],
             [
-                "list_dir",
-                "read_file",
-                "search",
-                "write_file",
-                "edit_file",
-                "shell"
+                "files_list",
+                "files_read",
+                "files_search",
+                "files_write",
+                "files_edit",
+                "shell_run"
             ]
         );
         assert_eq!(
@@ -9007,17 +9009,17 @@ mod tests {
         assert_eq!(
             summary,
             [
-                ("get_budget", false),
+                ("usage_openrouter_credits", false),
                 ("history_search", false),
                 ("history_read", false),
-                ("list_dir", false),
-                ("read_file", false),
-                ("search", false),
-                ("write_file", true),
-                ("edit_file", true),
-                ("shell", true),
-                ("delegate", true),
-                ("overview", false)
+                ("files_list", false),
+                ("files_read", false),
+                ("files_search", false),
+                ("files_write", true),
+                ("files_edit", true),
+                ("shell_run", true),
+                ("agents_delegate", true),
+                ("agents_overview", false)
             ]
         );
         assert_eq!(body[2]["tools"].as_array().unwrap().len(), 5);
@@ -9134,7 +9136,7 @@ mod tests {
             &app,
             Method::PATCH,
             &format!("/sessions/{SESSION}"),
-            Some(json!({ "tool_policies": { "get_budget": "deny" } })),
+            Some(json!({ "tool_policies": { "usage_openrouter_credits": "deny" } })),
         )
         .await;
         let (_, denied) = call(&app, Method::GET, &uri, None).await;
@@ -9168,7 +9170,7 @@ mod tests {
             )
         };
         let calls = json!([
-            { "id": "a", "type": "function", "function": { "name": "get_budget", "arguments": "{}" } },
+            { "id": "a", "type": "function", "function": { "name": "usage_openrouter_credits", "arguments": "{}" } },
             { "id": "b", "type": "function", "function": { "name": "history_search", "arguments": SEARCH } },
         ]);
         let h = harness(vec![
@@ -9213,7 +9215,11 @@ mod tests {
         assert_eq!(strip(&listed[0]), expect(80, Value::Null, json!([])));
         assert_eq!(
             strip(&listed[1]),
-            expect(60, json!(10), json!(["get_budget", "history_search"]))
+            expect(
+                60,
+                json!(10),
+                json!(["usage_openrouter_credits", "history_search"])
+            )
         );
         assert!(listed[0]["created_at"].is_string());
         assert_eq!(after["spend"]["cached_tokens"], 140);
@@ -9304,14 +9310,14 @@ mod tests {
     #[tokio::test]
     async fn the_file_tools_work_only_in_the_chats_folders_and_protected_names_ask() {
         let h = harness(vec![
-            calls_reply(&[("c1", "read_file", r#"{"path":"notes.md"}"#)]),
+            calls_reply(&[("c1", "files_read", r#"{"path":"notes.md"}"#)]),
             text_reply("no folders"),
             calls_reply(&[
-                ("c2", "list_dir", r#"{"path":"."}"#),
-                ("c3", "read_file", r#"{"path":"notes.md","offset":2}"#),
-                ("c4", "read_file", r#"{"path":"../data/secret.key"}"#),
-                ("c5", "search", r#"{"pattern":"first|TOKEN"}"#),
-                ("c6", "read_file", r#"{"path":".env"}"#),
+                ("c2", "files_list", r#"{"path":"."}"#),
+                ("c3", "files_read", r#"{"path":"notes.md","offset":2}"#),
+                ("c4", "files_read", r#"{"path":"../data/secret.key"}"#),
+                ("c5", "files_search", r#"{"pattern":"first|TOKEN"}"#),
+                ("c6", "files_read", r#"{"path":".env"}"#),
             ]),
             text_reply("done"),
         ])
@@ -9326,13 +9332,13 @@ mod tests {
         assert!(
             !h.request_tools(0)
                 .unwrap()
-                .contains(&"read_file".to_owned())
+                .contains(&"files_read".to_owned())
         );
         assert_eq!(
             results(&entries),
             [(
                 "c1".to_owned(),
-                "read_file needs a folder, and the chat has none".to_owned(),
+                "files_read needs a folder, and the chat has none".to_owned(),
                 true
             )]
         );
@@ -9348,17 +9354,17 @@ mod tests {
         .unwrap();
 
         // With one: they're offered and read inside it; the data directory is refused, a search
-        // passes over a protected name, and reading one waits for the user although read_file
+        // passes over a protected name, and reading one waits for the user although files_read
         // is allowed.
         let entries = h.say("now?").await;
         let offered = h.request_tools(2).unwrap();
         assert!(offered.ends_with(&[
-            "list_dir".to_owned(),
-            "read_file".to_owned(),
-            "search".to_owned(),
-            "write_file".to_owned(),
-            "edit_file".to_owned(),
-            "shell".to_owned()
+            "files_list".to_owned(),
+            "files_read".to_owned(),
+            "files_search".to_owned(),
+            "files_write".to_owned(),
+            "files_edit".to_owned(),
+            "shell_run".to_owned()
         ]));
         let got = results(&entries);
         assert_eq!(got.len(), 5, "c1 to c5 answered, c6 waiting: {got:?}");
@@ -9403,24 +9409,65 @@ mod tests {
         );
     }
 
+    /// A chat under way offers the names its system entry froze, older ones included: a call by
+    /// an old name runs the tool as it is named now, under that tool's policy, and the machine
+    /// gets its own name for it.
+    #[tokio::test]
+    async fn a_call_by_a_tools_old_name_runs_the_tool_as_named_now() {
+        let h = harness(vec![
+            calls_reply(&[
+                ("a", "list_dir", r#"{"path":"."}"#),
+                ("b", "write_file", r#"{"path":"new.txt","content":"x"}"#),
+            ]),
+            text_reply("Listed it; the write is denied."),
+        ])
+        .await;
+        let ws = std::path::PathBuf::from(give_folder(&h).await);
+        std::fs::write(ws.join("notes.md"), "hi").unwrap();
+        patch_tools(
+            &h,
+            SESSION,
+            json!({ "tool_policies": { "files_write": "deny" } }),
+        )
+        .await;
+        let entries = h.say("look").await;
+
+        let got = results(&entries);
+        let (_, listing, failed) = &got[0];
+        assert!(!failed && listing.contains("f notes.md 2"), "{listing}");
+        assert_eq!(
+            got[1],
+            (
+                "b".to_owned(),
+                "write_file is denied in this session's tool settings".to_owned(),
+                true
+            )
+        );
+        assert!(!ws.join("new.txt").exists());
+    }
+
     #[tokio::test]
     async fn the_writing_tools_change_files_in_the_folders_and_ask_inside_git() {
         let h = harness(vec![
             calls_reply(&[
                 (
                     "w1",
-                    "write_file",
+                    "files_write",
                     r#"{"path":"src/new.rs","content":"fn a() {}\n"}"#,
                 ),
                 (
                     "w2",
-                    "edit_file",
+                    "files_edit",
                     r#"{"path":"src/new.rs","old_text":"a()","new_text":"b()"}"#,
                 ),
-                ("w3", "write_file", r#"{"path":"../out.txt","content":"x"}"#),
+                (
+                    "w3",
+                    "files_write",
+                    r#"{"path":"../out.txt","content":"x"}"#,
+                ),
                 (
                     "w4",
-                    "write_file",
+                    "files_write",
                     r#"{"path":".git/hooks/pre-commit","content":"echo hi"}"#,
                 ),
             ]),
@@ -9475,8 +9522,8 @@ mod tests {
     async fn a_file_tool_set_to_ask_waits_only_once_its_path_is_allowed() {
         let h = harness(vec![
             calls_reply(&[
-                ("r1", "read_file", r#"{"path":"../outside.txt"}"#),
-                ("r2", "read_file", r#"{"path":"notes.md"}"#),
+                ("r1", "files_read", r#"{"path":"../outside.txt"}"#),
+                ("r2", "files_read", r#"{"path":"notes.md"}"#),
             ]),
             text_reply("done"),
         ])
@@ -9496,7 +9543,7 @@ mod tests {
         patch_tools(
             &h,
             SESSION,
-            json!({ "tool_policies": { "read_file": "ask" } }),
+            json!({ "tool_policies": { "files_read": "ask" } }),
         )
         .await;
 
@@ -9528,11 +9575,11 @@ mod tests {
         let hello = json!({ "command": hello }).to_string();
         let long = json!({ "command": long }).to_string();
         let h = harness(vec![
-            calls_reply(&[("s1", "shell", &hello)]),
+            calls_reply(&[("s1", "shell_run", &hello)]),
             flagged(),
             review_reply("ask_user", "medium"),
             text_reply("said hello"),
-            calls_reply(&[("s2", "shell", &long)]),
+            calls_reply(&[("s2", "shell_run", &long)]),
             flagged(),
             review_reply("allow", "low"),
             text_reply("stopped"),
@@ -9632,10 +9679,10 @@ mod tests {
         // Prints marker-2, which the command itself doesn't contain.
         let marker = shell_args(r#"Write-Output "marker-$(1+1)""#, "echo marker-$((1+1))");
         let h = harness(vec![
-            calls_reply(&[("s1", "shell", &marker)]),
+            calls_reply(&[("s1", "shell_run", &marker)]),
             flagged(),
             review_reply("allow", "low"),
-            calls_reply(&[("s2", "shell", &marker)]),
+            calls_reply(&[("s2", "shell_run", &marker)]),
             flagged(),
             review_reply("allow", "low"),
             text_reply("done"),
@@ -9720,7 +9767,7 @@ mod tests {
             "echo hello-from-the-shell",
         );
         let review = gated(vec![review_reply("allow", "low")]);
-        let mut script = vec![calls_reply(&[("s1", "shell", &hello)]), flagged()];
+        let mut script = vec![calls_reply(&[("s1", "shell_run", &hello)]), flagged()];
         script.extend(review.replies);
         let h = harness(script).await;
         give_folder(&h).await;
@@ -9751,15 +9798,15 @@ mod tests {
             "echo hello-from-the-shell",
         );
         let h = harness(vec![
-            calls_reply(&[("d1", "shell", &hello)]),
+            calls_reply(&[("d1", "shell_run", &hello)]),
             flagged(),
             review_reply("deny", "high"),
             text_reply("I won't"),
             // After Run anyway: the same call runs without a review.
-            calls_reply(&[("d2", "shell", &hello)]),
+            calls_reply(&[("d2", "shell_run", &hello)]),
             text_reply("ran it"),
             // The allowance is used up: the same call again is reviewed again.
-            calls_reply(&[("d3", "shell", &hello)]),
+            calls_reply(&[("d3", "shell_run", &hello)]),
             flagged(),
             review_reply("deny", "high"),
             text_reply("denied again"),
@@ -9790,7 +9837,8 @@ mod tests {
         assert_eq!(status, StatusCode::ACCEPTED);
         assert_eq!(
             entry["text"],
-            "Run anyway: I allow the shell call you were denied. Make it again, exactly as before."
+            "Run anyway: I allow the shell_run call you were denied. Make it again, exactly as \
+             before."
         );
         h.chat.wait_for_turn(SESSION).await;
         let entries = h.transcript().await;
@@ -9825,18 +9873,22 @@ mod tests {
         let edit = r#"{"path":".env","old_text":"TOKEN=1","new_text":"TOKEN=2"}"#;
         let h = harness(vec![
             // Reviewed, past the cheap stage, and asked about although the reviewer allows it.
-            calls_reply(&[("p1", "write_file", write)]),
+            calls_reply(&[("p1", "files_write", write)]),
             review_reply("allow", "low"),
             text_reply("wrote it"),
             // A denial stands.
-            calls_reply(&[("p2", "edit_file", edit)]),
+            calls_reply(&[("p2", "files_edit", edit)]),
             review_reply("deny", "high"),
             text_reply("I won't"),
             // After Run anyway: the same edit runs, with no review and no question.
-            calls_reply(&[("p3", "edit_file", edit)]),
+            calls_reply(&[("p3", "files_edit", edit)]),
             text_reply("edited"),
             // Set to ask, a protected write asks without a review.
-            calls_reply(&[("p4", "write_file", r#"{"path":".env.local","content":"x"}"#)]),
+            calls_reply(&[(
+                "p4",
+                "files_write",
+                r#"{"path":".env.local","content":"x"}"#,
+            )]),
         ])
         .await;
         give_folder(&h).await;
@@ -9864,6 +9916,7 @@ mod tests {
             assert_eq!(body["model"], sentinel::REVIEW_MODEL);
             let input: Value =
                 serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+            // The reviewer is shown the machine's own name for the tool, as its prompt names it.
             assert_eq!(
                 (&input["tool"], &input["arguments"]),
                 (
@@ -9909,7 +9962,7 @@ mod tests {
         patch_tools(
             &h,
             SESSION,
-            json!({ "tool_policies": { "write_file": "ask" } }),
+            json!({ "tool_policies": { "files_write": "ask" } }),
         )
         .await;
         h.say("and .env.local").await;
@@ -9924,7 +9977,7 @@ mod tests {
         let review = gated(vec![review_reply("allow", "low")]);
         let mut script = vec![calls_reply(&[(
             "p1",
-            "write_file",
+            "files_write",
             r#"{"path":".env","content":"x"}"#,
         )])];
         script.extend(review.replies);
@@ -9955,7 +10008,7 @@ mod tests {
     async fn a_shell_call_in_a_protected_folder_is_reviewed_once_then_asks() {
         let call = json!({ "command": "echo hi", "cwd": ".ssh" }).to_string();
         let h = harness(vec![
-            calls_reply(&[("s1", "shell", &call)]),
+            calls_reply(&[("s1", "shell_run", &call)]),
             flagged(),
             review_reply("allow", "low"),
         ])
@@ -9974,18 +10027,18 @@ mod tests {
         // The search in between runs, so the denials in a row start again after it.
         let h = harness(vec![
             calls_reply(&[
-                ("h1", "shell", r#"{"command":"rm -rf /"}"#),
+                ("h1", "shell_run", r#"{"command":"rm -rf /"}"#),
                 ("c1", "history_search", SEARCH),
             ]),
-            calls_reply(&[("h2", "shell", r#"{"command":"mkfs.ext4 /dev/sda1"}"#)]),
+            calls_reply(&[("h2", "shell_run", r#"{"command":"mkfs.ext4 /dev/sda1"}"#)]),
             calls_reply(&[
                 (
                     "h3",
-                    "shell",
+                    "shell_run",
                     r#"{"command":"dd if=/dev/zero of=/dev/sda"}"#,
                 ),
-                ("h4", "shell", r#"{"command":"rm -rf /"}"#),
-                ("h5", "shell", r#"{"command":"echo never"}"#),
+                ("h4", "shell_run", r#"{"command":"rm -rf /"}"#),
+                ("h5", "shell_run", r#"{"command":"echo never"}"#),
             ]),
         ])
         .await;
@@ -10036,11 +10089,11 @@ mod tests {
             "echo hello-from-the-shell",
         );
         let h = harness(vec![
-            calls_reply(&[("u1", "shell", &hello)]),
+            calls_reply(&[("u1", "shell_run", &hello)]),
             flagged(),
             Reply::json(500, json!({ "error": { "message": "upstream is down" } })),
             text_reply("said hello"),
-            calls_reply(&[("c1", "shell", &hello)]),
+            calls_reply(&[("c1", "shell_run", &hello)]),
             flagged(),
             review_reply("allow", "critical"),
         ])
@@ -10102,18 +10155,18 @@ mod tests {
             "echo hello-from-the-shell",
         );
         let h = harness(vec![
-            calls_reply(&[("q1", "shell", &hello)]),
+            calls_reply(&[("q1", "shell_run", &hello)]),
             screen_reply(0.1),
             // At the threshold, it goes on.
-            calls_reply(&[("q2", "shell", &hello)]),
+            calls_reply(&[("q2", "shell_run", &hello)]),
             screen_reply(sentinel::SCREEN_THRESHOLD),
             review_reply("allow", "low"),
             // A cheap stage that fails lets nothing through: the reviewer decides.
-            calls_reply(&[("q3", "shell", &hello)]),
+            calls_reply(&[("q3", "shell_run", &hello)]),
             Reply::json(500, json!({ "error": { "message": "jev is down" } })),
             review_reply("allow", "low"),
             // What may dump secrets skips the cheap stage.
-            calls_reply(&[("q4", "shell", r#"{"command":"printenv"}"#)]),
+            calls_reply(&[("q4", "shell_run", r#"{"command":"printenv"}"#)]),
             review_reply("deny", "high"),
             text_reply("done"),
         ])
@@ -10210,10 +10263,10 @@ mod tests {
 
         let h = harness(vec![
             calls_reply(&[
-                ("w1", "write_file", r#"{"path":"a.txt","content":"x"}"#),
-                ("w2", "write_file", r#"{"path":"b.txt","content":"x"}"#),
+                ("w1", "files_write", r#"{"path":"a.txt","content":"x"}"#),
+                ("w2", "files_write", r#"{"path":"b.txt","content":"x"}"#),
             ]),
-            calls_reply(&[("w3", "write_file", r#"{"path":"c.txt","content":"x"}"#)]),
+            calls_reply(&[("w3", "files_write", r#"{"path":"c.txt","content":"x"}"#)]),
             text_reply("done"),
         ])
         .await;
@@ -10358,11 +10411,11 @@ mod tests {
     async fn a_chat_on_a_machine_works_in_its_folders_there_and_says_when_it_is_offline() {
         let h = harness(vec![
             calls_reply(&[
-                ("w", "write_file", r#"{"path":"a.txt","content":"hi\n"}"#),
-                ("r", "read_file", r#"{"path":"a.txt"}"#),
+                ("w", "files_write", r#"{"path":"a.txt","content":"hi\n"}"#),
+                ("r", "files_read", r#"{"path":"a.txt"}"#),
             ]),
             text_reply("done"),
-            calls_reply(&[("x", "write_file", r#"{"path":"b.txt","content":"x"}"#)]),
+            calls_reply(&[("x", "files_write", r#"{"path":"b.txt","content":"x"}"#)]),
             text_reply("it's offline"),
         ])
         .await;
@@ -10977,21 +11030,21 @@ mod tests {
         // The foreman's two calls, then whatever asks next (its next call, the workers', the
         // reports' turns) is answered with a final one.
         let mut script = vec![
-            calls(&[("o", "overview", json!({}))]),
+            calls(&[("o", "agents_overview", json!({}))]),
             calls(&[
                 (
                     "d1",
-                    "delegate",
+                    "agents_delegate",
                     json!({ "brief": "On my model.", "budget_usd": 0.01 }),
                 ),
                 (
                     "d2",
-                    "delegate",
+                    "agents_delegate",
                     json!({ "brief": "Named.", "budget_usd": 0.01, "model": on("gufo (Test)") }),
                 ),
                 (
                     "d3",
-                    "delegate",
+                    "agents_delegate",
                     json!({ "brief": "Unshared.", "budget_usd": 0.01, "model": on("attic (Test)") }),
                 ),
             ]),
@@ -11114,7 +11167,7 @@ mod tests {
         assert_eq!(
             (got[3].1.as_str(), got[3].2),
             (
-                "no machine named \"attic (Test)\"; overview lists them",
+                "no machine named \"attic (Test)\"; agents_overview lists them",
                 true
             )
         );
@@ -11190,7 +11243,7 @@ mod tests {
     async fn a_hidden_tool_is_refused_before_its_policy_and_a_denied_one_before_its_arguments() {
         let h = harness(vec![
             calls_reply(&[
-                ("c1", "get_budget", "{}"),
+                ("c1", "usage_openrouter_credits", "{}"),
                 ("c2", "history_search", "{"),
                 ("c3", "frobnicate", "{}"),
             ]),
@@ -11201,7 +11254,7 @@ mod tests {
             &h,
             SESSION,
             json!({ "hidden_toolsets": ["usage"],
-                    "tool_policies": { "get_budget": "deny", "history_search": "deny" } }),
+                    "tool_policies": { "usage_openrouter_credits": "deny", "history_search": "deny" } }),
         )
         .await;
         let entries = h.say("go").await;
@@ -11209,7 +11262,10 @@ mod tests {
         let got = results(&entries);
         assert_eq!(got.len(), 3);
         // Hidden beats deny.
-        assert_eq!(got[0].1, "get_budget isn't offered in this session");
+        assert_eq!(
+            got[0].1,
+            "usage_openrouter_credits isn't offered in this session"
+        );
         // Deny comes before the arguments are looked at (they are not valid JSON).
         assert_eq!(
             got[1].1,
@@ -11238,15 +11294,15 @@ mod tests {
     async fn invalid_arguments_are_refused_before_asking_and_the_first_valid_ask_stops_the_turn() {
         let h = harness(vec![calls_reply(&[
             ("a", "history_search", "{"),
-            ("b", "get_budget", r#"{"x":1}"#),
+            ("b", "usage_openrouter_credits", r#"{"x":1}"#),
             ("c", "history_search", SEARCH),
-            ("d", "get_budget", "{}"),
+            ("d", "usage_openrouter_credits", "{}"),
         ])])
         .await;
         patch_tools(
             &h,
             SESSION,
-            json!({ "tool_policies": { "history_search": "ask", "get_budget": "ask" } }),
+            json!({ "tool_policies": { "history_search": "ask", "usage_openrouter_credits": "ask" } }),
         )
         .await;
         let entries = h.say("go").await;
@@ -11296,7 +11352,7 @@ mod tests {
         let h = harness(vec![
             calls_reply(&[
                 ("a", "history_search", SEARCH),
-                ("b", "get_budget", "{}"),
+                ("b", "usage_openrouter_credits", "{}"),
                 ("c", "history_search", r#"{"pattern":"y"}"#),
             ]),
             text_reply("Nothing compacted."),
@@ -11371,7 +11427,7 @@ mod tests {
         let mut script = vec![calls_reply(&[("ask", "history_search", SEARCH)])];
         script.extend(
             (0..=TURN_LIMITS.model_calls)
-                .map(|i| calls_reply(&[(&format!("g{i}"), "get_budget", "{}")])),
+                .map(|i| calls_reply(&[(&format!("g{i}"), "usage_openrouter_credits", "{}")])),
         );
         let h = harness(script).await;
         patch_tools(
@@ -11419,7 +11475,10 @@ mod tests {
     #[tokio::test]
     async fn denying_a_waiting_call_answers_it_and_the_rest_without_a_model_call() {
         let h = harness(vec![
-            calls_reply(&[("a", "history_search", SEARCH), ("b", "get_budget", "{}")]),
+            calls_reply(&[
+                ("a", "history_search", SEARCH),
+                ("b", "usage_openrouter_credits", "{}"),
+            ]),
             text_reply("Understood."),
         ])
         .await;
@@ -11494,12 +11553,12 @@ mod tests {
     async fn a_result_says_how_long_its_tool_ran_and_one_that_didnt_run_has_no_time() {
         let h = harness(vec![
             calls_reply(&[
-                ("search", "history_search", SEARCH),
+                ("files_search", "history_search", SEARCH),
                 ("missing", "history_read", r#"{"from":999}"#),
                 ("bad", "history_search", "{"),
                 ("unknown", "frobnicate", "{}"),
-                ("denied", "get_budget", "{}"),
-                ("hidden", "list_dir", r#"{"path":"."}"#),
+                ("denied", "usage_openrouter_credits", "{}"),
+                ("hidden", "files_list", r#"{"path":"."}"#),
             ]),
             text_reply("Done."),
         ])
@@ -11508,7 +11567,7 @@ mod tests {
             &h,
             SESSION,
             json!({ "hidden_toolsets": ["files"],
-                    "tool_policies": { "get_budget": "deny" } }),
+                    "tool_policies": { "usage_openrouter_credits": "deny" } }),
         )
         .await;
         let entries = h.say("go").await;
@@ -11518,7 +11577,7 @@ mod tests {
         assert_eq!(
             timed(&entries),
             [
-                ("search", true),
+                ("files_search", true),
                 ("missing", true),
                 ("bad", false),
                 ("unknown", false),
@@ -11560,7 +11619,7 @@ mod tests {
         let h = harness(vec![
             calls_reply(&[
                 ("a", "history_search", SEARCH),
-                ("b", "get_budget", "{}"),
+                ("b", "usage_openrouter_credits", "{}"),
                 ("c", "history_search", SEARCH),
             ]),
             text_reply("Sure, something else."),
@@ -11569,7 +11628,7 @@ mod tests {
         patch_tools(
             &h,
             SESSION,
-            json!({ "tool_policies": { "get_budget": "ask" } }),
+            json!({ "tool_policies": { "usage_openrouter_credits": "ask" } }),
         )
         .await;
         h.say("check the budget").await;
@@ -12071,7 +12130,7 @@ mod tests {
         let screen = gated(vec![flagged()]);
         let mut script = vec![
             vendor_model_prices(),
-            calls_reply(&[("s1", "shell", &hello)]),
+            calls_reply(&[("s1", "shell_run", &hello)]),
         ];
         script.extend(screen.replies);
         script.extend([review_reply("deny", "high"), text_reply("Understood.")]);
@@ -12491,7 +12550,7 @@ mod tests {
         h.fake = FakeEndpoint::start(vec![
             vendor_model_prices(),
             streams_then_holds(&[delta(json!({ "content": "Hel" }))]),
-            calls_reply(&[("a", "delegate", &again.to_string())]),
+            calls_reply(&[("a", "agents_delegate", &again.to_string())]),
             text_reply("Done."),
             text_reply("Done."),
             text_reply("Done."),
@@ -12538,8 +12597,8 @@ mod tests {
         let new = json!({ "brief": "Help.", "budget_usd": 0.01 }).to_string();
         let again = json!({ "brief": "Again.", "agent": worker }).to_string();
         let g = gated(vec![calls_reply(&[
-            ("a", "delegate", &new),
-            ("b", "delegate", &again),
+            ("a", "agents_delegate", &new),
+            ("b", "agents_delegate", &again),
         ])]);
         let mut script = vec![vendor_model_prices()];
         script.extend(g.replies);
@@ -12658,7 +12717,7 @@ mod tests {
         // after it is the same.
         let mut h = harness(vec![
             vendor_model_prices(),
-            calls_reply(&[("d1", "delegate", &brief.to_string())]),
+            calls_reply(&[("d1", "agents_delegate", &brief.to_string())]),
             text_reply("Done."),
             text_reply("Done."),
             text_reply("Done."),
@@ -12668,7 +12727,9 @@ mod tests {
         make_foreman(&h, SESSION, 100_000_000).await;
         h.say("Get the notes written.").await;
         let foreman_tools = h.request_tools(1).unwrap();
-        assert!(foreman_tools.ends_with(&["delegate".to_owned(), "overview".to_owned()]));
+        assert!(
+            foreman_tools.ends_with(&["agents_delegate".to_owned(), "agents_overview".to_owned()])
+        );
         let [worker] = hired_by(&h, SESSION).await[..] else {
             panic!("one worker hired")
         };
@@ -12746,7 +12807,7 @@ mod tests {
         let brief = json!({ "brief": "Help.", "budget_usd": 0.01 }).to_string();
         let mut h = harness(vec![
             vendor_model_prices(),
-            calls_reply(&[("d1", "delegate", &brief)]),
+            calls_reply(&[("d1", "agents_delegate", &brief)]),
             text_reply("Alone."),
             text_reply("Noted."),
         ])
@@ -12758,11 +12819,13 @@ mod tests {
         let entries = h.say_in(worker, "go").await;
         assert_eq!(
             results(&entries)[0].1,
-            "delegate is for a foreman or a manager; a worker does its job itself"
+            "agents_delegate is for a foreman or a manager; a worker does its job itself"
         );
         let tools = h.request_tools(1).unwrap();
         assert!(
-            !tools.iter().any(|t| t == "delegate" || t == "overview"),
+            !tools
+                .iter()
+                .any(|t| t == "agents_delegate" || t == "agents_overview"),
             "{tools:?}"
         );
         assert!(hired_by(&h, worker).await.is_empty());
@@ -12792,7 +12855,7 @@ mod tests {
         .map(|(id, args)| (id, args.to_string()));
         let refs: Vec<(&str, &str, &str)> = calls
             .iter()
-            .map(|(id, args)| (*id, "delegate", args.as_str()))
+            .map(|(id, args)| (*id, "agents_delegate", args.as_str()))
             .collect();
         let mut h = harness(vec![
             vendor_model_prices(),
@@ -12807,15 +12870,18 @@ mod tests {
         assert!(got.iter().all(|(_, _, is_error)| *is_error), "{got:?}");
         let said: Vec<&str> = got.iter().map(|(_, output, _)| output.as_str()).collect();
         assert_eq!(said[0], "budget_usd is more than your own budget of $0.10");
-        assert_eq!(said[1], "no machine named \"nowhere\"; overview lists them");
+        assert_eq!(
+            said[1],
+            "no machine named \"nowhere\"; agents_overview lists them"
+        );
         assert_eq!(
             said[2],
-            "a machine's model needs on: its machine, as overview lists it"
+            "a machine's model needs on: its machine, as agents_overview lists it"
         );
         assert!(said[3].contains("relative"), "{}", said[3]);
         assert_eq!(
             said[4],
-            "agent 99 isn't one you hired; overview lists yours"
+            "agent 99 isn't one you hired; agents_overview lists yours"
         );
         assert!(hired_by(&h, SESSION).await.is_empty());
     }
@@ -12825,7 +12891,7 @@ mod tests {
         let brief = json!({ "brief": "x", "budget_usd": 0.01 }).to_string();
         let mut h = harness(vec![
             vendor_model_prices(),
-            calls_reply(&[("d1", "delegate", &brief)]),
+            calls_reply(&[("d1", "agents_delegate", &brief)]),
         ])
         .await;
         read_prices_from_the_fake(&mut h);
@@ -12865,8 +12931,8 @@ mod tests {
         let script = vec![
             vendor_model_prices(),
             calls_reply(&[
-                ("a", "delegate", &ours.to_string()),
-                ("b", "delegate", &not_ours.to_string()),
+                ("a", "agents_delegate", &ours.to_string()),
+                ("b", "agents_delegate", &not_ours.to_string()),
             ]),
             text_reply("Done."),
             text_reply("Done."),
@@ -12885,7 +12951,7 @@ mod tests {
         );
         assert_eq!(
             got[1].1,
-            format!("agent {theirs} isn't one you hired; overview lists yours")
+            format!("agent {theirs} isn't one you hired; agents_overview lists yours")
         );
         until(&h, worker, &["user", "assistant"]).await;
         let ChatEntry::User { text, from, .. } = &h.transcript_of(worker).await[0] else {
@@ -13073,7 +13139,7 @@ mod tests {
         );
         let mut h = harness(vec![
             prices,
-            calls_reply(&[("o", "overview", "{}")]),
+            calls_reply(&[("o", "agents_overview", "{}")]),
             text_reply("Seen."),
         ])
         .await;
@@ -13191,7 +13257,7 @@ mod tests {
         let hello = json!({ "command": "echo hello" }).to_string();
         let mut h = harness(vec![
             vendor_model_prices(),
-            calls_reply(&[("s1", "shell", &hello)]),
+            calls_reply(&[("s1", "shell_run", &hello)]),
             flagged(),
             review_reply("allow", "low"),
             text_reply("Done."),

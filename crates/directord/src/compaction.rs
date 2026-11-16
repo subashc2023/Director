@@ -125,10 +125,10 @@ impl Transcript {
                 .ok()
                 .and_then(|args| Some(args.get("path")?.as_str()?.to_owned()));
             match (tools::canonical(&call.name), path) {
-                ("read_file", Some(path)) => {
+                ("files_read", Some(path)) => {
                     self.read.insert(path);
                 }
-                ("write_file" | "edit_file", Some(path)) => {
+                ("files_write" | "files_edit", Some(path)) => {
                     self.changed.insert(path);
                 }
                 _ => {}

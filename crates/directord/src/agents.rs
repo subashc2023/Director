@@ -317,7 +317,7 @@ mod tests {
                 reports.push(report(conn, &worker)?);
                 let call = ToolCall {
                     id: "a".into(),
-                    name: "shell".into(),
+                    name: "shell_run".into(),
                     arguments: "{}".into(),
                 };
                 chat_store::insert_assistant(

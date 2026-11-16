@@ -149,11 +149,21 @@ features:
       the session's limit to the model's own, or unset where the provider doesn't say (Ollama).
       A chat keeps the limit it has until a model is chosen. The daemon checks only that
       it is at least 1. A call's timeout grows with its limit (`plans/reply-length.md`).
-  - **Tools come in toolsets:**
-    - `usage`: `get_budget`, which reads Usage;
+  - **Tools come in toolsets,** and each tool is named `<toolset>_<verb>` (a toolset id is
+    lowercase letters, and `mcp` is left for MCP servers' tools, `mcp__<server>__<tool>`):
+    - `usage`: `usage_openrouter_credits`, which reads OpenRouter's credits and this key's spend;
     - `history`: `history_search` and `history_read`, which find and read what a compaction took
       out of the model's context (below);
-    - `agents`: `delegate` and `overview`, offered only to a foreman or a manager (below).
+    - `files`: `files_list`, `files_read`, `files_search`, `files_write` and `files_edit`, and
+      `shell`: `shell_run`, both run by the machine holding the chat's folders;
+    - `agents`: `agents_delegate` and `agents_overview`, offered only to a foreman or a manager
+      (below).
+  - **Old tool names** (before `plans/superagent.md` Phase 2: `read_file`, `shell`, `delegate`,
+    `get_budget`…) still reach their tool (`tools::canonical`), for good: chats under way froze
+    them, stored calls keep them, and machines' messages use them. Policies are looked up by the
+    name now (migration 36 moved stored ones). A machine is sent its own name for each of its
+    tools (`tools::machine_name`), so installed `director-machine`s need no update, and the
+    sentinel is shown that name too, as its prompt and evaluation use.
   - **Tool settings per session:**
     - A hidden toolset's tools aren't offered to a new chat or branch, and are refused if called
       anyway. A chat already under way keeps sending them until its next system entry (below),
@@ -190,14 +200,15 @@ features:
     - Unknown costs count as zero, as in the spend, and a review counts once it has run, so a
       budget can be passed by those.
     - **Hiring** (`agents.rs`, the `agents` toolset, offered only to a foreman or a manager).
-      `delegate` hires a worker or a manager, with the hirer's tool settings and, unless the call
-      names others, its machine, folders and model (and on the same model its thinking level and
-      reply limit), and a budget no larger than the hirer's own; or it briefs one the hirer
-      hired. The hire, its brief (its first message) and the call's result are one transaction,
+      `agents_delegate` hires a worker or a manager, with the hirer's tool settings and, unless
+      the call names others, its machine, folders and model (and on the same model its thinking
+      level and reply limit), and a budget no larger than the hirer's own; or it briefs one the
+      hirer hired. The hire, its brief (its first message) and the call's result are one transaction,
       and its turn starts after. It returns at once. Each agent's prompt says its role and who
-      hired it. Managers go at most two levels below the foreman, workers three. `overview` shows
-      the hirer's budget, the account's machines and those shared with its team (for models
-      only, named `gufo (Ana)`, which `delegate`'s `on` takes), the models it may hire with (its
+      hired it. Managers go at most two levels below the foreman, workers three.
+      `agents_overview` shows the hirer's budget, the account's machines and those shared with its
+      team (for models only, named `gufo (Ana)`, which `agents_delegate`'s `on` takes), the models
+      it may hire with (its
       own and the account's pinned ones, each once, with list prices per million tokens and
       windows; the budget check counts the dearer prices of long prompts and cache writes) and
       its agents.
@@ -213,9 +224,9 @@ features:
     - **Pausing** (`Session::paused`, migration 31). A paused agent starts no turn on an agent's
       message until the user's next message, decision or run anyway in its chat, or a brief from
       the agent that hired it. Stop on an agent stops it and every agent below it and pauses them
-      all (`stopped`); the stopped agent's report is queued for its parent but wakes no one. A
-      `delegate` that was already running when its agent paused hires and briefs no one, since
-      the hire and the brief check for the pause in their own transaction. A short budget pauses
+      all (`stopped`); the stopped agent's report is queued for its parent but wakes no one. An
+      `agents_delegate` that was already running when its agent paused hires and briefs no one,
+      since the hire and the brief check for the pause in their own transaction. A short budget pauses
       (`budget`). And every turn an agent's message starts counts on its
       tree's root (`unattended_turns`), which the user's word anywhere in the tree sets back to
       0: past 100, the woken chat pauses with a notice (`unattended`), so free models can't loop
@@ -227,8 +238,8 @@ features:
     - **In the web app,** the chat list comes from the session list stream and shows the
       foreman's tree first, with a dot for each agent working, asking or paused
       (`left-sidebar.tsx`); "Start your foreman" opens a draft with a budget field. Briefs and
-      reports show as cards linking to their sender, a `delegate` result links to its agent, a
-      paused chat says why above the composer, and Stop on an agent with agents is "Stop all",
+      reports show as cards linking to their sender, an `agents_delegate` result links to its
+      agent, a paused chat says why above the composer, and Stop on an agent with agents is "Stop all",
       shown beside Send while only its agents work (`conversation.tsx`, `composer.tsx`). The
       Config tab shows an agent's role and hirer, its budget (editable), spend and agents
       (`right-sidebar.tsx`). An open chat starts following its events when the list says a
