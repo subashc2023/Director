@@ -1,13 +1,14 @@
 # Machine trust
 
-Status: **proposed 2026-11-15, waiting for approval.** Nothing is built. This plan touches no
+Status: **proposed 2026-11-15, waiting for approval.** Revised the same day: you choose what each
+machine shares, whole drives included (piece 5). Nothing is built. This plan touches no
 server and doesn't change `plans/managed-deployment.md`; deploy day continues separately.
 
 ## Goal
 
 Director is public at https://director.subash.us. Today, anyone who signs in as you, or anyone
 who controls the server, gets a shell on every computer you joined. On TOWER that shell runs as
-you. This plan makes four changes:
+you. This plan makes five changes:
 
 1. **New folder** in the web folder menu, so a phone can start a chat in a new repo under a
    shared parent such as `C:\dev`.
@@ -17,6 +18,10 @@ you. This plan makes four changes:
 3. **Isolation:** `director-machine` runs as its own OS user, so its shell reaches only the
    shared folders. This is a documented setup.
 4. **Passkeys at sign-in**, as a second factor after the password.
+5. **Choosing what a machine shares**, when it joins and afterwards:
+   - whole drives or folders, as the owner likes;
+   - easy to pick, with the risk shown rather than steered;
+   - changes apply without a restart.
 
 Done means:
 
@@ -47,6 +52,14 @@ Checked in the code on 2026-11-15.
   - `fs_scope.rs:10-11` says an OS sandbox is the real fix.
 - **TOWER shares every local drive.** That's what the 2026-11-14 notes say. I didn't re-check,
   because reading its config would print its token.
+- **Shares are picked one at a time, by hand** (`main.rs:238-323`):
+  - `join` shares the home folder without asking;
+  - every other folder or drive takes its own `director-machine share <folder>`, one folder per
+    call;
+  - a running `director-machine` applies a share only after a restart, because `run` reads the
+    config once (`main.rs:399-419`).
+  - That includes `unshare`: a folder you unshare stays served until the restart.
+  - The server never learns what a machine shares, so the web can't show it.
 - **Sign-in is a password alone** (`auth.rs:608`).
   - Passwords are Argon2id hashes, at least 15 characters.
   - At most 5 failures per email per 15 minutes, counted in memory, plus limits per client
@@ -112,6 +125,19 @@ that. Reviewing changes is the defense. `docs/machine-isolation.md` also suggest
     - The relying party id is the URL's host.
     - On a loopback server it is `localhost`, any port, for QA.
     - Other ways in, such as a Tailscale address, can't use passkeys.
+11. **The owner chooses shares at the computer, with no steering** (piece 5).
+    - `join` lists the home folder and each local drive. You pick any of them, or type folders.
+    - Each choice says what it includes.
+    - `join --share <folder>`, repeatable, skips the list for scripts.
+    - *Else:* only `--share`, with no list.
+12. **Share changes apply without a restart.**
+    - A running program re-reads `machine.json` within 2 seconds.
+    - Removing a share therefore applies at once.
+    - *Else:* keep the restart, but then `unshare` keeps serving the folder until someone
+      restarts it.
+13. **Shares can't be changed from the web, for now.** The server would be the one widening what
+    a machine serves.
+    - *Later:* a change signed by your passkey and checked on the machine, as an unlock is.
 
 ## Piece 1: New folder
 
@@ -187,7 +213,8 @@ request; update director-machine there" (`main.rs:974-1000`), and the menu shows
 - **What the lock gates.** While locked, `Run`, `LoadContext` and `MakeFolder` answer
   `NeedsUnlock` and touch nothing. `ListFolder`, `CheckFolders`, `Cancel` and model calls still
   work. Stopping a command is always allowed.
-- **Locking.** Locking takes `Op::Lock`, a restart, or the window running out.
+- **Locking.** The machine locks on `Op::Lock`, a restart, a change to its lock settings, or the
+  window running out.
 - **What the server sees.**
   - The machine reports its state in `Hello`, and again with each unlock or lock answer.
   - The server shows that state and works out when the window ends, for display only. The
@@ -207,7 +234,7 @@ request; update director-machine there" (`main.rs:974-1000`), and the menu shows
 ### The shell switch
 
 `director-machine shell off|on` (default `on`) is stored in `machine.json`. A running program
-applies it after a restart, like `share`. With the switch off:
+applies it within 2 seconds (piece 5). With the switch off:
 
 - shell calls are refused with a message that says how to turn it back on;
 - the file tools still work;
@@ -242,16 +269,19 @@ your chats send to the machine and answer falsely, but it can't touch the comput
 1. **Create the account.** In an elevated PowerShell, create a standard local account
    `director-machine` with a long random password, and keep the password in your password
    manager. It is not an admin.
-2. **Install the program** in `C:\Program Files\Director\`, where only admins can write.
+2. **Install the program** in `C:\Program Files\Director\`. Only admins can write there, and
+   `/inheritance:r` stops a grant on the drive from reaching it.
 3. **Put the config where it can read but not write.**
    - The config goes in `C:\ProgramData\Director\machine.json`: Administrators and SYSTEM have
      full control, `director-machine` has read only (`icacls … /inheritance:r /grant …`).
    - You run `join`, `share`, `lock` and `shell` elevated, with `DIRECTOR_MACHINE_CONFIG`
      pointing there.
-4. **Share project folders, not drives.** TOWER's whole-drive shares would give the account
-   everything again. Grant Modify on each share:
-   `icacls C:\dev /grant "director-machine:(OI)(CI)M"`. This walks the tree, which takes minutes
-   on a big one.
+4. **Grant the account what you share**, whether a drive or a folder:
+   `icacls D:\ /grant "director-machine:(OI)(CI)M"`, or `C:\dev` in place of `D:\`.
+   - This walks the tree, which takes minutes on a big one.
+   - A whole drive gives the account, and its shell, everything that drive's own permissions
+     allow it. The isolation then protects what's left: the other drives, and the folders whose
+     permissions keep it out.
 5. **Toolchains.**
    - Machine-wide installs work as they are: Git, Node and PowerShell 7 from their installers.
    - Per-user ones (rustup, the pnpm store, cargo's registry) are installed again for the
@@ -274,7 +304,9 @@ your chats send to the machine and answer falsely, but it can't touch the comput
    sandbox run checks what Windows needs for this (the "log on as a batch job" right) and how
    restarts behave.
 9. **Check the setup.** As the account:
-   - listing `C:\Users\<you>` is denied;
+   - listing `C:\Users\<you>` is denied when only folders are shared. With `C:\` shared, this
+     check shows whether the grant reached your profile. The sandbox run records the answer, and
+     the doc states it;
    - writing `machine.json` is denied;
    - `git status` works in a shared repo;
    - `git push` works with its own token.
@@ -285,7 +317,7 @@ your chats send to the machine and answer falsely, but it can't touch the comput
    `useradd --system --create-home --home-dir /var/lib/director-machine --shell /usr/sbin/nologin director-machine`.
 2. **Program and config.** The program goes in `/usr/local/bin`. The config is
    `/etc/director-machine/machine.json`, owned `root:director-machine`, mode `0640`.
-3. **Grants:**
+3. **Grants on what you share** (`~/dev` in this example):
    - `setfacl -R -m u:director-machine:rwX ~/dev`;
    - the same with `-d`, so new files inherit it;
    - `setfacl -m u:director-machine:x ~`, which lets it pass through your home without listing
@@ -341,6 +373,68 @@ They are also less work per use, which matters for the user's phone. The cost is
 - **Join codes:** on a server with a public URL, `POST /api/machines/join-codes` answers 403
   "add a passkey first" until the account has one (question 4).
 
+## Piece 5: Choosing what a machine shares
+
+### Options
+
+| | Picking | Seeing the risk | Code | Verdict |
+|---|---|---|---|---|
+| **A. Today** | The home folder at join, then one `share` per folder, then a restart | Nowhere | None | Slow for several drives, and `unshare` waits for a restart |
+| **B. `join --share <folder>`**, repeatable; `share` and `unshare` take several folders | Scriptable, but you must know the paths | Nowhere | Small | Part of the pick |
+| **C. B, plus a list at join:** the home folder and each local drive, each saying what it includes | One prompt | Before you choose, then in `status` and Settings → Machines | Small to medium | **Pick** |
+| **D. Picking in the web UI** | Easiest, from any device | In the web | Medium | Not yet. The machine would be taking a wider share from the server. It's safe only once the machine checks your passkey on each change (Later, on piece 2's lock). |
+
+### How it works
+
+- **At join, without `--share`, on a terminal**, it asks:
+
+  ```
+  Share which folders? Chats' file tools and shell work in what you share.
+    1  C:\Users\you   your home folder: documents, browser data, SSH keys
+    2  C:\            whole drive: your home folder, other programs and their data
+    3  D:\            whole drive
+  Numbers or folder paths, separated by spaces [1]:
+  ```
+
+  - Pressing Enter alone shares the home folder, as today.
+  - A typed folder is resolved as `share` resolves it (`folders::resolve_folder`): it must be
+    local, exist and be a folder.
+  - Which drives are listed:
+    - on Windows, fixed and removable drive letters (`GetLogicalDrives`, `GetDriveTypeW`, both
+      in a `windows-sys` feature the crate already enables);
+    - network drives are left out, since `resolve_folder` refuses them;
+    - elsewhere, `/`.
+  - With neither a terminal nor `--share`, it shares the home folder and says so, as today.
+- **Changing shares later:**
+  - `director-machine share` with no folder shows the same list, marking what is shared.
+  - `share <folder>...` and `unshare <folder>...` take several folders, all or none: one that
+    doesn't resolve changes nothing.
+- **The risk, shown rather than steered:**
+  - each line of the list says what it includes;
+  - `status` marks whole drives;
+  - the machine reports its shares to the server, in `Hello` and in `Changed` after a reload;
+  - Settings → Machines lists them, with a "whole drive" tag.
+
+  This is for display only: the server can't change shares.
+- **No restart:**
+  - The running program checks `machine.json`'s modified time and size every 2 seconds, in its
+    link loop.
+  - On a change, it reads the file again. Its shares, shell switch and lock settings are
+    replaced as one set, and each request uses the set it started with.
+  - The server, token and model server still need a restart, since they belong to the link.
+  - A change to the lock settings locks the machine. Any other change keeps an unlock.
+  - It then sends `FromMachine::Changed`. An older server skips that message, as it skips any
+    message it can't read (`machines.rs:479-488`).
+  - **A file that doesn't parse** (a hand edit; the program's own writes replace the file whole)
+    makes it refuse every request with the parse error until the file is fixed. The link stays
+    open. Serving the old shares instead would quietly keep a folder the owner meant to remove.
+- **Isolation and whole drives:**
+  - The walkthrough grants the machine's account exactly what you share, drive or folder.
+  - A whole drive gives the account, and its shell, everything that drive's own permissions
+    allow it. That's your call, and the walkthrough says so plainly.
+  - The config and program folders keep `/inheritance:r`, so a grant on their drive doesn't
+    reach them, and the lock still holds.
+
 ## Interfaces
 
 ### The machine protocol (`crates/director-machine/src/protocol.rs`)
@@ -392,9 +486,22 @@ pub enum LockState {
 }
 
 pub enum FromMachine {
-    /// `lock` defaults to `Off`, which is what an older machine's hello means.
-    Hello { models: Option<Offered>, #[serde(default)] lock: LockState },
+    /// `lock` defaults to `Off` and `shares` to none: what an older machine's hello means.
+    Hello {
+        models: Option<Offered>,
+        #[serde(default)] lock: LockState,
+        #[serde(default)] shares: Vec<SharedFolder>,
+    },
+    /// After `machine.json` was read again and its shares or lock changed. Older servers skip it.
+    Changed { lock: LockState, shares: Vec<SharedFolder> },
     // ...
+}
+
+/// A folder a machine serves, as `share` resolved it, for the web to show.
+pub struct SharedFolder {
+    pub path: String,
+    /// It is a filesystem root: a whole drive.
+    pub whole_drive: bool,
 }
 
 /// What a machine's owner set on it, which no server can change.
@@ -414,17 +521,28 @@ impl Lock {
 impl Shared {
     /// Today's `new` keeps its meaning (shell on, no lock): the server's own disk uses it.
     pub fn with_limits(data_dir: PathBuf, roots: Roots, limits: Limits) -> Self;
+    /// Replaces the roots and limits as one set, behind one `RwLock`. Requests already running
+    /// keep the set they started with. An unchanged lock keeps its unlock; a changed one starts
+    /// locked.
+    pub fn reload(&self, roots: Roots, limits: Limits);
+    /// Refuses every request with `why` (a config that doesn't parse) until the next `reload`.
+    pub fn refuse_all(&self, why: String);
 }
 ```
 
 ### `director-machine` commands
 
 ```
+director-machine join <server> <code> [--name <name>] [--share <folder>]... [--no-lock]
+director-machine share [<folder>...]        # no folder: the list of home and drives
+director-machine unshare <folder>...
 director-machine shell on|off
 director-machine lock on [--hours <1-72>]   # pins the account's passkeys
 director-machine lock off
-director-machine join <server> <code> [--name <name>] [--no-lock]
 ```
+
+Every setting except the server, the token and the model server applies to a running program
+within 2 seconds. Those three still need a restart.
 
 `machine.json` gains `shell: bool` (default `true`) and
 `lock: { hours, passkeys: [{ name, created_at, passkey }] }`. Both are skipped when they're the
@@ -459,7 +577,8 @@ pub enum SignInAnswer {
 /// A machine's lock as the web shows it. `until` is the server's estimate, UTC RFC 3339.
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum MachineLock { Off, Locked, Unlocked { until: String } }
-// `Machine` gains `lock: MachineLock`.
+// `Machine` gains `lock: MachineLock` and `shares: Vec<SharedFolder>`: what the machine last
+// reported while online. Empty while it's offline, or for a program too old to report them.
 ```
 
 **Migration 33** only adds; nothing existing changes:
@@ -574,6 +693,21 @@ These are Rust unit tests in the module each change touches, and route tests in 
 - **Mutation testing.** The lock's gate in `serve` and the sign-in gate are where a mistake opens
   the door. Each is mutated by hand-written mutants, as in earlier phases (a scratch script kept
   outside the repo), and every mutant must be caught.
+- **Choosing shares** (`main.rs`, `protocol.rs`):
+  - `join --share` given twice shares exactly those two folders;
+  - with neither a terminal nor `--share`, it shares the home folder;
+  - the list's answer is parsed by a pure function: numbers, typed folders, a mix, Enter alone
+    (the home folder), an out-of-range number, an unresolvable folder;
+  - on Windows, the list has `C:\` and no network drive;
+  - `share` and `unshare` with several folders are all or none;
+  - `Hello` carries the shares, with the `whole_drive` flag.
+- **Reloading the config:**
+  - after `unshare`, the next request in that folder is refused within one check, with no
+    restart;
+  - a change to the lock settings locks the machine, and a share change keeps an unlock;
+  - a request that started before a reload finishes with the old set;
+  - a file that doesn't parse refuses every request and keeps the link;
+  - `Changed` reaches the server, and an old `FromMachine` reader skips it.
 - **Web:** `scripts/check-folder-picker.mjs` covers any pure helper that New folder adds. The
   type checks cover the bindings.
 
@@ -591,8 +725,12 @@ It's free and runs locally:
 2. `lock on` at the machine pins the passkey. In the folder menu, **Unlock**, then New folder
    `e2e-repo` under a share. The chat runs `git init` there through the shell. Both work.
 3. **Lock now**. Sending is refused with Unlock offered. Unlock, and it runs.
-4. `shell off` and a restart: the shell is refused and `read_file` works.
+4. `shell off`, with no restart: within 2 seconds the shell is refused, and `read_file` still
+   works.
 5. A second account can't unlock, lock, or make folders on the first's machine (404).
+6. Join with `--share` given for two folders, one of them a whole drive. Settings → Machines lists
+   both and tags the drive. `unshare` one of them while the program runs, and within 2 seconds
+   the folder menu refuses it, with no restart.
 
 **Isolation** is checked by hand, by me in a disposable Windows Sandbox and a `debian:trixie`
 container, following `docs/machine-isolation.md` step by step and recording each check's output.
@@ -602,38 +740,53 @@ host.
 ## Steps
 
 Each step leaves everything green and is its own commit. `cargo test` always runs under a time
-limit, as earlier phases did with their `run-tests.ps1`, which is kept outside the repo. Pieces
-1, 2a and 3 don't depend on each other or on piece 4, so
-they can go in parallel sessions. 2b and 2c follow piece 4.
+limit, as earlier phases did with their `run-tests.ps1`, which is kept outside the repo.
+
+What can run in parallel:
+
+- Pieces 1, 3 and 5 depend on nothing else, so they can go in parallel sessions.
+- 2a follows 5, because it uses the reload.
+- 2b and 2c follow 4 and 5.
 
 1. **Baseline.** Record `pnpm check` and the workspace test counts.
 2. **New folder, machine side.** `Op::MakeFolder`, `Answer::Made`, `folders::make_folder`,
    `is_creatable` made `pub(crate)`, and tests.
 3. **New folder, server and web.** The two routes, the menu row, the bindings, tests, a check at
    phone width, and the README.
-4. **(2a) The shell switch.** Config, `status`, the refusal, tests, the README.
-5. **(3) The isolation walkthrough.** `docs/machine-isolation.md` and the README's machine
-   section: share project folders, and what holds at each level. Checked in Windows Sandbox and
-   the container. This is docs only.
-6. **(4) Passkeys at sign-in, part 1.**
+4. **(5) Choosing shares, machine side.**
+   - `join --share` and the list at join.
+   - `share` and `unshare` with several folders, and `share` alone showing the list.
+   - `Shared::reload` and `refuse_all`, with the 2-second check in the link loop.
+   - The shares in `Hello`, and `Changed`.
+   - Tests.
+5. **(5) Choosing shares, server and web.** The relay keeps each link's shares;
+   `Machine.shares`; the Machines page lists them; the README's machine section; tests.
+6. **(2a) The shell switch.** Config, `status`, the refusal (applied by the reload), tests, the
+   README.
+7. **(3) The isolation walkthrough.**
+   - `docs/machine-isolation.md`, and the README's machine section: what holds at each level,
+     drive or folder.
+   - Checked in Windows Sandbox and the container, including what a whole-drive grant reaches.
+   - This is docs only.
+8. **(4) Passkeys at sign-in, part 1.**
    - Add `webauthn-rs`, after checking its API.
    - Migration 33, `passkeys.rs`, and adding and removing passkeys in Settings → Account.
-7. **(4) Passkeys at sign-in, part 2.**
+9. **(4) Passkeys at sign-in, part 2.**
    - The sign-in step, the passkey route in `is_public` and `is_limited`.
    - Reset links remove passkeys; `directord passkeys-off`.
    - Join codes need a passkey on a public server.
    - Tests and the README.
-8. **(2b) The lock, machine side.**
-   - `lock.rs`, `Limits`, `lock on|off` (which pins over `GET /api/machine/passkeys`), and
-     `join --no-lock`.
-   - The gate, the unlock ops, the lock in `Hello`.
-   - Tests and mutants.
-9. **(2c) The lock, server and web.**
-   - The relay keeps each link's lock; `Machine.lock`; the unlock and lock routes.
-   - A turn on a locked machine is refused, and `NeedsUnlock` ends a turn.
-   - The UI: the Machines page, the chat's composer, the folder menu.
-   - Tests and the README.
-10. **End-to-end check,** then a read of the whole diff.
+10. **(2b) The lock, machine side.**
+    - `lock.rs`, `Limits`, `lock on|off` (which pins over `GET /api/machine/passkeys`), and
+      `join --no-lock`.
+    - The gate, the unlock ops, the lock in `Hello` and `Changed`.
+    - Tests and mutants.
+11. **(2c) The lock, server and web.**
+    - The relay keeps each link's lock; `Machine.lock`; the unlock and lock routes.
+    - A turn on a locked machine is refused, and `NeedsUnlock` ends a turn.
+    - The UI: the Machines page, the chat's composer, the folder menu.
+    - Tests and the README.
+12. **End-to-end check,** then a read of the whole diff.
 
 Deploying to director.subash.us is not a step. It needs your approval. When it happens, the
 server goes first: old machines refuse the new ops with "update director-machine", and an old
@@ -658,8 +811,15 @@ server goes first: old machines refuse the new ops with "update director-machine
   jobs need a longer `--hours`.
 - **Downgrading `director-machine` drops the lock** without a word on the machine. The web shows
   "Lock off".
-- **Isolation's friction:** a second toolchain, folder grants that take minutes on big trees, a
-  git ownership question per repo the account creates, and sharing folders instead of drives.
+- **Isolation's friction:** a second toolchain, folder grants that take minutes on big trees, and
+  a git ownership question for each repo the account creates.
+- **Whole-drive shares are allowed, and they're wide.** On a drive that holds your profile,
+  isolation protects only what that drive's permissions keep from the account. The list at
+  join, `status` and Settings → Machines all say "whole drive", so the choice is never hidden.
+- **The reload.** Without isolation, a shell can edit `machine.json`, and its edit now applies
+  within 2 seconds instead of at the next restart. That doesn't widen what the shell can do: it
+  already runs as the user. A file that doesn't parse stops the machine until it's fixed,
+  instead of quietly serving the old shares.
 - **Rollback:**
   - Each step reverts on its own.
   - Migration 33 only adds, but this project's builds refuse a database newer than they know. So
@@ -673,8 +833,12 @@ server goes first: old machines refuse the new ops with "update director-machine
   - Settings → Machines shows each machine's lock, with Unlock and Lock now;
   - a chat on a locked machine shows Unlock instead of sending;
   - the folder menu has New folder;
+  - Settings → Machines lists each machine's shares, tagging whole drives;
+  - `join` asks what to share (home folder and drives) unless it's given `--share`;
+  - `share` and `unshare` take several folders, and with no folder `share` shows the list;
+  - share, shell and lock changes apply without a restart, and `unshare` applies at once;
   - `director-machine` gains `shell`, `lock` and `join --no-lock`, and `status` shows both
-    settings;
+    settings and marks whole drives;
   - on a public server, join codes need a passkey;
   - new routes, migration 33, and `webauthn-rs` in `Cargo.lock`.
 
@@ -689,6 +853,10 @@ server goes first: old machines refuse the new ops with "update director-machine
 - **Waiting on a lock like an approval** and carrying on after the unlock (question 7).
 - **Hiding the shell tool** for chats on a machine with the shell off.
 - **Adding a passkey without the computer,** signed by a passkey the machine already pinned.
+- **Changing shares from the web,** each change signed by your passkey and checked on the
+  machine, as an unlock is (question 13).
+- **Model-server changes without a restart.** They belong to the link's `Hello`, so they would
+  need the link reopened, or a message of their own.
 - **Passwordless sign-in** with a passkey alone.
 
 ## Sources
