@@ -9,6 +9,28 @@ pushed).
 ## Progress
 
 - 2026-11-16: approved; worktree and branch made from `direct-providers` at `168afd4`.
+- Phase 0, each with a check that failed first:
+  - F1 `7b48881`: Stop also reaches a turn still starting (it starts stopped), and a running
+    `delegate` refuses once its hirer is paused.
+  - Flaky log test `634efd9`: capture uses one global subscriber.
+  - F3 `ab0bb5d`: an empty summary is stored as an empty reply, so it counts.
+  - P1 `22c3ca7`: a new id under a reused index starts a new call.
+  - S2 `e7f8bb2`: both event streams end with `renew` after 15 minutes; the chat page doesn't
+    flash an error for it.
+  - D3 `cf52e0f`, and the `cd /` warning `53fe507`: checked in a debian:trixie container with
+    stand-ins (scratchpad `d3/check.sh`).
+  - D2 `577608b`: **changed from the pick.** systemd's manual says StateDirectory= also chowns
+    the directory recursively to the unit's group on each run, which `StateDirectoryMode=0700`
+    alone wouldn't stop, so the backup unit uses `ReadWritePaths=` instead.
+  - W6 `b7adc96`: the right panel is keyed by chat (the budget draft and a shown next request
+    no longer carry over). W1 `d242d73`: the invite page does the passkey step. Both checked in
+    headless Chrome over CDP with a virtual authenticator on a QA daemon at localhost:7797
+    (scratchpad `qa-sa-*.mjs`): failing on the old build, passing on the new.
+  - Found on the way, `5f7917c`: director-machine's tests didn't compile on Linux (a `#[path]`
+    through a missing `src/tests`).
+  - S3 `07b053f`: output is read for 2 s at most after the kill. Its test is Linux-only; in
+    rust:1.98-trixie it took 30 s before and passes after.
+  - Left: P2 needs one paid call (approval); the lows wait for the polish run.
 
 ## Goal
 
