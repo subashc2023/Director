@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use axum::body::Bytes;
 use director_machine::folders::SharedFolder;
+use director_machine::lock::LockState;
 use director_machine::protocol::{
     Answer, FromMachine, ModelCall, Offered, Op, Reply, Request, Sent, ToMachine,
 };
@@ -124,6 +125,10 @@ struct Line {
     /// What it last said it shares (`Hello`, `Changed`), at most `MAX_SHARES`. For display
     /// only: the machine checks every path itself.
     shares: Vec<SharedFolder>,
+    /// Its lock as it last reported it (`Hello`, `Changed`, an answer to an unlock or a lock, a
+    /// `NeedsUnlock`), and when that was. For display, and to refuse a turn up front: the machine
+    /// enforces it.
+    lock: (LockState, Instant),
     /// Not taken yet, oldest first.
     queued: VecDeque<(Request, Waiter)>,
     /// Taken, waiting for their answer or the rest of their response.
@@ -177,6 +182,7 @@ impl Relay {
             link,
             offered,
             shares: Vec::new(),
+            lock: (LockState::Off, Instant::now()),
             queued: VecDeque::new(),
             handed: HashMap::new(),
             aborts: Vec::new(),
@@ -309,8 +315,9 @@ impl Relay {
     /// `BODY_PIECES` unread.
     pub async fn receive(&self, machine: i64, sent: Sent) -> bool {
         let (body, piece) = match sent {
-            Sent::Message(FromMachine::Changed { shares, .. }) => {
+            Sent::Message(FromMachine::Changed { shares, lock }) => {
                 self.set_shares(machine, shares);
+                self.set_lock(machine, lock);
                 return true;
             }
             Sent::Message(FromMachine::Reply(reply)) => return self.answer(machine, reply),
@@ -344,13 +351,18 @@ impl Relay {
     /// wouldn't make.
     fn answer(&self, machine: i64, reply: Reply) -> bool {
         let mut state = self.lock();
-        let Some(waiter) = state
-            .lines
-            .get_mut(&machine)
-            .and_then(|line| line.handed.remove(&reply.id))
-        else {
+        let Some(line) = state.lines.get_mut(&machine) else {
             return false;
         };
+        let Some(waiter) = line.handed.remove(&reply.id) else {
+            return false;
+        };
+        // What an answer says of the machine's lock, it says as of now.
+        match &reply.answer {
+            Answer::Lock(lock) => line.lock = (*lock, Instant::now()),
+            Answer::NeedsUnlock => line.lock = (LockState::Locked, Instant::now()),
+            _ => {}
+        }
         // An error means the caller is gone (its turn was dropped): nobody wants the answer.
         match waiter {
             Waiter::Answer(answered) => {
@@ -459,6 +471,31 @@ impl Relay {
             .get(&machine)
             .map(|line| line.shares.clone())
             .unwrap_or_default()
+    }
+
+    /// How `machine`'s lock stands now, by its last report: an unlock's window shrinks by the
+    /// time since, and once it's past, it's locked. `Off` while its link is closed.
+    pub fn lock_state(&self, machine: i64) -> LockState {
+        let state = self.lock();
+        let Some(line) = state.lines.get(&machine) else {
+            return LockState::Off;
+        };
+        match line.lock {
+            (LockState::Unlocked { for_secs }, reported) => {
+                match for_secs.checked_sub(reported.elapsed().as_secs()) {
+                    Some(left) if left > 0 => LockState::Unlocked { for_secs: left },
+                    _ => LockState::Locked,
+                }
+            }
+            (lock, _) => lock,
+        }
+    }
+
+    /// Keeps `lock` as how `machine`'s lock stands now, while its link is open.
+    pub fn set_lock(&self, machine: i64, lock: LockState) {
+        if let Some(line) = self.lock().lines.get_mut(&machine) {
+            line.lock = (lock, Instant::now());
+        }
     }
 
     /// Keeps `shares` as what `machine` shares now, the first `MAX_SHARES` of them, while its
@@ -615,6 +652,54 @@ mod tests {
 
     fn ran(text: &str) -> Answer {
         Answer::Ran(Outcome::ok(text.to_owned()))
+    }
+
+    /// A machine's lock, by its last report: an unlock counts down, then reads as locked; a
+    /// `NeedsUnlock` answer says it's locked; offline, it's off.
+    #[tokio::test(start_paused = true)]
+    async fn a_line_keeps_its_machines_lock_and_counts_an_unlock_down() {
+        use director_machine::lock::LockState;
+
+        let relay = Relay::default();
+        assert_eq!(relay.lock_state(LAPTOP), LockState::Off);
+        let link = relay.open(LAPTOP, None);
+        let changed = FromMachine::Changed {
+            shares: vec![],
+            lock: LockState::Unlocked { for_secs: 100 },
+        };
+        assert!(relay.receive(LAPTOP, Sent::Message(changed)).await);
+        tokio::time::advance(Duration::from_secs(40)).await;
+        assert_eq!(
+            relay.lock_state(LAPTOP),
+            LockState::Unlocked { for_secs: 60 }
+        );
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert_eq!(relay.lock_state(LAPTOP), LockState::Locked);
+
+        // An answer that says it's locked, or how it stands, is kept.
+        relay.set_lock(LAPTOP, LockState::Unlocked { for_secs: 50 });
+        let asked = relay.call(LAPTOP, list(), TOOL);
+        tokio::pin!(asked);
+        let taken = tokio::select! {
+            taken = link.next() => taken.unwrap(),
+            _ = &mut asked => panic!("answered before it was taken"),
+        };
+        let ToMachine::Request(request) = &taken[0] else {
+            panic!("a request");
+        };
+        let needs_unlock = Reply {
+            id: request.id,
+            answer: Answer::NeedsUnlock,
+        };
+        assert!(
+            relay
+                .receive(LAPTOP, Sent::Message(FromMachine::Reply(needs_unlock)))
+                .await
+        );
+        assert!(matches!(asked.await, Ok(Answer::NeedsUnlock)));
+        assert_eq!(relay.lock_state(LAPTOP), LockState::Locked);
+        drop(link);
+        assert_eq!(relay.lock_state(LAPTOP), LockState::Off);
     }
 
     #[tokio::test]

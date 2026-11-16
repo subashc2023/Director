@@ -417,6 +417,11 @@ at the computer, so a stolen login or a compromised server can't open it.
 
 - **While locked,** it still lists and checks folders, stops shells and answers model calls. It
   runs no tool, reads no instructions and makes no folder.
+- **Unlock** is in Settings → Machines (beside Lock now), in a chat's message box in place of
+  Send, and in the folder menu. Your authenticator signs the machine's challenge (Windows Hello,
+  Face ID, your phone), and the machine checks it.
+- **A chat on a locked machine** can't start a turn. A turn whose machine locks mid-way records
+  the call it was on, and the reply's later ones, as not run, and stops with a notice.
 - **`director-machine lock on [--hours <1-72>]`** pins the account's passkeys as they are now
   (after you add one, say) and locks the machine. It prints the passkeys' names, for you to check
   they're yours. `lock off` removes the lock, `status` shows it, and `join --no-lock` joins

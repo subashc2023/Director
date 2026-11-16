@@ -1006,3 +1006,16 @@ Approved 2026-11-15 with passkeys (question 1) and the other picks as written.
       nothing, as a config that doesn't parse does.
     - A first lock test was flaky: changing the signature's last base64url character sometimes
       made an encoding the strict decoder refused. It now flips a bit in the decoded signature.
+11. **The lock, server and web, done.** The relay keeps each line's lock (from `Hello`,
+    `Changed`, lock answers and `NeedsUnlock`); `Machine.lock`; `POST /api/machines/{id}/unlock`,
+    `/unlock/finish` and `/lock`; New folder on a locked machine is a 423; a turn is refused
+    (423) on a machine the server sees as locked, and `NeedsUnlock` mid-turn ends it
+    (`CallStep::Locked`) with the reply's later calls not run and a notice. The web: Settings →
+    Machines shows the lock with Unlock or Lock now; the composer shows Unlock in place of Send;
+    the folder menu offers Unlock.
+    - **Changed from the plan's interface:** `Machine.lock` is the machine's own `LockState`,
+      with an unlock's seconds counted down on the server's monotonic clock since its report,
+      rather than a `MachineLock` with an `until` timestamp. It needs no date formatting on the
+      server and compares no clocks; the web shows "11 h 59 m left".
+    - The relay counts an unlock down on tokio's clock, so its test runs on a paused clock.
+    - The browser check of Unlock is part of the end-to-end run (step 12).

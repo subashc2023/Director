@@ -38,6 +38,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
 use director_machine::Outcome;
+use director_machine::lock::LockState;
 use director_machine::protocol::{Answer, Op};
 use futures_util::{FutureExt, StreamExt, stream};
 use serde::{Deserialize, Serialize};
@@ -692,6 +693,9 @@ pub enum SessionError {
     Machine(String),
     /// The server is shutting down, so no turn starts (`Chat::shutdown`).
     ShuttingDown,
+    /// The session's machine is locked, as it last reported: no turn starts until its owner
+    /// unlocks it.
+    Locked,
     Db(rusqlite::Error),
 }
 
@@ -749,6 +753,11 @@ impl SessionError {
             SessionError::ShuttingDown => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "the server is shutting down; send it again once it's back".to_owned(),
+            ),
+            SessionError::Locked => (
+                StatusCode::LOCKED,
+                "this chat's machine is locked; unlock it with your passkey, then send again"
+                    .to_owned(),
             ),
             SessionError::Db(err) => return Err(err),
         })
@@ -986,6 +995,9 @@ impl Chat {
             Ok(Answer::Context(Ok(loaded))) => loaded,
             Ok(Answer::Context(Err(why)) | Answer::Refused(why)) => {
                 return (context, unread(&format!("{name}: {why}")));
+            }
+            Ok(Answer::NeedsUnlock) => {
+                return (context, unread(&format!("{name} is locked")));
             }
             Ok(_) => return (context, unread(&format!("{name} answered something else"))),
             Err(err) => return (context, unread(&machines::unavailable(name, &err))),
@@ -1463,6 +1475,13 @@ impl Chat {
             }
         }
         self.check_ready(id, &session.provider).await?;
+        // The machine enforces its lock on every call; this only saves starting a turn that
+        // can't use it.
+        if let Some(machine) = session.machine_id
+            && self.env.machines.lock_state(machine) == LockState::Locked
+        {
+            return Err(SessionError::Locked);
+        }
 
         let reservation = self.reserve(id)?;
         let (context, unread) = self.session_context(id).await?;
@@ -3685,8 +3704,9 @@ fn cut_reply(live: &Live, model: &str, cost: Option<UsdNanos>) -> Completion {
 /// Answers the newest reply's tool calls that have no result yet, in order, each by the rules in
 /// `run_tool`. `approved` is the call the user has allowed. Returns false when the turn must
 /// end: a call needs the user's approval (the session now waits on it, `awaiting_call_id`, and
-/// the calls after it stay unanswered), or the sentinel has denied `DENIALS_IN_A_ROW` calls in a
-/// row, counted in `denials` across the turn's replies (the calls after it are not run).
+/// the calls after it stay unanswered), the sentinel has denied `DENIALS_IN_A_ROW` calls in a
+/// row, counted in `denials` across the turn's replies, or the machine is locked (in both, the
+/// calls after it are not run, and a notice says why).
 async fn answer_pending(
     chat: &Arc<Chat>,
     session: i64,
@@ -3704,9 +3724,12 @@ async fn answer_pending(
             ))
         })
         .await?;
+    let mut locked = false;
     for (index, call) in &pending {
         if let Some(reason) = stop_asked(stop) {
             skip(db, session, call, reason.not_run()).await?;
+        } else if locked {
+            skip(db, session, call, machines::NOT_RUN_LOCKED).await?;
         } else if *denials >= DENIALS_IN_A_ROW {
             let why = format!("not run: the sentinel denied {DENIALS_IN_A_ROW} calls in a row");
             skip(db, session, call, &why).await?;
@@ -3718,6 +3741,7 @@ async fn answer_pending(
             match run_tool(chat, session, &settings, call, is_approved, stop).await? {
                 CallStep::Answered => *denials = 0,
                 CallStep::Denied => *denials += 1,
+                CallStep::Locked => locked = true,
                 CallStep::Waiting => {
                     let call_id = call.id.clone();
                     db.call(move |conn| sessions::set_awaiting(conn, session, &call_id))
@@ -3726,6 +3750,17 @@ async fn answer_pending(
                 }
             }
         }
+    }
+    if locked {
+        let name = settings
+            .machine
+            .as_ref()
+            .map_or("This computer", |machine| &machine.name);
+        let why = format!(
+            "Stopped: {name} is locked. Unlock it with your passkey, then say how to go on."
+        );
+        notice(db, session, why).await?;
+        return Ok(false);
     }
     if *denials >= DENIALS_IN_A_ROW {
         let why = format!(
@@ -3746,6 +3781,8 @@ enum CallStep {
     /// The call waits for the user: its policy is ask, its path is protected, or the sentinel
     /// left it to them.
     Waiting,
+    /// The machine is locked: the call didn't run, and the turn ends.
+    Locked,
 }
 
 /// Handles one tool call, in this order: a tool that doesn't exist, whose toolset the session
@@ -3930,7 +3967,14 @@ async fn run_tool(
         break match answer {
             Ok(Answer::Ran(outcome)) => (outcome, Some(ran_for)),
             Ok(Answer::Refused(why)) => (Outcome::error(why), None),
-            Ok(Answer::NeedsUnlock) => (Outcome::error(machines::NOT_RUN_LOCKED), None),
+            Ok(Answer::NeedsUnlock) => {
+                if writes {
+                    db.call(move |conn| sessions::set_running(conn, session, None))
+                        .await?;
+                }
+                skip(db, session, call, machines::NOT_RUN_LOCKED).await?;
+                return Ok(CallStep::Locked);
+            }
             Ok(Answer::NeedsApproval) => {
                 if writes {
                     db.call(move |conn| sessions::set_running(conn, session, None))
@@ -9790,6 +9834,146 @@ mod tests {
             (spend.total.nanos(), spend.model_calls, spend.unpriced_calls),
             (852_500, 11, 1)
         );
+    }
+
+    /// A turn whose call meets a locked machine records that call and the reply's later ones as
+    /// not run, and stops with a notice. The next message is refused up front (423) until an
+    /// unlock, after which the turn runs.
+    #[tokio::test]
+    async fn a_locked_machine_ends_the_turn_and_the_next_waits_for_an_unlock() {
+        use director_machine::lock::Lock;
+        use director_machine::lock::soft::SoftPasskey;
+        use webauthn_rs::prelude::{Url, Uuid, WebauthnBuilder};
+
+        let h = harness(vec![
+            calls_reply(&[
+                ("w1", "write_file", r#"{"path":"a.txt","content":"x"}"#),
+                ("w2", "write_file", r#"{"path":"b.txt","content":"x"}"#),
+            ]),
+            calls_reply(&[("w3", "write_file", r#"{"path":"c.txt","content":"x"}"#)]),
+            text_reply("done"),
+        ])
+        .await;
+        let remote = h.files.path().join("remote");
+        for dir in ["ws", "data"] {
+            std::fs::create_dir_all(remote.join(dir)).unwrap();
+        }
+        let user = h.user;
+        let laptop =
+            h.db.call(move |conn| {
+                conn.query_row(
+                    "INSERT INTO machines (user_id, name, os, token_hash)
+                     VALUES (?1, 'Laptop', 'linux', 'h') RETURNING id",
+                    [user.0],
+                    |r| r.get::<_, i64>(0),
+                )
+            })
+            .await
+            .unwrap();
+        // The laptop's lock, opened by one passkey.
+        let server = "http://localhost:7777";
+        let url = Url::parse(server).unwrap();
+        let webauthn = WebauthnBuilder::new("localhost", &url)
+            .unwrap()
+            .build()
+            .unwrap();
+        let (options, state) = webauthn
+            .start_passkey_registration(Uuid::new_v4(), "ann@example.com", "Ann", None)
+            .unwrap();
+        let mut soft = SoftPasskey::new(server);
+        let answer = soft.register(&serde_json::to_value(&options).unwrap());
+        let passkey = webauthn
+            .finish_passkey_registration(&serde_json::from_value(answer).unwrap(), &state)
+            .unwrap();
+        let limits = director_machine::protocol::Limits {
+            shell: true,
+            lock: Some(Arc::new(Lock::new(server, vec![passkey], 12).unwrap())),
+        };
+        let shared = director_machine::protocol::Shared::with_limits(
+            dunce::canonicalize(remote.join("data")).unwrap(),
+            director_machine::folders::Roots::Under(vec![dunce::canonicalize(&remote).unwrap()]),
+            limits,
+        );
+        let machines = Arc::clone(&h.chat.env.machines);
+        let serving = tokio::spawn({
+            let machines = Arc::clone(&machines);
+            async move { machines.serve_in_process(laptop, shared, None).await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !machines.is_online(laptop) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the laptop comes online");
+        let ws = dunce::canonicalize(remote.join("ws")).unwrap();
+        let ws = ws.to_str().unwrap().to_owned();
+        let uri = format!("/sessions/{SESSION}");
+        let fields = json!({ "machine_id": laptop, "folders": [ws] });
+        let (status, body) = call(&app(&h), Method::PATCH, &uri, Some(fields)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        // Locked: neither write runs, and the turn stops saying so.
+        let entries = h.say("write two files").await;
+        let got = results(&entries);
+        assert_eq!(got.len(), 2, "{got:?}");
+        for (_, output, is_error) in &got {
+            assert!(
+                *is_error && output.as_str() == machines::NOT_RUN_LOCKED,
+                "{got:?}"
+            );
+        }
+        assert!(
+            entries.iter().any(|entry| matches!(
+                entry,
+                ChatEntry::Notice { text, .. } if text.starts_with("Stopped: Laptop is locked")
+            )),
+            "{entries:?}"
+        );
+        assert!(!remote.join("ws/a.txt").exists() && !remote.join("ws/b.txt").exists());
+
+        // The next message is refused before a turn starts.
+        let messages = format!("/sessions/{SESSION}/messages");
+        let (status, body) = call(
+            &app(&h),
+            Method::POST,
+            &messages,
+            Some(json!({ "text": "again" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::LOCKED, "{body}");
+
+        // Unlocked with the passkey, the turn runs.
+        let Ok(Answer::Challenge(Ok(challenge))) = machines
+            .ask(Some(laptop), Op::UnlockStart, machines::FOLDER_TIMEOUT)
+            .await
+        else {
+            panic!("a challenge");
+        };
+        let signed = soft.sign(&serde_json::to_value(&challenge.options).unwrap());
+        let finish = Op::UnlockFinish {
+            challenge: challenge.id,
+            credential: Box::new(serde_json::from_value(signed).unwrap()),
+        };
+        let answer = machines
+            .ask(Some(laptop), finish, machines::FOLDER_TIMEOUT)
+            .await;
+        assert!(
+            matches!(
+                answer,
+                Ok(Answer::Lock(
+                    director_machine::lock::LockState::Unlocked { .. }
+                ))
+            ),
+            "{answer:?}"
+        );
+        let got = results(&h.say("now write one").await);
+        assert!(
+            got.iter().any(|(id, _, is_error)| id == "w3" && !is_error),
+            "{got:?}"
+        );
+        assert!(remote.join("ws/c.txt").exists());
+        serving.abort();
     }
 
     #[tokio::test]

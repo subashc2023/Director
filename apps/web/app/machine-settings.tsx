@@ -3,6 +3,7 @@ import { api, json } from "./api";
 import type { JoinCode } from "./bindings/JoinCode";
 import type { Machine } from "./bindings/Machine";
 import type { MachineUpdate } from "./bindings/MachineUpdate";
+import { LockButton, timeLeft } from "./machine-lock";
 import { errorText } from "./load";
 import { useShell } from "./shell-state";
 import { formatDateTime } from "./usage";
@@ -12,8 +13,8 @@ const REFRESH_MS = 5000;
 
 /**
  * Settings → Machines: the computers running `director-machine` whose folders chats can work in,
- * whether each is online and offers models, what each shares (whole drives tagged), and how to
- * add one. Shares are changed on the machine itself. Removing one stops its token at once, its
+ * whether each is online and offers models, what each shares (whole drives tagged), its lock with
+ * Unlock or Lock now, and how to add one. Shares and the lock itself are set on the machine. Removing one stops its token at once, its
  * chats lose their folders, and those whose model ran on it need another.
  */
 export function MachineSettings() {
@@ -140,6 +141,14 @@ function MachineRow({ machine, onChange }: { machine: Machine; onChange: () => v
           )
         ) : (
           <span className="muted">Offline · last seen {formatDateTime(machine.last_seen_at)}</span>
+        )}
+        {machine.online && machine.lock.state !== "off" && (
+          <div className="row">
+            <span>
+              {machine.lock.state === "locked" ? "Locked" : `Unlocked · ${timeLeft(machine.lock.for_secs)}`}
+            </span>
+            <LockButton machine={machine} onChange={onChange} />
+          </div>
         )}
         {machine.shares.length > 0 && (
           <ul className="share-list small" aria-label={`Shared on ${machine.name}`}>

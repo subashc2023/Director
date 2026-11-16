@@ -16,6 +16,7 @@ import {
   withSeparator,
 } from "./folder-picker";
 import { errorText } from "./load";
+import { LockButton } from "./machine-lock";
 import { useShell, type ChatView } from "./shell-state";
 
 /** One folder's subfolders, as the menu holds them. */
@@ -367,6 +368,12 @@ export function FolderMenu({ view }: { view: ChatView }) {
               <p className="menu-note muted small">
                 {machine.name} is offline: start <code>director-machine run</code> there.
               </p>
+            )}
+            {machine !== null && machine.online && machine.lock.state === "locked" && (
+              <>
+                <p className="menu-note muted small">{machine.name} is locked: chats can't use its folders.</p>
+                <LockButton machine={machine} className="menu-row" onChange={reloadMachines} />
+              </>
             )}
             {nowhere ? (
               <>
