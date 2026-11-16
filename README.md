@@ -332,7 +332,10 @@ Then, on that computer:
 3. Change what it shares with `director-machine share <folder>` and `unshare <folder>`; `status` lists them.
 4. Run `director-machine run` to serve. Stop it with Ctrl+C; it finishes answering what it started.
 
-A chat picks its machine at the top of the folder menu. The server must be `https://`, or plain
+A chat picks its machine at the top of the folder menu. While the menu lists a folder, **New
+folder** makes one in it, if that folder is shared, and adds it to the chat: from a phone, a chat
+can start in a repo that doesn't exist yet. The machine makes one level only, and refuses a name
+that already exists. The server must be `https://`, or plain
 `http://` to the same computer. Removing the machine (Settings → Machines) stops its token at
 once, its chats lose their folders, and those whose model ran on it need another; the program
 then exits saying so.

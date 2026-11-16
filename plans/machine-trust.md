@@ -897,3 +897,13 @@ Approved 2026-11-15 with passkeys (question 1) and the other picks as written.
      `\\?\` form, which never compares equal to a share stored in its plain form, so such a path
      is refused as not shared. That's true of every tool today, not just New folder; it's listed
      under follow-ups, and the longest-name test uses `Roots::All` for that reason.
+3. **New folder, server and web, done.** `POST /api/folders` and `/api/machines/{id}/folders`
+   (`NewFolder`, `MadeFolder`); the folder menu's New folder row under the listing, its name box
+   starting with the name typed after the path.
+   - A 504 says the folder may or may not have been made, as a write tool's does
+     (`unanswered_tool`). An older machine's "update director-machine" is a 400 with that text.
+   - Checked on a QA daemon (port 7787, a fresh data directory in the scratchpad) at 375 px:
+     made `e2e-repo` under a scratch folder; it was on disk, ticked in the listing and named on
+     the folder button; making it again showed "… already exists".
+   - Escape closes the whole menu, not just the name box: Chromium doesn't let the box cancel
+     the popover's close. Closing resets the box, so that's kept.

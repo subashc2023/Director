@@ -130,6 +130,26 @@ struct ListQuery {
     path: Option<String>,
 }
 
+/// `POST /api/folders` and `/api/machines/:id/folders`: the folder menu's New folder.
+#[derive(Deserialize, TS)]
+#[ts(export)]
+#[serde(deny_unknown_fields)]
+pub struct NewFolder {
+    /// The folder to make it in, as a listing names it (`FolderListing::path`); it must be
+    /// shared there.
+    pub parent: String,
+    /// One plain part: no separator, at most 255 bytes, a name the OS creates as given.
+    pub name: String,
+}
+
+/// The answer to `NewFolder`.
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct MadeFolder {
+    /// The new folder as the OS resolves it, ready to add to a chat's folders.
+    pub path: String,
+}
+
 impl Machines {
     /// With `this_computer`, the daemon's data directory, resolved (`dunce::canonicalize`), this
     /// computer serves any other folder; without, it serves nothing.
@@ -562,12 +582,15 @@ pub fn unanswered_tool(machine: &str, err: &RelayError, writes: bool) -> String 
 
 pub fn routes() -> Router<Arc<Machines>> {
     Router::new()
-        .route("/folders", get(list_local_folder))
+        .route("/folders", get(list_local_folder).post(make_local_folder))
         .route("/machines", get(list))
         .route("/machines/join-codes", post(new_join_code))
         .route("/machines/join", post(join))
         .route("/machines/{id}", patch(rename).delete(remove))
-        .route("/machines/{id}/folders", get(list_machine_folder))
+        .route(
+            "/machines/{id}/folders",
+            get(list_machine_folder).post(make_machine_folder),
+        )
         .route("/machine/link", get(link))
 }
 
@@ -624,6 +647,66 @@ async fn list_folder(
             };
             let name = machine.map_or("this computer", |machine| &machine.name);
             Err(ApiError::new(status, unavailable(name, &err)))
+        }
+    }
+}
+
+/// `POST /api/folders`: New folder on this computer (`Op::MakeFolder`): 201 with the folder.
+/// 403 as for `GET /api/folders`; 400 with the reason when the folder can't be made
+/// (`folders::make_folder`).
+async fn make_local_folder(
+    State(machines): State<Arc<Machines>>,
+    Extension(user): Extension<UserId>,
+    Json(input): Json<NewFolder>,
+) -> Result<(StatusCode, Json<MadeFolder>), ApiError> {
+    if let Some(why) = machines.this_computer_refusal(user).await? {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, why));
+    }
+    make_folder(&machines, None, input).await
+}
+
+/// `POST /api/machines/:id/folders`: the same on one of the caller's machines. 404 when it isn't
+/// theirs; 503 while it is offline or busy; 504 when it doesn't answer in 10 s, when the folder
+/// may or may not have been made.
+async fn make_machine_folder(
+    State(machines): State<Arc<Machines>>,
+    Extension(user): Extension<UserId>,
+    UrlPath(id): UrlPath<i64>,
+    Json(input): Json<NewFolder>,
+) -> Result<(StatusCode, Json<MadeFolder>), ApiError> {
+    let machine = machines.find(user, id).await?.ok_or_else(no_such_machine)?;
+    make_folder(&machines, Some(&machine), input).await
+}
+
+async fn make_folder(
+    machines: &Machines,
+    machine: Option<&OnMachine>,
+    input: NewFolder,
+) -> Result<(StatusCode, Json<MadeFolder>), ApiError> {
+    let op = Op::MakeFolder {
+        parent: input.parent,
+        name: input.name,
+    };
+    let answer = machines
+        .ask(machine.map(|machine| machine.id), op, FOLDER_TIMEOUT)
+        .await;
+    match answer {
+        Ok(Answer::Made(made)) => made
+            .map(|path| (StatusCode::CREATED, Json(MadeFolder { path })))
+            .map_err(ApiError::bad_request),
+        // An older director-machine can't read the op, and says to update it.
+        Ok(Answer::Refused(why)) => Err(ApiError::bad_request(why)),
+        Ok(_) => Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "the machine's answer isn't a new folder",
+        )),
+        Err(err) => {
+            let status = match err {
+                RelayError::Offline | RelayError::Busy => StatusCode::SERVICE_UNAVAILABLE,
+                RelayError::NoAnswer => StatusCode::GATEWAY_TIMEOUT,
+            };
+            let name = machine.map_or("this computer", |machine| &machine.name);
+            Err(ApiError::new(status, unanswered_tool(name, &err, true)))
         }
     }
 }
@@ -917,6 +1000,97 @@ mod tests {
         let (status, body) = get(given("nope")).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(body["error"].as_str().unwrap().contains("does not exist"));
+    }
+
+    /// New folder: on this computer for the operator alone, on a machine for its owner alone,
+    /// and only where that machine shares; what it refuses is a 400 with its reason.
+    #[tokio::test]
+    async fn new_folder_is_made_on_this_computer_or_the_callers_machine() {
+        let root = tempfile::tempdir().unwrap();
+        for dir in ["dev", "data", "laptop-data"] {
+            fs::create_dir_all(root.path().join(dir)).unwrap();
+        }
+        let resolved = |rel: &str| dunce::canonicalize(root.path().join(rel)).unwrap();
+        let given = |rel: &str| root.path().join(rel).to_str().unwrap().to_owned();
+        let db = Db::open_in_memory().unwrap();
+        let (operator, other, laptop, offline) = db
+            .call(|conn| {
+                let ann = insert_user(conn, "ann@example.com");
+                let bob = insert_user(conn, "bob@example.com");
+                let add = |name: &str| {
+                    conn.query_row(
+                        "INSERT INTO machines (user_id, name, os, token_hash)
+                         VALUES (?1, ?2, 'linux', ?2) RETURNING id",
+                        params![ann.0, name],
+                        |row| row.get::<_, i64>(0),
+                    )
+                };
+                let (laptop, offline) = (add("Laptop")?, add("Desk")?);
+                Ok((ann, bob, laptop, offline))
+            })
+            .await
+            .unwrap();
+        let machines = Arc::new(Machines::new(db, Some(resolved("data").into())));
+        // The laptop shares `dev` alone.
+        let shared = Shared::new(resolved("laptop-data"), Roots::Under(vec![resolved("dev")]));
+        let serving = tokio::spawn({
+            let machines = Arc::clone(&machines);
+            async move { machines.serve_in_process(laptop, shared, None).await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !machines.is_online(laptop) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the laptop links");
+        let post_as = |user: UserId, uri: String, parent: String, name: &str| {
+            let machines = Arc::clone(&machines);
+            let body = serde_json::json!({ "parent": parent, "name": name }).to_string();
+            async move {
+                let req = Request::post(uri)
+                    .header(header::HOST, "127.0.0.1:7777")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body))
+                    .unwrap();
+                let app = routes().layer(Extension(user)).with_state(machines);
+                let res = app.oneshot(req).await.unwrap();
+                let status = res.status();
+                let bytes = res.into_body().collect().await.unwrap().to_bytes();
+                (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+            }
+        };
+        let on_laptop = format!("/machines/{laptop}/folders");
+
+        // This computer is the operator's alone.
+        let (status, body) = post_as(other, "/folders".into(), given("dev"), "a").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(!root.path().join("dev/a").exists());
+        let (status, body) = post_as(operator, "/folders".into(), given("dev"), "a").await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["path"], resolved("dev/a").to_str().unwrap());
+        let (status, body) = post_as(operator, "/folders".into(), given("dev"), "a").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body["error"].as_str().unwrap().contains("already exists"));
+
+        // On the laptop, for its owner, inside what it shares; elsewhere, refused with why.
+        let (status, body) = post_as(operator, on_laptop.clone(), given("dev"), "b").await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["path"], resolved("dev/b").to_str().unwrap());
+        let (status, body) = post_as(operator, on_laptop.clone(), given(""), "c").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body["error"].as_str().unwrap().contains("isn't shared"));
+        assert!(!root.path().join("c").exists());
+
+        // Someone else's machine is a 404, and an offline one a 503; neither makes anything.
+        let (status, _) = post_as(other, on_laptop, given("dev"), "d").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let uri = format!("/machines/{offline}/folders");
+        let (status, body) = post_as(operator, uri, given("dev"), "d").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert!(body["error"].as_str().unwrap().contains("Desk is offline"));
+        assert!(!root.path().join("dev/d").exists());
+        serving.abort();
     }
 
     /// A server with a public URL: the operator's folder menu is refused, and so is anything else
