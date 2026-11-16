@@ -242,6 +242,22 @@ key comes from").
    - enables the units.
 
    It writes no keys: add them to `/etc/director/env`, or save them in Settings later.
+
+   **When another proxy already owns ports 80 and 443** in a container (another stack's Caddy,
+   say), give install.sh the address that proxy can reach, such as the host's end of a Docker
+   network the proxy is on:
+
+   ```bash
+   sudo bash director-…/deploy/install.sh director.example.com --behind-proxy 172.19.0.1:7777
+   ```
+
+   - **Caddy is left alone.** The daemon still listens on loopback only.
+     `director-bridge.socket` listens at the given address and passes each connection on to the
+     daemon unchanged.
+   - **The firewall is yours.** If the server has one, let the proxy's container through to that
+     address. With ufw: `ufw allow in on <the network's bridge> to 172.19.0.1 port 7777 proto tcp`.
+   - **So is the proxy's config.** install.sh writes the site block to
+     `/etc/director/director.caddy`. Add it to that proxy, then validate and reload it.
 4. **Run `sudo bash director-…/deploy/upgrade.sh director-…-linux-x86_64.tar.gz`.** It installs
    the release in `/opt/director/releases/`, points `/opt/director/current` at it and starts the
    daemon.

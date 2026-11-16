@@ -1,0 +1,35 @@
+# Passes each connection to director-bridge.socket's address on to the daemon on loopback, byte for
+# byte: the proxy's Host and X-Forwarded-For headers reach the daemon as sent, and WebSockets and
+# event streams pass through. The socket starts it at the first connection.
+[Unit]
+Description=Passes connections from a proxy in a container on to the Director daemon
+
+[Service]
+# The default of 256 connections would cap open event streams and machine links far below the
+# daemon's own limit. Each connection takes about six descriptors here: two sockets, two pipes.
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd --connections-max=8192 127.0.0.1:7777
+LimitNOFILE=65536
+DynamicUser=yes
+
+# Hardening, as directord.service's: it touches no file, only the two sockets.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+UMask=0077

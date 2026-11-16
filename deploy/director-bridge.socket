@@ -1,0 +1,16 @@
+# The daemon's address for a proxy that runs in a container, such as a Caddy that another stack on
+# the server owns ports 80 and 443 with. The daemon listens on loopback only, which a container
+# can't reach, so this listens where the container can and director-bridge.service passes each
+# connection on. install.sh --behind-proxy <address> installs the two with that address here; a
+# server with Caddy of its own has neither.
+[Unit]
+Description=Director daemon's address for a proxy in a container
+
+[Socket]
+ListenStream=172.17.0.1:7777
+# The address is usually a Docker bridge's, which exists only once Docker is up. This binds it
+# either way, so the order things start in at boot doesn't matter.
+FreeBind=yes
+
+[Install]
+WantedBy=sockets.target
