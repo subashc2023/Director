@@ -289,6 +289,22 @@ Follows phase D (`plans/foreman.md`), which is built, pushed and deployed to TOW
        `conf.d/director.caddy`, owned by `deploy` like the others. Then `caddy validate` in the
        front's container, and `caddy reload` only if validation passes, as that folder's README
        says. We check `https://director.subash.us/api/health` and sign in there.
+
+       **Done 2026-11-15, with your go-ahead.**
+       - Baseline first: the other sites answered `subash.us` 200, `app` 307, `api` `/healthz` 200,
+         `docs` 200 and `pandecta` 307, and the front's current config validated.
+       - `director.caddy` went in as `deploy`'s, mode 0644, beside `demo.caddy` and
+         `pandecta.caddy`.
+       - `caddy validate` passed ("Valid configuration"), then `caddy reload` (exit 0) at
+         02:10:05Z.
+       - Caddy got the certificate over HTTP-01 within the minute: `CN=director.subash.us`, from
+         Let's Encrypt, valid until 2027-02-14. No error lines since the reload.
+       - From TOWER:
+         - `https://director.subash.us/api/health` answers `{"version":"0.1.0"}`;
+         - `/` answers 200 with the daemon's own Content-Security-Policy;
+         - the other sites give the same codes as before.
+       - The daemon logs the requests through the bridge, with 0 warnings or errors and 0
+         restarts.
     6. **TOWER joins as a machine:** a join code from the new server's Settings → Machines, then
        `director-machine join` on TOWER.
     7. **Backups:**
