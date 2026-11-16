@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import {
   levelChoices,
   levelLabel,
+  machineLabel,
+  modelMachines,
   modelSource,
   moreRows,
   pickConfig,
@@ -65,6 +67,30 @@ const tests = {
     assert.equal(modelSource("machine", null), null);
     assert.equal(sourceMachine("machine:3"), 3);
     assert.equal(sourceMachine("ollama"), null);
+  },
+
+  "the account's machines come first, then the team's shared ones, each once"() {
+    const own = (id, name) => ({ id, name, os: "linux", online: true, offers_models: true, shares: [], model_teams: [] });
+    const shared = (id, name, owner, mine) => ({ id, name, owner, mine, online: true, offers_models: true });
+    const listed = modelMachines(
+      [own(1, "gufo"), own(2, "attic")],
+      [shared(7, "box", "Bob", false), shared(1, "gufo", "Ana", true), shared(5, "rack", "Cy", false)],
+    );
+    assert.deepEqual(
+      listed.map((m) => [m.id, machineLabel(m)]),
+      [
+        [1, "gufo"],
+        [2, "attic"],
+        [7, "box · Bob"],
+        [5, "rack · Cy"],
+      ],
+    );
+    assert.ok(!Object.hasOwn(listed[0], "shares"), "a machine's folders stay out of the model menu");
+  },
+
+  "the account's own machine, shared with the team, isn't shown as someone else's"() {
+    const listed = modelMachines([], [{ id: 1, name: "gufo", owner: "Ana", mine: true, online: true, offers_models: true }]);
+    assert.deepEqual(listed, []);
   },
 
   "the level shown is the one picked, else the model's default, else Default"() {

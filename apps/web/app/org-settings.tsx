@@ -8,6 +8,7 @@ import type { Org } from "./bindings/Org";
 import type { OrgName } from "./bindings/OrgName";
 import type { OrgTeam } from "./bindings/OrgTeam";
 import type { Role } from "./bindings/Role";
+import type { TeamMachine } from "./bindings/TeamMachine";
 import type { TeamName } from "./bindings/TeamName";
 import type { User } from "./bindings/User";
 import { errorText } from "./load";
@@ -332,6 +333,7 @@ function TeamRow({ org, team, me, onChange }: { org: Org; team: OrgTeam; me: num
           </button>
         )}
       </div>
+      {(manages || inIt) && <TeamMachines team={team} manages={manages} />}
       <ul className="team-members">
         {team.members.length === 0 && <li className="muted small">No members</li>}
         {team.members.map((id) => (
@@ -387,6 +389,43 @@ function TeamRow({ org, team, me, onChange }: { org: Org; team: OrgTeam; me: num
       )}
       <Problem error={action.error} />
     </div>
+  );
+}
+
+/**
+ * The machines whose models `team`'s chats may run on because their owners share them, each with
+ * whose it is, and Stop sharing for its owner and the team's managers. Nothing while there are none.
+ */
+function TeamMachines({ team, manages }: { team: OrgTeam; manages: boolean }) {
+  const [machines, reload] = useLoad<TeamMachine[]>(`/teams/${team.id}/machines`);
+  const action = useAction(reload);
+  if (machines.status === "error") return <Problem error={`Couldn't load its machines: ${machines.message}`} />;
+  if (machines.status !== "ready" || machines.data.length === 0) return null;
+  return (
+    <>
+      <ul className="team-members" aria-label={`Machines shared with ${team.name}`}>
+        {machines.data.map((machine) => (
+          <li key={machine.id}>
+            Models on {machine.name} · {machine.owner}{" "}
+            {(manages || machine.mine) && (
+              <button
+                type="button"
+                aria-label={`Stop sharing ${machine.name}'s models with ${team.name}`}
+                disabled={action.pending}
+                onClick={() =>
+                  void action.run(() =>
+                    api<void>(`/machines/${machine.id}/model-teams/${team.id}`, { method: "DELETE" }),
+                  )
+                }
+              >
+                Stop sharing
+              </button>
+            )}
+          </li>
+        ))}
+      </ul>
+      <Problem error={action.error} />
+    </>
   );
 }
 

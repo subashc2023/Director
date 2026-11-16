@@ -1,8 +1,10 @@
 // What the model dropdown (model-menu.tsx) lists and what choosing from it sets. Type imports
 // only, so scripts/check-model-picker.mjs can run it.
 import type { Effort } from "./bindings/Effort";
+import type { Machine } from "./bindings/Machine";
 import type { ModelPin } from "./bindings/ModelPin";
 import type { ProviderModel } from "./bindings/ProviderModel";
+import type { TeamMachine } from "./bindings/TeamMachine";
 
 /** The provider whose models run on one of the account's machines (`model_machine_id`). */
 export const MACHINE_PROVIDER = "machine";
@@ -51,6 +53,34 @@ export function modelSource(provider: string, machineId: number | null): string 
 /** The machine a `modelSource` names, if it names one. */
 export function sourceMachine(source: string): number | null {
   return source.startsWith("machine:") ? Number(source.slice("machine:".length)) : null;
+}
+
+/** A machine whose models a chat may run on: one of the account's, or one shared with the chat's team. */
+export interface ModelMachine {
+  id: number;
+  name: string;
+  /** Whose it is, for one shared with the team; null for one of the account's own. */
+  owner: string | null;
+  online: boolean;
+  offers_models: boolean;
+}
+
+/**
+ * The machines a chat in a team may run its model on: the account's own (`GET /machines`), in
+ * their order, then those shared with the team (`GET /teams/:id/machines`) that aren't the
+ * account's (`mine`), in theirs. An own machine shared with the team shows once, as the account's.
+ */
+export function modelMachines(own: readonly Machine[], shared: readonly TeamMachine[]): ModelMachine[] {
+  const mine = own.map(({ id, name, online, offers_models }) => ({ id, name, owner: null, online, offers_models }));
+  const theirs = shared
+    .filter((machine) => !machine.mine)
+    .map(({ id, name, owner, online, offers_models }) => ({ id, name, owner, online, offers_models }));
+  return [...mine, ...theirs];
+}
+
+/** A machine as the model menu heads its models: its name, and for a shared one whose it is. */
+export function machineLabel(machine: ModelMachine): string {
+  return machine.owner === null ? machine.name : `${machine.name} · ${machine.owner}`;
 }
 
 export const EFFORT_LABELS: Record<Effort, string> = {

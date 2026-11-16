@@ -45,7 +45,9 @@ features:
     - The owner and the team's managers stop a share.
     - Members list the team's shared machines (`GET /api/teams/:id/machines`: name, owner,
       online, offers models; never folders, lock, OS or the model server) and one's models for
-      that team (`GET /api/machines/:id/models?team=`).
+      that team (`GET /api/machines/:id/models?team=`). The web app's model menu heads them "On
+      gufo · Ana" (`model-picker.ts`'s `modelMachines`); Settings → Machines shares them, and
+      each team's row in Settings → Organizations stops a share.
     - Removing a machine, or deleting its owner's account, clears the model machine of every
       chat on it, a teammate's too.
   - The first account's org is marked as the operator's. Its team uses the deployment's own keys
