@@ -38,6 +38,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
 use director_machine::Outcome;
+use director_machine::context::LoadedContext;
 use director_machine::lock::LockState;
 use director_machine::protocol::{Answer, Op};
 use futures_util::{FutureExt, StreamExt, stream};
@@ -997,10 +998,9 @@ impl Chat {
     }
 
     /// The chat's context as of now (`chat_context`), with its folders' instruction files and
-    /// skills as the computer holding them reads them (`Op::LoadContext`). When they can't be
-    /// read, the second value says why, and the branch keeps the ones it had
-    /// (`chat_store::refresh_context`). `this_computer`: whether the session's account may use
-    /// this computer's disk (`Settings::this_computer`).
+    /// skills, and for an agent that hires their agent types, as the computer holding them reads
+    /// them (`load_folders`). When they can't be read, the second value says why, and the branch
+    /// keeps the ones it had (`chat_store::refresh_context`).
     async fn read_context(
         &self,
         who: Who,
@@ -1009,37 +1009,17 @@ impl Chat {
         offered: Vec<ToolSpec>,
         this_computer: bool,
     ) -> (ChatContext, Option<String>) {
+        let hires = agents::hires(who.0);
         let mut context = chat_context(who, machine, folders, offered);
         if folders.is_empty() {
             return (context, None);
         }
-        let name = machine.map_or("this computer", |machine| &machine.name);
-        let unread = |why: &str| Some(format!("The folders' instructions weren't read: {why}"));
-        if machine.is_none() && !this_computer {
-            return (context, unread(teams::NOT_THE_OPERATOR));
-        }
-        let op = Op::LoadContext {
-            folders: folders.to_vec(),
-        };
-        let answer = self
-            .env
-            .machines
-            .ask(
-                machine.map(|machine| machine.id),
-                op,
-                machines::FOLDER_TIMEOUT,
-            )
-            .await;
-        let loaded = match answer {
-            Ok(Answer::Context(Ok(loaded))) => loaded,
-            Ok(Answer::Context(Err(why)) | Answer::Refused(why)) => {
-                return (context, unread(&format!("{name}: {why}")));
+        let loaded = match self.load_folders(machine, folders, this_computer).await {
+            Ok(loaded) => loaded,
+            Err(why) => {
+                let why = format!("The folders' instructions weren't read: {why}");
+                return (context, Some(why));
             }
-            Ok(Answer::NeedsUnlock) => {
-                return (context, unread(&format!("{name} is locked")));
-            }
-            Ok(_) => return (context, unread(&format!("{name} answered something else"))),
-            Err(err) => return (context, unread(&machines::unavailable(name, &err))),
         };
         for file in loaded.instructions {
             context.add_instructions(file.path, file.text, file.cut);
@@ -1054,7 +1034,69 @@ impl Chat {
             })
             .collect();
         context.snapshot.problems = loaded.skipped;
+        if hires {
+            let (kinds, problems) = agent_types::with_folders(&loaded.agent_types);
+            context.snapshot.agent_types = kinds.iter().map(|kind| kind.listed()).collect();
+            context.snapshot.problems.extend(problems);
+        }
         (context, None)
+    }
+
+    /// `folders`' instruction files, skills and agent types, as the computer holding them reads
+    /// them (`Op::LoadContext`), or why they can't be read. `this_computer`: whether the
+    /// session's account may use this computer's disk (`Settings::this_computer`).
+    async fn load_folders(
+        &self,
+        machine: Option<&OnMachine>,
+        folders: &[String],
+        this_computer: bool,
+    ) -> Result<LoadedContext, String> {
+        let name = machine.map_or("this computer", |machine| &machine.name);
+        if machine.is_none() && !this_computer {
+            return Err(teams::NOT_THE_OPERATOR.to_owned());
+        }
+        let op = Op::LoadContext {
+            folders: folders.to_vec(),
+        };
+        let answer = self
+            .env
+            .machines
+            .ask(
+                machine.map(|machine| machine.id),
+                op,
+                machines::FOLDER_TIMEOUT,
+            )
+            .await;
+        match answer {
+            Ok(Answer::Context(Ok(loaded))) => Ok(loaded),
+            Ok(Answer::Context(Err(why)) | Answer::Refused(why)) => Err(format!("{name}: {why}")),
+            Ok(Answer::NeedsUnlock) => Err(format!("{name} is locked")),
+            Ok(_) => Err(format!("{name} answered something else")),
+            Err(err) => Err(machines::unavailable(name, &err)),
+        }
+    }
+
+    /// The types an agent with `settings` can hire, read from its folders now (the newest
+    /// version of each), and why its folders' couldn't be read, if they couldn't: then only the
+    /// built-in ones.
+    pub(super) async fn hirable(
+        &self,
+        settings: &sessions::Settings,
+    ) -> (Vec<agent_types::AgentType>, Option<String>) {
+        if settings.folders.is_empty() {
+            return (agent_types::built_ins(), None);
+        }
+        let loaded = self
+            .load_folders(
+                settings.machine.as_ref(),
+                &settings.folders,
+                settings.this_computer,
+            )
+            .await;
+        match loaded {
+            Ok(loaded) => (agent_types::with_folders(&loaded.agent_types).0, None),
+            Err(why) => (agent_types::built_ins(), Some(why)),
+        }
     }
 
     /// `read_context` for session `id` as its settings are now.
@@ -12480,6 +12522,52 @@ mod tests {
                 "{}\n\nYou were hired by agent #1 as a committer for one job: the brief.",
                 kind.prompt
             )),
+            "{prompt}"
+        );
+    }
+
+    /// A type in the hirer's folders beats the built-in one of its name and is listed in the
+    /// hirer's prompt, and the hire reads it again, so the agent gets its newest text.
+    #[tokio::test]
+    async fn a_folders_type_beats_a_built_in_one_and_is_read_again_at_the_hire() {
+        let words = |body: &str| format!("---\nname: committer\ndescription: Ours.\n---\n{body}\n");
+        let brief = json!({ "brief": "Commit it.", "type": "committer", "budget_usd": 0.01 });
+        // The file changes after the foreman's system entry, while its call is answered.
+        let file: Arc<std::sync::Mutex<Option<std::path::PathBuf>>> = Arc::default();
+        let (changed, newer) = (Arc::clone(&file), words("New words."));
+        let hire =
+            calls_reply(&[("d", "agents_delegate", &brief.to_string())]).on_request(move || {
+                let path = changed.lock().unwrap().clone().expect("the type's file");
+                std::fs::write(path, newer).unwrap();
+            });
+        let mut script = vec![vendor_model_prices(), hire];
+        script.extend((0..4).map(|_| text_reply("Done.")));
+        let mut h = harness(script).await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let ws = std::path::PathBuf::from(give_folder(&h).await);
+        let path = ws.join(".claude").join("agents").join("committer.md");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, words("Old words.")).unwrap();
+        *file.lock().unwrap() = Some(path);
+        h.say("Commit.").await;
+        h.chat.wait_idle().await;
+
+        let foreman = h.request_messages(1)[0]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            foreman.contains("<agent_type name=\"committer\" role=\"worker\">Ours.</agent_type>"),
+            "{foreman}"
+        );
+        let [committer] = hired_by(&h, SESSION).await[..] else {
+            panic!("one agent hired")
+        };
+        let prompt = h.db.call(move |conn| chat_store::frozen(conn, committer));
+        let prompt = prompt.await.unwrap().unwrap().system;
+        assert!(
+            prompt.contains("New words.\n\nYou were hired by agent #1 as a committer"),
             "{prompt}"
         );
     }

@@ -66,15 +66,19 @@ impl Chat {
         let Some((hirer, _)) = hirer else {
             return Ok(Err("only an agent hires".into()));
         };
-        // Its type, read now: one the hirer's prompt lists, or with none named the plain role's.
-        let kinds = agent_types::built_ins();
+        // Its type, read now from where it came from, so the newest version: one the hirer's
+        // prompt lists, or with none named the plain role's.
+        let (kinds, unread) = self.hirable(settings).await;
         let named = new.agent_type.as_deref().unwrap_or(match new.role {
             Some(Role::Manager) => "manager",
             _ => "worker",
         });
         let Some(kind) = kinds.into_iter().find(|kind| kind.name == named) else {
+            let why = unread.map_or_else(String::new, |why| {
+                format!(" (your folders' types couldn't be read: {why})")
+            });
             return Ok(Err(format!(
-                "no agent type named {named:?}; your system prompt lists them"
+                "no agent type named {named:?}; your system prompt lists them{why}"
             )));
         };
         let role = match new.role {

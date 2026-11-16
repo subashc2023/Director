@@ -7,7 +7,7 @@
 //! who hired it and the report, follow whatever it says (`context::system_text`). The built-in
 //! types are files in the binary, read by the same rules.
 
-use director_machine::context::{MAX_DESCRIPTION_CHARS, frontmatter};
+use director_machine::context::{LoadedFile, MAX_DESCRIPTION_CHARS, frontmatter};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -216,6 +216,36 @@ fn tool_name(given: &str) -> Option<String> {
     tools::toolset_of(now).map(|_| now.to_owned())
 }
 
+/// The types a chat can hire: its folders' (`files`, as `Op::LoadContext` sends them) first, the
+/// first of a name winning, then the built-in ones whose names they don't take; and what of the
+/// files couldn't be used, each "<path>: <why>", for the user.
+pub fn with_folders(files: &[LoadedFile]) -> (Vec<AgentType>, Vec<String>) {
+    let mut kinds: Vec<AgentType> = Vec::new();
+    let mut problems = Vec::new();
+    for file in files {
+        match parse(&file.text, &file.path) {
+            Ok((kind, notes)) => {
+                problems.extend(notes);
+                if kinds.iter().any(|listed| listed.name == kind.name) {
+                    problems.push(format!(
+                        "{}: a type named {} is already listed",
+                        file.path, kind.name
+                    ));
+                } else {
+                    kinds.push(kind);
+                }
+            }
+            Err(why) => problems.push(format!("{}: {why}", file.path)),
+        }
+    }
+    for kind in built_ins() {
+        if !kinds.iter().any(|listed| listed.name == kind.name) {
+            kinds.push(kind);
+        }
+    }
+    (kinds, problems)
+}
+
 /// The built-in types.
 pub fn built_ins() -> Vec<AgentType> {
     BUILT_INS
@@ -411,6 +441,49 @@ mod tests {
             let err = parse(file, "f").unwrap_err();
             assert!(err.contains(says), "{file:?}: {err}");
         }
+    }
+
+    #[test]
+    fn a_folders_type_beats_a_built_in_one_and_a_bad_file_says_why() {
+        let file = |path: &str, text: &str| LoadedFile {
+            path: path.to_owned(),
+            text: text.to_owned(),
+            cut: false,
+        };
+        let (kinds, problems) = with_folders(&[
+            file(
+                "/w/.agents/agents/c.md",
+                "---\nname: committer\ndescription: Ours.\n---\nMine.",
+            ),
+            file(
+                "/w/.claude/agents/c.md",
+                "---\nname: committer\ndescription: Again.\n---\nX.",
+            ),
+            file("/w/.claude/agents/bad.md", "---\nname: bad\n---\nX."),
+        ]);
+        let listed: Vec<(&str, &str)> = kinds
+            .iter()
+            .map(|kind| (kind.name.as_str(), kind.source.as_str()))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("committer", "/w/.agents/agents/c.md"),
+                ("worker", BUILT_IN),
+                ("manager", BUILT_IN),
+                ("reviewer", BUILT_IN),
+                ("pr-writer", BUILT_IN),
+                ("ci-fixer", BUILT_IN),
+            ]
+        );
+        assert_eq!(kinds[0].prompt, "Mine.");
+        assert_eq!(
+            problems,
+            [
+                "/w/.claude/agents/c.md: a type named committer is already listed",
+                "/w/.claude/agents/bad.md: the frontmatter has no description",
+            ]
+        );
     }
 
     #[test]

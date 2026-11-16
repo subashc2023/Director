@@ -91,12 +91,16 @@ impl ChatContext {
         self.texts.push(text);
     }
 
-    /// Takes `earlier`'s instruction files and skills in place of this one's, which couldn't be
-    /// read; `why` joins the problems, so a failed read never looks like files removed.
+    /// Takes `earlier`'s instruction files, skills and agent types in place of this one's, which
+    /// couldn't be read; `why` joins the problems, so a failed read never looks like files
+    /// removed. An entry from before types lists none: then this one's built-in ones stay.
     pub fn keep_files_of(&mut self, earlier: ChatContext, why: String) {
         self.snapshot.instructions = earlier.snapshot.instructions;
         self.texts = earlier.texts;
         self.snapshot.skills = earlier.snapshot.skills;
+        if !earlier.snapshot.agent_types.is_empty() {
+            self.snapshot.agent_types = earlier.snapshot.agent_types;
+        }
         self.snapshot.problems.push(why);
     }
 }

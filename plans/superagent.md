@@ -80,7 +80,12 @@ pushed).
     entry show it).
   - 3c folder types: `Op::LoadContext` also sends `.agents/agents/*.md` and
     `.claude/agents/*.md` (raw, capped; `serde(default)` for older machines); the daemon parses
-    them, and a folder's type beats a built-in.
+    them, and a folder's type beats a built-in. **Built:** at most 50 files of 128 KB, read like
+    instruction files (shared roots, no data dir, no protected names). The hire reads them again
+    through the same `Op::LoadContext` (`Chat::hirable`); when the folders can't be read, only
+    built-ins, and a missing type's error says why. Checked: the machine's test (order, skips,
+    an older machine's answer), `with_folders`' test, and a harness hire whose file changes
+    after the foreman's system entry (gets the new text; fails with built-ins only).
   - 3d prompts: the manager hands building to workers; the foreman names types.
   - 3e learning: `agents_overview` shows type × model over 30 days.
   - 3f end to end: a harness test where the foreman hires a `committer` in a temp git repo and

@@ -214,10 +214,13 @@ features:
     - **Agent types** (`agent_types.rs`, migration 38). A type is a markdown file with
       frontmatter, a superset of Claude Code's `.claude/agents/*.md`: `name`, `description`,
       `role`, `model` (a tier, `provider/model` or `inherit`; Claude Code's haiku, sonnet and opus
-      read as the tiers) and `tools` (Director's names, older ones or Claude Code's). The built-in
-      ones (`agent_types/*.md`: worker, manager, reviewer, committer, pr-writer, ci-fixer) are
-      listed in a hirer's system prompt, and `agents_delegate`'s `type` names one; with none, a
-      hire is a plain worker or manager. The hire stores the type as it is then
+      read as the tiers) and `tools` (Director's names, older ones or Claude Code's). A hirer's
+      folders' `.agents/agents/*.md` and `.claude/agents/*.md` (sent whole by `Op::LoadContext`,
+      at most 50 of 128 KB; parsed by the daemon), then the built-in ones whose names those don't
+      take (`agent_types/*.md`: worker, manager, reviewer, committer, pr-writer, ci-fixer), are
+      listed in its system prompt, and `agents_delegate`'s `type` names one; with none, a hire is
+      a plain worker or manager. A file that isn't a type shows in the context's problems. The
+      hire reads the types again, so it gets a file's newest text, and stores the type as it is then
       (`chat_sessions.agent_type`), and the agent's prompt says the type's text in place of the
       plain role's, then Director's own lines: who hired it and the report. A type's tools only
       take away from the hirer's: a toolset with none of them is hidden, and the rest of a shown
