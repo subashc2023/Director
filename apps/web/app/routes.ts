@@ -10,7 +10,6 @@ export default [
     index("routes/home.tsx"),
     route("chat", "routes/chat.tsx"),
     route("chat/:id", "routes/chat-session.tsx"),
-    route("usage", "routes/usage.tsx"),
     // OpenRouter's own account and catalog, reached from Settings → Providers.
     route("providers/openrouter", "routes/openrouter.tsx"),
     route("providers/openrouter/models", "routes/openrouter-models.tsx"),

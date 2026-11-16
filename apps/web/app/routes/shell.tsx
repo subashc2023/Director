@@ -118,7 +118,7 @@ function Grid({
       {rightOpen && <SidebarEdge side="right" />}
 
       <div className="corner bl">
-        <UserCorner user={user} onSettings={() => setSettings("account")} />
+        <UserCorner user={user} onSettings={setSettings} />
       </div>
       <footer className="bottombar">
         {/* A docked composer portals its config line in here. */}

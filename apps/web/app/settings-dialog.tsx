@@ -1,4 +1,14 @@
-import { Building2, KeyRound, ListChecks, Monitor, Palette as PaletteIcon, UserRound, Users, X } from "lucide-react";
+import {
+  Building2,
+  ChartColumn,
+  KeyRound,
+  ListChecks,
+  Monitor,
+  Palette as PaletteIcon,
+  UserRound,
+  Users,
+  X,
+} from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link, useNavigate, useRevalidator } from "react-router";
 import { AccountsSettings } from "./accounts-settings";
@@ -14,7 +24,6 @@ import type { Login } from "./bindings/Login";
 import type { PasskeyInfo } from "./bindings/PasskeyInfo";
 import type { ProviderInfo } from "./bindings/ProviderInfo";
 import type { RemovePasskey } from "./bindings/RemovePasskey";
-import type { TeamSpend } from "./bindings/TeamSpend";
 import type { UpdateProfile } from "./bindings/UpdateProfile";
 import type { User } from "./bindings/User";
 import { errorText } from "./load";
@@ -24,7 +33,8 @@ import { OrgSettings } from "./org-settings";
 import { createPasskey } from "./passkey";
 import { CHAT_WIDTH, setPrefs, shownMode, usePrefs, type Theme, type ToolStyle, type UserStyle } from "./prefs";
 import { ACCENTS, PALETTES, type Palette, type ThemeMode } from "./themes";
-import { formatDateTime, SpendCells } from "./usage";
+import { formatDateTime } from "./usage";
+import { UsageSettings } from "./usage-settings";
 import { useLoad, useShell } from "./shell-state";
 
 export type SettingsTab =
@@ -32,6 +42,7 @@ export type SettingsTab =
   | "organizations"
   | "providers"
   | "models"
+  | "usage"
   | "machines"
   | "appearance"
   | "accounts";
@@ -41,6 +52,7 @@ const TABS: { id: SettingsTab; label: string; icon: typeof UserRound }[] = [
   { id: "organizations", label: "Organizations", icon: Building2 },
   { id: "providers", label: "Providers", icon: KeyRound },
   { id: "models", label: "Models", icon: ListChecks },
+  { id: "usage", label: "Usage", icon: ChartColumn },
   { id: "machines", label: "Machines", icon: Monitor },
   { id: "appearance", label: "Appearance", icon: PaletteIcon },
   // The server owner's alone (`serverOwner`).
@@ -123,6 +135,7 @@ export function SettingsDialog({
             {tab === "organizations" && <OrgSettings user={user} />}
             {tab === "providers" && <ProviderSettings />}
             {tab === "models" && <ModelSettings />}
+            {tab === "usage" && <UsageSettings />}
             {tab === "machines" && <MachineSettings />}
             {tab === "appearance" && <AppearanceSettings />}
             {tab === "accounts" && serverOwner && <AccountsSettings user={user} />}
@@ -163,9 +176,9 @@ function value(form: HTMLFormElement, name: string): string {
 }
 
 /**
- * The keys of a team the account manages, its personal team first: what they paid for, where
- * each key in use comes from, and a form to save or remove one; OpenRouter's links to its own
- * account and catalog pages. Members of a team never see its keys.
+ * The keys of a team the account manages, its personal team first: where each key in use comes
+ * from, and a form to save or remove one; OpenRouter's links to its own account and catalog
+ * pages. Members of a team never see its keys. What the keys paid for is under Usage.
  */
 function ProviderSettings() {
   const { teams, reloadOrgs, reloadProviders, view, setSettings } = useShell();
@@ -219,7 +232,6 @@ function ProviderSettings() {
           </select>
         </label>
       )}
-      <TeamSpent team={team} />
       {providers.data.map((provider) => (
         <section key={provider.id}>
           <h3>{provider.label}</h3>
@@ -239,61 +251,6 @@ function ProviderSettings() {
         </section>
       ))}
     </>
-  );
-}
-
-/** What `team`'s keys paid for in chats (`GET /api/teams/:id/spend`). */
-function TeamSpent({ team }: { team: number }) {
-  const [spent, reload] = useLoad<TeamSpend>(`/teams/${team}/spend`);
-  return (
-    <section>
-      <h3>Spent in chats</h3>
-      {spent.status === "loading" && <p className="muted">Loading…</p>}
-      {spent.status === "error" && (
-        <div className="row">
-          <p role="alert" className="error">
-            {spent.message}
-          </p>
-          <button type="button" onClick={reload}>
-            Retry
-          </button>
-        </div>
-      )}
-      {spent.status === "ready" && (
-        <>
-          <p className="muted small">
-            The model calls this team's keys paid for, as each call reported or was priced. A chat moved to another
-            team leaves what it spent here.
-          </p>
-          <div className="table-scroll">
-            <table>
-              <thead>
-                <tr>
-                  <th>Spend</th>
-                  <th className="num">Today</th>
-                  <th className="num">This week</th>
-                  <th className="num">This month</th>
-                  <th className="num">All time</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr>
-                  <th scope="row">
-                    {spent.data.model_calls.toLocaleString()} model {spent.data.model_calls === 1 ? "call" : "calls"}
-                  </th>
-                  <SpendCells spend={spent.data.spend} />
-                </tr>
-              </tbody>
-            </table>
-          </div>
-          {spent.data.unpriced_calls > 0 && (
-            <p className="muted small">
-              {spent.data.unpriced_calls.toLocaleString()} of them came without a price and aren't counted.
-            </p>
-          )}
-        </>
-      )}
-    </section>
   );
 }
 

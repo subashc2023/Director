@@ -21,10 +21,10 @@ end to end. They support three features:
   with arrows to switch between them. One chat per account can be its foreman ("Start your
   foreman" in the chat list), which hires managers and workers that report back to it, all within
   the budgets set above them. Stop on an agent stops and pauses everything below it too.
-- **Usage:** the ledger, your chats' model calls over the last 30 days, by the team that paid and
-  where each went (a provider, a machine, the sentinel), and by agent tree or chat. Settings →
-  Providers shows what a team's keys spent, and links to OpenRouter's read-only balance, spend,
-  usage, BYOK keys, prices and providers.
+- **Usage** (Settings → Usage, or Usage in the account menu): what each team you manage spent,
+  then the ledger, your chats' model calls over the last 30 days, by the team that paid and where
+  each went (a provider, a machine, the sentinel), and by agent tree or chat. Settings → Providers
+  links to OpenRouter's read-only balance, spend, usage, BYOK keys, prices and providers.
 
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) has the decisions behind it and where the rest of the
 product goes.

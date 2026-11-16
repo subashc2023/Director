@@ -44,9 +44,8 @@ features:
   records the machine that made it, `chat_entries.model_machine_id`, migration 32), or the
   sentinel's reviews; each row has calls, tokens, cost and unpriced calls. Demand is each agent
   tree, by its foreman, and each plain chat. Both count the same calls, so their totals match.
-  It reads every entry of the account's chats, as there is no index by time. The web app's Usage
-  tab (`/usage`) shows it; Settings → Providers shows a team's spend (`GET /api/teams/:id/spend`)
-  above its keys.
+  It reads every entry of the account's chats, as there is no index by time. The web app's
+  Settings → Usage shows it, below each managed team's spend (`GET /api/teams/:id/spend`).
 - **OpenRouter's own views** (`openrouter.rs`, `/providers/openrouter` pages, linked from
   Settings → Providers; the code still calls it supply). Read-only views of OpenRouter:
   - the credit balance;

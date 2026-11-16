@@ -9,25 +9,15 @@ import {
   Settings,
 } from "lucide-react";
 import { useRef, useState } from "react";
-import { Link, NavLink, useLocation, useNavigate } from "react-router";
+import { Link, NavLink, useNavigate } from "react-router";
 import { api, json } from "./api";
 import type { Session } from "./bindings/Session";
 import type { User } from "./bindings/User";
 import { timeAgo } from "./format";
 import { errorText } from "./load";
 import { isNarrow, setPrefs, usePrefs } from "./prefs";
+import type { SettingsTab } from "./settings-dialog";
 import { useShell } from "./shell-state";
-
-type LeftTab = "chat" | "usage";
-
-const TABS: { id: LeftTab; label: string; to: string; icon: typeof MessagesSquare }[] = [
-  { id: "chat", label: "Chat", to: "/chat", icon: MessagesSquare },
-  { id: "usage", label: "Usage", to: "/usage", icon: ChartColumn },
-];
-
-function tabForPath(pathname: string): LeftTab {
-  return TABS.find((tab) => pathname === tab.to || pathname.startsWith(`${tab.to}/`))?.id ?? "chat";
-}
 
 /**
  * The left sidebar's expand/collapse toggle, in the top row: at the right end of the logo's corner
@@ -53,28 +43,20 @@ export function LeftToggle() {
 
 /**
  * The left sidebar: a strip of square tabs, a column when collapsed and a row under the top bar
- * when expanded. Expanded, the current tab's list fills the rest.
+ * when expanded. Expanded, the chat list fills the rest.
  */
 export function LeftSidebar() {
   const { leftOpen } = usePrefs();
-  const { pathname } = useLocation();
-  const tab = tabForPath(pathname);
   return (
     <>
       <nav className="strip" aria-label="Sections">
-        {TABS.map((item) => {
-          const Icon = item.icon;
-          return (
-            <NavLink key={item.id} to={item.to} className="square" aria-label={item.label} title={item.label}>
-              <Icon size={22} aria-hidden="true" />
-            </NavLink>
-          );
-        })}
+        <NavLink to="/chat" className="square" aria-label="Chat" title="Chat">
+          <MessagesSquare size={22} aria-hidden="true" />
+        </NavLink>
       </nav>
       {leftOpen && (
         <div className="panel">
-          {tab === "chat" && <ChatList />}
-          {tab === "usage" && <UsageLinks />}
+          <ChatList />
         </div>
       )}
     </>
@@ -155,18 +137,6 @@ function StatusDot({ session }: { session: Session }) {
   return null;
 }
 
-function UsageLinks() {
-  return (
-    <ul className="nav-list">
-      <li>
-        <NavLink to="/usage" end>
-          <span className="nav-title">Ledger</span>
-        </NavLink>
-      </li>
-    </ul>
-  );
-}
-
 function initials(name: string): string {
   const letters = name
     .split(/\s+/)
@@ -179,7 +149,7 @@ function initials(name: string): string {
 const MENU_ID = "user-menu";
 
 /** The bottom-left corner: your circle (and name when open), which opens the user menu. */
-export function UserCorner({ user, onSettings }: { user: User; onSettings: () => void }) {
+export function UserCorner({ user, onSettings }: { user: User; onSettings: (tab: SettingsTab) => void }) {
   const { leftOpen } = usePrefs();
   const navigate = useNavigate();
   const menu = useRef<HTMLDivElement>(null);
@@ -223,11 +193,21 @@ export function UserCorner({ user, onSettings }: { user: User; onSettings: () =>
           type="button"
           onClick={() => {
             menu.current?.hidePopover();
-            onSettings();
+            onSettings("account");
           }}
         >
           <Settings size={16} aria-hidden="true" />
           Settings
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            menu.current?.hidePopover();
+            onSettings("usage");
+          }}
+        >
+          <ChartColumn size={16} aria-hidden="true" />
+          Usage
         </button>
         <button type="button" onClick={() => void signOut()}>
           <LogOut size={16} aria-hidden="true" />

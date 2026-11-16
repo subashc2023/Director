@@ -1,0 +1,223 @@
+import { Link } from "react-router";
+import type { DemandRow } from "./bindings/DemandRow";
+import type { Ledger } from "./bindings/Ledger";
+import type { SupplyRow } from "./bindings/SupplyRow";
+import type { SupplySource } from "./bindings/SupplySource";
+import type { TeamSpend } from "./bindings/TeamSpend";
+import { formatUsd } from "./money";
+import { useLoad, useShell } from "./shell-state";
+import type { UsableTeam } from "./teams";
+import { SpendCells } from "./usage";
+
+/**
+ * Settings → Usage. First what each team the account manages paid for in chats, by period
+ * (`GET /api/teams/:id/spend`), its members' chats included. Then the ledger (`GET /api/ledger`):
+ * the account's own chats' model calls over the last 30 days, by the team that paid and where
+ * each call went (supply), and by the agent tree or chat that made it (demand). Both ledger
+ * tables count the same calls, so their totals match.
+ */
+export function UsageSettings() {
+  const { teams, reloadOrgs } = useShell();
+  const [ledger, reload] = useLoad<Ledger>("/ledger");
+  const managed = teams.status === "ready" ? teams.data.filter((team) => team.manages) : [];
+  return (
+    <>
+      <section>
+        <h3>Team spend</h3>
+        {teams.status === "loading" && <p className="muted">Loading…</p>}
+        {teams.status === "error" && <Failed message={teams.message} onRetry={reloadOrgs} />}
+        {teams.status === "ready" && (
+          <div className="table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>Team</th>
+                  <th className="num">Today</th>
+                  <th className="num">This week</th>
+                  <th className="num">This month</th>
+                  <th className="num">All time</th>
+                </tr>
+              </thead>
+              <tbody>
+                {managed.map((team) => (
+                  <TeamSpendRow key={team.id} team={team} />
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+      <section>
+        <h3>Your chats, last 30 days</h3>
+        {ledger.status === "loading" && <p className="muted">Loading…</p>}
+        {ledger.status === "error" && <Failed message={ledger.message} onRetry={reload} />}
+        {ledger.status === "ready" &&
+          (ledger.data.demand.length === 0 ? (
+            <p className="muted">No model calls.</p>
+          ) : (
+            <>
+              <Supply rows={ledger.data.supply} />
+              <Demand rows={ledger.data.demand} />
+            </>
+          ))}
+      </section>
+    </>
+  );
+}
+
+function Failed({ message, onRetry }: { message: string; onRetry: () => void }) {
+  return (
+    <div className="row">
+      <p role="alert" className="error">
+        {message}
+      </p>
+      <button type="button" onClick={onRetry}>
+        Retry
+      </button>
+    </div>
+  );
+}
+
+/** One team's spend, loaded on its own. */
+function TeamSpendRow({ team }: { team: UsableTeam }) {
+  const [spent, reload] = useLoad<TeamSpend>(`/teams/${team.id}/spend`);
+  return (
+    <tr>
+      <th scope="row">
+        {team.label}
+        {spent.status === "ready" && spent.data.unpriced_calls > 0 && (
+          <div className="muted small">{spent.data.unpriced_calls.toLocaleString()} unpriced calls not counted</div>
+        )}
+      </th>
+      {spent.status === "ready" && <SpendCells spend={spent.data.spend} />}
+      {spent.status === "loading" && (
+        <td colSpan={4} className="muted">
+          Loading…
+        </td>
+      )}
+      {spent.status === "error" && (
+        <td colSpan={4}>
+          <Failed message={spent.message} onRetry={reload} />
+        </td>
+      )}
+    </tr>
+  );
+}
+
+function sourceLabel(source: SupplySource): string {
+  switch (source.kind) {
+    case "provider":
+      return source.label;
+    case "machine":
+      return `${source.name} (machine)`;
+    case "removed_machine":
+      return "Removed machine";
+    case "reviews":
+      return "Sentinel reviews";
+  }
+}
+
+function sum<T>(rows: T[], value: (row: T) => number): number {
+  return rows.reduce((total, row) => total + value(row), 0);
+}
+
+function tokens(count: number | null): string {
+  return count === null ? "–" : count.toLocaleString();
+}
+
+/** A cost, with how many calls it leaves out for coming without a price. */
+function CostCell({ cost, unpriced }: { cost: number; unpriced: number }) {
+  return (
+    <td className="num">
+      {formatUsd(cost)}
+      {unpriced > 0 && <small className="muted"> + {unpriced.toLocaleString()} unpriced</small>}
+    </td>
+  );
+}
+
+function Supply({ rows }: { rows: SupplyRow[] }) {
+  return (
+    <>
+      <h4>By source</h4>
+      <div className="table-scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>Team</th>
+              <th>Source</th>
+              <th className="num">Calls</th>
+              <th className="num">Input tokens</th>
+              <th className="num">Output tokens</th>
+              <th className="num">Cost</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((row, index) => (
+              <tr key={index}>
+                <td>{row.team ?? <span className="muted">Deleted team</span>}</td>
+                <td>{sourceLabel(row.source)}</td>
+                <td className="num">{row.calls.toLocaleString()}</td>
+                <td className="num">{tokens(row.prompt_tokens)}</td>
+                <td className="num">{tokens(row.completion_tokens)}</td>
+                <CostCell cost={row.cost} unpriced={row.unpriced_calls} />
+              </tr>
+            ))}
+          </tbody>
+          <tfoot>
+            <tr>
+              <th scope="row" colSpan={2}>
+                Total
+              </th>
+              <td className="num">{sum(rows, (row) => row.calls).toLocaleString()}</td>
+              <td className="num">{tokens(sum(rows, (row) => row.prompt_tokens ?? 0))}</td>
+              <td className="num">{tokens(sum(rows, (row) => row.completion_tokens ?? 0))}</td>
+              <CostCell cost={sum(rows, (row) => row.cost)} unpriced={sum(rows, (row) => row.unpriced_calls)} />
+            </tr>
+          </tfoot>
+        </table>
+      </div>
+    </>
+  );
+}
+
+function Demand({ rows }: { rows: DemandRow[] }) {
+  // A chat opens behind the dialog, so the dialog closes.
+  const { setSettings } = useShell();
+  return (
+    <>
+      <h4>By chat</h4>
+      <div className="table-scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>Chat</th>
+              <th className="num">Calls</th>
+              <th className="num">Cost</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((row) => (
+              <tr key={row.session_id}>
+                <td>
+                  <Link to={`/chat/${row.session_id}`} onClick={() => setSettings(null)}>
+                    {row.title}
+                  </Link>
+                  {row.tree && <small className="muted"> and its agents</small>}
+                </td>
+                <td className="num">{row.calls.toLocaleString()}</td>
+                <CostCell cost={row.cost} unpriced={row.unpriced_calls} />
+              </tr>
+            ))}
+          </tbody>
+          <tfoot>
+            <tr>
+              <th scope="row">Total</th>
+              <td className="num">{sum(rows, (row) => row.calls).toLocaleString()}</td>
+              <CostCell cost={sum(rows, (row) => row.cost)} unpriced={sum(rows, (row) => row.unpriced_calls)} />
+            </tr>
+          </tfoot>
+        </table>
+      </div>
+    </>
+  );
+}
