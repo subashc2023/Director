@@ -475,7 +475,7 @@ async fn read_hello(
         return None;
     };
     match serde_json::from_str(text.as_str()) {
-        Ok(FromMachine::Hello { models }) => Some(models),
+        Ok(FromMachine::Hello { models, .. }) => Some(models),
         _ => {
             tracing::warn!(
                 machine_id = machine,
@@ -1185,7 +1185,11 @@ mod tests {
             let bearer = format!("Bearer {token}").parse().unwrap();
             request.headers_mut().insert(header::AUTHORIZATION, bearer);
             let mut socket = tokio_tungstenite::connect_async(request).await.unwrap().0;
-            let hello = serde_json::to_string(&FromMachine::Hello { models }).unwrap();
+            let hello = serde_json::to_string(&FromMachine::Hello {
+                models,
+                shares: vec![],
+            })
+            .unwrap();
             socket
                 .send(tungstenite::Message::text(hello))
                 .await

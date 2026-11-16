@@ -2399,7 +2399,11 @@ mod tests {
         // answer.
         let (mut link, _) = open(vec![("authorization", bearer.clone())]).await.unwrap();
         // Online once it has said what it offers, as its first message.
-        let hello = serde_json::to_string(&FromMachine::Hello { models: None }).unwrap();
+        let hello = serde_json::to_string(&FromMachine::Hello {
+            models: None,
+            shares: vec![],
+        })
+        .unwrap();
         link.send(tungstenite::Message::text(hello)).await.unwrap();
         for _ in 0..500 {
             if listed(&app, &cookie).await[0]["online"] == true {

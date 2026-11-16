@@ -328,9 +328,20 @@ cargo build --release -p director-machine
 Then, on that computer:
 
 1. Make a join code in Settings → Machines, which shows the whole command to run. A code works once, for 10 minutes.
-2. Run `director-machine join <server> <code>`, optionally with `--name <name>`. It shares the home folder.
-3. Change what it shares with `director-machine share <folder>` and `unshare <folder>`; `status` lists them.
+2. Run `director-machine join <server> <code>`, optionally with `--name <name>`. It lists your
+   home folder and each local drive, each saying what sharing it reaches, and you pick any of
+   them by number, or type folders; Enter alone shares the home folder. `--share <folder>`,
+   given any number of times, skips the list.
+3. Change what it shares with `director-machine share <folder>...` and `unshare <folder>...`,
+   several at once, all or none. `share` alone shows the list again, marking what is shared;
+   `status` lists the shares and marks whole drives.
 4. Run `director-machine run` to serve. Stop it with Ctrl+C; it finishes answering what it started.
+
+A whole drive is allowed: what you share is yours to choose. Chats' file tools and shell then
+reach everything on it that the program's user can, your home folder included when it's on that
+drive. A running `director-machine` applies a share change within 2 seconds, so an unshared
+folder stops being served at once; if `machine.json` doesn't parse, it serves nothing until it's
+fixed. The server, the token and the model server still need a restart.
 
 A chat picks its machine at the top of the folder menu. While the menu lists a folder, **New
 folder** makes one in it, if that folder is shared, and adds it to the chat: from a phone, a chat

@@ -30,6 +30,25 @@ pub struct FolderListing {
     pub truncated: bool,
 }
 
+/// A folder a machine shares, as it tells its server (`Hello`, `Changed`), for the web to show.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SharedFolder {
+    /// As the OS resolved it when it was shared.
+    pub path: String,
+    /// It is a filesystem root: a whole drive, or `/`.
+    pub whole_drive: bool,
+}
+
+impl SharedFolder {
+    pub fn of(root: &Path) -> Self {
+        Self {
+            path: root.to_string_lossy().into_owned(),
+            whole_drive: root.parent().is_none(),
+        }
+    }
+}
+
 /// Which folders a machine serves.
 #[derive(Debug, Clone)]
 pub enum Roots {

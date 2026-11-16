@@ -907,3 +907,18 @@ Approved 2026-11-15 with passkeys (question 1) and the other picks as written.
      the folder button; making it again showed "… already exists".
    - Escape closes the whole menu, not just the name box: Chromium doesn't let the box cancel
      the popover's close. Closing resets the box, so that's kept.
+4. **Choosing shares, machine side, done.** `join --share` (repeatable) and the list at join;
+   `share`/`unshare` with several folders, all or none; `share` alone shows the list; `status`
+   marks whole drives; `Shared::reload` and `refuse_all`; `ConfigWatch` checks `machine.json`
+   every 2 s in the link's read loop; `Hello` carries the shares, and `Changed` follows a change.
+   Nine mutants, all caught.
+   - `join` asks before it trades the code, so a typo doesn't use up the single-use code.
+   - **Refined while building:** a config that doesn't parse refuses everything that touches
+     the disk, but stopping a shell still works, and model calls still go to the model server
+     (it belongs to the link, like the token). The server is told a fixed message; the parse
+     error, which names the file's path, stays in the program's log.
+   - A deleted `machine.json` counts as one that doesn't parse: nothing is served.
+   - The read loop's silence limit now runs from when the server was last heard, so the 2 s
+     check doesn't keep resetting it. That timing isn't covered by a unit test.
+   - `Shared::reload` takes roots only for now; step 6 adds the shell switch to the set.
+   - The flaky log test failed once more in the full run and passed three times alone.

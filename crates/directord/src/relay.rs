@@ -321,7 +321,7 @@ impl Relay {
                 Some(body) => (body, Piece::Bytes(bytes.into())),
                 None => return false,
             },
-            Sent::Message(FromMachine::Hello { .. }) => return false,
+            Sent::Message(FromMachine::Hello { .. } | FromMachine::Changed { .. }) => return false,
         };
         // An error means the reader is gone; dropping its response ended the call (`withdraw`).
         let _ = body.send(piece).await;
