@@ -2,9 +2,9 @@
 
 Status: **approved 2026-11-16 with every pick below** (order 0 → 1 → 2 → 3 → 4 → 5; each phase
 needs its own approval before a deploy). Built on branch `superagent`, in the worktree
-`C:\dev\Director-wt\superagent`, because the main checkout holds another session's uncommitted
-work. Phase 0's three first fixes are committed (`f47927a`, `bdff6e2`, `1a947a7`, local, not
-pushed).
+`C:\dev\Director-wt\superagent`, because the main checkout held another session's uncommitted
+work. **Phases 0-5 built, merged into `direct-providers` (`a0737b2`), pushed and deployed
+2026-11-16**; see the last Progress entry.
 
 ## Progress
 
@@ -164,6 +164,20 @@ pushed).
     new `director/mine` refused with the daemon's message, and a team page `how/qa` saved with
     its buttons. Seen there, from 4e: the page list doesn't show a page just made until the
     open page changes.
+- 2026-11-16, **merged and deployed** on the user's "push and deploy": `superagent` merged into
+  `direct-providers` as `a0737b2` (its tree the same as `78c8359`'s, whose full checks passed),
+  pushed `c55f21b..a0737b2`, and installed on director.subash.us as
+  `director-0.1.0-a0737b2450` by the release's own `upgrade.sh` (D3's), after a snapshot copied
+  to this PC (`data/backup-before-superagent-2026-11-16/director-20261116T194031Z.db`, schema
+  33, hash checked); `upgrade.sh`'s own is `pre-upgrade-20261116T194244Z.db`. The schema went 33
+  → 39: 34 is shared machine models, merged earlier and not deployed until now. D2 on the box:
+  `/var/lib/director` was `0755 director:director-backup`, as the review supposed; the new
+  backup unit was installed by hand before the upgrade (`upgrade.sh` doesn't install units; the
+  old one is `/root/director-backup.service.before-a0737b2`), and after the daemon's restart
+  and a backup run under the new unit it stays `0700 director:director`. No warnings or errors
+  in the log, no restarts, machine 3 (fedora) linked again within a second, the served wiki
+  chunk matches the release's, and the five other sites behind the shared Caddy answer as
+  before (app and pandecta 307).
 
 ## Goal
 
