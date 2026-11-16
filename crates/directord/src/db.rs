@@ -693,6 +693,23 @@ const MIGRATIONS: &[&str] = &[
     UPDATE chat_entries SET model_machine_id = (
         SELECT s.model_machine_id FROM chat_sessions s WHERE s.id = chat_entries.session_id)
     WHERE provider = 'machine';",
+    // 33: passkeys, sign-in's second step (`plans/machine-trust.md`, piece 4). `passkey_user` is
+    // the account's WebAuthn user handle, a random UUID set when its first passkey is added. A
+    // passkey row holds webauthn-rs's `Passkey` as JSON: the public key, its credential id
+    // (also kept as a column, unique across accounts) and its signature counter. Only adds.
+    "ALTER TABLE users ADD COLUMN passkey_user TEXT;
+    CREATE UNIQUE INDEX users_passkey_user ON users (passkey_user)
+        WHERE passkey_user IS NOT NULL;
+    CREATE TABLE passkeys (
+        id INTEGER PRIMARY KEY,
+        user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+        name TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 100),
+        credential_id BLOB NOT NULL UNIQUE,
+        passkey TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        last_used_at TEXT
+    );
+    CREATE INDEX passkeys_user ON passkeys (user_id);",
 ];
 
 /// The schema version this build writes: the number of migrations.

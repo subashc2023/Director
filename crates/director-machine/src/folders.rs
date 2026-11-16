@@ -1,16 +1,22 @@
 //! Folders: the directories on a machine a chat works in. A chat that holds one gets the file
 //! tools, held to its folders (`fs_scope`). This module checks a chat's folders before they are
-//! stored, and lists a folder's subfolders for the web UI's folder menu.
+//! stored, and lists a folder's subfolders and makes new ones for the web UI's folder menu.
 
+use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf, Prefix};
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use crate::fs_scope;
+
 /// Most folders a chat holds. Each tool call checks its path against every one.
 pub const MAX_FOLDERS: usize = 16;
 /// Most subfolder names one listing returns.
 const MAX_LISTED: usize = 1000;
+/// Longest name a new folder takes, in bytes: within what ext4 (255 bytes) and NTFS (255 UTF-16
+/// units) hold.
+const MAX_NAME_BYTES: usize = 255;
 
 #[derive(Debug, Serialize, Deserialize, TS)]
 #[ts(export)]
@@ -22,6 +28,25 @@ pub struct FolderListing {
     pub folders: Vec<String>,
     /// Whether subfolders after the first 1,000 were left out.
     pub truncated: bool,
+}
+
+/// A folder a machine shares, as it tells its server (`Hello`, `Changed`), for the web to show.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SharedFolder {
+    /// As the OS resolved it when it was shared.
+    pub path: String,
+    /// It is a filesystem root: a whole drive, or `/`.
+    pub whole_drive: bool,
+}
+
+impl SharedFolder {
+    pub fn of(root: &Path) -> Self {
+        Self {
+            path: root.to_string_lossy().into_owned(),
+            whole_drive: root.parent().is_none(),
+        }
+    }
 }
 
 /// Which folders a machine serves.
@@ -155,6 +180,72 @@ pub(crate) fn check(raw: &[String], data_dir: &Path, roots: &Roots) -> Result<Ve
         .zip(raw)
         .map(|(path, given)| unicode(path, given))
         .collect()
+}
+
+/// The folder menu's New folder: makes the folder `name` in `parent` and returns it as the OS
+/// resolves it, or why it can't (a message for the client). `parent` is resolved as
+/// `list_folder`'s path is, must be served, and must not be or be inside `data_dir` (a parent
+/// holding it is fine: a new, empty folder can't hold it). `name` is one plain part
+/// (`check_name`). One level only, and an existing folder is refused, so two requests can't both
+/// make it. The made folder is resolved again and must still be served; if a link swapped into
+/// `parent` since the check led elsewhere, the empty folder stays and the answer is that it isn't
+/// shared (the same limit as `fs_scope`'s). Writes the filesystem.
+pub(crate) fn make_folder(
+    parent: &str,
+    name: &str,
+    data_dir: &Path,
+    roots: &Roots,
+) -> Result<String, String> {
+    check_name(name)?;
+    let parent_path = resolve_folder(parent)?;
+    if !roots.allows(&parent_path) {
+        return Err(not_shared(parent));
+    }
+    if parent_path.starts_with(data_dir) {
+        return Err(format!(
+            "{parent} is or is inside the daemon's data directory, where its keys and database live"
+        ));
+    }
+    let path = parent_path.join(name);
+    std::fs::create_dir(&path).map_err(|err| match err.kind() {
+        std::io::ErrorKind::AlreadyExists => format!("{} already exists", path.display()),
+        _ => format!("{} can't be made: {err}", path.display()),
+    })?;
+    let made = dunce::canonicalize(&path).map_err(|err| format!("{}: {err}", path.display()))?;
+    if !is_local(&made) || !roots.allows(&made) || made.starts_with(data_dir) {
+        return Err(not_shared(&made.display().to_string()));
+    }
+    unicode(made, name)
+}
+
+/// Why `name` can't be a new folder's name, if it can't: empty, `.` or `..`; a separator (`/`,
+/// and `\` on Windows) or a control character; over 255 bytes; or a name the OS wouldn't create
+/// as given (`fs_scope::is_creatable`: on Windows a device name, a trailing dot or space, `:`).
+fn check_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("a new folder needs a name".to_owned());
+    }
+    if name == "." || name == ".." {
+        return Err(format!("{name} isn't a folder's name"));
+    }
+    if name
+        .chars()
+        .any(|c| std::path::is_separator(c) || c.is_control())
+    {
+        return Err(format!(
+            "{name:?} has a separator or a control character; a new folder's name is one plain part"
+        ));
+    }
+    if name.len() > MAX_NAME_BYTES {
+        return Err(format!(
+            "a folder's name is at most {MAX_NAME_BYTES} bytes, not {}",
+            name.len()
+        ));
+    }
+    if !fs_scope::is_creatable(OsStr::new(name)) {
+        return Err(format!("{name} isn't a name the OS can create as given"));
+    }
+    Ok(())
 }
 
 /// `path` as a `&str`, or why it can't be one.
@@ -457,6 +548,140 @@ mod tests {
         assert_eq!(list_folder(None, &shared).unwrap().path, tree.resolved("a"));
         let err = list_folder(None, &Roots::Under(vec![])).unwrap_err();
         assert!(err.contains("shares no folders"), "{err}");
+    }
+
+    #[test]
+    fn a_new_folder_is_made_one_level_inside_what_is_shared() {
+        let tree = Tree::new();
+        let shared = Roots::Under(vec![
+            dunce::canonicalize(tree.root.path().join("a")).unwrap(),
+        ]);
+        // Made in its parent as resolved; a `..` that stays inside the share is fine.
+        let roundabout = format!("{}/../inner", tree.given("a/inner"));
+        assert_eq!(
+            make_folder(&roundabout, "repo", &tree.data, &shared),
+            Ok(tree.resolved("a/inner/repo"))
+        );
+        assert!(tree.root.path().join("a/inner/repo").is_dir());
+        // Spaces, Unicode and dots inside a name are kept as given.
+        assert_eq!(
+            make_folder(&tree.given("a"), "my repo ü.v2", &tree.data, &shared),
+            Ok(tree.resolved("a/my repo ü.v2"))
+        );
+        // An existing folder is refused, so a second click makes nothing.
+        let err = make_folder(&tree.given("a/inner"), "repo", &tree.data, &shared).unwrap_err();
+        assert!(err.contains("already exists"), "{err}");
+        // A parent holding the data directory is fine, as the home folder holds the program's.
+        assert_eq!(
+            make_folder(&tree.given(""), "c", &tree.data, &Roots::All),
+            Ok(tree.resolved("c"))
+        );
+        // The longest name. (Under `Roots::All`: in a temp folder on Windows, the whole path
+        // passes 260 characters, which the OS then gives in its `\\?\` form.)
+        let longest = "x".repeat(MAX_NAME_BYTES);
+        assert_eq!(
+            make_folder(&tree.given("b"), &longest, &tree.data, &Roots::All),
+            Ok(tree.resolved(&format!("b/{longest}")))
+        );
+    }
+
+    #[test]
+    fn every_refused_new_folder_says_why_and_makes_nothing() {
+        let tree = Tree::new();
+        let shared = Roots::Under(vec![
+            dunce::canonicalize(tree.root.path().join("a")).unwrap(),
+        ]);
+        let a = tree.given("a");
+        let mut refused = vec![
+            ("an empty name", a.clone(), String::new(), "needs a name"),
+            (".", a.clone(), ".".to_owned(), "isn't a folder's name"),
+            ("..", a.clone(), "..".to_owned(), "isn't a folder's name"),
+            ("a separator", a.clone(), "x/y".to_owned(), "one plain part"),
+            (
+                "a control character",
+                a.clone(),
+                "x\ny".to_owned(),
+                "one plain part",
+            ),
+            (
+                "256 bytes",
+                a.clone(),
+                "x".repeat(MAX_NAME_BYTES + 1),
+                "at most 255 bytes",
+            ),
+            (
+                "a parent outside the share",
+                tree.given("b"),
+                "x".to_owned(),
+                "isn't shared",
+            ),
+            (
+                "a parent reached with ..",
+                format!("{a}/../b"),
+                "x".to_owned(),
+                "isn't shared",
+            ),
+            (
+                "a missing parent",
+                tree.given("a/nope"),
+                "x".to_owned(),
+                "does not exist",
+            ),
+            (
+                "a file as the parent",
+                tree.given("a/file.txt"),
+                "x".to_owned(),
+                "not a folder",
+            ),
+            (
+                "a relative parent",
+                "a".to_owned(),
+                "x".to_owned(),
+                "not an absolute path",
+            ),
+        ];
+        if cfg!(windows) {
+            for (why, name) in [
+                ("a backslash", r"x\y"),
+                ("a device name", "NUL"),
+                ("a device name with an extension", "com1.txt"),
+                ("a trailing dot", "x."),
+                ("a trailing space", "x "),
+                ("a stream", "x:y"),
+            ] {
+                let says = if name.contains('\\') {
+                    "one plain part"
+                } else {
+                    "can create as given"
+                };
+                refused.push((why, a.clone(), name.to_owned(), says));
+            }
+            refused.push((
+                "a network share",
+                r"\\server\share".to_owned(),
+                "x".to_owned(),
+                "network share",
+            ));
+        }
+        for (why, parent, name, says) in refused {
+            let err = make_folder(&parent, &name, &tree.data, &shared).unwrap_err();
+            assert!(err.contains(says), "{why}: {err}");
+        }
+        // The data directory and what is inside it, even where every folder is served.
+        for parent in ["data", "data/inside"] {
+            let err = make_folder(&tree.given(parent), "x", &tree.data, &Roots::All).unwrap_err();
+            assert!(err.contains("data directory"), "{parent}: {err}");
+            assert!(
+                !tree.root.path().join(parent).join("x").exists(),
+                "{parent}"
+            );
+        }
+        assert!(!tree.root.path().join("b/x").exists());
+        let left: Vec<_> = fs::read_dir(tree.root.path().join("a"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left.len(), 2, "only inner and file.txt: {left:?}");
     }
 
     #[test]

@@ -1605,6 +1605,14 @@ tfoot :is(th, td) {
   border: 1px solid var(--line-strong);
 }
 
+/* Settings → Machines: what a machine shares. Paths wrap rather than widen the table. */
+.share-list {
+  margin: 4px 0 0;
+  padding: 0;
+  list-style: none;
+  overflow-wrap: anywhere;
+}
+
 .facts {
   display: flex;
   flex-wrap: wrap;

@@ -4,7 +4,8 @@
 //! reached through one function, `protocol::serve`.
 //!
 //! `context` reads a chat's instruction files and skills for its system prompt, and `models`
-//! forwards a server's model calls to the model server a machine offers.
+//! forwards a server's model calls to the model server a machine offers. `lock` keeps a machine
+//! closed until its owner's passkey opens it.
 //!
 //! The server, `directord`, calls `serve` in process for its own disk. The `director-machine`
 //! program calls it for requests from a server elsewhere, so both run the same code.
@@ -13,6 +14,7 @@ pub mod context;
 pub mod file_tools;
 pub mod folders;
 mod fs_scope;
+pub mod lock;
 pub mod models;
 pub mod protocol;
 pub mod shell;

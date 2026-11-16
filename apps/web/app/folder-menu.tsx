@@ -1,7 +1,9 @@
-import { Check, ChevronRight, ChevronUp, Folder, FolderOpen, Monitor } from "lucide-react";
+import { Check, ChevronRight, ChevronUp, Folder, FolderOpen, FolderPlus, Monitor } from "lucide-react";
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
-import { api } from "./api";
+import { api, json } from "./api";
 import type { FolderListing } from "./bindings/FolderListing";
+import type { MadeFolder } from "./bindings/MadeFolder";
+import type { NewFolder } from "./bindings/NewFolder";
 import {
   childPath,
   enteredFolder,
@@ -14,6 +16,7 @@ import {
   withSeparator,
 } from "./folder-picker";
 import { errorText } from "./load";
+import { LockButton } from "./machine-lock";
 import { useShell, type ChatView } from "./shell-state";
 
 /** One folder's subfolders, as the menu holds them. */
@@ -30,7 +33,8 @@ type Listed = { status: "loading" } | { status: "ready"; data: FolderListing } |
  * (`GET /api/folders`, or `/api/machines/:id/folders`). Choosing a folder adds or removes it and
  * leaves the menu open for more; a row's › lists that folder's own subfolders. Open folder…
  * starts browsing from the folder that holds the latest recent one, else from the home folder (on
- * a machine that doesn't share it, its first shared folder). Enter adds the typed path.
+ * a machine that doesn't share it, its first shared folder). Enter adds the typed path. While a
+ * folder is listed, New folder makes one in it (`POST` to the same route) and adds it.
  */
 export function FolderMenu({ view }: { view: ChatView }) {
   const { sessions, machines, reloadMachines, setSettings } = useShell();
@@ -45,6 +49,10 @@ export function FolderMenu({ view }: { view: ChatView }) {
   /** Listings fetched since the menu opened, by the folder text they were asked for. */
   const [listed, setListed] = useState<ReadonlyMap<string, Listed>>(new Map());
   const [homeError, setHomeError] = useState<string | null>(null);
+  /** New folder's name, as typed, while its box is open. */
+  const [naming, setNaming] = useState<string | null>(null);
+  const [making, setMaking] = useState(false);
+  const [makeError, setMakeError] = useState<string | null>(null);
   /** Counts closings, so a reply that arrives after one is dropped. */
   const opening = useRef(0);
 
@@ -69,6 +77,9 @@ export function FolderMenu({ view }: { view: ChatView }) {
         setQuery("");
         setListed(new Map());
         setHomeError(null);
+        setNaming(null);
+        setMaking(false);
+        setMakeError(null);
       }
     };
     element.addEventListener("beforetoggle", place);
@@ -111,6 +122,14 @@ export function FolderMenu({ view }: { view: ChatView }) {
       (cause: unknown) => put({ status: "error", message: errorText(cause) }),
     );
   }, [dir, listedKey, listing, listed]);
+  const browsed = listedKey === null ? undefined : listed.get(listedKey);
+  /** The folder being browsed, once it is listed: where New folder makes one. */
+  const browsedPath = browsed?.status === "ready" ? browsed.data.path : null;
+  // New folder's box belongs to the folder it was opened in.
+  useEffect(() => {
+    setNaming(null);
+    setMakeError(null);
+  }, [listedKey]);
 
   const chosen = view.folders;
   const chats = sessions.status === "ready" ? sessions.data : [];
@@ -144,6 +163,30 @@ export function FolderMenu({ view }: { view: ChatView }) {
     }
   }
 
+  /** Makes the folder `name` in `parent`, lists `parent` again, and adds the new folder. */
+  async function makeFolder(parent: string, name: string) {
+    const at = opening.current;
+    const key = listedKey;
+    setMaking(true);
+    setMakeError(null);
+    try {
+      const body: NewFolder = { parent, name };
+      const made = await api<MadeFolder>(listing, json("POST", body));
+      if (opening.current !== at) return;
+      setNaming(null);
+      setListed((current) => {
+        const next = new Map(current);
+        if (key !== null) next.delete(key);
+        return next;
+      });
+      if (!chosen.includes(made.path)) choose(made.path);
+    } catch (cause) {
+      if (opening.current === at) setMakeError(errorText(cause));
+    } finally {
+      if (opening.current === at) setMaking(false);
+    }
+  }
+
   // Up and Down move through the rows and the search box, Right lists a row's subfolders, and
   // Enter in the search box adds the path typed there. Escape closes the menu (light dismiss).
   function onKeyDown(event: KeyboardEvent<HTMLDivElement>) {
@@ -163,8 +206,7 @@ export function FolderMenu({ view }: { view: ChatView }) {
       browse(target.dataset.opens);
       event.preventDefault();
     } else if (event.key === "Enter" && typing) {
-      const entry = listedKey === null ? undefined : listed.get(listedKey);
-      const folder = enteredFolder(query, entry?.status === "ready" ? entry.data.path : null);
+      const folder = enteredFolder(query, browsedPath);
       if (folder !== null && !chosen.includes(folder)) choose(folder);
       event.preventDefault();
     }
@@ -327,6 +369,12 @@ export function FolderMenu({ view }: { view: ChatView }) {
                 {machine.name} is offline: start <code>director-machine run</code> there.
               </p>
             )}
+            {machine !== null && machine.online && machine.lock.state === "locked" && (
+              <>
+                <p className="menu-note muted small">{machine.name} is locked: chats can't use its folders.</p>
+                <LockButton machine={machine} className="menu-row" onChange={reloadMachines} />
+              </>
+            )}
             {nowhere ? (
               <>
                 {/* Folders it kept from where it no longer may be, to clear. */}
@@ -371,6 +419,45 @@ export function FolderMenu({ view }: { view: ChatView }) {
                 />
                 <div className="menu-scroll">{typed === null ? recentRows() : pathRows(typed.dir, typed.prefix)}</div>
                 <hr />
+                {browsedPath !== null &&
+                  (naming === null ? (
+                    <button
+                      type="button"
+                      className="menu-row"
+                      data-row
+                      title={`Make a folder in ${browsedPath}`}
+                      onClick={() => {
+                        setNaming(typed?.prefix ?? "");
+                        setMakeError(null);
+                      }}
+                    >
+                      <FolderPlus size={14} aria-hidden="true" />
+                      <span className="row-name">New folder</span>
+                    </button>
+                  ) : (
+                    <input
+                      autoFocus
+                      type="text"
+                      className="menu-search"
+                      data-row
+                      aria-label={`New folder in ${browsedPath}`}
+                      placeholder="New folder's name"
+                      enterKeyHint="done"
+                      value={naming}
+                      disabled={making}
+                      onChange={(event) => setNaming(event.target.value)}
+                      onKeyDown={(event) => {
+                        // Its own Enter, not the search box's. Escape closes the menu, which
+                        // closes this box too.
+                        if (event.key !== "Enter") return;
+                        event.preventDefault();
+                        event.stopPropagation();
+                        const name = naming.trim();
+                        if (name !== "" && !making) void makeFolder(browsedPath, name);
+                      }}
+                    />
+                  ))}
+                {makeError !== null && <p className="menu-note error">{makeError}</p>}
                 <button type="button" className="menu-row" data-row onClick={() => void openFolder()}>
                   <FolderOpen size={14} aria-hidden="true" />
                   <span className="row-name">Open folder…</span>

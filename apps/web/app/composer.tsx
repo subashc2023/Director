@@ -1,7 +1,9 @@
 import { ArrowUp, Square, X } from "lucide-react";
+import { useEffect } from "react";
 import { createPortal } from "react-dom";
 import type { QueuedMessage } from "./bindings/QueuedMessage";
 import { FolderMenu } from "./folder-menu";
+import { LockButton } from "./machine-lock";
 import { ModelMenu } from "./model-menu";
 import { useShell, type ChatView } from "./shell-state";
 
@@ -13,7 +15,7 @@ const KEYS_ID = "composer-keys";
  * under the text. Once there is a session it docks: the textarea sits on the bottom bar and the
  * line moves into the bar, through a portal, so both share the chat width. While a turn runs,
  * Enter still sends: the message is queued for the turn's next step, and shows above the box
- * until then.
+ * until then. On a machine that is locked, Unlock takes Send's place.
  */
 export function Composer({
   docked,
@@ -49,7 +51,11 @@ export function Composer({
   /** Why a paused agent waits, above the box. */
   note: string | null;
 }) {
-  const { bottomSlot } = useShell();
+  const { bottomSlot, reloadMachines } = useShell();
+  // A refused send may be a machine that locked since the list was loaded: Unlock then shows.
+  useEffect(() => {
+    if (error !== null) reloadMachines();
+  }, [error, reloadMachines]);
   const line = (
     <ConfigLine
       view={view}
@@ -136,7 +142,8 @@ export function Composer({
 
 /**
  * The line under the message box: the folder and model dropdowns, then Send, or Stop while a
- * turn runs. While only the agents below it work, Stop shows before Send.
+ * turn runs. While only the agents below it work, Stop shows before Send. While the chat's
+ * machine is locked, Unlock shows instead of Send.
  */
 function ConfigLine({
   view,
@@ -153,6 +160,12 @@ function ConfigLine({
   stopLabel: string;
   agentsWorking: boolean;
 }) {
+  const { machines, reloadMachines } = useShell();
+  const machine =
+    view.machineId === null || machines.status !== "ready"
+      ? undefined
+      : machines.data.machines.find((m) => m.id === view.machineId);
+  const locked = machine !== undefined && machine.online && machine.lock.state === "locked";
   const stop = (
     <button type="button" className="send" onClick={onStop} disabled={stopping}>
       <Square size={14} aria-hidden="true" />
@@ -168,10 +181,14 @@ function ConfigLine({
       ) : (
         <>
           {agentsWorking && stop}
-          <button type="submit" form={FORM_ID} className="send" disabled={!canSend}>
-            <ArrowUp size={14} aria-hidden="true" />
-            Send
-          </button>
+          {locked ? (
+            <LockButton machine={machine} className="send" onChange={reloadMachines} />
+          ) : (
+            <button type="submit" form={FORM_ID} className="send" disabled={!canSend}>
+              <ArrowUp size={14} aria-hidden="true" />
+              Send
+            </button>
+          )}
         </>
       )}
     </div>

@@ -6,6 +6,8 @@
 //! other sends: neither trusts the other's checks.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
@@ -13,7 +15,8 @@ use crate::context::{self, LoadedContext};
 #[cfg(test)]
 use crate::context::{LoadedFile, SkillRef};
 use crate::file_tools::FileTool;
-use crate::folders::{self, FolderListing, Roots};
+use crate::folders::{self, FolderListing, Roots, SharedFolder};
+use crate::lock::{Challenge, Lock, LockState};
 use crate::shell::{self, ShellCall, Shells};
 use crate::{Outcome, fs_scope};
 
@@ -53,9 +56,23 @@ pub enum ToMachine {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FromMachine {
-    /// The first message on each link: what the machine offers besides its folders.
+    /// The first message on each link: what the machine shares and offers. `shares` is empty
+    /// from a program too old to report them; it is for display only, since the machine checks
+    /// every path itself.
     Hello {
         models: Option<Offered>,
+        #[serde(default)]
+        shares: Vec<SharedFolder>,
+        /// `Off` from a program too old to have a lock.
+        #[serde(default)]
+        lock: LockState,
+    },
+    /// What the machine shares now, and how its lock stands, after its config changed under it
+    /// (`share`, `unshare`, `shell`, `lock`, or an edit); no shares while the config doesn't
+    /// parse. An older server skips it, as it skips any message it can't read.
+    Changed {
+        shares: Vec<SharedFolder>,
+        lock: LockState,
     },
     Reply(Reply),
     /// Model call `id`'s response began: its HTTP status, whether it is an event stream, and its
@@ -163,6 +180,21 @@ pub enum Op {
     /// A call to the model server the machine offers (`models`), answered with `Head`, body
     /// frames and `End`, or with `Refused` when it offers none (`serve`'s answer).
     Model { call: ModelCall },
+    /// The folder menu's New folder: makes the folder `name` (one plain part) in `parent`, which
+    /// must be served and is resolved as `ListFolder`'s path is. One level only; an existing
+    /// folder is refused (`folders::make_folder`). Answered `Made`.
+    MakeFolder { parent: String, name: String },
+    /// Begins unlocking a locked machine: answered `Challenge`, for the owner's passkey to sign.
+    UnlockStart,
+    /// Ends the unlock `challenge` began, with what the passkey signed: answered `Lock`, or
+    /// `Refused` with why (an unknown, used or expired challenge, a key that isn't pinned, the
+    /// wrong origin, no user verification, a bad signature).
+    UnlockFinish {
+        challenge: u64,
+        credential: Box<webauthn_rs::prelude::PublicKeyCredential>,
+    },
+    /// Locks the machine now, stopping the shells it is running. Answered `Lock`.
+    Lock,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -184,6 +216,53 @@ pub enum Answer {
     /// To `LoadContext`: what was found, or why not (a message for the client: a folder that
     /// isn't shared here).
     Context(Result<LoadedContext, String>),
+    /// To `MakeFolder`: the new folder as the OS resolves it, or why not (a message for the
+    /// client).
+    Made(Result<String, String>),
+    /// To `Run`, `LoadContext` and `MakeFolder`: nothing ran; the machine is locked.
+    NeedsUnlock,
+    /// To `UnlockStart`: what the passkey must sign, or why not (a message for the client: the
+    /// machine has no lock, or too many unlocks wait).
+    Challenge(Result<Challenge, String>),
+    /// To `UnlockFinish` and `Lock`: how the machine's lock stands now.
+    Lock(LockState),
+}
+
+/// What a machine's owner set on it, which no server can change.
+#[derive(Clone, Debug)]
+pub struct Limits {
+    /// `director-machine shell off` makes this false: every shell call is refused.
+    pub shell: bool,
+    /// `director-machine lock on`: while it is locked, nothing runs (`needs_unlock`).
+    pub lock: Option<Arc<Lock>>,
+}
+
+impl Default for Limits {
+    /// The shell on and no lock: what a machine did before there were limits, and what the
+    /// server's own disk always does.
+    fn default() -> Self {
+        Self {
+            shell: true,
+            lock: None,
+        }
+    }
+}
+
+impl Limits {
+    /// How its lock stands at `now`; `Off` without one.
+    pub fn lock_state(&self, now: Instant) -> LockState {
+        self.lock
+            .as_ref()
+            .map_or(LockState::Off, |lock| lock.report(now))
+    }
+}
+
+/// What a machine serves, and under what limits: one set, replaced whole.
+#[derive(Debug)]
+pub struct Serving {
+    /// The folders chats may choose and work in.
+    pub roots: Roots,
+    pub limits: Limits,
 }
 
 /// What a machine serves from.
@@ -193,21 +272,73 @@ pub struct Shared {
     /// config directory), resolved: no chat folder holds it or is inside it, and no tool
     /// reaches it.
     pub data_dir: PathBuf,
-    /// The folders chats may choose and work in.
-    pub roots: Roots,
+    /// What it serves now, or why it serves nothing (`refuse_all`). Replaced whole (`reload`);
+    /// each request takes it once, when it starts, and keeps that set.
+    serving: RwLock<Result<Arc<Serving>, String>>,
     /// The shells running here, for `Cancel`.
     pub shells: Shells,
 }
 
 impl Shared {
+    /// Serving `roots` with the shell on: the server's own disk, and tests.
     pub fn new(data_dir: PathBuf, roots: Roots) -> Self {
+        Self::with_limits(data_dir, roots, Limits::default())
+    }
+
+    /// Serving `roots` under its owner's `limits`: the `director-machine` program.
+    pub fn with_limits(data_dir: PathBuf, roots: Roots, limits: Limits) -> Self {
         Self {
             data_dir,
-            roots,
+            serving: RwLock::new(Ok(Arc::new(Serving { roots, limits }))),
             shells: Shells::default(),
         }
     }
+
+    /// What is served now, or why nothing is.
+    pub fn serving(&self) -> Result<Arc<Serving>, String> {
+        self.serving
+            .read()
+            .expect("the serving lock is never poisoned")
+            .clone()
+    }
+
+    /// Serves `roots` under `limits` from now on. Requests already running keep the set they
+    /// started with, except shells under a new lock. A lock made from the same settings as the
+    /// one in use is that one, unlock and all; a changed lock starts locked, and stops the shells
+    /// that are running.
+    pub fn reload(&self, roots: Roots, mut limits: Limits) {
+        let mut serving = self
+            .serving
+            .write()
+            .expect("the serving lock is never poisoned");
+        let mut kept = false;
+        if let (Ok(current), Some(new)) = (&*serving, &limits.lock)
+            && let Some(old) = &current.limits.lock
+            && old.is_same(new)
+        {
+            limits.lock = Some(Arc::clone(old));
+            kept = true;
+        }
+        if limits.lock.is_some() && !kept {
+            self.shells.cancel_all();
+        }
+        *serving = Ok(Arc::new(Serving { roots, limits }));
+    }
+
+    /// Refuses everything but stopping a shell, saying `why` (a config that doesn't parse),
+    /// until the next `reload`.
+    pub fn refuse_all(&self, why: String) {
+        *self
+            .serving
+            .write()
+            .expect("the serving lock is never poisoned") = Err(why);
+    }
 }
+
+/// Why a shell call is refused on a machine whose owner turned the shell off: for the model.
+pub const SHELL_OFF: &str = "the shell is off on this machine: its owner turned it off there, \
+                             and can turn it on with `director-machine shell on`; the file tools \
+                             still work";
 
 /// A `Run`'s call, parsed.
 enum Call {
@@ -231,14 +362,30 @@ fn parse_call(tool: &str, arguments: &str) -> Result<Call, String> {
 /// still be shared: a server can't widen what this machine serves. Blocks: call it on a
 /// blocking thread.
 pub fn serve(op: Op, shared: &Shared) -> Answer {
+    // Stopping a shell is always allowed.
+    if let Op::Cancel { call_id } = &op {
+        return Answer::Cancelled(shared.shells.cancel(call_id));
+    }
+    // One set for the whole request, whatever a reload does meanwhile.
+    let serving = match shared.serving() {
+        Ok(serving) => serving,
+        Err(why) => return refusal(op, why),
+    };
+    let roots = &serving.roots;
     let data_dir = shared.data_dir.as_path();
+    let now = Instant::now();
+    if needs_unlock(&op)
+        && serving
+            .limits
+            .lock
+            .as_ref()
+            .is_some_and(|lock| !lock.is_open(now))
+    {
+        return Answer::NeedsUnlock;
+    }
     match op {
-        Op::ListFolder { path } => {
-            Answer::Folders(folders::list_folder(path.as_deref(), &shared.roots))
-        }
-        Op::CheckFolders { folders } => {
-            Answer::Checked(folders::check(&folders, data_dir, &shared.roots))
-        }
+        Op::ListFolder { path } => Answer::Folders(folders::list_folder(path.as_deref(), roots)),
+        Op::CheckFolders { folders } => Answer::Checked(folders::check(&folders, data_dir, roots)),
         Op::Run {
             call_id,
             folders,
@@ -251,9 +398,12 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
                 Ok(call) => call,
                 Err(why) => return Answer::Refused(why),
             };
+            if matches!(call, Call::Shell(_)) && !serving.limits.shell {
+                return Answer::Refused(SHELL_OFF.to_owned());
+            }
             if let Some(folder) = folders
                 .iter()
-                .find(|folder| !shared.roots.allows(Path::new(folder)))
+                .find(|folder| !roots.allows(Path::new(folder)))
             {
                 return Answer::Refused(folders::not_shared(folder));
             }
@@ -280,13 +430,72 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
             })
         }
         Op::Cancel { call_id } => Answer::Cancelled(shared.shells.cancel(&call_id)),
-        Op::LoadContext { folders } => {
-            Answer::Context(context::load(&folders, data_dir, &shared.roots))
-        }
+        Op::LoadContext { folders } => Answer::Context(context::load(&folders, data_dir, roots)),
         // A machine that offers a model server answers these before they get here.
         Op::Model { .. } => Answer::Refused(
             "this machine offers no models; run `director-machine models <url>` there".to_owned(),
         ),
+        Op::MakeFolder { parent, name } => {
+            Answer::Made(folders::make_folder(&parent, &name, data_dir, roots))
+        }
+        Op::UnlockStart => Answer::Challenge(match &serving.limits.lock {
+            Some(lock) => lock.challenge(now),
+            None => Err(NO_LOCK.to_owned()),
+        }),
+        Op::UnlockFinish {
+            challenge,
+            credential,
+        } => match &serving.limits.lock {
+            Some(lock) => match lock.unlock(challenge, &credential, now) {
+                Ok(state) => Answer::Lock(state),
+                Err(why) => Answer::Refused(why),
+            },
+            None => Answer::Refused(NO_LOCK.to_owned()),
+        },
+        Op::Lock => {
+            if let Some(lock) = &serving.limits.lock {
+                lock.close();
+                // Locked, nothing runs: shells started while it was open stop too.
+                shared.shells.cancel_all();
+            }
+            Answer::Lock(serving.limits.lock_state(now))
+        }
+    }
+}
+
+/// Why a machine without a lock refuses to unlock: for the client.
+const NO_LOCK: &str = "this machine has no lock; turn it on there with `director-machine lock on`";
+
+/// Whether `op` waits while the machine is locked: everything that reads files, runs a tool or
+/// changes the disk. Listing and checking folders, stopping a shell, model calls and the lock's
+/// own ops don't.
+fn needs_unlock(op: &Op) -> bool {
+    match op {
+        Op::Run { .. } | Op::LoadContext { .. } | Op::MakeFolder { .. } => true,
+        Op::ListFolder { .. }
+        | Op::CheckFolders { .. }
+        | Op::Cancel { .. }
+        | Op::Model { .. }
+        | Op::UnlockStart
+        | Op::UnlockFinish { .. }
+        | Op::Lock => false,
+    }
+}
+
+/// The answer to `op` from a machine that serves nothing now (`Shared::refuse_all`), saying
+/// `why`.
+fn refusal(op: Op, why: String) -> Answer {
+    match op {
+        Op::ListFolder { .. } => Answer::Folders(Err(why)),
+        Op::CheckFolders { .. } => Answer::Checked(Err(why)),
+        Op::LoadContext { .. } => Answer::Context(Err(why)),
+        Op::MakeFolder { .. } => Answer::Made(Err(why)),
+        Op::UnlockStart => Answer::Challenge(Err(why)),
+        Op::Run { .. }
+        | Op::Cancel { .. }
+        | Op::Model { .. }
+        | Op::UnlockFinish { .. }
+        | Op::Lock => Answer::Refused(why),
     }
 }
 
@@ -380,11 +589,11 @@ mod tests {
         assert!(refused(serve(unknown, &data)).contains("update director-machine"));
 
         // A folder the machine doesn't share is refused, whatever the server sends with the call.
-        let elsewhere = Shared {
-            roots: Roots::Under(vec![data.data_dir.parent().unwrap().join("other")]),
-            ..data
-        };
-        let why = refused(serve(write(&ws, "c.txt", false, true), &elsewhere));
+        data.reload(
+            Roots::Under(vec![data.data_dir.parent().unwrap().join("other")]),
+            Limits::default(),
+        );
+        let why = refused(serve(write(&ws, "c.txt", false, true), &data));
         assert!(why.contains("isn't shared on this machine"), "{why}");
         assert!(!ws.join("c.txt").exists());
     }
@@ -419,6 +628,12 @@ mod tests {
             Op::LoadContext {
                 folders: vec!["/w".to_owned()],
             },
+            Op::MakeFolder {
+                parent: "/w".to_owned(),
+                name: "repo".to_owned(),
+            },
+            Op::UnlockStart,
+            Op::Lock,
             request.op,
         ] {
             let json = serde_json::to_string(&Request { id: 1, op }).unwrap();
@@ -465,13 +680,37 @@ mod tests {
             let back: ToMachine = serde_json::from_str(&json).unwrap();
             assert_eq!(serde_json::to_string(&back).unwrap(), json);
         }
+        let shares = vec![
+            SharedFolder {
+                path: "/home/ann".to_owned(),
+                whole_drive: false,
+            },
+            SharedFolder {
+                path: "/".to_owned(),
+                whole_drive: true,
+            },
+        ];
         for sent in [
             FromMachine::Hello {
                 models: Some(Offered {
                     window: Some(32_768),
                 }),
+                shares: shares.clone(),
+                lock: LockState::Unlocked { for_secs: 60 },
             },
-            FromMachine::Hello { models: None },
+            FromMachine::Hello {
+                models: None,
+                shares: vec![],
+                lock: LockState::Off,
+            },
+            FromMachine::Changed {
+                shares,
+                lock: LockState::Locked,
+            },
+            FromMachine::Changed {
+                shares: vec![],
+                lock: LockState::Off,
+            },
             FromMachine::Head {
                 id: 4,
                 status: 429,
@@ -487,6 +726,12 @@ mod tests {
             let back: FromMachine = serde_json::from_str(&json).unwrap();
             assert_eq!(serde_json::to_string(&back).unwrap(), json);
         }
+        // An older program's hello reports no shares.
+        let old = serde_json::json!({ "type": "hello", "models": null });
+        assert!(matches!(
+            serde_json::from_value(old).unwrap(),
+            FromMachine::Hello { models: None, shares, lock: LockState::Off } if shares.is_empty()
+        ));
         // A model call's body: its id, then its bytes; too short to hold an id, it is refused.
         let frame = body_frame(0x0102_0304_0506_0708, b"data: {}\n\n");
         assert_eq!(&frame[..8], &[1, 2, 3, 4, 5, 6, 7, 8]);
@@ -540,11 +785,418 @@ mod tests {
                 skipped: vec!["/w/x: no".to_owned()],
             })),
             Answer::Context(Err("no".to_owned())),
+            Answer::Made(Ok("/w/repo".to_owned())),
+            Answer::Made(Err("no".to_owned())),
+            Answer::NeedsUnlock,
+            Answer::Challenge(Err("no".to_owned())),
+            Answer::Lock(LockState::Locked),
         ] {
             let json = serde_json::to_string(&Reply { id: 1, answer }).unwrap();
             let back: Reply = serde_json::from_str(&json).unwrap();
             assert_eq!(serde_json::to_string(&back).unwrap(), json);
         }
+    }
+
+    #[test]
+    fn with_the_shell_off_a_shell_call_is_refused_and_the_file_tools_still_run() {
+        let (_root, ws, data) = tree();
+        fs::write(ws.join("a.txt"), "hi").unwrap();
+        let run = |tool: &str, arguments: serde_json::Value| Op::Run {
+            call_id: "c1".to_owned(),
+            folders: vec![ws.to_str().unwrap().to_owned()],
+            tool: tool.to_owned(),
+            arguments: arguments.to_string(),
+            ask: false,
+            approved: true,
+        };
+        let shell = || run("shell", serde_json::json!({ "command": "echo ran" }));
+        let read = || run("read_file", serde_json::json!({ "path": "a.txt" }));
+        assert!(matches!(
+            serve(shell(), &data),
+            Answer::Ran(Outcome {
+                is_error: false,
+                ..
+            })
+        ));
+        // Off, even approved: refused, saying how to turn it back on; nothing runs.
+        data.reload(
+            Roots::All,
+            Limits {
+                shell: false,
+                lock: None,
+            },
+        );
+        match serve(shell(), &data) {
+            Answer::Refused(why) => assert!(why.contains("director-machine shell on"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        match serve(read(), &data) {
+            Answer::Ran(outcome) => assert!(outcome.output.contains("hi"), "{outcome:?}"),
+            other => panic!("{other:?}"),
+        }
+        // On again, with no restart.
+        data.reload(Roots::All, Limits::default());
+        assert!(matches!(serve(shell(), &data), Answer::Ran(_)));
+    }
+
+    /// A lock for `http://localhost:7787` opened by one passkey, with the soft authenticator
+    /// that holds it and the passkey as the account keeps it.
+    fn locked(
+        hours: u32,
+    ) -> (
+        Arc<Lock>,
+        crate::lock::soft::SoftPasskey,
+        webauthn_rs::prelude::Passkey,
+    ) {
+        use webauthn_rs::prelude::{Url, Uuid, WebauthnBuilder};
+
+        let server = "http://localhost:7787";
+        let url = Url::parse(server).unwrap();
+        let webauthn = WebauthnBuilder::new("localhost", &url)
+            .unwrap()
+            .build()
+            .unwrap();
+        let (options, state) = webauthn
+            .start_passkey_registration(Uuid::new_v4(), "ann@example.com", "Ann", None)
+            .unwrap();
+        let soft = crate::lock::soft::SoftPasskey::new(server);
+        let answer = soft.register(&serde_json::to_value(&options).unwrap());
+        let passkey = webauthn
+            .finish_passkey_registration(&serde_json::from_value(answer).unwrap(), &state)
+            .unwrap();
+        let lock = Lock::new(server, vec![passkey.clone()], hours, 0).unwrap();
+        (Arc::new(lock), soft, passkey)
+    }
+
+    /// Unlocks `data`'s lock with `soft`, through the ops a server sends.
+    /// Each request and answer crosses as JSON, as on a link.
+    fn unlock(data: &Shared, soft: &mut crate::lock::soft::SoftPasskey) -> Answer {
+        let across = |answer: Answer| -> Answer {
+            serde_json::from_str(&serde_json::to_string(&answer).unwrap()).unwrap()
+        };
+        let Answer::Challenge(Ok(challenge)) = across(serve(Op::UnlockStart, data)) else {
+            panic!("a challenge");
+        };
+        let options = serde_json::to_value(&challenge.options).unwrap();
+        let finish = serde_json::json!({
+            "op": "unlock_finish",
+            "challenge": challenge.id,
+            "credential": soft.sign(&options),
+        });
+        across(serve(serde_json::from_value(finish).unwrap(), data))
+    }
+
+    #[test]
+    fn a_locked_machine_runs_nothing_until_its_owners_passkey_unlocks_it() {
+        let (_root, ws, data) = tree();
+        fs::write(ws.join("AGENTS.md"), "hi").unwrap();
+        let (lock, mut soft, _) = locked(12);
+        let limits = Limits {
+            shell: true,
+            lock: Some(lock),
+        };
+        data.reload(Roots::All, limits);
+        let ws_str = ws.to_str().unwrap().to_owned();
+        let gated = || {
+            vec![
+                write(&ws, "a.txt", false, true),
+                Op::Run {
+                    call_id: "c2".to_owned(),
+                    folders: vec![ws_str.clone()],
+                    tool: "shell".to_owned(),
+                    arguments: r#"{"command":"echo ran"}"#.to_owned(),
+                    ask: false,
+                    approved: true,
+                },
+                Op::LoadContext {
+                    folders: vec![ws_str.clone()],
+                },
+                Op::MakeFolder {
+                    parent: ws_str.clone(),
+                    name: "repo".to_owned(),
+                },
+            ]
+        };
+        // Locked: approved or not, nothing runs, loads or is made.
+        for op in gated() {
+            assert!(matches!(serve(op, &data), Answer::NeedsUnlock));
+        }
+        assert!(!ws.join("a.txt").exists() && !ws.join("repo").exists());
+        // Listing, checking folders and stopping a shell still answer.
+        assert!(matches!(
+            serve(
+                Op::ListFolder {
+                    path: Some(ws_str.clone())
+                },
+                &data
+            ),
+            Answer::Folders(Ok(_))
+        ));
+        assert!(matches!(
+            serve(
+                Op::CheckFolders {
+                    folders: vec![ws_str.clone()]
+                },
+                &data
+            ),
+            Answer::Checked(Ok(_))
+        ));
+        let cancel = Op::Cancel {
+            call_id: "c1".to_owned(),
+        };
+        assert!(matches!(serve(cancel, &data), Answer::Cancelled(false)));
+
+        // Unlocked by the pinned passkey: everything runs.
+        let answer = unlock(&data, &mut soft);
+        assert!(
+            matches!(answer, Answer::Lock(LockState::Unlocked { for_secs }) if for_secs == 12 * 3600),
+            "{answer:?}"
+        );
+        for op in gated() {
+            let answer = serve(op, &data);
+            assert!(!matches!(answer, Answer::NeedsUnlock), "{answer:?}");
+        }
+        assert!(ws.join("a.txt").exists() && ws.join("repo").is_dir());
+
+        // A share change keeps the unlock; another lock starts locked.
+        let current = data.serving().unwrap().limits.clone();
+        data.reload(Roots::Under(vec![ws.clone()]), current.clone());
+        assert!(!matches!(
+            serve(write(&ws, "b.txt", false, true), &data),
+            Answer::NeedsUnlock
+        ));
+        let (other, _, _) = locked(12);
+        data.reload(
+            Roots::All,
+            Limits {
+                shell: true,
+                lock: Some(other),
+            },
+        );
+        assert!(matches!(
+            serve(write(&ws, "c.txt", false, true), &data),
+            Answer::NeedsUnlock
+        ));
+
+        // Lock now: locked again.
+        data.reload(Roots::All, current);
+        assert!(!matches!(
+            serve(write(&ws, "d.txt", false, true), &data),
+            Answer::NeedsUnlock
+        ));
+        assert!(matches!(
+            serve(Op::Lock, &data),
+            Answer::Lock(LockState::Locked)
+        ));
+        assert!(matches!(
+            serve(write(&ws, "e.txt", false, true), &data),
+            Answer::NeedsUnlock
+        ));
+    }
+
+    /// Lock now, and a lock pinned again, stop the shells running: locked, nothing runs.
+    #[test]
+    fn locking_stops_the_shells_running() {
+        let (_root, ws, data) = tree();
+        let (lock, mut soft, passkey) = locked(12);
+        data.reload(
+            Roots::All,
+            Limits {
+                shell: true,
+                lock: Some(lock),
+            },
+        );
+        let command = if cfg!(windows) {
+            "Set-Content started.txt x; Start-Sleep 60"
+        } else {
+            "touch started.txt; sleep 60"
+        };
+        let shell = || Op::Run {
+            call_id: "c1".to_owned(),
+            folders: vec![ws.to_str().unwrap().to_owned()],
+            tool: "shell".to_owned(),
+            arguments: serde_json::json!({ "command": command }).to_string(),
+            ask: false,
+            approved: true,
+        };
+        for lock_now in [true, false] {
+            let _ = fs::remove_file(ws.join("started.txt"));
+            assert!(matches!(
+                unlock(&data, &mut soft),
+                Answer::Lock(LockState::Unlocked { .. })
+            ));
+            let started = Instant::now();
+            std::thread::scope(|scope| {
+                let running = scope.spawn(|| serve(shell(), &data));
+                let deadline = Instant::now() + std::time::Duration::from_secs(20);
+                while !ws.join("started.txt").exists() {
+                    assert!(Instant::now() < deadline, "the shell didn't start in 20 s");
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                if lock_now {
+                    assert!(matches!(
+                        serve(Op::Lock, &data),
+                        Answer::Lock(LockState::Locked)
+                    ));
+                } else {
+                    let repinned =
+                        Lock::new("http://localhost:7787", vec![passkey.clone()], 12, 1).unwrap();
+                    data.reload(
+                        Roots::All,
+                        Limits {
+                            shell: true,
+                            lock: Some(Arc::new(repinned)),
+                        },
+                    );
+                }
+                match running.join().unwrap() {
+                    Answer::Ran(outcome) => {
+                        assert!(outcome.output.starts_with("stopped"), "{outcome:?}");
+                    }
+                    other => panic!("{other:?}"),
+                }
+            });
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(40),
+                "lock now: {lock_now}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_reload_with_an_equal_lock_keeps_its_unlock() {
+        let (_root, ws, data) = tree();
+        let (lock, mut soft, passkey) = locked(12);
+        data.reload(
+            Roots::All,
+            Limits {
+                shell: true,
+                lock: Some(lock),
+            },
+        );
+        assert!(matches!(
+            unlock(&data, &mut soft),
+            Answer::Lock(LockState::Unlocked { .. })
+        ));
+        // The config read again makes a new lock from the same settings: it is the same one.
+        let again = Lock::new("http://localhost:7787", vec![passkey.clone()], 12, 0).unwrap();
+        data.reload(
+            Roots::Under(vec![ws.clone()]),
+            Limits {
+                shell: false,
+                lock: Some(Arc::new(again)),
+            },
+        );
+        assert!(!matches!(
+            serve(write(&ws, "a.txt", false, true), &data),
+            Answer::NeedsUnlock
+        ));
+        // Other hours: a changed lock, locked.
+        let longer = Lock::new("http://localhost:7787", vec![passkey.clone()], 13, 0).unwrap();
+        data.reload(
+            Roots::All,
+            Limits {
+                shell: true,
+                lock: Some(Arc::new(longer)),
+            },
+        );
+        assert!(matches!(
+            serve(write(&ws, "b.txt", false, true), &data),
+            Answer::NeedsUnlock
+        ));
+        // Pinned again (`lock on`), with the same keys and hours: locked too.
+        assert!(matches!(
+            unlock(&data, &mut soft),
+            Answer::Lock(LockState::Unlocked { .. })
+        ));
+        let repinned = Lock::new("http://localhost:7787", vec![passkey], 13, 1).unwrap();
+        data.reload(
+            Roots::All,
+            Limits {
+                shell: true,
+                lock: Some(Arc::new(repinned)),
+            },
+        );
+        assert!(matches!(
+            serve(write(&ws, "c.txt", false, true), &data),
+            Answer::NeedsUnlock
+        ));
+    }
+
+    #[test]
+    fn without_a_lock_unlocking_is_refused_and_locking_says_off() {
+        let (_root, _ws, data) = tree();
+        let Answer::Challenge(Err(why)) = serve(Op::UnlockStart, &data) else {
+            panic!("refused");
+        };
+        assert!(why.contains("lock on"), "{why}");
+        assert!(matches!(
+            serve(Op::Lock, &data),
+            Answer::Lock(LockState::Off)
+        ));
+    }
+
+    #[test]
+    fn a_reload_applies_to_the_next_request_and_a_refusal_to_all_but_stopping() {
+        let (_root, ws, data) = tree();
+        let ws_str = ws.to_str().unwrap().to_owned();
+        let list = |data: &Shared| {
+            let op = Op::ListFolder {
+                path: Some(ws_str.clone()),
+            };
+            match serve(op, data) {
+                Answer::Folders(listed) => listed.map(|listing| listing.path),
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(list(&data), Ok(ws_str.clone()));
+        // A request takes the set it starts with: one taken before the reload keeps serving ws.
+        let before = data.serving().unwrap();
+        data.reload(Roots::Under(vec![]), Limits::default());
+        assert!(before.roots.allows(&ws));
+        assert!(list(&data).unwrap_err().contains("isn't shared"));
+        data.reload(Roots::Under(vec![ws.clone()]), Limits::default());
+        assert_eq!(list(&data), Ok(ws_str.clone()));
+
+        // A config that doesn't parse: everything that touches the disk says why, until a reload.
+        let why = "machine.json is malformed".to_owned();
+        data.refuse_all(why.clone());
+        let ops = || {
+            vec![
+                Op::ListFolder { path: None },
+                Op::CheckFolders {
+                    folders: vec![ws_str.clone()],
+                },
+                write(&ws, "a.txt", false, true),
+                Op::LoadContext {
+                    folders: vec![ws_str.clone()],
+                },
+                Op::MakeFolder {
+                    parent: ws_str.clone(),
+                    name: "repo".to_owned(),
+                },
+            ]
+        };
+        for op in ops() {
+            let answer = serve(op, &data);
+            let said = match &answer {
+                Answer::Folders(Err(said))
+                | Answer::Checked(Err(said))
+                | Answer::Refused(said)
+                | Answer::Context(Err(said))
+                | Answer::Made(Err(said)) => said,
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(said, &why);
+        }
+        assert!(!ws.join("a.txt").exists() && !ws.join("repo").exists());
+        // Stopping a shell still answers.
+        let cancel = Op::Cancel {
+            call_id: "c1".to_owned(),
+        };
+        assert!(matches!(serve(cancel, &data), Answer::Cancelled(false)));
+        data.reload(Roots::Under(vec![ws.clone()]), Limits::default());
+        assert_eq!(list(&data), Ok(ws_str));
     }
 
     #[test]
@@ -570,5 +1222,21 @@ mod tests {
             panic!("a check answers Checked");
         };
         assert!(checked.unwrap_err().contains("data directory"));
+        // New folder: made in a served folder, refused in the data directory.
+        let made = |parent: &Path| {
+            let op = Op::MakeFolder {
+                parent: parent.to_str().unwrap().to_owned(),
+                name: "repo".to_owned(),
+            };
+            match serve(op, &data) {
+                Answer::Made(made) => made,
+                other => panic!("{other:?}"),
+            }
+        };
+        let repo = ws.join("repo");
+        assert_eq!(made(&ws), Ok(repo.to_str().unwrap().to_owned()));
+        assert!(repo.is_dir());
+        assert!(made(&data.data_dir).unwrap_err().contains("data directory"));
+        assert!(!data.data_dir.join("repo").exists());
     }
 }

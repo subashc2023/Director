@@ -29,17 +29,30 @@ tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "signal",
 # server's end, with rustls and the OS's root certificates.
 tokio-tungstenite = { version = "=0.29.0", default-features = false, features = ["connect", "rustls-tls-native-roots"] }
 ts-rs = "12.0.1"
+# The machine's lock, opened by its owner's passkey (plans/machine-trust.md, piece 2): the same
+# library and version directord's sign-in uses. Used only through lock.rs.
+webauthn-rs = "=0.6.2"
+# A software passkey (`lock::soft`) for directord's tests, signing ES256: the `test-passkey`
+# feature. The same versions directord builds with.
+aws-lc-rs = { version = "=1.19.0", default-features = false, features = ["aws-lc-sys", "alloc"], optional = true }
+base64 = { version = "=0.23.1", optional = true }
+sha2 = { version = "=0.10.9", optional = true }
+
+[features]
+test-passkey = ["dep:aws-lc-rs", "dep:base64", "dep:sha2"]
 
 [target.'cfg(windows)'.dependencies]
 # `MoveFileExW` with `MOVEFILE_WRITE_THROUGH`, the durable rename `write_file` and `edit_file`
-# replace a file with; and the Job Object the `shell` tool's process tree is killed through.
-# Already in the build, at this version.
+# replace a file with; the Job Object the `shell` tool's process tree is killed through; and the
+# local drives `join` offers to share (`GetLogicalDrives`, `GetDriveTypeW` and its `DRIVE_*`
+# values). Already in the build, at this version.
 windows-sys = { version = "=0.61.2", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_JobObjects",
     "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
 ] }
 
 [target.'cfg(unix)'.dependencies]
@@ -48,3 +61,7 @@ libc = "=0.2.191"
 
 [dev-dependencies]
 tempfile = "3"
+# `lock::soft`, for this crate's own tests.
+aws-lc-rs = { version = "=1.19.0", default-features = false, features = ["aws-lc-sys", "alloc"] }
+base64 = "=0.23.1"
+sha2 = "=0.10.9"

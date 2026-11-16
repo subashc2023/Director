@@ -375,24 +375,27 @@ fn is_api_path(path: &str) -> bool {
 fn is_public(method: &Method, path: &str) -> bool {
     match path {
         "/api/health" | "/api/auth" => matches!(*method, Method::GET | Method::HEAD),
-        "/api/auth/signup" | "/api/auth/signin" | "/api/auth/signout" | "/api/auth/reset" => {
-            *method == Method::POST
-        }
+        "/api/auth/signup"
+        | "/api/auth/signin"
+        | "/api/auth/signin/passkey"
+        | "/api/auth/signout"
+        | "/api/auth/reset" => *method == Method::POST,
         "/api/machines/join" | "/api/invites/lookup" => *method == Method::POST,
-        "/api/machine/link" => *method == Method::GET,
+        "/api/machine/link" | "/api/machine/passkeys" => *method == Method::GET,
         _ => false,
     }
 }
 
 /// The public requests `PublicLimit` counts: those that cost a password hash (sign-up, sign-in, a
-/// reset) or test a secret (a reset's or an invite's token, a machine's join code). A machine's
-/// link carries its token, which is checked by a SHA-256 alone.
+/// reset) or test a secret (a reset's or an invite's token, a machine's join code, a sign-in's
+/// passkey attempt). A machine's link carries its token, which is checked by a SHA-256 alone.
 fn is_limited(method: &Method, path: &str) -> bool {
     *method == Method::POST
         && matches!(
             path,
             "/api/auth/signup"
                 | "/api/auth/signin"
+                | "/api/auth/signin/passkey"
                 | "/api/auth/reset"
                 | "/api/invites/lookup"
                 | "/api/machines/join"
@@ -696,7 +699,12 @@ mod tests {
                 Arc::clone(&machines),
                 crate::chat::DEFAULT_MAX_TURNS,
             )),
-            auth: Arc::new(Auth::new(db.clone(), Arc::clone(&keys), accounts)),
+            auth: Arc::new(Auth::new(
+                db.clone(),
+                Arc::clone(&keys),
+                accounts,
+                crate::passkeys::Passkeys::new(public_url.as_ref().map(PublicUrl::origin)),
+            )),
             orgs: Arc::new(Orgs::new(db.clone(), keys)),
             db,
             openrouter,
@@ -1043,7 +1051,8 @@ mod tests {
         let (_, _, body) = send_with(&app, Method::GET, "/api/auth", HOST, &[], None).await;
         assert_eq!(
             json_of(&body),
-            json!({ "needs_setup": true, "sign_up_open": true, "user": null, "server_owner": false })
+            json!({ "needs_setup": true, "sign_up_open": true, "user": null, "server_owner": false,
+                    "passkeys": "localhost" })
         );
 
         let (status, headers, body) = send_with(
@@ -1080,7 +1089,8 @@ mod tests {
         let (_, _, body) = send_with(&app, Method::GET, "/api/auth", HOST, &[], None).await;
         assert_eq!(
             json_of(&body),
-            json!({ "needs_setup": false, "sign_up_open": false, "user": null, "server_owner": false })
+            json!({ "needs_setup": false, "sign_up_open": false, "user": null, "server_owner": false,
+                    "passkeys": "localhost" })
         );
 
         let (status, _, body) = send_with(
@@ -1107,7 +1117,8 @@ mod tests {
         let (_, _, body) = send_with(&app, Method::GET, "/api/auth", HOST, &[], None).await;
         assert_eq!(
             json_of(&body),
-            json!({ "needs_setup": false, "sign_up_open": true, "user": null, "server_owner": false })
+            json!({ "needs_setup": false, "sign_up_open": true, "user": null, "server_owner": false,
+                    "passkeys": "localhost" })
         );
         let bob = sign_up_as(&app, "bob@example.com").await;
         let (status, _, body) = send_with(
@@ -1431,6 +1442,7 @@ mod tests {
         let limited = [
             "/api/auth/signup",
             "/api/auth/signin",
+            "/api/auth/signin/passkey",
             "/api/auth/reset",
             "/api/invites/lookup",
             "/api/machines/join",
@@ -1795,6 +1807,16 @@ mod tests {
         let replaced = link().await;
         let token = link().await;
         let new_password = "a passphrase from the reset";
+        // Bob's passkey, lost with his password, goes with the reset.
+        db.call(|conn| {
+            conn.execute(
+                "INSERT INTO passkeys (user_id, name, credential_id, passkey)
+                 VALUES (2, 'Lost', x'02', '{}')",
+                [],
+            )
+        })
+        .await
+        .unwrap();
         assert_eq!(
             reset(&replaced, new_password).await.0,
             StatusCode::NOT_FOUND
@@ -1803,6 +1825,17 @@ mod tests {
         let (status, headers, body) = reset(&token, new_password).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(json_of(&body)["email"], "bob@example.com");
+        let passkeys: i64 = db
+            .call(|conn| {
+                conn.query_row(
+                    "SELECT count(*) FROM passkeys WHERE user_id = 2",
+                    [],
+                    |row| row.get(0),
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(passkeys, 0);
         assert_eq!(get_me(&app, &cookie_pair(&headers)).await.0, StatusCode::OK);
         assert_eq!(get_me(&app, &bob).await.0, StatusCode::UNAUTHORIZED);
         assert_eq!(
@@ -1835,6 +1868,360 @@ mod tests {
             reset("not a token", "yet another passphrase").await.0,
             StatusCode::NOT_FOUND
         );
+    }
+
+    /// Adds a software passkey, through the API as Settings does, to the account `cookie` is
+    /// signed in as.
+    async fn add_passkey(app: &Router, cookie: &str) -> director_machine::lock::soft::SoftPasskey {
+        let soft = director_machine::lock::soft::SoftPasskey::new("http://localhost:7777");
+        let headers = [("cookie", cookie)];
+        let password = json!({ "password": PASSWORD });
+        let (status, _, body) = send_with(
+            app,
+            Method::POST,
+            "/api/me/passkeys",
+            HOST,
+            &headers,
+            Some(password),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let adding = json_of(&body);
+        let finish = json!({
+            "registration": adding["registration"],
+            "name": "Soft",
+            "credential": soft.register(&adding["options"]),
+        });
+        let (status, _, body) = send_with(
+            app,
+            Method::POST,
+            "/api/me/passkeys/finish",
+            HOST,
+            &headers,
+            Some(finish),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        soft
+    }
+
+    /// Sign-in's password step for `EMAIL`: its answer, and whether it set a cookie. Like the
+    /// passkey step, it counts against the address's public limit (10 a minute), so a test
+    /// makes few.
+    async fn password_step(app: &Router) -> (Value, bool) {
+        let input = json!({ "email": EMAIL, "password": PASSWORD });
+        let (status, headers, body) = send_with(
+            app,
+            Method::POST,
+            "/api/auth/signin",
+            HOST,
+            &[],
+            Some(input),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        (json_of(&body), headers.contains_key(header::SET_COOKIE))
+    }
+
+    /// Sign-in's passkey step: `credential` answering `attempt`.
+    async fn passkey_step(
+        app: &Router,
+        attempt: &Value,
+        credential: Value,
+    ) -> (StatusCode, axum::http::HeaderMap, String) {
+        let input = json!({ "attempt": attempt, "credential": credential });
+        let uri = "/api/auth/signin/passkey";
+        send_with(app, Method::POST, uri, HOST, &[], Some(input)).await
+    }
+
+    /// With a passkey, a right password gets an attempt and no login; the passkey's answer to it
+    /// signs in. An attempt works once, and another key opens nothing. Without passkeys, the
+    /// password alone signs in, as before.
+    #[tokio::test]
+    async fn signing_in_takes_the_passkey_after_the_password() {
+        use director_machine::lock::soft::SoftPasskey;
+
+        let app = api_only();
+        let first = sign_up_as(&app, EMAIL).await;
+        let (answer, cookie_set) = password_step(&app).await;
+        assert_eq!(
+            (&answer["step"], &answer["user"]["email"], cookie_set),
+            (&json!("signed_in"), &json!(EMAIL), true)
+        );
+
+        let mut soft = add_passkey(&app, &first).await;
+        let (step, cookie_set) = password_step(&app).await;
+        assert_eq!((&step["step"], cookie_set), (&json!("passkey"), false));
+        let options = &step["options"]["publicKey"];
+        assert_eq!(
+            (&options["rpId"], &options["userVerification"]),
+            (&json!("localhost"), &json!("required"))
+        );
+        assert_eq!(options["allowCredentials"][0]["id"], soft.id());
+        // Another passkey opens nothing, and spends the attempt.
+        let stranger = SoftPasskey::new("http://localhost:7777").sign(&step["options"]);
+        let (status, headers, _) = passkey_step(&app, &step["attempt"], stranger).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(!headers.contains_key(header::SET_COOKIE));
+        let late = soft.sign(&step["options"]);
+        let (status, _, _) = passkey_step(&app, &step["attempt"], late).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "the attempt was spent");
+
+        // A fresh attempt, signed by the account's passkey: signed in.
+        let (step, _) = password_step(&app).await;
+        let answer = soft.sign(&step["options"]);
+        let (status, headers, body) = passkey_step(&app, &step["attempt"], answer).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(json_of(&body)["email"], EMAIL);
+        let second = cookie_pair(&headers);
+        assert_eq!(get_me(&app, &second).await.0, StatusCode::OK);
+        let (_, _, body) = send_with(
+            &app,
+            Method::GET,
+            "/api/me/passkeys",
+            HOST,
+            &[("cookie", &second)],
+            None,
+        )
+        .await;
+        let listed = json_of(&body);
+        assert!(listed[0]["last_used_at"].is_string(), "{listed}");
+    }
+
+    /// A passkey removed after the password step opens nothing; with none left, the password
+    /// alone signs in again.
+    #[tokio::test]
+    async fn a_removed_passkey_signs_nobody_in_and_without_one_the_password_does() {
+        let (app, db) = app_with_db();
+        let first = sign_up_as(&app, EMAIL).await;
+        let mut soft = add_passkey(&app, &first).await;
+        let (step, _) = password_step(&app).await;
+        db.call(|conn| conn.execute("DELETE FROM passkeys", []))
+            .await
+            .unwrap();
+        let answer = soft.sign(&step["options"]);
+        let (status, headers, _) = passkey_step(&app, &step["attempt"], answer).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(!headers.contains_key(header::SET_COOKIE));
+        let (answer, cookie_set) = password_step(&app).await;
+        assert_eq!((&answer["step"], cookie_set), (&json!("signed_in"), true));
+    }
+
+    /// A passkey request is its account's: another account can't finish it onto itself.
+    #[tokio::test]
+    async fn a_passkey_request_is_finished_by_its_own_account_alone() {
+        use director_machine::lock::soft::SoftPasskey;
+
+        let state = state_with(&[], None, SignUpRule::Open);
+        let db = state.db.clone();
+        let app = router(state, None).unwrap();
+        let ann = sign_up_as(&app, EMAIL).await;
+        let bob = sign_up_as(&app, "bob@example.com").await;
+        let password = json!({ "password": PASSWORD });
+        let (status, _, body) = send_with(
+            &app,
+            Method::POST,
+            "/api/me/passkeys",
+            HOST,
+            &[("cookie", &ann)],
+            Some(password),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let adding = json_of(&body);
+        let finish = json!({
+            "registration": adding["registration"],
+            "name": "Not mine",
+            "credential": SoftPasskey::new("http://localhost:7777").register(&adding["options"]),
+        });
+        let (status, _, body) = send_with(
+            &app,
+            Method::POST,
+            "/api/me/passkeys/finish",
+            HOST,
+            &[("cookie", &bob)],
+            Some(finish),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let kept: i64 = db
+            .call(|conn| conn.query_row("SELECT count(*) FROM passkeys", [], |row| row.get(0)))
+            .await
+            .unwrap();
+        assert_eq!(kept, 0);
+    }
+
+    /// On a server with a public URL, adding a machine takes a passkey on the account.
+    #[tokio::test]
+    async fn a_public_servers_join_codes_need_a_passkey() {
+        let state = hosted_state();
+        let db = state.db.clone();
+        let app = router(state, None).unwrap();
+        let cookie = sign_up_as(&app, EMAIL).await;
+        let new_code = || {
+            let (app, cookie) = (app.clone(), cookie.clone());
+            async move {
+                let headers = [("cookie", cookie.as_str())];
+                let uri = "/api/machines/join-codes";
+                send_with(&app, Method::POST, uri, HOST, &headers, None).await
+            }
+        };
+        let (status, _, body) = new_code().await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(body.contains("add a passkey first"), "{body}");
+        db.call(|conn| {
+            conn.execute(
+                "INSERT INTO passkeys (user_id, name, credential_id, passkey)
+                 VALUES (1, 'Phone', x'01', '{}')",
+                [],
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(new_code().await.0, StatusCode::CREATED);
+    }
+
+    /// Adding a passkey takes the password; the first one signs out every other login; removing
+    /// one takes the password too.
+    #[tokio::test]
+    async fn passkeys_are_added_and_removed_with_the_password() {
+        use director_machine::lock::soft::SoftPasskey;
+
+        let (app, db) = app_with_db();
+        let first = sign_up_as(&app, EMAIL).await;
+        let (_, second) = sign_in_as(&app, EMAIL, PASSWORD).await;
+        let call = |cookie: &str, method: Method, uri: &str, body: Option<Value>| {
+            let (app, cookie, uri) = (app.clone(), cookie.to_owned(), uri.to_owned());
+            async move { send_with(&app, method, &uri, HOST, &[("cookie", &cookie)], body).await }
+        };
+        let (_, _, body) = call(&first, Method::GET, "/api/auth", None).await;
+        assert_eq!(json_of(&body)["passkeys"], "localhost");
+
+        // A wrong password begins nothing.
+        let wrong = json!({ "password": "not the password at all" });
+        let (status, _, body) = call(&first, Method::POST, "/api/me/passkeys", Some(wrong)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let start = || {
+            let call = &call;
+            let first = first.clone();
+            async move {
+                let password = json!({ "password": PASSWORD });
+                let (status, _, body) =
+                    call(&first, Method::POST, "/api/me/passkeys", Some(password)).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                json_of(&body)
+            }
+        };
+        let adding = start().await;
+        assert_eq!(adding["options"]["publicKey"]["rp"]["id"], "localhost");
+        assert_eq!(adding["options"]["publicKey"]["user"]["name"], EMAIL);
+        let soft = SoftPasskey::new("http://localhost:7777");
+        let finish = |adding: &Value, name: &str| {
+            json!({
+                "registration": adding["registration"],
+                "name": name,
+                "credential": soft.register(&adding["options"]),
+            })
+        };
+        // A blank name is refused before the request is used up.
+        let (status, _, _) = call(
+            &first,
+            Method::POST,
+            "/api/me/passkeys/finish",
+            Some(finish(&adding, " ")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _, body) = call(
+            &first,
+            Method::POST,
+            "/api/me/passkeys/finish",
+            Some(finish(&adding, " Phone ")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let added = json_of(&body);
+        assert_eq!(
+            (&added["name"], &added["last_used_at"]),
+            (&json!("Phone"), &json!(null))
+        );
+        // Used once.
+        let (status, _, _) = call(
+            &first,
+            Method::POST,
+            "/api/me/passkeys/finish",
+            Some(finish(&adding, "Phone")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // The other login, made with the password alone, is signed out; this one isn't.
+        assert_eq!(get_me(&app, &second).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(get_me(&app, &first).await.0, StatusCode::OK);
+        let (_, _, body) = call(&first, Method::GET, "/api/me/passkeys", None).await;
+        assert_eq!(json_of(&body).as_array().unwrap().len(), 1);
+
+        // The same authenticator again: it's excluded, and refused if a browser sends it anyway.
+        let again = start().await;
+        assert_eq!(
+            again["options"]["publicKey"]["excludeCredentials"][0]["id"],
+            soft.id()
+        );
+        let (status, _, body) = call(
+            &first,
+            Method::POST,
+            "/api/me/passkeys/finish",
+            Some(finish(&again, "Again")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        // A credential another account holds is refused too.
+        let other = SoftPasskey::new("http://localhost:7777");
+        let other_id = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(other.id())
+            .unwrap();
+        let theirs: i64 = db
+            .call(move |conn| {
+                conn.execute(
+                    "INSERT INTO users (id, email, name, password_hash) VALUES (2, 'e@x', 'E', 'x')",
+                    [],
+                )?;
+                conn.query_row(
+                    "INSERT INTO passkeys (user_id, name, credential_id, passkey)
+                     VALUES (2, 'Theirs', ?1, '{}') RETURNING id",
+                    [other_id],
+                    |row| row.get(0),
+                )
+            })
+            .await
+            .unwrap();
+        let taken = start().await;
+        let (status, _, body) = call(
+            &first,
+            Method::POST,
+            "/api/me/passkeys/finish",
+            Some(json!({
+                "registration": taken["registration"],
+                "name": "Taken",
+                "credential": other.register(&taken["options"]),
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("added already"), "{body}");
+
+        // Removing takes the password; someone else's passkey is a 404.
+        let id = added["id"].as_i64().unwrap();
+        let uri = |id: i64| format!("/api/me/passkeys/{id}");
+        let wrong = json!({ "password": "not the password at all" });
+        let (status, _, _) = call(&first, Method::DELETE, &uri(id), Some(wrong)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let right = json!({ "password": PASSWORD });
+        let (status, _, _) = call(&first, Method::DELETE, &uri(theirs), Some(right.clone())).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _, _) = call(&first, Method::DELETE, &uri(id), Some(right)).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (_, _, body) = call(&first, Method::GET, "/api/me/passkeys", None).await;
+        assert_eq!(json_of(&body), json!([]));
     }
 
     #[tokio::test]
@@ -2281,6 +2668,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_machine_joins_once_and_links_with_its_token_alone() {
+        use director_machine::folders::SharedFolder;
+        use director_machine::lock::LockState;
         use director_machine::protocol::{FromMachine, Op, Reply, ToMachine};
         use futures_util::{SinkExt, StreamExt};
         use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
@@ -2394,12 +2783,47 @@ mod tests {
         // And its token opens nothing an owner's login does.
         let (status, _) = as_machine(&app, &machine, Method::GET, "/api/machines", None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+        // Its owner's passkeys, for its lock, take its token, and a login opens nothing there.
+        let passkeys = "/api/machine/passkeys";
+        let (status, body) = as_machine(&app, &machine, Method::GET, passkeys, None).await;
+        assert_eq!((status, json_of(&body)), (StatusCode::OK, json!([])));
+        let soft = add_passkey(&app, &cookie).await;
+        let (status, body) = as_machine(&app, &machine, Method::GET, passkeys, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let pins = json_of(&body);
+        assert_eq!(pins[0]["name"], "Soft");
+        let pinned: director_machine::lock::AccountPasskey =
+            serde_json::from_value(pins[0].clone()).unwrap();
+        assert_eq!(
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(pinned.passkey.cred_id()),
+            soft.id()
+        );
+        let (status, _) = as_owner(&app, &cookie, Method::GET, passkeys, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let wrong = [("authorization", wrong.as_str())];
+        let (status, _) = as_machine(&app, &wrong, Method::GET, passkeys, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
 
         // Linked, it is online, and the folder menu's request reaches it and comes back with its
         // answer.
         let (mut link, _) = open(vec![("authorization", bearer.clone())]).await.unwrap();
         // Online once it has said what it offers, as its first message.
-        let hello = serde_json::to_string(&FromMachine::Hello { models: None }).unwrap();
+        let home = SharedFolder {
+            path: "/home/ann".to_owned(),
+            whole_drive: false,
+        };
+        let hello = serde_json::to_string(&FromMachine::Hello {
+            models: None,
+            shares: vec![
+                home.clone(),
+                SharedFolder {
+                    path: "/".to_owned(),
+                    whole_drive: true,
+                },
+            ],
+            lock: LockState::Off,
+        })
+        .unwrap();
         link.send(tungstenite::Message::text(hello)).await.unwrap();
         for _ in 0..500 {
             if listed(&app, &cookie).await[0]["online"] == true {
@@ -2407,6 +2831,35 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
+        // Its owner sees what it shares, whole drives tagged, and what it shares after a change.
+        assert_eq!(
+            listed(&app, &cookie).await[0]["shares"],
+            json!([{ "path": "/home/ann", "whole_drive": false },
+                   { "path": "/", "whole_drive": true }])
+        );
+        let changed = serde_json::to_string(&FromMachine::Changed {
+            shares: vec![home],
+            lock: LockState::Off,
+        })
+        .unwrap();
+        link.send(tungstenite::Message::text(changed))
+            .await
+            .unwrap();
+        for _ in 0..500 {
+            if listed(&app, &cookie).await[0]["shares"]
+                .as_array()
+                .unwrap()
+                .len()
+                == 1
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            listed(&app, &cookie).await[0]["shares"],
+            json!([{ "path": "/home/ann", "whole_drive": false }])
+        );
         let listing = tokio::spawn({
             let (app, cookie) = (app.clone(), cookie.clone());
             async move {

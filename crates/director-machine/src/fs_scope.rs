@@ -182,7 +182,7 @@ fn resolve_writable(path: &Path) -> Result<PathBuf, String> {
 /// a trailing dot or space (so `.env.` becomes `.env`, slipping past the protected names), takes
 /// `CON`, `NUL`, `COM1` and the like, with any extension, as devices, and reads `name:stream` as
 /// a hidden stream of the file `name`.
-fn is_creatable(name: &OsStr) -> bool {
+pub(crate) fn is_creatable(name: &OsStr) -> bool {
     if !cfg!(windows) {
         return true;
     }

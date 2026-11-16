@@ -37,8 +37,14 @@ tower-http = { version = "0.7.1", features = ["fs"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 ts-rs = "12.0.1"
+# Passkeys, as sign-in's second step (plans/machine-trust.md, piece 4): Kanidm's WebAuthn
+# library, audited by SUSE. 0.6 is its first stable release without OpenSSL. Used only through
+# passkeys.rs.
+webauthn-rs = "=0.6.2"
 
 [dev-dependencies]
+# The software passkey (`director_machine::lock::soft`) the passkey tests sign with.
+director-machine = { path = "../director-machine", features = ["test-passkey"] }
 # `channel`: the fake model endpoint's streamed replies. No crate beyond what's already built.
 http-body-util = { version = "0.1.5", features = ["channel"] }
 tempfile = "3"

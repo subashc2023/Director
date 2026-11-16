@@ -4,11 +4,16 @@ import { Link, useNavigate, useRevalidator } from "react-router";
 import { AccountsSettings } from "./accounts-settings";
 import { api, json } from "./api";
 import { PASSWORD } from "./auth";
+import type { AddingPasskey } from "./bindings/AddingPasskey";
+import type { AddPasskey } from "./bindings/AddPasskey";
 import type { ChangePassword } from "./bindings/ChangePassword";
 import type { DeleteAccount } from "./bindings/DeleteAccount";
+import type { FinishPasskey } from "./bindings/FinishPasskey";
 import type { KeyInfo } from "./bindings/KeyInfo";
 import type { Login } from "./bindings/Login";
+import type { PasskeyInfo } from "./bindings/PasskeyInfo";
 import type { ProviderInfo } from "./bindings/ProviderInfo";
+import type { RemovePasskey } from "./bindings/RemovePasskey";
 import type { TeamSpend } from "./bindings/TeamSpend";
 import type { UpdateProfile } from "./bindings/UpdateProfile";
 import type { User } from "./bindings/User";
@@ -16,6 +21,7 @@ import { errorText } from "./load";
 import { MachineSettings } from "./machine-settings";
 import { ModelSettings } from "./model-settings";
 import { OrgSettings } from "./org-settings";
+import { createPasskey } from "./passkey";
 import { CHAT_WIDTH, setPrefs, shownMode, usePrefs, type Theme, type ToolStyle, type UserStyle } from "./prefs";
 import { ACCENTS, PALETTES, type Palette, type ThemeMode } from "./themes";
 import { formatDateTime, SpendCells } from "./usage";
@@ -45,16 +51,19 @@ const TABS: { id: SettingsTab; label: string; icon: typeof UserRound }[] = [
  * Settings, as a modal over whatever page is open: a native <dialog> shown with showModal(), so
  * focus stays inside, Esc closes it and the page behind is inert. Open while `tab` isn't null.
  * `serverOwner`: the account owns this server (`AuthState::server_owner`), so it sees Accounts.
+ * `passkeys`: the domain passkeys work at, if the server offers them (`AuthState::passkeys`).
  */
 export function SettingsDialog({
   user,
   serverOwner,
+  passkeys,
   tab,
   onTab,
   onClose,
 }: {
   user: User;
   serverOwner: boolean;
+  passkeys: string | null;
   tab: SettingsTab | null;
   onTab: (tab: SettingsTab) => void;
   onClose: () => void;
@@ -110,7 +119,7 @@ export function SettingsDialog({
           </nav>
           {/* Keyed, so each tab opens scrolled to its top. */}
           <div className="settings-panel" key={tab}>
-            {tab === "account" && <AccountSettings user={user} serverOwner={serverOwner} />}
+            {tab === "account" && <AccountSettings user={user} serverOwner={serverOwner} passkeys={passkeys} />}
             {tab === "organizations" && <OrgSettings user={user} />}
             {tab === "providers" && <ProviderSettings />}
             {tab === "models" && <ModelSettings />}
@@ -374,7 +383,15 @@ function KeyForm({
   );
 }
 
-function AccountSettings({ user, serverOwner }: { user: User; serverOwner: boolean }) {
+function AccountSettings({
+  user,
+  serverOwner,
+  passkeys,
+}: {
+  user: User;
+  serverOwner: boolean;
+  passkeys: string | null;
+}) {
   return (
     <>
       <section>
@@ -384,6 +401,10 @@ function AccountSettings({ user, serverOwner }: { user: User; serverOwner: boole
       <section>
         <h3>Password</h3>
         <PasswordForm />
+      </section>
+      <section>
+        <h3>Passkeys</h3>
+        <Passkeys domain={passkeys} />
       </section>
       <section>
         <h3>Sign-ins</h3>
@@ -521,6 +542,147 @@ function PasswordForm() {
         </p>
       )}
     </form>
+  );
+}
+
+/**
+ * The account's passkeys, and adding or removing one, each with the password. With any, signing
+ * in takes the password and then a passkey; the first one added signs out the other devices.
+ * Passkeys work only on a page at `domain`, the server's own; `null`: the server can't offer them.
+ */
+function Passkeys({ domain }: { domain: string | null }) {
+  const [passkeys, reload] = useLoad<PasskeyInfo[]>("/me/passkeys");
+  const [added, setAdded] = useState<"first" | "more" | null>(null);
+  const { pending, error, onSubmit } = useSubmit(async (form) => {
+    const first = passkeys.status === "ready" && passkeys.data.length === 0;
+    const start: AddPasskey = { password: value(form, "password") };
+    const adding = await api<AddingPasskey>("/me/passkeys", json("POST", start));
+    const credential = await createPasskey(adding.options);
+    const finish: FinishPasskey = { registration: adding.registration, name: value(form, "name"), credential };
+    await api<PasskeyInfo>("/me/passkeys/finish", json("POST", finish));
+    form.reset();
+    setAdded(first ? "first" : "more");
+    reload();
+    return null;
+  });
+  if (domain === null) {
+    return <p className="muted small">This server can't offer passkeys: its address needs a domain name.</p>;
+  }
+  if (window.location.hostname !== domain) {
+    return (
+      <p className="muted small">
+        Passkeys work only at <code>{domain}</code>. Open this page there to add one.
+      </p>
+    );
+  }
+  return (
+    <div className="stack">
+      <p className="muted small">With a passkey, signing in takes your password and then the passkey.</p>
+      {passkeys.status === "loading" && <p className="muted">Loading…</p>}
+      {passkeys.status === "error" && (
+        <div>
+          <p role="alert" className="error">
+            Couldn't load passkeys: {passkeys.message}
+          </p>
+          <button type="button" onClick={reload}>
+            Retry
+          </button>
+        </div>
+      )}
+      {passkeys.status === "ready" && passkeys.data.length > 0 && (
+        <div className="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Passkey</th>
+                <th>Last used</th>
+                <th>
+                  <span className="visually-hidden">Remove</span>
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              {passkeys.data.map((passkey) => (
+                <PasskeyRow key={passkey.id} passkey={passkey} onRemoved={reload} />
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {passkeys.status === "ready" && passkeys.data.length === 1 && (
+        <p className="muted small">Add a second one, on another device, in case you lose this one.</p>
+      )}
+      <form className="stack" onSubmit={(event) => void onSubmit(event)}>
+        <label>
+          Name
+          <input name="name" placeholder="Phone" maxLength={100} required />
+        </label>
+        <label>
+          Password
+          <input name="password" type="password" autoComplete="current-password" required />
+        </label>
+        <div className="row">
+          <button type="submit" disabled={pending}>
+            Add passkey
+          </button>
+          {added === "first" && <span role="status">Added. Your other devices are signed out.</span>}
+          {added === "more" && <span role="status">Added.</span>}
+        </div>
+        {error && (
+          <p role="alert" className="error">
+            {error}
+          </p>
+        )}
+      </form>
+    </div>
+  );
+}
+
+function PasskeyRow({ passkey, onRemoved }: { passkey: PasskeyInfo; onRemoved: () => void }) {
+  const [confirming, setConfirming] = useState(false);
+  const { pending, error, onSubmit } = useSubmit(async (form) => {
+    const input: RemovePasskey = { password: value(form, "password") };
+    await api<void>(`/me/passkeys/${encodeURIComponent(passkey.id)}`, json("DELETE", input));
+    onRemoved();
+    return null;
+  });
+  return (
+    <tr>
+      <td>
+        {passkey.name}
+        <div className="muted small">Added {formatDateTime(passkey.created_at)}</div>
+      </td>
+      <td>{passkey.last_used_at === null ? "Never" : formatDateTime(passkey.last_used_at)}</td>
+      <td>
+        {confirming ? (
+          <form className="stack" onSubmit={(event) => void onSubmit(event)}>
+            <input
+              name="password"
+              type="password"
+              aria-label={`Password, to remove ${passkey.name}`}
+              placeholder="Password"
+              autoComplete="current-password"
+              required
+            />
+            <button type="submit" className="danger" disabled={pending}>
+              Remove
+            </button>
+            <p className="muted small">
+              Locked machines accept it until <code>director-machine lock on</code> runs there.
+            </p>
+          </form>
+        ) : (
+          <button type="button" onClick={() => setConfirming(true)}>
+            Remove
+          </button>
+        )}
+        {error && (
+          <p role="alert" className="error">
+            {error}
+          </p>
+        )}
+      </td>
+    </tr>
   );
 }
 

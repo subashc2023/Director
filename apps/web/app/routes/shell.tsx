@@ -44,7 +44,7 @@ export async function clientLoader({ request }: Route.ClientLoaderArgs) {
     const { pathname, search } = new URL(request.url);
     throw redirect(`/signin?next=${encodeURIComponent(pathname + search)}`);
   }
-  return { user: auth.user, serverOwner: auth.server_owner };
+  return { user: auth.user, serverOwner: auth.server_owner, passkeys: auth.passkeys };
 }
 
 /**
@@ -58,7 +58,7 @@ export function shouldRevalidate() {
 export default function Shell({ loaderData }: Route.ComponentProps) {
   return (
     <ShellProvider user={loaderData.user}>
-      <Grid user={loaderData.user} serverOwner={loaderData.serverOwner} />
+      <Grid user={loaderData.user} serverOwner={loaderData.serverOwner} passkeys={loaderData.passkeys} />
     </ShellProvider>
   );
 }
@@ -68,7 +68,11 @@ export default function Shell({ loaderData }: Route.ComponentProps) {
  * right bars; expanding one widens its column, which turns its corners into rectangles, and
  * gives it an edge to drag. Behind the page, in the same grid area, is the animated backdrop.
  */
-function Grid({ user, serverOwner }: Pick<Route.ComponentProps["loaderData"], "user" | "serverOwner">) {
+function Grid({
+  user,
+  serverOwner,
+  passkeys,
+}: Pick<Route.ComponentProps["loaderData"], "user" | "serverOwner" | "passkeys">) {
   const { leftOpen, rightOpen } = usePrefs();
   const { view, setBottomSlot, settings, setSettings } = useShell();
   const matches = useMatches();
@@ -125,6 +129,7 @@ function Grid({ user, serverOwner }: Pick<Route.ComponentProps["loaderData"], "u
       <SettingsDialog
         user={user}
         serverOwner={serverOwner}
+        passkeys={passkeys}
         tab={settings}
         onTab={setSettings}
         onClose={() => setSettings(null)}

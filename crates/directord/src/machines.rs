@@ -17,7 +17,8 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::Response;
 use axum::routing::{get, patch, post};
 use axum::{Extension, Json, Router};
-use director_machine::folders::{FolderListing, Roots};
+use director_machine::folders::{FolderListing, Roots, SharedFolder};
+use director_machine::lock::{AccountPasskey, LockState};
 use director_machine::protocol::{
     self, Answer, FromMachine, Join, Joined, ModelCall, Offered, Op, Sent, Shared,
 };
@@ -26,10 +27,12 @@ use futures_util::{SinkExt, StreamExt};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
+use webauthn_rs::prelude::{PublicKeyCredential, RequestChallengeResponse};
 
 use crate::auth::{self, UserId};
 use crate::db::Db;
 use crate::http::ApiError;
+use crate::passkeys;
 use crate::relay::{Link, Relay, RelayError, StreamError, Streamed};
 use crate::teams;
 
@@ -58,6 +61,9 @@ const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
 /// What this computer answers on a server with a public URL.
 pub const NO_THIS_COMPUTER: &str =
     "this server offers no folders of its own; pick one of your machines";
+/// A tool call's result when its machine answered that it is locked (`Answer::NeedsUnlock`).
+pub const NOT_RUN_LOCKED: &str = "not run: the machine is locked; its owner unlocks it with \
+                                  their passkey, in Settings → Machines";
 
 /// Where requests for folders and file tools go: this computer, in process, or a machine
 /// elsewhere through the relay.
@@ -93,6 +99,13 @@ pub struct Machine {
     /// Whether it is online and offers a model server (`director-machine models`), whose models
     /// `GET /api/machines/:id/models` lists.
     pub offers_models: bool,
+    /// What it shares, as it last said while online (at most 100); none while it's offline, or
+    /// from a program too old to say. For display: the machine checks every path itself.
+    pub shares: Vec<SharedFolder>,
+    /// Its lock, by its last report while online (an unlock's seconds counted down since);
+    /// `Off` while it's offline, or for a program too old to have one. For display: the machine
+    /// enforces it.
+    pub lock: LockState,
     /// When its link last opened or closed. UTC, RFC 3339 with milliseconds.
     pub last_seen_at: String,
     pub created_at: String,
@@ -128,6 +141,49 @@ pub struct MachineUpdate {
 #[derive(Deserialize)]
 struct ListQuery {
     path: Option<String>,
+}
+
+/// `POST /api/folders` and `/api/machines/:id/folders`: the folder menu's New folder.
+#[derive(Deserialize, TS)]
+#[ts(export)]
+#[serde(deny_unknown_fields)]
+pub struct NewFolder {
+    /// The folder to make it in, as a listing names it (`FolderListing::path`); it must be
+    /// shared there.
+    pub parent: String,
+    /// One plain part: no separator, at most 255 bytes, a name the OS creates as given.
+    pub name: String,
+}
+
+/// `POST /api/machines/:id/unlock`'s answer: what the owner's passkey signs.
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct Unlocking {
+    /// For `POST /api/machines/:id/unlock/finish`, within 2 minutes.
+    pub challenge: u64,
+    /// For `navigator.credentials.get`, as JSON.
+    #[ts(type = "{ publicKey: PublicKeyCredentialRequestOptionsJSON }")]
+    pub options: RequestChallengeResponse,
+}
+
+/// `POST /api/machines/:id/unlock/finish`.
+#[derive(Deserialize, TS)]
+#[ts(export)]
+#[serde(deny_unknown_fields)]
+pub struct UnlockMachine {
+    /// `Unlocking::challenge`.
+    pub challenge: u64,
+    /// What `navigator.credentials.get` signed, as JSON.
+    #[ts(type = "AuthenticationResponseJSON")]
+    pub credential: PublicKeyCredential,
+}
+
+/// The answer to `NewFolder`.
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct MadeFolder {
+    /// The new folder as the OS resolves it, ready to add to a chat's folders.
+    pub path: String,
 }
 
 impl Machines {
@@ -220,8 +276,15 @@ impl Machines {
         Machine {
             online: self.is_online(machine.id),
             offers_models: self.offered(machine.id).is_some(),
+            shares: self.relay.shares(machine.id),
+            lock: self.relay.lock_state(machine.id),
             ..machine
         }
+    }
+
+    /// How machine `id`'s lock stands, by its last report (`Relay::lock_state`).
+    pub fn lock_state(&self, id: i64) -> LockState {
+        self.relay.lock_state(id)
     }
 
     /// What machine `id` offers, while its link is open.
@@ -314,15 +377,19 @@ impl Machines {
     /// so neither direction waits on the other. The machine is marked seen when its link closes.
     async fn serve_link(&self, machine: i64, socket: WebSocket) {
         let (sink, mut stream) = socket.split();
-        let Some(offered) = read_hello(&mut stream, machine, self.silent_for).await else {
+        let Some((offered, shares, lock)) = read_hello(&mut stream, machine, self.silent_for).await
+        else {
             return;
         };
         let link = self.relay.open(machine, offered);
         tracing::info!(
             machine_id = machine,
             offers_models = offered.is_some(),
+            shares = shares.len(),
             "machine linked"
         );
+        self.relay.set_shares(machine, shares);
+        self.relay.set_lock(machine, lock);
         tokio::select! {
             () = write_link(&link, sink, self.ping_every) => {}
             () = read_link(&self.relay, machine, stream, self.silent_for) => {}
@@ -440,13 +507,13 @@ async fn next_message(
     }
 }
 
-/// What machine `machine` offers, from the `Hello` its link must begin with; `None` when it
-/// begins with anything else, or closes first.
+/// What machine `machine` offers and shares, and how its lock stands, from the `Hello` its link
+/// must begin with; `None` when it begins with anything else, or closes first.
 async fn read_hello(
     stream: &mut SplitStream<WebSocket>,
     machine: i64,
     silent_for: Duration,
-) -> Option<Option<Offered>> {
+) -> Option<(Option<Offered>, Vec<SharedFolder>, LockState)> {
     let Message::Text(text) = next_message(stream, machine, silent_for).await? else {
         tracing::warn!(
             machine_id = machine,
@@ -455,7 +522,11 @@ async fn read_hello(
         return None;
     };
     match serde_json::from_str(text.as_str()) {
-        Ok(FromMachine::Hello { models }) => Some(models),
+        Ok(FromMachine::Hello {
+            models,
+            shares,
+            lock,
+        }) => Some((models, shares, lock)),
         _ => {
             tracing::warn!(
                 machine_id = machine,
@@ -562,13 +633,20 @@ pub fn unanswered_tool(machine: &str, err: &RelayError, writes: bool) -> String 
 
 pub fn routes() -> Router<Arc<Machines>> {
     Router::new()
-        .route("/folders", get(list_local_folder))
+        .route("/folders", get(list_local_folder).post(make_local_folder))
         .route("/machines", get(list))
         .route("/machines/join-codes", post(new_join_code))
         .route("/machines/join", post(join))
         .route("/machines/{id}", patch(rename).delete(remove))
-        .route("/machines/{id}/folders", get(list_machine_folder))
+        .route(
+            "/machines/{id}/folders",
+            get(list_machine_folder).post(make_machine_folder),
+        )
+        .route("/machines/{id}/unlock", post(start_unlock))
+        .route("/machines/{id}/unlock/finish", post(finish_unlock))
+        .route("/machines/{id}/lock", post(lock_machine))
         .route("/machine/link", get(link))
+        .route("/machine/passkeys", get(account_passkeys))
 }
 
 /// `GET /api/folders?path=`: a folder's subfolders on this computer, to pick a chat's folders
@@ -628,6 +706,156 @@ async fn list_folder(
     }
 }
 
+/// `POST /api/folders`: New folder on this computer (`Op::MakeFolder`): 201 with the folder.
+/// 403 as for `GET /api/folders`; 400 with the reason when the folder can't be made
+/// (`folders::make_folder`).
+async fn make_local_folder(
+    State(machines): State<Arc<Machines>>,
+    Extension(user): Extension<UserId>,
+    Json(input): Json<NewFolder>,
+) -> Result<(StatusCode, Json<MadeFolder>), ApiError> {
+    if let Some(why) = machines.this_computer_refusal(user).await? {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, why));
+    }
+    make_folder(&machines, None, input).await
+}
+
+/// `POST /api/machines/:id/folders`: the same on one of the caller's machines. 404 when it isn't
+/// theirs; 423 while it is locked; 503 while it is offline or busy; 504 when it doesn't answer in
+/// 10 s, when the folder may or may not have been made.
+async fn make_machine_folder(
+    State(machines): State<Arc<Machines>>,
+    Extension(user): Extension<UserId>,
+    UrlPath(id): UrlPath<i64>,
+    Json(input): Json<NewFolder>,
+) -> Result<(StatusCode, Json<MadeFolder>), ApiError> {
+    let machine = machines.find(user, id).await?.ok_or_else(no_such_machine)?;
+    make_folder(&machines, Some(&machine), input).await
+}
+
+async fn make_folder(
+    machines: &Machines,
+    machine: Option<&OnMachine>,
+    input: NewFolder,
+) -> Result<(StatusCode, Json<MadeFolder>), ApiError> {
+    let op = Op::MakeFolder {
+        parent: input.parent,
+        name: input.name,
+    };
+    let answer = machines
+        .ask(machine.map(|machine| machine.id), op, FOLDER_TIMEOUT)
+        .await;
+    match answer {
+        Ok(Answer::Made(made)) => made
+            .map(|path| (StatusCode::CREATED, Json(MadeFolder { path })))
+            .map_err(ApiError::bad_request),
+        // An older director-machine can't read the op, and says to update it.
+        Ok(Answer::Refused(why)) => Err(ApiError::bad_request(why)),
+        Ok(Answer::NeedsUnlock) => Err(locked(machine)),
+        Ok(_) => Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "the machine's answer isn't a new folder",
+        )),
+        Err(err) => {
+            let status = match err {
+                RelayError::Offline | RelayError::Busy => StatusCode::SERVICE_UNAVAILABLE,
+                RelayError::NoAnswer => StatusCode::GATEWAY_TIMEOUT,
+            };
+            let name = machine.map_or("this computer", |machine| &machine.name);
+            Err(ApiError::new(status, unanswered_tool(name, &err, true)))
+        }
+    }
+}
+
+/// `POST /api/machines/:id/unlock`: begins unlocking one of the caller's machines
+/// (`Op::UnlockStart`): what one of their passkeys pinned there must sign. 404 when it isn't
+/// theirs; 400 when it has no lock, or too many unlocks wait; 503 while it's offline or busy;
+/// 504 when it doesn't answer in 10 s.
+async fn start_unlock(
+    State(machines): State<Arc<Machines>>,
+    Extension(user): Extension<UserId>,
+    UrlPath(id): UrlPath<i64>,
+) -> Result<Json<Unlocking>, ApiError> {
+    let machine = machines.find(user, id).await?.ok_or_else(no_such_machine)?;
+    match ask_lock(&machines, &machine, Op::UnlockStart).await? {
+        Answer::Challenge(Ok(challenge)) => Ok(Json(Unlocking {
+            challenge: challenge.id,
+            options: challenge.options,
+        })),
+        Answer::Challenge(Err(why)) | Answer::Refused(why) => Err(ApiError::bad_request(why)),
+        _ => Err(not_a_lock_answer()),
+    }
+}
+
+/// `POST /api/machines/:id/unlock/finish`: the passkey's answer to the machine's challenge,
+/// which the machine checks itself. 200 with its lock now; 400 with why when it refused; the
+/// rest as for `start_unlock`.
+async fn finish_unlock(
+    State(machines): State<Arc<Machines>>,
+    Extension(user): Extension<UserId>,
+    UrlPath(id): UrlPath<i64>,
+    Json(input): Json<UnlockMachine>,
+) -> Result<Json<LockState>, ApiError> {
+    let machine = machines.find(user, id).await?.ok_or_else(no_such_machine)?;
+    let op = Op::UnlockFinish {
+        challenge: input.challenge,
+        credential: Box::new(input.credential),
+    };
+    match ask_lock(&machines, &machine, op).await? {
+        Answer::Lock(lock) => {
+            tracing::info!(machine_id = machine.id, ?lock, "machine unlocked");
+            Ok(Json(lock))
+        }
+        Answer::Refused(why) => Err(ApiError::bad_request(why)),
+        _ => Err(not_a_lock_answer()),
+    }
+}
+
+/// `POST /api/machines/:id/lock`: Lock now, on one of the caller's machines. 200 with its lock
+/// now (`off` when it has none); the rest as for `start_unlock`.
+async fn lock_machine(
+    State(machines): State<Arc<Machines>>,
+    Extension(user): Extension<UserId>,
+    UrlPath(id): UrlPath<i64>,
+) -> Result<Json<LockState>, ApiError> {
+    let machine = machines.find(user, id).await?.ok_or_else(no_such_machine)?;
+    match ask_lock(&machines, &machine, Op::Lock).await? {
+        Answer::Lock(lock) => Ok(Json(lock)),
+        Answer::Refused(why) => Err(ApiError::bad_request(why)),
+        _ => Err(not_a_lock_answer()),
+    }
+}
+
+/// `op`'s answer from `machine`; an unreachable machine as for the folder menu.
+async fn ask_lock(machines: &Machines, machine: &OnMachine, op: Op) -> Result<Answer, ApiError> {
+    machines
+        .ask(Some(machine.id), op, FOLDER_TIMEOUT)
+        .await
+        .map_err(|err| {
+            let status = match err {
+                RelayError::Offline | RelayError::Busy => StatusCode::SERVICE_UNAVAILABLE,
+                RelayError::NoAnswer => StatusCode::GATEWAY_TIMEOUT,
+            };
+            ApiError::new(status, unavailable(&machine.name, &err))
+        })
+}
+
+fn not_a_lock_answer() -> ApiError {
+    ApiError::new(
+        StatusCode::BAD_GATEWAY,
+        "the machine's answer isn't its lock's; update director-machine there",
+    )
+}
+
+/// 423: `machine` is locked.
+fn locked(machine: Option<&OnMachine>) -> ApiError {
+    let name = machine.map_or("this computer", |machine| &machine.name);
+    ApiError::new(
+        StatusCode::LOCKED,
+        format!("{name} is locked; unlock it with your passkey first"),
+    )
+}
+
 /// `GET /api/machines`: whether the caller may use this computer, and their machines.
 async fn list(
     State(machines): State<Arc<Machines>>,
@@ -648,6 +876,8 @@ async fn list(
                     os: row.get(2)?,
                     online: false,
                     offers_models: false,
+                    shares: Vec::new(),
+                    lock: LockState::Off,
                     last_seen_at: row.get(3)?,
                     created_at: row.get(4)?,
                 })
@@ -666,11 +896,26 @@ async fn list(
 }
 
 /// `POST /api/machines/join-codes`: a code that joins one machine to the caller's account, for
-/// 10 minutes. Expired codes are dropped.
+/// 10 minutes. Expired codes are dropped. On a server with a public URL, 403 until the account
+/// has a passkey.
 async fn new_join_code(
     State(machines): State<Arc<Machines>>,
     Extension(user): Extension<UserId>,
 ) -> Result<(StatusCode, Json<JoinCode>), ApiError> {
+    // On a server with a public URL, a password alone mustn't add a machine, and the machine's
+    // lock pins the account's passkeys when it joins.
+    if machines.this_computer.is_none() {
+        let passkeys = machines
+            .db
+            .call(move |conn| passkeys::count(conn, user))
+            .await?;
+        if passkeys == 0 {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "add a passkey first (Settings → Account): on this server, adding a machine takes one",
+            ));
+        }
+    }
     let (code, code_hash) = auth::new_token()?;
     let expires_at = machines
         .db
@@ -770,6 +1015,8 @@ async fn rename(
                         os: row.get(2)?,
                         online: false,
                         offers_models: false,
+                        shares: Vec::new(),
+                        lock: LockState::Off,
                         last_seen_at: row.get(3)?,
                         created_at: row.get(4)?,
                     })
@@ -819,6 +1066,49 @@ async fn remove(
     machines.relay.remove(id);
     tracing::info!(machine_id = id, "machine removed");
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// `GET /api/machine/passkeys`, with a machine's token (`Authorization: Bearer`), never a login:
+/// its owner's passkeys, oldest first, for `director-machine lock on` to pin. Public keys only.
+/// 401 for a token that isn't a machine's.
+async fn account_passkeys(
+    State(machines): State<Arc<Machines>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<AccountPasskey>>, ApiError> {
+    let machine = machines.authenticate(&headers).await?;
+    let rows = machines
+        .db
+        .call(move |conn| {
+            conn.prepare_cached(
+                "SELECT p.name, p.created_at, p.passkey
+                 FROM passkeys p JOIN machines m ON m.user_id = p.user_id
+                 WHERE m.id = ?1 ORDER BY p.id",
+            )?
+            .query_map([machine], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .await?;
+    let passkeys = rows
+        .into_iter()
+        .map(|(name, created_at, json)| {
+            let passkey = serde_json::from_str(&json).map_err(|err| {
+                tracing::error!(error = %err, "a stored passkey can't be read");
+                ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+            })?;
+            Ok(AccountPasskey {
+                name,
+                created_at,
+                passkey,
+            })
+        })
+        .collect::<Result<Vec<_>, ApiError>>()?;
+    Ok(Json(passkeys))
 }
 
 /// `GET /api/machine/link`, with the machine's token (`Authorization: Bearer`), checked before the
@@ -919,6 +1209,231 @@ mod tests {
         assert!(body["error"].as_str().unwrap().contains("does not exist"));
     }
 
+    /// New folder: on this computer for the operator alone, on a machine for its owner alone,
+    /// and only where that machine shares; what it refuses is a 400 with its reason.
+    #[tokio::test]
+    async fn new_folder_is_made_on_this_computer_or_the_callers_machine() {
+        let root = tempfile::tempdir().unwrap();
+        for dir in ["dev", "data", "laptop-data"] {
+            fs::create_dir_all(root.path().join(dir)).unwrap();
+        }
+        let resolved = |rel: &str| dunce::canonicalize(root.path().join(rel)).unwrap();
+        let given = |rel: &str| root.path().join(rel).to_str().unwrap().to_owned();
+        let db = Db::open_in_memory().unwrap();
+        let (operator, other, laptop, offline) = db
+            .call(|conn| {
+                let ann = insert_user(conn, "ann@example.com");
+                let bob = insert_user(conn, "bob@example.com");
+                let add = |name: &str| {
+                    conn.query_row(
+                        "INSERT INTO machines (user_id, name, os, token_hash)
+                         VALUES (?1, ?2, 'linux', ?2) RETURNING id",
+                        params![ann.0, name],
+                        |row| row.get::<_, i64>(0),
+                    )
+                };
+                let (laptop, offline) = (add("Laptop")?, add("Desk")?);
+                Ok((ann, bob, laptop, offline))
+            })
+            .await
+            .unwrap();
+        let machines = Arc::new(Machines::new(db, Some(resolved("data").into())));
+        // The laptop shares `dev` alone.
+        let shared = Shared::new(resolved("laptop-data"), Roots::Under(vec![resolved("dev")]));
+        let serving = tokio::spawn({
+            let machines = Arc::clone(&machines);
+            async move { machines.serve_in_process(laptop, shared, None).await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !machines.is_online(laptop) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the laptop links");
+        let post_as = |user: UserId, uri: String, parent: String, name: &str| {
+            let machines = Arc::clone(&machines);
+            let body = serde_json::json!({ "parent": parent, "name": name }).to_string();
+            async move {
+                let req = Request::post(uri)
+                    .header(header::HOST, "127.0.0.1:7777")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body))
+                    .unwrap();
+                let app = routes().layer(Extension(user)).with_state(machines);
+                let res = app.oneshot(req).await.unwrap();
+                let status = res.status();
+                let bytes = res.into_body().collect().await.unwrap().to_bytes();
+                (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+            }
+        };
+        let on_laptop = format!("/machines/{laptop}/folders");
+
+        // This computer is the operator's alone.
+        let (status, body) = post_as(other, "/folders".into(), given("dev"), "a").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(!root.path().join("dev/a").exists());
+        let (status, body) = post_as(operator, "/folders".into(), given("dev"), "a").await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["path"], resolved("dev/a").to_str().unwrap());
+        let (status, body) = post_as(operator, "/folders".into(), given("dev"), "a").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body["error"].as_str().unwrap().contains("already exists"));
+
+        // On the laptop, for its owner, inside what it shares; elsewhere, refused with why.
+        let (status, body) = post_as(operator, on_laptop.clone(), given("dev"), "b").await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["path"], resolved("dev/b").to_str().unwrap());
+        let (status, body) = post_as(operator, on_laptop.clone(), given(""), "c").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body["error"].as_str().unwrap().contains("isn't shared"));
+        assert!(!root.path().join("c").exists());
+
+        // Someone else's machine is a 404, and an offline one a 503; neither makes anything.
+        let (status, _) = post_as(other, on_laptop, given("dev"), "d").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let uri = format!("/machines/{offline}/folders");
+        let (status, body) = post_as(operator, uri, given("dev"), "d").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert!(body["error"].as_str().unwrap().contains("Desk is offline"));
+        assert!(!root.path().join("dev/d").exists());
+        serving.abort();
+    }
+
+    /// Unlock, its finish and Lock now go to the owner's machine, which checks the passkey
+    /// itself; the list shows its lock; New folder on it while locked is a 423.
+    #[tokio::test]
+    async fn a_machine_is_unlocked_and_locked_through_its_owner_alone() {
+        use director_machine::lock::Lock;
+        use director_machine::lock::soft::SoftPasskey;
+        use director_machine::protocol::Limits;
+        use webauthn_rs::prelude::{Url, Uuid, WebauthnBuilder};
+
+        let root = tempfile::tempdir().unwrap();
+        for dir in ["dev", "laptop-data"] {
+            fs::create_dir_all(root.path().join(dir)).unwrap();
+        }
+        let resolved = |rel: &str| dunce::canonicalize(root.path().join(rel)).unwrap();
+        let db = Db::open_in_memory().unwrap();
+        let (owner, other, laptop) = db
+            .call(|conn| {
+                let ann = insert_user(conn, "ann@example.com");
+                let bob = insert_user(conn, "bob@example.com");
+                let laptop = conn.query_row(
+                    "INSERT INTO machines (user_id, name, os, token_hash)
+                     VALUES (?1, 'Laptop', 'linux', 'h') RETURNING id",
+                    [ann.0],
+                    |row| row.get::<_, i64>(0),
+                )?;
+                Ok((ann, bob, laptop))
+            })
+            .await
+            .unwrap();
+        let server = "http://localhost:7777";
+        let url = Url::parse(server).unwrap();
+        let webauthn = WebauthnBuilder::new("localhost", &url)
+            .unwrap()
+            .build()
+            .unwrap();
+        let (options, state) = webauthn
+            .start_passkey_registration(Uuid::new_v4(), "ann@example.com", "Ann", None)
+            .unwrap();
+        let mut soft = SoftPasskey::new(server);
+        let answer = soft.register(&serde_json::to_value(&options).unwrap());
+        let passkey = webauthn
+            .finish_passkey_registration(&serde_json::from_value(answer).unwrap(), &state)
+            .unwrap();
+        let shared = Shared::with_limits(
+            resolved("laptop-data"),
+            Roots::Under(vec![resolved("dev")]),
+            Limits {
+                shell: true,
+                lock: Some(Arc::new(Lock::new(server, vec![passkey], 12, 0).unwrap())),
+            },
+        );
+        let machines = Arc::new(Machines::new(db, None));
+        let serving = tokio::spawn({
+            let machines = Arc::clone(&machines);
+            async move { machines.serve_in_process(laptop, shared, None).await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !machines.is_online(laptop) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the laptop links");
+        let post_as = |user: UserId, uri: String, body: Option<Value>| {
+            let machines = Arc::clone(&machines);
+            async move {
+                let mut req = Request::post(uri).header(header::HOST, "127.0.0.1:7777");
+                let body = match body {
+                    Some(body) => {
+                        req = req.header(header::CONTENT_TYPE, "application/json");
+                        Body::from(body.to_string())
+                    }
+                    None => Body::empty(),
+                };
+                let app = routes().layer(Extension(user)).with_state(machines);
+                let res = app.oneshot(req.body(body).unwrap()).await.unwrap();
+                let status = res.status();
+                let bytes = res.into_body().collect().await.unwrap().to_bytes();
+                (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+            }
+        };
+        let uri = |path: &str| format!("/machines/{laptop}{path}");
+        let new_folder = || {
+            let dev = root.path().join("dev").to_str().unwrap().to_owned();
+            post_as(
+                owner,
+                uri("/folders"),
+                Some(serde_json::json!({ "parent": dev, "name": "repo" })),
+            )
+        };
+
+        // Someone else's machine: 404 on each.
+        for path in ["/unlock", "/lock"] {
+            assert_eq!(
+                post_as(other, uri(path), None).await.0,
+                StatusCode::NOT_FOUND
+            );
+        }
+        // Locked: New folder is a 423, and the list shows it locked once the machine said so.
+        let (status, body) = new_folder().await;
+        assert_eq!(status, StatusCode::LOCKED, "{body}");
+        assert_eq!(machines.lock_state(laptop), LockState::Locked);
+
+        // Unlock: the challenge, then the passkey's answer, which the machine checks.
+        let (status, body) = post_as(owner, uri("/unlock"), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["options"]["publicKey"]["rpId"], "localhost");
+        let finish = serde_json::json!({
+            "challenge": body["challenge"],
+            "credential": soft.sign(&body["options"]),
+        });
+        let (status, answer) = post_as(owner, uri("/unlock/finish"), Some(finish.clone())).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer["state"], "unlocked");
+        assert_eq!(answer["for_secs"], 12 * 3600);
+        // The same answer again is refused by the machine.
+        let (status, _) = post_as(owner, uri("/unlock/finish"), Some(finish)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(matches!(
+            machines.lock_state(laptop),
+            LockState::Unlocked { .. }
+        ));
+        assert_eq!(new_folder().await.0, StatusCode::CREATED);
+
+        // Lock now.
+        let (status, answer) = post_as(owner, uri("/lock"), None).await;
+        assert_eq!(
+            (status, &answer["state"]),
+            (StatusCode::OK, &serde_json::json!("locked"))
+        );
+        assert_eq!(machines.lock_state(laptop), LockState::Locked);
+        serving.abort();
+    }
+
     /// A server with a public URL: the operator's folder menu is refused, and so is anything else
     /// asked of this computer, a write included, however the chat's folders got stored.
     #[tokio::test]
@@ -1011,7 +1526,12 @@ mod tests {
             let bearer = format!("Bearer {token}").parse().unwrap();
             request.headers_mut().insert(header::AUTHORIZATION, bearer);
             let mut socket = tokio_tungstenite::connect_async(request).await.unwrap().0;
-            let hello = serde_json::to_string(&FromMachine::Hello { models }).unwrap();
+            let hello = serde_json::to_string(&FromMachine::Hello {
+                models,
+                shares: vec![],
+                lock: director_machine::lock::LockState::Off,
+            })
+            .unwrap();
             socket
                 .send(tungstenite::Message::text(hello))
                 .await

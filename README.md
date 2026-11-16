@@ -85,6 +85,18 @@ owner can delete their account. If the
 owner loses theirs, stop the daemon and delete the `users` row in `data/director.db`; when no
 account is left, the next visit offers sign-up again.
 
+**Passkeys.** In Settings → Account, anyone can add a passkey (Windows Hello, Face ID, a phone, a
+security key), after their password. Signing in then takes the password and then the passkey.
+- They work at the server's public URL, or at `http://localhost:<port>` on a server without one;
+  not at `127.0.0.1`, a Tailscale name or another address.
+- The first one added signs out the account's other devices. Removing one takes the password;
+  with none left, the password alone signs in again.
+- A reset link removes the account's passkeys too.
+- On a server with a public URL, adding a machine takes a passkey on the account.
+- If the owner loses every passkey, run `directord passkeys-off <email>` on the server, with the
+  daemon's `DIRECTOR_DATA_DIR`. It removes that account's passkeys and signs it out everywhere,
+  and the password alone signs in again. The daemon may keep running.
+
 Daemon settings are environment variables:
 
 | Variable                    | Default                      | Meaning                                                                                 |
@@ -196,7 +208,7 @@ so make them from the public one.
 On a phone, open the public address and use Add to Home Screen (or Install): Director then opens
 in a window of its own, with its icon.
 
-Sign-up, sign-in, reset links, invite links and machine joins share a limit of 10 a minute per client address
+Sign-up, sign-in (both steps), reset links, invite links and machine joins share a limit of 10 a minute per client address
 (then a 429), and failed sign-ins are limited per email too. Behind a proxy the address is the last
 `X-Forwarded-For` entry, which Caddy and `tailscale serve` set to the client's; a proxy that doesn't
 set it puts every client on one shared limit. Without `DIRECTOR_PUBLIC_URL`, every request counts
@@ -287,6 +299,13 @@ It keeps the last three releases. Stopping sends SIGTERM: turns stop, then the d
   changes, and a snapshot's saved keys open only with it.
 - `sudo bash /opt/director/current/deploy/restore.sh <snapshot>` puts a snapshot back. It moves
   the current database aside rather than deleting it.
+
+**Lost passkeys.** As root, from a folder the `director` user can read (it looks for a `.env`
+there):
+
+```bash
+cd / && sudo -u director env DIRECTOR_DATA_DIR=/var/lib/director /opt/director/current/directord passkeys-off you@example.com
+```
 - On a new server, put `secret.key` in `/var/lib/director` (the `director` user's, 0600) before
   restoring.
 
@@ -319,6 +338,10 @@ The chat's file tools and its `shell` run on that computer.
   asks you. The reviewer sees such a write first, so you're asked with what it would do, and
   its denial stands.
 - **Environment:** a command gets only an allowlisted environment, so the computer's API keys don't reach it.
+- **Shell switch:** `director-machine shell off`, run on that computer, refuses every shell call
+  there, whatever the server asks; the file tools still work. `shell on` undoes it, `status`
+  shows it, and a running `director-machine` applies either within 2 seconds. The server still
+  offers the shell tool to chats on that machine; its calls are refused with how to turn it on.
 - **Stopping:** Stop, its timeout or the command ending kills it with everything it started.
 
 ```bash
@@ -328,11 +351,25 @@ cargo build --release -p director-machine
 Then, on that computer:
 
 1. Make a join code in Settings → Machines, which shows the whole command to run. A code works once, for 10 minutes.
-2. Run `director-machine join <server> <code>`, optionally with `--name <name>`. It shares the home folder.
-3. Change what it shares with `director-machine share <folder>` and `unshare <folder>`; `status` lists them.
+2. Run `director-machine join <server> <code>`, optionally with `--name <name>`. It lists your
+   home folder and each local drive, each saying what sharing it reaches, and you pick any of
+   them by number, or type folders; Enter alone shares the home folder. `--share <folder>`,
+   given any number of times, skips the list.
+3. Change what it shares with `director-machine share <folder>...` and `unshare <folder>...`,
+   several at once, all or none. `share` alone shows the list again, marking what is shared;
+   `status` lists the shares and marks whole drives.
 4. Run `director-machine run` to serve. Stop it with Ctrl+C; it finishes answering what it started.
 
-A chat picks its machine at the top of the folder menu. The server must be `https://`, or plain
+A whole drive is allowed: what you share is yours to choose. Chats' file tools and shell then
+reach everything on it that the program's user can, your home folder included when it's on that
+drive. A running `director-machine` applies a share change within 2 seconds, so an unshared
+folder stops being served at once; if `machine.json` doesn't parse, it serves nothing until it's
+fixed. The server, the token and the model server still need a restart.
+
+A chat picks its machine at the top of the folder menu. While the menu lists a folder, **New
+folder** makes one in it, if that folder is shared, and adds it to the chat: from a phone, a chat
+can start in a repo that doesn't exist yet. The machine makes one level only, and refuses a name
+that already exists. The server must be `https://`, or plain
 `http://` to the same computer. Removing the machine (Settings → Machines) stops its token at
 once, its chats lose their folders, and those whose model ran on it need another; the program
 then exits saying so.
@@ -366,7 +403,47 @@ Its config, holding the machine's token, is `machine.json`:
 
 - **Where:** `%APPDATA%\Director` on Windows; `$XDG_CONFIG_HOME/director` or `~/.config/director` elsewhere; or the file `DIRECTOR_MACHINE_CONFIG` names.
 - **Access:** only its owner can read it on Unix, and `%APPDATA%` is the user's own on Windows.
-- **Served:** nothing in that folder is ever served.
+  Replacing it (`share`, `shell`, ...) keeps its owner and mode on Unix.
+- **Served:** the file tools never reach that folder. The shell runs as the program's user, so
+  it can read whatever that user can, this file included, unless the program runs as a user of
+  its own.
+
+### The lock
+
+On a server where your account has a passkey, `join` turns the machine's lock on. Chats then
+can't use the machine until one of your passkeys unlocks it from the web, for 12 hours at a time.
+The machine checks the passkey itself, against public keys it pinned when the lock was turned on
+at the computer, so a stolen login or a compromised server can't open it.
+
+- **While locked,** it still lists and checks folders, stops shells and answers model calls. It
+  runs no tool, reads no instructions and makes no folder.
+- **Unlock** is in Settings → Machines (beside Lock now), in a chat's message box in place of
+  Send, and in the folder menu. Your authenticator signs the machine's challenge (Windows Hello,
+  Face ID, your phone), and the machine checks it.
+- **A chat on a locked machine** can't start a turn. A turn whose machine locks mid-way records
+  the call it was on, and the reply's later ones, as not run, and stops with a notice.
+- **`director-machine lock on [--hours <1-72>]`** pins the account's passkeys as they are now
+  (after you add one, say) and locks the machine. It prints the passkeys' names, for you to check
+  they're yours. `lock off` removes the lock, `status` shows it, and `join --no-lock` joins
+  without one.
+- **A removed passkey still opens** the machines that pinned it, until `lock on` runs there
+  again. After removing a lost one, run it on each machine.
+- **It locks again** on a restart, on `lock on` (even with nothing changed), when its lock
+  settings change, on Lock now, or when the window ends. The window is measured on the machine's
+  own clock. Lock now, `lock on` and a settings change also stop the shells running.
+- **It isn't a sandbox.** While unlocked, chats' tools run as they otherwise do. Without
+  "Running it as its own user", a shell could also change the config to keep it open.
+- **An older `director-machine` ignores the lock,** so downgrading drops it, and the web then
+  shows the lock as off.
+
+### Running it as its own user
+
+[docs/machine-isolation.md](docs/machine-isolation.md) sets `director-machine` up to run as a
+separate, unprivileged user, on Windows and on Linux, so its shell reaches only what you share:
+not your profile, your SSH keys or other folders, and not its own config or program, which only
+an administrator can change. It covers whole-drive shares, git's ownership check
+(`safe.directory`) and the account's own push credentials. The Linux steps were checked in a
+container; the Windows steps haven't run yet.
 
 To start it at login, with the config in use now:
 
