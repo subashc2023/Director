@@ -667,6 +667,9 @@ function PasskeyRow({ passkey, onRemoved }: { passkey: PasskeyInfo; onRemoved: (
             <button type="submit" className="danger" disabled={pending}>
               Remove
             </button>
+            <p className="muted small">
+              Locked machines accept it until <code>director-machine lock on</code> runs there.
+            </p>
           </form>
         ) : (
           <button type="button" onClick={() => setConfirming(true)}>

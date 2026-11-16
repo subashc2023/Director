@@ -426,6 +426,8 @@ at the computer, so a stolen login or a compromised server can't open it.
   (after you add one, say) and locks the machine. It prints the passkeys' names, for you to check
   they're yours. `lock off` removes the lock, `status` shows it, and `join --no-lock` joins
   without one.
+- **A removed passkey still opens** the machines that pinned it, until `lock on` runs there
+  again. After removing a lost one, run it on each machine.
 - **It locks again** on a restart, on `lock on` (even with nothing changed), when its lock
   settings change, on Lock now, or when the window ends. The window is measured on the machine's
   own clock. Lock now, `lock on` and a settings change also stop the shells running.
