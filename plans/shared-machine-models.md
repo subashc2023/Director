@@ -1,7 +1,8 @@
 # Sharing a machine's models with a team
 
 Status: **approved with the picks below** (2026-11-16); built on branch `shared-machine-models`
-(steps 1-6, see Progress). Not merged, pushed or deployed. Follows phase C
+(steps 1-6, see Progress), merged into `direct-providers` as a fast-forward to 7fe2f88.
+Not pushed or deployed. Follows phase C
 (`plans/machines-as-supply.md`), which left this out ("Not in this phase").
 
 ## Goal
