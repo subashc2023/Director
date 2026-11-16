@@ -11498,6 +11498,11 @@ mod tests {
     /// so calls to `vendor/model` have a price (`vendor_model_prices`). Read before the first call
     /// (for the model's window), then kept.
     fn read_prices_from_the_fake(h: &mut Harness) {
+        read_prices_from_the_fake_limited(h, retrying_after(Duration::ZERO));
+    }
+
+    /// `read_prices_from_the_fake`, with turns limited by `limits`.
+    fn read_prices_from_the_fake_limited(h: &mut Harness, limits: TurnLimits) {
         let keys = Keys::detached(&[(INFERENCE_KEY_VAR, "sk-test")]);
         let price_list = OpenRouter::new(h.fake.base.clone(), Arc::clone(&keys)).unwrap();
         let base = h.fake.base.clone();
@@ -11517,7 +11522,7 @@ mod tests {
                 machines,
                 DEFAULT_MAX_TURNS,
             )
-            .with_limits(retrying_after(Duration::ZERO)),
+            .with_limits(limits),
         );
     }
 
@@ -12571,6 +12576,111 @@ mod tests {
         assert!(
             prompt.contains("New words.\n\nYou were hired by agent #1 as a committer"),
             "{prompt}"
+        );
+    }
+
+    /// End to end (`plans/superagent.md`, Phase 3): the foreman hires a committer into its git
+    /// repo, which is offered the committer's tools of the foreman's, is told the committer's
+    /// text, and commits through `shell_run` once the user allows the call; its report wakes the
+    /// foreman. One model call a turn, so the foreman's turn ends at the hire and no two calls
+    /// race to the fake; an allowed call's turn gets a fresh one.
+    #[tokio::test]
+    async fn a_committer_hired_into_a_repo_commits_through_shell_run() {
+        let brief = json!({ "brief": "Commit notes.md as \"Add notes\".", "type": "committer",
+                            "budget_usd": 0.01 });
+        let commit = json!({ "command": "git add notes.md; git commit -q -m \"Add notes\"" });
+        let limits = TurnLimits {
+            model_calls: 1,
+            ..retrying_after(Duration::ZERO)
+        };
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            calls_reply(&[("d", "agents_delegate", &brief.to_string())]),
+            calls_reply(&[("s1", "shell_run", &commit.to_string())]),
+            text_reply("Committed."),
+            text_reply("Noted."),
+        ])
+        .await;
+        read_prices_from_the_fake_limited(&mut h, limits);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let ws = std::path::PathBuf::from(give_folder(&h).await);
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&ws)
+                .output()
+                .expect("git runs");
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.test"]);
+        std::fs::write(ws.join("notes.md"), "notes\n").unwrap();
+        // The committer gets the foreman's policies: its commit waits for the user.
+        patch_tools(
+            &h,
+            SESSION,
+            json!({ "tool_policies": { "shell_run": "ask" } }),
+        )
+        .await;
+        h.say("Commit the notes.").await;
+        let [committer] = hired_by(&h, SESSION).await[..] else {
+            panic!("one agent hired")
+        };
+        until(&h, committer, &["user", "assistant"]).await;
+        // Both turns end: the foreman's at its one call, the committer's waiting on its commit.
+        h.chat.wait_idle().await;
+
+        let decision = Decision {
+            call_id: "s1".into(),
+            allow: true,
+        };
+        h.chat.decide(h.user, committer, decision).await.unwrap();
+        h.chat.wait_idle().await;
+
+        assert_eq!(git(&["log", "-1", "--format=%s"]), "Add notes\n");
+        let offered = h.request_tools(2).unwrap();
+        assert_eq!(
+            offered,
+            [
+                "files_list",
+                "files_read",
+                "files_search",
+                "files_write",
+                "files_edit",
+                "shell_run"
+            ]
+        );
+        let (_, listed) = call(
+            &app(&h),
+            Method::GET,
+            &format!("/sessions/{committer}"),
+            None,
+        )
+        .await;
+        let policies = &listed["session"]["tool_policies"];
+        assert_eq!(
+            (&policies["files_write"], &policies["shell_run"]),
+            (&json!("deny"), &json!("ask"))
+        );
+        let prompt = h.request_messages(2)[0]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            prompt.contains("You were hired by agent #1 as a committer for one job"),
+            "{prompt}"
+        );
+        let foreman = h.transcript().await;
+        assert!(
+            foreman
+                .iter()
+                .any(|e| matches!(e, ChatEntry::User { text, .. }
+                if text.starts_with(&format!("Report from worker #{committer}"))
+                    && text.ends_with("Committed."))),
+            "{:?}",
+            kinds(&foreman)
         );
     }
 

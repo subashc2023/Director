@@ -94,7 +94,14 @@ pushed).
     reviews. Checked by a unit test with rows of two accounts, a 31-day-old hire, a queued
     report and a brief (fails without the date filter).
   - 3f end to end: a harness test where the foreman hires a `committer` in a temp git repo and
-    the scripted model commits through `shell_run`.
+    the scripted model commits through `shell_run`. **Built**
+    (`a_committer_hired_into_a_repo_commits_through_shell_run`): a real `git init` in the
+    chat's folder, the hire through `agents_delegate` with the type, the committer's offered
+    tools and policies and prompt checked, its commit run by the real shell once allowed
+    (`git log -1` shows it), and its report back in the foreman's chat. One model call a turn,
+    so no two calls race to the fake. Not on a QA daemon: the harness runs the same path, and
+    the plan's QA run would add only the HTTP layer the other tests cover.
+- Phase 3 is done; Phases 4 (team wiki) and 5 (manual and library) are next.
 
 ## Goal
 
