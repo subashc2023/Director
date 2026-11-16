@@ -201,11 +201,6 @@ impl Lock {
     pub fn close(&self) {
         self.state().open_until = None;
     }
-
-    /// How long an unlock lasts.
-    pub fn window(&self) -> Duration {
-        self.window
-    }
 }
 
 #[cfg(test)]

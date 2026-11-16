@@ -1,9 +1,10 @@
 # Machine trust
 
-Status: **approved 2026-11-15, with passkeys (question 1); being built.** Revised before approval
-the same day: you choose what each machine shares, whole drives included (piece 5). This plan
-touches no server and doesn't change `plans/managed-deployment.md`; deploy day continues
-separately. Progress is under "Progress" at the end.
+Status: **approved 2026-11-15, with passkeys (question 1); built the same day, not deployed.**
+Revised before approval the same day: you choose what each machine shares, whole drives included
+(piece 5). This plan touches no server and doesn't change `plans/managed-deployment.md`; deploy
+day continues separately. Progress, what isn't verified, and follow-ups are under "Progress" at
+the end.
 
 ## Goal
 
@@ -1019,3 +1020,65 @@ Approved 2026-11-15 with passkeys (question 1) and the other picks as written.
       server and compares no clocks; the web shows "11 h 59 m left".
     - The relay counts an unlock down on tokio's clock, so its test runs on a paused clock.
     - The browser check of Unlock is part of the end-to-end run (step 12).
+12. **End-to-end check, passed; diff read.**
+    - **Found while preparing it (e439728):** a new chat's first turn (`POST /api/sessions`)
+      skipped the up-front lock check that a message to an existing chat had. Both now go
+      through `check_unlocked`, and the locked-machine test covers the new chat too.
+    - **The run:** the QA daemon on `http://localhost:7787` with a fresh data directory and no
+      provider keys; a fake Ollama scripting the model's calls (free); the real
+      `director-machine` joining it; headless Chrome with a virtual authenticator at 390 px.
+      The scratchpad's `e2e-machine-trust.mjs` runs it all; every item passed on the first run:
+      1. Password, then Continue with passkey; no login after the password alone.
+      2. `join --share <dev> --share C:\` turned the lock on, pinning the passkey by name; the
+         machine linked locked with both shares. In the folder menu, Unlock opened it (43,200 s
+         left), New folder made `e2e-repo` there and added it, and the chat ran `git init` in it
+         through the shell (allowed by hand: no OpenRouter key, so the sentinel left it to me).
+      3. After Lock now, Send answered "this chat's machine is locked…" and Unlock took Send's
+         place; Unlock there, and the message ran.
+      4. `shell off` with no restart: the shell call was refused ("the shell is off on this
+         machine"), and `read_file` of `.git/HEAD` in the same reply worked.
+      5. A second account, signed up with an invite: 404 for unlock, lock and New folder on the
+         first's machine.
+      6. Settings → Machines listed both shares and tagged `C:\` "whole drive"; `unshare C:\`
+         with no restart: within 3 s the machine reported one share and listing `C:\` was
+         refused "isn't shared".
+    - **Read the whole diff** (fb43e27..HEAD, deleted lines included): no permission check,
+      validation, limit or timeout was removed or loosened. Every new route checks its caller
+      beside the route; the two new public ones check their own credential (a sign-in attempt,
+      a machine's token). The silence limit on the program's link now runs from the last message
+      heard instead of restarting with each 2-second config check.
+
+### Not verified
+
+- **Windows isolation** (step 7): Windows Sandbox isn't enabled on TOWER. Whether a `C:\` grant
+  reaches a profile folder, and whether the scheduled task needs the batch logon right granted
+  by hand, are untested.
+- **The systemd unit** for an isolated Linux machine: containers have no systemd.
+- **Passkeys on a real phone or Windows Hello,** and on Safari: only Chrome's virtual
+  authenticator and the software authenticator signed. The relying party on the public server
+  (`director.subash.us`) is untested; nothing here touched it.
+- **`passkeys-off` on the deploy kit's server:** the README's command is untested there.
+- **A push with the isolated account's own GitHub token:** the container pushed to a local
+  repository.
+- **Deploying:** not done, and not part of this plan. The server goes first; a machine on an old
+  program refuses the new ops with "update director-machine", and an old `Hello` reads as no
+  lock and no shares.
+
+### Follow-ups found while building
+
+- On Windows, a path longer than 260 characters comes back from the OS in its `\\?\` form and
+  never matches a share stored in its plain form, so it's refused as not shared (step 2).
+- `save` replaces `machine.json` with `std::fs::rename`, not `MoveFileExW` with
+  `MOVEFILE_WRITE_THROUGH` as ENGINEERING.md asks for files that must survive a crash; it did
+  before this plan too.
+- A chat folder that is itself a `.git` directory lets writes inside it skip the `.git`
+  protection, since `fs_scope` checks the path below the folder (pre-existing; New folder
+  doesn't make this easier, but the folder menu can pick such a folder).
+- There's no cap on how many passkeys an account holds; each needs the password and an
+  authenticator, but a cap (20, say) would bound the lock's allow list.
+- Two flaky tests predate this plan: `http::tests::a_request_logs_its_route_pattern_and_status_never_its_path`
+  (tracing's log capture under parallel tests) and
+  `tests::stopping_stops_the_turns_ends_the_streams_and_returns` (a timing window under load).
+- The plan's Later list stands: `install` support for the dedicated user, changing shares from
+  the web with a passkey-signed change, waiting on a lock like an approval, hiding the shell
+  tool when it's off, adding a passkey to a machine without the computer.
