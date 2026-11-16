@@ -1048,6 +1048,28 @@ Approved 2026-11-15 with passkeys (question 1) and the other picks as written.
       a machine's token). The silence limit on the program's link now runs from the last message
       heard instead of restarting with each 2-second config check.
 
+### Review before pushing
+
+One code review of the whole branch (direct-providers...HEAD) found seven candidates. Fixed, each
+with a test that fails without it:
+
+- Waiting passkey ceremonies were capped at 256 across all accounts, so one account could fill
+  them and every other account's passkey step answered 503. Now one per account (1a914b1).
+- `lock on` said a running machine locks, but kept its unlock when the settings matched, which
+  hung on the passkeys' signature counters. The config now records when `lock on` pinned the
+  passkeys, so pinning again always locks (94f621d; `LockConfig.pinned_at`, `Lock::new` takes it).
+- Lock now left running shells running. Lock now and a new lock stop them (0d50ef9).
+
+Said, not changed: removing a passkey in Settings doesn't remove it from machines' locks, which
+trust only what they pinned. The remove form and the README now say to run `lock on` again
+(816437a); letting the server tell machines to drop a key is a follow-up below.
+
+Left as they are: while `machine.json` doesn't parse, the web shows the lock as off (every request
+says why itself; showing it would need a new `LockState`); a `Changed` read late on a link being
+replaced could overwrite the new link's report (the machine closes the old socket before it
+reconnects); New folder leaves the folder it made when a directory swapped mid-request fails the
+second check (it takes someone already able to write there).
+
 ### Not verified
 
 - **Windows isolation** (step 7): Windows Sandbox isn't enabled on TOWER. Whether a `C:\` grant
@@ -1074,6 +1096,9 @@ Approved 2026-11-15 with passkeys (question 1) and the other picks as written.
 - A chat folder that is itself a `.git` directory lets writes inside it skip the `.git`
   protection, since `fs_scope` checks the path below the folder (pre-existing; New folder
   doesn't make this easier, but the folder menu can pick such a folder).
+- Removing a passkey reaches no machine: a `Changed`-like message from the server naming keys to
+  drop would be safe to obey (it can only take access away), and would end the "run `lock on`
+  again" step.
 - There's no cap on how many passkeys an account holds; each needs the password and an
   authenticator, but a cap (20, say) would bound the lock's allow list.
 - Two flaky tests predate this plan: `http::tests::a_request_logs_its_route_pattern_and_status_never_its_path`
