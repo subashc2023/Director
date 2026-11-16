@@ -1713,11 +1713,15 @@ impl Chat {
                     Ok(true)
                 })
                 .await?;
-            return if denied {
-                Ok(())
-            } else {
-                Err(SessionError::NotWaiting)
-            };
+            if !denied {
+                return Err(SessionError::NotWaiting);
+            }
+            // A denial runs no turn, and an agent reports when a turn of its ends: this is where
+            // its turn ended, on the denial, so its report goes to the agent that hired it now.
+            if let Some(hirer) = self.report(id).await? {
+                self.wake(hirer).await?;
+            }
+            return Ok(());
         }
 
         self.check_ready(id, &session.provider).await?;
@@ -11521,6 +11525,53 @@ mod tests {
             .await
             .unwrap();
         h.chat.wake(agent).await.unwrap();
+    }
+
+    /// A worker that stopped to ask about a tool call reports once the user denies the call, and
+    /// its report wakes the agent that hired it, as the end of any turn of its would: a denial
+    /// runs no turn, so without this the foreman would wait on the worker for good.
+    #[tokio::test]
+    async fn a_worker_whose_waiting_call_is_denied_reports_and_wakes_its_foreman() {
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            calls_reply(&[("a", "calculate", r#"{"expression":"1+1"}"#)]),
+            text_reply("Noted."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let worker = hire(&h, SESSION, "worker", 50_000_000).await;
+        patch_tools(
+            &h,
+            worker,
+            json!({ "tool_policies": { "calculate": "ask" } }),
+        )
+        .await;
+        brief_by_hand(&h, worker, SESSION).await;
+        h.chat.wait_for_turn(worker).await;
+        assert_eq!(kinds(&h.transcript_of(worker).await), ["user", "assistant"]);
+
+        let deny = Decision {
+            call_id: "a".into(),
+            allow: false,
+        };
+        h.chat.decide(h.user, worker, deny).await.unwrap();
+        until(&h, SESSION, &["user", "assistant"]).await;
+        h.chat.wait_idle().await;
+        let entries = h.transcript().await;
+        let ChatEntry::User { text, from, .. } = &entries[0] else {
+            panic!("{entries:?}")
+        };
+        assert_eq!(
+            (text.as_str(), *from),
+            (
+                &*format!(
+                    "Worker #{worker} (hired) stopped without a final answer: Stopped: a tool \
+                     call was denied."
+                ),
+                Some(worker)
+            )
+        );
     }
 
     /// A worker the server stops says so in its report, which waits for its foreman: nothing is

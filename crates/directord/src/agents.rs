@@ -119,7 +119,7 @@ type Entry = (i64, Option<String>, Option<String>);
 
 /// What `agent`'s turn that just ended tells the agent that hired it: its final answer, or how
 /// it stopped, cut at `MAX_REPORT_CHARS`. `None` while it waits for the user to decide on a tool
-/// call: it reports when that turn ends.
+/// call: it reports when the turn Allow starts ends, or on Deny, which ends it.
 pub fn report(conn: &Connection, agent: &AgentRef) -> rusqlite::Result<Option<String>> {
     let awaiting: Option<String> = conn.query_row(
         "SELECT awaiting_call_id FROM chat_sessions WHERE id = ?1",

@@ -185,7 +185,8 @@ features:
     - **Briefs and reports** are user entries naming the agent that wrote them
       (`from_session_id`), and their text begins by naming it. When a manager's or a worker's
       turn ends and none of its own agents still works, its final answer, or how it stopped
-      (20,000 characters at most), is queued for the agent that hired it. A message from an agent
+      (20,000 characters at most), is queued for the agent that hired it; a turn that stopped to
+      ask about a tool call ends when the user denies it. A message from an agent
       is always queued, and wakes its chat: a running turn takes it at its next step, an idle
       chat starts a turn on it, and one waiting for the user's decision on a tool call waits. A
       wake that finds a turn starting or ending marks it, under the turns lock, to wake the chat
