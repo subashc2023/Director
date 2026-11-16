@@ -3,9 +3,9 @@
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use axum::extract::{Query, Request, State};
+use axum::extract::{MatchedPath, Query, Request, State};
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -17,7 +17,6 @@ use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tower_http::services::{ServeDir, ServeFile};
-use tower_http::trace::TraceLayer;
 use ts_rs::TS;
 
 use crate::auth::{self, Auth, Caller, UserId};
@@ -25,6 +24,7 @@ use crate::chat::{self, Chat};
 use crate::db::Db;
 use crate::inference::Inference;
 use crate::ledger;
+use crate::load::Requests;
 use crate::machines::{self, Machines};
 use crate::openrouter::{self, OpenRouter, OpenRouterError};
 use crate::orgs::{self, Orgs};
@@ -44,6 +44,8 @@ pub struct AppState {
     pub orgs: Arc<Orgs>,
     /// Where browsers reach this server from elsewhere, if they do (`DIRECTOR_PUBLIC_URL`).
     pub public_url: Option<Arc<PublicUrl>>,
+    /// Counted for the `load` line as each request is logged (`log_request`).
+    pub requests: Arc<Requests>,
 }
 
 /// The address browsers reach this server at from other computers (`DIRECTOR_PUBLIC_URL`), through
@@ -154,7 +156,36 @@ pub fn router(state: AppState, web_dir: Option<&Path>) -> io::Result<Router> {
             require_known_host,
         ))
         .layer(middleware::from_fn_with_state(csp, security_headers))
-        .layer(TraceLayer::new_for_http()))
+        .layer(middleware::from_fn_with_state(state.requests, log_request)))
+}
+
+/// Logs each request at `info` once its response's head is ready, and counts it for the `load`
+/// line: the method, the route's pattern, the status and the milliseconds taken. The pattern
+/// (`/api/sessions/{id}`) and never the path, so ids, folder paths and queries stay out of the
+/// log; every path outside `/api` is a file of the web UI and logs as `web`. An events stream or
+/// a machine's link logs as it opens.
+async fn log_request(State(requests): State<Arc<Requests>>, req: Request, next: Next) -> Response {
+    let started = Instant::now();
+    let method = req.method().clone();
+    let route = if !is_api_path(req.uri().path()) {
+        "web".to_owned()
+    } else {
+        match req.extensions().get::<MatchedPath>() {
+            Some(matched) => matched.as_str().to_owned(),
+            None => "/api (no such route)".to_owned(),
+        }
+    };
+    let response = next.run(req).await;
+    let status = response.status();
+    requests.count(status);
+    tracing::info!(
+        %method,
+        route,
+        status = status.as_u16(),
+        ms = started.elapsed().as_secs_f64() * 1_000.0,
+        "request"
+    );
+    response
 }
 
 #[derive(Serialize, TS)]
@@ -672,6 +703,7 @@ mod tests {
             inference,
             machines,
             public_url: public_url.map(Arc::new),
+            requests: Arc::default(),
         }
     }
 
@@ -865,6 +897,39 @@ mod tests {
         }
         let (status, _) = send(&app, Method::GET, "/api/health", "localhost:7777", None).await;
         assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_request_logs_its_route_pattern_and_status_never_its_path() {
+        let web = tempfile::tempdir().unwrap();
+        std::fs::write(web.path().join("index.html"), "<!doctype html>ui").unwrap();
+        let state = test_state();
+        let requests = Arc::clone(&state.requests);
+        let app = signed_in_over(router(state, Some(web.path())).unwrap()).await;
+        // The sign-up's 201.
+        assert_eq!(requests.take(), [0, 1, 0, 0, 0]);
+        let ((), logs) = crate::load::capture::logs(async {
+            let (status, _) = send(&app, Method::GET, "/api/sessions/7?x=secret", HOST, None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            send(&app, Method::GET, "/api/nope/8", HOST, None).await;
+            send(&app, Method::GET, "/chat/9", HOST, None).await;
+        })
+        .await;
+        let lines: Vec<&str> = logs.lines().filter(|l| l.contains(" request ")).collect();
+        assert_eq!(lines.len(), 3, "{logs}");
+        assert!(lines[0].contains("method=GET"), "{logs}");
+        assert!(lines[0].contains("/api/sessions/{id}"), "{logs}");
+        assert!(lines[0].contains("status=404"), "{logs}");
+        assert!(lines[1].contains("/api (no such route)"), "{logs}");
+        assert!(
+            lines[2].contains("route=web") || lines[2].contains("route=\"web\""),
+            "{logs}"
+        );
+        for leaked in ["sessions/7", "secret", "nope", "chat/9"] {
+            assert!(!logs.contains(leaked), "{leaked}: {logs}");
+        }
+        // Counted for the load line: the UI's page, and the two 404s.
+        assert_eq!(requests.take(), [0, 1, 0, 2, 0]);
     }
 
     #[tokio::test]

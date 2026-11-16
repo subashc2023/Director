@@ -459,6 +459,11 @@ impl Relay {
         };
         lines.into_values().for_each(end);
     }
+
+    /// Machines with a link open now.
+    pub fn linked(&self) -> usize {
+        self.lock().lines.len()
+    }
 }
 
 impl Link<'_> {

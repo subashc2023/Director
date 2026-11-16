@@ -210,6 +210,11 @@ impl Machines {
         self.relay.close();
     }
 
+    /// Machines with a link open now.
+    pub fn linked(&self) -> usize {
+        self.relay.linked()
+    }
+
     /// `machine` as its link has it now: online or not, and offering models or not.
     fn as_linked(&self, machine: Machine) -> Machine {
         Machine {

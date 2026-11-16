@@ -27,7 +27,7 @@
 
 use std::collections::HashMap;
 use std::convert::Infallible;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -412,6 +412,24 @@ pub struct Chat {
     list_changed: watch::Sender<()>,
     /// Set once `shutdown` has stopped every turn: the session list streams end.
     closed: watch::Sender<bool>,
+    /// Events streams of either kind open now (`OpenStream`), for the `load` line.
+    streams: Arc<AtomicUsize>,
+}
+
+/// Held by an events stream while it's open: counted in `Chat::streams_open`.
+struct OpenStream(Arc<AtomicUsize>);
+
+impl OpenStream {
+    fn new(streams: &Arc<AtomicUsize>) -> Self {
+        streams.fetch_add(1, Ordering::Relaxed);
+        Self(Arc::clone(streams))
+    }
+}
+
+impl Drop for OpenStream {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// What the tools and the turn loop need besides the database and the model.
@@ -781,7 +799,23 @@ impl Chat {
             turns: Mutex::new(Turns::default()),
             list_changed: watch::channel(()).0,
             closed: watch::channel(false).0,
+            streams: Arc::default(),
         }
+    }
+
+    /// Turns starting or running, and of those, the ones waiting for a slot (`Slots`).
+    pub fn turns_now(&self) -> (usize, usize) {
+        let turns = self.lock();
+        let busy = turns.sessions.values().filter(|turn| turn.is_busy());
+        busy.fold((0, 0), |(running, waiting), turn| {
+            let slotless = matches!(turn, TurnState::Running { live, .. } if live.borrow().waiting);
+            (running + 1, waiting + usize::from(slotless))
+        })
+    }
+
+    /// Events streams of either kind open now.
+    pub fn streams_open(&self) -> usize {
+        self.streams.load(Ordering::Relaxed)
     }
 
     /// The same, with other turn limits, so a test can reach one quickly.
@@ -1859,6 +1893,7 @@ impl Chat {
     ) -> Result<Follow, SessionError> {
         self.owned(user, id).await?;
         Ok(Follow {
+            _open: OpenStream::new(&self.streams),
             chat: Arc::clone(self),
             user,
             session: id,
@@ -2599,6 +2634,7 @@ impl Chat {
 /// and the running turn's call in flight. The call in flight wakes it the moment it streams, or
 /// stores its reply, or the next call starts, and a read every `EVENTS_CHECK` covers the rest.
 struct Follow {
+    _open: OpenStream,
     chat: Arc<Chat>,
     user: UserId,
     session: i64,
@@ -2621,6 +2657,7 @@ struct Follow {
 /// a turn starts or ends anywhere (`Chat::list_changed`) and every `SESSIONS_CHECK`, and sends
 /// nothing while it reads the same.
 struct SessionsFollow {
+    _open: OpenStream,
     chat: Arc<Chat>,
     user: UserId,
     changed: watch::Receiver<()>,
@@ -4084,6 +4121,7 @@ async fn sessions_events(
     Extension(user): Extension<UserId>,
 ) -> Response {
     let follow = SessionsFollow {
+        _open: OpenStream::new(&chat.streams),
         changed: chat.list_changed.subscribe(),
         closed: chat.closed.subscribe(),
         chat,
@@ -6960,6 +6998,7 @@ mod tests {
             .unwrap();
         waiting(&h, second[1]).await;
         assert_eq!(h.fake.seen().len(), 5);
+        assert_eq!(h.chat.turns_now(), (6, 1), "one of six waits for a slot");
         g.gates[0].notify_one();
         g.arrived.wait(5).await;
 

@@ -34,6 +34,31 @@ Follows phase D (`plans/foreman.md`), which is built, pushed and deployed to TOW
   503 after the 1 s deadline, then 200 once it's released. Two mutants each fail it: the check
   skips the database (the old behavior), and the deadline is gone. The README's Hosting section
   says what to point an uptime check at. 599 tests pass.
+- **Step 3, request logs and the `load` line: done.**
+  - **Built as planned, with these differences:**
+    - The line is in a module of its own, `load.rs`. It holds `Requests`, the counts by status
+      class that the request middleware adds to, and the task `main` spawns.
+    - It counts 1xx too, since a machine's link is a 101. A percentile's bucket bound shows as
+      milliseconds, `-` for a minute without calls, and `>1000` over a second.
+    - `Waits::percentile` takes a whole per cent, so the rank (`ceil(calls × per cent / 100)`)
+      is exact integer arithmetic.
+    - The request line replaces `TraceLayer`, which only logged at `debug`. tower-http's
+      `trace` feature goes with it, and `Cargo.lock` loses one line: tower-http's own
+      dependency on `tracing`.
+    - Open streams are counted by a guard that both kinds of event stream hold.
+  - **Proof:** 605 tests pass; fmt and clippy are clean.
+    - A request to `/api/sessions/7?x=secret` logs `/api/sessions/{id}` and its 404, and the
+      log holds neither `sessions/7` nor `secret`. An unknown API path logs
+      `/api (no such route)`, and a UI path `web`.
+    - The percentile is tested on the bucket arithmetic: empty, one call, all over a second, and
+      the 99th exactly on a bucket edge. The load line is checked whole on an idle server, then
+      again to see that its counts start over.
+    - The stopping test also checks two streams counted while open and none after. A slot test
+      checks one of six turns counted as waiting.
+    - Each of 7 mutants fails at least one test: the raw path logged instead of the pattern; the
+      percentile's rank one too far; a call's wait not counted; taking the waits not starting
+      them again; a request not counted; an open stream not counted; a turn waiting for a slot
+      not counted.
 
 ## Goal
 

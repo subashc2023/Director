@@ -2,8 +2,9 @@
 
 use std::error::Error;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
 
@@ -700,9 +701,52 @@ const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 /// Shared handle to the database. Clones are cheap and all use the same connection.
 ///
 /// One connection serializes every query. That is plenty for one box running a few dozen
-/// agents; move to a pool with separate read connections if lock waits show up in traces.
+/// agents; move to a pool with separate read connections if the waits for it (`take_waits`, the
+/// minute's `load` line) grow. Phase B's bar: a p99 over 20 ms.
 #[derive(Clone)]
-pub struct Db(Arc<Mutex<Connection>>);
+pub struct Db {
+    conn: Arc<Mutex<Connection>>,
+    /// How long `call`s waited for the connection, per `WAIT_BUCKETS` bucket.
+    waits: Arc<[AtomicU64; WAIT_BUCKETS.len() + 1]>,
+}
+
+/// The upper bounds of the buckets a wait for the connection is counted in, in microseconds,
+/// from 0.1 to 1,000 ms. A last bucket counts the waits over 1 s.
+const WAIT_BUCKETS: [u64; 12] = [
+    100, 250, 500, 1_000, 2_500, 5_000, 10_000, 20_000, 50_000, 100_000, 250_000, 1_000_000,
+];
+
+/// How long calls waited for the connection since the last `Db::take_waits`: a count per bucket.
+#[derive(Debug, Default, PartialEq)]
+pub struct Waits([u64; WAIT_BUCKETS.len() + 1]);
+
+impl Waits {
+    /// Calls counted.
+    pub fn calls(&self) -> u64 {
+        self.0.iter().sum()
+    }
+
+    /// The upper bound, in milliseconds, of the bucket the `per_cent`th percentile wait (1 to
+    /// 100) falls in: at most that long. Infinite for the last bucket, over 1 s; `None` without
+    /// calls.
+    pub fn percentile(&self, per_cent: u64) -> Option<f64> {
+        let calls = self.calls();
+        if calls == 0 {
+            return None;
+        }
+        // The rank-th shortest wait, from 1.
+        let rank = (calls * per_cent).div_ceil(100);
+        let mut seen = 0;
+        let bucket = self.0.iter().position(|&count| {
+            seen += count;
+            seen >= rank
+        })?;
+        Some(match WAIT_BUCKETS.get(bucket) {
+            Some(&micros) => micros as f64 / 1_000.0,
+            None => f64::INFINITY,
+        })
+    }
+}
 
 impl Db {
     /// Opens the database at `path`, creating it if needed, and applies pending migrations.
@@ -732,32 +776,52 @@ impl Db {
         &self,
         f: impl FnOnce(&mut Connection) -> rusqlite::Result<T>,
     ) -> rusqlite::Result<T> {
-        f(&mut self.0.lock().expect("no test query panicked"))
+        f(&mut self.conn.lock().expect("no test query panicked"))
     }
 
     fn init(mut conn: Connection) -> Result<Self, Box<dyn Error + Send + Sync>> {
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.pragma_update(None, "foreign_keys", true)?;
         migrate(&mut conn)?;
-        Ok(Self(Arc::new(Mutex::new(conn))))
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+            waits: Arc::default(),
+        })
     }
 
     /// Runs `f` with the connection on a blocking thread, so disk I/O never stalls the async
-    /// runtime. Panics if an earlier `f` panicked while holding the connection.
+    /// runtime, and counts how long it waited for the connection, from the call to taking it
+    /// (`take_waits`). Panics if an earlier `f` panicked while holding the connection.
     pub async fn call<T, F>(&self, f: F) -> rusqlite::Result<T>
     where
         T: Send + 'static,
         F: FnOnce(&mut Connection) -> rusqlite::Result<T> + Send + 'static,
     {
-        let conn = Arc::clone(&self.0);
+        let asked = Instant::now();
+        let conn = Arc::clone(&self.conn);
+        let waits = Arc::clone(&self.waits);
         tokio::task::spawn_blocking(move || {
             let mut conn = conn
                 .lock()
                 .expect("an earlier query panicked while holding the connection");
+            let waited = u64::try_from(asked.elapsed().as_micros()).unwrap_or(u64::MAX);
+            let bucket = WAIT_BUCKETS
+                .iter()
+                .position(|&bound| waited <= bound)
+                .unwrap_or(WAIT_BUCKETS.len());
+            waits[bucket].fetch_add(1, Ordering::Relaxed);
             f(&mut conn)
         })
         .await
         .expect("database task panicked")
+    }
+
+    /// How long calls waited for the connection since the last `take_waits`, which starts the
+    /// count again.
+    pub fn take_waits(&self) -> Waits {
+        Waits(std::array::from_fn(|bucket| {
+            self.waits[bucket].swap(0, Ordering::Relaxed)
+        }))
     }
 }
 
@@ -785,20 +849,61 @@ fn migrate(conn: &mut Connection) -> Result<(), Box<dyn Error + Send + Sync>> {
 mod tests {
     use super::*;
 
+    /// `Waits` with `counts` in the buckets they name, from 0 (up to 0.1 ms).
+    fn waits(counts: &[(usize, u64)]) -> Waits {
+        let mut waits = Waits::default();
+        for &(bucket, count) in counts {
+            waits.0[bucket] = count;
+        }
+        waits
+    }
+
+    #[test]
+    fn a_percentile_is_its_buckets_upper_bound() {
+        assert_eq!(Waits::default().percentile(50), None);
+        // One call, in the bucket up to 1 ms.
+        let one = waits(&[(3, 1)]);
+        assert_eq!(
+            (one.percentile(50), one.percentile(99)),
+            (Some(1.0), Some(1.0))
+        );
+        // All over 1 s.
+        assert_eq!(waits(&[(12, 5)]).percentile(50), Some(f64::INFINITY));
+        // The 99th of 100 is the last in the first bucket, exactly on its edge; the 100th isn't.
+        let edge = waits(&[(0, 99), (5, 1)]);
+        assert_eq!(edge.percentile(99), Some(0.1));
+        assert_eq!(edge.percentile(100), Some(5.0));
+        assert_eq!(waits(&[(0, 98), (5, 2)]).percentile(99), Some(5.0));
+        // Of 3, the 50th percentile is the 2nd.
+        assert_eq!(waits(&[(0, 1), (1, 1), (2, 1)]).percentile(50), Some(0.25));
+    }
+
+    #[tokio::test]
+    async fn each_call_counts_its_wait_and_taking_them_starts_again() {
+        let db = Db::open_in_memory().unwrap();
+        for _ in 0..3 {
+            db.call(|conn| conn.query_row("SELECT 1", [], |_| Ok(())))
+                .await
+                .unwrap();
+        }
+        assert_eq!(db.take_waits().calls(), 3);
+        assert_eq!(db.take_waits(), Waits::default());
+    }
+
     #[test]
     fn data_survives_reopen_and_migrations_run_once() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("director.db");
 
         let db = Db::open(&path).unwrap();
-        let conn = db.0.lock().unwrap();
+        let conn = db.conn.lock().unwrap();
         conn.execute("INSERT INTO projects (name) VALUES ('kept')", [])
             .unwrap();
         drop(conn);
         drop(db);
 
         let db = Db::open(&path).unwrap();
-        let conn = db.0.lock().unwrap();
+        let conn = db.conn.lock().unwrap();
         let names: Vec<String> = conn
             .prepare("SELECT name FROM projects")
             .unwrap()
@@ -826,7 +931,7 @@ mod tests {
     }
 
     fn query<T: rusqlite::types::FromSql>(db: &Db, sql: &str) -> Vec<T> {
-        let conn = db.0.lock().unwrap();
+        let conn = db.conn.lock().unwrap();
         conn.prepare(sql)
             .unwrap()
             .query_map([], |row| row.get(0))
@@ -887,7 +992,7 @@ mod tests {
         assert!(query::<String>(&db, "SELECT \"table\" FROM pragma_foreign_key_check").is_empty());
 
         // The new table enforces the session link, and deleting a session deletes its entries.
-        let conn = db.0.lock().unwrap();
+        let conn = db.conn.lock().unwrap();
         assert!(
             conn.execute(
                 "INSERT INTO chat_entries (session_id, kind, text) VALUES (99, 'user', 't')",
@@ -954,7 +1059,7 @@ mod tests {
             ),
             ["10|null|null"]
         );
-        db.0.lock()
+        db.conn.lock()
             .unwrap()
             .execute(
                 "INSERT INTO chat_entries (session_id, kind, model, tool_calls, cached_tokens, cache_write_tokens)
@@ -1070,7 +1175,8 @@ mod tests {
             query::<String>(&db, "SELECT DISTINCT awaiting_call_id FROM chat_sessions"),
             ["keep"]
         );
-        db.0.lock()
+        db.conn
+            .lock()
             .unwrap()
             .execute(
                 "INSERT INTO chat_sessions (title, model) VALUES ('new', 'a/b')",
@@ -1200,7 +1306,8 @@ mod tests {
             ["first\n\nsecond", "null"]
         );
         // A new entry becomes its session's head.
-        db.0.lock()
+        db.conn
+            .lock()
             .unwrap()
             .execute(
                 "INSERT INTO chat_entries (session_id, kind, text, parent_id)
@@ -1233,7 +1340,7 @@ mod tests {
             query::<String>(&db, "SELECT COALESCE(effort, 'null') FROM chat_sessions"),
             ["null"]
         );
-        let conn = db.0.lock().unwrap();
+        let conn = db.conn.lock().unwrap();
         conn.execute("UPDATE chat_sessions SET effort = 'xhigh'", [])
             .unwrap();
         assert!(
@@ -1264,7 +1371,7 @@ mod tests {
             ),
             ["null"]
         );
-        let conn = db.0.lock().unwrap();
+        let conn = db.conn.lock().unwrap();
         let set =
             |tokens: i64| conn.execute("UPDATE chat_sessions SET max_output_tokens = ?1", [tokens]);
         assert!(set(64_000).is_ok());
@@ -1294,7 +1401,7 @@ mod tests {
             [SCHEMA_VERSION]
         );
         assert!(query::<i64>(&db, "SELECT user_id FROM model_visibility").is_empty());
-        let conn = db.0.lock().unwrap();
+        let conn = db.conn.lock().unwrap();
         let save = |user: i64, rules: &str| {
             conn.execute(
                 "INSERT INTO model_visibility (user_id, rules) VALUES (?1, ?2)",
@@ -1347,7 +1454,7 @@ mod tests {
             ),
             ["null", "null"]
         );
-        let conn = db.0.lock().unwrap();
+        let conn = db.conn.lock().unwrap();
         let set = |kind: &str, ms: i64| {
             conn.execute(
                 "UPDATE chat_entries SET duration_ms = ?2 WHERE kind = ?1",
@@ -1384,7 +1491,7 @@ mod tests {
             [SCHEMA_VERSION]
         );
         assert!(query::<i64>(&db, "SELECT user_id FROM model_pins").is_empty());
-        let conn = db.0.lock().unwrap();
+        let conn = db.conn.lock().unwrap();
         let save = |user: i64, pins: &str| {
             conn.execute(
                 "INSERT INTO model_pins (user_id, pins) VALUES (?1, ?2)",
@@ -1453,7 +1560,7 @@ mod tests {
             )
             .is_empty()
         );
-        let conn = db.0.lock().unwrap();
+        let conn = db.conn.lock().unwrap();
         let set = |folders: &str| {
             conn.execute(
                 "UPDATE chat_sessions SET folders = ?1 WHERE id = 2",
@@ -1503,7 +1610,7 @@ mod tests {
             query::<Option<i64>>(&db, "SELECT machine_id FROM chat_sessions"),
             [None]
         );
-        let conn = db.0.lock().unwrap();
+        let conn = db.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO machines (id, user_id, name, os, token_hash) VALUES (1, 1, 'L', 'linux', 'h')",
             [],
@@ -1556,7 +1663,7 @@ mod tests {
             query::<Option<i64>>(&db, "SELECT model_machine_id FROM chat_sessions"),
             [None]
         );
-        let conn = db.0.lock().unwrap();
+        let conn = db.conn.lock().unwrap();
         // Only a chat on provider `machine` names one.
         let on_gufo = "UPDATE chat_sessions SET model_machine_id = 1";
         assert!(conn.execute(on_gufo, []).is_err());
@@ -1674,7 +1781,7 @@ mod tests {
             ),
             ["Old|-|-|0"]
         );
-        let conn = db.0.lock().unwrap();
+        let conn = db.conn.lock().unwrap();
         let insert = |user: i64, role: &str, budget: &str| {
             conn.execute(
                 &format!(
@@ -1752,7 +1859,7 @@ mod tests {
             ),
             [None, None, None, None]
         );
-        let conn = db.0.lock().unwrap();
+        let conn = db.conn.lock().unwrap();
         let hire = |id: i64, user: i64, role: &str, parent: &str| {
             conn.execute(
                 &format!(
@@ -1826,7 +1933,7 @@ mod tests {
             ),
             ["none|0", "none|0"]
         );
-        let conn = db.0.lock().unwrap();
+        let conn = db.conn.lock().unwrap();
         let set = |sql: &str| conn.execute(sql, []);
         for paused in ["stopped", "unattended", "budget"] {
             set(&format!(
@@ -1874,7 +1981,7 @@ mod tests {
             ),
             ["user|none", "assistant|1", "assistant|none"]
         );
-        let conn = db.0.lock().unwrap();
+        let conn = db.conn.lock().unwrap();
         // Only a call to provider `machine` names one.
         assert!(
             conn.execute(
@@ -2012,7 +2119,7 @@ mod tests {
         );
         assert!(query::<String>(&db, "SELECT \"table\" FROM pragma_foreign_key_check").is_empty());
 
-        let conn = db.0.lock().unwrap();
+        let conn = db.conn.lock().unwrap();
         // One key per team and slot, and another team may have its own.
         let save = |team: i64| {
             conn.execute(
@@ -2183,7 +2290,7 @@ mod tests {
         );
         assert!(!sql[0].contains("chat_entries_new"), "{}", sql[0]);
 
-        let conn = db.0.lock().unwrap();
+        let conn = db.conn.lock().unwrap();
         let insert = |sql: &str| conn.execute(sql, []);
         let good = [
             "INSERT INTO chat_entries (session_id, kind, text, context_json)

@@ -16,6 +16,7 @@ mod http;
 mod inference;
 mod keys;
 mod ledger;
+mod load;
 mod machines;
 mod money;
 mod openai;
@@ -201,6 +202,13 @@ async fn run() -> Result<(), BoxError> {
         secure_cookies: public_url.is_some(),
         sign_up,
     };
+    let requests = Arc::new(load::Requests::default());
+    let load = load::Sources {
+        db: db.clone(),
+        chat: Arc::clone(&chat),
+        machines: Arc::clone(&machines),
+        requests: Arc::clone(&requests),
+    };
     let app = http::router(
         http::AppState {
             auth: Arc::new(auth::Auth::new(db.clone(), Arc::clone(&keys), accounts)),
@@ -211,6 +219,7 @@ async fn run() -> Result<(), BoxError> {
             inference,
             machines: Arc::clone(&machines),
             public_url,
+            requests,
         },
         web_dir.as_deref(),
     )
@@ -225,6 +234,7 @@ async fn run() -> Result<(), BoxError> {
     chat.wake_agents()
         .await
         .map_err(|err| format!("waking the agents with messages waiting: {err}"))?;
+    tokio::spawn(load::every_minute(load));
     serve(listener, app, chat, machines, signal).await?;
     tracing::info!("directord stopped");
     Ok(())
@@ -492,12 +502,14 @@ mod tests {
             inference,
             machines: Arc::clone(&machines),
             public_url: None,
+            requests: Arc::default(),
         };
         let app = http::router(state, None).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let (stop, stopping) = tokio::sync::oneshot::channel::<()>();
         let signal = async move { stopping.await.expect("the test sends the signal") };
+        let watched = Arc::clone(&chat);
         let server = tokio::spawn(serve(listener, app, chat, machines, signal));
 
         let client = reqwest::Client::new();
@@ -545,6 +557,8 @@ mod tests {
         let one = follow(format!("/api/sessions/{session}/events"));
         // Both streams have sent their first event: the list shows the turn running.
         tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(watched.streams_open(), 2);
+        assert_eq!(watched.turns_now(), (1, 0));
 
         stop.send(()).unwrap();
         tokio::time::timeout(chat::SHUTDOWN_GRACE + Duration::from_secs(2), server)
@@ -556,6 +570,7 @@ mod tests {
         let list = tokio::time::timeout(limit, list).await.unwrap().unwrap();
         assert!(list.contains("event: sessions"), "{list}");
         let one = tokio::time::timeout(limit, one).await.unwrap().unwrap();
+        assert_eq!(watched.streams_open(), 0);
         let last: Value = one
             .lines()
             .rev()

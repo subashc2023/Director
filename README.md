@@ -93,7 +93,7 @@ Daemon settings are environment variables:
 | `DIRECTOR_DATA_DIR`         | `data`                       | Directory for `director.db`.                                                            |
 | `DIRECTOR_WEB_DIR`          | `apps/web/build/client`      | Built UI to serve; when unset and absent, API only.                                     |
 | `DIRECTOR_MAX_TURNS`        | `16`                         | Chat turns that run at once across all teams (1 to 1,000), four at most per team.       |
-| `RUST_LOG`                  | `info`                       | Log filter, e.g. `info,tower_http=debug` for requests.                                  |
+| `RUST_LOG`                  | `info`                       | Log filter, e.g. `info,directord::http=warn` to leave out the line each request logs.   |
 | `OPENROUTER_API_KEY`        | unset                        | OpenRouter inference key: model calls and the OpenRouter page's key. Or Settings.       |
 | `OPENROUTER_MANAGEMENT_KEY` | unset                        | OpenRouter management key, read-only: balance, 30-day activity, BYOK keys. Or Settings. |
 | `ANTHROPIC_API_KEY`         | unset                        | Anthropic key for sessions on Anthropic. Or Settings.                                   |
@@ -203,6 +203,16 @@ aren't verified.
 
 For an uptime check, `GET /api/health` needs no login. It answers 200 with the version once the
 database answers a query, and 503 when it doesn't within 1 s.
+
+The daemon logs a `request` line for each request, with its method, its route's pattern
+(`/api/sessions/{id}`, never the path itself, which can hold ids and folder paths), its status and
+how long it took; the web UI's files log as `web`. Once a minute it logs a `load` line:
+- turns running and waiting for a slot, open event streams and linked machines;
+- requests that minute by status class;
+- calls to the database that minute, with the p50 and p99 of their waits for its one
+  connection, each as its bucket's upper bound in milliseconds.
+
+Phase B's bar for adding read connections is a p99 over 20 ms.
 
 To back up, stop the daemon, then copy `director.db`, its `-wal` file and `secret.key` from the
 data directory.
