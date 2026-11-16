@@ -31,6 +31,9 @@ pushed).
   - S3 `07b053f`: output is read for 2 s at most after the kill. Its test is Linux-only; in
     rust:1.98-trixie it took 30 s before and passes after.
   - Left: P2 needs one paid call (approval); the lows wait for the polish run.
+- Phase 1, the `history` toolset: built as below, with two changes from the plan (see "As
+  built" under Phase 1). Its harness test fails when the search is let past the compaction
+  (it finds 3 entries, not 1). `cargo test -p directord`: 645 passed, three runs in a row.
 
 ## Goal
 
@@ -141,7 +144,8 @@ detail: pi's doc says the entries "remain stored" but names no tool for the mode
   live on machines.
 
 **Pick (b).** A chat's compacted part is at most tens of MB, scanned on the read pool, so the
-writer never waits. The ceiling, marked in code: about 1 s at 100 MB. Past that, (a).
+writer never waits (wrong: there is no read pool, see "As built"). The ceiling, marked in code:
+about 1 s at 100 MB. Past that, (a).
 
 **Interfaces.** A `history` toolset, offered to every chat (no folder needed):
 
@@ -181,6 +185,24 @@ pub fn read_branch(conn: &Connection, session: i64, from: i64, limit: usize)
 
 **End to end.** A free scripted run on the QA daemon (port 7787) with a fake model: a chat
 compacts, and the next turn's `history_search` finds a fact that only the compacted part held.
+
+**As built.**
+
+- **No read pool.** The daemon has one database connection (`Db` is one connection behind a
+  mutex), so the plan's "scanned on the read pool, so the writer never waits" was wrong. The
+  scan is chunked instead: `chat_store::entries_before` reads at most 100 entries or about 2 MB
+  per query, newest first, and `tools::history_search` loops over it, so other queries get the
+  connection in between, and stops after 64 MB, saying so. `chat_store` has the three queries
+  (`compacted_before`, `entries_before`, `entries_from`); the matching and formatting are in
+  `tools.rs`.
+- **The end-to-end run** is the harness test
+  `chat::tests::after_a_compaction_the_history_tools_find_and_read_what_it_took_out`: the real
+  turn engine, compaction and tool loop over a scripted model, the same path a QA daemon would
+  run. A search finds the compacted message and not the kept one that also matches; a read pages
+  and says where to go on; an unknown id is an error; the summary sent ends with the note.
+- **Existing chats** get the tools with their next message (a tool their system entry didn't
+  freeze writes a fresh one, so that message misses the prompt cache once), and the note with
+  their next compaction.
 
 ## Phase 2: tool names in namespaces
 

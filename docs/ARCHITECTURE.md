@@ -136,6 +136,8 @@ features:
   - **Tools come in toolsets:**
     - `usage`: `get_budget`, which reads Usage;
     - `calculator`: `calculate`, arithmetic in 64-bit floating point, for testing tool calls;
+    - `history`: `history_search` and `history_read`, which find and read what a compaction took
+      out of the model's context (below);
     - `agents`: `delegate` and `overview`, offered only to a foreman or a manager (below).
   - **Tool settings per session:**
     - A hidden toolset's tools aren't offered to a new chat or branch, and are refused if called
@@ -291,6 +293,16 @@ features:
     call's reported tokens since the last compaction plus characters ÷ 4 of what came after.
     Summary calls count in the spend, and one that writes no summary is stored as an empty reply,
     which no request sends, so it counts too.
+  - **Recall after compaction** (`tools.rs`, `chat_store.rs`). Compaction removes nothing from
+    the store, so when the `history` toolset is offered, the summary ends with a note saying the
+    words before it can be found again. `history_search` runs a regex over the branch's user
+    messages, replies (with their calls) and tool results from before the newest compaction,
+    newest first, and lists each hit as `#id`, kind, minute and a line around the match.
+    `history_read` reads the branch on screen from an id onward, each entry cut at 20,000
+    characters and 40,000 in all, ending with where to read on. The daemon has one database
+    connection, so a search reads 100 entries or about 2 MB per query and stops after 64 MB,
+    saying so. A chat under way gets these tools with its next message (a fresh system entry,
+    as for any tool a new build adds), and the note with its next compaction.
   - **Context.** `GET /api/sessions/:id/context` returns four things:
     - the session's spend;
     - an agent's budget: what its tree spent and holds, and what is left of it or of a budget

@@ -226,6 +226,12 @@ pub fn entry_text(summary: &str, transcript: &Transcript, omitted: usize) -> Str
     text
 }
 
+/// Ends a compaction entry's text when the chat has the history tools, so the model knows the
+/// detail is still there. Only new compactions get it: an old entry reworded would change the
+/// prefix its later requests were cached with.
+pub const RECALL_NOTE: &str = "\n\n(Everything before this summary is still stored, word for \
+                               word: history_search finds it, and history_read reads it.)";
+
 /// How the model is sent a compaction's summary: as the first message, in place of what it
 /// summarizes.
 pub fn summary_message(summary: &str) -> String {

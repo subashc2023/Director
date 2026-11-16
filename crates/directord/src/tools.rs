@@ -8,13 +8,15 @@
 use std::collections::BTreeMap;
 
 use director_machine::Outcome;
-use director_machine::file_tools::{self, FileTool};
+use director_machine::file_tools::{self, FileTool, Pattern};
 use director_machine::shell::{self, ShellCall};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use ts_rs::TS;
 
 use crate::chat_completions::ToolSpec;
+use crate::chat_store;
+use crate::db::Db;
 use crate::money::UsdNanos;
 use crate::openrouter::{Balance, Budget, KeyStatus, OpenRouter, OpenRouterError, PeriodSpend};
 use crate::sessions::Role;
@@ -43,7 +45,19 @@ pub enum Tool {
     Delegate(Delegation),
     /// Shows the caller's machines, models, budget and agents (`chat::Chat::overview`).
     Overview,
+    /// Searches what compaction took out of the chat's own conversation (`history_search`).
+    /// Reads only.
+    HistorySearch { pattern: Pattern, limit: usize },
+    /// Reads the chat's own conversation from an entry on (`history_read`). Reads only.
+    HistoryRead { from: i64, limit: usize },
 }
+
+/// Most entries `history_search` lists, and its default.
+const MAX_HISTORY_HITS: usize = 50;
+const DEFAULT_HISTORY_HITS: usize = 20;
+/// Most entries `history_read` returns, and its default.
+const MAX_HISTORY_READ: usize = 100;
+const DEFAULT_HISTORY_READ: usize = 20;
 
 /// Longest brief, in characters, as long as a user's message.
 const MAX_BRIEF_CHARS: usize = 20_000;
@@ -163,6 +177,20 @@ struct CalculateArguments {
     expression: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HistorySearchArguments {
+    pattern: String,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryReadArguments {
+    from: i64,
+    limit: Option<usize>,
+}
+
 /// What a session does when the model calls a tool. A new session allows every tool.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
@@ -201,6 +229,13 @@ const TOOLSETS: &[Toolset] = &[
         id: "calculator",
         label: "Calculator",
         tools: &["calculate"],
+        needs_folder: false,
+        hirers_only: false,
+    },
+    Toolset {
+        id: "history",
+        label: "History",
+        tools: &["history_search", "history_read"],
         needs_folder: false,
         hirers_only: false,
     },
@@ -282,6 +317,48 @@ pub fn specs() -> Vec<ToolSpec> {
                     }
                 },
                 "required": ["expression"],
+                "additionalProperties": false,
+            }),
+        },
+        ToolSpec {
+            name: "history_search".into(),
+            description: "Search what compaction took out of this conversation: the messages, replies, tool calls and results that the summary at its start replaced. Lists matching entries newest first, as `#id kind, time: …the matching line…`; read one in full with history_read. Before any compaction everything is still in your context, and it says so.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "pattern": {
+                        "type": "string",
+                        "description": "Rust regex syntax, matched against each entry's text. Case-sensitive; start with (?i) to ignore case."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_HISTORY_HITS,
+                        "description": "Most entries to list, 1 to 50. Default 20."
+                    }
+                },
+                "required": ["pattern"],
+                "additionalProperties": false,
+            }),
+        },
+        ToolSpec {
+            name: "history_read".into(),
+            description: "Read this conversation's own messages, replies, tool calls and results in full, oldest first, from an entry id that history_search gave. Each entry is cut at 20,000 characters, 40,000 in all, and the result says which id to read from next.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "from": {
+                        "type": "integer",
+                        "description": "The entry to start at, as history_search lists it: #1234 is 1234."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_HISTORY_READ,
+                        "description": "Most entries to read, 1 to 100. Default 20."
+                    }
+                },
+                "required": ["from"],
                 "additionalProperties": false,
             }),
         },
@@ -486,9 +563,11 @@ const WRITING_TOOLS: [&str; 4] = ["write_file", "edit_file", "shell", "delegate"
 
 /// The few words a client shows for each tool. The model reads the tool's `description`
 /// instead, which also carries the rules for calling it.
-const SUMMARIES: [(&str, &str); 10] = [
+const SUMMARIES: [(&str, &str); 12] = [
     ("get_budget", "Check credit balance and spend"),
     ("calculate", "Do arithmetic"),
+    ("history_search", "Search what was compacted"),
+    ("history_read", "Read earlier messages"),
     ("list_dir", "List folder contents"),
     ("read_file", "Read a file"),
     ("search", "Find text matching a pattern"),
@@ -659,6 +738,22 @@ impl Tool {
                 serde_json::from_str::<NoArguments>(arguments).map_err(invalid)?;
                 Ok(Tool::Overview)
             }
+            "history_search" => {
+                let args: HistorySearchArguments =
+                    serde_json::from_str(arguments).map_err(invalid)?;
+                Ok(Tool::HistorySearch {
+                    pattern: Pattern::parse(&args.pattern)?,
+                    limit: limit_of(args.limit, DEFAULT_HISTORY_HITS, MAX_HISTORY_HITS)?,
+                })
+            }
+            "history_read" => {
+                let args: HistoryReadArguments =
+                    serde_json::from_str(arguments).map_err(invalid)?;
+                Ok(Tool::HistoryRead {
+                    from: args.from,
+                    limit: limit_of(args.limit, DEFAULT_HISTORY_READ, MAX_HISTORY_READ)?,
+                })
+            }
             _ => {
                 if let Some(file) = FileTool::parse(name, arguments)? {
                     return Ok(Tool::File(file));
@@ -669,6 +764,215 @@ impl Tool {
                 }
             }
         }
+    }
+}
+
+/// A call's `limit`: `default` when it gives none, else 1 to `max`.
+fn limit_of(limit: Option<usize>, default: usize, max: usize) -> Result<usize, String> {
+    match limit {
+        None => Ok(default),
+        Some(limit) if (1..=max).contains(&limit) => Ok(limit),
+        Some(_) => Err(format!("limit must be 1 to {max}")),
+    }
+}
+
+/// Bytes of what compaction took out that one `history_search` reads at most, about a second's
+/// scan. Past it, it says where it stopped. If chats outgrow it, a full-text index over
+/// `chat_entries` (SQLite's FTS5) is the next step (`plans/superagent.md`, Phase 1).
+const MAX_SCAN_BYTES: usize = 64 << 20;
+/// Characters of a hit's line `history_search` shows: up to `SNIPPET_BEFORE` before the match,
+/// the rest from it on.
+const SNIPPET_CHARS: usize = 240;
+const SNIPPET_BEFORE: usize = 80;
+/// Characters of one entry `history_read` shows, and of everything it returns.
+const ENTRY_SHOWN_CHARS: usize = 20_000;
+const READ_SHOWN_CHARS: usize = 40_000;
+
+/// The `history_search` tool: the entries of session `session`'s branch before its newest
+/// compaction's kept part (`chat_store::compacted_before`) that match `pattern`, newest first, at
+/// most `limit`. It reads them a page at a time (`chat_store::entries_before`), so other queries
+/// get the connection in between, and stops after `MAX_SCAN_BYTES`.
+pub async fn history_search(
+    db: &Db,
+    session: i64,
+    pattern: &Pattern,
+    limit: usize,
+) -> rusqlite::Result<Outcome> {
+    let Some(mut before) = db
+        .call(move |conn| chat_store::compacted_before(conn, session))
+        .await?
+    else {
+        return Ok(Outcome::ok(
+            "Nothing in this conversation has been compacted: all of it is still in your \
+             context."
+                .to_owned(),
+        ));
+    };
+    let (mut hits, mut more, mut scanned) = (Vec::new(), 0, 0);
+    let mut stopped_at = None;
+    loop {
+        let page = db
+            .call(move |conn| chat_store::entries_before(conn, session, before))
+            .await?;
+        let Some(oldest) = page.last() else { break };
+        before = oldest.id;
+        for entry in &page {
+            let text = searchable(entry);
+            scanned += text.len();
+            let Some(found) = pattern.regex().find(text.as_bytes()) else {
+                continue;
+            };
+            if hits.len() < limit {
+                hits.push(format!(
+                    "#{} {}, {}: {}",
+                    entry.id,
+                    kind_of(entry),
+                    minute(&entry.created_at),
+                    snippet(&text, found.start())
+                ));
+            } else {
+                more += 1;
+            }
+        }
+        if scanned >= MAX_SCAN_BYTES {
+            stopped_at = Some(before);
+            break;
+        }
+    }
+    let mut text = match hits.len() {
+        0 => format!(
+            "Nothing that was compacted matches {:?}.",
+            pattern.regex().as_str()
+        ),
+        n => format!(
+            "{n} {} of what was compacted, newest first:\n{}",
+            if n == 1 { "entry" } else { "entries" },
+            hits.join("\n")
+        ),
+    };
+    if more > 0 {
+        text.push_str(&format!(
+            "\n(And {more} more: narrow the pattern to see them.)"
+        ));
+    }
+    if let Some(id) = stopped_at {
+        text.push_str(&format!(
+            "\n(Searched back to #{id} only: a search reads at most {} MB.)",
+            MAX_SCAN_BYTES >> 20
+        ));
+    }
+    if !hits.is_empty() {
+        text.push_str("\nhistory_read with from set to an id reads on from that entry.");
+    }
+    Ok(Outcome::ok(text))
+}
+
+/// The `history_read` tool: session `session`'s branch from entry `from` on, oldest first, at most
+/// `limit` entries, each cut at `ENTRY_SHOWN_CHARS` and all at `READ_SHOWN_CHARS`, then the id to
+/// read on from.
+pub async fn history_read(
+    db: &Db,
+    session: i64,
+    from: i64,
+    limit: usize,
+) -> rusqlite::Result<Outcome> {
+    // One more than asked, to know whether there is a next one.
+    let entries = db
+        .call(move |conn| chat_store::entries_from(conn, session, from, limit + 1))
+        .await?;
+    let Some(entries) = entries else {
+        return Ok(Outcome::error(format!(
+            "there is no entry #{from} in this conversation; history_search lists the ids"
+        )));
+    };
+    let mut shown = Vec::new();
+    let mut chars = 0;
+    let mut next = None;
+    for (i, entry) in entries.iter().enumerate() {
+        let text = format!(
+            "#{} {}, {}\n{}",
+            entry.id,
+            kind_of(entry),
+            minute(&entry.created_at),
+            cut(&searchable(entry), ENTRY_SHOWN_CHARS)
+        );
+        let len = text.chars().count();
+        if i == limit || (!shown.is_empty() && chars + len > READ_SHOWN_CHARS) {
+            next = Some(entry.id);
+            break;
+        }
+        chars += len;
+        shown.push(text);
+    }
+    let mut text = shown.join("\n\n");
+    match next {
+        Some(id) => text.push_str(&format!("\n\n(Read on with from {id}.)")),
+        None if shown.is_empty() => text.push_str("No messages from there on."),
+        None => text.push_str("\n\n(That is the newest entry.)"),
+    }
+    Ok(Outcome::ok(text))
+}
+
+/// An entry's text as the history tools search and show it: a reply's calls after its text, each
+/// as `[call] name arguments`.
+fn searchable(entry: &chat_store::HistoryEntry) -> String {
+    let mut text = entry.text.clone().unwrap_or_default();
+    for call in &entry.calls {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&format!("[call] {} {}", call.name, call.arguments));
+    }
+    text
+}
+
+fn kind_of(entry: &chat_store::HistoryEntry) -> String {
+    match (entry.kind.as_str(), &entry.tool) {
+        ("assistant", _) => "reply".to_owned(),
+        ("tool_result", Some(tool)) => format!("result of {tool}"),
+        (kind, _) => kind.to_owned(),
+    }
+}
+
+/// A stored time (`2026-11-16T10:02:03.123Z`) to the minute.
+fn minute(created_at: &str) -> String {
+    match created_at.get(..16) {
+        Some(minute) => format!("{minute}Z"),
+        None => created_at.to_owned(),
+    }
+}
+
+/// The line of `text` holding byte `at`, cut to `SNIPPET_CHARS` around it.
+fn snippet(text: &str, mut at: usize) -> String {
+    // A bytes pattern can match inside a character.
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    let line_start = text[..at].rfind('\n').map_or(0, |i| i + 1);
+    let line_end = text[at..].find('\n').map_or(text.len(), |i| at + i);
+    let from = text[line_start..at]
+        .char_indices()
+        .rev()
+        .nth(SNIPPET_BEFORE - 1)
+        .map_or(line_start, |(i, _)| line_start + i);
+    let to = text[at..line_end]
+        .char_indices()
+        .nth(SNIPPET_CHARS - SNIPPET_BEFORE)
+        .map_or(line_end, |(i, _)| at + i);
+    let before = if from > line_start { "…" } else { "" };
+    let after = if to < line_end { "…" } else { "" };
+    format!("{before}{}{after}", &text[from..to])
+}
+
+/// `text` cut at `max` characters, saying how many more there were.
+fn cut(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((end, _)) => format!(
+            "{}… [{} more characters]",
+            &text[..end],
+            text[end..].chars().count()
+        ),
+        None => text.to_owned(),
     }
 }
 
@@ -1120,7 +1424,10 @@ mod tests {
             assert!(err.contains(expected), "{name} {arguments}: {err}");
         }
         let err = Tool::parse("delete_everything", "{}").unwrap_err();
-        assert!(err.contains("get_budget, calculate, list_dir"), "{err}");
+        assert!(
+            err.contains("get_budget, calculate, history_search, history_read, list_dir"),
+            "{err}"
+        );
         let err = Tool::parse("get_budget", r#"{"x":1}"#).unwrap_err();
         assert!(err.contains("unknown field"), "{err}");
     }
@@ -1140,6 +1447,8 @@ mod tests {
             [
                 "get_budget",
                 "calculate",
+                "history_search",
+                "history_read",
                 "list_dir",
                 "read_file",
                 "search",
@@ -1154,7 +1463,7 @@ mod tests {
         assert_eq!(
             writes,
             [
-                false, false, false, false, false, true, true, true, true, false
+                false, false, false, false, false, false, false, true, true, true, true, false
             ]
         );
         assert!(specs().iter().all(|s| !s.description.is_empty()));
@@ -1186,10 +1495,18 @@ mod tests {
                 .map(|s| s.name)
                 .collect()
         };
-        assert_eq!(offered(&[]), ["get_budget", "calculate"]);
-        assert_eq!(offered(&["usage"]), ["calculate"]);
-        assert_eq!(offered(&["calculator"]), ["get_budget"]);
-        assert!(offered(&["usage", "calculator"]).is_empty());
+        let history = ["history_search", "history_read"];
+        assert_eq!(
+            offered(&[]),
+            [&["get_budget", "calculate"][..], &history].concat()
+        );
+        assert_eq!(offered(&["usage"]), [&["calculate"][..], &history].concat());
+        assert_eq!(
+            offered(&["calculator"]),
+            [&["get_budget"][..], &history].concat()
+        );
+        assert_eq!(offered(&["history"]), ["get_budget", "calculate"]);
+        assert!(offered(&["usage", "calculator", "history"]).is_empty());
     }
 
     #[test]
@@ -1200,12 +1517,11 @@ mod tests {
                 .map(|s| s.name)
                 .collect()
         };
-        assert_eq!(
-            offered(&[], true),
-            ["get_budget", "calculate", "delegate", "overview"]
-        );
-        assert_eq!(offered(&[], false), ["get_budget", "calculate"]);
-        assert_eq!(offered(&["agents"], true), ["get_budget", "calculate"]);
+        // The tools every chat has, which these tests leave out to show the agents' alone.
+        let others = ["usage", "calculator", "history"];
+        assert_eq!(offered(&others, true), ["delegate", "overview"]);
+        assert!(offered(&others, false).is_empty());
+        assert!(offered(&[&others[..], &["agents"]].concat(), true).is_empty());
         assert!(hirers_only("agents") && !hirers_only("files"));
     }
 
@@ -1299,7 +1615,7 @@ mod tests {
                 .map(|s| s.name)
                 .collect()
         };
-        let all = ["usage", "calculator"];
+        let all = ["usage", "calculator", "history"];
         assert!(offered(&all, false).is_empty());
         assert_eq!(
             offered(&all, true),
@@ -1312,8 +1628,11 @@ mod tests {
                 "shell"
             ]
         );
-        assert_eq!(offered(&["usage", "calculator", "files"], true), ["shell"]);
-        assert!(offered(&["usage", "calculator", "files", "shell"], true).is_empty());
+        assert_eq!(
+            offered(&["usage", "calculator", "history", "files"], true),
+            ["shell"]
+        );
+        assert!(offered(&["usage", "calculator", "history", "files", "shell"], true).is_empty());
         assert!(needs_folder("files") && !needs_folder("usage"));
     }
 
@@ -1379,6 +1698,8 @@ mod tests {
             BTreeMap::from([
                 ("get_budget".to_owned(), Policy::Deny),
                 ("calculate".to_owned(), Policy::Allow),
+                ("history_search".to_owned(), Policy::Allow),
+                ("history_read".to_owned(), Policy::Allow),
                 ("list_dir".to_owned(), Policy::Allow),
                 ("read_file".to_owned(), Policy::Allow),
                 ("search".to_owned(), Policy::Allow),
@@ -1392,13 +1713,67 @@ mod tests {
     }
 
     #[test]
+    fn a_history_call_is_checked_when_parsed() {
+        let Ok(Tool::HistorySearch { pattern, limit }) =
+            Tool::parse("history_search", r#"{"pattern":"(?i)plum"}"#)
+        else {
+            panic!("a history_search")
+        };
+        assert_eq!((pattern.regex().as_str(), limit), ("(?i)plum", 20));
+        assert_eq!(
+            Tool::parse("history_read", r#"{"from":12,"limit":100}"#),
+            Ok(Tool::HistoryRead {
+                from: 12,
+                limit: 100
+            })
+        );
+        // Big enough to pass the length check, too big to compile within the size limit.
+        let huge = json!({ "pattern": "(?:a{999}){999}" }).to_string();
+        for (name, arguments, expected) in [
+            (
+                "history_search",
+                r#"{"pattern":""}"#,
+                "the pattern is empty",
+            ),
+            ("history_search", r#"{"pattern":"("}"#, "invalid pattern"),
+            ("history_search", &huge, "invalid pattern"),
+            ("history_search", r#"{"pattern":"x","limit":51}"#, "1 to 50"),
+            ("history_search", r#"{"pattern":"x","limit":0}"#, "1 to 50"),
+            ("history_read", r#"{"from":1,"limit":101}"#, "1 to 100"),
+            ("history_read", "{}", "missing field `from`"),
+        ] {
+            let err = Tool::parse(name, arguments).unwrap_err();
+            assert!(err.contains(expected), "{arguments}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_snippet_is_the_matching_line_cut_around_the_match() {
+        let long = format!("{}PLUM{}", "a".repeat(200), "b".repeat(300));
+        let text = format!("first line\n{long}\nlast line");
+        let at = text.find("PLUM").unwrap();
+        let shown = snippet(&text, at);
+        assert_eq!(
+            shown,
+            format!("…{}PLUM{}…", "a".repeat(80), "b".repeat(156))
+        );
+        assert_eq!(snippet("short PLUM line", 6), "short PLUM line");
+        // A match inside a character starts at the character.
+        let text = "é PLUM";
+        assert_eq!(snippet(text, 1), "é PLUM");
+        assert_eq!(cut("abcdef", 4), "abcd… [2 more characters]");
+        assert_eq!(cut("abc", 4), "abc");
+    }
+
+    #[test]
     fn every_spec_is_parseable_by_name() {
         // The model is told these names; `parse` must know each of them.
         for spec in specs() {
             let args = match spec.name.as_str() {
                 "calculate" => r#"{"expression":"1"}"#,
                 "list_dir" | "read_file" => r#"{"path":"."}"#,
-                "search" => r#"{"pattern":"x"}"#,
+                "search" | "history_search" => r#"{"pattern":"x"}"#,
+                "history_read" => r#"{"from":1}"#,
                 "write_file" => r#"{"path":"a","content":""}"#,
                 "edit_file" => r#"{"path":"a","old_text":"x","new_text":"y"}"#,
                 "shell" => r#"{"command":"git status"}"#,

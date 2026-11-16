@@ -1237,6 +1237,8 @@ pub mod tests {
                 policies(&[
                     ("get_budget", Policy::Allow),
                     ("calculate", Policy::Allow),
+                    ("history_search", Policy::Allow),
+                    ("history_read", Policy::Allow),
                     ("list_dir", Policy::Allow),
                     ("read_file", Policy::Allow),
                     ("search", Policy::Allow),

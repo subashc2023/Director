@@ -3610,11 +3610,15 @@ impl Turn<'_> {
         if reply.finish_reason == FinishReason::Length {
             text.push_str("\n\n(The summary was cut off at the reply's token limit.)");
         }
+        let tools = offered_tools(settings);
+        if tools.iter().any(|tool| tool.name == "history_search") {
+            text.push_str(compaction::RECALL_NOTE);
+        }
         let new = NewCompaction {
             text,
             first_kept: source.first_kept,
             tokens_before,
-            tools: offered_tools(settings),
+            tools,
         };
         let id = self
             .db
@@ -3943,6 +3947,20 @@ async fn run_tool(
         Tool::Overview => {
             let started = Instant::now();
             let outcome = chat.overview(session, settings).await?;
+            let ran_for = started.elapsed();
+            store_result(db, session, call, outcome, Some(ran_for)).await?;
+            return Ok(CallStep::Answered);
+        }
+        Tool::HistorySearch { pattern, limit } => {
+            let started = Instant::now();
+            let outcome = tools::history_search(db, session, &pattern, limit).await?;
+            let ran_for = started.elapsed();
+            store_result(db, session, call, outcome, Some(ran_for)).await?;
+            return Ok(CallStep::Answered);
+        }
+        Tool::HistoryRead { from, limit } => {
+            let started = Instant::now();
+            let outcome = tools::history_read(db, session, from, limit).await?;
             let ran_for = started.elapsed();
             store_result(db, session, call, outcome, Some(ran_for)).await?;
             return Ok(CallStep::Answered);
@@ -4937,7 +4955,10 @@ mod tests {
         assert!(prompt.starts_with(context::BASE_PROMPT), "{prompt}");
         assert!(prompt.contains("\n- Folders: none; "), "{prompt}");
         assert_eq!(messages[1], json!({ "role": "user", "content": "hi" }));
-        assert_eq!(h.request_tools(0).unwrap(), ["get_budget", "calculate"]);
+        assert_eq!(
+            h.request_tools(0).unwrap(),
+            ["get_budget", "calculate", "history_search", "history_read"]
+        );
     }
 
     #[tokio::test]
@@ -7195,7 +7216,7 @@ mod tests {
         assert_eq!(session["hidden_toolsets"], json!(["usage"]));
         assert_eq!(
             session["tool_policies"],
-            json!({ "calculate": "allow", "get_budget": "allow", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "ask", "edit_file": "allow", "shell": "allow", "delegate": "allow", "overview": "allow" })
+            json!({ "calculate": "allow", "get_budget": "allow", "history_search": "allow", "history_read": "allow", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "ask", "edit_file": "allow", "shell": "allow", "delegate": "allow", "overview": "allow" })
         );
         assert_eq!(session["awaiting_approval"], Value::Null);
         assert_eq!(session["running"], true);
@@ -7205,7 +7226,10 @@ mod tests {
         h.chat.wait_for_turn(2).await;
         // The turn ran on the session's model with only the shown toolsets on.
         assert_eq!(h.fake.seen()[0].body["model"], "other/model");
-        assert_eq!(h.request_tools(0).unwrap(), ["calculate"]);
+        assert_eq!(
+            h.request_tools(0).unwrap(),
+            ["calculate", "history_search", "history_read"]
+        );
         assert_eq!(kinds(&h.transcript_of(2).await), ["user", "assistant"]);
         assert!(h.transcript().await.is_empty());
 
@@ -7418,31 +7442,31 @@ mod tests {
         };
         assert_eq!(
             patch(json!({})).await,
-            json!({ "calculate": "allow", "get_budget": "allow", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "allow", "delegate": "allow", "overview": "allow" }),
+            json!({ "calculate": "allow", "get_budget": "allow", "history_search": "allow", "history_read": "allow", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "allow", "delegate": "allow", "overview": "allow" }),
             "every tool shows, allow by default"
         );
         assert_eq!(
             patch(json!({ "tool_policies": { "write_file": "ask" } })).await,
-            json!({ "calculate": "allow", "get_budget": "allow", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "ask", "edit_file": "allow", "shell": "allow", "delegate": "allow", "overview": "allow" })
+            json!({ "calculate": "allow", "get_budget": "allow", "history_search": "allow", "history_read": "allow", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "ask", "edit_file": "allow", "shell": "allow", "delegate": "allow", "overview": "allow" })
         );
         // The next PATCH names other tools: write_file keeps its policy.
         assert_eq!(
             patch(json!({ "tool_policies": { "get_budget": "deny", "calculate": "ask" } })).await,
-            json!({ "calculate": "ask", "get_budget": "deny", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "ask", "edit_file": "allow", "shell": "allow", "delegate": "allow", "overview": "allow" })
+            json!({ "calculate": "ask", "get_budget": "deny", "history_search": "allow", "history_read": "allow", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "ask", "edit_file": "allow", "shell": "allow", "delegate": "allow", "overview": "allow" })
         );
         // Naming a tool sets it, allow included, and the others stay.
         assert_eq!(
             patch(json!({ "tool_policies": { "write_file": "allow" } })).await,
-            json!({ "calculate": "ask", "get_budget": "deny", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "allow", "delegate": "allow", "overview": "allow" })
+            json!({ "calculate": "ask", "get_budget": "deny", "history_search": "allow", "history_read": "allow", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "allow", "delegate": "allow", "overview": "allow" })
         );
         // Other fields, and an empty map, leave them be.
         assert_eq!(
             patch(json!({ "model": "a/b", "hidden_toolsets": ["usage"] })).await,
-            json!({ "calculate": "ask", "get_budget": "deny", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "allow", "delegate": "allow", "overview": "allow" })
+            json!({ "calculate": "ask", "get_budget": "deny", "history_search": "allow", "history_read": "allow", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "allow", "delegate": "allow", "overview": "allow" })
         );
         assert_eq!(
             patch(json!({ "tool_policies": {} })).await,
-            json!({ "calculate": "ask", "get_budget": "deny", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "allow", "delegate": "allow", "overview": "allow" })
+            json!({ "calculate": "ask", "get_budget": "deny", "history_search": "allow", "history_read": "allow", "list_dir": "allow", "read_file": "allow", "search": "allow", "write_file": "allow", "edit_file": "allow", "shell": "allow", "delegate": "allow", "overview": "allow" })
         );
     }
 
@@ -8127,7 +8151,10 @@ mod tests {
         let entries = h.say("work it out").await;
 
         // The request left the toolset's tools out of `tools`; the prompt names no tool.
-        assert_eq!(h.request_tools(0).unwrap(), ["get_budget"]);
+        assert_eq!(
+            h.request_tools(0).unwrap(),
+            ["get_budget", "history_search", "history_read"]
+        );
         let prompt = h.request_messages(0)[0]["content"]
             .as_str()
             .unwrap()
@@ -8165,9 +8192,12 @@ mod tests {
         )
         .await;
         h.say("one").await;
-        assert_eq!(h.request_tools(0).unwrap().len(), 2);
+        assert_eq!(h.request_tools(0).unwrap().len(), 4);
         h.say_in(other, "two").await;
-        assert_eq!(h.request_tools(1).unwrap(), ["calculate"]);
+        assert_eq!(
+            h.request_tools(1).unwrap(),
+            ["calculate", "history_search", "history_read"]
+        );
     }
 
     #[tokio::test]
@@ -8177,7 +8207,7 @@ mod tests {
             &app(&h),
             Method::PATCH,
             &format!("/sessions/{SESSION}"),
-            Some(json!({ "hidden_toolsets": ["usage", "calculator"] })),
+            Some(json!({ "hidden_toolsets": ["usage", "calculator", "history"] })),
         )
         .await;
         h.say("hi").await;
@@ -8234,8 +8264,15 @@ mod tests {
         h.say("two").await;
         h.say("three").await;
 
-        assert_eq!(h.request_tools(0).unwrap(), ["calculate"]);
-        assert_eq!(h.request_tools(1).unwrap(), ["get_budget", "calculate"]);
+        let history = ["history_search", "history_read"];
+        assert_eq!(
+            h.request_tools(0).unwrap(),
+            [&["calculate"][..], &history].concat()
+        );
+        assert_eq!(
+            h.request_tools(1).unwrap(),
+            [&["get_budget", "calculate"][..], &history].concat()
+        );
         {
             let seen = h.fake.seen();
             assert_eq!(seen[2].body["tools"], seen[1].body["tools"]);
@@ -8298,11 +8335,12 @@ mod tests {
             .iter()
             .map(|t| t["function"]["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, ["calculate"]);
+        let offered = ["calculate", "history_search", "history_read"];
+        assert_eq!(names, offered);
 
         // Its next message freezes them.
         h.say("two").await;
-        assert_eq!(h.request_tools(1).unwrap(), ["calculate"]);
+        assert_eq!(h.request_tools(1).unwrap(), offered);
         let kinds = kinds(&h.full_transcript_of(SESSION).await);
         assert_eq!(
             kinds,
@@ -8400,7 +8438,7 @@ mod tests {
         // The prompt holds the change, so the message comes as it was written.
         assert_eq!(second.last().unwrap()["content"], "second");
         assert_eq!(
-            h.request_tools(1).unwrap()[2..],
+            h.request_tools(1).unwrap()[4..],
             [
                 "list_dir",
                 "read_file",
@@ -8502,9 +8540,11 @@ mod tests {
         // Then the call it made room for: the summary, the request the cut fell inside of, and
         // what was kept.
         let after = h.request_messages(2);
+        // The summary ends saying the rest can still be found (`compaction::RECALL_NOTE`).
+        let summary = format!("Summary of it.{}", compaction::RECALL_NOTE);
         assert_eq!(
             after[1]["content"],
-            compaction::summary_message("Summary of it.").as_str()
+            compaction::summary_message(&summary).as_str()
         );
         assert_eq!(after[2]["content"], "first");
         assert_eq!(after[3]["content"], long.as_str());
@@ -8581,9 +8621,73 @@ mod tests {
 
         assert_eq!(kinds(&h.full_transcript_of(SESSION).await), COMPACTED);
         assert_eq!(h.fake.seen().len(), 4);
+        let summary = format!("Summary.{}", compaction::RECALL_NOTE);
         assert_eq!(
             h.request_messages(3)[1]["content"],
-            compaction::summary_message("Summary.").as_str()
+            compaction::summary_message(&summary).as_str()
+        );
+    }
+
+    /// After a compaction the model finds what only the compacted part held, reads it word for
+    /// word, and is told when an id isn't in the conversation. Before one, a search says there
+    /// is nothing to search.
+    #[tokio::test]
+    async fn after_a_compaction_the_history_tools_find_and_read_what_it_took_out() {
+        let long = "a".repeat(100_000);
+        let early = [("h0", "history_search", r#"{"pattern":"x"}"#)];
+        let later = [
+            ("h1", "history_search", r#"{"pattern":"code word"}"#),
+            ("h2", "history_read", r#"{"from":1,"limit":2}"#),
+            ("h3", "history_read", r#"{"from":999}"#),
+        ];
+        let h = harness(vec![
+            calls_reply(&early),
+            text_reply("Noted."),
+            text_reply_with_tokens(&long, 120_000, 20),
+            text_reply("Summary."),
+            calls_reply(&later),
+            text_reply("It was PLUM."),
+        ])
+        .await;
+        h.say("The code word is PLUM.").await; // 1, and its system entry 2
+        h.say("next").await;
+        // Compacted: everything before the long reply, which is kept with its request.
+        let entries = h.say("What was the code word?").await;
+
+        let got = results(&entries);
+        assert_eq!(got.len(), 4, "{got:?}");
+        assert_eq!(
+            got[0].1,
+            "Nothing in this conversation has been compacted: all of it is still in your \
+             context."
+        );
+        let (search, read, missing) = (&got[1].1, &got[2].1, &got[3]);
+        assert!(
+            search.starts_with("1 entry of what was compacted, newest first:\n#1 user, "),
+            "{search}"
+        );
+        assert!(search.contains(": The code word is PLUM.\n"), "{search}");
+        assert!(read.starts_with("#1 user, "), "{read}");
+        assert!(
+            read.contains("\nThe code word is PLUM.\n\n#3 reply, "),
+            "{read}"
+        );
+        assert!(
+            read.ends_with("\n[call] history_search {\"pattern\":\"x\"}\n\n(Read on with from 4.)"),
+            "{read}"
+        );
+        assert!(
+            missing.2
+                && missing
+                    .1
+                    .starts_with("there is no entry #999 in this conversation"),
+            "{missing:?}"
+        );
+        // The summary the model was sent says the tools are there.
+        let summary = format!("Summary.{}", compaction::RECALL_NOTE);
+        assert_eq!(
+            h.request_messages(4)[1]["content"],
+            compaction::summary_message(&summary).as_str()
         );
     }
 
@@ -8745,6 +8849,7 @@ mod tests {
             [
                 ("usage", "Usage"),
                 ("calculator", "Calculator"),
+                ("history", "History"),
                 ("files", "Files"),
                 ("shell", "Shell"),
                 ("agents", "Agents")
@@ -8764,6 +8869,7 @@ mod tests {
         assert_eq!(
             needs,
             [
+                (false, false),
                 (false, false),
                 (false, false),
                 (true, false),
@@ -8786,6 +8892,8 @@ mod tests {
             [
                 ("get_budget", false),
                 ("calculate", false),
+                ("history_search", false),
+                ("history_read", false),
                 ("list_dir", false),
                 ("read_file", false),
                 ("search", false),
@@ -8796,7 +8904,7 @@ mod tests {
                 ("overview", false)
             ]
         );
-        assert_eq!(body[2]["tools"].as_array().unwrap().len(), 5);
+        assert_eq!(body[3]["tools"].as_array().unwrap().len(), 5);
         assert!(
             tools
                 .iter()
@@ -10593,7 +10701,10 @@ mod tests {
         );
         assert!(got.iter().all(|(_, _, is_error)| *is_error));
         // A denied tool stays offered; a hidden one doesn't.
-        assert_eq!(h.request_tools(0).unwrap(), ["calculate"]);
+        assert_eq!(
+            h.request_tools(0).unwrap(),
+            ["calculate", "history_search", "history_read"]
+        );
         assert_valid(&entries);
         assert_eq!(
             h.fake.seen().len(),
