@@ -268,10 +268,11 @@ features:
   - **Instruction files and skills** are read when a message is stored, in one round trip to the
     computer holding the folders (`Op::LoadContext`, `director-machine/src/context.rs`): the
     first of `AGENTS.md` or `CLAUDE.md` in each folder and its parents within what that computer
-    shares (32,000 characters each, 64,000 in all, cuts marked), and each folder's
-    `.agents/skills/*/SKILL.md` and `.claude/skills/*/SKILL.md`, of which the model sees the name,
-    description and path, as in pi. When they can't be read (an offline or older machine), the
-    branch keeps the ones it had and the system entry shows why.
+    shares (32,000 characters each, 64,000 in all, cuts marked; never one that is, or links to,
+    a name the file tools protect, such as a `.env` or a key, which is skipped with the reason),
+    and each folder's `.agents/skills/*/SKILL.md` and `.claude/skills/*/SKILL.md`, of which the
+    model sees the name, description and path, as in pi. When they can't be read (an offline or
+    older machine), the branch keeps the ones it had and the system entry shows why.
   - **Compaction** (`compaction.rs`, as in pi). Nothing is cut silently: every call sends the
     whole branch since its last compaction. Before a call whose context would come within the
     reply limit (at least 16,384 tokens) of the model's window, and once a turn when a provider

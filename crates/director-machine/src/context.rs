@@ -1,9 +1,9 @@
 //! What a chat's system prompt is built from on a machine's disk: the project's instruction files
 //! (`AGENTS.md`, else `CLAUDE.md`, in each chat folder and its parents) and the skills in the chat
 //! folders (`.agents/skills/*/SKILL.md`, `.claude/skills/*/SKILL.md`). `Op::LoadContext` reads
-//! both in one round trip. Nothing here is read outside the machine's shared roots or inside its
-//! data directory, even by a link; what can't be used is reported in `skipped`, never silently
-//! dropped.
+//! both in one round trip. Nothing here is read outside the machine's shared roots, inside its
+//! data directory or from a name the file tools protect, even by a link; what can't be used is
+//! reported in `skipped`, never silently dropped.
 
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::folders::{self, Roots};
+use crate::fs_scope;
 
 /// Longest instruction file kept, in characters; the rest is cut, with a marker.
 pub const MAX_FILE_CHARS: usize = 32_000;
@@ -253,8 +254,10 @@ fn skills_in(
     }
 }
 
-/// Whether `path` may be read: where it leads (a link is followed) is under the shared roots and
-/// outside the data directory. The error is the reason.
+/// Whether `path` may be read: where it leads (a link is followed) is under the shared roots,
+/// outside the data directory, and not a name the file tools protect (`fs_scope::is_protected`,
+/// judged on the whole resolved path). Those would only ask before a read; here nobody would be
+/// asked before the text went into the prompt, so they are skipped. The error is the reason.
 fn in_scope(path: &Path, data_dir: &Path, roots: &Roots) -> Result<(), String> {
     let resolved = dunce::canonicalize(path).map_err(|err| err.to_string())?;
     if resolved.starts_with(data_dir) {
@@ -262,6 +265,9 @@ fn in_scope(path: &Path, data_dir: &Path, roots: &Roots) -> Result<(), String> {
     }
     if !roots.allows(&resolved) {
         return Err("leads outside the shared folders".to_owned());
+    }
+    if fs_scope::is_protected(&resolved) {
+        return Err("leads to a file that usually holds secrets".to_owned());
     }
     Ok(())
 }
@@ -560,6 +566,58 @@ mod tests {
                 .skipped
                 .iter()
                 .any(|why| why.contains("data directory")),
+            "{:?}",
+            context.skipped
+        );
+    }
+
+    /// What really is inside a protected directory, or has a protected name, is skipped, as the
+    /// data directory is: a repo's `AGENTS.md` may be a link to `~/.ssh/id_ed25519` or a `.env`,
+    /// and reading it into the prompt would send it to the model without asking anyone.
+    #[test]
+    fn nothing_that_leads_to_a_protected_name_is_read() {
+        let t = tree();
+        let ws = t.top.join(".ssh").join("ws");
+        put(&ws.join("AGENTS.md"), "secret");
+        put(
+            &ws.join(".agents").join("skills").join("x").join("SKILL.md"),
+            "---\nname: x\ndescription: secret\n---",
+        );
+        let context = load_all(&t, &[&ws]);
+        assert!(
+            context.instructions.is_empty(),
+            "{:?}",
+            context.instructions
+        );
+        assert!(context.skills.is_empty());
+        let protected: Vec<&String> = context
+            .skipped
+            .iter()
+            .filter(|why| why.contains("usually holds secrets"))
+            .collect();
+        assert_eq!(protected.len(), 2, "{:?}", context.skipped);
+        assert!(context.skipped.iter().all(|why| !why.contains("secret\"")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_protected_file_is_not_read() {
+        let t = tree();
+        let ws = t.top.join("ws");
+        let env = t.top.join("ws2").join(".env");
+        put(&env, "API_KEY=secret");
+        std::os::unix::fs::symlink(&env, ws.join("AGENTS.md")).unwrap();
+        let context = load_all(&t, &[&ws]);
+        assert!(
+            context.instructions.is_empty(),
+            "{:?}",
+            context.instructions
+        );
+        assert!(
+            context
+                .skipped
+                .iter()
+                .any(|why| why.contains("AGENTS.md") && why.contains("usually holds secrets")),
             "{:?}",
             context.skipped
         );
