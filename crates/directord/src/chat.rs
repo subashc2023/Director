@@ -104,6 +104,8 @@ const MODEL_ATTEMPTS: u32 = 4;
 const MAX_RETRY_WAIT: Duration = Duration::from_secs(60);
 /// Why a chat can't use its team's keys. Only possible once an account can leave a team.
 const NOT_IN_TEAM: &str = "this chat's account is no longer in the team that pays for it";
+/// Why a `delegate` that was running when its agent was paused (a Stop) took no effect.
+const PAUSED_MEANWHILE: &str = "not run: you were paused while this call ran";
 /// Why a session can't be on provider `machine` as asked.
 const NEEDS_MODEL_MACHINE: &str = "a session on provider machine needs model_machine_id: one of \
                                    your machines, whose model server runs its model";
@@ -633,8 +635,9 @@ struct Turns {
 /// `again` on either: an agent queued a message for the session meanwhile (`Chat::wake`), which
 /// the turn may have passed its last chance to take; when it ends, it wakes the session again.
 enum TurnState {
-    /// A start is storing its user message. Held so a second start can't slip in.
-    Starting { again: bool },
+    /// A start is storing its user message. Held so a second start can't slip in. `stopped`: the
+    /// user's Stop came meanwhile, so the turn starts stopped (`Chat::launch`).
+    Starting { again: bool, stopped: bool },
     Running {
         task: JoinHandle<()>,
         /// Set to stop the turn, with why; the turn holds the receiver.
@@ -1868,10 +1871,11 @@ impl Chat {
     /// Stops the session's running turn. A model call in flight is cut at once: its request is
     /// dropped and what had streamed is kept as the reply (see `cut_reply`). Otherwise the turn
     /// stops at its next checkpoint, before its next model call or tool call; a tool call already
-    /// running runs to its end. Does nothing more when no turn is running. On an agent, it stops
-    /// every agent below it the same way, and pauses them all (`Paused::Stopped`): their reports
-    /// are queued and wake no one, and none starts a turn on its own until the user's next word
-    /// in its chat, or a brief from the agent that hired it.
+    /// running runs to its end. A turn still starting starts stopped. Does nothing more when no
+    /// turn is running. On an agent, it stops every agent below it the same way, and pauses them
+    /// all (`Paused::Stopped`): their reports are queued and wake no one, and none starts a turn
+    /// on its own until the user's next word in its chat, or a brief from the agent that hired
+    /// it. A `delegate` still running hires and briefs no one (`PAUSED_MEANWHILE`).
     pub async fn stop(&self, user: UserId, id: i64) -> Result<(), SessionError> {
         self.owned(user, id).await?;
         // Paused before any turn is told to stop, so each sees it when it ends.
@@ -1892,10 +1896,12 @@ impl Chat {
     }
 
     fn stop_turn(&self, id: i64) {
-        if let Some(TurnState::Running { task, stop, .. }) = self.lock().sessions.get(&id)
-            && !task.is_finished()
-        {
-            stop.send_replace(Some(StopReason::User));
+        match self.lock().sessions.get_mut(&id) {
+            Some(TurnState::Running { task, stop, .. }) if !task.is_finished() => {
+                stop.send_replace(Some(StopReason::User));
+            }
+            Some(TurnState::Starting { stopped, .. }) => *stopped = true,
+            _ => {}
         }
     }
 
@@ -1982,14 +1988,16 @@ impl Chat {
         }
         turns.sessions.retain(|_, turn| turn.is_busy());
         match turns.sessions.get_mut(&id) {
-            Some(TurnState::Starting { again } | TurnState::Running { again, .. }) => {
+            Some(TurnState::Starting { again, .. } | TurnState::Running { again, .. }) => {
                 *again |= mark;
                 Err(SessionError::Busy)
             }
             None => {
-                turns
-                    .sessions
-                    .insert(id, TurnState::Starting { again: false });
+                let starting = TurnState::Starting {
+                    again: false,
+                    stopped: false,
+                };
+                turns.sessions.insert(id, starting);
                 Ok(Reservation {
                     chat: Arc::clone(self),
                     held: Some(id),
@@ -2003,12 +2011,17 @@ impl Chat {
     fn launch(self: &Arc<Self>, mut reservation: Reservation, id: i64, start: Start) {
         // Spawning and recording the task happen under one lock hold, with no await between.
         let mut turns = self.lock();
-        let again = matches!(
-            turns.sessions.get(&id),
-            Some(TurnState::Starting { again: true })
-        );
-        // Reserved before the shutdown began, it starts stopped: it stores that, and ends.
-        let stopping = turns.closing.then_some(StopReason::Shutdown);
+        let (again, stopped) = match turns.sessions.get(&id) {
+            Some(&TurnState::Starting { again, stopped }) => (again, stopped),
+            _ => (false, false),
+        };
+        // Reserved before the shutdown began, or stopped while it started, it starts stopped: it
+        // stores that, and ends.
+        let stopping = match (turns.closing, stopped) {
+            (true, _) => Some(StopReason::Shutdown),
+            (false, true) => Some(StopReason::User),
+            (false, false) => None,
+        };
         let (stop, stopped) = watch::channel(stopping);
         let (sender, live) = watch::channel(Live::default());
         let task = tokio::spawn(run_turn(Arc::clone(self), id, stopped, sender, start));
@@ -2173,6 +2186,7 @@ impl Chat {
     /// Hires `new` for agent `parent`: a chat in its account and team, with its tool settings,
     /// and its machine, folders and model unless `new` names others. The brief, naming `parent`,
     /// is queued with the hire and the call's result, and wakes it (`wake`) once they're stored.
+    /// Nothing is hired once `parent` is paused, as by a Stop while this call ran.
     async fn hire(
         self: &Arc<Self>,
         parent: i64,
@@ -2309,10 +2323,14 @@ impl Chat {
         let machine_id = machine.as_ref().map(|m| m.id);
         let model_machine_id = model_machine.as_ref().map(|m| m.id);
         let call = call.clone();
-        let child = self
+        let hired = self
             .db
             .call(move |conn| {
                 let tx = conn.transaction()?;
+                // Stop's pause can come while this call runs, and would never reach the new agent.
+                if sessions::paused(&tx, parent)?.is_some() {
+                    return Ok(None);
+                }
                 let owner = sessions::Owner { user, team };
                 let created =
                     sessions::create(&tx, owner, &title, &model, &tools, &provider, options)?;
@@ -2350,16 +2368,20 @@ impl Chat {
                     Some(started.elapsed()),
                 )?;
                 tx.commit()?;
-                Ok(child.id)
+                Ok(Some(child.id))
             })
             .await?;
+        let Some(child) = hired else {
+            return Ok(Err(PAUSED_MEANWHILE.to_owned()));
+        };
         self.wake(child).await?;
         Ok(Ok(()))
     }
 
     /// Briefs agent `id`, which agent `session` hired, with `brief` (naming `session`), gives it
     /// a new `budget` when one is given, and resumes it if it was paused: queued for its running
-    /// turn's next step, or a turn on it starts (`wake`).
+    /// turn's next step, or a turn on it starts (`wake`). Nothing changes once `session` is
+    /// paused, as by a Stop while this call ran.
     async fn brief(
         self: &Arc<Self>,
         session: i64,
@@ -2382,13 +2404,18 @@ impl Chat {
             .db
             .call(move |conn| {
                 let tx = conn.transaction()?;
+                let not_yours = || format!("agent {id} isn't one you hired; overview lists yours");
                 let (Some((agent, Some(parent))), Some((hirer, _))) =
                     (agents::agent(&tx, id)?, agents::agent(&tx, session)?)
                 else {
-                    return Ok(false);
+                    return Ok(Err(not_yours()));
                 };
                 if parent != session {
-                    return Ok(false);
+                    return Ok(Err(not_yours()));
+                }
+                // Stop's pause can come while this call runs: the brief would undo it.
+                if sessions::paused(&tx, session)?.is_some() {
+                    return Ok(Err(PAUSED_MEANWHILE.to_owned()));
                 }
                 let changes = sessions::Changes {
                     budget,
@@ -2420,13 +2447,11 @@ impl Chat {
                     Some(started.elapsed()),
                 )?;
                 tx.commit()?;
-                Ok(true)
+                Ok(Ok(()))
             })
             .await?;
-        if !briefed {
-            return Ok(Err(format!(
-                "agent {id} isn't one you hired; overview lists yours"
-            )));
+        if let Err(why) = briefed {
+            return Ok(Err(why));
         }
         self.wake(id).await?;
         Ok(Ok(()))
@@ -2859,7 +2884,7 @@ impl Drop for Reservation {
         };
         let released = self.chat.lock().sessions.remove(&id);
         self.chat.list_changed();
-        if let Some(TurnState::Starting { again: true }) = released {
+        if let Some(TurnState::Starting { again: true, .. }) = released {
             let chat = Arc::clone(&self.chat);
             tokio::spawn(async move {
                 if let Err(err) = chat.wake(id).await {
@@ -5838,6 +5863,21 @@ mod tests {
         let entries = h.transcript().await;
         assert_eq!(kinds(&entries), ["notice"]);
         assert_eq!(notice_text(&entries[0]), "Stopped as the server shut down.");
+        assert!(h.fake.seen().is_empty(), "no model call");
+    }
+
+    /// Stop while a turn is starting (storing its message, or reading its folders' instructions
+    /// on a machine) reaches it: it starts stopped, and makes no call.
+    #[tokio::test]
+    async fn stop_while_a_turn_starts_reaches_it_and_no_call_is_made() {
+        let h = harness(vec![]).await;
+        let reservation = h.chat.reserve(SESSION).unwrap();
+        h.chat.stop(h.user, SESSION).await.unwrap();
+        h.chat.launch(reservation, SESSION, Start::Message);
+        h.ended(SESSION).await;
+        let entries = h.transcript().await;
+        assert_eq!(kinds(&entries), ["notice"]);
+        assert_eq!(notice_text(&entries[0]), "Stopped.");
         assert!(h.fake.seen().is_empty(), "no model call");
     }
 
@@ -11757,6 +11797,52 @@ mod tests {
         .await;
         assert_eq!(paused_of(&h, worker).await, None);
         h.chat.wait_idle().await;
+    }
+
+    /// Stop can pause a foreman while a `delegate` of its already runs, past the turn's last look
+    /// for Stop. The hire and the brief see the pause where they would take effect, and refuse:
+    /// neither a new agent nor the worker Stop just paused starts a turn.
+    #[tokio::test]
+    async fn a_delegate_running_as_stop_pauses_its_hirer_hires_and_briefs_no_one() {
+        let mut h = harness(vec![]).await;
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let worker = hire(&h, SESSION, "worker", 10_000_000).await;
+        let new = json!({ "brief": "Help.", "budget_usd": 0.01 }).to_string();
+        let again = json!({ "brief": "Again.", "agent": worker }).to_string();
+        let g = gated(vec![calls_reply(&[
+            ("a", "delegate", &new),
+            ("b", "delegate", &again),
+        ])]);
+        let mut script = vec![vendor_model_prices()];
+        script.extend(g.replies);
+        script.push(text_reply("Noted."));
+        h.fake = FakeEndpoint::start(script).await;
+        read_prices_from_the_fake(&mut h);
+
+        h.chat
+            .send(h.user, SESSION, "go".into(), None)
+            .await
+            .unwrap();
+        g.arrived.wait(0).await;
+        // Stop's pause, committed while the reply with the calls is on its way. Its signal to the
+        // turn is left out: the turn would see it at its next checkpoint, after the calls.
+        h.db.call(|conn| sessions::stop_tree(conn, SESSION))
+            .await
+            .unwrap();
+        g.gates[0].notify_one();
+        h.chat.wait_for_turn(SESSION).await;
+        h.chat.wait_idle().await;
+
+        let refused = |id: &str| (id.to_owned(), PAUSED_MEANWHILE.to_owned(), true);
+        assert_eq!(results(&h.transcript().await), [refused("a"), refused("b")]);
+        assert_eq!(hired_by(&h, SESSION).await, [worker]);
+        assert_eq!(paused_of(&h, worker).await, Some(Paused::Stopped));
+        assert!(h.transcript_of(worker).await.is_empty());
+        assert_eq!(
+            h.fake.seen().len(),
+            3,
+            "the price list and the foreman's two calls"
+        );
     }
 
     /// Past `MAX_UNATTENDED_TURNS` in a tree since your last word in it, an agent's message

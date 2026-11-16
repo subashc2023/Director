@@ -195,7 +195,9 @@ features:
       message until the user's next message, decision or run anyway in its chat, or a brief from
       the agent that hired it. Stop on an agent stops it and every agent below it and pauses them
       all (`stopped`); the stopped agent's report is queued for its parent but wakes no one. A
-      short budget pauses (`budget`). And every turn an agent's message starts counts on its
+      `delegate` that was already running when its agent paused hires and briefs no one, since
+      the hire and the brief check for the pause in their own transaction. A short budget pauses
+      (`budget`). And every turn an agent's message starts counts on its
       tree's root (`unattended_turns`), which the user's word anywhere in the tree sets back to
       0: past 100, the woken chat pauses with a notice (`unattended`), so free models can't loop
       unwatched.
@@ -438,7 +440,8 @@ dependency plus a string type in the UI.
   provider's cue to stop generating. What had streamed is stored as the reply: its text and
   thinking, never tool calls or native content. The cost is unknown, so the spend counts the call
   as unpriced. A tool call in progress runs to its end, except a shell command, which Stop kills
-  with everything it started. Shutdown stops turns the same way
+  with everything it started. A turn still starting (storing its message, or reading its folders'
+  instructions) starts stopped. Shutdown stops turns the same way
   (`plans/stop-cancels-the-call.md`), and their notices and skipped calls say the server shut
   down, as a hired agent's report then does.
 - **Stopping the daemon** (Ctrl+C, or SIGTERM on Unix) refuses new turns with a 503 and stops
