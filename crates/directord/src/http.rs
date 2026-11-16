@@ -381,7 +381,7 @@ fn is_public(method: &Method, path: &str) -> bool {
         | "/api/auth/signout"
         | "/api/auth/reset" => *method == Method::POST,
         "/api/machines/join" | "/api/invites/lookup" => *method == Method::POST,
-        "/api/machine/link" => *method == Method::GET,
+        "/api/machine/link" | "/api/machine/passkeys" => *method == Method::GET,
         _ => false,
     }
 }
@@ -1872,8 +1872,8 @@ mod tests {
 
     /// Adds a software passkey, through the API as Settings does, to the account `cookie` is
     /// signed in as.
-    async fn add_passkey(app: &Router, cookie: &str) -> crate::passkeys::soft::SoftPasskey {
-        let soft = crate::passkeys::soft::SoftPasskey::new("http://localhost:7777");
+    async fn add_passkey(app: &Router, cookie: &str) -> director_machine::lock::soft::SoftPasskey {
+        let soft = director_machine::lock::soft::SoftPasskey::new("http://localhost:7777");
         let headers = [("cookie", cookie)];
         let password = json!({ "password": PASSWORD });
         let (status, _, body) = send_with(
@@ -1939,7 +1939,7 @@ mod tests {
     /// password alone signs in, as before.
     #[tokio::test]
     async fn signing_in_takes_the_passkey_after_the_password() {
-        use crate::passkeys::soft::SoftPasskey;
+        use director_machine::lock::soft::SoftPasskey;
 
         let app = api_only();
         let first = sign_up_as(&app, EMAIL).await;
@@ -2010,7 +2010,7 @@ mod tests {
     /// A passkey request is its account's: another account can't finish it onto itself.
     #[tokio::test]
     async fn a_passkey_request_is_finished_by_its_own_account_alone() {
-        use crate::passkeys::soft::SoftPasskey;
+        use director_machine::lock::soft::SoftPasskey;
 
         let state = state_with(&[], None, SignUpRule::Open);
         let db = state.db.clone();
@@ -2085,7 +2085,7 @@ mod tests {
     /// one takes the password too.
     #[tokio::test]
     async fn passkeys_are_added_and_removed_with_the_password() {
-        use crate::passkeys::soft::SoftPasskey;
+        use director_machine::lock::soft::SoftPasskey;
 
         let (app, db) = app_with_db();
         let first = sign_up_as(&app, EMAIL).await;
@@ -2669,6 +2669,7 @@ mod tests {
     #[tokio::test]
     async fn a_machine_joins_once_and_links_with_its_token_alone() {
         use director_machine::folders::SharedFolder;
+        use director_machine::lock::LockState;
         use director_machine::protocol::{FromMachine, Op, Reply, ToMachine};
         use futures_util::{SinkExt, StreamExt};
         use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
@@ -2782,6 +2783,26 @@ mod tests {
         // And its token opens nothing an owner's login does.
         let (status, _) = as_machine(&app, &machine, Method::GET, "/api/machines", None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+        // Its owner's passkeys, for its lock, take its token, and a login opens nothing there.
+        let passkeys = "/api/machine/passkeys";
+        let (status, body) = as_machine(&app, &machine, Method::GET, passkeys, None).await;
+        assert_eq!((status, json_of(&body)), (StatusCode::OK, json!([])));
+        let soft = add_passkey(&app, &cookie).await;
+        let (status, body) = as_machine(&app, &machine, Method::GET, passkeys, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let pins = json_of(&body);
+        assert_eq!(pins[0]["name"], "Soft");
+        let pinned: director_machine::lock::AccountPasskey =
+            serde_json::from_value(pins[0].clone()).unwrap();
+        assert_eq!(
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(pinned.passkey.cred_id()),
+            soft.id()
+        );
+        let (status, _) = as_owner(&app, &cookie, Method::GET, passkeys, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let wrong = [("authorization", wrong.as_str())];
+        let (status, _) = as_machine(&app, &wrong, Method::GET, passkeys, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
 
         // Linked, it is online, and the folder menu's request reaches it and comes back with its
         // answer.
@@ -2800,6 +2821,7 @@ mod tests {
                     whole_drive: true,
                 },
             ],
+            lock: LockState::Off,
         })
         .unwrap();
         link.send(tungstenite::Message::text(hello)).await.unwrap();
@@ -2815,7 +2837,11 @@ mod tests {
             json!([{ "path": "/home/ann", "whole_drive": false },
                    { "path": "/", "whole_drive": true }])
         );
-        let changed = serde_json::to_string(&FromMachine::Changed { shares: vec![home] }).unwrap();
+        let changed = serde_json::to_string(&FromMachine::Changed {
+            shares: vec![home],
+            lock: LockState::Off,
+        })
+        .unwrap();
         link.send(tungstenite::Message::text(changed))
             .await
             .unwrap();

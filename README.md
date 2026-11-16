@@ -408,6 +408,26 @@ Its config, holding the machine's token, is `machine.json`:
   it can read whatever that user can, this file included, unless the program runs as a user of
   its own.
 
+### The lock
+
+On a server where your account has a passkey, `join` turns the machine's lock on. Chats then
+can't use the machine until one of your passkeys unlocks it from the web, for 12 hours at a time.
+The machine checks the passkey itself, against public keys it pinned when the lock was turned on
+at the computer, so a stolen login or a compromised server can't open it.
+
+- **While locked,** it still lists and checks folders, stops shells and answers model calls. It
+  runs no tool, reads no instructions and makes no folder.
+- **`director-machine lock on [--hours <1-72>]`** pins the account's passkeys as they are now
+  (after you add one, say) and locks the machine. It prints the passkeys' names, for you to check
+  they're yours. `lock off` removes the lock, `status` shows it, and `join --no-lock` joins
+  without one.
+- **It locks again** on a restart, when its lock settings change, on Lock now, or when the window
+  ends. The window is measured on the machine's own clock.
+- **It isn't a sandbox.** While unlocked, chats' tools run as they otherwise do. Without
+  "Running it as its own user", a shell could also change the config to keep it open.
+- **An older `director-machine` ignores the lock,** so downgrading drops it, and the web then
+  shows the lock as off.
+
 ### Running it as its own user
 
 [docs/machine-isolation.md](docs/machine-isolation.md) sets `director-machine` up to run as a

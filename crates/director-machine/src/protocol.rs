@@ -7,6 +7,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
@@ -15,6 +16,7 @@ use crate::context::{self, LoadedContext};
 use crate::context::{LoadedFile, SkillRef};
 use crate::file_tools::FileTool;
 use crate::folders::{self, FolderListing, Roots, SharedFolder};
+use crate::lock::{Challenge, Lock, LockState};
 use crate::shell::{self, ShellCall, Shells};
 use crate::{Outcome, fs_scope};
 
@@ -61,12 +63,16 @@ pub enum FromMachine {
         models: Option<Offered>,
         #[serde(default)]
         shares: Vec<SharedFolder>,
+        /// `Off` from a program too old to have a lock.
+        #[serde(default)]
+        lock: LockState,
     },
-    /// What the machine shares now, after its config changed under it (`director-machine
-    /// share`, `unshare`, or an edit); none while the config doesn't parse. An older server
-    /// skips it, as it skips any message it can't read.
+    /// What the machine shares now, and how its lock stands, after its config changed under it
+    /// (`share`, `unshare`, `shell`, `lock`, or an edit); no shares while the config doesn't
+    /// parse. An older server skips it, as it skips any message it can't read.
     Changed {
         shares: Vec<SharedFolder>,
+        lock: LockState,
     },
     Reply(Reply),
     /// Model call `id`'s response began: its HTTP status, whether it is an event stream, and its
@@ -178,6 +184,17 @@ pub enum Op {
     /// must be served and is resolved as `ListFolder`'s path is. One level only; an existing
     /// folder is refused (`folders::make_folder`). Answered `Made`.
     MakeFolder { parent: String, name: String },
+    /// Begins unlocking a locked machine: answered `Challenge`, for the owner's passkey to sign.
+    UnlockStart,
+    /// Ends the unlock `challenge` began, with what the passkey signed: answered `Lock`, or
+    /// `Refused` with why (an unknown, used or expired challenge, a key that isn't pinned, the
+    /// wrong origin, no user verification, a bad signature).
+    UnlockFinish {
+        challenge: u64,
+        credential: Box<webauthn_rs::prelude::PublicKeyCredential>,
+    },
+    /// Locks the machine now. Answered `Lock`.
+    Lock,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -202,20 +219,41 @@ pub enum Answer {
     /// To `MakeFolder`: the new folder as the OS resolves it, or why not (a message for the
     /// client).
     Made(Result<String, String>),
+    /// To `Run`, `LoadContext` and `MakeFolder`: nothing ran; the machine is locked.
+    NeedsUnlock,
+    /// To `UnlockStart`: what the passkey must sign, or why not (a message for the client: the
+    /// machine has no lock, or too many unlocks wait).
+    Challenge(Result<Challenge, String>),
+    /// To `UnlockFinish` and `Lock`: how the machine's lock stands now.
+    Lock(LockState),
 }
 
 /// What a machine's owner set on it, which no server can change.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Limits {
     /// `director-machine shell off` makes this false: every shell call is refused.
     pub shell: bool,
+    /// `director-machine lock on`: while it is locked, nothing runs (`needs_unlock`).
+    pub lock: Option<Arc<Lock>>,
 }
 
 impl Default for Limits {
-    /// The shell on: what a machine did before there were limits, and what the server's own
-    /// disk always does.
+    /// The shell on and no lock: what a machine did before there were limits, and what the
+    /// server's own disk always does.
     fn default() -> Self {
-        Self { shell: true }
+        Self {
+            shell: true,
+            lock: None,
+        }
+    }
+}
+
+impl Limits {
+    /// How its lock stands at `now`; `Off` without one.
+    pub fn lock_state(&self, now: Instant) -> LockState {
+        self.lock
+            .as_ref()
+            .map_or(LockState::Off, |lock| lock.report(now))
     }
 }
 
@@ -265,12 +303,20 @@ impl Shared {
     }
 
     /// Serves `roots` under `limits` from now on. Requests already running keep the set they
-    /// started with.
-    pub fn reload(&self, roots: Roots, limits: Limits) {
-        *self
+    /// started with. A lock made from the same settings as the one in use is that one, unlock
+    /// and all; a changed lock starts locked.
+    pub fn reload(&self, roots: Roots, mut limits: Limits) {
+        let mut serving = self
             .serving
             .write()
-            .expect("the serving lock is never poisoned") = Ok(Arc::new(Serving { roots, limits }));
+            .expect("the serving lock is never poisoned");
+        if let (Ok(current), Some(new)) = (&*serving, &limits.lock)
+            && let Some(old) = &current.limits.lock
+            && old.is_same(new)
+        {
+            limits.lock = Some(Arc::clone(old));
+        }
+        *serving = Ok(Arc::new(Serving { roots, limits }));
     }
 
     /// Refuses everything but stopping a shell, saying `why` (a config that doesn't parse),
@@ -321,6 +367,16 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
     };
     let roots = &serving.roots;
     let data_dir = shared.data_dir.as_path();
+    let now = Instant::now();
+    if needs_unlock(&op)
+        && serving
+            .limits
+            .lock
+            .as_ref()
+            .is_some_and(|lock| !lock.is_open(now))
+    {
+        return Answer::NeedsUnlock;
+    }
     match op {
         Op::ListFolder { path } => Answer::Folders(folders::list_folder(path.as_deref(), roots)),
         Op::CheckFolders { folders } => Answer::Checked(folders::check(&folders, data_dir, roots)),
@@ -376,6 +432,45 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
         Op::MakeFolder { parent, name } => {
             Answer::Made(folders::make_folder(&parent, &name, data_dir, roots))
         }
+        Op::UnlockStart => Answer::Challenge(match &serving.limits.lock {
+            Some(lock) => lock.challenge(now),
+            None => Err(NO_LOCK.to_owned()),
+        }),
+        Op::UnlockFinish {
+            challenge,
+            credential,
+        } => match &serving.limits.lock {
+            Some(lock) => match lock.unlock(challenge, &credential, now) {
+                Ok(state) => Answer::Lock(state),
+                Err(why) => Answer::Refused(why),
+            },
+            None => Answer::Refused(NO_LOCK.to_owned()),
+        },
+        Op::Lock => {
+            if let Some(lock) = &serving.limits.lock {
+                lock.close();
+            }
+            Answer::Lock(serving.limits.lock_state(now))
+        }
+    }
+}
+
+/// Why a machine without a lock refuses to unlock: for the client.
+const NO_LOCK: &str = "this machine has no lock; turn it on there with `director-machine lock on`";
+
+/// Whether `op` waits while the machine is locked: everything that reads files, runs a tool or
+/// changes the disk. Listing and checking folders, stopping a shell, model calls and the lock's
+/// own ops don't.
+fn needs_unlock(op: &Op) -> bool {
+    match op {
+        Op::Run { .. } | Op::LoadContext { .. } | Op::MakeFolder { .. } => true,
+        Op::ListFolder { .. }
+        | Op::CheckFolders { .. }
+        | Op::Cancel { .. }
+        | Op::Model { .. }
+        | Op::UnlockStart
+        | Op::UnlockFinish { .. }
+        | Op::Lock => false,
     }
 }
 
@@ -387,7 +482,12 @@ fn refusal(op: Op, why: String) -> Answer {
         Op::CheckFolders { .. } => Answer::Checked(Err(why)),
         Op::LoadContext { .. } => Answer::Context(Err(why)),
         Op::MakeFolder { .. } => Answer::Made(Err(why)),
-        Op::Run { .. } | Op::Cancel { .. } | Op::Model { .. } => Answer::Refused(why),
+        Op::UnlockStart => Answer::Challenge(Err(why)),
+        Op::Run { .. }
+        | Op::Cancel { .. }
+        | Op::Model { .. }
+        | Op::UnlockFinish { .. }
+        | Op::Lock => Answer::Refused(why),
     }
 }
 
@@ -524,6 +624,8 @@ mod tests {
                 parent: "/w".to_owned(),
                 name: "repo".to_owned(),
             },
+            Op::UnlockStart,
+            Op::Lock,
             request.op,
         ] {
             let json = serde_json::to_string(&Request { id: 1, op }).unwrap();
@@ -586,13 +688,21 @@ mod tests {
                     window: Some(32_768),
                 }),
                 shares: shares.clone(),
+                lock: LockState::Unlocked { for_secs: 60 },
             },
             FromMachine::Hello {
                 models: None,
                 shares: vec![],
+                lock: LockState::Off,
             },
-            FromMachine::Changed { shares },
-            FromMachine::Changed { shares: vec![] },
+            FromMachine::Changed {
+                shares,
+                lock: LockState::Locked,
+            },
+            FromMachine::Changed {
+                shares: vec![],
+                lock: LockState::Off,
+            },
             FromMachine::Head {
                 id: 4,
                 status: 429,
@@ -612,7 +722,7 @@ mod tests {
         let old = serde_json::json!({ "type": "hello", "models": null });
         assert!(matches!(
             serde_json::from_value(old).unwrap(),
-            FromMachine::Hello { models: None, shares } if shares.is_empty()
+            FromMachine::Hello { models: None, shares, lock: LockState::Off } if shares.is_empty()
         ));
         // A model call's body: its id, then its bytes; too short to hold an id, it is refused.
         let frame = body_frame(0x0102_0304_0506_0708, b"data: {}\n\n");
@@ -669,6 +779,9 @@ mod tests {
             Answer::Context(Err("no".to_owned())),
             Answer::Made(Ok("/w/repo".to_owned())),
             Answer::Made(Err("no".to_owned())),
+            Answer::NeedsUnlock,
+            Answer::Challenge(Err("no".to_owned())),
+            Answer::Lock(LockState::Locked),
         ] {
             let json = serde_json::to_string(&Reply { id: 1, answer }).unwrap();
             let back: Reply = serde_json::from_str(&json).unwrap();
@@ -698,7 +811,13 @@ mod tests {
             })
         ));
         // Off, even approved: refused, saying how to turn it back on; nothing runs.
-        data.reload(Roots::All, Limits { shell: false });
+        data.reload(
+            Roots::All,
+            Limits {
+                shell: false,
+                lock: None,
+            },
+        );
         match serve(shell(), &data) {
             Answer::Refused(why) => assert!(why.contains("director-machine shell on"), "{why}"),
             other => panic!("{other:?}"),
@@ -710,6 +829,217 @@ mod tests {
         // On again, with no restart.
         data.reload(Roots::All, Limits::default());
         assert!(matches!(serve(shell(), &data), Answer::Ran(_)));
+    }
+
+    /// A lock for `http://localhost:7787` opened by one passkey, with the soft authenticator
+    /// that holds it and the passkey as the account keeps it.
+    fn locked(
+        hours: u32,
+    ) -> (
+        Arc<Lock>,
+        crate::lock::soft::SoftPasskey,
+        webauthn_rs::prelude::Passkey,
+    ) {
+        use webauthn_rs::prelude::{Url, Uuid, WebauthnBuilder};
+
+        let server = "http://localhost:7787";
+        let url = Url::parse(server).unwrap();
+        let webauthn = WebauthnBuilder::new("localhost", &url)
+            .unwrap()
+            .build()
+            .unwrap();
+        let (options, state) = webauthn
+            .start_passkey_registration(Uuid::new_v4(), "ann@example.com", "Ann", None)
+            .unwrap();
+        let soft = crate::lock::soft::SoftPasskey::new(server);
+        let answer = soft.register(&serde_json::to_value(&options).unwrap());
+        let passkey = webauthn
+            .finish_passkey_registration(&serde_json::from_value(answer).unwrap(), &state)
+            .unwrap();
+        let lock = Lock::new(server, vec![passkey.clone()], hours).unwrap();
+        (Arc::new(lock), soft, passkey)
+    }
+
+    /// Unlocks `data`'s lock with `soft`, through the ops a server sends.
+    /// Each request and answer crosses as JSON, as on a link.
+    fn unlock(data: &Shared, soft: &mut crate::lock::soft::SoftPasskey) -> Answer {
+        let across = |answer: Answer| -> Answer {
+            serde_json::from_str(&serde_json::to_string(&answer).unwrap()).unwrap()
+        };
+        let Answer::Challenge(Ok(challenge)) = across(serve(Op::UnlockStart, data)) else {
+            panic!("a challenge");
+        };
+        let options = serde_json::to_value(&challenge.options).unwrap();
+        let finish = serde_json::json!({
+            "op": "unlock_finish",
+            "challenge": challenge.id,
+            "credential": soft.sign(&options),
+        });
+        across(serve(serde_json::from_value(finish).unwrap(), data))
+    }
+
+    #[test]
+    fn a_locked_machine_runs_nothing_until_its_owners_passkey_unlocks_it() {
+        let (_root, ws, data) = tree();
+        fs::write(ws.join("AGENTS.md"), "hi").unwrap();
+        let (lock, mut soft, _) = locked(12);
+        let limits = Limits {
+            shell: true,
+            lock: Some(lock),
+        };
+        data.reload(Roots::All, limits);
+        let ws_str = ws.to_str().unwrap().to_owned();
+        let gated = || {
+            vec![
+                write(&ws, "a.txt", false, true),
+                Op::Run {
+                    call_id: "c2".to_owned(),
+                    folders: vec![ws_str.clone()],
+                    tool: "shell".to_owned(),
+                    arguments: r#"{"command":"echo ran"}"#.to_owned(),
+                    ask: false,
+                    approved: true,
+                },
+                Op::LoadContext {
+                    folders: vec![ws_str.clone()],
+                },
+                Op::MakeFolder {
+                    parent: ws_str.clone(),
+                    name: "repo".to_owned(),
+                },
+            ]
+        };
+        // Locked: approved or not, nothing runs, loads or is made.
+        for op in gated() {
+            assert!(matches!(serve(op, &data), Answer::NeedsUnlock));
+        }
+        assert!(!ws.join("a.txt").exists() && !ws.join("repo").exists());
+        // Listing, checking folders and stopping a shell still answer.
+        assert!(matches!(
+            serve(
+                Op::ListFolder {
+                    path: Some(ws_str.clone())
+                },
+                &data
+            ),
+            Answer::Folders(Ok(_))
+        ));
+        assert!(matches!(
+            serve(
+                Op::CheckFolders {
+                    folders: vec![ws_str.clone()]
+                },
+                &data
+            ),
+            Answer::Checked(Ok(_))
+        ));
+        let cancel = Op::Cancel {
+            call_id: "c1".to_owned(),
+        };
+        assert!(matches!(serve(cancel, &data), Answer::Cancelled(false)));
+
+        // Unlocked by the pinned passkey: everything runs.
+        let answer = unlock(&data, &mut soft);
+        assert!(
+            matches!(answer, Answer::Lock(LockState::Unlocked { for_secs }) if for_secs == 12 * 3600),
+            "{answer:?}"
+        );
+        for op in gated() {
+            let answer = serve(op, &data);
+            assert!(!matches!(answer, Answer::NeedsUnlock), "{answer:?}");
+        }
+        assert!(ws.join("a.txt").exists() && ws.join("repo").is_dir());
+
+        // A share change keeps the unlock; another lock starts locked.
+        let current = data.serving().unwrap().limits.clone();
+        data.reload(Roots::Under(vec![ws.clone()]), current.clone());
+        assert!(!matches!(
+            serve(write(&ws, "b.txt", false, true), &data),
+            Answer::NeedsUnlock
+        ));
+        let (other, _, _) = locked(12);
+        data.reload(
+            Roots::All,
+            Limits {
+                shell: true,
+                lock: Some(other),
+            },
+        );
+        assert!(matches!(
+            serve(write(&ws, "c.txt", false, true), &data),
+            Answer::NeedsUnlock
+        ));
+
+        // Lock now: locked again.
+        data.reload(Roots::All, current);
+        assert!(!matches!(
+            serve(write(&ws, "d.txt", false, true), &data),
+            Answer::NeedsUnlock
+        ));
+        assert!(matches!(
+            serve(Op::Lock, &data),
+            Answer::Lock(LockState::Locked)
+        ));
+        assert!(matches!(
+            serve(write(&ws, "e.txt", false, true), &data),
+            Answer::NeedsUnlock
+        ));
+    }
+
+    #[test]
+    fn a_reload_with_an_equal_lock_keeps_its_unlock() {
+        let (_root, ws, data) = tree();
+        let (lock, mut soft, passkey) = locked(12);
+        data.reload(
+            Roots::All,
+            Limits {
+                shell: true,
+                lock: Some(lock),
+            },
+        );
+        assert!(matches!(
+            unlock(&data, &mut soft),
+            Answer::Lock(LockState::Unlocked { .. })
+        ));
+        // The config read again makes a new lock from the same settings: it is the same one.
+        let again = Lock::new("http://localhost:7787", vec![passkey.clone()], 12).unwrap();
+        data.reload(
+            Roots::Under(vec![ws.clone()]),
+            Limits {
+                shell: false,
+                lock: Some(Arc::new(again)),
+            },
+        );
+        assert!(!matches!(
+            serve(write(&ws, "a.txt", false, true), &data),
+            Answer::NeedsUnlock
+        ));
+        // Other hours: a changed lock, locked.
+        let longer = Lock::new("http://localhost:7787", vec![passkey], 13).unwrap();
+        data.reload(
+            Roots::All,
+            Limits {
+                shell: true,
+                lock: Some(Arc::new(longer)),
+            },
+        );
+        assert!(matches!(
+            serve(write(&ws, "b.txt", false, true), &data),
+            Answer::NeedsUnlock
+        ));
+    }
+
+    #[test]
+    fn without_a_lock_unlocking_is_refused_and_locking_says_off() {
+        let (_root, _ws, data) = tree();
+        let Answer::Challenge(Err(why)) = serve(Op::UnlockStart, &data) else {
+            panic!("refused");
+        };
+        assert!(why.contains("lock on"), "{why}");
+        assert!(matches!(
+            serve(Op::Lock, &data),
+            Answer::Lock(LockState::Off)
+        ));
     }
 
     #[test]

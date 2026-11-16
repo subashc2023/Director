@@ -309,7 +309,7 @@ impl Relay {
     /// `BODY_PIECES` unread.
     pub async fn receive(&self, machine: i64, sent: Sent) -> bool {
         let (body, piece) = match sent {
-            Sent::Message(FromMachine::Changed { shares }) => {
+            Sent::Message(FromMachine::Changed { shares, .. }) => {
                 self.set_shares(machine, shares);
                 return true;
             }
@@ -632,6 +632,7 @@ mod tests {
         assert_eq!(relay.shares(LAPTOP).len(), MAX_SHARES);
         let changed = FromMachine::Changed {
             shares: vec![share(7)],
+            lock: director_machine::lock::LockState::Off,
         };
         assert!(relay.receive(LAPTOP, Sent::Message(changed)).await);
         assert_eq!(relay.shares(LAPTOP), [share(7)]);

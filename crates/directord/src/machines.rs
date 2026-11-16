@@ -18,6 +18,7 @@ use axum::response::Response;
 use axum::routing::{get, patch, post};
 use axum::{Extension, Json, Router};
 use director_machine::folders::{FolderListing, Roots, SharedFolder};
+use director_machine::lock::AccountPasskey;
 use director_machine::protocol::{
     self, Answer, FromMachine, Join, Joined, ModelCall, Offered, Op, Sent, Shared,
 };
@@ -59,6 +60,9 @@ const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
 /// What this computer answers on a server with a public URL.
 pub const NO_THIS_COMPUTER: &str =
     "this server offers no folders of its own; pick one of your machines";
+/// A tool call's result when its machine answered that it is locked (`Answer::NeedsUnlock`).
+pub const NOT_RUN_LOCKED: &str = "not run: the machine is locked; its owner unlocks it with \
+                                  their passkey, in Settings → Machines";
 
 /// Where requests for folders and file tools go: this computer, in process, or a machine
 /// elsewhere through the relay.
@@ -483,7 +487,7 @@ async fn read_hello(
         return None;
     };
     match serde_json::from_str(text.as_str()) {
-        Ok(FromMachine::Hello { models, shares }) => Some((models, shares)),
+        Ok(FromMachine::Hello { models, shares, .. }) => Some((models, shares)),
         _ => {
             tracing::warn!(
                 machine_id = machine,
@@ -600,6 +604,7 @@ pub fn routes() -> Router<Arc<Machines>> {
             get(list_machine_folder).post(make_machine_folder),
         )
         .route("/machine/link", get(link))
+        .route("/machine/passkeys", get(account_passkeys))
 }
 
 /// `GET /api/folders?path=`: a folder's subfolders on this computer, to pick a chat's folders
@@ -929,6 +934,49 @@ async fn remove(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// `GET /api/machine/passkeys`, with a machine's token (`Authorization: Bearer`), never a login:
+/// its owner's passkeys, oldest first, for `director-machine lock on` to pin. Public keys only.
+/// 401 for a token that isn't a machine's.
+async fn account_passkeys(
+    State(machines): State<Arc<Machines>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<AccountPasskey>>, ApiError> {
+    let machine = machines.authenticate(&headers).await?;
+    let rows = machines
+        .db
+        .call(move |conn| {
+            conn.prepare_cached(
+                "SELECT p.name, p.created_at, p.passkey
+                 FROM passkeys p JOIN machines m ON m.user_id = p.user_id
+                 WHERE m.id = ?1 ORDER BY p.id",
+            )?
+            .query_map([machine], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .await?;
+    let passkeys = rows
+        .into_iter()
+        .map(|(name, created_at, json)| {
+            let passkey = serde_json::from_str(&json).map_err(|err| {
+                tracing::error!(error = %err, "a stored passkey can't be read");
+                ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+            })?;
+            Ok(AccountPasskey {
+                name,
+                created_at,
+                passkey,
+            })
+        })
+        .collect::<Result<Vec<_>, ApiError>>()?;
+    Ok(Json(passkeys))
+}
+
 /// `GET /api/machine/link`, with the machine's token (`Authorization: Bearer`), checked before the
 /// upgrade: then a WebSocket the machine keeps open while it runs (`Machines::serve_link`). The
 /// daemon writes requests to it and the machine writes their answers (`protocol::ToMachine`,
@@ -1213,6 +1261,7 @@ mod tests {
             let hello = serde_json::to_string(&FromMachine::Hello {
                 models,
                 shares: vec![],
+                lock: director_machine::lock::LockState::Off,
             })
             .unwrap();
             socket

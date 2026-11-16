@@ -989,3 +989,20 @@ Approved 2026-11-15 with passkeys (question 1) and the other picks as written.
      **Continue with passkey**, and `/chat`, with the passkey's last use recorded.
    - The deploy command for `passkeys-off` in the README is untested on a real server, since
      this plan touches none.
+10. **The lock, machine side, done.** `lock.rs` (`Lock`, `LockState`, `Challenge`,
+    `AccountPasskey`), `Limits.lock`, the gate in `serve`, `Op::UnlockStart`/`UnlockFinish`/
+    `Lock`, `Answer::NeedsUnlock`/`Challenge`/`Lock`, the lock in `Hello` and `Changed`; the
+    program's `lock on|off`, `join --no-lock` (the lock is on by default), `status`; and the
+    server's `GET /api/machine/passkeys`, which `lock on` pins from. Thirteen mutants of the gate
+    and the lock, all caught once a test was added for the one that survived.
+    - **The survivor, fixed:** dropping the lock while the program built its limits from
+      `machine.json` went unnoticed; `a_configs_lock_holds_from_the_first_request` now catches it.
+    - The software passkey moved to `director-machine` (`lock::soft`), built for its own tests
+      and, through the `test-passkey` feature, for directord's. The program's tests compile the
+      same file with `#[path]`.
+    - `UnlockFinish` carries the credential boxed, to keep `Op` small.
+    - The server only records `NeedsUnlock` as a refused call for now; step 11 ends the turn.
+    - A config whose lock can't be made (no passkey, a server without a domain name) serves
+      nothing, as a config that doesn't parse does.
+    - A first lock test was flaky: changing the signature's last base64url character sometimes
+      made an encoding the strict decoder refused. It now flips a bit in the decoded signature.

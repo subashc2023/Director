@@ -1098,6 +1098,8 @@ dependencies = [
 name = "director-machine"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
+ "base64 0.23.1",
  "dunce",
  "futures-util",
  "getrandom 0.4.3",
@@ -1107,10 +1109,12 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tokio-tungstenite",
  "ts-rs",
+ "webauthn-rs",
  "windows-sys 0.61.2",
 ]
 

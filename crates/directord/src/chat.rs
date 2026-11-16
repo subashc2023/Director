@@ -3930,6 +3930,7 @@ async fn run_tool(
         break match answer {
             Ok(Answer::Ran(outcome)) => (outcome, Some(ran_for)),
             Ok(Answer::Refused(why)) => (Outcome::error(why), None),
+            Ok(Answer::NeedsUnlock) => (Outcome::error(machines::NOT_RUN_LOCKED), None),
             Ok(Answer::NeedsApproval) => {
                 if writes {
                     db.call(move |conn| sessions::set_running(conn, session, None))
@@ -3964,7 +3965,9 @@ async fn run_tool(
                 | Answer::Checked(_)
                 | Answer::Cancelled(_)
                 | Answer::Context(_)
-                | Answer::Made(_),
+                | Answer::Made(_)
+                | Answer::Challenge(_)
+                | Answer::Lock(_),
             ) => (
                 Outcome::error("the machine's answer isn't a tool's result"),
                 None,

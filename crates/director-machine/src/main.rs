@@ -5,12 +5,14 @@
 //! shared here. A model call goes to the model server it offers (`models`), its reply streamed
 //! back as it arrives. It makes every connection itself, so the computer needs no open port.
 //!
-//!     director-machine join <server> <code> [--name <name>] [--share <folder>]...
+//!     director-machine join <server> <code> [--name <name>] [--share <folder>]... [--no-lock]
 //!     director-machine share [<folder>...]
 //!     director-machine unshare <folder>...
 //!     director-machine models <url> [--window <tokens>]
 //!     director-machine models off
 //!     director-machine shell on|off
+//!     director-machine lock on [--hours <1-72>]
+//!     director-machine lock off
 //!     director-machine status
 //!     director-machine run
 //!     director-machine install
@@ -33,6 +35,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use director_machine::folders::{self, Roots, SharedFolder};
+use director_machine::lock::{self as lock, AccountPasskey, Lock, LockState};
 use director_machine::models::{self, ModelServer};
 use director_machine::protocol::{
     self, Answer, FromMachine, Join, Joined, Limits, ModelCall, Offered, Op, Reply, Request, Sent,
@@ -77,12 +80,14 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 const MAX_WINDOW: u32 = 10_000_000;
 
 const USAGE: &str = "usage:
-  director-machine join <server> <code> [--name <name>] [--share <folder>]...
+  director-machine join <server> <code> [--name <name>] [--share <folder>]... [--no-lock]
   director-machine share [<folder>...]
   director-machine unshare <folder>...
   director-machine models <url> [--window <tokens>]
   director-machine models off
   director-machine shell on|off
+  director-machine lock on [--hours <1-72>]
+  director-machine lock off
   director-machine status
   director-machine run
   director-machine install
@@ -105,6 +110,19 @@ struct Config {
     /// reads the same in an older program; that older program ignores it when off, though.
     #[serde(default = "shell_on", skip_serializing_if = "is_on")]
     shell: bool,
+    /// `director-machine lock on`: the passkeys pinned at the computer, and how long an unlock
+    /// lasts. An older program ignores it: downgrading drops the lock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lock: Option<LockConfig>,
+}
+
+/// `director-machine lock on`.
+#[derive(Clone, Serialize, Deserialize)]
+struct LockConfig {
+    /// How long an unlock lasts: 1 to 72.
+    hours: u32,
+    /// The account's passkeys as the server listed them when the lock was turned on.
+    passkeys: Vec<AccountPasskey>,
 }
 
 fn shell_on() -> bool {
@@ -116,10 +134,28 @@ fn is_on(shell: &bool) -> bool {
 }
 
 impl Config {
-    /// What the owner set on this machine, for `Shared`.
-    fn limits(&self) -> Limits {
-        Limits { shell: self.shell }
+    /// What the owner set on this machine, for `Shared`; why not, when its lock can't be made.
+    fn limits(&self) -> Result<Limits, String> {
+        let lock = match &self.lock {
+            Some(lock) => Some(Arc::new(
+                Lock::new(&self.server, pinned(&lock.passkeys), lock.hours)
+                    .map_err(|why| format!("the lock in the config can't be used: {why}"))?,
+            )),
+            None => None,
+        };
+        Ok(Limits {
+            shell: self.shell,
+            lock,
+        })
     }
+}
+
+/// The public keys of `passkeys`, for `Lock::new`.
+fn pinned(passkeys: &[AccountPasskey]) -> Vec<webauthn_rs::prelude::Passkey> {
+    passkeys
+        .iter()
+        .map(|pinned| pinned.passkey.clone())
+        .collect()
 }
 
 /// `director-machine models`.
@@ -140,6 +176,9 @@ fn main() -> ExitCode {
         ["models", "off"] => models_off(),
         ["shell", "on"] => set_shell(true),
         ["shell", "off"] => set_shell(false),
+        ["lock", "on"] => lock_on(None),
+        ["lock", "on", "--hours", hours] => lock_on(Some(hours)),
+        ["lock", "off"] => lock_off(),
         ["models", url] => models(url, None),
         ["models", url, "--window", tokens] => models(url, Some(tokens)),
         ["status"] => status(),
@@ -287,6 +326,8 @@ struct JoinArgs<'a> {
     name: Option<&'a str>,
     /// `--share`, as typed, in order: may be given any number of times.
     shares: Vec<&'a str>,
+    /// Whether to turn the lock on (`--no-lock` turns it off).
+    lock: bool,
 }
 
 fn parse_join<'a>(args: &[&'a str]) -> Result<JoinArgs<'a>, String> {
@@ -298,9 +339,14 @@ fn parse_join<'a>(args: &[&'a str]) -> Result<JoinArgs<'a>, String> {
         code,
         name: None,
         shares: Vec::new(),
+        lock: true,
     };
     let mut flags = flags.iter();
     while let Some(&flag) = flags.next() {
+        if flag == "--no-lock" && parsed.lock {
+            parsed.lock = false;
+            continue;
+        }
         match (flag, flags.next()) {
             ("--name", Some(&name)) if parsed.name.is_none() => parsed.name = Some(name),
             ("--share", Some(&folder)) => parsed.shares.push(folder),
@@ -310,7 +356,9 @@ fn parse_join<'a>(args: &[&'a str]) -> Result<JoinArgs<'a>, String> {
     Ok(parsed)
 }
 
-/// `join`: asks what to share (`join_shares`), then trades the code for this machine's token.
+/// `join`: asks what to share (`join_shares`), then trades the code for this machine's token,
+/// then turns the lock on unless `--no-lock` (`pin_lock`). A lock that can't be turned on is
+/// skipped, saying why.
 fn join(args: JoinArgs) -> Result<(), String> {
     let path = config_path()?;
     if path.exists() {
@@ -347,21 +395,135 @@ fn join(args: JoinArgs) -> Result<(), String> {
         serde_json::from_slice(&body)
             .map_err(|err| format!("{origin}'s answer isn't a join: {err}"))
     })?;
-    let config = Config {
+    let mut config = Config {
         server: origin.clone(),
         machine_id: joined.machine_id,
         token: joined.token,
         roots,
         models: None,
         shell: true,
+        lock: None,
     };
+    // Saved before anything else can fail: the code is used up, and the token is the machine's.
     save(&path, &config)?;
     println!(
-        "Joined {origin} as machine {}, sharing {}.\nStart it with: director-machine run",
+        "Joined {origin} as machine {}, sharing {}.",
         config.machine_id,
         listed(&config.roots)
     );
+    if !args.lock {
+        println!("No lock (--no-lock). Turn it on later with: director-machine lock on");
+    } else {
+        match pin_lock(&mut config, lock::DEFAULT_HOURS) {
+            Ok(names) => {
+                save(&path, &config)?;
+                println!("{names}");
+            }
+            Err(why) => {
+                println!("Skipped the lock: {why}. Turn it on later with: director-machine lock on")
+            }
+        }
+    }
+    println!("Start it with: director-machine run");
     Ok(())
+}
+
+/// `lock on [--hours <1-72>]`: pins the account's passkeys and locks the machine. Run at the
+/// computer, where the server is trusted for this moment as it is when joining. Without
+/// `--hours`, a lock that is on keeps its hours.
+fn lock_on(hours: Option<&str>) -> Result<(), String> {
+    let path = config_path()?;
+    let mut config = load(&path)?;
+    let hours = match hours {
+        Some(hours) => parse_hours(hours)?,
+        None => config
+            .lock
+            .as_ref()
+            .map_or(lock::DEFAULT_HOURS, |lock| lock.hours),
+    };
+    let names = pin_lock(&mut config, hours)?;
+    save(&path, &config)?;
+    println!("{names}");
+    println!("A running director-machine locks within 2 seconds.");
+    Ok(())
+}
+
+/// `lock off`: chats use the machine without unlocking it again.
+fn lock_off() -> Result<(), String> {
+    let path = config_path()?;
+    let mut config = load(&path)?;
+    if config.lock.take().is_none() {
+        println!("The lock is off already.");
+        return Ok(());
+    }
+    save(&path, &config)?;
+    println!(
+        "The lock is off: chats use this machine without unlocking it. A running \
+         director-machine applies it within 2 seconds."
+    );
+    Ok(())
+}
+
+/// Sets `config`'s lock to the passkeys the server lists for this machine's account now, open
+/// for `hours` per unlock, once a lock made from them checks out. What to tell the owner: the
+/// passkeys pinned, by name, for them to recognize. Not saved.
+fn pin_lock(config: &mut Config, hours: u32) -> Result<String, String> {
+    let passkeys = account_passkeys(config)?;
+    if passkeys.is_empty() {
+        return Err("the account has no passkey yet; add one in Settings → Account".to_owned());
+    }
+    // Checked before it's kept: a lock the program can't make would stop it serving.
+    Lock::new(&config.server, pinned(&passkeys), hours)?;
+    let names: Vec<String> = passkeys
+        .iter()
+        .map(|pinned| format!("  {} (added {})", pinned.name, pinned.created_at))
+        .collect();
+    config.lock = Some(LockConfig { hours, passkeys });
+    Ok(format!(
+        "Locked. Chats can't use this machine until one of these passkeys unlocks it from the \
+         web, for {hours} hours at a time. Check they're yours:\n{}",
+        names.join("\n")
+    ))
+}
+
+/// The passkeys of the account `config`'s token belongs to, as the server lists them
+/// (`GET /api/machine/passkeys`).
+fn account_passkeys(config: &Config) -> Result<Vec<AccountPasskey>, String> {
+    let origin = server_origin(&config.server)?;
+    let url = format!("{origin}/api/machine/passkeys");
+    let mut bearer = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", config.token))
+        .map_err(|_| "the token in the config file is malformed".to_owned())?;
+    bearer.set_sensitive(true);
+    runtime()?.block_on(async {
+        let response = client()?
+            .get(&url)
+            .header(reqwest::header::AUTHORIZATION, bearer)
+            .timeout(CALL_TIMEOUT)
+            .send()
+            .await
+            .map_err(|err| format!("can't reach {origin}: {err}"))?;
+        let status = response.status();
+        let body = read_capped(response).await?;
+        if !status.is_success() {
+            return Err(format!(
+                "{origin} didn't list the account's passkeys: {}",
+                error_message(status, &body)
+            ));
+        }
+        serde_json::from_slice(&body)
+            .map_err(|err| format!("{origin}'s list of passkeys can't be read: {err}"))
+    })
+}
+
+/// `--hours`: a whole number from 1 to 72.
+fn parse_hours(raw: &str) -> Result<u32, String> {
+    match raw.parse::<u32>() {
+        Ok(hours) if (1..=lock::MAX_HOURS).contains(&hours) => Ok(hours),
+        _ => Err(format!(
+            "--hours takes a whole number from 1 to {}, not {raw:?}",
+            lock::MAX_HOURS
+        )),
+    }
 }
 
 /// What `join` shares: the `--share` folders; else, on a terminal, what the owner picks from
@@ -766,6 +928,16 @@ fn status() -> Result<(), String> {
     } else {
         println!("Shell:   off (director-machine shell on turns it on)");
     }
+    match &config.lock {
+        Some(LockConfig { hours, passkeys }) => {
+            let names: Vec<&str> = passkeys.iter().map(|pinned| pinned.name.as_str()).collect();
+            println!(
+                "Lock:    on, {hours} h per unlock, opened by {}",
+                names.join(", ")
+            );
+        }
+        None => println!("Lock:    off (director-machine lock on turns it on)"),
+    }
     Ok(())
 }
 
@@ -795,7 +967,7 @@ fn run() -> Result<(), String> {
     let shared = Arc::new(Shared::with_limits(
         data_dir,
         Roots::Under(config.roots.clone()),
-        config.limits(),
+        config.limits()?,
     ));
     let watch = ConfigWatch::new(path, stamp, &config);
     runtime()?.block_on(serve_server(config, &link, shared, offer, watch))
@@ -844,10 +1016,12 @@ impl ConfigWatch {
             return None;
         }
         self.stamp = stamp;
-        match load(&self.path) {
+        let read =
+            load(&self.path).and_then(|config| config.limits().map(|limits| (config, limits)));
+        match read {
             // Said already.
             Err(why) if self.broken.as_ref() == Some(&why) => return None,
-            Ok(config) => {
+            Ok((config, limits)) => {
                 self.broken = None;
                 let started = &self.started;
                 if (&config.server, &config.token, &config.models)
@@ -859,7 +1033,7 @@ impl ConfigWatch {
                         self.path.display()
                     );
                 }
-                shared.reload(Roots::Under(config.roots.clone()), config.limits());
+                shared.reload(Roots::Under(config.roots.clone()), limits);
                 self.shares = config
                     .roots
                     .iter()
@@ -1070,6 +1244,7 @@ async fn serve_link(
     let hello = FromMachine::Hello {
         models: offer.map(|offer| offer.offered),
         shares: watch.shares.clone(),
+        lock: lock_state(shared),
     };
     // The writer has room: nothing else is queued yet.
     let _ = out.send(Sent::Message(hello)).await;
@@ -1100,7 +1275,11 @@ async fn serve_link(
                 _ = check_config.tick() => {
                     if let Some(shares) = watch.check(shared) {
                         // An error means the link dropped: the next one's hello says it.
-                        let _ = out.send(Sent::Message(FromMachine::Changed { shares })).await;
+                        let changed = FromMachine::Changed {
+                            shares,
+                            lock: lock_state(shared),
+                        };
+                        let _ = out.send(Sent::Message(changed)).await;
                     }
                     continue;
                 }
@@ -1512,6 +1691,14 @@ async fn answer(request: Request, shared: Arc<Shared>) -> Option<Reply> {
     }
 }
 
+/// How `shared`'s lock stands now; `Off` while it serves nothing (a config that doesn't parse),
+/// since every request then says why itself.
+fn lock_state(shared: &Shared) -> LockState {
+    shared.serving().map_or(LockState::Off, |serving| {
+        serving.limits.lock_state(Instant::now())
+    })
+}
+
 /// What a request asked, for the log: never a path's contents.
 fn describe(op: &Op) -> String {
     match op {
@@ -1522,6 +1709,9 @@ fn describe(op: &Op) -> String {
         Op::LoadContext { folders } => format!("read context in {} folder(s)", folders.len()),
         Op::Model { call } => describe_call(call),
         Op::MakeFolder { .. } => "made a folder".to_owned(),
+        Op::UnlockStart => "started an unlock".to_owned(),
+        Op::UnlockFinish { .. } => "checked an unlock".to_owned(),
+        Op::Lock => "locked".to_owned(),
     }
 }
 
@@ -1630,6 +1820,7 @@ mod tests {
                 window: Some(32_768),
             }),
             shell: false,
+            lock: None,
         };
         save(&path, &config).unwrap();
         assert!(
@@ -1781,8 +1972,10 @@ mod tests {
                 code: "c0de",
                 name: Some("Laptop"),
                 shares: vec!["/a", "/b"],
+                lock: true,
             }
         );
+        assert!(!parse_join(&["s", "c", "--no-lock"]).unwrap().lock);
         assert_eq!(parse_join(&["s", "c"]).unwrap().shares, Vec::<&str>::new());
         for bad in [
             &["s"][..],
@@ -1917,6 +2110,7 @@ mod tests {
             roots: vec![a.clone(), b.clone()],
             models: None,
             shell: true,
+            lock: None,
         };
         save(&path, &config).unwrap();
         let shared = Shared::new(dir.path().join("data"), Roots::Under(config.roots.clone()));
@@ -1977,6 +2171,163 @@ mod tests {
         assert!(matches!(listed(&a), Answer::Folders(Err(why)) if why == CONFIG_BROKEN));
     }
 
+    /// The library's software passkey: its own tests build it, this program's tests compile it
+    /// here.
+    #[path = "../lock/soft.rs"]
+    mod soft;
+
+    /// One of the account's passkeys for `server`, as `GET /api/machine/passkeys` lists it, and
+    /// the authenticator that holds it.
+    fn account_passkey(server: &str) -> (AccountPasskey, soft::SoftPasskey) {
+        use base64::Engine as _;
+        use webauthn_rs::prelude::{Url, Uuid, WebauthnBuilder};
+
+        let url = Url::parse(server).unwrap();
+        let webauthn = WebauthnBuilder::new(url.domain().unwrap(), &url)
+            .unwrap()
+            .build()
+            .unwrap();
+        let (options, state) = webauthn
+            .start_passkey_registration(Uuid::new_v4(), "ann@example.com", "Ann", None)
+            .unwrap();
+        let soft = soft::SoftPasskey::new(server);
+        let answer = soft.register(&serde_json::to_value(&options).unwrap());
+        let passkey = webauthn
+            .finish_passkey_registration(&serde_json::from_value(answer).unwrap(), &state)
+            .unwrap();
+        let id = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(passkey.cred_id());
+        assert_eq!(id, soft.id());
+        let pinned = AccountPasskey {
+            name: "Phone".to_owned(),
+            created_at: "2026-11-15T00:00:00.000Z".to_owned(),
+            passkey,
+        };
+        (pinned, soft)
+    }
+
+    /// A config with a lock serves locked from the start, and a change to its lock relocks it
+    /// without a restart.
+    #[test]
+    fn a_configs_lock_holds_from_the_first_request() {
+        let (dir, [a, _, _]) = folders();
+        let path = dir.path().join("machine.json");
+        let server = "http://localhost:7777";
+        let (pinned, mut soft) = account_passkey(server);
+        let mut config = Config {
+            server: server.to_owned(),
+            machine_id: 3,
+            token: "ab".repeat(32),
+            roots: vec![a.clone()],
+            models: None,
+            shell: true,
+            lock: Some(LockConfig {
+                hours: 12,
+                passkeys: vec![pinned],
+            }),
+        };
+        save(&path, &config).unwrap();
+        let back = load(&path).unwrap();
+        let limits = back.limits().unwrap();
+        assert!(limits.lock.is_some());
+        let shared = Shared::with_limits(
+            dir.path().join("data"),
+            Roots::Under(vec![a.clone()]),
+            limits,
+        );
+        let write = || {
+            protocol::serve(
+                Op::Run {
+                    call_id: "c1".to_owned(),
+                    folders: vec![text(&a).to_owned()],
+                    tool: "write_file".to_owned(),
+                    arguments: r#"{"path":"a.txt","content":"x"}"#.to_owned(),
+                    ask: false,
+                    approved: true,
+                },
+                &shared,
+            )
+        };
+        assert!(matches!(write(), Answer::NeedsUnlock));
+        assert_eq!(lock_state(&shared), LockState::Locked);
+        // The pinned passkey opens it.
+        let Answer::Challenge(Ok(challenge)) = protocol::serve(Op::UnlockStart, &shared) else {
+            panic!("a challenge");
+        };
+        let signed = soft.sign(&serde_json::to_value(&challenge.options).unwrap());
+        let finish = Op::UnlockFinish {
+            challenge: challenge.id,
+            credential: Box::new(serde_json::from_value(signed).unwrap()),
+        };
+        assert!(matches!(
+            protocol::serve(finish, &shared),
+            Answer::Lock(LockState::Unlocked { .. })
+        ));
+        assert!(matches!(write(), Answer::Ran(_)));
+        protocol::serve(Op::Lock, &shared);
+        assert!(matches!(write(), Answer::NeedsUnlock));
+        // `lock off`, with no restart: it runs.
+        let mut watch = ConfigWatch::new(path.clone(), stamp_of(&path), &back);
+        config.lock = None;
+        save(&path, &config).unwrap();
+        assert!(watch.check(&shared).is_some());
+        assert!(matches!(write(), Answer::Ran(_)));
+        assert_eq!(lock_state(&shared), LockState::Off);
+    }
+
+    #[test]
+    fn hours_are_a_whole_number_from_1_to_72() {
+        assert_eq!(parse_hours("1"), Ok(1));
+        assert_eq!(parse_hours("72"), Ok(72));
+        for bad in ["0", "73", "-1", "12h", "", " 12"] {
+            assert!(parse_hours(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// A lock the program can't make (here, with no passkey) is a config it can't use: it
+    /// serves nothing rather than serving unlocked.
+    #[test]
+    fn a_lock_that_cant_be_made_serves_nothing() {
+        let (dir, [a, _, _]) = folders();
+        let path = dir.path().join("machine.json");
+        let mut config = Config {
+            server: "http://localhost:7777".to_owned(),
+            machine_id: 3,
+            token: "ab".repeat(32),
+            roots: vec![a.clone()],
+            models: None,
+            shell: true,
+            lock: None,
+        };
+        save(&path, &config).unwrap();
+        let shared = Shared::new(dir.path().join("data"), Roots::Under(vec![a.clone()]));
+        let mut watch = ConfigWatch::new(path.clone(), stamp_of(&path), &config);
+        config.lock = Some(LockConfig {
+            hours: 12,
+            passkeys: vec![],
+        });
+        assert!(
+            config
+                .limits()
+                .unwrap_err()
+                .contains("at least one passkey")
+        );
+        save(&path, &config).unwrap();
+        assert_eq!(watch.check(&shared), Some(vec![]));
+        let listed = protocol::serve(
+            Op::ListFolder {
+                path: Some(text(&a).to_owned()),
+            },
+            &shared,
+        );
+        assert!(matches!(listed, Answer::Folders(Err(why)) if why == CONFIG_BROKEN));
+        // Its lock, when there is one, is written; with none, nothing is.
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains("\"lock\""), "{written}");
+        config.lock = None;
+        save(&path, &config).unwrap();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("lock"));
+    }
+
     #[test]
     fn a_config_that_cant_be_used_is_read_again_until_it_can() {
         let (dir, [a, _, _]) = folders();
@@ -1988,6 +2339,7 @@ mod tests {
             roots: vec![a.clone()],
             models: None,
             shell: true,
+            lock: None,
         };
         save(&path, &config).unwrap();
         let shared = Shared::new(dir.path().join("data"), Roots::Under(vec![a.clone()]));
@@ -2033,6 +2385,7 @@ mod tests {
             roots: vec![],
             models: None,
             shell: true,
+            lock: None,
         };
         save(&path, &config).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
