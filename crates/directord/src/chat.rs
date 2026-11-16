@@ -3058,13 +3058,16 @@ async fn drive_turn(
             let window = window_of(inference, &route, &settings.model).await;
             let estimate = turn.estimate().await?;
             let compacted = turn
-                .compact(&settings, &route, window, focus.as_deref(), estimate)
+                .compact(
+                    &settings,
+                    &route,
+                    window,
+                    (focus.as_deref(), estimate),
+                    stats,
+                )
                 .await?;
             return match compacted {
-                Compacted::Done { cost } => {
-                    stats.count(cost);
-                    Ok(())
-                }
+                Compacted::Done => Ok(()),
                 Compacted::NothingToDo => {
                     let why = "Nothing to compact yet: the conversation is no longer than what a \
                                compaction keeps.";
@@ -3150,10 +3153,10 @@ async fn drive_turn(
             }
             compacted = true;
             match turn
-                .compact(&settings, &route, window, None, estimate)
+                .compact(&settings, &route, window, (None, estimate), stats)
                 .await?
             {
-                Compacted::Done { cost } => stats.count(cost),
+                Compacted::Done => {}
                 Compacted::NothingToDo => {
                     let why = format!(
                         "Stopped: the conversation is about {estimate} tokens, past the {limit} \
@@ -3202,13 +3205,10 @@ async fn drive_turn(
                 // Longer than the estimate said: compact, then make the call again.
                 overflowed = true;
                 match turn
-                    .compact(&settings, &route, window, None, estimate)
+                    .compact(&settings, &route, window, (None, estimate), stats)
                     .await?
                 {
-                    Compacted::Done { cost } => {
-                        stats.count(cost);
-                        continue 'calls;
-                    }
+                    Compacted::Done => continue 'calls,
                     Compacted::Stopped => return Ok(()),
                     Compacted::Refused(why) => return notice(db, session, why).await,
                     Compacted::NothingToDo | Compacted::Failed(_) => {
@@ -3353,8 +3353,8 @@ enum Called {
 
 /// How a compaction ended.
 enum Compacted {
-    /// Stored; its call cost `cost`, when reported.
-    Done { cost: Option<UsdNanos> },
+    /// Stored.
+    Done,
     /// The branch is no longer than what a compaction keeps (`compaction::first_kept`).
     NothingToDo,
     /// Stop came; a notice says so, and nothing was stored.
@@ -3497,14 +3497,15 @@ impl Turn<'_> {
     /// Compacts the branch (`compaction`): the session's model summarizes all but its newest
     /// entries, and the summary is stored in their place with a fresh system prompt. The summary
     /// streams like a reply. `window`: the model's, which the request must fit; `focus`: what
-    /// the user asked the summary to keep; `tokens_before`: the estimate that set it off.
+    /// the user asked the summary to keep; `tokens_before`: the estimate that set it off. A
+    /// summary call that replies is counted in `stats`, and in the spend, summary or not.
     async fn compact(
         &self,
         settings: &sessions::Settings,
         route: &Route,
         window: u32,
-        focus: Option<&str>,
-        tokens_before: u32,
+        (focus, tokens_before): (Option<&str>, u32),
+        stats: &mut TurnStats,
     ) -> rusqlite::Result<Compacted> {
         let session = self.session;
         let source = self
@@ -3565,18 +3566,42 @@ impl Turn<'_> {
                 return Ok(Compacted::Failed(format!("the summary call failed: {err}")));
             }
         };
+        stats.count(reply.cost);
+        let (team, provider) = (route.team.id, route.provider.id);
+        let machine = route.machine.as_ref().map(|machine| machine.id);
         let summary = reply
             .text
             .as_deref()
             .map(str::trim)
             .filter(|text| !text.is_empty());
         let Some(summary) = summary else {
-            // Nothing to store it on: the cost reaches the log, not the spend.
-            tracing::warn!(session, cost = ?reply.cost, "a compaction's summary call wrote nothing");
-            return Ok(Compacted::Failed(format!(
+            let why = format!(
                 "the model wrote no summary (finish reason: {:?})",
                 reply.finish_reason
-            )));
+            );
+            // Stored as an empty reply, so its cost counts. No request sends one
+            // (`chat_store::history`), and no native content goes back to the model.
+            let empty = Completion {
+                text: None,
+                native: None,
+                ..reply
+            };
+            self.db
+                .call(move |conn| {
+                    let tx = conn.transaction()?;
+                    chat_store::insert_assistant(
+                        &tx,
+                        session,
+                        Some(team),
+                        provider,
+                        machine,
+                        &empty,
+                    )?;
+                    budget::release(&tx, session)?;
+                    tx.commit()
+                })
+                .await?;
+            return Ok(Compacted::Failed(why));
         };
         let mut text = compaction::entry_text(summary, &source.transcript, omitted);
         if reply.finish_reason == FinishReason::Length {
@@ -3588,9 +3613,6 @@ impl Turn<'_> {
             tokens_before,
             tools: offered_tools(settings),
         };
-        let cost = reply.cost;
-        let (team, provider) = (route.team.id, route.provider.id);
-        let machine = route.machine.as_ref().map(|machine| machine.id);
         let id = self
             .db
             .call(move |conn| {
@@ -3610,7 +3632,7 @@ impl Turn<'_> {
             })
             .await?;
         self.live.send_modify(|live| live.entry = Some(id));
-        Ok(Compacted::Done { cost })
+        Ok(Compacted::Done)
     }
 }
 
@@ -8470,6 +8492,44 @@ mod tests {
             .collect();
         // Newest first: the reply, the summary, the first reply.
         assert_eq!(summaries, [&json!(false), &json!(true), &json!(false)]);
+    }
+
+    /// A summary call that writes nothing still counts in the spend: its empty reply is stored,
+    /// where no request sends it, and the turn stops with a notice.
+    #[tokio::test]
+    async fn a_summary_call_that_writes_nothing_still_counts_in_the_spend() {
+        let long = "a".repeat(100_000);
+        let h = harness(vec![
+            text_reply_with_tokens(&long, 120_000, 20),
+            text_reply(" "),
+        ])
+        .await;
+        h.say("first").await;
+        h.say("second").await;
+
+        let entries = h.full_transcript_of(SESSION).await;
+        assert_eq!(
+            kinds(&entries),
+            ["user", "system", "assistant", "user", "assistant", "notice"]
+        );
+        assert_eq!(
+            notice_text(entries.last().unwrap()),
+            "Stopped: the conversation is too long for vendor/model, and compacting it failed: \
+             the model wrote no summary (finish reason: Stop)."
+        );
+        let (_, context) = call(
+            &app(&h),
+            Method::GET,
+            &format!("/sessions/{SESSION}/context"),
+            None,
+        )
+        .await;
+        assert_eq!(context["spend"]["model_calls"], 2);
+        let history =
+            h.db.call(|conn| chat_store::history(conn, SESSION))
+                .await
+                .unwrap();
+        assert_eq!(history.messages.len(), 3, "first, its answer, second");
     }
 
     #[tokio::test]

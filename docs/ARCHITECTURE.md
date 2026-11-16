@@ -287,7 +287,8 @@ features:
     catalog, the catalog entry OpenAI's model is priced as), else assumed to be 128,000 tokens;
     Ollama cuts long prompts itself at its own `num_ctx`, unseen. The estimate is the newest
     call's reported tokens since the last compaction plus characters ÷ 4 of what came after.
-    Summary calls count in the spend.
+    Summary calls count in the spend, and one that writes no summary is stored as an empty reply,
+    which no request sends, so it counts too.
   - **Context.** `GET /api/sessions/:id/context` returns four things:
     - the session's spend;
     - an agent's budget: what its tree spent and holds, and what is left of it or of a budget
