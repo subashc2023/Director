@@ -761,6 +761,11 @@ const MIGRATIONS: &[&str] = &[
         tiers      TEXT NOT NULL CHECK (json_valid(tiers) AND json_type(tiers) = 'object'),
         updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
     ) STRICT;",
+    // 38: a hired agent's type as it was at the hire (`agent_types::HiredAs`, JSON: name, source,
+    // prompt), whose text its prompt says in place of the plain role's. NULL for a chat that
+    // wasn't hired, and one hired before types. Only adds.
+    "ALTER TABLE chat_sessions ADD COLUMN agent_type TEXT
+        CHECK (agent_type IS NULL OR (json_valid(agent_type) AND role IN ('manager', 'worker')));",
 ];
 
 /// The schema version this build writes: the number of migrations.

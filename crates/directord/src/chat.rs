@@ -48,6 +48,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use ts_rs::TS;
 
+use crate::agent_types::{self, HiredAs};
 use crate::agents;
 use crate::auth::UserId;
 use crate::budget;
@@ -269,12 +270,14 @@ pub struct LiveUpdate {
     pub waiting: bool,
 }
 
-/// The chat's context as its settings give it: its role and the agent that hired it, where its
-/// tools run, its folders, and the tools it is offered. The date is filled in when it is stored
-/// (`chat_store::refresh_context`).
+/// Who a chat is: its role, the agent that hired it, and its type as it was at the hire.
+type Who = (Option<Role>, Option<i64>, Option<HiredAs>);
+
+/// The chat's context as its settings give it: who it is, where its tools run, its folders, the
+/// tools it is offered, and for an agent that hires, the types it can hire. The date is filled
+/// in when it is stored (`chat_store::refresh_context`).
 fn chat_context(
-    role: Option<Role>,
-    hired_by: Option<i64>,
+    (role, hired_by, hired_as): Who,
     machine: Option<&OnMachine>,
     folders: &[String],
     offered: Vec<ToolSpec>,
@@ -286,10 +289,19 @@ fn chat_context(
             std::env::consts::OS.to_owned(),
         ),
     };
+    let agent_types = match agents::hires(role) {
+        true => agent_types::built_ins()
+            .iter()
+            .map(|kind| kind.listed())
+            .collect(),
+        false => Vec::new(),
+    };
     ChatContext {
         snapshot: ContextSnapshot {
             role,
             hired_by,
+            hired_as,
+            agent_types,
             computer,
             os,
             folders: folders.to_vec(),
@@ -309,8 +321,7 @@ fn fallback_prompt(
     settings: &sessions::Settings,
 ) -> rusqlite::Result<String> {
     let mut context = chat_context(
-        settings.role,
-        settings.parent,
+        (settings.role, settings.parent, settings.agent_type.clone()),
         settings.machine.as_ref(),
         &settings.folders,
         offered_tools(settings),
@@ -992,13 +1003,13 @@ impl Chat {
     /// this computer's disk (`Settings::this_computer`).
     async fn read_context(
         &self,
-        (role, hired_by): (Option<Role>, Option<i64>),
+        who: Who,
         machine: Option<&OnMachine>,
         folders: &[String],
         offered: Vec<ToolSpec>,
         this_computer: bool,
     ) -> (ChatContext, Option<String>) {
-        let mut context = chat_context(role, hired_by, machine, folders, offered);
+        let mut context = chat_context(who, machine, folders, offered);
         if folders.is_empty() {
             return (context, None);
         }
@@ -1054,7 +1065,7 @@ impl Chat {
             .await?;
         Ok(self
             .read_context(
-                (settings.role, settings.parent),
+                (settings.role, settings.parent, settings.agent_type.clone()),
                 settings.machine.as_ref(),
                 &settings.folders,
                 offered_tools(&settings),
@@ -1211,7 +1222,13 @@ impl Chat {
         );
         // Folders on this computer passed its check above, so the account may use it.
         let (context, unread) = self
-            .read_context((role, None), machine.as_ref(), &folders, offered, true)
+            .read_context(
+                (role, None, None),
+                machine.as_ref(),
+                &folders,
+                offered,
+                true,
+            )
             .await;
         let machine_id = machine.map(|machine| machine.id);
 
@@ -12264,7 +12281,7 @@ mod tests {
         let prompt = h.db.call(move |conn| chat_store::frozen(conn, worker));
         let prompt = prompt.await.unwrap().unwrap().system;
         assert!(
-            prompt.contains("You are a worker, hired by agent #1 for one job"),
+            prompt.contains("You were hired by agent #1 for one job"),
             "{prompt}"
         );
         // The foreman's call said whom it hired, and the worker's report came back to it.
@@ -12348,6 +12365,123 @@ mod tests {
             .map(|m| &m["model"])
             .collect();
         assert_eq!(listed, [&json!("vendor/model"), &json!("vendor/fast")]);
+    }
+
+    /// A hire of a type is told the type's text, gets only the tools it allows of the hirer's, and
+    /// the type's model: a tier's, or the hirer's own when that tier isn't set. A type that
+    /// doesn't exist, or a role the type isn't, is refused.
+    #[tokio::test]
+    async fn a_hire_of_a_type_gets_its_text_its_tools_and_its_model() {
+        let hire = |kind: &str, role: Option<&str>| {
+            let mut call = json!({ "brief": "Commit it.", "type": kind, "budget_usd": 0.01 });
+            if let Some(role) = role {
+                call["role"] = json!(role);
+            }
+            call.to_string()
+        };
+        let calls = [
+            hire("committer", None),
+            hire("reviewer", None),
+            hire("nope", None),
+            hire("committer", Some("manager")),
+        ];
+        let calls: Vec<(String, &str, &str)> = calls
+            .iter()
+            .enumerate()
+            .map(|(i, call)| (format!("d{i}"), "agents_delegate", call.as_str()))
+            .collect();
+        let calls: Vec<(&str, &str, &str)> = calls
+            .iter()
+            .map(|(id, name, args)| (id.as_str(), *name, *args))
+            .collect();
+        let mut script = vec![vendor_model_prices(), calls_reply(&calls)];
+        script.extend((0..6).map(|_| text_reply("Done.")));
+        let mut h = harness(script).await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let user = h.user;
+        h.db.call(move |conn| {
+            let tiers = r#"{"fast":{"provider":"openrouter","model":"vendor/fast"}}"#;
+            conn.execute(
+                "INSERT INTO model_tiers (user_id, tiers) VALUES (?1, ?2)",
+                rusqlite::params![user.0, tiers],
+            )
+        })
+        .await
+        .unwrap();
+        h.say("Commit and review.").await;
+        h.chat.wait_idle().await;
+
+        // The foreman's prompt listed the types it can hire.
+        let foreman_prompt = h.request_messages(1)[0]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            foreman_prompt.contains("<agent_type name=\"committer\" role=\"worker\">"),
+            "{foreman_prompt}"
+        );
+        let [committer, reviewer] = hired_by(&h, SESSION).await[..] else {
+            panic!("two agents hired")
+        };
+        let got = results(&h.transcript().await);
+        assert!(
+            got[0].1.contains(" as a committer on this computer"),
+            "{got:?}"
+        );
+        assert_eq!(
+            got[2].1,
+            "no agent type named \"nope\"; your system prompt lists them"
+        );
+        assert_eq!(
+            got[3].1,
+            "committer is a worker type: leave role out, or name another type"
+        );
+
+        let (_, listed) = call(
+            &app(&h),
+            Method::GET,
+            &format!("/sessions/{committer}"),
+            None,
+        )
+        .await;
+        let session = &listed["session"];
+        assert_eq!(session["model"], "vendor/fast", "its tier's model");
+        // Its tools: files_read, files_search and shell_run, of the hirer's.
+        assert_eq!(
+            session["hidden_toolsets"],
+            json!(["agents", "history", "usage"])
+        );
+        assert_eq!(
+            (
+                &session["tool_policies"]["files_read"],
+                &session["tool_policies"]["files_write"],
+                &session["tool_policies"]["shell_run"]
+            ),
+            (&json!("allow"), &json!("deny"), &json!("allow"))
+        );
+        let (_, listed) = call(
+            &app(&h),
+            Method::GET,
+            &format!("/sessions/{reviewer}"),
+            None,
+        )
+        .await;
+        assert_eq!(
+            listed["session"]["model"], "vendor/model",
+            "strong isn't set: the hirer's"
+        );
+
+        let prompt = h.db.call(move |conn| chat_store::frozen(conn, committer));
+        let prompt = prompt.await.unwrap().unwrap().system;
+        let kind = agent_types::built_ins().swap_remove(3);
+        assert!(
+            prompt.contains(&format!(
+                "{}\n\nYou were hired by agent #1 as a committer for one job: the brief.",
+                kind.prompt
+            )),
+            "{prompt}"
+        );
     }
 
     #[tokio::test]

@@ -13,6 +13,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use crate::agent_types::HiredAs;
 use crate::auth::UserId;
 use crate::budget::{self, AgentBudget};
 use crate::chat_completions::{CallOptions, Effort};
@@ -442,6 +443,8 @@ pub struct Settings {
     pub user: Option<UserId>,
     /// The agent that hired it, for a manager or a worker.
     pub parent: Option<i64>,
+    /// A hired agent's type as it was at the hire; `None` for one hired before types.
+    pub agent_type: Option<HiredAs>,
 }
 
 const COLUMNS: &str = "id, title, role, budget_nanos, parent_id, paused, model, hidden_toolsets, \
@@ -662,20 +665,23 @@ pub fn make_foreman(
 }
 
 /// Makes session `id`, just created in the account and team of agent `parent`, an agent of
-/// `role` that `parent` hired, with `budget` (more than 0, as `check_budget` asks).
+/// `role` and type `kind` that `parent` hired, with `budget` (more than 0, as `check_budget`
+/// asks).
 pub fn make_hired(
     conn: &Connection,
     id: i64,
-    role: Role,
+    (role, kind): (Role, &HiredAs),
     budget: UsdNanos,
     parent: i64,
 ) -> rusqlite::Result<Session> {
+    let kind = serde_json::to_string(kind)
+        .map_err(|err| rusqlite::Error::ToSqlConversionFailure(err.into()))?;
     conn.query_row(
         &format!(
-            "UPDATE chat_sessions SET role = ?2, budget_nanos = ?3, parent_id = ?4
+            "UPDATE chat_sessions SET role = ?2, budget_nanos = ?3, parent_id = ?4, agent_type = ?5
              WHERE id = ?1 RETURNING {COLUMNS}"
         ),
-        params![id, role.as_str(), budget.nanos(), parent],
+        params![id, role.as_str(), budget.nanos(), parent, kind],
         session_from_row,
     )
 }
@@ -954,7 +960,7 @@ pub fn settings(conn: &Connection, id: i64) -> rusqlite::Result<Settings> {
         "SELECT s.model, s.hidden_toolsets, s.tool_policies, s.provider, s.effort,
                 s.max_output_tokens, s.folders, s.machine_id, m.name AS machine_name,
                 m.os AS machine_os, s.model_machine_id, s.user_id, s.team_id, s.role,
-                s.budget_nanos, s.parent_id
+                s.budget_nanos, s.parent_id, s.agent_type
          FROM chat_sessions s LEFT JOIN machines m ON m.id = s.machine_id
          WHERE s.id = ?1",
         [id],
@@ -987,6 +993,10 @@ pub fn settings(conn: &Connection, id: i64) -> rusqlite::Result<Settings> {
                 budget: money_from_row(row, "budget_nanos")?,
                 user: None,
                 parent: row.get("parent_id")?,
+                agent_type: row
+                    .get::<_, Option<String>>("agent_type")?
+                    .map(|json| parse_json("agent_type", &json))
+                    .transpose()?,
             };
             Ok((
                 settings,

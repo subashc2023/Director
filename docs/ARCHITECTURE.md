@@ -211,6 +211,18 @@ features:
       it may hire with (its own, the tiers' and the account's pinned ones, each once, with list
       prices per million tokens and windows; the budget check counts the dearer prices of long
       prompts and cache writes), the tiers, and its agents.
+    - **Agent types** (`agent_types.rs`, migration 38). A type is a markdown file with
+      frontmatter, a superset of Claude Code's `.claude/agents/*.md`: `name`, `description`,
+      `role`, `model` (a tier, `provider/model` or `inherit`; Claude Code's haiku, sonnet and opus
+      read as the tiers) and `tools` (Director's names, older ones or Claude Code's). The built-in
+      ones (`agent_types/*.md`: worker, manager, reviewer, committer, pr-writer, ci-fixer) are
+      listed in a hirer's system prompt, and `agents_delegate`'s `type` names one; with none, a
+      hire is a plain worker or manager. The hire stores the type as it is then
+      (`chat_sessions.agent_type`), and the agent's prompt says the type's text in place of the
+      plain role's, then Director's own lines: who hired it and the report. A type's tools only
+      take away from the hirer's: a toolset with none of them is hidden, and the rest of a shown
+      one are denied. Its model comes after the call's `model` or `tier`, and a tier left unset
+      is the hirer's model.
     - **Model tiers** (`tiers.rs`, migration 37). Each account may name a model for `fast`,
       `standard` and `strong` (`GET`/`PUT /api/models/tiers`, Settings → Models: a pinned model or
       a machine's). A hire names a caliber with `agents_delegate`'s `tier` instead of a `model`;

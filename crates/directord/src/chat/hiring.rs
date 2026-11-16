@@ -66,7 +66,32 @@ impl Chat {
         let Some((hirer, _)) = hirer else {
             return Ok(Err("only an agent hires".into()));
         };
-        if let Err(why) = agents::check_depth(depth, new.role) {
+        // Its type, read now: one the hirer's prompt lists, or with none named the plain role's.
+        let kinds = agent_types::built_ins();
+        let named = new.agent_type.as_deref().unwrap_or(match new.role {
+            Some(Role::Manager) => "manager",
+            _ => "worker",
+        });
+        let Some(kind) = kinds.into_iter().find(|kind| kind.name == named) else {
+            return Ok(Err(format!(
+                "no agent type named {named:?}; your system prompt lists them"
+            )));
+        };
+        let role = match new.role {
+            Some(role) if role != kind.role => {
+                let its = match kind.role {
+                    Role::Manager => "manager",
+                    Role::Worker | Role::Foreman => "worker",
+                };
+                return Ok(Err(format!(
+                    "{} is a {its} type: leave role out, or name another type",
+                    kind.name
+                )));
+            }
+            Some(role) => role,
+            None => kind.role,
+        };
+        if let Err(why) = agents::check_depth(depth, role) {
             return Ok(Err(why));
         }
         let machine = match new.machine {
@@ -91,15 +116,13 @@ impl Chat {
             None if same_machine => settings.folders.clone(),
             None => Vec::new(),
         };
-        // A tier is the model the account chose for it; one it hasn't set is the hirer's own.
+        // The call's model or tier, else the type's. A tier is the model the account chose for
+        // it; one it hasn't set, like a type that inherits, is the hirer's own.
+        let tiers = self.db.call(move |conn| tiers::load(conn, user)).await?;
         let chosen = match (new.model, new.tier) {
-            (None, Some(tier)) => self
-                .db
-                .call(move |conn| tiers::load(conn, user))
-                .await?
-                .get(tier)
-                .cloned(),
-            (model, _) => model,
+            (Some(model), _) => Some(model),
+            (None, Some(tier)) => tiers.get(tier).cloned(),
+            (None, None) => agent_types::model_choice(&kind.model, &tiers),
         };
         let (provider, model, model_machine) = match chosen {
             None => match &settings.model_machine {
@@ -173,7 +196,6 @@ impl Chat {
         } else {
             CallOptions::default()
         };
-        let role = new.role;
         let model_place = match model_machine.clone() {
             Some(on) => {
                 let team = team.id;
@@ -198,7 +220,13 @@ impl Chat {
         );
         let title = sessions::title_from(new.title.as_deref().unwrap_or(brief));
         let text = format!("Brief from {hirer}:\n\n{brief}");
-        let tools = settings.tools.clone();
+        // Never wider than the hirer's: a type's tools only take away.
+        let tools = agent_types::narrowed(&settings.tools, kind.tools.as_deref());
+        let as_kind = match kind.name.as_str() {
+            "worker" | "manager" => String::new(),
+            name => format!(" as a {name}"),
+        };
+        let hired_as = kind.hired_as();
         let budget = new.budget;
         let machine_id = machine.as_ref().map(|m| m.id);
         let model_machine_id = model_machine.as_ref().map(|m| m.id);
@@ -214,7 +242,8 @@ impl Chat {
                 let owner = sessions::Owner { user, team };
                 let created =
                     sessions::create(&tx, owner, &title, &model, &tools, &provider, options)?;
-                let mut child = sessions::make_hired(&tx, created.id, role, budget, parent)?;
+                let mut child =
+                    sessions::make_hired(&tx, created.id, (role, &hired_as), budget, parent)?;
                 if !folders.is_empty() || machine_id.is_some() || model_machine_id.is_some() {
                     let changes = sessions::Changes {
                         folders: (!folders.is_empty() || machine_id.is_some()).then_some(
@@ -236,7 +265,7 @@ impl Chat {
                     role,
                 };
                 let result = format!(
-                    "Hired {agent} {place}, and a budget of ${budget}. Its report comes back to \
+                    "Hired {agent}{as_kind} {place}, and a budget of ${budget}. Its report comes back to \
                      you as a message when its turn ends."
                 );
                 let outcome = Outcome::ok(result);

@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use ts_rs::TS;
 
+use crate::agent_types::{self, HiredAs, TypeRef};
 use crate::chat_completions::ToolSpec;
 use crate::sessions::Role;
 
@@ -39,24 +40,22 @@ stand alone: the agent sees nothing of this chat. Give parallel workers separate
 messages when an agent's turn ends, so you needn't wait in a turn. Use cheaper models for simple \
 jobs. Tell the user what you hired and why, and what came back.";
 
-/// What a manager hired by `hirer` ("agent #3") is told of its role.
-fn manager_prompt(hirer: &str) -> String {
-    format!(
-        "You are a manager, hired by {hirer}. You own this chat's folders across briefs. Do small \
-         jobs yourself, and hire workers with agents_delegate for jobs that can run on their own \
-         or in parallel. Keep what later work here needs to know in .director/notes.md in your \
-         first folder, and read it when a brief arrives. End each turn with a short report for \
-         {hirer}: what was done, how it was checked, what is left."
-    )
-}
-
-/// What a worker hired by `hirer` is told of its role.
-fn worker_prompt(hirer: &str) -> String {
-    format!(
-        "You are a worker, hired by {hirer} for one job: the brief. You can't ask the user \
-         anything; if you're blocked or need a decision, stop and say so in your report. End \
-         with a short report: what you did, how you checked it, what is left."
-    )
+/// Director's own lines for an agent of `role` hired by `hirer` ("agent #3"), after its type's
+/// text (`as_kind`: " as a committer", or nothing for the plain role): who hired it, and the
+/// report. A type's text can't change them.
+fn hired_lines(role: Role, hirer: &str, as_kind: &str) -> String {
+    match role {
+        Role::Manager => format!(
+            "You were hired by {hirer}{as_kind}, and own this chat's folders across briefs. End \
+             each turn with a short report for {hirer}: what was done, how it was checked, what \
+             is left."
+        ),
+        Role::Worker | Role::Foreman => format!(
+            "You were hired by {hirer}{as_kind} for one job: the brief. You can't ask the user \
+             anything; if you're blocked or need a decision, stop and say so in your report. \
+             End with a short report: what you did, how you checked it, what is left."
+        ),
+    }
 }
 
 /// What "Computer" says for a chat whose tools run on the server itself.
@@ -115,10 +114,20 @@ pub fn system_text(context: &ChatContext) -> String {
         Some(id) => format!("agent #{id}"),
         None => "the agent that hired you".to_owned(),
     };
+    // A hired agent's role text is its type's (an agent hired before types: the plain role's),
+    // then Director's own lines.
     let role = match snapshot.role {
         Some(Role::Foreman) => Some(FOREMAN_PROMPT.to_owned()),
-        Some(Role::Manager) => Some(manager_prompt(&hirer)),
-        Some(Role::Worker) => Some(worker_prompt(&hirer)),
+        Some(role) => {
+            let (body, as_kind) = match &snapshot.hired_as {
+                Some(kind) if kind.name != plain_name(role) => {
+                    (kind.prompt.clone(), format!(" as a {}", kind.name))
+                }
+                Some(kind) => (kind.prompt.clone(), String::new()),
+                None => (agent_types::untyped_prompt(role), String::new()),
+            };
+            Some(format!("{body}\n\n{}", hired_lines(role, &hirer, &as_kind)))
+        }
         None => None,
     };
     if let Some(role) = role {
@@ -136,7 +145,19 @@ pub fn system_text(context: &ChatContext) -> String {
         text.push_str("\n\n");
         text.push_str(&skills_block(&snapshot.skills));
     }
+    if !snapshot.agent_types.is_empty() {
+        text.push_str("\n\n");
+        text.push_str(&types_block(&snapshot.agent_types));
+    }
     text
+}
+
+/// The type name of an agent of `role` hired with no other.
+fn plain_name(role: Role) -> &'static str {
+    match role {
+        Role::Manager => "manager",
+        Role::Worker | Role::Foreman => "worker",
+    }
 }
 
 /// What changed from `before` to `now`, as the model is told it; `None` when nothing it is told
@@ -175,6 +196,13 @@ pub fn change_text(before: &ContextSnapshot, now: &ChatContext) -> Option<String
             "- Skills: none now".to_owned()
         } else {
             skills_block(&after.skills)
+        });
+    }
+    if before.agent_types != after.agent_types {
+        parts.push(if after.agent_types.is_empty() {
+            "- Agent types: none now".to_owned()
+        } else {
+            types_block(&after.agent_types)
         });
     }
     (!parts.is_empty()).then(|| format!("The chat's context changed:\n{}", parts.join("\n")))
@@ -232,6 +260,23 @@ fn skills_block(skills: &[Skill]) -> String {
     text
 }
 
+fn types_block(types: &[TypeRef]) -> String {
+    let mut text = "Agent types you can hire, by agents_delegate's type: each says what the agent \
+                    is told, and may set its tools and model."
+        .to_owned();
+    for kind in types {
+        let role = match kind.role {
+            Role::Manager => "manager",
+            Role::Worker | Role::Foreman => "worker",
+        };
+        text.push_str(&format!(
+            "\n<agent_type name=\"{}\" role=\"{role}\">{}</agent_type>",
+            kind.name, kind.description
+        ));
+    }
+    text
+}
+
 /// What a `system` or `context` entry describes: the chat's computer, folders, date, instruction
 /// files and skills as they were when it was written. Stored as JSON on the entry
 /// (`chat_entries.context_json`), which is how the next change is told; the entry's text holds
@@ -246,6 +291,13 @@ pub struct ContextSnapshot {
     /// The agent that hired a manager or a worker, which its prompt names.
     #[serde(default)]
     pub hired_by: Option<i64>,
+    /// A hired agent's type, as it was at the hire: its text is the prompt's role text. `null`
+    /// for a chat that wasn't hired, and one hired before types.
+    #[serde(default)]
+    pub hired_as: Option<HiredAs>,
+    /// For an agent that hires: the types it can hire (`agent_types`), which the prompt lists.
+    #[serde(default)]
+    pub agent_types: Vec<TypeRef>,
     /// Where the chat's tools run: a machine's name, or the Director's own server.
     pub computer: String,
     /// That computer's OS, as Rust names it (`windows`, `linux`, `macos`).
@@ -359,20 +411,47 @@ mod tests {
             "{prompt}"
         );
         assert!(!system_text(&context(&["C:\\w"], true)).contains(FOREMAN_PROMPT));
-        // A hired agent's names the agent that hired it.
+        // A hired agent's says its type's text (one hired before types: the plain role's), then
+        // who hired it and the report.
         let mut worker = context(&["C:\\w"], true);
         worker.snapshot.role = Some(Role::Worker);
         worker.snapshot.hired_by = Some(3);
         let prompt = system_text(&worker);
         assert!(
             prompt.starts_with(&format!(
-                "{BASE_PROMPT}\n\nYou are a worker, hired by agent #3 for one job: the brief."
+                "{BASE_PROMPT}\n\n{}\n\nYou were hired by agent #3 for one job: the brief.",
+                agent_types::untyped_prompt(Role::Worker)
             )),
             "{prompt}"
         );
         worker.snapshot.role = Some(Role::Manager);
+        let prompt = system_text(&worker);
         assert!(
-            system_text(&worker).contains("You are a manager, hired by agent #3."),
+            prompt.contains(&format!(
+                "{}\n\nYou were hired by agent #3, and own this chat's folders across briefs.",
+                agent_types::untyped_prompt(Role::Manager)
+            )),
+            "{prompt}"
+        );
+        let committer = agent_types::built_ins().swap_remove(3);
+        worker.snapshot.role = Some(Role::Worker);
+        worker.snapshot.hired_as = Some(committer.hired_as());
+        let prompt = system_text(&worker);
+        assert!(
+            prompt.starts_with(&format!(
+                "{BASE_PROMPT}\n\n{}\n\nYou were hired by agent #3 as a committer for one job: the \
+                 brief. You can't ask the user anything;",
+                committer.prompt
+            )),
+            "{prompt}"
+        );
+        // A hirer's lists the types it can hire.
+        foreman.snapshot.agent_types = vec![committer.listed()];
+        assert!(
+            system_text(&foreman).ends_with(&format!(
+                "\n<agent_type name=\"committer\" role=\"worker\">{}</agent_type>",
+                committer.description
+            )),
             "{prompt}"
         );
         // A snapshot stored before roles is a plain chat's.

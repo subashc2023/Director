@@ -83,7 +83,10 @@ pub enum Hire {
 /// A new agent, each choice left out being the caller's own.
 #[derive(Debug, PartialEq)]
 pub struct NewAgent {
-    pub role: Role,
+    /// `None`: its type's role, else a worker.
+    pub role: Option<Role>,
+    /// An agent type's name (`agent_types`); `None`: the plain role's.
+    pub agent_type: Option<String>,
     pub title: Option<String>,
     /// A machine's name, or `agents::THIS_COMPUTER`.
     pub machine: Option<String>,
@@ -112,6 +115,8 @@ struct DelegateArguments {
     brief: String,
     agent: Option<i64>,
     role: Option<String>,
+    #[serde(rename = "type")]
+    kind: Option<String>,
     title: Option<String>,
     machine: Option<String>,
     folders: Option<Vec<String>>,
@@ -141,6 +146,7 @@ impl DelegateArguments {
             Some(id) => {
                 let new_only = [
                     self.role.is_some(),
+                    self.kind.is_some(),
                     self.title.is_some(),
                     self.machine.is_some(),
                     self.folders.is_some(),
@@ -157,10 +163,12 @@ impl DelegateArguments {
             }
             None => Hire::New(NewAgent {
                 role: match self.role.as_deref() {
-                    None | Some("worker") => Role::Worker,
-                    Some("manager") => Role::Manager,
+                    None => None,
+                    Some("worker") => Some(Role::Worker),
+                    Some("manager") => Some(Role::Manager),
                     Some(_) => return Err("role must be worker or manager".into()),
                 },
+                agent_type: self.kind,
                 title: self.title.filter(|title| !title.trim().is_empty()),
                 machine: self.machine,
                 folders: self.folders,
@@ -542,10 +550,14 @@ pub fn specs() -> Vec<ToolSpec> {
                         "type": "integer",
                         "description": "One of your agents, from agents_overview, to brief instead of hiring a new one. Then give only brief and budget_usd."
                     },
+                    "type": {
+                        "type": "string",
+                        "description": "An agent type your system prompt lists: what the agent is told of its job, and maybe its tools and model. Default: a plain worker or manager."
+                    },
                     "role": {
                         "type": "string",
                         "enum": ["worker", "manager"],
-                        "description": "A worker does one job. A manager owns its folders across briefs and may hire workers. Default worker."
+                        "description": "A worker does one job. A manager owns its folders across briefs and may hire workers. Default: the type's, else worker."
                     },
                     "title": {
                         "type": "string",
@@ -1327,7 +1339,8 @@ mod tests {
             Ok(Tool::Delegate(Delegation {
                 brief: "Fix it.".into(),
                 to: Hire::New(NewAgent {
-                    role: Role::Worker,
+                    role: None,
+                    agent_type: None,
                     title: None,
                     machine: None,
                     folders: None,
@@ -1342,12 +1355,13 @@ mod tests {
             ..
         })) = Tool::parse(
             "agents_delegate",
-            r#"{"brief":"Quick one.","tier":"fast","budget_usd":0.1}"#,
+            r#"{"brief":"Quick one.","tier":"fast","type":"committer","budget_usd":0.1}"#,
         )
         else {
             panic!("a hire on a tier")
         };
         assert_eq!((fast.tier, fast.model), (Some(Tier::Fast), None));
+        assert_eq!(fast.agent_type.as_deref(), Some("committer"));
         let manager = r#"{"brief":"Own it.","role":"manager","title":"Docs","machine":"TOWER",
                          "folders":["C:\\w"],"budget_usd":2,
                          "model":{"provider":"machine","model":"qwen","on":"TOWER"}}"#;
@@ -1356,7 +1370,8 @@ mod tests {
             Ok(Tool::Delegate(Delegation {
                 brief: "Own it.".into(),
                 to: Hire::New(NewAgent {
-                    role: Role::Manager,
+                    role: Some(Role::Manager),
+                    agent_type: None,
                     title: Some("Docs".into()),
                     machine: Some("TOWER".into()),
                     folders: Some(vec!["C:\\w".into()]),
@@ -1406,6 +1421,10 @@ mod tests {
             ),
             (
                 r#"{"brief":"x","agent":7,"tier":"fast"}"#,
+                "with agent, give only brief and budget_usd",
+            ),
+            (
+                r#"{"brief":"x","agent":7,"type":"reviewer"}"#,
                 "with agent, give only brief and budget_usd",
             ),
             (

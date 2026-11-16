@@ -69,7 +69,15 @@ pushed).
     now" after unpinning, unset. A machine's model as a tier wasn't tried in a browser.
   - 3b types with built-ins: `agent_types.rs` (parse, built-ins, tools and model resolution),
     migration 38 `chat_sessions.agent_type`, `agents_delegate` gains `type`, the child's prompt
-    and tools, the hirer's prompt lists the types.
+    and tools, the hirer's prompt lists the types. **Built:** the frontmatter reader moved into a
+    public `director_machine::context::frontmatter` first (`7ac945b`, refactor). Every new hire
+    stores a type, the plain role's when none is named, so `hired_as` is `None` only for agents
+    hired before types. The worker and manager prompts are now the built-in type's text plus
+    Director's lines ("You were hired by agent #3 [as a committer] for one job..."): new system
+    entries only. Revert checks: tools not narrowed, the type's model skipped, and the type's
+    text dropped from the prompt each fail the harness test. **Not built:** `Session.agent_type`
+    and showing the type in the web app's Config tab (the hire's result and the agent's system
+    entry show it).
   - 3c folder types: `Op::LoadContext` also sends `.agents/agents/*.md` and
     `.claude/agents/*.md` (raw, capped; `serde(default)` for older machines); the daemon parses
     them, and a folder's type beats a built-in.
