@@ -68,7 +68,8 @@ export function useLoad<T>(path: string | null, key = ""): [Loadable<T>, () => v
 /**
  * The account's chats, from the session list stream (`GET /api/sessions/events`): the whole list
  * at once, and again whenever it changes, such as an agent's turn starting with nobody on its
- * page. EventSource reconnects by itself after a drop. When the stream is refused instead (signed
+ * page. EventSource reconnects by itself after a drop, and after the daemon ends the stream with
+ * `renew`, as it does every so often so a sign-out ends it. When the stream is refused (signed
  * out, or a proxy whose daemon is down), a plain read says which (a 401 goes to sign in) and a
  * new stream opens a second later. `refresh` reads the list now, after this tab changed it; its
  * answer is dropped if the stream sent a list after it was asked.

@@ -170,6 +170,9 @@ const EVENTS_CHECK: Duration = Duration::from_secs(1);
 const EVENTS_ENDED_WAIT: Duration = Duration::from_millis(5);
 /// How often an idle events stream sends a comment, so proxies keep its connection open.
 const EVENTS_KEEPALIVE: Duration = Duration::from_secs(15);
+/// How long an events stream lasts before a `renew` event ends it, and the client opens it again,
+/// signed in by its cookie: a stream outlives a sign-out, or a login revoked, by at most this.
+const EVENTS_LIFETIME: Duration = Duration::from_secs(15 * 60);
 /// How often a session list stream reads the list when nothing told it to: for chats made,
 /// changed or deleted elsewhere. One query per open tab; `Chat::list_changed` covers turns.
 const SESSIONS_CHECK: Duration = Duration::from_secs(5);
@@ -4176,6 +4179,7 @@ pub fn routes() -> Router<Arc<Chat>> {
 /// - `state`: a `SessionState` with the entries after the last one sent; its id is the newest
 ///   entry sent, which a reconnecting `EventSource` sends back as `Last-Event-ID`.
 /// - `live`: a `LiveUpdate`, what's new of the call in flight.
+/// - `renew`: the stream has lasted `EVENTS_LIFETIME`, and ends; open it again.
 ///
 /// The first event is a `state`, and the stream ends after a `state` whose session isn't running
 /// (at once without a running turn). `Last-Event-ID` takes precedence over `after`.
@@ -4205,9 +4209,26 @@ async fn events(
         ))
     })
     .flatten();
-    Ok(Sse::new(events)
+    Ok(Sse::new(renewing(events))
         .keep_alive(KeepAlive::new().interval(EVENTS_KEEPALIVE))
         .into_response())
+}
+
+/// `events` until they end, or until they have lasted `EVENTS_LIFETIME`: then a `renew` event
+/// ends them. Its data is `{}`, since a browser drops an event with no data.
+fn renewing<S>(events: S) -> impl futures_util::Stream<Item = Result<Event, Infallible>> + Send
+where
+    S: futures_util::Stream<Item = Result<Event, Infallible>> + Send + 'static,
+{
+    let due = Box::pin(tokio::time::sleep(EVENTS_LIFETIME));
+    stream::unfold(Some((Box::pin(events), due)), |state| async move {
+        let (mut events, mut due) = state?;
+        tokio::select! {
+            biased;
+            () = &mut due => Some((Ok(Event::default().event("renew").data("{}")), None)),
+            event = events.next() => Some((event?, Some((events, due)))),
+        }
+    })
 }
 
 async fn list(
@@ -4218,7 +4239,7 @@ async fn list(
 }
 
 /// Server-sent events: `sessions`, the whole list as `GET /api/sessions` gives it, at once and
-/// then whenever it changes (`SessionsFollow`).
+/// then whenever it changes (`SessionsFollow`), until a `renew` ends it (`renewing`).
 async fn sessions_events(
     State(chat): State<Arc<Chat>>,
     Extension(user): Extension<UserId>,
@@ -4235,7 +4256,7 @@ async fn sessions_events(
         let event = follow.next().await?;
         Some((Ok::<_, Infallible>(event), follow))
     });
-    Sse::new(events)
+    Sse::new(renewing(events))
         .keep_alive(KeepAlive::new().interval(EVENTS_KEEPALIVE))
         .into_response()
 }
@@ -6616,6 +6637,19 @@ mod tests {
         assert_eq!(soon(&mut ours).await, [(SESSION, false)]);
         let more = tokio::time::timeout(Duration::from_millis(200), theirs.next()).await;
         assert!(more.is_err(), "{more:?}");
+    }
+
+    /// An events stream that has lasted `EVENTS_LIFETIME` ends with `renew`: the client opens it
+    /// again with its cookie, which a sign-out has made worthless.
+    #[tokio::test]
+    async fn an_events_stream_ends_with_renew_once_it_has_lasted_its_lifetime() {
+        let h = harness(vec![]).await;
+        let mut stream = EventStream::open_at(&app(&h), "/sessions/events", &[]).await;
+        assert_eq!(stream.next().await.unwrap().kind, "sessions");
+        tokio::time::pause();
+        tokio::time::advance(EVENTS_LIFETIME).await;
+        let rest: Vec<String> = stream.rest().await.into_iter().map(|e| e.kind).collect();
+        assert_eq!(rest, ["renew"]);
     }
 
     #[tokio::test]
