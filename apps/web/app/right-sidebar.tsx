@@ -81,8 +81,15 @@ export function RightSidebar() {
 function RightPanel({ tab }: { tab: RightTab }) {
   const { view } = useShell();
   if (view === null) return <p className="panel muted">No chat open.</p>;
+  // Keyed by chat, so what was typed or shown for one (a budget, the next request) isn't shown for
+  // the next; the open tab is a pref, and stays.
   return (
-    <div className="panel" role="region" aria-label={TABS.find((t) => t.id === tab)?.label}>
+    <div
+      key={view.session?.id ?? "new"}
+      className="panel"
+      role="region"
+      aria-label={TABS.find((t) => t.id === tab)?.label}
+    >
       {tab === "config" && <ConfigTab view={view} />}
       {tab === "tools" && <ToolsTab view={view} />}
     </div>
