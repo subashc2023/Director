@@ -116,7 +116,16 @@ pushed).
   - 4c **built:** the index only for a chat offered the wiki tools (it asks the model to keep it
     current). `read_context` takes the team and loads it, so it is fallible now; the fallback
     prompt for branches from before system entries leaves it out, as it leaves folder files out.
-    The harness test fails with the change detection off.
+    The harness test fails with the change detection off. Commit `1f84643`.
+  - 4d **built** `69cffaf`: the foreman's and manager's prompts file knowledge; every hired
+    agent's report lines ask what it filed.
+  - 4e+f **built:** `routes/wiki.tsx` and a Wiki tab on the left strip. Checked in the browser
+    on a fresh QA daemon (7797) whose server Ollama was a scripted model (scratchpad
+    `fake-model.py`, `qa-wiki-start.ps1`): the chat's model called `wiki_write` through a real
+    turn and the page showed; an edit in the page made revision 2; the history named the person
+    and linked the agent's revision to `/chat/1`; a page `index` written then reached a new
+    chat's system prompt; the layout stacks at phone width. Seen there: an agent's `wiki_write`
+    replaces a page whole without seeing a person's edit, as `files_write` does a file.
 
 ## Goal
 

@@ -242,7 +242,9 @@ features:
       anyone else gets a 404. A chat offered the wiki tools is told its team's `index` page in
       its system entry (8,000 characters at most, cut with a marker), labelled as the team's
       shared knowledge to consult and keep current; a new revision of it comes as a context
-      entry, found by its SHA-256 as instruction files' changes are.
+      entry, found by its SHA-256 as instruction files' changes are. The web app's Wiki page
+      (`routes/wiki.tsx`, from the left strip) lists a team's pages, shows one as plain text (no
+      markdown rendering) with an editor, and its history, an agent's change linking to its chat.
     - **Model tiers** (`tiers.rs`, migration 37). Each account may name a model for `fast`,
       `standard` and `strong` (`GET`/`PUT /api/models/tiers`, Settings → Models: a pinned model or
       a machine's). A hire names a caliber with `agents_delegate`'s `tier` instead of a `model`;
