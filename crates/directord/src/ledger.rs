@@ -167,31 +167,36 @@ pub fn ledger(conn: &Connection, user: UserId) -> rusqlite::Result<Ledger> {
     })
 }
 
+/// Where a group of calls went, from four columns starting at `first`: `calls.review`,
+/// `calls.provider`, `calls.machine_id` and the machine's name.
+fn call_source(row: &Row, first: usize) -> rusqlite::Result<SupplySource> {
+    if row.get(first)? {
+        return Ok(SupplySource::Reviews);
+    }
+    // Every assistant and compaction entry names its provider.
+    let provider: String = row.get(first + 1)?;
+    let source = match (provider.as_str(), row.get(first + 2)?, row.get(first + 3)?) {
+        ("machine", Some(id), Some(name)) => SupplySource::Machine { id, name },
+        ("machine", _, _) => SupplySource::RemovedMachine,
+        (id, _, _) => SupplySource::Provider {
+            // A provider a later build dropped keeps its id as its label.
+            label: providers::find(id).map_or(id, |def| def.label).to_owned(),
+            id: provider,
+        },
+    };
+    Ok(source)
+}
+
 fn supply_row(row: &Row) -> rusqlite::Result<SupplyRow> {
     let personal: bool = row.get(0)?;
     let org: Option<String> = row.get(1)?;
     let team: Option<String> = row.get(2)?;
-    let source = if row.get(3)? {
-        SupplySource::Reviews
-    } else {
-        // Every assistant and compaction entry names its provider.
-        let provider: String = row.get(4)?;
-        match (provider.as_str(), row.get(5)?, row.get(6)?) {
-            ("machine", Some(id), Some(name)) => SupplySource::Machine { id, name },
-            ("machine", _, _) => SupplySource::RemovedMachine,
-            (id, _, _) => SupplySource::Provider {
-                // A provider a later build dropped keeps its id as its label.
-                label: providers::find(id).map_or(id, |def| def.label).to_owned(),
-                id: provider,
-            },
-        }
-    };
     Ok(SupplyRow {
         team: team.map(|team| match org {
             Some(org) if !personal => format!("{org} · {team}"),
             _ => team,
         }),
-        source,
+        source: call_source(row, 3)?,
         calls: count(row.get(7)?),
         unpriced_calls: count(row.get(8)?),
         cost: usd(row.get(9)?)?,
