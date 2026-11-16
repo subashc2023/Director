@@ -17,7 +17,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::Response;
 use axum::routing::{get, patch, post};
 use axum::{Extension, Json, Router};
-use director_machine::folders::{FolderListing, Roots};
+use director_machine::folders::{FolderListing, Roots, SharedFolder};
 use director_machine::protocol::{
     self, Answer, FromMachine, Join, Joined, ModelCall, Offered, Op, Sent, Shared,
 };
@@ -93,6 +93,9 @@ pub struct Machine {
     /// Whether it is online and offers a model server (`director-machine models`), whose models
     /// `GET /api/machines/:id/models` lists.
     pub offers_models: bool,
+    /// What it shares, as it last said while online (at most 100); none while it's offline, or
+    /// from a program too old to say. For display: the machine checks every path itself.
+    pub shares: Vec<SharedFolder>,
     /// When its link last opened or closed. UTC, RFC 3339 with milliseconds.
     pub last_seen_at: String,
     pub created_at: String,
@@ -240,6 +243,7 @@ impl Machines {
         Machine {
             online: self.is_online(machine.id),
             offers_models: self.offered(machine.id).is_some(),
+            shares: self.relay.shares(machine.id),
             ..machine
         }
     }
@@ -334,15 +338,18 @@ impl Machines {
     /// so neither direction waits on the other. The machine is marked seen when its link closes.
     async fn serve_link(&self, machine: i64, socket: WebSocket) {
         let (sink, mut stream) = socket.split();
-        let Some(offered) = read_hello(&mut stream, machine, self.silent_for).await else {
+        let Some((offered, shares)) = read_hello(&mut stream, machine, self.silent_for).await
+        else {
             return;
         };
         let link = self.relay.open(machine, offered);
         tracing::info!(
             machine_id = machine,
             offers_models = offered.is_some(),
+            shares = shares.len(),
             "machine linked"
         );
+        self.relay.set_shares(machine, shares);
         tokio::select! {
             () = write_link(&link, sink, self.ping_every) => {}
             () = read_link(&self.relay, machine, stream, self.silent_for) => {}
@@ -460,13 +467,13 @@ async fn next_message(
     }
 }
 
-/// What machine `machine` offers, from the `Hello` its link must begin with; `None` when it
-/// begins with anything else, or closes first.
+/// What machine `machine` offers and shares, from the `Hello` its link must begin with; `None`
+/// when it begins with anything else, or closes first.
 async fn read_hello(
     stream: &mut SplitStream<WebSocket>,
     machine: i64,
     silent_for: Duration,
-) -> Option<Option<Offered>> {
+) -> Option<(Option<Offered>, Vec<SharedFolder>)> {
     let Message::Text(text) = next_message(stream, machine, silent_for).await? else {
         tracing::warn!(
             machine_id = machine,
@@ -475,7 +482,7 @@ async fn read_hello(
         return None;
     };
     match serde_json::from_str(text.as_str()) {
-        Ok(FromMachine::Hello { models, .. }) => Some(models),
+        Ok(FromMachine::Hello { models, shares }) => Some((models, shares)),
         _ => {
             tracing::warn!(
                 machine_id = machine,
@@ -731,6 +738,7 @@ async fn list(
                     os: row.get(2)?,
                     online: false,
                     offers_models: false,
+                    shares: Vec::new(),
                     last_seen_at: row.get(3)?,
                     created_at: row.get(4)?,
                 })
@@ -853,6 +861,7 @@ async fn rename(
                         os: row.get(2)?,
                         online: false,
                         offers_models: false,
+                        shares: Vec::new(),
                         last_seen_at: row.get(3)?,
                         created_at: row.get(4)?,
                     })

@@ -2281,6 +2281,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_machine_joins_once_and_links_with_its_token_alone() {
+        use director_machine::folders::SharedFolder;
         use director_machine::protocol::{FromMachine, Op, Reply, ToMachine};
         use futures_util::{SinkExt, StreamExt};
         use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
@@ -2399,9 +2400,19 @@ mod tests {
         // answer.
         let (mut link, _) = open(vec![("authorization", bearer.clone())]).await.unwrap();
         // Online once it has said what it offers, as its first message.
+        let home = SharedFolder {
+            path: "/home/ann".to_owned(),
+            whole_drive: false,
+        };
         let hello = serde_json::to_string(&FromMachine::Hello {
             models: None,
-            shares: vec![],
+            shares: vec![
+                home.clone(),
+                SharedFolder {
+                    path: "/".to_owned(),
+                    whole_drive: true,
+                },
+            ],
         })
         .unwrap();
         link.send(tungstenite::Message::text(hello)).await.unwrap();
@@ -2411,6 +2422,31 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
+        // Its owner sees what it shares, whole drives tagged, and what it shares after a change.
+        assert_eq!(
+            listed(&app, &cookie).await[0]["shares"],
+            json!([{ "path": "/home/ann", "whole_drive": false },
+                   { "path": "/", "whole_drive": true }])
+        );
+        let changed = serde_json::to_string(&FromMachine::Changed { shares: vec![home] }).unwrap();
+        link.send(tungstenite::Message::text(changed))
+            .await
+            .unwrap();
+        for _ in 0..500 {
+            if listed(&app, &cookie).await[0]["shares"]
+                .as_array()
+                .unwrap()
+                .len()
+                == 1
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            listed(&app, &cookie).await[0]["shares"],
+            json!([{ "path": "/home/ann", "whole_drive": false }])
+        );
         let listing = tokio::spawn({
             let (app, cookie) = (app.clone(), cookie.clone());
             async move {

@@ -922,3 +922,8 @@ Approved 2026-11-15 with passkeys (question 1) and the other picks as written.
      check doesn't keep resetting it. That timing isn't covered by a unit test.
    - `Shared::reload` takes roots only for now; step 6 adds the shell switch to the set.
    - The flaky log test failed once more in the full run and passed three times alone.
+5. **Choosing shares, server and web, done.** The relay keeps each line's shares from `Hello`
+   and `Changed` (at most 100, for display); `Machine.shares`; Settings → Machines lists them
+   under the status, tagging whole drives; the join help says `join` asks what to share.
+   - The README's machine section changed in step 4, with the commands it describes.
+   - The page's look is checked in the end-to-end run (item 6), with a real machine.

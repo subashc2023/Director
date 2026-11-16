@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use axum::body::Bytes;
+use director_machine::folders::SharedFolder;
 use director_machine::protocol::{
     Answer, FromMachine, ModelCall, Offered, Op, Reply, Request, Sent, ToMachine,
 };
@@ -22,6 +23,8 @@ use tokio::time::Instant;
 /// Most requests one machine has waiting to be taken, or taken and unanswered (a model call until
 /// its response ends).
 const MAX_PENDING: usize = 64;
+/// Most shares kept for one machine, for display; a machine that reports more is cut to these.
+pub const MAX_SHARES: usize = 100;
 /// Pieces of a model call's response held for its reader. When they're all unread, reading the
 /// machine's link waits: its model server's connection is slowed rather than the reply held here.
 const BODY_PIECES: usize = 16;
@@ -118,6 +121,9 @@ struct Line {
     link: u64,
     /// What the machine said it offers when the link opened.
     offered: Option<Offered>,
+    /// What it last said it shares (`Hello`, `Changed`), at most `MAX_SHARES`. For display
+    /// only: the machine checks every path itself.
+    shares: Vec<SharedFolder>,
     /// Not taken yet, oldest first.
     queued: VecDeque<(Request, Waiter)>,
     /// Taken, waiting for their answer or the rest of their response.
@@ -170,6 +176,7 @@ impl Relay {
         let mut line = Line {
             link,
             offered,
+            shares: Vec::new(),
             queued: VecDeque::new(),
             handed: HashMap::new(),
             aborts: Vec::new(),
@@ -296,11 +303,16 @@ impl Relay {
     }
 
     /// Hands what `machine` sent over its link to the call waiting for it: an answer, or part of
-    /// a model call's response. False when nothing of `machine`'s waits for it: answered or given
-    /// up on already, never this machine's, or a `Hello` after the first message. Waits while the
-    /// response's reader has `BODY_PIECES` unread.
+    /// a model call's response; or keeps what it says it shares now (`Changed`). False when
+    /// nothing of `machine`'s waits for it: answered or given up on already, never this
+    /// machine's, or a `Hello` after the first message. Waits while the response's reader has
+    /// `BODY_PIECES` unread.
     pub async fn receive(&self, machine: i64, sent: Sent) -> bool {
         let (body, piece) = match sent {
+            Sent::Message(FromMachine::Changed { shares }) => {
+                self.set_shares(machine, shares);
+                return true;
+            }
             Sent::Message(FromMachine::Reply(reply)) => return self.answer(machine, reply),
             Sent::Message(FromMachine::Head {
                 id,
@@ -321,7 +333,7 @@ impl Relay {
                 Some(body) => (body, Piece::Bytes(bytes.into())),
                 None => return false,
             },
-            Sent::Message(FromMachine::Hello { .. } | FromMachine::Changed { .. }) => return false,
+            Sent::Message(FromMachine::Hello { .. }) => return false,
         };
         // An error means the reader is gone; dropping its response ended the call (`withdraw`).
         let _ = body.send(piece).await;
@@ -438,6 +450,24 @@ impl Relay {
     /// What `machine` offers, while its link is open.
     pub fn offered(&self, machine: i64) -> Option<Offered> {
         self.lock().lines.get(&machine)?.offered
+    }
+
+    /// What `machine` last said it shares, while its link is open; none otherwise.
+    pub fn shares(&self, machine: i64) -> Vec<SharedFolder> {
+        self.lock()
+            .lines
+            .get(&machine)
+            .map(|line| line.shares.clone())
+            .unwrap_or_default()
+    }
+
+    /// Keeps `shares` as what `machine` shares now, the first `MAX_SHARES` of them, while its
+    /// link is open.
+    pub fn set_shares(&self, machine: i64, mut shares: Vec<SharedFolder>) {
+        shares.truncate(MAX_SHARES);
+        if let Some(line) = self.lock().lines.get_mut(&machine) {
+            line.shares = shares;
+        }
     }
 
     /// Forgets `machine`, which was removed: its link ends, requests it hadn't taken fail
@@ -585,6 +615,29 @@ mod tests {
 
     fn ran(text: &str) -> Answer {
         Answer::Ran(Outcome::ok(text.to_owned()))
+    }
+
+    #[tokio::test]
+    async fn a_line_keeps_what_its_machine_last_said_it_shares_while_linked() {
+        let relay = Relay::default();
+        let share = |n: usize| SharedFolder {
+            path: format!("/s/{n}"),
+            whole_drive: false,
+        };
+        // Not linked: nothing kept.
+        relay.set_shares(LAPTOP, vec![share(0)]);
+        assert_eq!(relay.shares(LAPTOP), []);
+        let link = relay.open(LAPTOP, None);
+        relay.set_shares(LAPTOP, (0..=MAX_SHARES).map(share).collect());
+        assert_eq!(relay.shares(LAPTOP).len(), MAX_SHARES);
+        let changed = FromMachine::Changed {
+            shares: vec![share(7)],
+        };
+        assert!(relay.receive(LAPTOP, Sent::Message(changed)).await);
+        assert_eq!(relay.shares(LAPTOP), [share(7)]);
+        // Offline, it shows none.
+        drop(link);
+        assert_eq!(relay.shares(LAPTOP), []);
     }
 
     fn reply(id: u64, text: &str) -> Reply {
