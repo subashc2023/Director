@@ -28,6 +28,9 @@ use crate::sessions::{self, QueuedMessage};
 
 /// Most entries one `GET /api/chat` returns.
 pub const PAGE_LIMIT: usize = 500;
+/// The notice after a reply that hit its token limit: a final answer before it may be cut short,
+/// but is still the answer (`agents::report`).
+pub const CUT_AT_LIMIT: &str = "The model's reply hit the token limit and may be cut off.";
 /// The result `repair` gives a call that was running when the turn died (`running_call_id`).
 const OUTCOME_UNKNOWN: &str = "outcome unknown: the Director stopped while this was running, so \
      it may have run in part or in full; check before trying again";

@@ -142,13 +142,22 @@ pub fn report(conn: &Connection, agent: &AgentRef) -> rusqlite::Result<Option<St
     };
     let reply = newest("assistant")?;
     let notice = newest("notice")?;
-    let answer = match (&reply, &notice) {
-        // A notice after the last reply says how the turn stopped.
-        (Some((reply, ..)), Some((notice, ..))) if notice > reply => None,
+    // A notice after the last reply says how the turn stopped, unless it says only that the reply
+    // hit its token limit: then the reply is still the answer, perhaps cut short.
+    let after = notice
+        .as_ref()
+        .filter(|(notice, ..)| reply.as_ref().is_some_and(|(reply, ..)| notice > reply));
+    let at_limit =
+        after.is_some_and(|(_, text, _)| text.as_deref() == Some(chat_store::CUT_AT_LIMIT));
+    let answer = match (&reply, after) {
+        (Some(_), Some(_)) if !at_limit => None,
         (Some((_, Some(text), calls)), _) if calls.as_deref() == Some("[]") => Some(text.clone()),
         _ => None,
     };
     let text = match answer {
+        Some(text) if at_limit => format!(
+            "Report from {agent}, whose reply hit the token limit and may be cut off:\n\n{text}"
+        ),
         Some(text) => format!("Report from {agent}:\n\n{text}"),
         None => {
             let why = notice
@@ -310,6 +319,43 @@ mod tests {
         assert_eq!(
             long.chars().count(),
             MAX_REPORT_CHARS + tail.chars().count()
+        );
+    }
+
+    /// A final answer that hit the reply's token limit is still the report, saying it may be cut:
+    /// the notice after it says only that, not how the turn stopped.
+    #[tokio::test]
+    async fn a_final_answer_cut_at_the_token_limit_is_still_the_report() {
+        let db = crate::db::Db::open_in_memory().unwrap();
+        let report = db
+            .call(|conn| {
+                conn.execute_batch(
+                    "INSERT INTO chat_sessions (id, title, model, role, budget_nanos)
+                         VALUES (1, 'Boss', 'm', 'foreman', 10);
+                     INSERT INTO chat_sessions (id, title, model, role, budget_nanos, parent_id)
+                         VALUES (2, 'Fix it', 'm', 'worker', 5, 1);",
+                )?;
+                let worker = AgentRef {
+                    id: 2,
+                    title: "Fix it".into(),
+                    role: Role::Worker,
+                };
+                chat_store::queue_from(conn, 2, 1, "Brief")?;
+                chat_store::deliver_queued(conn, 2)?;
+                let mut cut = reply(Some("Fixed the first half"), vec![]);
+                cut.finish_reason = FinishReason::Length;
+                chat_store::insert_assistant(conn, 2, None, "openrouter", None, &cut)?;
+                chat_store::insert_notice(conn, 2, chat_store::CUT_AT_LIMIT)?;
+                report(conn, &worker)
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            report.as_deref(),
+            Some(
+                "Report from worker #2 (Fix it), whose reply hit the token limit and may be cut \
+                 off:\n\nFixed the first half"
+            )
         );
     }
 }

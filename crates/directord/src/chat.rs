@@ -3234,12 +3234,7 @@ async fn drive_turn(
             return notice(db, session, why).await;
         }
         if reply.finish_reason == FinishReason::Length {
-            notice(
-                db,
-                session,
-                "The model's reply hit the token limit and may be cut off.",
-            )
-            .await?;
+            notice(db, session, chat_store::CUT_AT_LIMIT).await?;
         }
         if reply.tool_calls.is_empty() {
             if reply.text.is_none() {
