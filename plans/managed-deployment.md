@@ -165,22 +165,40 @@ Follows phase D (`plans/foreman.md`), which is built, pushed and deployed to TOW
       it. If that Caddy started ahead of Docker after a reboot, it would take 80 and 443 from all
       three stacks.
     - The daemon listens on loopback, and a container can't reach the host's loopback.
-  - **The change (my pick): the daemon runs behind the front Caddy.**
-    - `install.sh <name> --behind-proxy <address>` leaves Caddy alone and writes
-      `DIRECTOR_ADDR=<address>` into `/etc/director/env`. Without the flag it does what it does
-      now. `upgrade.sh` and `restore.sh` already read `DIRECTOR_ADDR` for their health checks.
-    - `directord.service` gains `After=docker.service`. When the address is a Docker bridge's,
-      it exists only once Docker is up. On a box without Docker the line does nothing.
-    - `deploy/front.caddy` is the site block for the other proxy: `deploy/Caddyfile` with the
-      bridge's address as the upstream. It imports none of the front's snippets.
+  - **The change: the daemon runs behind the front Caddy.** Approved 2026-11-15. The plan first
+    had the daemon listen on 172.19.0.1 itself, but `main.rs` refuses any address that isn't
+    loopback. So a socket listens there instead, and the daemon and its rule stay as they are.
+    - `install.sh <name> --behind-proxy <address>` leaves Caddy alone and installs
+      `director-bridge.socket` with that address. It also installs `director-bridge.service`,
+      which runs `systemd-socket-proxyd` (part of systemd) to pass each connection on to
+      127.0.0.1:7777 byte for byte. Without the flag, it does what it does now.
+      - `FreeBind=yes` lets the socket bind the bridge's address before Docker has made it, so
+        boot order doesn't matter.
+      - `--connections-max=8192`, because the default of 256 would cap open event streams and
+        machine links.
+      - The service has the same hardening as `directord.service`, with `DynamicUser`.
+    - The site block for the other proxy is `deploy/Caddyfile`, with the socket's address as the
+      upstream. install.sh writes it to `/etc/director/director.caddy`. It imports none of the
+      front's snippets:
       - Director's requests stay out of the other project's access log. The daemon logs its own,
         by route pattern.
       - Caddy's default `X-Forwarded-For` is already the single address `Address::forwarded`
-        reads.
+        reads, and the bridge passes it on unchanged.
     - The README's Hosting section gets a paragraph on it.
-    - It's checked in the `debian:trixie` container, as in step 5. With the flag, no Caddy is
-      installed and the env file holds the address. Without it, the result is the same as today.
+    - It's checked in the `debian:trixie` container, as in step 5 (`kit/test-behind.sh` in the
+      scratchpad):
+      - bad arguments are refused before anything changes;
+      - no Caddy is installed, and the daemon stays on loopback;
+      - the socket and the site block hold the address, and a second run changes nothing;
+      - `systemd-analyze verify` passes on both units;
+      - through the bridge, run as the units run it, the public name gets 200 and the bridge's own
+        address as Host gets 403;
+      - the signed-in chat list stream comes through;
+      - every system call the proxy makes is in `@system-service`.
+      - Step 5's own test passes unchanged on the new kit.
     - Rejected:
+      - **Letting the daemon listen on a private address.** That relaxes a rule the Host check's
+        reasoning rests on (`http.rs`, `require_known_host`), for no gain over the socket.
       - **Listening on 0.0.0.0, with ufw keeping it off the internet.** One firewall mistake would
         put the daemon's plain HTTP on the internet.
       - **Running directord in Docker on that network.** That means a new image and a second way to
@@ -194,15 +212,14 @@ Follows phase D (`plans/foreman.md`), which is built, pushed and deployed to TOW
        - A record only, like the box's other names, because the front Caddy doesn't listen on
          IPv6.
     2. **Tailscale:** already on (`app`). Nothing to do.
-    3. **Install:** I copy the release, its sum and `front.caddy` to `/root/` over Tailscale. As
-       root, you run:
+    3. **Install:** I copy the release and its sum to `/root/` over Tailscale. As root, you run:
        - `bash director-…/deploy/install.sh director.subash.us --behind-proxy 172.19.0.1:7777`;
        - `ufw allow in on br-ec99b08e6df6 to 172.19.0.1 port 7777 proto tcp`, the one rule that
-         lets the front's container reach the daemon;
+         lets the front's container reach the bridge;
        - `bash director-…/deploy/upgrade.sh director-…-linux-x86_64.tar.gz`, which starts it;
-       - the site block into `conf.d/director.caddy`, owned by `deploy` like the others; then
-         `caddy validate` in the front's container, and `caddy reload` only if validation passes,
-         as that folder's README says.
+       - `/etc/director/director.caddy` into `conf.d/director.caddy`, owned by `deploy` like the
+         others; then `caddy validate` in the front's container, and `caddy reload` only if
+         validation passes, as that folder's README says.
 
        We read `journalctl -u directord` and `systemctl status`, and check
        `https://director.subash.us/api/health`.
@@ -240,14 +257,17 @@ Follows phase D (`plans/foreman.md`), which is built, pushed and deployed to TOW
       Director's event streams and machine links drop and reconnect, and the site is unreachable
       for those seconds.
     - **The address belongs to Docker.** If `starterdough-proxy` is ever recreated, its bridge
-      changes name, and maybe subnet. Then either the daemon can't bind and stops after five
-      tries, or the ufw rule no longer matches. Either way the site answers 502 until
-      `DIRECTOR_ADDR` and the rule are updated. `/api/health` through the public name shows it.
+      changes name, and maybe subnet. The ufw rule then no longer matches, or the socket listens
+      on an address nothing routes to. Either way the site answers 502 until the rule and the socket's address
+      are updated: install.sh again with the new address, then `systemctl stop
+      director-bridge.service director-bridge.socket` and `systemctl start
+      director-bridge.socket`, since a running socket keeps its old address. `/api/health`
+      through the public name shows it.
     - **Problems on the box hit Director too.** A full disk, a kernel update or a reboot now
       takes Director down with everything else. Director's load also competes with production,
       which item 8 measures.
   - **Rollback:**
-    - `systemctl disable --now directord`;
+    - `systemctl disable --now directord director-bridge.socket director-bridge.service`;
     - delete `director.caddy` and reload the front Caddy;
     - `ufw delete` the rule;
     - delete the DNS record.
