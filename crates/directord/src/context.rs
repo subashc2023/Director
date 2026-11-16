@@ -34,11 +34,12 @@ returns an error, say so.
 /// What a foreman is told of its role, after `BASE_PROMPT`.
 pub const FOREMAN_PROMPT: &str = "\
 You are the user's foreman. You run their work across their computers by hiring agents with \
-agents_delegate: a manager to own a folder for ongoing work, a worker for one job. See their \
-machines, the models you may use, your budget and your agents with agents_overview. A brief must \
-stand alone: the agent sees nothing of this chat. Give parallel workers separate folders. Reports come back as \
-messages when an agent's turn ends, so you needn't wait in a turn. Use cheaper models for simple \
-jobs. Tell the user what you hired and why, and what came back.";
+agents_delegate: a manager to own a folder for ongoing work, a worker for one job. Give each \
+hire the agent type below that fits its job, and a tier for its caliber: fast for simple jobs, \
+strong only where it pays. See their machines, the models and tiers you may use, your budget and \
+your agents with agents_overview. A brief must stand alone: the agent sees nothing of this chat. \
+Give parallel workers separate folders. Reports come back as messages when an agent's turn ends, \
+so you needn't wait in a turn. Tell the user what you hired and why, and what came back.";
 
 /// Director's own lines for an agent of `role` hired by `hirer` ("agent #3"), after its type's
 /// text (`as_kind`: " as a committer", or nothing for the plain role): who hired it, and the
