@@ -256,6 +256,19 @@ impl Machines {
         self.db.call(move |conn| find(conn, user, id)).await
     }
 
+    /// Whether a chat of `user`'s in team `team` may run its model on machine `id`
+    /// (`model_access`).
+    pub async fn model_access(
+        &self,
+        user: UserId,
+        team: i64,
+        id: i64,
+    ) -> rusqlite::Result<ModelAccess> {
+        self.db
+            .call(move |conn| model_access(conn, user, team, id))
+            .await
+    }
+
     /// Whether machine `id` has its link open, so requests reach it.
     pub fn is_online(&self, id: i64) -> bool {
         self.relay.is_online(id)
@@ -605,6 +618,48 @@ pub fn find(conn: &Connection, user: UserId, id: i64) -> rusqlite::Result<Option
         },
     )
     .optional()
+}
+
+/// Whether a chat may run its model on a machine now (`model_access`).
+#[derive(Debug, PartialEq)]
+pub enum ModelAccess {
+    Usable(OnMachine),
+    /// The machine exists, but it isn't the chat's account's.
+    NotShared,
+    /// No such machine.
+    Gone,
+}
+
+/// Whether a chat of `user`'s in team `team` may run its model on machine `id`: yes when the
+/// machine is `user`'s own, in any team. This is the only place that decides: every path that
+/// names a model machine calls it, and so does each model call, through `sessions::settings`.
+/// Folders and the shell keep `find`, owner only.
+pub fn model_access(
+    conn: &Connection,
+    user: UserId,
+    _team: i64,
+    id: i64,
+) -> rusqlite::Result<ModelAccess> {
+    let found = conn
+        .query_row(
+            "SELECT user_id, name, os FROM machines WHERE id = ?1",
+            [id],
+            |row| {
+                let owner: i64 = row.get(0)?;
+                let machine = OnMachine {
+                    id,
+                    name: row.get(1)?,
+                    os: row.get(2)?,
+                };
+                Ok((owner, machine))
+            },
+        )
+        .optional()?;
+    Ok(match found {
+        None => ModelAccess::Gone,
+        Some((owner, machine)) if owner == user.0 => ModelAccess::Usable(machine),
+        Some(_) => ModelAccess::NotShared,
+    })
 }
 
 /// What a folder change or the folder menu says when `machine` gave no answer.

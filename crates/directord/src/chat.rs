@@ -61,7 +61,7 @@ use crate::context::{self, ChatContext, ContextSnapshot, Skill};
 use crate::db::Db;
 use crate::http::{ApiError, ApiErrorBody};
 use crate::inference::{Ended, Inference, Route};
-use crate::machines::{self, Machines, OnMachine};
+use crate::machines::{self, Machines, ModelAccess, OnMachine};
 use crate::money::UsdNanos;
 use crate::openrouter::OpenRouter;
 use crate::pins;
@@ -861,7 +861,9 @@ impl Chat {
                 let route = Route {
                     team,
                     provider,
-                    machine: settings.model_machine,
+                    machine: settings
+                        .model_machine
+                        .map_err(SessionError::NotConfigured)?,
                 };
                 self.inference
                     .ready(&route)
@@ -888,20 +890,26 @@ impl Chat {
         })
     }
 
-    /// The machine a session of `user`'s on `provider` runs its model on, from `id`: one of their
-    /// machines for provider `machine`, which needs one, and none for any other provider, which
-    /// takes none. `Invalid` otherwise.
+    /// The machine a session of `user`'s in team `team` on `provider` runs its model on, from
+    /// `id`: one the session may use (`machines::model_access`) for provider `machine`, which
+    /// needs one, and none for any other provider, which takes none. `Invalid` otherwise; a
+    /// machine it may not use is "no machine", as one that doesn't exist.
     async fn model_machine(
         &self,
         user: UserId,
+        team: i64,
         provider: &ProviderDef,
         id: Option<i64>,
     ) -> Result<Option<OnMachine>, SessionError> {
         match (provider.base, id) {
-            (Base::Machine, Some(id)) => self.env.machines.find(user, id).await?.map_or_else(
-                || Err(SessionError::Invalid(format!("no machine {id}"))),
-                |machine| Ok(Some(machine)),
-            ),
+            (Base::Machine, Some(id)) => {
+                match self.env.machines.model_access(user, team, id).await? {
+                    ModelAccess::Usable(machine) => Ok(Some(machine)),
+                    ModelAccess::NotShared | ModelAccess::Gone => {
+                        Err(SessionError::Invalid(format!("no machine {id}")))
+                    }
+                }
+            }
             (Base::Machine, None) => Err(SessionError::Invalid(NEEDS_MODEL_MACHINE.to_owned())),
             (_, Some(_)) => Err(SessionError::Invalid(format!(
                 "model_machine_id is for provider {}, not {}",
@@ -1170,7 +1178,7 @@ impl Chat {
         let role = foreman_budget.map(|_| Role::Foreman);
         let team = self.team(user, input.team_id).await?;
         let model_machine = self
-            .model_machine(user, provider, input.model_machine_id)
+            .model_machine(user, team.id, provider, input.model_machine_id)
             .await?;
         let model_machine_id = model_machine.as_ref().map(|machine| machine.id);
         let route = Route {
@@ -1209,12 +1217,22 @@ impl Chat {
             .db
             .call(move |conn| {
                 let tx = conn.transaction()?;
-                for id in [machine_id, model_machine_id].into_iter().flatten() {
-                    if machines::find(&tx, user, id)?.is_none() {
-                        return Ok(Err(SessionError::Invalid(format!(
-                            "machine {id} was removed"
-                        ))));
-                    }
+                if let Some(id) = machine_id
+                    && machines::find(&tx, user, id)?.is_none()
+                {
+                    return Ok(Err(SessionError::Invalid(format!(
+                        "machine {id} was removed"
+                    ))));
+                }
+                if let Some(id) = model_machine_id
+                    && !matches!(
+                        machines::model_access(&tx, user, team.id, id)?,
+                        ModelAccess::Usable(_)
+                    )
+                {
+                    return Ok(Err(SessionError::Invalid(format!(
+                        "machine {id} was removed"
+                    ))));
                 }
                 if teams::usable(&tx, user, team.id)?.is_none() {
                     return Ok(Err(SessionError::Invalid(format!(
@@ -1294,10 +1312,24 @@ impl Chat {
         if let Some(provider) = &provider {
             providers::check_provider(provider).map_err(SessionError::Invalid)?;
         }
-        if let Some(Some(id)) = model_machine_id
-            && self.env.machines.find(user, id).await?.is_none()
-        {
-            return Err(SessionError::Invalid(format!("no machine {id}")));
+        if let Some(Some(machine)) = model_machine_id {
+            // Checked for the team the session will be in.
+            let team = match team_id {
+                Some(team) => team,
+                None => {
+                    self.db
+                        .call(move |conn| sessions::get(conn, user, id))
+                        .await?
+                        .ok_or(SessionError::NotFound)?
+                        .team_id
+                }
+            };
+            if !matches!(
+                self.env.machines.model_access(user, team, machine).await?,
+                ModelAccess::Usable(_)
+            ) {
+                return Err(SessionError::Invalid(format!("no machine {machine}")));
+            }
         }
         if let Some(Some(tokens)) = max_output_tokens {
             sessions::check_max_output_tokens(tokens).map_err(SessionError::Invalid)?;
@@ -1374,14 +1406,19 @@ impl Chat {
                 }
                 // Removed since its folders or its model machine were checked: neither can be
                 // stored on it.
-                let checked = [
-                    folders.as_ref().and_then(|(machine_id, _)| *machine_id),
-                    model_machine_id.flatten(),
-                ];
-                for machine_id in checked.into_iter().flatten() {
-                    if machines::find(&tx, user, machine_id)?.is_none() {
-                        return Ok(Err(format!("machine {machine_id} was removed")));
-                    }
+                if let Some(machine_id) = folders.as_ref().and_then(|(machine_id, _)| *machine_id)
+                    && machines::find(&tx, user, machine_id)?.is_none()
+                {
+                    return Ok(Err(format!("machine {machine_id} was removed")));
+                }
+                let next_team = team_id.unwrap_or(current.team_id);
+                if let Some(machine_id) = model_machine_id.flatten()
+                    && !matches!(
+                        machines::model_access(&tx, user, next_team, machine_id)?,
+                        ModelAccess::Usable(_)
+                    )
+                {
+                    return Ok(Err(format!("machine {machine_id} was removed")));
                 }
                 if let Some(team) = team_id
                     && teams::usable(&tx, user, team)?.is_none()
@@ -1521,6 +1558,9 @@ impl Chat {
         self.owned(user, id).await?;
         let (system, specs, history, settings) =
             self.db.call(move |conn| read_request(conn, id)).await?;
+        if let Err(why) = &settings.model_machine {
+            return Err(SessionError::NotConfigured(*why));
+        }
         let route = callable(&settings).map_err(SessionError::Invalid)?;
         let messages = request_messages(system, history);
         let call = Call {
@@ -2229,11 +2269,14 @@ impl Chat {
             None => Vec::new(),
         };
         let (provider, model, model_machine) = match new.model {
-            None => (
-                settings.provider.clone(),
-                settings.model.clone(),
-                settings.model_machine.clone(),
-            ),
+            None => match &settings.model_machine {
+                Ok(machine) => (
+                    settings.provider.clone(),
+                    settings.model.clone(),
+                    machine.clone(),
+                ),
+                Err(why) => return Ok(Err(why.to_string())),
+            },
             Some(choice) => {
                 let provider = match providers::check_provider(&choice.provider)
                     .and_then(|p| providers::check_model(p, &choice.model).map(|()| p))
@@ -2279,8 +2322,9 @@ impl Chat {
         }
         let same_model = provider == settings.provider
             && model == settings.model
-            && model_machine.as_ref().map(|m| m.id)
-                == settings.model_machine.as_ref().map(|m| m.id);
+            && settings.model_machine.as_ref().is_ok_and(|own| {
+                own.as_ref().map(|m| m.id) == model_machine.as_ref().map(|m| m.id)
+            });
         // Its thinking level and reply limit are the hirer's, when it's on the hirer's model.
         let options = if same_model {
             settings.options
@@ -2504,13 +2548,16 @@ impl Chat {
                                 "offers_models": self.env.machines.offered(*id).is_some() }),
             );
         }
-        // Its own model first, then the account's pins, a machine's for each machine that offers
-        // models now.
-        let mut choices: Vec<(String, String, Option<OnMachine>)> = vec![(
-            settings.provider.clone(),
-            settings.model.clone(),
-            settings.model_machine.clone(),
-        )];
+        // Its own model first, while it may use it, then the account's pins, a machine's for each
+        // machine that offers models now.
+        let mut choices: Vec<(String, String, Option<OnMachine>)> = Vec::new();
+        if let Ok(machine) = &settings.model_machine {
+            choices.push((
+                settings.provider.clone(),
+                settings.model.clone(),
+                machine.clone(),
+            ));
+        }
         for pin in pins {
             if pin.provider == providers::MACHINE_PROVIDER {
                 for (id, name, os) in &machines {
@@ -3603,10 +3650,14 @@ fn callable(settings: &sessions::Settings) -> Result<Route, String> {
     let Some(team) = settings.team else {
         return Err(format!("The model call wasn't made: {NOT_IN_TEAM}."));
     };
+    let machine = settings
+        .model_machine
+        .clone()
+        .map_err(|why| format!("{why}."))?;
     Ok(Route {
         team,
         provider,
-        machine: settings.model_machine.clone(),
+        machine,
     })
 }
 
