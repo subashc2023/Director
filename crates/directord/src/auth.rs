@@ -14,6 +14,7 @@ use argon2::password_hash::phc::PasswordHash;
 use argon2::password_hash::{Error as HashError, PasswordHasher, PasswordVerifier};
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
 use rusqlite::{Connection, OptionalExtension, Row};
@@ -21,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Semaphore, SemaphorePermit};
 use ts_rs::TS;
+use webauthn_rs::prelude::{PublicKeyCredential, RequestChallengeResponse};
 
 use crate::db::Db;
 use crate::http::ApiError;
@@ -128,6 +130,35 @@ pub struct SignUp {
 pub struct SignIn {
     pub email: String,
     pub password: String,
+}
+
+/// What a correct password gets (`POST /api/auth/signin`).
+#[derive(Serialize, TS)]
+#[ts(export)]
+#[serde(tag = "step", rename_all = "snake_case")]
+pub enum SignInAnswer {
+    /// Signed in: the login cookie is set.
+    SignedIn { user: User },
+    /// The account has passkeys, so no cookie yet: sign `options` with one
+    /// (`navigator.credentials.get`), then `POST /api/auth/signin/passkey` with `attempt`, within
+    /// 5 minutes.
+    Passkey {
+        attempt: String,
+        #[ts(type = "{ publicKey: PublicKeyCredentialRequestOptionsJSON }")]
+        options: RequestChallengeResponse,
+    },
+}
+
+/// `POST /api/auth/signin/passkey`.
+#[derive(Deserialize, TS)]
+#[ts(export)]
+#[serde(deny_unknown_fields)]
+pub struct SignInPasskey {
+    /// `SignInAnswer::Passkey`'s `attempt`.
+    pub attempt: String,
+    /// What `navigator.credentials.get` signed, as JSON.
+    #[ts(type = "AuthenticationResponseJSON")]
+    pub credential: PublicKeyCredential,
 }
 
 #[derive(Deserialize, TS)]
@@ -470,6 +501,7 @@ pub fn routes() -> Router<Arc<Auth>> {
         .route("/auth", get(auth_state))
         .route("/auth/signup", post(sign_up))
         .route("/auth/signin", post(sign_in))
+        .route("/auth/signin/passkey", post(sign_in_passkey))
         .route("/auth/signout", post(sign_out))
         .route("/me", get(me).patch(update_me).delete(delete_me))
         .route("/me/password", post(change_password))
@@ -650,11 +682,15 @@ async fn any_user(db: &Db) -> rusqlite::Result<bool> {
         .await
 }
 
+/// `POST /api/auth/signin`: with the right password, signs in (`SignInAnswer::SignedIn`, and the
+/// cookie); for an account with passkeys, begins the second step instead
+/// (`SignInAnswer::Passkey`, no cookie). 401 for a wrong email or password, 429 once an email
+/// has used up its failures.
 async fn sign_in(
     State(auth): State<Arc<Auth>>,
     headers: HeaderMap,
     Json(input): Json<SignIn>,
-) -> Result<([(header::HeaderName, String); 1], Json<User>), ApiError> {
+) -> Result<Response, ApiError> {
     let wrong = || ApiError::new(StatusCode::UNAUTHORIZED, "wrong email or password");
     let email = input.email.trim().to_lowercase();
     // No account can have these, so answering early reveals nothing and skips the hash.
@@ -688,6 +724,15 @@ async fn sign_in(
     };
     auth.throttle().clear(&email);
 
+    // With passkeys, the password was only the first step.
+    let passkeys = auth
+        .db
+        .call(move |conn| passkeys::stored(conn, UserId(user_id)))
+        .await?;
+    if !passkeys.is_empty() {
+        let (attempt, options) = auth.passkeys.start_sign_in(UserId(user_id), &passkeys)?;
+        return Ok(Json(SignInAnswer::Passkey { attempt, options }).into_response());
+    }
     let (token, token_hash) = new_token()?;
     let user_agent = user_agent(&headers);
     let user = auth
@@ -701,6 +746,39 @@ async fn sign_in(
         })
         .await?
         .ok_or_else(|| internal("user vanished during sign-in"))?;
+    let cookie = [(header::SET_COOKIE, auth.set_cookie(&token))];
+    Ok((cookie, Json(SignInAnswer::SignedIn { user })).into_response())
+}
+
+/// `POST /api/auth/signin/passkey`: sign-in's second step. Signs in when the passkey signed the
+/// attempt's challenge, here, with the user verified, and is still the account's. 401
+/// otherwise, the attempt used up either way. Public, and limited per address as sign-in is.
+async fn sign_in_passkey(
+    State(auth): State<Arc<Auth>>,
+    headers: HeaderMap,
+    Json(input): Json<SignInPasskey>,
+) -> Result<([(header::HeaderName, String); 1], Json<User>), ApiError> {
+    let (user_id, result) = auth
+        .passkeys
+        .finish_sign_in(&input.attempt, &input.credential)?;
+    let (token, token_hash) = new_token()?;
+    let user_agent = user_agent(&headers);
+    let user = auth
+        .db
+        .call(move |conn| {
+            let tx = conn.transaction()?;
+            // Removed since the sign-in began: it opens nothing.
+            if !passkeys::mark_used(&tx, user_id, &result)? {
+                return Ok(None);
+            }
+            insert_login(&tx, user_id.0, &token_hash, user_agent.as_deref())?;
+            let user = user_by_id(&tx, user_id.0)?;
+            tx.commit()?;
+            Ok(user)
+        })
+        .await?
+        .ok_or_else(passkeys::sign_in_refused)?;
+    tracing::info!(user_id = user.id, "signed in with a passkey");
     Ok(([(header::SET_COOKIE, auth.set_cookie(&token))], Json(user)))
 }
 
@@ -1025,7 +1103,8 @@ async fn make_reset_link(
 
 /// Sets a new password with a reset link's token, which then works no more, and signs this
 /// browser in and every other one out: whoever lost the password may not be the only one who has
-/// it. A token that isn't one, or was used, replaced or expired, is a 404 before any hash.
+/// it. It also removes the account's passkeys, which may be lost with it. A token that isn't one,
+/// or was used, replaced or expired, is a 404 before any hash.
 async fn reset_password(
     State(auth): State<Arc<Auth>>,
     headers: HeaderMap,
@@ -1085,6 +1164,9 @@ async fn reset_password(
                 (&password_hash, account),
             )?;
             tx.execute("DELETE FROM logins WHERE user_id = ?1", [account])?;
+            // A reset is for someone who lost access: their passkeys may be lost too. They add
+            // them again, which the reset page says.
+            tx.execute("DELETE FROM passkeys WHERE user_id = ?1", [account])?;
             insert_login(&tx, account, &login_hash, user_agent.as_deref())?;
             let user = user_by_id(&tx, account)?;
             tx.commit()?;

@@ -85,6 +85,18 @@ owner can delete their account. If the
 owner loses theirs, stop the daemon and delete the `users` row in `data/director.db`; when no
 account is left, the next visit offers sign-up again.
 
+**Passkeys.** In Settings → Account, anyone can add a passkey (Windows Hello, Face ID, a phone, a
+security key), after their password. Signing in then takes the password and then the passkey.
+- They work at the server's public URL, or at `http://localhost:<port>` on a server without one;
+  not at `127.0.0.1`, a Tailscale name or another address.
+- The first one added signs out the account's other devices. Removing one takes the password;
+  with none left, the password alone signs in again.
+- A reset link removes the account's passkeys too.
+- On a server with a public URL, adding a machine takes a passkey on the account.
+- If the owner loses every passkey, run `directord passkeys-off <email>` on the server, with the
+  daemon's `DIRECTOR_DATA_DIR`. It removes that account's passkeys and signs it out everywhere,
+  and the password alone signs in again. The daemon may keep running.
+
 Daemon settings are environment variables:
 
 | Variable                    | Default                      | Meaning                                                                                 |
@@ -196,7 +208,7 @@ so make them from the public one.
 On a phone, open the public address and use Add to Home Screen (or Install): Director then opens
 in a window of its own, with its icon.
 
-Sign-up, sign-in, reset links, invite links and machine joins share a limit of 10 a minute per client address
+Sign-up, sign-in (both steps), reset links, invite links and machine joins share a limit of 10 a minute per client address
 (then a 429), and failed sign-ins are limited per email too. Behind a proxy the address is the last
 `X-Forwarded-For` entry, which Caddy and `tailscale serve` set to the client's; a proxy that doesn't
 set it puts every client on one shared limit. Without `DIRECTOR_PUBLIC_URL`, every request counts
@@ -287,6 +299,13 @@ It keeps the last three releases. Stopping sends SIGTERM: turns stop, then the d
   changes, and a snapshot's saved keys open only with it.
 - `sudo bash /opt/director/current/deploy/restore.sh <snapshot>` puts a snapshot back. It moves
   the current database aside rather than deleting it.
+
+**Lost passkeys.** As root, from a folder the `director` user can read (it looks for a `.env`
+there):
+
+```bash
+cd / && sudo -u director env DIRECTOR_DATA_DIR=/var/lib/director /opt/director/current/directord passkeys-off you@example.com
+```
 - On a new server, put `secret.key` in `/var/lib/director` (the `director` user's, 0600) before
   restoring.
 

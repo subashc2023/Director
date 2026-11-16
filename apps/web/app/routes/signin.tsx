@@ -1,9 +1,14 @@
-import { Form, Link, redirect, useNavigation } from "react-router";
+import { useState } from "react";
+import { Form, Link, redirect, useNavigate, useNavigation } from "react-router";
 import { api, json } from "../api";
 import { formText, refusal, safeNext } from "../auth";
 import type { AuthState } from "../bindings/AuthState";
 import type { SignIn } from "../bindings/SignIn";
+import type { SignInAnswer } from "../bindings/SignInAnswer";
+import type { SignInPasskey } from "../bindings/SignInPasskey";
 import type { User } from "../bindings/User";
+import { errorText } from "../load";
+import { getPasskey } from "../passkey";
 import type { Route } from "./+types/signin";
 
 export async function clientLoader({ request }: Route.ClientLoaderArgs) {
@@ -14,19 +19,26 @@ export async function clientLoader({ request }: Route.ClientLoaderArgs) {
   return { next, signUpOpen: auth.sign_up_open };
 }
 
+/** The password; for an account with passkeys, its answer is the passkey step instead. */
 export async function clientAction({ request }: Route.ClientActionArgs) {
   const form = await request.formData();
   const input: SignIn = { email: formText(form, "email"), password: formText(form, "password") };
+  let answer: SignInAnswer;
   try {
-    await api<User>("/auth/signin", json("POST", input));
+    answer = await api<SignInAnswer>("/auth/signin", json("POST", input));
   } catch (cause) {
     return { error: refusal(cause) };
   }
+  if (answer.step === "passkey") return { passkey: { attempt: answer.attempt, options: answer.options } };
   return redirect(safeNext(formText(form, "next")));
 }
 
+type PasskeyAttempt = Extract<SignInAnswer, { step: "passkey" }>;
+
 export default function SignInPage({ loaderData, actionData }: Route.ComponentProps) {
   const busy = useNavigation().state !== "idle";
+  const passkey = actionData !== undefined && "passkey" in actionData ? actionData.passkey : undefined;
+  if (passkey !== undefined) return <PasskeyStep attempt={passkey} next={loaderData.next} />;
   return (
     <main className="auth">
       <Form method="post" className="card">
@@ -50,6 +62,50 @@ export default function SignInPage({ loaderData, actionData }: Route.ComponentPr
         </button>
         {loaderData.signUpOpen && <Link to="/setup">No account yet? Create one</Link>}
       </Form>
+    </main>
+  );
+}
+
+/**
+ * The second step, after a right password: the account's passkey signs the attempt. It's a
+ * button, since Safari asks the authenticator only after a tap. An attempt works once, so after
+ * a failure the user starts over.
+ */
+function PasskeyStep({ attempt, next }: { attempt: Omit<PasskeyAttempt, "step">; next: string }) {
+  const navigate = useNavigate();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  async function signIn() {
+    setBusy(true);
+    setError(null);
+    try {
+      const credential = await getPasskey(attempt.options);
+      const input: SignInPasskey = { attempt: attempt.attempt, credential };
+      await api<User>("/auth/signin/passkey", json("POST", input));
+    } catch (cause) {
+      setError(errorText(cause));
+      setBusy(false);
+      return;
+    }
+    void navigate(next);
+  }
+  return (
+    <main className="auth">
+      <div className="card">
+        <h1>Sign in to Director</h1>
+        <p className="muted">Your password is right. Now your passkey.</p>
+        {error !== null && (
+          <p role="alert" className="error">
+            {error}
+          </p>
+        )}
+        <button type="button" className="primary" disabled={busy} autoFocus onClick={() => void signIn()}>
+          {busy ? "Waiting for your passkey…" : "Continue with passkey"}
+        </button>
+        <Link to={`/signin?next=${encodeURIComponent(next)}`} reloadDocument>
+          Start over
+        </Link>
+      </div>
     </main>
   );
 }

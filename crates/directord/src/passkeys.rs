@@ -19,16 +19,14 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
-use rusqlite::{Connection, ErrorCode, params};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use webauthn_rs::prelude::{
-    CreationChallengeResponse, PasskeyRegistration, RegisterPublicKeyCredential, Url, Uuid,
-    Webauthn, WebauthnBuilder, WebauthnError,
+    AuthenticationResult, CreationChallengeResponse, Passkey, PasskeyAuthentication,
+    PasskeyRegistration, PublicKeyCredential, RegisterPublicKeyCredential,
+    RequestChallengeResponse, Url, Uuid, Webauthn, WebauthnBuilder, WebauthnError,
 };
-
-#[cfg(test)]
-use webauthn_rs::prelude::{Passkey, PublicKeyCredential};
 
 use crate::auth::{self, Auth, Caller, UserId};
 use crate::http::ApiError;
@@ -46,12 +44,19 @@ pub struct Passkeys {
     /// address has no domain name to make them for.
     site: Option<(Webauthn, String)>,
     adding: Mutex<Pending<Adding>>,
+    signing_in: Mutex<Pending<SigningIn>>,
 }
 
 /// A passkey being added: whose, and the state webauthn-rs finishes it with.
 struct Adding {
     user: UserId,
     state: PasskeyRegistration,
+}
+
+/// A sign-in whose password checked out, waiting for its passkey.
+struct SigningIn {
+    user: UserId,
+    state: PasskeyAuthentication,
 }
 
 /// A passkey as the account's settings list it.
@@ -137,7 +142,54 @@ impl Passkeys {
         Self {
             site,
             adding: Mutex::new(Pending::default()),
+            signing_in: Mutex::new(Pending::default()),
         }
+    }
+
+    /// Begins `user`'s sign-in step, their password having checked out: what the browser signs
+    /// with one of `passkeys` (theirs, at least one), and the attempt `finish_sign_in` takes
+    /// within 5 minutes. 503 where the server can no longer offer passkeys.
+    pub fn start_sign_in(
+        &self,
+        user: UserId,
+        passkeys: &[Passkey],
+    ) -> Result<(String, RequestChallengeResponse), ApiError> {
+        let webauthn = self.site.as_ref().map(|(webauthn, _)| webauthn).ok_or_else(|| {
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "this account signs in with a passkey, which this server's address can't offer; \
+                 the server's owner can turn its passkeys off with `directord passkeys-off`",
+            )
+        })?;
+        let (options, state) = webauthn
+            .start_passkey_authentication(passkeys)
+            .map_err(failed)?;
+        let attempt = self
+            .signing_in()
+            .put(SigningIn { user, state }, Instant::now())?;
+        Ok((attempt, options))
+    }
+
+    /// Whose sign-in `attempt` was, if `credential` answers it: signed here, by one of the
+    /// passkeys it began with, with the user verified. An attempt is used once, right or
+    /// wrong. 401 otherwise.
+    pub fn finish_sign_in(
+        &self,
+        attempt: &str,
+        credential: &PublicKeyCredential,
+    ) -> Result<(UserId, AuthenticationResult), ApiError> {
+        let signing_in = self
+            .signing_in()
+            .take(attempt, Instant::now())
+            .ok_or_else(sign_in_refused)?;
+        let webauthn = self.webauthn()?;
+        let result = webauthn
+            .finish_passkey_authentication(credential, &signing_in.state)
+            .map_err(|err| {
+                tracing::info!(error = ?err, "a passkey's sign-in answer was refused");
+                sign_in_refused()
+            })?;
+        Ok((signing_in.user, result))
     }
 
     /// The domain passkeys are made for, when the server offers them.
@@ -162,6 +214,19 @@ impl Passkeys {
             .lock()
             .expect("the passkeys' lock is never poisoned")
     }
+
+    fn signing_in(&self) -> MutexGuard<'_, Pending<SigningIn>> {
+        self.signing_in
+            .lock()
+            .expect("the passkeys' lock is never poisoned")
+    }
+}
+
+pub fn sign_in_refused() -> ApiError {
+    ApiError::new(
+        StatusCode::UNAUTHORIZED,
+        "the passkey didn't verify, or the sign-in took too long; sign in again",
+    )
 }
 
 /// Ceremonies begun and not finished, under random tokens.
@@ -383,7 +448,6 @@ fn info_from_row(row: &rusqlite::Row) -> rusqlite::Result<PasskeyInfo> {
 }
 
 /// How many passkeys `user` has: with any, signing in takes one after the password.
-#[cfg(test)]
 pub fn count(conn: &Connection, user: UserId) -> rusqlite::Result<i64> {
     conn.query_row(
         "SELECT count(*) FROM passkeys WHERE user_id = ?1",
@@ -392,19 +456,75 @@ pub fn count(conn: &Connection, user: UserId) -> rusqlite::Result<i64> {
     )
 }
 
-/// Passkey `id` of `user`, as webauthn-rs reads it, if there is one.
-#[cfg(test)]
-fn stored(conn: &Connection, user: UserId, id: i64) -> rusqlite::Result<Option<Passkey>> {
-    use rusqlite::OptionalExtension;
+/// `directord passkeys-off <email>`: the way back in for an account that lost every passkey,
+/// the server's owner above all (a reset link is for other accounts). Removes the account's
+/// passkeys and its logins, so it signs in with its password alone. How many of each it
+/// removed; `None` when no account has `email` (trimmed, lowercased).
+pub fn turn_off(conn: &mut Connection, email: &str) -> rusqlite::Result<Option<(usize, usize)>> {
+    let email = email.trim().to_lowercase();
+    let tx = conn.transaction()?;
+    let user: Option<i64> = tx
+        .query_row("SELECT id FROM users WHERE email = ?1", [&email], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    let Some(user) = user else {
+        return Ok(None);
+    };
+    let passkeys = tx.execute("DELETE FROM passkeys WHERE user_id = ?1", [user])?;
+    let logins = tx.execute("DELETE FROM logins WHERE user_id = ?1", [user])?;
+    tx.commit()?;
+    Ok(Some((passkeys, logins)))
+}
 
-    let json: Option<String> = conn
+/// `user`'s passkeys, as webauthn-rs reads them.
+pub fn stored(conn: &Connection, user: UserId) -> rusqlite::Result<Vec<Passkey>> {
+    conn.prepare_cached("SELECT passkey FROM passkeys WHERE user_id = ?1 ORDER BY id")?
+        .query_map([user.0], |row| {
+            let json: String = row.get(0)?;
+            serde_json::from_str(&json).map_err(|err| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Text,
+                    err.into(),
+                )
+            })
+        })?
+        .collect()
+}
+
+/// Records that `user` signed in with the passkey `result` names: when, and its signature
+/// counter when that moved. False when that passkey is gone, removed since the sign-in began.
+pub fn mark_used(
+    conn: &Connection,
+    user: UserId,
+    result: &AuthenticationResult,
+) -> rusqlite::Result<bool> {
+    let row: Option<(i64, String)> = conn
         .query_row(
-            "SELECT passkey FROM passkeys WHERE id = ?1 AND user_id = ?2",
-            (id, user.0),
-            |row| row.get(0),
+            "SELECT id, passkey FROM passkeys WHERE user_id = ?1 AND credential_id = ?2",
+            params![user.0, result.cred_id()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    Ok(json.map(|json| serde_json::from_str(&json).expect("a stored passkey reads")))
+    let Some((id, json)) = row else {
+        return Ok(false);
+    };
+    let mut passkey: Passkey = serde_json::from_str(&json).map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(1, rusqlite::types::Type::Text, err.into())
+    })?;
+    if passkey.update_credential(result) == Some(true) {
+        let json = serde_json::to_string(&passkey).expect("a passkey always serializes");
+        conn.execute(
+            "UPDATE passkeys SET passkey = ?2 WHERE id = ?1",
+            params![id, json],
+        )?;
+    }
+    conn.execute(
+        "UPDATE passkeys SET last_used_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?1",
+        [id],
+    )?;
+    Ok(true)
 }
 
 /// A passkey's name, trimmed: 1 to 100 characters.
@@ -684,6 +804,35 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn passkeys_off_removes_an_accounts_passkeys_and_logins_alone() {
+        let db = crate::db::Db::open_in_memory().unwrap();
+        let removed = db
+            .call(|conn| {
+                let ann = crate::sessions::tests::insert_user(conn, "ann@example.com");
+                let bob = crate::sessions::tests::insert_user(conn, "bob@example.com");
+                for (user, id) in [(ann, 1u8), (ann, 2), (bob, 3)] {
+                    conn.execute(
+                        "INSERT INTO passkeys (user_id, name, credential_id, passkey)
+                         VALUES (?1, 'Key', ?2, '{}')",
+                        params![user.0, vec![id]],
+                    )?;
+                    conn.execute(
+                        "INSERT INTO logins (user_id, token_hash, expires_at)
+                         VALUES (?1, ?2, '9999-01-01T00:00:00.000Z')",
+                        params![user.0, format!("h{id}")],
+                    )?;
+                }
+                let removed = turn_off(conn, " Ann@Example.com ")?;
+                let missing = turn_off(conn, "nobody@example.com")?;
+                let left = (count(conn, ann)?, count(conn, bob)?);
+                Ok((removed, missing, left))
+            })
+            .await
+            .unwrap();
+        assert_eq!(removed, (Some((2, 2)), None, (0, 1)));
+    }
+
     #[test]
     fn a_name_is_trimmed_and_1_to_100_characters() {
         assert_eq!(parse_name("  Phone ").unwrap(), "Phone");
@@ -719,15 +868,14 @@ mod tests {
             .unwrap();
         let json = serde_json::to_string(&passkey).unwrap();
         let id = passkey.cred_id().clone();
-        let (row, handle, again) = db
+        let (handle, again) = db
             .call(move |conn| {
-                let row: i64 = conn.query_row(
+                conn.execute(
                     "INSERT INTO passkeys (user_id, name, credential_id, passkey)
-                     VALUES (?1, 'Phone', ?2, ?3) RETURNING id",
+                     VALUES (?1, 'Phone', ?2, ?3)",
                     params![ann.0, id, json],
-                    |row| row.get(0),
                 )?;
-                Ok((row, user_handle(conn, ann)?, user_handle(conn, ann)?))
+                Ok((user_handle(conn, ann)?, user_handle(conn, ann)?))
             })
             .await
             .unwrap();
@@ -735,15 +883,40 @@ mod tests {
         let (mine, theirs, counted) = db
             .call(move |conn| {
                 Ok((
-                    stored(conn, ann, row)?,
-                    stored(conn, bob, row)?,
+                    stored(conn, ann)?,
+                    stored(conn, bob)?,
                     (count(conn, ann)?, count(conn, bob)?),
                 ))
             })
             .await
             .unwrap();
-        assert_eq!(mine.unwrap().cred_id(), passkey.cred_id());
-        assert!(theirs.is_none());
+        assert_eq!(mine.len(), 1);
+        assert_eq!(mine[0].cred_id(), passkey.cred_id());
+        assert!(theirs.is_empty());
         assert_eq!(counted, (1, 0));
+
+        // Signing in with it: each attempt once, and its use recorded for its owner alone.
+        let mut soft = soft;
+        let (attempt, options) = passkeys.start_sign_in(ann, &mine).unwrap();
+        let options = serde_json::to_value(&options).unwrap();
+        let answer: PublicKeyCredential = serde_json::from_value(soft.sign(&options)).unwrap();
+        let (who, result) = passkeys.finish_sign_in(&attempt, &answer).unwrap();
+        assert_eq!(who, ann);
+        assert!(
+            passkeys.finish_sign_in(&attempt, &answer).is_err(),
+            "used once"
+        );
+        let (used, not_theirs, last_used) = db
+            .call(move |conn| {
+                let used = mark_used(conn, ann, &result)?;
+                let not_theirs = mark_used(conn, bob, &result)?;
+                let last_used: Option<String> =
+                    conn.query_row("SELECT last_used_at FROM passkeys", [], |row| row.get(0))?;
+                Ok((used, not_theirs, last_used))
+            })
+            .await
+            .unwrap();
+        assert!(used && !not_theirs);
+        assert!(last_used.is_some());
     }
 }

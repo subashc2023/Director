@@ -7,8 +7,8 @@ import type { Route } from "./+types/reset";
 
 /**
  * A reset link from the server's owner, `/reset#<token>`: a new password, which signs this
- * browser in and every other one out. The token stays in the fragment, which browsers never send,
- * and reaches the daemon only in the request body.
+ * browser in and every other one out, and removes the account's passkeys. The token stays in the
+ * fragment, which browsers never send, and reaches the daemon only in the request body.
  */
 export function clientLoader() {
   return { token: window.location.hash.slice(1) };
@@ -40,7 +40,7 @@ export default function ResetPage({ loaderData, actionData }: Route.ComponentPro
           </p>
         ) : (
           <>
-            <p className="muted">Signs out every other device.</p>
+            <p className="muted">Signs out every other device, and removes the account's passkeys.</p>
             <input type="hidden" name="token" value={token} />
             <label>
               New password

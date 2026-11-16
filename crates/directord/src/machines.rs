@@ -30,6 +30,7 @@ use ts_rs::TS;
 use crate::auth::{self, UserId};
 use crate::db::Db;
 use crate::http::ApiError;
+use crate::passkeys;
 use crate::relay::{Link, Relay, RelayError, StreamError, Streamed};
 use crate::teams;
 
@@ -757,11 +758,26 @@ async fn list(
 }
 
 /// `POST /api/machines/join-codes`: a code that joins one machine to the caller's account, for
-/// 10 minutes. Expired codes are dropped.
+/// 10 minutes. Expired codes are dropped. On a server with a public URL, 403 until the account
+/// has a passkey.
 async fn new_join_code(
     State(machines): State<Arc<Machines>>,
     Extension(user): Extension<UserId>,
 ) -> Result<(StatusCode, Json<JoinCode>), ApiError> {
+    // On a server with a public URL, a password alone mustn't add a machine, and the machine's
+    // lock pins the account's passkeys when it joins.
+    if machines.this_computer.is_none() {
+        let passkeys = machines
+            .db
+            .call(move |conn| passkeys::count(conn, user))
+            .await?;
+        if passkeys == 0 {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "add a passkey first (Settings → Account): on this server, adding a machine takes one",
+            ));
+        }
+    }
     let (code, code_hash) = auth::new_token()?;
     let expires_at = machines
         .db

@@ -22,6 +22,44 @@ function descriptor(json: PublicKeyCredentialDescriptorJSON): PublicKeyCredentia
 }
 
 /**
+ * Signs the daemon's sign-in `options` (`SignInAnswer`'s `passkey` step) with one of the
+ * account's passkeys, asking the user's authenticator, and returns the answer for
+ * `POST /api/auth/signin/passkey`. Throws the browser's error when the user cancels.
+ */
+export async function getPasskey(options: {
+  publicKey: PublicKeyCredentialRequestOptionsJSON;
+}): Promise<AuthenticationResponseJSON> {
+  const json = options.publicKey;
+  const got = await navigator.credentials.get({
+    publicKey: {
+      challenge: bytes(json.challenge),
+      rpId: json.rpId,
+      timeout: json.timeout,
+      allowCredentials: json.allowCredentials?.map(descriptor),
+      // The daemon requires it whatever these options say.
+      userVerification: "required",
+    },
+  });
+  if (!(got instanceof PublicKeyCredential) || !(got.response instanceof AuthenticatorAssertionResponse)) {
+    throw new Error("The browser gave no passkey.");
+  }
+  const response = got.response;
+  return {
+    id: got.id,
+    rawId: base64url(got.rawId),
+    type: got.type,
+    authenticatorAttachment: got.authenticatorAttachment ?? undefined,
+    clientExtensionResults: {},
+    response: {
+      authenticatorData: base64url(response.authenticatorData),
+      clientDataJSON: base64url(response.clientDataJSON),
+      signature: base64url(response.signature),
+      userHandle: response.userHandle === null ? undefined : base64url(response.userHandle),
+    },
+  };
+}
+
+/**
  * Makes a passkey with the daemon's `options` (`AddingPasskey.options`), asking the user's
  * authenticator, and returns it for `POST /api/me/passkeys/finish`. Throws the browser's error
  * when the user cancels or the page isn't on the passkeys' domain.

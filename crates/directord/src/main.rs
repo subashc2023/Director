@@ -60,8 +60,9 @@ const DEFAULT_WEB_DIR: &str = "apps/web/build/client";
 /// The model the Director thinks with unless `DIRECTOR_MODEL` names another.
 const DEFAULT_MODEL: &str = "anthropic/claude-haiku-5.5";
 
-/// The daemon takes no arguments; `sentinel-eval` is the one command, a paid measurement run by
-/// hand (`sentinel_eval`).
+/// The daemon takes no arguments. Its commands, run by hand: `sentinel-eval`, a paid
+/// measurement (`sentinel_eval`), and `passkeys-off <email>`, the way back in for an account
+/// that lost its passkeys (`passkeys::turn_off`).
 #[tokio::main]
 async fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -73,9 +74,12 @@ async fn main() -> ExitCode {
                 Err(err) => Err(err),
             }
         }
-        Some(_) => {
-            Err("takes no arguments, or `sentinel-eval <cases.jsonl> [<results.jsonl>]`".into())
-        }
+        Some((command, [email])) if command == "passkeys-off" => passkeys_off(email).await,
+        Some(_) => Err(
+            "takes no arguments, `sentinel-eval <cases.jsonl> [<results.jsonl>]`, or \
+                        `passkeys-off <email>`"
+                .into(),
+        ),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -313,6 +317,38 @@ fn load_dotenv(path: &Path) -> Result<(), BoxError> {
         .into()),
         Err(err) => Err(format!("reading {}: {err}", path.display()).into()),
     }
+}
+
+/// `passkeys-off <email>`, run on the server with the daemon's settings: the account signs in
+/// with its password alone from now on (`passkeys::turn_off`). The daemon may be running.
+async fn passkeys_off(email: &str) -> Result<(), BoxError> {
+    load_dotenv(Path::new(DOTENV_PATH))?;
+    // Where `run` keeps it. Opening a path with no database would make an empty one.
+    let data_dir =
+        PathBuf::from(env::var_os("DIRECTOR_DATA_DIR").unwrap_or(DEFAULT_DATA_DIR.into()));
+    let db_path = data_dir.join("director.db");
+    if !db_path.is_file() {
+        return Err(format!(
+            "{} doesn't exist; set DIRECTOR_DATA_DIR to the daemon's data directory",
+            db_path.display()
+        )
+        .into());
+    }
+    let db =
+        db::Db::open(&db_path).map_err(|err| format!("opening {}: {err}", db_path.display()))?;
+    let lookup = email.to_owned();
+    let removed = db
+        .call(move |conn| passkeys::turn_off(conn, &lookup))
+        .await?;
+    let email = email.trim();
+    let Some((passkeys, logins)) = removed else {
+        return Err(format!("no account has the email {email}").into());
+    };
+    println!(
+        "Removed {passkeys} passkey(s) and {logins} sign-in(s) of {email}: it signs in with its \
+         password alone now. Add a passkey again in Settings → Account."
+    );
+    Ok(())
 }
 
 /// The built web UI to serve: `DIRECTOR_WEB_DIR` if set (it must contain index.html), else

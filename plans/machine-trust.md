@@ -973,3 +973,19 @@ Approved 2026-11-15 with passkeys (question 1) and the other picks as written.
      390 px, against the QA daemon at `http://localhost:7787`: Settings → Account → Passkeys →
      Add made a passkey, listed it, and said the other devices were signed out. (The
      scratchpad's `cdp.mjs` drives it; its Chrome profile is a fresh temp folder.)
+9. **Passkeys, part 2, done.** `SignInAnswer` (`signed_in` or `passkey`), `POST
+   /api/auth/signin/passkey` (public, limited), reset links remove passkeys, `directord
+   passkeys-off <email>` (`passkeys::turn_off`), and join codes need a passkey on a server with
+   a public URL. Eight mutants of the sign-in gate, all caught.
+   - **Changed:** `POST /api/auth/signin` answers `SignInAnswer` instead of `User`. The web is
+     the only client; its sign-in page shows **Continue with passkey** for the second step.
+   - A passkey removed between the two steps signs nobody in (`mark_used` finds no row).
+   - An account with passkeys on a server that can no longer offer them (its address lost its
+     domain name) gets a 503 that names `passkeys-off`, rather than a way around the passkey.
+   - The server keeps each passkey's signature counter as webauthn-rs updates it.
+   - **Checked in a browser** at 390 px: `passkeys-off` on the QA data cleared the step-8
+     passkey (refusing an unknown email, and a missing database without making one); then a
+     password-only sign-in, a new passkey, sign-out, the password step (no cookie yet),
+     **Continue with passkey**, and `/chat`, with the passkey's last use recorded.
+   - The deploy command for `passkeys-off` in the README is untested on a real server, since
+     this plan touches none.
