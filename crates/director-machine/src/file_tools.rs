@@ -56,6 +56,28 @@ impl PartialEq for Pattern {
     }
 }
 
+impl Pattern {
+    /// `source` compiled, in Rust regex syntax: not empty, at most `MAX_PATTERN_CHARS`. The
+    /// error is a message for the model.
+    pub fn parse(source: &str) -> Result<Pattern, String> {
+        if source.is_empty() {
+            return Err("the pattern is empty".to_owned());
+        }
+        if source.chars().count() > MAX_PATTERN_CHARS {
+            return Err(format!(
+                "the pattern is longer than {MAX_PATTERN_CHARS} characters"
+            ));
+        }
+        // The crate's default size limit bounds what compiling it can take.
+        let regex = Regex::new(source).map_err(|err| format!("invalid pattern: {err}"))?;
+        Ok(Pattern(regex))
+    }
+
+    pub fn regex(&self) -> &Regex {
+        &self.0
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PathArguments {
@@ -126,20 +148,9 @@ impl FileTool {
             }
             "search" => {
                 let args: SearchArguments = serde_json::from_str(arguments).map_err(invalid)?;
-                if args.pattern.is_empty() {
-                    return Err("the pattern is empty".to_owned());
-                }
-                if args.pattern.chars().count() > MAX_PATTERN_CHARS {
-                    return Err(format!(
-                        "the pattern is longer than {MAX_PATTERN_CHARS} characters"
-                    ));
-                }
-                // The crate's default size limit bounds what compiling it can take.
-                let pattern =
-                    Regex::new(&args.pattern).map_err(|err| format!("invalid pattern: {err}"))?;
                 FileTool::Search {
                     path: args.path.unwrap_or_else(|| ".".to_owned()),
-                    pattern: Pattern(pattern),
+                    pattern: Pattern::parse(&args.pattern)?,
                     glob: args.glob,
                 }
             }
