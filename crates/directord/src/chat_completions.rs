@@ -1146,6 +1146,8 @@ struct Assembly {
     reasoning: String,
     details: Vec<Value>,
     calls: Vec<(String, String, String)>,
+    /// For each wire `index` seen, the call in `calls` its fragments now add to.
+    at_index: Vec<usize>,
     finish_reason: Option<String>,
     choice_error: Option<Value>,
     usage: Option<Value>,
@@ -1206,20 +1208,43 @@ impl Assembly {
         Ok(())
     }
 
+    /// Adds a fragment of a tool call: to the call its `index` stands for, or, with no index, to
+    /// the newest call. A fragment with an id other than its call's starts a new call: some
+    /// OpenAI-compatible servers give every call of a reply index 0.
     fn add_call(&mut self, piece: WireToolCallDelta) -> Result<(), ChatError> {
-        let index = piece.index.unwrap_or(match piece.id {
-            Some(_) => self.calls.len(),
-            None => self.calls.len().saturating_sub(1),
-        });
-        if index == self.calls.len() {
-            self.calls.push(Default::default());
-        }
-        let Some((id, name, arguments)) = self.calls.get_mut(index) else {
-            return Err(ChatError::BadResponse(
-                "a tool call fragment skips an index".into(),
-            ));
+        let new_id = piece.id.filter(|id| !id.is_empty());
+        let current = match piece.index {
+            Some(index) if index < self.at_index.len() => Some(self.at_index[index]),
+            Some(index) if index == self.at_index.len() => None,
+            Some(_) => {
+                return Err(ChatError::BadResponse(
+                    "a tool call fragment skips an index".into(),
+                ));
+            }
+            None if new_id.is_some() => None,
+            None => self.calls.len().checked_sub(1),
         };
-        if let Some(more) = piece.id.filter(|more| !more.is_empty()) {
+        let starts = |call: usize| {
+            let id = &self.calls[call].0;
+            new_id
+                .as_ref()
+                .is_some_and(|new| !id.is_empty() && id != new)
+        };
+        let call = match current {
+            Some(call) if !starts(call) => call,
+            _ => {
+                self.calls.push(Default::default());
+                let call = self.calls.len() - 1;
+                match piece.index {
+                    Some(index) if index < self.at_index.len() => self.at_index[index] = call,
+                    Some(_) => self.at_index.push(call),
+                    None => {}
+                }
+                call
+            }
+        };
+        let (id, name, arguments) = &mut self.calls[call];
+        if let Some(more) = new_id {
             *id = more;
         }
         if let Some(function) = piece.function {
@@ -2485,6 +2510,47 @@ mod tests {
             [
                 ("thinking", "Let me think. é".to_owned()),
                 ("text", "Two calls.".to_owned())
+            ]
+        );
+    }
+
+    /// Some OpenAI-compatible servers number every call of a reply 0. Each call starts with its
+    /// own id, and a new id starts a new call, so they stay apart.
+    #[tokio::test]
+    async fn streamed_calls_that_all_have_index_0_stay_apart_by_their_ids() {
+        let stream = trickled(&[
+            chunk(
+                json!({ "tool_calls": [{ "index": 0, "id": "c1", "type": "function",
+                                           "function": { "name": "read_file", "arguments": "{\"path\":" } }] }),
+            ),
+            chunk(json!({ "tool_calls": [{ "index": 0, "function": { "arguments": "\"a\"}" } }] })),
+            chunk(
+                json!({ "tool_calls": [{ "index": 0, "id": "c2", "type": "function",
+                                           "function": { "name": "list_dir", "arguments": "{" } }] }),
+            ),
+            chunk(
+                json!({ "tool_calls": [{ "index": 0, "id": "c2", "function": { "arguments": "}" } }] }),
+            ),
+            json!({ "id": "gen-1", "model": "vendor/model-2026",
+                    "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }] }),
+            json!("[DONE]"),
+        ]);
+        let fake = FakeEndpoint::start(vec![stream]).await;
+        let client = TestClient::new(&fake);
+        let streamed = client
+            .streamed("vendor/model", &user("x"), &[], &|_| {})
+            .await
+            .unwrap();
+        let calls: Vec<(&str, &str, &str)> = streamed
+            .tool_calls
+            .iter()
+            .map(|call| (&*call.id, &*call.name, &*call.arguments))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                ("c1", "read_file", "{\"path\":\"a\"}"),
+                ("c2", "list_dir", "{}")
             ]
         );
     }
