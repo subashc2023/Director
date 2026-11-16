@@ -52,7 +52,9 @@ touch -- "$release"
 previous=$(readlink -e -- "$current" || true)
 snapshot=
 if [[ -n $previous ]]; then
-  snapshot=$(runuser -u director -g director-backup -- "$previous/deploy/backup.sh" pre-upgrade)
+  # From /, which the director user may enter: the caller's folder (often /root) it can't, and
+  # its find would warn it can't go back there.
+  snapshot=$(cd / && runuser -u director -g director-backup -- "$previous/deploy/backup.sh" pre-upgrade)
   echo "upgrade.sh: snapshot $snapshot"
 fi
 
