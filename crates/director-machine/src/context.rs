@@ -444,7 +444,7 @@ pub fn frontmatter(text: &str) -> Result<Frontmatter, String> {
 
 /// The `name` and `description` in a `SKILL.md`'s frontmatter (`frontmatter`), or why they can't
 /// be had. Other keys are ignored. The description is cut at `MAX_DESCRIPTION_CHARS`.
-fn frontmatter_name_and_description(text: &str) -> Result<(String, String), String> {
+pub fn frontmatter_name_and_description(text: &str) -> Result<(String, String), String> {
     let front = frontmatter(text)?;
     let name = front.get("name").filter(|name| !name.is_empty());
     let description = front
