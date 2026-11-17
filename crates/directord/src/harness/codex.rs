@@ -277,9 +277,11 @@ impl Codex {
                     }
                     Some("commandExecution") => {
                         let output = item["aggregatedOutput"].as_str().unwrap_or_default();
+                        // Never "not run…": the driver takes that for Director's own results,
+                        // which the CLI hasn't seen (`chat::harness_turn::unseen`).
                         let (output, is_error) = match (status, item["exitCode"].as_i64()) {
                             ("completed", Some(0)) => (output.to_owned(), false),
-                            ("declined", _) => ("not run: declined".to_owned(), true),
+                            ("declined", _) => ("declined".to_owned(), true),
                             (_, Some(code)) => (format!("exited with code {code}\n{output}"), true),
                             (status, None) => (format!("{status}\n{output}"), true),
                         };
@@ -294,7 +296,7 @@ impl Codex {
                         let is_error = status != "completed";
                         let output = match status {
                             "completed" => "applied".to_owned(),
-                            "declined" => "not applied: declined".to_owned(),
+                            "declined" => "declined".to_owned(),
                             other => format!("not applied: {other}"),
                         };
                         events.push(Event::Result {
@@ -566,7 +568,7 @@ mod tests {
                 r#"result "applied" false"#,
                 r#"reply "" ["shell"]"#,
                 r#"ask Command { command: "\"C:\\\\Program Files\\\\PowerShell\\\\7\\\\pwsh.exe\" -NoProfile -Command 'Get-Content hello.txt'", cwd: "C:\\work" }"#,
-                r#"result "not run: declined" true"#,
+                r#"result "declined" true"#,
                 "usage Usage { prompt: 13432, completion: 328, cached: 0 }",
                 "end None",
             ]

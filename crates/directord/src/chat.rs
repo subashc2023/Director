@@ -6905,8 +6905,18 @@ mod tests {
     /// turn asks to run `command`, then runs it if accepted, skips it if declined, and stops if
     /// cancelled. What it was sent goes in `heard`.
     fn fake_codex(command: &'static str, heard: Arc<Mutex<Vec<Value>>>) -> machines::FakeCli {
+        fake_codex_holding(command, heard, None)
+    }
+
+    /// `fake_codex`, whose turns, once their command is decided, wait for `hold` before they
+    /// end, or end interrupted on a `turn/interrupt`.
+    fn fake_codex_holding(
+        command: &'static str,
+        heard: Arc<Mutex<Vec<Value>>>,
+        hold: Option<Arc<tokio::sync::Notify>>,
+    ) -> machines::FakeCli {
         Arc::new(move |_launch, mut input, output| {
-            let heard = Arc::clone(&heard);
+            let (heard, hold) = (Arc::clone(&heard), hold.clone());
             Box::pin(async move {
                 let send = |value: Value| {
                     let _ = output.send(value.to_string());
@@ -6965,7 +6975,18 @@ mod tests {
                                 "total": {"inputTokens": 1000 * runs, "outputTokens": 10 * runs,
                                           "cachedInputTokens": 500 * runs}}}}),
                             );
-                            let status = if decision == "cancel" {
+                            let mut interrupted = decision == "cancel";
+                            if let Some(hold) = &hold {
+                                tokio::select! {
+                                    () = hold.notified() => {}
+                                    Some(Some(line)) = input.recv() => {
+                                        let message: Value = serde_json::from_str(&line).unwrap();
+                                        interrupted = message["method"] == "turn/interrupt";
+                                        heard.lock().unwrap().push(message);
+                                    }
+                                }
+                            }
+                            let status = if interrupted {
                                 "interrupted"
                             } else {
                                 "completed"
@@ -6979,6 +7000,161 @@ mod tests {
                 }
             })
         })
+    }
+
+    /// A worker on Codex in `C:\work` on machine TOWER, which offers it, with shell_run's policy
+    /// `policy`: its session and machine.
+    async fn codex_worker(h: &Harness, policy: &'static str) -> (i64, i64) {
+        let user = h.user;
+        h.db.call(move |conn| {
+            let report =
+                r#"[{"kind":"codex","version":"0.153.4","models":[],"problems":[],"warnings":[]}]"#;
+            let machine: i64 = conn.query_row(
+                "INSERT INTO machines (user_id, name, os, token_hash, harnesses_json)
+                 VALUES (?1, 'TOWER', 'windows', 'hash', ?2) RETURNING id",
+                rusqlite::params![user.0, report],
+                |row| row.get(0),
+            )?;
+            let session = sessions::create(
+                conn,
+                owner(conn, user),
+                "worker",
+                "gpt-5.6-luna",
+                &Default::default(),
+                "codex",
+                CallOptions::default(),
+            )?;
+            let policies = format!(r#"{{"shell_run":"{policy}"}}"#);
+            conn.execute(
+                r#"UPDATE chat_sessions SET machine_id = ?2, folders = '["C:\\work"]',
+                       tool_policies = ?3 WHERE id = ?1"#,
+                rusqlite::params![session.id, machine, policies],
+            )?;
+            Ok((session.id, machine))
+        })
+        .await
+        .unwrap()
+    }
+
+    /// Waits until the fake CLI has heard Director's answer `decision`, at most 10 s.
+    async fn heard_decision(heard: &Mutex<Vec<Value>>, decision: &str) {
+        let heard_it = async {
+            while !heard
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|line| line["result"]["decision"] == decision)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), heard_it)
+            .await
+            .expect("decided within 10 s");
+    }
+
+    /// A command the sentinel denies is declined with its reason, the CLI's turn goes on, and
+    /// nothing waits for the user.
+    #[tokio::test]
+    async fn a_codex_command_the_sentinel_denies_is_declined_and_its_turn_goes_on() {
+        let h = harness(vec![]).await;
+        let (session, machine) = codex_worker(&h, "allow").await;
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let machines = Arc::clone(&h.chat.env.machines);
+        let cli = fake_codex("rm -rf /", Arc::clone(&heard));
+        let _machine = tokio::spawn(async move { machines.serve_fake_harness(machine, cli).await });
+
+        let entries = h.say_in(session, "Clean up.").await;
+        assert_eq!(
+            kinds(&entries),
+            ["user", "assistant", "tool_result", "assistant"],
+            "{entries:?}"
+        );
+        let ChatEntry::ToolResult {
+            output, is_error, ..
+        } = &entries[2]
+        else {
+            panic!()
+        };
+        assert_eq!((output.as_str(), *is_error), ("declined", true));
+        assert_eq!(
+            heard.lock().unwrap().last().unwrap()["result"]["decision"],
+            "decline"
+        );
+        let awaiting = h
+            .chat
+            .owned(h.user, session)
+            .await
+            .unwrap()
+            .awaiting_approval;
+        assert_eq!(awaiting, None);
+    }
+
+    /// A message sent while Codex works goes in after its turn, in the same process; Stop then
+    /// interrupts the next turn, which ends saying so.
+    #[tokio::test]
+    async fn a_message_sent_meanwhile_reaches_the_same_codex_and_stop_interrupts_it() {
+        // The cheap stage passes each command.
+        let h = harness(vec![screen_reply(0.0), screen_reply(0.0)]).await;
+        let (session, machine) = codex_worker(&h, "allow").await;
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let hold = Arc::new(tokio::sync::Notify::new());
+        let machines = Arc::clone(&h.chat.env.machines);
+        let cli = fake_codex_holding("npm test", Arc::clone(&heard), Some(Arc::clone(&hold)));
+        let _machine = tokio::spawn(async move { machines.serve_fake_harness(machine, cli).await });
+
+        h.chat
+            .send(h.user, session, "Run the tests.".into(), None)
+            .await
+            .unwrap();
+        heard_decision(&heard, "accept").await;
+        h.chat
+            .send(h.user, session, "And the docs.".into(), None)
+            .await
+            .unwrap();
+        hold.notify_one();
+        // Its second turn, on the queued message, asks and is allowed; Stop interrupts it.
+        let second = async {
+            while heard
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|line| line["result"]["decision"] == "accept")
+                .count()
+                < 2
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), second)
+            .await
+            .unwrap();
+        h.chat.stop(h.user, session).await.unwrap();
+        h.chat.wait_for_turn(session).await;
+
+        let heard = heard.lock().unwrap().clone();
+        let methods: Vec<&str> = heard
+            .iter()
+            .filter_map(|line| line["method"].as_str())
+            .collect();
+        assert_eq!(
+            methods
+                .iter()
+                .filter(|method| **method == "initialize")
+                .count(),
+            1,
+            "{methods:?}"
+        );
+        let turns: Vec<&Value> = heard
+            .iter()
+            .filter(|line| line["method"] == "turn/start")
+            .collect();
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[1]["params"]["input"][0]["text"], "And the docs.");
+        assert!(methods.contains(&"turn/interrupt"), "{methods:?}");
+        let entries = h.transcript_of(session).await;
+        assert_valid(&entries);
+        assert_eq!(notice_text(entries.last().unwrap()), "Stopped.");
     }
 
     /// A worker on Codex: its message starts the CLI on its machine; a command its policy asks
