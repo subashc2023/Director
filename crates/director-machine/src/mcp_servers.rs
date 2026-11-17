@@ -22,7 +22,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::sync::{Notify, Semaphore, watch};
 
 use crate::Outcome;
-use crate::mcp::{Client, Listed, ListedTool};
+use crate::mcp::{Client, Era, Listed, ListedTool, MODERN};
 use crate::protocol::{Answer, McpServer, McpTool, Shared};
 use crate::shell::{self, Tree};
 
@@ -720,10 +720,14 @@ impl Slot {
         let listing = match launch(&server.name, &server.config, probe_wait).await {
             Ok(running) => match running.client.list_tools().await {
                 Ok(listed) => {
+                    let speaks = match running.client.era() {
+                        Era::Modern => MODERN,
+                        Era::Legacy(version) => version.as_str(),
+                    };
                     eprintln!(
-                        "director-machine: started the MCP server {} ({:?}), offering {} tool(s)",
+                        "director-machine: started the MCP server {}, which speaks MCP {speaks}, \
+                         offering {} tool(s)",
                         server.name,
-                        running.client.era(),
                         listed.tools.len()
                     );
                     self.running = Some(running);
@@ -734,13 +738,10 @@ impl Slot {
                     Err(why)
                 }
             },
-            Err(why) => Err(why),
+            Err(why) => Err(format!("didn't start: {why}")),
         };
         if let Err(why) = &listing {
-            eprintln!(
-                "director-machine: the MCP server {} didn't start: {why}",
-                server.name
-            );
+            eprintln!("director-machine: the MCP server {}: {why}", server.name);
         }
         *lock(&server.listing) = Some(listing);
     }
@@ -1024,6 +1025,28 @@ mod tests {
         };
         assert!(
             matches!(protocol::serve(op, &shared), Answer::Refused(why) if why.contains("owner's machines"))
+        );
+        servers.stop_all().await;
+    }
+
+    /// A command that isn't an MCP server (this test program, listing its tests and exiting) is
+    /// reported as not started, saying why, and offers nothing.
+    #[tokio::test]
+    async fn a_command_that_isnt_a_server_is_reported_as_not_started() {
+        let servers = Servers::new(crate::mcp::PROBE_WAIT, Duration::ZERO);
+        let mut catalog = servers.catalog();
+        let not_mcp = McpConfig {
+            command: std::env::current_exe().unwrap(),
+            args: vec!["--list".to_owned()],
+            env: BTreeMap::new(),
+            cwd: None,
+        };
+        servers.apply(&configs(&[("notmcp", &not_mcp)]));
+        let listed = next_catalog(&mut catalog, None).await;
+        assert!(listed[0].tools.is_empty());
+        assert_eq!(
+            listed[0].problems,
+            ["didn't start: it stopped before it answered (its output closed)"]
         );
         servers.stop_all().await;
     }

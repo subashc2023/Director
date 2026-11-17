@@ -284,7 +284,9 @@ impl Conn {
                 Err(Failure::Rpc(error)) if MODERN_ERRORS.contains(&error.code) => {
                     return Err(refused_modern(&error));
                 }
-                Err(Failure::Closed(why)) => return Err(format!("it stopped ({why})")),
+                Err(Failure::Closed(why)) => {
+                    return Err(format!("it stopped before it answered ({why})"));
+                }
                 // Any other answer: legacy.
                 Ok(_) | Err(_) => None,
             },
