@@ -735,6 +735,8 @@ async fn read_link(
                     store_mcp(db, machine, servers).await;
                     continue;
                 }
+                // No chat starts a background command here yet (`plans/wake-timers.md`, step 4).
+                Ok(FromMachine::Jobs { .. }) => continue,
                 Ok(message) => Sent::Message(message),
                 Err(err) => {
                     tracing::warn!(

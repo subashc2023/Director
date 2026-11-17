@@ -177,6 +177,15 @@ impl Shells {
         false
     }
 
+    /// Whether a Stop came for tool call `call_id` before it started (`cancel`), using it up: a
+    /// background command (`jobs`) checks this once it holds its place, so a Stop is never lost
+    /// between the two.
+    pub(crate) fn take_early(&self, call_id: &str) -> bool {
+        let mut state = self.lock();
+        let at = state.early.iter().position(|id| id == call_id);
+        at.and_then(|at| state.early.remove(at)).is_some()
+    }
+
     /// Stops every running shell: the serving program is stopping, or its lock closed.
     pub fn cancel_all(&self) {
         for stopped in self.lock().running.values() {
@@ -634,7 +643,7 @@ impl Tree {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn call(command: &str, timeout_seconds: u64) -> ShellCall {
@@ -844,7 +853,7 @@ mod tests {
     }
 
     /// Whether a process with this id runs.
-    fn alive(pid: &str) -> bool {
+    pub(crate) fn alive(pid: &str) -> bool {
         let probe = if cfg!(windows) {
             format!("if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ 'alive' }}")
         } else {

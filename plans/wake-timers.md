@@ -465,3 +465,15 @@ Each step leaves `pnpm check` and the tests green.
     last turn now, as Stop does, and that report wakes its hirer.
   - Checks: 2 new tests (the timer in the state and the list, the route; the ×'s report). The
     browser pass is in step 7.
+- **Step 3, jobs on the machine: done.** `director-machine`'s `jobs` module runs `shell_start`
+  as a shell call runs (`shell::spawn` and `Spawned::finish`, split out of `run_tree` in a
+  refactor of its own); `FromMachine::Jobs` goes out after `Hello` (and `Mcp`), before any
+  request is read, and again on every start, end and forget; `Op::Forget` answers `Forgot`; Stop,
+  `Lock`, a changed lock, `shell off` and the program's exit (`Jobs::stop_all`, which waits up
+  to 3 s) kill them. directord only skips `Jobs` until step 4.
+  - Checks: 7 new tests (5 in `jobs`, 2 in `protocol`), and `Forget` in the JSON round trip.
+    12 mutants (scratchpad `mutants-jobs3.ps1`): 11 fail a test. The 12th, no kill after the
+    command exits by itself, can't fail on Windows, where closing the Job Object kills what is
+    left anyway; the new exit case checks it on Unix.
+  - Not checked here: the program's sending of `Jobs` (no test drives `serve_link`); the
+    end-to-end check in step 7 does, on TOWER.

@@ -16,6 +16,7 @@ use crate::context::{self, LoadedContext};
 use crate::context::{LoadedFile, SkillRef};
 use crate::file_tools::FileTool;
 use crate::folders::{self, FolderListing, Roots, SharedFolder};
+use crate::jobs::{Job, Jobs, StartCall};
 use crate::lock::{Challenge, Lock, LockState};
 use crate::mcp_servers::Calls;
 use crate::shell::{self, ShellCall, Shells};
@@ -80,6 +81,13 @@ pub enum FromMachine {
     /// skips it, as it skips any message it can't read.
     Mcp {
         servers: Vec<McpServer>,
+    },
+    /// The background commands this machine runs, and those that ended which the server hasn't
+    /// forgotten (`Op::Forget`): sent after `Hello`, and again whenever a job starts, ends or is
+    /// forgotten (`Jobs::snapshot`). An older server skips it, as it skips any message it can't
+    /// read.
+    Jobs {
+        jobs: Vec<Job>,
     },
     Reply(Reply),
     /// Model call `id`'s response began: its HTTP status, whether it is an event stream, and its
@@ -183,12 +191,13 @@ pub enum Op {
     ListFolder { path: Option<String> },
     /// Before a chat's folders are stored: each as the OS resolves it, or why they can't be.
     CheckFolders { folders: Vec<String> },
-    /// A file tool or `shell` call as the model wrote it, in the chat's `folders` (stored
-    /// resolved). It answers `NeedsApproval` instead of running unless the user `approved` it,
-    /// when `ask` (the tool's policy on the server is ask) or when its path (a shell's `cwd`) is
-    /// protected (a name that usually holds secrets, or inside `.git`). The path is checked
-    /// first, so a call that can't run is refused without asking anyone. `call_id` is the tool
-    /// call's, which `Cancel` names.
+    /// A file tool, `shell` or `shell_start` call as the model wrote it, in the chat's `folders`
+    /// (stored resolved). It answers `NeedsApproval` instead of running unless the user
+    /// `approved` it, when `ask` (the tool's policy on the server is ask) or when its path (a
+    /// shell's `cwd`) is protected (a name that usually holds secrets, or inside `.git`). The
+    /// path is checked first, so a call that can't run is refused without asking anyone.
+    /// `call_id` is the tool call's, which `Cancel` names; for `shell_start`, the server's job
+    /// (`job-<id>`), which `Jobs` reports and `Forget` names, and starting it answers at once.
     Run {
         call_id: String,
         folders: Vec<String>,
@@ -197,10 +206,13 @@ pub enum Op {
         ask: bool,
         approved: bool,
     },
-    /// Stop: kills the shell running for this tool call, with everything it started, or tells
-    /// the MCP server running it to cancel it. Its `Run` or `McpCall` then answers that it was
-    /// stopped.
+    /// Stop: kills the shell or background command running for this tool call, with everything
+    /// it started, or tells the MCP server running it to cancel it. Its `Run` or `McpCall` then
+    /// answers that it was stopped; a background command's end says so in `Jobs`.
     Cancel { call_id: String },
+    /// The server has taken how these background commands ended (`Jobs`): they aren't kept or
+    /// reported any more. Answered `Forgot`. An older machine refuses it, having no jobs.
+    Forget { call_ids: Vec<String> },
     /// A call to a tool an MCP server on this machine offers (`FromMachine::Mcp`), by the name
     /// it is offered under, with the model's arguments. Answered `Ran`, `NeedsApproval` (when
     /// `ask` and not `approved`), `NeedsUnlock`, or `Refused` when the machine doesn't list that
@@ -266,6 +278,8 @@ pub enum Answer {
     Challenge(Result<Challenge, String>),
     /// To `UnlockFinish` and `Lock`: how the machine's lock stands now.
     Lock(LockState),
+    /// To `Forget`.
+    Forgot,
 }
 
 /// What a machine's owner set on it, which no server can change.
@@ -317,6 +331,8 @@ pub struct Shared {
     serving: RwLock<Result<Arc<Serving>, String>>,
     /// The shells running here, for `Cancel`.
     pub shells: Shells,
+    /// The background commands here, for `Cancel`, `Forget` and the `Jobs` report.
+    pub jobs: Arc<Jobs>,
     /// The MCP calls running here, for `Cancel`; only the `director-machine` program runs any.
     pub mcp_calls: Calls,
 }
@@ -333,6 +349,7 @@ impl Shared {
             data_dir,
             serving: RwLock::new(Ok(Arc::new(Serving { roots, limits }))),
             shells: Shells::default(),
+            jobs: Arc::default(),
             mcp_calls: Calls::default(),
         }
     }
@@ -346,9 +363,10 @@ impl Shared {
     }
 
     /// Serves `roots` under `limits` from now on. Requests already running keep the set they
-    /// started with, except shells and MCP calls under a new lock. A lock made from the same
-    /// settings as the one in use is that one, unlock and all; a changed lock starts locked, and
-    /// stops the shells and MCP calls that are running.
+    /// started with, except shells, background commands and MCP calls under a new lock. A lock
+    /// made from the same settings as the one in use is that one, unlock and all; a changed lock
+    /// starts locked, and stops the shells, background commands and MCP calls that are running.
+    /// The shell turned off stops the background commands too, which could run for hours.
     pub fn reload(&self, roots: Roots, mut limits: Limits) {
         let mut serving = self
             .serving
@@ -364,7 +382,11 @@ impl Shared {
         }
         if limits.lock.is_some() && !kept {
             self.shells.cancel_all();
+            self.jobs.cancel_all();
             self.mcp_calls.cancel_all();
+        }
+        if !limits.shell {
+            self.jobs.cancel_all();
         }
         *serving = Ok(Arc::new(Serving { roots, limits }));
     }
@@ -388,6 +410,18 @@ pub const SHELL_OFF: &str = "the shell is off on this machine: its owner turned 
 enum Call {
     File(FileTool),
     Shell(ShellCall),
+    Start(StartCall),
+}
+
+impl Call {
+    /// Where a shell runs: what `shell` and `shell_start` both take.
+    fn shell_cwd(&self) -> Option<&str> {
+        match self {
+            Call::File(_) => None,
+            Call::Shell(shell) => Some(&shell.cwd),
+            Call::Start(start) => Some(&start.cwd),
+        }
+    }
 }
 
 /// `tool` called with `arguments`, parsed by the same code the server parsed it with. The error
@@ -395,6 +429,9 @@ enum Call {
 fn parse_call(tool: &str, arguments: &str) -> Result<Call, String> {
     if let Some(file) = FileTool::parse(tool, arguments)? {
         return Ok(Call::File(file));
+    }
+    if let Some(start) = StartCall::parse(tool, arguments)? {
+        return Ok(Call::Start(start));
     }
     match ShellCall::parse(tool, arguments)? {
         Some(shell) => Ok(Call::Shell(shell)),
@@ -406,9 +443,15 @@ fn parse_call(tool: &str, arguments: &str) -> Result<Call, String> {
 /// still be shared: a server can't widen what this machine serves. Blocks: call it on a
 /// blocking thread.
 pub fn serve(op: Op, shared: &Shared) -> Answer {
-    // Stopping a shell or an MCP call is always allowed.
-    if let Op::Cancel { call_id } = &op {
-        return Answer::Cancelled(cancel(shared, call_id));
+    // Stopping a shell, a background command or an MCP call is always allowed, and so is
+    // forgetting how a background command ended.
+    match &op {
+        Op::Cancel { call_id } => return Answer::Cancelled(cancel(shared, call_id)),
+        Op::Forget { call_ids } => {
+            shared.jobs.forget(call_ids);
+            return Answer::Forgot;
+        }
+        _ => {}
     }
     // One set for the whole request, whatever a reload does meanwhile.
     let serving = match shared.serving() {
@@ -442,7 +485,8 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
                 Ok(call) => call,
                 Err(why) => return Answer::Refused(why),
             };
-            if matches!(call, Call::Shell(_)) && !serving.limits.shell {
+            let cwd = call.shell_cwd();
+            if cwd.is_some() && !serving.limits.shell {
                 return Answer::Refused(SHELL_OFF.to_owned());
             }
             if let Some(folder) = folders
@@ -451,18 +495,18 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
             {
                 return Answer::Refused(folders::not_shared(folder));
             }
-            let resolved = match &call {
-                Call::File(file) if file.writes() => {
+            let resolved = match (&call, cwd) {
+                (Call::File(file), _) if file.writes() => {
                     fs_scope::resolve_for_writing(&folders, data_dir, file.path())
                 }
-                Call::File(file) => fs_scope::resolve(&folders, data_dir, file.path()),
-                Call::Shell(shell) => fs_scope::resolve(&folders, data_dir, &shell.cwd),
+                (Call::File(file), _) => fs_scope::resolve(&folders, data_dir, file.path()),
+                (_, cwd) => fs_scope::resolve(&folders, data_dir, cwd.unwrap_or(".")),
             };
             let scoped = match resolved {
                 Ok(scoped) => scoped,
                 Err(why) => return Answer::Refused(why),
             };
-            if matches!(call, Call::Shell(_)) && !scoped.path().is_dir() {
+            if cwd.is_some() && !scoped.path().is_dir() {
                 return Answer::Refused(format!("{} is not a folder", scoped.path().display()));
             }
             if (ask || scoped.is_protected()) && !approved {
@@ -471,9 +515,16 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
             Answer::Ran(match call {
                 Call::File(file) => file.run(&scoped, data_dir),
                 Call::Shell(shell) => shell::run(&shell, scoped.path(), &shared.shells, &call_id),
+                Call::Start(start) => {
+                    shared
+                        .jobs
+                        .start(&start, scoped.path(), &shared.shells, &call_id)
+                }
             })
         }
+        // Answered above.
         Op::Cancel { call_id } => Answer::Cancelled(cancel(shared, &call_id)),
+        Op::Forget { .. } => Answer::Forgot,
         // The director-machine program answers these before they get here.
         Op::McpCall { .. } => Answer::Refused(NO_MCP.to_owned()),
         Op::LoadContext { folders } => Answer::Context(context::load(&folders, data_dir, roots)),
@@ -501,8 +552,10 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
         Op::Lock => {
             if let Some(lock) = &serving.limits.lock {
                 lock.close();
-                // Locked, nothing runs: shells and MCP calls started while it was open stop too.
+                // Locked, nothing runs: shells, background commands and MCP calls started while
+                // it was open stop too.
                 shared.shells.cancel_all();
+                shared.jobs.cancel_all();
                 shared.mcp_calls.cancel_all();
             }
             Answer::Lock(serving.limits.lock_state(now))
@@ -510,9 +563,14 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
     }
 }
 
-/// Stops the shell or MCP call running for tool call `call_id`; whether one was. Both are told,
-/// so whichever starts later doesn't (`Shells::cancel`).
+/// Stops the background command, shell or MCP call running for tool call `call_id`; whether one
+/// was. A background command running for it is all there is; otherwise the shells and MCP calls
+/// are both told, so whichever starts later doesn't (`Shells::cancel`), a background command
+/// among them (`Jobs::start`).
 fn cancel(shared: &Shared, call_id: &str) -> bool {
+    if shared.jobs.cancel(call_id) {
+        return true;
+    }
     let shell = shared.shells.cancel(call_id);
     let mcp = shared.mcp_calls.cancel(call_id);
     shell || mcp
@@ -525,8 +583,8 @@ const NO_LOCK: &str = "this machine has no lock; turn it on there with `director
 const NO_MCP: &str = "MCP servers run only on their owner's machines, through director-machine";
 
 /// Whether `op` waits while the machine is locked: everything that reads files, runs a tool or
-/// changes the disk. Listing and checking folders, stopping a shell, model calls and the lock's
-/// own ops don't.
+/// changes the disk. Listing and checking folders, stopping a shell, forgetting a background
+/// command's end, model calls and the lock's own ops don't.
 fn needs_unlock(op: &Op) -> bool {
     match op {
         Op::Run { .. } | Op::McpCall { .. } | Op::LoadContext { .. } | Op::MakeFolder { .. } => {
@@ -535,6 +593,7 @@ fn needs_unlock(op: &Op) -> bool {
         Op::ListFolder { .. }
         | Op::CheckFolders { .. }
         | Op::Cancel { .. }
+        | Op::Forget { .. }
         | Op::Model { .. }
         | Op::UnlockStart
         | Op::UnlockFinish { .. }
@@ -553,6 +612,7 @@ fn refusal(op: Op, why: String) -> Answer {
         Op::UnlockStart => Answer::Challenge(Err(why)),
         Op::Run { .. }
         | Op::Cancel { .. }
+        | Op::Forget { .. }
         | Op::McpCall { .. }
         | Op::Model { .. }
         | Op::UnlockFinish { .. }
@@ -685,6 +745,9 @@ pub(crate) mod tests {
             },
             Op::Cancel {
                 call_id: "c1".to_owned(),
+            },
+            Op::Forget {
+                call_ids: vec!["job-1".to_owned()],
             },
             Op::McpCall {
                 call_id: "c2".to_owned(),
@@ -1151,6 +1214,124 @@ pub(crate) mod tests {
                 started.elapsed() < std::time::Duration::from_secs(40),
                 "lock now: {lock_now}"
             );
+        }
+    }
+
+    /// A `shell_start` call in folder `ws` as job `call_id`, its command sleeping a minute.
+    fn start_job(ws: &Path, call_id: &str, ask: bool, approved: bool) -> Op {
+        let sleep = if cfg!(windows) {
+            "Start-Sleep 60"
+        } else {
+            "sleep 60"
+        };
+        Op::Run {
+            call_id: call_id.to_owned(),
+            folders: vec![ws.to_str().unwrap().to_owned()],
+            tool: "shell_start".to_owned(),
+            arguments: serde_json::json!({ "command": sleep }).to_string(),
+            ask,
+            approved,
+        }
+    }
+
+    /// `shell_start` asks first as a shell call does, then answers at once with its job running;
+    /// Cancel stops it, and Forget drops its end. The report crosses as JSON.
+    #[test]
+    fn a_background_command_starts_at_once_and_cancel_and_forget_reach_it() {
+        use crate::jobs::JobExit;
+        use crate::jobs::tests::ended;
+
+        let (_root, ws, data) = tree();
+        assert!(matches!(
+            serve(start_job(&ws, "job-1", true, false), &data),
+            Answer::NeedsApproval
+        ));
+        let started = Instant::now();
+        assert!(matches!(
+            serve(start_job(&ws, "job-1", true, true), &data),
+            Answer::Ran(Outcome {
+                is_error: false,
+                ..
+            })
+        ));
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+        let cancel = Op::Cancel {
+            call_id: "job-1".to_owned(),
+        };
+        assert!(matches!(serve(cancel, &data), Answer::Cancelled(true)));
+        assert_eq!(ended(&data.jobs, "job-1").how, JobExit::Stopped);
+
+        let report = FromMachine::Jobs {
+            jobs: data.jobs.snapshot(),
+        };
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(
+            (&json["type"], &json["jobs"][0]["call_id"]),
+            (&serde_json::json!("jobs"), &serde_json::json!("job-1"))
+        );
+        assert_eq!(
+            json["jobs"][0]["ended"]["how"],
+            serde_json::json!({ "exit": "stopped" })
+        );
+        let FromMachine::Jobs { jobs } = serde_json::from_value(json).unwrap() else {
+            panic!("a jobs report");
+        };
+        assert_eq!(jobs, data.jobs.snapshot());
+
+        let forget = Op::Forget {
+            call_ids: vec!["job-1".to_owned()],
+        };
+        assert!(matches!(serve(forget, &data), Answer::Forgot));
+        assert!(data.jobs.snapshot().is_empty());
+    }
+
+    /// Locking the machine, or turning its shell off, stops its background commands; with the
+    /// shell off, none starts.
+    #[test]
+    fn locking_or_turning_the_shell_off_stops_the_background_commands() {
+        use crate::jobs::JobExit;
+        use crate::jobs::tests::ended;
+
+        let (_root, ws, data) = tree();
+        let (lock, mut soft, _) = locked(12);
+        data.reload(
+            Roots::All,
+            Limits {
+                shell: true,
+                lock: Some(lock),
+            },
+        );
+        assert!(matches!(
+            unlock(&data, &mut soft),
+            Answer::Lock(LockState::Unlocked { .. })
+        ));
+        let ran = |answer| {
+            matches!(
+                answer,
+                Answer::Ran(Outcome {
+                    is_error: false,
+                    ..
+                })
+            )
+        };
+        assert!(ran(serve(start_job(&ws, "job-1", false, true), &data)));
+        assert!(matches!(
+            serve(Op::Lock, &data),
+            Answer::Lock(LockState::Locked)
+        ));
+        assert_eq!(ended(&data.jobs, "job-1").how, JobExit::Stopped);
+
+        data.reload(Roots::All, Limits::default());
+        assert!(ran(serve(start_job(&ws, "job-2", false, true), &data)));
+        let off = Limits {
+            shell: false,
+            lock: None,
+        };
+        data.reload(Roots::All, off);
+        assert_eq!(ended(&data.jobs, "job-2").how, JobExit::Stopped);
+        match serve(start_job(&ws, "job-3", false, true), &data) {
+            Answer::Refused(why) => assert!(why.contains("director-machine shell on"), "{why}"),
+            other => panic!("{other:?}"),
         }
     }
 

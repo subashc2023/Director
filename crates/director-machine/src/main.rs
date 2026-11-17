@@ -1322,9 +1322,12 @@ async fn serve_server(
     };
     // What a link that dropped left running: shells and MCP calls could run for minutes, so stop
     // them. The rest finish, and their answers go nowhere: the server has reported each as
-    // possibly run.
+    // possibly run. Background commands stop too, and are waited for: on Unix nothing else would
+    // kill what they started. The server finds them gone from the next link's first report.
     shared.shells.cancel_all();
     shared.mcp_calls.cancel_all();
+    let jobs = Arc::clone(&shared.jobs);
+    let _ = tokio::task::spawn_blocking(move || jobs.stop_all()).await;
     while answering.join_next().await.is_some() {}
     servers.stop_all().await;
     stopped
@@ -1377,7 +1380,8 @@ async fn open_link(url: &str, token: &str) -> Result<Socket, LinkError> {
 
 /// Serves an open link until it drops or Ctrl+C. It says first what this machine shares and
 /// offers (`Hello`), then what its MCP servers offer once they have all started (`Mcp`), and
-/// again whenever that changes. Each request is answered on its own task, and what they send is
+/// again whenever that changes, and which background commands it runs and how those the server
+/// hasn't forgotten ended (`Jobs`), at once and whenever that changes. Each request is answered on its own task, and what they send is
 /// written as it is ready by a writer of their own, so reading never waits on writing. A model
 /// call goes to the model server offered, if there is one, until `Abort` ends it; an MCP call
 /// goes to `servers`. Every `CHECK_CONFIG_EVERY` it looks for a change to the config (`watch`),
@@ -1427,6 +1431,14 @@ async fn serve_link(
             .send(Sent::Message(FromMachine::Mcp { servers: listed }))
             .await;
     }
+    // Before any request is read, so the server's first look at this link's jobs predates every
+    // job it starts on it.
+    let mut jobs = shared.jobs.watch();
+    jobs.borrow_and_update();
+    let snapshot = FromMachine::Jobs {
+        jobs: shared.jobs.snapshot(),
+    };
+    let _ = out.send(Sent::Message(snapshot)).await;
     // The model calls running, by request id, for `Abort`.
     let mut calls: HashMap<u64, AbortHandle> = HashMap::new();
     let mut check_config = tokio::time::interval_at(
@@ -1457,6 +1469,13 @@ async fn serve_link(
                         let mcp = FromMachine::Mcp { servers: listed };
                         let _ = out.send(Sent::Message(mcp)).await;
                     }
+                    continue;
+                }
+                Ok(()) = jobs.changed() => {
+                    jobs.borrow_and_update();
+                    // An error means the link dropped: the next one sends it.
+                    let snapshot = FromMachine::Jobs { jobs: shared.jobs.snapshot() };
+                    let _ = out.send(Sent::Message(snapshot)).await;
                     continue;
                 }
                 _ = check_config.tick() => {
@@ -1921,6 +1940,7 @@ fn describe(op: &Op) -> String {
         Op::CheckFolders { folders } => format!("checked {} folder(s)", folders.len()),
         Op::Run { tool, .. } | Op::McpCall { tool, .. } => format!("ran {tool}"),
         Op::Cancel { .. } => "stopped a call".to_owned(),
+        Op::Forget { call_ids } => format!("forgot {} ended job(s)", call_ids.len()),
         Op::LoadContext { folders } => format!("read context in {} folder(s)", folders.len()),
         Op::Model { call } => describe_call(call),
         Op::MakeFolder { .. } => "made a folder".to_owned(),

@@ -3,6 +3,8 @@
 //! folders (`fs_scope`), and the checks and listing for choosing those folders (`folders`), all
 //! reached through one function, `protocol::serve`.
 //!
+//! `jobs` runs the shell's background commands, which outlive the call that starts them.
+//!
 //! `context` reads a chat's instruction files and skills for its system prompt, and `models`
 //! forwards a server's model calls to the model server a machine offers. `lock` keeps a machine
 //! closed until its owner's passkey opens it. `mcp_servers` runs the MCP servers a machine's
@@ -15,6 +17,7 @@ pub mod context;
 pub mod file_tools;
 pub mod folders;
 mod fs_scope;
+pub mod jobs;
 pub mod lock;
 pub mod mcp;
 pub mod mcp_servers;
