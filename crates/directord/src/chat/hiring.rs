@@ -224,8 +224,17 @@ impl Chat {
         );
         let title = sessions::title_from(new.title.as_deref().unwrap_or(brief));
         let text = format!("Brief from {hirer}:\n\n{brief}");
-        // Never wider than the hirer's: a type's tools only take away.
-        let tools = agent_types::narrowed(&settings.tools, kind.tools.as_deref());
+        // Never wider than the hirer's: a type's tools only take away, MCP tools on its machine
+        // included.
+        let mcp = match machine.as_ref().map(|m| m.id) {
+            Some(id) if kind.tools.is_some() => {
+                self.db
+                    .call(move |conn| machines::mcp_servers(conn, id))
+                    .await?
+            }
+            _ => Vec::new(),
+        };
+        let tools = agent_types::narrowed(&settings.tools, kind.tools.as_deref(), &mcp);
         let as_kind = match kind.name.as_str() {
             "worker" | "manager" => String::new(),
             name => format!(" as a {name}"),

@@ -3260,13 +3260,13 @@ mod tests {
                 let (machines, shared) = (Arc::clone(&machines), shared());
                 async move {
                     machines
-                        .serve_in_process(mine, shared, Some((server, offered)))
+                        .serve_in_process(mine, shared, Some((server, offered)), None)
                         .await;
                 }
             }),
             tokio::spawn({
                 let (machines, shared) = (Arc::clone(&machines), shared());
-                async move { machines.serve_in_process(bare, shared, None).await }
+                async move { machines.serve_in_process(bare, shared, None, None).await }
             }),
         ];
         while !(machines.is_online(mine) && machines.is_online(bare)) {
@@ -3456,7 +3456,7 @@ mod tests {
             let machines = Arc::clone(&machines);
             async move {
                 machines
-                    .serve_in_process(gufo, shared, Some((server, offered)))
+                    .serve_in_process(gufo, shared, Some((server, offered)), None)
                     .await;
             }
         });

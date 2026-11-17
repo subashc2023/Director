@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 
+use director_machine::protocol::McpServer;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -442,6 +443,9 @@ pub struct Settings {
     pub folders: Vec<String>,
     /// The machine they are on; `None`: this computer.
     pub machine: Option<OnMachine>,
+    /// The MCP servers that machine last reported (`machines::mcp_servers`), whose tools the
+    /// session is offered; none on this computer.
+    pub mcp: Vec<McpServer>,
     /// The machine its model runs on: `Ok(Some)` for provider `machine` while the chat may use it
     /// (`machines::model_access`); `Ok(None)` for another provider, or once it was removed;
     /// `Err(NoMachine | NotShared)` when it names one the chat may not use now.
@@ -587,22 +591,28 @@ fn list_json(items: &[String]) -> String {
     serde_json::to_string(items).expect("strings always serialize")
 }
 
-/// The policies as stored: only the ones that aren't `tools::DEFAULT_POLICY`.
+/// The policies as stored: only the ones that aren't their tool's default
+/// (`tools::default_policy`).
 fn policies_json(policies: &BTreeMap<String, Policy>) -> String {
     let set: BTreeMap<&String, Policy> = policies
         .iter()
-        .filter(|(_, policy)| **policy != tools::DEFAULT_POLICY)
+        .filter(|(name, policy)| **policy != tools::default_policy(name))
         .map(|(name, policy)| (name, *policy))
         .collect();
     serde_json::to_string(&set).expect("strings always serialize")
 }
 
-/// `policies` as a JSON merge patch (RFC 7396) for the stored object: `tools::DEFAULT_POLICY`
-/// removes a tool's entry.
+/// `policies` as a JSON merge patch (RFC 7396) for the stored object: a tool's default
+/// (`tools::default_policy`) removes its entry.
 fn policies_patch(policies: &BTreeMap<String, Policy>) -> String {
     let patch: BTreeMap<&String, Option<Policy>> = policies
         .iter()
-        .map(|(name, policy)| (name, (*policy != tools::DEFAULT_POLICY).then_some(*policy)))
+        .map(|(name, policy)| {
+            (
+                name,
+                (*policy != tools::default_policy(name)).then_some(*policy),
+            )
+        })
         .collect();
     serde_json::to_string(&patch).expect("strings always serialize")
 }
@@ -1008,6 +1018,7 @@ pub fn settings(conn: &Connection, id: i64) -> rusqlite::Result<Settings> {
                 },
                 folders: folders_from_row(row)?,
                 machine,
+                mcp: Vec::new(),
                 model_machine: Ok(None),
                 team: None,
                 this_computer: false,
@@ -1044,7 +1055,12 @@ pub fn settings(conn: &Connection, id: i64) -> rusqlite::Result<Settings> {
         // A session no account owns, or with no team, makes no calls (`team` is `None`).
         (Some(_), ..) => Err(NotReady::NotShared),
     };
+    let mcp = match &settings.machine {
+        Some(machine) => machines::mcp_servers(conn, machine.id)?,
+        None => Vec::new(),
+    };
     Ok(Settings {
+        mcp,
         model_machine,
         team: team(conn, id)?,
         this_computer,
@@ -1253,6 +1269,56 @@ pub mod tests {
         list.iter()
             .map(|(name, p)| ((*name).to_owned(), *p))
             .collect()
+    }
+
+    /// An MCP tool asks by default, so its allow is stored, at creation and in a merge, and its
+    /// ask isn't; only the ones set are shown.
+    #[tokio::test]
+    async fn an_mcp_tools_policy_is_stored_against_its_own_default() {
+        let db = Db::open_in_memory().unwrap();
+        db.call(|conn| {
+            let ann = insert_user(conn, "ann@example.com");
+            let tools = ToolSettings {
+                hidden_toolsets: vec![],
+                tool_policies: policies(&[
+                    ("mcp__fake__echo", Policy::Allow),
+                    ("mcp__fake__push", Policy::Ask),
+                ]),
+            };
+            let session = create(
+                conn,
+                owner(conn, ann),
+                "t",
+                "a/b",
+                &tools,
+                "openrouter",
+                CallOptions::default(),
+            )?;
+            let stored = |conn: &Connection| -> rusqlite::Result<String> {
+                conn.query_row("SELECT tool_policies FROM chat_sessions", [], |r| r.get(0))
+            };
+            assert_eq!(stored(conn)?, r#"{"mcp__fake__echo":"allow"}"#);
+            assert_eq!(
+                session.tool_policies.get("mcp__fake__echo"),
+                Some(&Policy::Allow)
+            );
+            assert_eq!(session.tool_policies.get("mcp__fake__push"), None);
+            let changes = Changes {
+                tool_policies: Some(&policies(&[
+                    ("mcp__fake__echo", Policy::Ask),
+                    ("mcp__fake__push", Policy::Allow),
+                ])),
+                ..Default::default()
+            };
+            update(conn, ann, session.id, &changes)?.unwrap();
+            assert_eq!(stored(conn)?, r#"{"mcp__fake__push":"allow"}"#);
+            let read = settings(conn, session.id)?;
+            assert_eq!(read.tools.policy("mcp__fake__echo"), Policy::Ask);
+            assert_eq!(read.tools.policy("mcp__fake__push"), Policy::Allow);
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

@@ -58,6 +58,11 @@ pub const FOLDER_TIMEOUT: Duration = Duration::from_secs(10);
 pub const TOOL_TIMEOUT: Duration = Duration::from_secs(60);
 /// A shell's machine has the command's own timeout plus this to answer.
 pub const SHELL_MARGIN: Duration = Duration::from_secs(10);
+/// How long a chat waits for a machine to run an MCP tool: the call's own limit
+/// (`director_machine::mcp::CALL_WAIT`), and 90 s more to start its server again first (the
+/// probe, `initialize` and listing its tools take at most 65 s).
+pub const MCP_TIMEOUT: Duration =
+    Duration::from_secs(director_machine::mcp::CALL_WAIT.as_secs() + 90);
 /// Longest machine name, in characters.
 const MAX_NAME_CHARS: usize = 100;
 /// Longest OS name a machine reports, in characters.
@@ -85,6 +90,12 @@ pub struct Machines {
     /// `DownloadTarget::ALL`'s order (`with_downloads`).
     downloads: Vec<(DownloadTarget, PathBuf)>,
 }
+
+/// A test's answers for `Machines::serve_in_process`: an op's answer, or the op back for `serve`.
+#[cfg(test)]
+pub type StandIn = Arc<
+    dyn Fn(Op) -> Result<std::pin::Pin<Box<dyn Future<Output = Answer> + Send>>, Op> + Send + Sync,
+>;
 
 /// A machine a session's folders are on.
 #[derive(Debug, Clone, PartialEq)]
@@ -427,14 +438,16 @@ impl Machines {
 
     /// Stands in for `director-machine` on machine `id`: holds its link open, answers its
     /// requests in process with `serve`, on this disk, from `shared`, and makes its model calls
-    /// through `models` when it offers one, until the task is dropped. Each request is answered on
-    /// a task of its own, as the program does.
+    /// through `models` when it offers one, until the task is dropped. `answers` answers the ops
+    /// it takes first, `serve` the ones it hands back: a test's MCP servers, which `serve` has
+    /// none of. Each request is answered on a task of its own, as the program does.
     #[cfg(test)]
     pub async fn serve_in_process(
         &self,
         id: i64,
         shared: Shared,
         models: Option<(Arc<director_machine::models::ModelServer>, Offered)>,
+        answers: Option<StandIn>,
     ) {
         use protocol::{Request, ToMachine};
 
@@ -469,9 +482,26 @@ impl Machines {
                             }
                             ToMachine::Request(request) => {
                                 let shared = Arc::clone(&shared);
+                                let answers = answers.clone();
                                 tasks.spawn(async move {
+                                    let op = match answers {
+                                        Some(answers) => match answers(request.op) {
+                                            Ok(answering) => {
+                                                let reply = protocol::Reply {
+                                                    id: request.id,
+                                                    answer: answering.await,
+                                                };
+                                                let sent =
+                                                    Sent::Message(FromMachine::Reply(reply));
+                                                let _ = out.send(sent).await;
+                                                return;
+                                            }
+                                            Err(op) => op,
+                                        },
+                                        None => request.op,
+                                    };
                                     let answer = tokio::task::spawn_blocking(move || {
-                                        protocol::serve(request.op, &shared)
+                                        protocol::serve(op, &shared)
                                     })
                                     .await
                                     .unwrap();
@@ -767,6 +797,17 @@ async fn store_mcp(db: &Db, machine: i64, servers: Vec<McpServer>) {
             "storing what a machine's MCP servers offer failed"
         ),
     }
+}
+
+/// The MCP servers machine `id` last reported, with their tools (`read_mcp`); none for a machine
+/// that is gone.
+pub fn mcp_servers(conn: &Connection, id: i64) -> rusqlite::Result<Vec<McpServer>> {
+    let json = conn
+        .prepare_cached("SELECT mcp_json FROM machines WHERE id = ?1")?
+        .query_row([id], |row| row.get(0))
+        .optional()?
+        .flatten();
+    Ok(read_mcp(id, json))
 }
 
 /// The MCP servers machine `machine` last reported, from its `mcp_json`: none before its first
@@ -1848,7 +1889,7 @@ mod tests {
         let shared = Shared::new(resolved("laptop-data"), Roots::Under(vec![resolved("dev")]));
         let serving = tokio::spawn({
             let machines = Arc::clone(&machines);
-            async move { machines.serve_in_process(laptop, shared, None).await }
+            async move { machines.serve_in_process(laptop, shared, None, None).await }
         });
         tokio::time::timeout(Duration::from_secs(10), async {
             while !machines.is_online(laptop) {
@@ -1960,7 +2001,7 @@ mod tests {
         let machines = Arc::new(Machines::new(db, None));
         let serving = tokio::spawn({
             let machines = Arc::clone(&machines);
-            async move { machines.serve_in_process(laptop, shared, None).await }
+            async move { machines.serve_in_process(laptop, shared, None, None).await }
         });
         tokio::time::timeout(Duration::from_secs(10), async {
             while !machines.is_online(laptop) {
@@ -2403,13 +2444,13 @@ mod tests {
             let (machines, shared) = (Arc::clone(&machines), shared());
             async move {
                 machines
-                    .serve_in_process(1, shared, Some((server, offered)))
+                    .serve_in_process(1, shared, Some((server, offered)), None)
                     .await;
             }
         });
         let bare = tokio::spawn({
             let (machines, shared) = (Arc::clone(&machines), shared());
-            async move { machines.serve_in_process(2, shared, None).await }
+            async move { machines.serve_in_process(2, shared, None, None).await }
         });
         tokio::time::timeout(Duration::from_secs(10), async {
             while !(machines.is_online(1) && machines.is_online(2)) {

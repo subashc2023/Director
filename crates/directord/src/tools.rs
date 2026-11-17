@@ -9,6 +9,8 @@ use std::collections::BTreeMap;
 
 use director_machine::Outcome;
 use director_machine::file_tools::{self, FileTool, Pattern};
+use director_machine::mcp_servers;
+use director_machine::protocol::McpServer;
 use director_machine::shell::{self, ShellCall};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -53,6 +55,10 @@ pub enum Tool {
     /// Reads or changes the chat's team's wiki (`wiki`). A change is one transaction with its
     /// result.
     Wiki(WikiCall),
+    /// Calls a tool of an MCP server on the chat's machine (`Op::McpCall`), which is told the
+    /// name it is offered under. `arguments` are a JSON object, which nothing here checks further:
+    /// the server does. It may do anything, so it counts as writing, and Stop cuts it.
+    Mcp { arguments: String },
 }
 
 /// Most entries `history_search` lists, and its default.
@@ -431,17 +437,52 @@ pub fn machine_name(tool: &str) -> Option<&'static str> {
         .map(|(_, machine)| *machine)
 }
 
-/// Every tool's policy until a session sets another. `shell_run` is allowed too: the sentinel
-/// reviews each of its calls first (`sentinel`), and leaves any it can't review to the user.
+/// Every built-in tool's policy until a session sets another. `shell_run` is allowed too: the
+/// sentinel reviews each of its calls first (`sentinel`), and leaves any it can't review to the
+/// user.
 pub const DEFAULT_POLICY: Policy = Policy::Allow;
 
+/// What every MCP tool's name, and its server's toolset id, starts with: the tool
+/// `mcp__<server>__<tool>` is in the toolset `mcp__<server>` (`director_machine::mcp_servers`).
+pub const MCP_PREFIX: &str = "mcp__";
+
+/// The toolset of `name` if it is an MCP tool's name: `mcp__<server>` for `mcp__<server>__<tool>`
+/// with a name a server can have, a tool's characters and at most 64 in all. The tool may not
+/// exist, or no longer.
+fn mcp_toolset(name: &str) -> Option<&str> {
+    let (server, tool) = name.strip_prefix(MCP_PREFIX)?.split_once("__")?;
+    let fits = name.len() <= 64
+        && mcp_servers::check_name(server).is_ok()
+        && !tool.is_empty()
+        && tool
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-');
+    fits.then(|| &name[..MCP_PREFIX.len() + server.len()])
+}
+
+/// Whether `id` is an MCP server's toolset: `mcp__<server>` with a name a server can have.
+fn is_mcp_toolset(id: &str) -> bool {
+    id.strip_prefix(MCP_PREFIX)
+        .is_some_and(|server| mcp_servers::check_name(server).is_ok())
+}
+
+/// Tool `name`'s policy until a session sets another: an MCP tool asks, since it may do anything
+/// its server can and the sentinel doesn't review it; every other tool has `DEFAULT_POLICY`.
+pub fn default_policy(name: &str) -> Policy {
+    if name.starts_with(MCP_PREFIX) {
+        Policy::Ask
+    } else {
+        DEFAULT_POLICY
+    }
+}
+
 /// A session's tool settings as stored: toolsets hidden from the model, and the policy of each
-/// tool that isn't `DEFAULT_POLICY`.
+/// tool that isn't its default (`default_policy`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ToolSettings {
-    /// Known toolset ids, sorted, unique.
+    /// Known toolset ids and MCP servers' (`mcp__<server>`), sorted, unique.
     pub hidden_toolsets: Vec<String>,
-    /// Only tools whose policy isn't `DEFAULT_POLICY`; a tool that isn't here has that.
+    /// Only tools whose policy isn't their default; a tool that isn't here has that.
     pub tool_policies: BTreeMap<String, Policy>,
 }
 
@@ -454,14 +495,21 @@ impl ToolSettings {
         self.tool_policies
             .get(tool)
             .copied()
-            .unwrap_or(DEFAULT_POLICY)
+            .unwrap_or_else(|| default_policy(tool))
     }
 
-    /// The policy of every known tool, unset ones as `DEFAULT_POLICY`.
+    /// The policy of every built-in tool, unset ones as `DEFAULT_POLICY`, and of each MCP tool
+    /// given one; an MCP tool not listed asks.
     pub fn all_policies(&self) -> BTreeMap<String, Policy> {
+        let mcp = self
+            .tool_policies
+            .iter()
+            .filter(|(name, _)| name.starts_with(MCP_PREFIX))
+            .map(|(name, policy)| (name.clone(), *policy));
         specs()
             .iter()
             .map(|spec| (spec.name.clone(), self.policy(&spec.name)))
+            .chain(mcp)
             .collect()
     }
 }
@@ -882,12 +930,15 @@ pub fn toolsets() -> Vec<ToolsetInfo> {
         .collect()
 }
 
-/// The id of the toolset `tool` is in, or `None` if there is no such tool.
-pub fn toolset_of(tool: &str) -> Option<&'static str> {
-    TOOLSETS
+/// The id of the toolset `tool` is in, or `None` if there is no such tool. An MCP tool's name is
+/// taken as one by its syntax (`mcp_toolset`): what a machine offers changes, and a chat's
+/// machine decides whether it is offered.
+pub fn toolset_of(tool: &str) -> Option<&str> {
+    let built_in: Option<&str> = TOOLSETS
         .iter()
         .find(|set| set.tools.contains(&tool))
-        .map(|set| set.id)
+        .map(|set| set.id);
+    built_in.or_else(|| mcp_toolset(tool))
 }
 
 /// Whether toolset `id` needs the session to hold a folder.
@@ -915,6 +966,29 @@ pub fn offered_specs(hidden: &[String], has_folders: bool, hires: bool) -> Vec<T
         .collect()
 }
 
+/// The MCP tools a chat on machine `machine` is offered: those of its servers (`servers`, as it
+/// last reported them) whose toolsets aren't `hidden`, each description saying where the tool
+/// comes from, for the model to weigh what it says.
+pub fn mcp_specs(machine: &str, servers: &[McpServer], hidden: &[String]) -> Vec<ToolSpec> {
+    servers
+        .iter()
+        .filter(|server| {
+            let toolset = format!("{MCP_PREFIX}{}", server.name);
+            !hidden.contains(&toolset)
+        })
+        .flat_map(|server| {
+            server.tools.iter().map(move |tool| ToolSpec {
+                name: tool.name.clone(),
+                description: format!(
+                    "From the MCP server {} on {machine}: {}",
+                    server.name, tool.description
+                ),
+                parameters: tool.input_schema.clone(),
+            })
+        })
+        .collect()
+}
+
 /// A name from the client, cut short for a message.
 fn shown(name: &str) -> String {
     name.chars().take(MAX_ECHOED_NAME_CHARS).collect()
@@ -930,11 +1004,12 @@ pub fn unknown_tool(name: &str) -> String {
     )
 }
 
-/// A session's hidden toolsets as stored: every id must be a known toolset; the result is sorted
-/// and has no duplicates. The error is a message for the client.
+/// A session's hidden toolsets as stored: every id must be a known toolset or an MCP server's
+/// (`mcp__<server>`, which may not exist yet, or no longer); the result is sorted and has no
+/// duplicates. The error is a message for the client.
 pub fn parse_hidden(ids: &[String]) -> Result<Vec<String>, String> {
     for id in ids {
-        if !TOOLSETS.iter().any(|set| set.id == id) {
+        if !TOOLSETS.iter().any(|set| set.id == id) && !is_mcp_toolset(id) {
             let known: Vec<&str> = TOOLSETS.iter().map(|set| set.id).collect();
             return Err(format!(
                 "unknown toolset {:?}; the toolsets are {}",
@@ -949,7 +1024,8 @@ pub fn parse_hidden(ids: &[String]) -> Result<Vec<String>, String> {
     Ok(ids)
 }
 
-/// Checks that every name in `policies` is a known tool. The error is a message for the client.
+/// Checks that every name in `policies` is a known tool or an MCP tool's (`toolset_of`). The
+/// error is a message for the client.
 pub fn check_policies(policies: &BTreeMap<String, Policy>) -> Result<(), String> {
     match policies.keys().find(|name| toolset_of(name).is_none()) {
         Some(name) => Err(unknown_tool(name)),
@@ -1000,6 +1076,14 @@ impl Tool {
             "wiki_list" | "wiki_read" | "wiki_search" | "wiki_write" | "wiki_edit" => {
                 let args: WikiArguments = serde_json::from_str(arguments).map_err(invalid)?;
                 Ok(Tool::Wiki(args.check(name)?))
+            }
+            _ if mcp_toolset(name).is_some() => {
+                match serde_json::from_str::<Value>(arguments).map_err(invalid)? {
+                    Value::Object(_) => Ok(Tool::Mcp {
+                        arguments: arguments.to_owned(),
+                    }),
+                    _ => Err(format!("invalid arguments for {name}: not a JSON object")),
+                }
             }
             _ => {
                 // A machine's tool, parsed by the name the machine knows it by.

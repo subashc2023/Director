@@ -40,7 +40,7 @@ use axum::{Extension, Json, Router};
 use director_machine::Outcome;
 use director_machine::context::LoadedContext;
 use director_machine::lock::LockState;
-use director_machine::protocol::{Answer, Op};
+use director_machine::protocol::{Answer, McpServer, Op};
 use futures_util::{FutureExt, StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -336,11 +336,28 @@ fn fallback_prompt(
 /// The tools a session with these settings is offered now. A branch's calls send the ones its
 /// system entry froze (`request_head`); these decide when it freezes them again, and what runs.
 fn offered_tools(settings: &sessions::Settings) -> Vec<ToolSpec> {
-    tools::offered_specs(
+    offered(
         &settings.tools.hidden_toolsets,
-        !settings.folders.is_empty(),
-        agents::hires(settings.role),
+        (!settings.folders.is_empty(), agents::hires(settings.role)),
+        settings.machine.as_ref(),
+        &settings.mcp,
     )
+}
+
+/// The tools offered to a session that hides the toolsets `hidden`, does or doesn't hold a
+/// folder and hire (`tools::offered_specs`), on `machine` (`None`: this computer), whose MCP
+/// servers are `mcp`: the built-in tools, then the MCP servers' (`tools::mcp_specs`).
+fn offered(
+    hidden: &[String],
+    (has_folders, hires): (bool, bool),
+    machine: Option<&OnMachine>,
+    mcp: &[McpServer],
+) -> Vec<ToolSpec> {
+    let mut offered = tools::offered_specs(hidden, has_folders, hires);
+    if let Some(machine) = machine {
+        offered.extend(tools::mcp_specs(&machine.name, mcp, hidden));
+    }
+    offered
 }
 
 /// The system prompt and tools the branch's next call sends: what its newest system entry froze
@@ -1301,10 +1318,20 @@ impl Chat {
             Some(raw) => self.check_folders(user, machine.as_ref(), raw).await?,
             None => Vec::new(),
         };
-        let offered = tools::offered_specs(
+        let mcp = match &machine {
+            Some(on) => {
+                let id = on.id;
+                self.db
+                    .call(move |conn| machines::mcp_servers(conn, id))
+                    .await?
+            }
+            None => Vec::new(),
+        };
+        let offered = offered(
             &tools.hidden_toolsets,
-            !folders.is_empty(),
-            agents::hires(role),
+            (!folders.is_empty(), agents::hires(role)),
+            machine.as_ref(),
+            &mcp,
         );
         // Folders on this computer passed its check above, so the account may use it.
         let (context, unread) = self
@@ -3577,8 +3604,11 @@ enum CallStep {
 /// (`running_call_id`) and clears the mark with its result, or when the machine asks for approval:
 /// a crash in between leaves "outcome unknown" (`chat_store::repair`). `shell_run` counts as
 /// writing, and is the one call `stop` cuts: the machine kills it (`Op::Cancel`) and answers that
-/// it was stopped. A tool that runs is timed around its run alone (a machine's tool: the machine's
-/// answer): not the wait for approval, for the database connection, or for storing the result.
+/// it was stopped. An MCP tool (`Tool::Mcp`) runs only if the chat's machine offers it now; it asks
+/// before it is sent, counts as writing, isn't reviewed (by default it asks: the user is the
+/// review), and Stop cuts it too. A tool that runs is timed around its run alone (a machine's
+/// tool: the machine's answer): not the wait for approval, for the database connection, or for
+/// storing the result.
 async fn run_tool(
     chat: &Arc<Chat>,
     session: i64,
@@ -3598,6 +3628,21 @@ async fn run_tool(
     let policy = settings.tools.policy(name);
     if settings.tools.is_hidden(toolset) {
         let why = format!("{} isn't offered in this session", call.name);
+        skip(db, session, call, &why).await?;
+        return Ok(CallStep::Answered);
+    }
+    let offers_mcp = || {
+        settings.machine.is_some()
+            && settings
+                .mcp
+                .iter()
+                .any(|server| server.tools.iter().any(|tool| tool.name == name))
+    };
+    if toolset.starts_with(tools::MCP_PREFIX) && !offers_mcp() {
+        let why = format!(
+            "{} isn't offered in this session: no MCP server on the chat's machine offers it now",
+            call.name
+        );
         skip(db, session, call, &why).await?;
         return Ok(CallStep::Answered);
     }
@@ -3641,11 +3686,16 @@ async fn run_tool(
         _ => None,
     };
     let file_writes = matches!(&tool, Tool::File(file) if file.writes());
-    // What a machine tool needs: whether it may change the disk (a shell may change anything),
-    // how long its machine has to answer, and whether Stop cuts it.
+    let mcp_arguments = match &tool {
+        Tool::Mcp { arguments } => Some(arguments.clone()),
+        _ => None,
+    };
+    // What a machine tool needs: whether it may change the disk (a shell or an MCP tool may
+    // change anything), how long its machine has to answer, and whether Stop cuts it.
     let (writes, timeout, stoppable) = match tool {
         Tool::File(file) => (file.writes(), machines::TOOL_TIMEOUT, false),
         Tool::Shell(shell) => (true, shell.timeout + machines::SHELL_MARGIN, true),
+        Tool::Mcp { .. } => (true, machines::MCP_TIMEOUT, true),
         Tool::GetBudget => {
             let Some(team) = settings.team else {
                 skip(db, session, call, &format!("not run: {NOT_IN_TEAM}")).await?;
@@ -3735,8 +3785,6 @@ async fn run_tool(
         _ => None,
     };
     let machine_id = settings.machine.as_ref().map(|machine| machine.id);
-    // Only a machine's tool gets this far: it parsed by its machine's name.
-    let machine_tool = tools::machine_name(name).expect("a machine's tool has a machine name");
     let mut approved = approved;
     // Asks the machine a second time only for a protected write that Run anyway allows.
     let (outcome, ran_for) = loop {
@@ -3745,13 +3793,26 @@ async fn run_tool(
             db.call(move |conn| sessions::set_running(conn, session, Some(&call_id)))
                 .await?;
         }
-        let op = Op::Run {
-            call_id: call.id.clone(),
-            folders: settings.folders.clone(),
-            tool: machine_tool.to_owned(),
-            arguments: call.arguments.clone(),
-            ask: policy == Policy::Ask,
-            approved,
+        // Only a machine's tool gets this far: an MCP tool, offered on the chat's machine, or one
+        // that parsed by its machine's name.
+        let op = match &mcp_arguments {
+            Some(arguments) => Op::McpCall {
+                call_id: call.id.clone(),
+                tool: name.to_owned(),
+                arguments: arguments.clone(),
+                ask: policy == Policy::Ask,
+                approved,
+            },
+            None => Op::Run {
+                call_id: call.id.clone(),
+                folders: settings.folders.clone(),
+                tool: tools::machine_name(name)
+                    .expect("a machine's tool has a machine name")
+                    .to_owned(),
+                arguments: call.arguments.clone(),
+                ask: policy == Policy::Ask,
+                approved,
+            },
         };
         let started = Instant::now();
         let asked = env.machines.ask(machine_id, op, timeout);
@@ -3763,8 +3824,9 @@ async fn run_tool(
             tokio::select! {
                 answer = &mut asked => answer,
                 true = stopped => {
-                    // The machine kills the command; its `Run` then answers that it was stopped.
-                    // A lost Cancel leaves the command to its own timeout.
+                    // The machine kills the command, or tells the MCP server to cancel the call;
+                    // its `Run` or `McpCall` then answers that it was stopped. A lost Cancel
+                    // leaves it to its own timeout.
                     let cancel = Op::Cancel { call_id: call.id.clone() };
                     let _ = env.machines.ask(machine_id, cancel, machines::FOLDER_TIMEOUT).await;
                     asked.await
@@ -10196,7 +10258,7 @@ mod tests {
         let machines = Arc::clone(&h.chat.env.machines);
         let serving = tokio::spawn({
             let machines = Arc::clone(&machines);
-            async move { machines.serve_in_process(laptop, shared, None).await }
+            async move { machines.serve_in_process(laptop, shared, None, None).await }
         });
         tokio::time::timeout(Duration::from_secs(10), async {
             while !machines.is_online(laptop) {
@@ -10336,7 +10398,7 @@ mod tests {
         );
         let laptop_task = tokio::spawn({
             let machines = Arc::clone(&machines);
-            async move { machines.serve_in_process(laptop, shared, None).await }
+            async move { machines.serve_in_process(laptop, shared, None, None).await }
         });
         tokio::time::timeout(Duration::from_secs(10), async {
             while !machines.is_online(laptop) {
@@ -10503,7 +10565,7 @@ mod tests {
             let shared = Shared::new(data, Roots::Under(Vec::new()));
             async move {
                 machines
-                    .serve_in_process(gufo, shared, Some((server, offered)))
+                    .serve_in_process(gufo, shared, Some((server, offered)), None)
                     .await;
             }
         });
@@ -10740,7 +10802,7 @@ mod tests {
             let shared = Shared::new(data, Roots::Under(Vec::new()));
             async move {
                 machines
-                    .serve_in_process(gufo, shared, Some((server, offered)))
+                    .serve_in_process(gufo, shared, Some((server, offered)), None)
                     .await;
             }
         });
@@ -11010,7 +11072,7 @@ mod tests {
             let shared = Shared::new(data, Roots::Under(Vec::new()));
             async move {
                 machines
-                    .serve_in_process(gufo, shared, Some((server, offered)))
+                    .serve_in_process(gufo, shared, Some((server, offered)), None)
                     .await;
             }
         });
@@ -11120,6 +11182,291 @@ mod tests {
             .await
             .expect("decision accepted");
         h.chat.wait_for_turn(SESSION).await;
+    }
+
+    /// The MCP server `fake` as a machine reports it: `echo`, which says its `text`, and `slow`,
+    /// which runs until it's cancelled.
+    fn fake_mcp_report() -> String {
+        json!([{
+            "name": "fake",
+            "tools": [
+                { "name": "mcp__fake__echo", "description": "Echoes.",
+                  "input_schema": { "type": "object", "properties": { "text": { "type": "string" } } } },
+                { "name": "mcp__fake__slow", "description": "Waits.",
+                  "input_schema": { "type": "object" } },
+            ],
+            "problems": [],
+        }])
+        .to_string()
+    }
+
+    /// The MCP calls a stand-in machine got, as (call id, ask, approved), and the slow ones
+    /// running, which a `Cancel` ends.
+    #[derive(Clone, Default)]
+    struct McpCalls {
+        got: Arc<std::sync::Mutex<Vec<(String, bool, bool)>>>,
+        slow: Arc<std::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>>,
+    }
+
+    impl McpCalls {
+        /// Answers `fake`'s calls as the machine would, and a `Cancel` of a slow one; hands
+        /// everything else back to `serve`.
+        fn stand_in(&self) -> machines::StandIn {
+            let calls = self.clone();
+            Arc::new(move |op| match op {
+                Op::McpCall {
+                    call_id,
+                    tool,
+                    arguments,
+                    ask,
+                    approved,
+                } => {
+                    calls
+                        .got
+                        .lock()
+                        .unwrap()
+                        .push((call_id.clone(), ask, approved));
+                    if tool == "mcp__fake__slow" {
+                        let (stop, stopped) = tokio::sync::oneshot::channel();
+                        calls.slow.lock().unwrap().insert(call_id, stop);
+                        return Ok(Box::pin(async move {
+                            let _ = stopped.await;
+                            Answer::Ran(Outcome::error(
+                                "stopped by the user: the MCP server was told to cancel the call",
+                            ))
+                        }));
+                    }
+                    let arguments: Value = serde_json::from_str(&arguments).unwrap();
+                    let text = arguments["text"].as_str().unwrap_or_default().to_owned();
+                    Ok(Box::pin(async move { Answer::Ran(Outcome::ok(text)) }))
+                }
+                Op::Cancel { call_id } => match calls.slow.lock().unwrap().remove(&call_id) {
+                    Some(stop) => {
+                        let _ = stop.send(());
+                        Ok(Box::pin(async { Answer::Cancelled(true) }))
+                    }
+                    None => Err(Op::Cancel { call_id }),
+                },
+                op => Err(op),
+            })
+        }
+
+        fn got(&self) -> Vec<(String, bool, bool)> {
+            self.got.lock().unwrap().clone()
+        }
+    }
+
+    /// Puts `SESSION` on the user's machine Laptop, which `calls` stands in for, with `report`
+    /// as what its MCP servers offer (`None`: never reported).
+    async fn on_mcp_machine(h: &Harness, calls: &McpCalls, report: Option<String>) -> i64 {
+        let user = h.user;
+        let laptop =
+            h.db.call(move |conn| {
+                conn.query_row(
+                    "INSERT INTO machines (user_id, name, os, token_hash, mcp_json)
+                     VALUES (?1, 'Laptop', 'linux', 'h', ?2) RETURNING id",
+                    rusqlite::params![user.0, report],
+                    |r| r.get::<_, i64>(0),
+                )
+            })
+            .await
+            .unwrap();
+        let remote = h.files.path().join("remote");
+        for dir in ["ws", "data"] {
+            std::fs::create_dir_all(remote.join(dir)).unwrap();
+        }
+        let shared = director_machine::protocol::Shared::new(
+            dunce::canonicalize(remote.join("data")).unwrap(),
+            director_machine::folders::Roots::Under(vec![dunce::canonicalize(&remote).unwrap()]),
+        );
+        let machines = Arc::clone(&h.chat.env.machines);
+        let answers = calls.stand_in();
+        tokio::spawn({
+            let machines = Arc::clone(&machines);
+            async move {
+                machines
+                    .serve_in_process(laptop, shared, None, Some(answers))
+                    .await;
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !machines.is_online(laptop) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the laptop comes online");
+        let ws = dunce::canonicalize(remote.join("ws")).unwrap();
+        let fields = json!({ "machine_id": laptop, "folders": [ws] });
+        patch_tools(h, SESSION, fields).await;
+        laptop
+    }
+
+    async fn set_mcp_report(h: &Harness, machine: i64, report: &str) {
+        let report = report.to_owned();
+        h.db.call(move |conn| {
+            conn.execute(
+                "UPDATE machines SET mcp_json = ?1 WHERE id = ?2",
+                rusqlite::params![report, machine],
+            )
+        })
+        .await
+        .unwrap();
+    }
+
+    /// A chat on a machine is offered the tools its MCP servers report, each saying whence, once
+    /// it reports them; unset, a call asks first, then runs there; allowed, it runs; denied, it
+    /// doesn't. A server that's gone turns its tools off, and the model is told.
+    #[tokio::test]
+    async fn a_machines_mcp_tools_are_offered_and_ask_first_until_allowed() {
+        let h = harness(vec![
+            text_reply("no MCP yet"),
+            calls_reply(&[("m1", "mcp__fake__echo", r#"{"text":"hi"}"#)]),
+            text_reply("echoed"),
+            calls_reply(&[("m2", "mcp__fake__echo", r#"{"text":"again"}"#)]),
+            text_reply("echoed again"),
+            calls_reply(&[("m3", "mcp__fake__echo", r#"{"text":"no"}"#)]),
+            text_reply("denied"),
+            calls_reply(&[("m4", "mcp__fake__echo", r#"{"text":"gone"}"#)]),
+            text_reply("gone"),
+        ])
+        .await;
+        let calls = McpCalls::default();
+        let laptop = on_mcp_machine(&h, &calls, None).await;
+        let is_mcp = |name: &String| name.starts_with("mcp__");
+
+        // Before the machine reports any, none are offered.
+        h.say("hello").await;
+        assert!(!h.request_tools(0).unwrap().iter().any(is_mcp));
+
+        // Reported: the next message freezes them, each description saying where it's from.
+        set_mcp_report(&h, laptop, &fake_mcp_report()).await;
+        let got = results(&h.say("echo hi").await);
+        assert!(got.is_empty(), "{got:?}");
+        let tools = h.fake.seen()[1].body["tools"].clone();
+        let echo = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["function"]["name"] == "mcp__fake__echo")
+            .expect("echo is offered");
+        assert_eq!(
+            echo["function"]["description"],
+            "From the MCP server fake on Laptop: Echoes."
+        );
+        // Unset, it asks before anything is sent; allowed once, it runs on the machine.
+        assert_eq!(awaiting(&h).await.as_deref(), Some("m1"));
+        assert!(calls.got().is_empty());
+        decide_call(&h, "m1", true).await;
+        assert_eq!(calls.got(), [("m1".to_owned(), true, true)]);
+        let got = results(&h.transcript().await);
+        assert_eq!(got[0], ("m1".to_owned(), "hi".to_owned(), false));
+
+        // Allowed in the chat's settings (kept though Allow is a built-in tool's default), it runs
+        // without asking.
+        patch_tools(
+            &h,
+            SESSION,
+            json!({ "tool_policies": { "mcp__fake__echo": "allow" } }),
+        )
+        .await;
+        let user = h.user;
+        let session =
+            h.db.call(move |conn| sessions::get(conn, user, SESSION))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            session.tool_policies.get("mcp__fake__echo"),
+            Some(&Policy::Allow)
+        );
+        let got = results(&h.say("again").await);
+        assert_eq!(got[1], ("m2".to_owned(), "again".to_owned(), false));
+        assert_eq!(calls.got()[1], ("m2".to_owned(), false, false));
+
+        // Denied, it doesn't run.
+        patch_tools(
+            &h,
+            SESSION,
+            json!({ "tool_policies": { "mcp__fake__echo": "deny" } }),
+        )
+        .await;
+        let got = results(&h.say("no").await);
+        assert!(got[2].2 && got[2].1.contains("is denied"), "{:?}", got[2]);
+        assert_eq!(calls.got().len(), 2);
+
+        // Its server gone, its tools are off, the model is told, and a call is refused.
+        set_mcp_report(&h, laptop, "[]").await;
+        let got = results(&h.say("gone?").await);
+        let told = serde_json::to_string(&h.request_messages(7)).unwrap();
+        assert!(
+            told.contains(
+                "Tools off now, so calls to them are refused: mcp__fake__echo, mcp__fake__slow"
+            ),
+            "{told}"
+        );
+        assert!(
+            got[3].2 && got[3].1.contains("no MCP server"),
+            "{:?}",
+            got[3]
+        );
+        assert_eq!(calls.got().len(), 2);
+
+        // A server's toolset can be hidden whether or not it reports tools now; a name no server
+        // can have can't.
+        let hide = async |toolset: &str| {
+            let body = json!({ "hidden_toolsets": [toolset] });
+            call(&app(&h), Method::PATCH, "/sessions/1", Some(body))
+                .await
+                .0
+        };
+        assert_eq!(hide("mcp__fake").await, StatusCode::OK);
+        assert_eq!(hide("mcp__Not_A_Name").await, StatusCode::BAD_REQUEST);
+    }
+
+    /// An MCP call counts as writing while it runs, so a crash leaves its outcome unknown; Stop
+    /// cancels it on the machine.
+    #[tokio::test]
+    async fn stop_cancels_a_running_mcp_call_on_its_machine() {
+        let h = harness(vec![
+            calls_reply(&[("m1", "mcp__fake__slow", "{}")]),
+            text_reply("stopped"),
+        ])
+        .await;
+        let calls = McpCalls::default();
+        on_mcp_machine(&h, &calls, Some(fake_mcp_report())).await;
+        patch_tools(
+            &h,
+            SESSION,
+            json!({ "tool_policies": { "mcp__fake__slow": "allow" } }),
+        )
+        .await;
+        h.chat
+            .send(h.user, SESSION, "wait".into(), None)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while running(&h).await.as_deref() != Some("m1")
+                || calls.slow.lock().unwrap().is_empty()
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("m1 starts running");
+        h.chat.stop(h.user, SESSION).await.unwrap();
+        h.ended(SESSION).await;
+        let got = results(&h.transcript().await);
+        assert!(
+            got[0].2 && got[0].1.starts_with("stopped by the user"),
+            "{:?}",
+            got[0]
+        );
+        assert!(
+            calls.slow.lock().unwrap().is_empty(),
+            "the machine was told to cancel it"
+        );
+        assert_eq!(running(&h).await, None);
     }
 
     #[tokio::test]

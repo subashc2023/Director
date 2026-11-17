@@ -8,6 +8,7 @@
 //! types are files in the binary, read by the same rules.
 
 use director_machine::context::{LoadedFile, MAX_DESCRIPTION_CHARS, frontmatter};
+use director_machine::protocol::McpServer;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -290,25 +291,35 @@ pub fn model_choice(model: &TypeModel, tiers: &ModelTiers) -> Option<ModelChoice
 }
 
 /// The tool settings of an agent hired with `hirer`'s onto a type that allows `allowed`
-/// (`None`: any): never wider than the hirer's. A toolset with none of `allowed` is hidden, and a
-/// tool of a toolset left shown that isn't in `allowed` is denied.
-pub fn narrowed(hirer: &ToolSettings, allowed: Option<&[String]>) -> ToolSettings {
+/// (`None`: any), on a machine whose MCP servers are `mcp`: never wider than the hirer's. A
+/// toolset with none of `allowed` is hidden, and a tool of a toolset left shown that isn't in
+/// `allowed` is denied; an MCP server is a toolset. A server the machine runs only later isn't
+/// narrowed: its tools keep the hirer's settings, which ask by default.
+pub fn narrowed(
+    hirer: &ToolSettings,
+    allowed: Option<&[String]>,
+    mcp: &[McpServer],
+) -> ToolSettings {
     let mut settings = hirer.clone();
     let Some(allowed) = allowed else {
         return settings;
     };
-    for set in tools::toolsets() {
-        let (kept, left): (Vec<_>, Vec<_>) = set
-            .tools
-            .iter()
-            .partition(|tool| allowed.contains(&tool.name));
+    let built_in = tools::toolsets().into_iter().map(|set| {
+        let names: Vec<String> = set.tools.into_iter().map(|tool| tool.name).collect();
+        (set.id, names)
+    });
+    let servers = mcp.iter().map(|server| {
+        let names: Vec<String> = server.tools.iter().map(|tool| tool.name.clone()).collect();
+        (format!("{}{}", tools::MCP_PREFIX, server.name), names)
+    });
+    for (toolset, names) in built_in.chain(servers) {
+        let (kept, left): (Vec<String>, Vec<String>) =
+            names.into_iter().partition(|name| allowed.contains(name));
         if kept.is_empty() {
-            settings.hidden_toolsets.push(set.id.clone());
+            settings.hidden_toolsets.push(toolset);
         } else {
-            for tool in left {
-                settings
-                    .tool_policies
-                    .insert(tool.name.clone(), Policy::Deny);
+            for name in left {
+                settings.tool_policies.insert(name, Policy::Deny);
             }
         }
     }
@@ -556,13 +567,36 @@ mod tests {
             hidden_toolsets: vec!["usage".into()],
             tool_policies: BTreeMap::from([("files_write".to_owned(), Policy::Ask)]),
         };
-        assert_eq!(narrowed(&hirer, None), hirer);
-        let allowed = ["files_read", "files_write", "usage_openrouter_credits"].map(String::from);
-        let child = narrowed(&hirer, Some(&allowed));
-        // Usage stays hidden though the type names its tool; the toolsets it names nothing of go.
+        let server = |name: &str, tools: &[&str]| McpServer {
+            name: name.to_owned(),
+            tools: tools
+                .iter()
+                .map(|tool| director_machine::protocol::McpTool {
+                    name: format!("mcp__{name}__{tool}"),
+                    description: String::new(),
+                    input_schema: serde_json::json!({ "type": "object" }),
+                })
+                .collect(),
+            problems: Vec::new(),
+        };
+        let mcp = [
+            server("github", &["search", "push"]),
+            server("slack", &["post"]),
+        ];
+        assert_eq!(narrowed(&hirer, None, &mcp), hirer);
+        let allowed = [
+            "files_read",
+            "files_write",
+            "usage_openrouter_credits",
+            "mcp__github__search",
+        ]
+        .map(String::from);
+        let child = narrowed(&hirer, Some(&allowed), &mcp);
+        // Usage stays hidden though the type names its tool; the toolsets it names nothing of go,
+        // an MCP server's among them.
         assert_eq!(
             child.hidden_toolsets,
-            ["agents", "history", "shell", "usage", "wiki"]
+            ["agents", "history", "mcp__slack", "shell", "usage", "wiki"]
         );
         assert_eq!(
             child.tool_policies,
@@ -572,8 +606,11 @@ mod tests {
                 ("files_search".to_owned(), Policy::Deny),
                 // The hirer's ask stays: a type only takes away.
                 ("files_write".to_owned(), Policy::Ask),
+                ("mcp__github__push".to_owned(), Policy::Deny),
             ])
         );
+        // The tool it names keeps the hirer's setting: unset, an MCP tool asks.
+        assert_eq!(child.policy("mcp__github__search"), Policy::Ask);
     }
 
     #[test]
