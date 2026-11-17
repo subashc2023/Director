@@ -12,4 +12,8 @@ needs_folder: boolean,
 /**
  * Offered only to the Director or a manager, the agents that hire.
  */
-hirers_only: boolean, };
+hirers_only: boolean, 
+/**
+ * Offered only to a chat with the Director, not to its hires.
+ */
+directors_only: boolean, };

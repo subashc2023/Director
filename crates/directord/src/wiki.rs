@@ -18,6 +18,7 @@ use ts_rs::TS;
 use crate::auth::UserId;
 use crate::db::Db;
 use crate::http::ApiError;
+use crate::notes;
 use crate::teams;
 
 /// Longest page, in characters.
@@ -623,12 +624,16 @@ pub enum WikiCall {
 
 impl WikiCall {
     /// Whether it changes a page that shapes every agent in the team: the index every chat is
-    /// told, or the team's agent types and skills (`TYPES`, `SKILLS`). A model's change to one
-    /// asks the user first (`chat::run_tool`); people edit them freely.
+    /// told, or the team's agent types and skills (`TYPES`, `SKILLS`); or one of the user's own
+    /// notes, which shape every chat with their Director (`notes::is_the_users`). A model's change
+    /// to one asks the user first (`chat::run_tool`); people edit them freely.
     pub fn guarded(&self) -> bool {
         match self {
             WikiCall::Write { path, .. } | WikiCall::Edit { path, .. } => {
-                path == INDEX || path.starts_with(TYPES) || path.starts_with(SKILLS)
+                path == INDEX
+                    || path.starts_with(TYPES)
+                    || path.starts_with(SKILLS)
+                    || notes::is_the_users(path)
             }
             _ => false,
         }
@@ -931,6 +936,40 @@ mod tests {
                 StatusCode::NOT_FOUND
             );
         }
+    }
+
+    /// A model's change to a page that shapes every agent, or to the user's own notes, waits for
+    /// the user; reading never does.
+    #[test]
+    fn a_models_change_to_a_page_every_agent_is_told_is_guarded() {
+        let write = |path: &str| WikiCall::Write {
+            path: path.to_owned(),
+            content: String::new(),
+        };
+        let edit = |path: &str| WikiCall::Edit {
+            path: path.to_owned(),
+            old_text: "a".into(),
+            new_text: "b".into(),
+            replace_all: false,
+        };
+        for path in [
+            "index",
+            "agents/reviewer",
+            "skills/release",
+            "notes/agents",
+            "notes/soul",
+        ] {
+            assert!(write(path).guarded() && edit(path).guarded(), "{path}");
+        }
+        for path in ["how/build", "notes/memory", "notes/build", "index/more"] {
+            assert!(!write(path).guarded() && !edit(path).guarded(), "{path}");
+        }
+        let read = WikiCall::Read {
+            path: "index".into(),
+            offset: 1,
+            limit: 10,
+        };
+        assert!(!read.guarded());
     }
 
     #[tokio::test]
@@ -1370,6 +1409,13 @@ mod tests {
             ("director/agent-types", library.clone()),
             ("director/skills", description),
             ("director/skills", library),
+            (
+                "director/tools",
+                format!(
+                    "each at most {} characters",
+                    thousands(notes::MAX_NOTE_CHARS)
+                ),
+            ),
             (
                 "director/wiki",
                 format!("at most {MAX_PATH_CHARS} characters, such as"),

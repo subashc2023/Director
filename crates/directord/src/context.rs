@@ -2,11 +2,11 @@
 //! kept as transcript entries (`chat_store::ChatEntry::System` and `Context`) so the prompt never
 //! changes under the cache and the user sees what the model saw (`plans/harness-core.md`).
 //!
-//! A system prompt is `BASE_PROMPT` and the chat's own context: its environment, its folders'
-//! instruction files and its skills (`system_text`). A change appends what changed
-//! (`change_text`), which the model gets with the user message it follows; the prompt itself
-//! stays as it was until a compaction writes a fresh one. The tools are frozen with it
-//! (`ChatContext::tool_specs`): only a tool turned on that they lack writes a fresh one sooner.
+//! A system prompt is `BASE_PROMPT` and the chat's own context: the Director's notes, its
+//! environment, its folders' instruction files and its skills (`system_text`). A change appends
+//! what changed (`change_text`), which the model gets with the user message it follows; the
+//! prompt itself stays as it was until a compaction writes a fresh one. The tools are frozen with
+//! it (`ChatContext::tool_specs`): only a tool turned on that they lack writes a fresh one sooner.
 
 use director_machine::context::{SkillRef, frontmatter_name_and_description};
 use serde::{Deserialize, Serialize};
@@ -15,7 +15,9 @@ use ts_rs::TS;
 
 use crate::agent_types::{self, HiredAs, TypeRef};
 use crate::chat_completions::ToolSpec;
+use crate::notes::{MAX_NOTE_CHARS, Note};
 use crate::sessions::Role;
+use crate::wiki::Page;
 
 /// The start of every system prompt. It names no tool: the tools offered are in the request's
 /// own `tools`, and a chat may have none of the file tools.
@@ -86,6 +88,9 @@ pub struct ChatContext {
     /// The team wiki's index as sent (`snapshot.wiki_index`), cut at `MAX_INDEX_CHARS`.
     #[serde(default)]
     pub index: Option<String>,
+    /// The text of each note told (`snapshot.notes`, in the same order), as sent.
+    #[serde(default)]
+    pub note_texts: Vec<String>,
 }
 
 /// Longest the team wiki's index is told, in characters; the rest is cut, with a marker.
@@ -112,6 +117,34 @@ impl ChatContext {
             cut,
         });
         self.index = Some(sent);
+    }
+
+    /// Tells the chat `notes` (`notes::told` says which), each as its page is now; an empty one
+    /// isn't told. One longer than `notes::MAX_NOTE_CHARS` is cut there, with a marker.
+    pub fn set_notes(&mut self, notes: Vec<(Note, Page)>) {
+        for (note, page) in notes {
+            if page.text.trim().is_empty() {
+                continue;
+            }
+            let (sent, cut) = match page.text.char_indices().nth(MAX_NOTE_CHARS) {
+                Some((end, _)) => (
+                    format!(
+                        "{}\n[cut: the note is longer than {MAX_NOTE_CHARS} characters]",
+                        &page.text[..end]
+                    ),
+                    true,
+                ),
+                None => (page.text.clone(), false),
+            };
+            self.snapshot.notes.push(NoteRef {
+                name: note,
+                revision: page.revision,
+                chars: u32::try_from(page.text.chars().count()).unwrap_or(u32::MAX),
+                sha256: format!("{:x}", Sha256::digest(page.text.as_bytes())),
+                cut,
+            });
+            self.note_texts.push(sent);
+        }
     }
 
     /// Adds an instruction file whose text, as sent, is `text`.
@@ -173,7 +206,30 @@ pub fn system_text(context: &ChatContext) -> String {
     if let Some(role) = role {
         text.push_str(&format!("\n\n{role}"));
     }
+    // The notes after the role, but the user's standing instructions (the agents note) beside
+    // the folders' instruction files, which win where they differ. A chat that keeps the notes is
+    // told how, even before there are any.
+    let keeps = context
+        .tool_specs
+        .iter()
+        .any(|tool| tool.name == "notes_write");
+    let (standing, kept): (Vec<_>, Vec<_>) = snapshot
+        .notes
+        .iter()
+        .zip(&context.note_texts)
+        .partition(|(note, _)| note.name == Note::Agents);
+    if keeps || !kept.is_empty() {
+        text.push_str("\n\n");
+        text.push_str(&notes_block(keeps, &kept));
+    }
     text.push_str(&format!("\n\nEnvironment:\n{}", lines.join("\n")));
+    if let Some((note, body)) = standing.first() {
+        text.push_str(
+            "\n\nThe user's standing instructions, from the agents note. Where the project \
+             instructions below say otherwise, those win:\n",
+        );
+        text.push_str(&note_block(note, body));
+    }
     if !context.texts.is_empty() {
         text.push_str("\n\nProject instructions, from the chat's folders. Follow them:");
         for (file, body) in snapshot.instructions.iter().zip(&context.texts) {
@@ -233,6 +289,20 @@ pub fn change_text(before: &ContextSnapshot, now: &ChatContext) -> Option<String
     for old in &before.instructions {
         if !after.instructions.iter().any(|file| file.path == old.path) {
             parts.push(format!("- Instructions removed: {}", old.path));
+        }
+    }
+    for (note, body) in after.notes.iter().zip(&now.note_texts) {
+        let unchanged = before
+            .notes
+            .iter()
+            .any(|old| old.name == note.name && old.sha256 == note.sha256);
+        if !unchanged {
+            parts.push(note_block(note, body));
+        }
+    }
+    for old in &before.notes {
+        if !after.notes.iter().any(|note| note.name == old.name) {
+            parts.push(format!("- The {} note: empty now", old.name.name()));
         }
     }
     let sha = |index: &Option<WikiIndex>| index.as_ref().map(|index| index.sha256.clone());
@@ -296,6 +366,36 @@ fn date_line(snapshot: &ContextSnapshot) -> String {
 
 fn instructions_block(path: &str, body: &str) -> String {
     format!("<instructions path=\"{path}\">\n{body}\n</instructions>")
+}
+
+fn note_block(note: &NoteRef, body: &str) -> String {
+    format!(
+        "<note name=\"{}\" revision=\"{}\">\n{body}\n</note>",
+        note.name.name(),
+        note.revision
+    )
+}
+
+/// The notes other than the agents note: for a chat that keeps them (`keeps`), with how to keep
+/// them, even when there are none yet.
+fn notes_block(keeps: bool, notes: &[(&NoteRef, &String)]) -> String {
+    let mut text = match keeps {
+        true => "Your notes, which every chat with you is told at its start. Keep them short and \
+                 current with notes_edit and notes_write: user for what you learn of the user; \
+                 environment for their machines, folders, accounts and conventions; memory for \
+                 decisions and lessons worth keeping. File what the team needs in its wiki \
+                 instead. agents and soul are the user's: change them only when asked."
+            .to_owned(),
+        false => "Notes every chat with the Director is told:".to_owned(),
+    };
+    if keeps && notes.is_empty() {
+        text.push_str(" They're empty so far.");
+    }
+    for (note, body) in notes {
+        text.push('\n');
+        text.push_str(&note_block(note, body));
+    }
+    text
 }
 
 fn skills_block(skills: &[Skill]) -> String {
@@ -368,6 +468,10 @@ pub struct ContextSnapshot {
     /// `null` when the team has none.
     #[serde(default)]
     pub wiki_index: Option<WikiIndex>,
+    /// The Director's notes the model was told (`notes::told`), those that aren't empty. (Left
+    /// out of entries from before notes.)
+    #[serde(default)]
+    pub notes: Vec<NoteRef>,
     /// Where the chat's tools run: a machine's name, or the server (`THIS_COMPUTER`).
     pub computer: String,
     /// That computer's OS, as Rust names it (`windows`, `linux`, `macos`).
@@ -398,6 +502,21 @@ pub struct WikiIndex {
     pub chars: u32,
     pub sha256: String,
     /// Longer than `MAX_INDEX_CHARS`: the rest wasn't told.
+    pub cut: bool,
+}
+
+/// One of the Director's notes as a chat was told it, without its text (the entry has it).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct NoteRef {
+    pub name: Note,
+    /// Its page's revision (`notes::PREFIX`).
+    pub revision: i64,
+    /// Its length, in characters.
+    pub chars: u32,
+    /// The hex SHA-256 of its text, which tells a changed note.
+    pub sha256: String,
+    /// Longer than `notes::MAX_NOTE_CHARS`: the rest wasn't told.
     pub cut: bool,
 }
 
@@ -561,6 +680,129 @@ mod tests {
              - Tools: none in this chat; you can only talk\n\
              - Date: 2026-11-14"
         ));
+    }
+
+    fn page(text: &str, revision: i64) -> Page {
+        Page {
+            path: String::new(),
+            text: text.to_owned(),
+            revision,
+            updated_at: String::new(),
+        }
+    }
+
+    fn keeping_notes(mut chat: ChatContext) -> ChatContext {
+        chat.tool_specs.push(ToolSpec {
+            name: "notes_write".into(),
+            description: String::new(),
+            parameters: serde_json::json!({}),
+        });
+        chat
+    }
+
+    /// A chat that keeps the notes is told them after its role, with how to keep them; the agents
+    /// note comes beside the folders' files, which win. An empty note isn't told; a long one is
+    /// cut.
+    #[test]
+    fn notes_follow_the_role_and_the_agents_note_comes_before_the_folders_files() {
+        let mut chat = keeping_notes(context(&["C:\\w"], true));
+        chat.snapshot.role = Some(Role::Foreman);
+        chat.add_instructions("C:\\w\\AGENTS.md".into(), "Use tabs.".into(), false);
+        let long = "y".repeat(MAX_NOTE_CHARS + 1);
+        chat.set_notes(vec![
+            (Note::Agents, page("Answer briefly.", 3)),
+            (Note::Soul, page("  ", 1)),
+            (Note::User, page(&long, 4)),
+            (Note::Memory, page("Ships Fridays.", 2)),
+        ]);
+        let prompt = system_text(&chat);
+        let order = [
+            FOREMAN_PROMPT.to_owned(),
+            "Your notes, which every chat with you is told at its start.".to_owned(),
+            format!(
+                "<note name=\"user\" revision=\"4\">\n{}\n[cut: the note is longer than \
+                 {MAX_NOTE_CHARS} characters]\n</note>",
+                "y".repeat(MAX_NOTE_CHARS)
+            ),
+            "<note name=\"memory\" revision=\"2\">\nShips Fridays.\n</note>".to_owned(),
+            "Environment:".to_owned(),
+            "The user's standing instructions, from the agents note. Where the project \
+             instructions below say otherwise, those win:\n\
+             <note name=\"agents\" revision=\"3\">\nAnswer briefly.\n</note>"
+                .to_owned(),
+            "Project instructions".to_owned(),
+        ];
+        let at: Vec<usize> = order
+            .iter()
+            .map(|part| prompt.find(part.as_str()).expect(part))
+            .collect();
+        assert!(at.is_sorted(), "{at:?}\n{prompt}");
+        assert!(!prompt.contains("name=\"soul\"") && !prompt.contains("empty so far"));
+        assert_eq!(
+            chat.snapshot
+                .notes
+                .iter()
+                .map(|note| (note.name, note.cut))
+                .collect::<Vec<_>>(),
+            [
+                (Note::Agents, false),
+                (Note::User, true),
+                (Note::Memory, false)
+            ]
+        );
+
+        // A hire is told what it has, without how to keep them.
+        let mut hire = context(&[], true);
+        hire.snapshot.role = Some(Role::Worker);
+        hire.set_notes(vec![(Note::Environment, page("TOWER runs Windows.", 1))]);
+        let prompt = system_text(&hire);
+        assert!(
+            prompt.contains(
+                "Notes every chat with the Director is told:\n\
+                 <note name=\"environment\" revision=\"1\">\nTOWER runs Windows.\n</note>"
+            ),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("Your notes"));
+        // One that keeps none yet is told so; one that neither keeps nor has any, nothing.
+        let mut new = keeping_notes(context(&[], true));
+        new.snapshot.role = Some(Role::Foreman);
+        assert!(system_text(&new).contains("They're empty so far.\n\nEnvironment:"));
+        let mut quiet = context(&[], true);
+        quiet.snapshot.role = Some(Role::Foreman);
+        assert!(!system_text(&quiet).contains("note"));
+    }
+
+    #[test]
+    fn a_changed_note_is_told_whole_and_an_emptied_one_named() {
+        let told = |notes: Vec<(Note, Page)>| {
+            let mut chat = context(&[], true);
+            chat.set_notes(notes);
+            chat
+        };
+        let before = told(vec![
+            (Note::Agents, page("A", 1)),
+            (Note::Memory, page("M", 1)),
+        ]);
+        let after = told(vec![
+            (Note::Agents, page("A", 1)),
+            (Note::User, page("U", 1)),
+            (Note::Memory, page("M2", 2)),
+        ]);
+        assert_eq!(
+            change_text(&before.snapshot, &after).as_deref(),
+            Some(
+                "The chat's context changed:\n\
+                 <note name=\"user\" revision=\"1\">\nU\n</note>\n\
+                 <note name=\"memory\" revision=\"2\">\nM2\n</note>"
+            )
+        );
+        let emptied = told(vec![(Note::Agents, page("A", 1))]);
+        assert_eq!(
+            change_text(&before.snapshot, &emptied).as_deref(),
+            Some("The chat's context changed:\n- The memory note: empty now")
+        );
+        assert_eq!(change_text(&before.snapshot, &before), None);
     }
 
     #[test]

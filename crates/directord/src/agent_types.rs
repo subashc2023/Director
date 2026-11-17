@@ -596,7 +596,15 @@ mod tests {
         // an MCP server's among them.
         assert_eq!(
             child.hidden_toolsets,
-            ["agents", "history", "mcp__slack", "shell", "usage", "wiki"]
+            [
+                "agents",
+                "history",
+                "mcp__slack",
+                "notes",
+                "shell",
+                "usage",
+                "wiki"
+            ]
         );
         assert_eq!(
             child.tool_policies,

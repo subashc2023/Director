@@ -857,6 +857,10 @@ const MIGRATIONS: &[&str] = &[
     ) STRICT;
     CREATE INDEX deleted_spend_by_team ON deleted_spend (team_id);
     CREATE INDEX deleted_spend_by_user ON deleted_spend (user_id, day);",
+    // 44: the Director's notes (`notes`) reach past a chat as past chats and the wiki do, so a No
+    // memory chat, which migration 42 left hiding exactly those two, hides the notes too.
+    "UPDATE chat_sessions SET hidden_toolsets = '[\"history\",\"notes\",\"wiki\"]'
+        WHERE parent_id IS NULL AND hidden_toolsets = '[\"history\",\"wiki\"]';",
 ];
 
 /// The schema version this build writes: the number of migrations.
@@ -2763,13 +2767,12 @@ mod tests {
                          '{"files_write":"deny"}');"#,
         )
         .unwrap();
-        drop(conn);
-
-        let db = Db::open(&path).unwrap();
+        // Migration 42 alone: migration 44 hides the notes in a No memory chat too.
+        conn.execute_batch(MIGRATIONS[41]).unwrap();
 
         assert_eq!(
-            query::<String>(
-                &db,
+            rows::<String>(
+                &conn,
                 "SELECT hidden_toolsets || '|' || tool_policies FROM chat_sessions ORDER BY id"
             ),
             [
@@ -2822,6 +2825,39 @@ mod tests {
         ] {
             assert!(run(&bad).is_err(), "accepted: {bad}");
         }
+    }
+
+    #[test]
+    fn migration_44_hides_the_notes_in_a_no_memory_chat_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("director.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        for sql in &MIGRATIONS[..43] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 43).unwrap();
+        conn.execute_batch(
+            r#"INSERT INTO chat_sessions (id, title, model, role, budget_nanos, hidden_toolsets)
+                 VALUES (1, 'No memory', 'a/b', 'foreman', 1, '["history","wiki"]'),
+                        (2, 'Memory', 'a/b', 'foreman', 1, '[]');
+             INSERT INTO chat_sessions (id, title, model, role, budget_nanos, parent_id,
+                                        hidden_toolsets)
+                 VALUES (3, 'Hire', 'a/b', 'worker', 1, 1, '["history","wiki"]');"#,
+        )
+        .unwrap();
+        drop(conn);
+
+        let db = Db::open(&path).unwrap();
+
+        assert_eq!(
+            query::<String>(&db, "SELECT hidden_toolsets FROM chat_sessions ORDER BY id"),
+            [
+                r#"["history","notes","wiki"]"#,
+                "[]",
+                r#"["history","wiki"]"#
+            ]
+        );
     }
 
     #[test]

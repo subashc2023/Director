@@ -389,6 +389,17 @@ docs.
   - Delete claims each chat in the tree as its turn ends, so nothing starts in it before it's
     gone. A following events stream ends at its next read (as for any chat it can't read) rather
     than with a deleted event; the deleting tab moves to a new chat itself.
+- **Step 4** built. Decisions made while building:
+  - The notes are pages under `notes/`, not `director/`: `director/` is the read-only manual
+    built into the binary, and the wiki refuses writes there.
+  - How to keep the notes is told in the notes block of a chat that has the `notes` tools, not in
+    `FOREMAN_PROMPT`, so a No memory chat isn't told to use tools it lacks. The block shows even
+    when the notes are empty, saying so.
+  - Settings → Director lists the five notes with each one's size against the 6,000 cap, each
+    opening in the wiki's editor (with its history), instead of a second editor of five text
+    boxes. A person may write a longer note there; chats are told it cut at 6,000.
+  - A wiki tool's change to `notes/agents` or `notes/soul` asks first in any team, as a `notes`
+    tool's does.
 
 ## Risks, rollback, what you'll see
 

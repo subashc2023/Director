@@ -2,6 +2,7 @@
 import type { AgentRole } from "./AgentRole";
 import type { HiredAs } from "./HiredAs";
 import type { InstructionFile } from "./InstructionFile";
+import type { NoteRef } from "./NoteRef";
 import type { Skill } from "./Skill";
 import type { TypeRef } from "./TypeRef";
 import type { WikiIndex } from "./WikiIndex";
@@ -38,6 +39,11 @@ agent_types: Array<TypeRef>,
  * `null` when the team has none.
  */
 wiki_index: WikiIndex | null, 
+/**
+ * The Director's notes the model was told (`notes::told`), those that aren't empty. (Left
+ * out of entries from before notes.)
+ */
+notes: Array<NoteRef>, 
 /**
  * Where the chat's tools run: a machine's name, or the server (`THIS_COMPUTER`).
  */

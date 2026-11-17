@@ -103,8 +103,11 @@ function pausedNote(paused: Paused, session: Session | null): string {
   return `Paused at its ${formatUsd(session.budget)} allowance for your message. A message resumes it.`;
 }
 
-/** The toolsets that reach past the chat: other chats and the team's wiki (tools.rs `TOOLSETS`). */
-const MEMORY = ["history", "wiki"];
+/**
+ * The toolsets that reach past the chat, which a No memory chat never has: other chats, the
+ * team's wiki and the Director's notes (tools.rs `MEMORY_TOOLSETS`).
+ */
+const MEMORY = ["history", "notes", "wiki"];
 
 /** A turn is a user message and everything the Director did in answer to it. */
 function groupTurns(entries: ChatEntry[]): Turn[] {
@@ -1357,7 +1360,7 @@ function ContextRow({
   );
 }
 
-/** A system prompt's context in a few words: where, how many folders, files and skills. */
+/** A system prompt's context in a few words: where, how many folders, files, skills and notes. */
 function snapshotDetail(snapshot: ContextSnapshot): string {
   const count = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
   const parts = [snapshot.computer];
@@ -1366,6 +1369,7 @@ function snapshotDetail(snapshot: ContextSnapshot): string {
     parts.push(snapshot.instructions.map((file) => file.path.split(/[\\/]/).pop()).join(", "));
   }
   if (snapshot.skills.length > 0) parts.push(count(snapshot.skills.length, "skill"));
+  if (snapshot.notes.length > 0) parts.push(count(snapshot.notes.length, "note"));
   return parts.join(" · ");
 }
 

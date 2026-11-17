@@ -1,16 +1,34 @@
 import { useId, useState } from "react";
-import { useShell } from "./shell-state";
+import { Link } from "react-router";
+import type { Note } from "./bindings/Note";
+import type { WikiPages } from "./bindings/WikiPages";
+import { useLoad, useShell } from "./shell-state";
+import { wikiHref } from "./wiki-list";
+
+/** Longest note the Director writes (notes.rs `MAX_NOTE_CHARS`); a longer one is cut in prompts. */
+const MAX_NOTE_CHARS = 6000;
+
+/** The notes, in the order chats are told them, each with what it holds. */
+const NOTES: { name: Note; holds: string }[] = [
+  { name: "agents", holds: "Your standing instructions" },
+  { name: "soul", holds: "Who it is" },
+  { name: "user", holds: "What it knows of you" },
+  { name: "environment", holds: "Your setup" },
+  { name: "memory", holds: "What it keeps" },
+];
 
 /**
- * Settings → Director: what every chat with it shares (`/api/director`). Here, the allowance a
- * new chat starts with: what it and its agents may spend per message from you. Its tools are set
- * in any chat's Config → Tools.
+ * Settings → Director: what every chat with it shares (`/api/director`): the allowance a new chat
+ * starts with, and its notes, pages of your personal team's wiki under `notes/`, which open in the
+ * wiki's editor. Its tools are set in any chat's Config → Tools.
  */
 export function DirectorSettings() {
-  const { director } = useShell();
+  const { director, teams, setSettings } = useShell();
   /** The dollars being typed; null while the field shows the saved allowance. */
   const [typed, setTyped] = useState<string | null>(null);
   const id = useId();
+  const personal = teams.status === "ready" ? (teams.data.find((team) => team.personal)?.id ?? null) : null;
+  const [pages] = useLoad<WikiPages>(personal === null ? null : `/teams/${personal}/wiki?prefix=notes/`);
 
   const { settings } = director;
   if (settings.status !== "ready") {
@@ -58,6 +76,36 @@ export function DirectorSettings() {
           </button>
         )}
       </form>
+      <h3>Notes</h3>
+      <p className="muted small">Every chat with it is told them. Agents and soul are yours.</p>
+      {pages.status === "error" && (
+        <p role="alert" className="error">
+          Couldn't load your notes: {pages.message}
+        </p>
+      )}
+      {personal !== null && (
+        <ul className="note-list">
+          {NOTES.map((note) => {
+            const path = `notes/${note.name}`;
+            const page = pages.status === "ready" ? pages.data.pages.find((p) => p.path === path) : undefined;
+            const size =
+              page === undefined || page.chars === 0
+                ? "empty"
+                : `${page.chars.toLocaleString()} / ${MAX_NOTE_CHARS.toLocaleString()}`;
+            return (
+              <li key={note.name}>
+                <Link to={wikiHref(personal, path)} onClick={() => setSettings(null)}>
+                  {note.name}
+                </Link>
+                <span className="muted small">
+                  {" "}
+                  {note.holds} · {size}
+                </span>
+              </li>
+            );
+          })}
+        </ul>
+      )}
       <h3>Tools</h3>
       <p className="muted small">Set in any chat's Config → Tools, for every chat.</p>
     </section>

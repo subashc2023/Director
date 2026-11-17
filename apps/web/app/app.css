@@ -2001,7 +2001,8 @@ tfoot :is(th, td) {
   max-width: 8rem;
 }
 
-.agent-list {
+.agent-list,
+.note-list {
   margin: 0;
   padding-left: 18px;
 }

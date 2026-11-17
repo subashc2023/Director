@@ -66,6 +66,7 @@ use crate::http::{ApiError, ApiErrorBody};
 use crate::inference::{Ended, Inference, Route};
 use crate::machines::{self, Machines, ModelAccess, OnMachine};
 use crate::money::UsdNanos;
+use crate::notes;
 use crate::openrouter::OpenRouter;
 use crate::pins;
 use crate::providers::{self, Base, NotReady, ProviderDef};
@@ -318,6 +319,7 @@ fn chat_context(
         texts: Vec::new(),
         tool_specs: offered,
         index: None,
+        note_texts: Vec::new(),
     }
 }
 
@@ -343,22 +345,24 @@ fn fallback_prompt(
 fn offered_tools(settings: &sessions::Settings) -> Vec<ToolSpec> {
     offered(
         &settings.tools.hidden_toolsets,
-        (!settings.folders.is_empty(), agents::hires(settings.role)),
+        (!settings.folders.is_empty(), settings.role),
         settings.machine.as_ref(),
         &settings.mcp,
     )
 }
 
 /// The tools offered to a session that hides the toolsets `hidden`, does or doesn't hold a
-/// folder and hire (`tools::offered_specs`), on `machine` (`None`: this computer), whose MCP
-/// servers are `mcp`: the built-in tools, then the MCP servers' (`tools::mcp_specs`).
+/// folder, and has `role`, which says whether it hires and is a chat with the Director
+/// (`tools::offered_specs`), on `machine` (`None`: this computer), whose MCP servers are `mcp`:
+/// the built-in tools, then the MCP servers' (`tools::mcp_specs`).
 fn offered(
     hidden: &[String],
-    (has_folders, hires): (bool, bool),
+    (has_folders, role): (bool, Option<Role>),
     machine: Option<&OnMachine>,
     mcp: &[McpServer],
 ) -> Vec<ToolSpec> {
-    let mut offered = tools::offered_specs(hidden, has_folders, hires);
+    let directs = role == Some(Role::Foreman);
+    let mut offered = tools::offered_specs(hidden, has_folders, (agents::hires(role), directs));
     if let Some(machine) = machine {
         offered.extend(tools::mcp_specs(&machine.name, mcp, hidden));
     }
@@ -1022,14 +1026,15 @@ impl Chat {
     }
 
     /// The chat's context as of now (`chat_context`): for a chat offered the wiki, its `team`'s
-    /// wiki index; its folders' instruction files, as the computer holding them reads them
+    /// wiki index; the Director's notes it is told (`notes::told`), from its account's (`user`)
+    /// personal team; its folders' instruction files, as the computer holding them reads them
     /// (`load_folders`); its skills, the folders' then the team wiki's (a chat offered the wiki);
     /// and for an agent that hires, its agent types, the folders' then the team wiki's then the
     /// built-in ones. When the folders can't be read, the second value says why, and the branch
     /// keeps the files, skills and types it had (`chat_store::refresh_context`).
     async fn read_context(
         &self,
-        (who, team): (Who, Option<i64>),
+        (who, team, user): (Who, Option<i64>, Option<UserId>),
         machine: Option<&OnMachine>,
         folders: &[String],
         offered: Vec<ToolSpec>,
@@ -1037,32 +1042,43 @@ impl Chat {
     ) -> rusqlite::Result<(ChatContext, Option<String>)> {
         let hires = agents::hires(who.0);
         let wiki = offered.iter().any(|tool| tool.name == "wiki_read");
+        let told = notes::told(who.0, offered.iter().any(|tool| tool.name == "notes_read"));
         let mut context = chat_context(who, machine, folders, offered);
-        let (index, types, skills): (_, Library, Library) = match team {
-            Some(team) => {
-                self.db
-                    .call(move |conn| {
-                        let index = match wiki {
+        let (index, types, skills, kept) = self
+            .db
+            .call(move |conn| {
+                let (index, types, skills) = match team {
+                    Some(team) => (
+                        match wiki {
                             true => wiki::read(conn, team, wiki::INDEX)?,
                             false => None,
-                        };
-                        let types = match hires {
+                        },
+                        match hires {
                             true => wiki::library(conn, team, wiki::TYPES)?,
                             false => Library::default(),
-                        };
-                        let skills = match wiki {
+                        },
+                        match wiki {
                             true => wiki::library(conn, team, wiki::SKILLS)?,
                             false => Library::default(),
-                        };
-                        Ok((index, types, skills))
-                    })
-                    .await?
-            }
-            None => Default::default(),
-        };
+                        },
+                    ),
+                    None => Default::default(),
+                };
+                let personal = match user {
+                    Some(user) => teams::personal(conn, user)?,
+                    None => None,
+                };
+                let kept = match personal {
+                    Some(personal) => notes::load(conn, personal.id, told)?,
+                    None => Vec::new(),
+                };
+                Ok((index, types, skills, kept))
+            })
+            .await?;
         if let Some(index) = index {
             context.set_wiki_index(index.revision, &index.text);
         }
+        context.set_notes(kept);
         context
             .snapshot
             .problems
@@ -1165,7 +1181,7 @@ impl Chat {
             .await?;
         let who = (settings.role, settings.parent, settings.agent_type.clone());
         self.read_context(
-            (who, settings.team.map(|team| team.id)),
+            (who, settings.team.map(|team| team.id), settings.user),
             settings.machine.as_ref(),
             &settings.folders,
             offered_tools(&settings),
@@ -1320,14 +1336,14 @@ impl Chat {
             .await?;
         let offered = offered(
             &shown.hidden_toolsets,
-            (!folders.is_empty(), agents::hires(role)),
+            (!folders.is_empty(), role),
             machine.as_ref(),
             &mcp,
         );
         // Folders on this computer passed its check above, so the account may use it.
         let (context, unread) = self
             .read_context(
-                ((role, None, None), Some(team.id)),
+                ((role, None, None), Some(team.id), Some(user)),
                 machine.as_ref(),
                 &folders,
                 offered,
@@ -3730,6 +3746,11 @@ async fn run_tool(
         skip(db, session, call, &why).await?;
         return Ok(CallStep::Answered);
     }
+    if tools::directors_only(toolset) && settings.role != Some(Role::Foreman) {
+        let why = format!("{} is for a chat with the Director", call.name);
+        skip(db, session, call, &why).await?;
+        return Ok(CallStep::Answered);
+    }
     if policy == Policy::Deny && !approved {
         let why = format!("{} is denied in this session's tool settings", call.name);
         skip(db, session, call, &why).await?;
@@ -3743,9 +3764,13 @@ async fn run_tool(
         }
     };
     // A file tool or the shell asks once the machine has checked its path (`Op::Run`). A change
-    // to the wiki pages that shape every agent in the team asks whatever its policy, as a write
-    // to a protected file name does.
-    let guarded = matches!(&tool, Tool::Wiki(call) if call.guarded());
+    // to the wiki pages that shape every agent in the team, or to the user's own notes, asks
+    // whatever its policy, as a write to a protected file name does.
+    let guarded = match &tool {
+        Tool::Wiki(call) => call.guarded(),
+        Tool::Notes(call) => call.guarded(),
+        _ => false,
+    };
     if (policy == Policy::Ask || guarded)
         && !approved
         && !matches!(tool, Tool::File(_) | Tool::Shell(_))
@@ -3814,6 +3839,27 @@ async fn run_tool(
                 let started = Instant::now();
                 let tx = conn.transaction()?;
                 let outcome = wiki::run(&tx, team.id, session, &wiki)?;
+                let ran_for = Some(started.elapsed());
+                chat_store::insert_tool_result(&tx, session, &call, &outcome, ran_for)?;
+                tx.commit()
+            })
+            .await?;
+            return Ok(CallStep::Answered);
+        }
+        // The notes are in the account's personal team's wiki, whatever team the chat is in.
+        Tool::Notes(notes) => {
+            let Some(user) = settings.user else {
+                skip(db, session, call, "not run: this chat has no account").await?;
+                return Ok(CallStep::Answered);
+            };
+            let call = call.clone();
+            db.call(move |conn| {
+                let started = Instant::now();
+                let tx = conn.transaction()?;
+                let outcome = match teams::personal(&tx, user)? {
+                    Some(personal) => notes::run(&tx, personal.id, session, &notes)?,
+                    None => Outcome::error("not run: the account has no personal team"),
+                };
                 let ran_for = Some(started.elapsed());
                 chat_store::insert_tool_result(&tx, session, &call, &outcome, ran_for)?;
                 tx.commit()
@@ -7134,7 +7180,7 @@ mod tests {
 
         h.chat.wait_for_turn(2).await;
         // After the price list, the turn ran on the session's model with only the shown toolsets
-        // on: a chat with the Director hires.
+        // on: a chat with the Director keeps notes and hires.
         assert_eq!(h.fake.seen()[1].body["model"], "other/model");
         assert_eq!(
             h.request_tools(1).unwrap(),
@@ -7146,6 +7192,9 @@ mod tests {
                 "wiki_search",
                 "wiki_write",
                 "wiki_edit",
+                "notes_read",
+                "notes_write",
+                "notes_edit",
                 "agents_delegate",
                 "agents_overview"
             ]
@@ -7352,32 +7401,32 @@ mod tests {
         };
         assert_eq!(
             patch(json!({})).await,
-            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "agents_delegate": "allow", "agents_overview": "allow" }),
+            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "agents_delegate": "allow", "agents_overview": "allow" }),
             "every tool shows, allow by default"
         );
         assert_eq!(
             patch(json!({ "tool_policies": { "files_write": "ask" } })).await,
-            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "agents_delegate": "allow", "agents_overview": "allow" })
+            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "agents_delegate": "allow", "agents_overview": "allow" })
         );
         // The next PATCH names other tools: write_file keeps its policy.
         assert_eq!(
             patch(json!({ "tool_policies": { "usage_openrouter_credits": "deny", "history_search": "ask" } }))
                 .await,
-            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "agents_delegate": "allow", "agents_overview": "allow" })
+            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "agents_delegate": "allow", "agents_overview": "allow" })
         );
         // Naming a tool sets it, allow included, and the others stay.
         assert_eq!(
             patch(json!({ "tool_policies": { "files_write": "allow" } })).await,
-            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "agents_delegate": "allow", "agents_overview": "allow" })
+            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "agents_delegate": "allow", "agents_overview": "allow" })
         );
         // Other fields, and an empty map, leave them be.
         assert_eq!(
             patch(json!({ "model": "a/b", "hidden_toolsets": ["usage"] })).await,
-            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "agents_delegate": "allow", "agents_overview": "allow" })
+            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "agents_delegate": "allow", "agents_overview": "allow" })
         );
         assert_eq!(
             patch(json!({ "tool_policies": {} })).await,
-            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "agents_delegate": "allow", "agents_overview": "allow" })
+            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "agents_delegate": "allow", "agents_overview": "allow" })
         );
     }
 
@@ -8786,12 +8835,13 @@ mod tests {
                 ("usage", "Usage"),
                 ("history", "History"),
                 ("wiki", "Wiki"),
+                ("notes", "Notes"),
                 ("files", "Files"),
                 ("shell", "Shell"),
                 ("agents", "Agents")
             ]
         );
-        let needs: Vec<(bool, bool)> = body
+        let needs: Vec<(bool, bool, bool)> = body
             .as_array()
             .unwrap()
             .iter()
@@ -8799,18 +8849,20 @@ mod tests {
                 (
                     s["needs_folder"].as_bool().unwrap(),
                     s["hirers_only"].as_bool().unwrap(),
+                    s["directors_only"].as_bool().unwrap(),
                 )
             })
             .collect();
         assert_eq!(
             needs,
             [
-                (false, false),
-                (false, false),
-                (false, false),
-                (true, false),
-                (true, false),
-                (false, true)
+                (false, false, false),
+                (false, false, false),
+                (false, false, false),
+                (false, false, true),
+                (true, false, false),
+                (true, false, false),
+                (false, true, false)
             ]
         );
         let tools: Vec<&Value> = body
@@ -8834,6 +8886,9 @@ mod tests {
                 ("wiki_search", false),
                 ("wiki_write", true),
                 ("wiki_edit", true),
+                ("notes_read", false),
+                ("notes_write", true),
+                ("notes_edit", true),
                 ("files_list", false),
                 ("files_read", false),
                 ("files_search", false),
@@ -8844,7 +8899,7 @@ mod tests {
                 ("agents_overview", false)
             ]
         );
-        assert_eq!(body[3]["tools"].as_array().unwrap().len(), 5);
+        assert_eq!(body[4]["tools"].as_array().unwrap().len(), 5);
         assert!(
             tools
                 .iter()
@@ -13311,7 +13366,7 @@ mod tests {
         // Its tools: files_read, files_search and shell_run, of the hirer's.
         assert_eq!(
             session["hidden_toolsets"],
-            json!(["agents", "history", "usage", "wiki"])
+            json!(["agents", "history", "notes", "usage", "wiki"])
         );
         assert_eq!(
             (
@@ -14185,18 +14240,27 @@ mod tests {
                     .await
                     .unwrap()
                     .unwrap();
+            // Then its notes, empty so far, and how to keep them.
             assert!(
                 frozen.system.starts_with(&format!(
-                    "{}\n\n{}\n\nEnvironment:",
+                    "{}\n\n{}\n\nYour notes, which every chat with you is told at its start.",
                     context::BASE_PROMPT,
                     context::FOREMAN_PROMPT
                 )),
                 "{}",
                 frozen.system
             );
+            assert!(
+                frozen
+                    .system
+                    .contains("They're empty so far.\n\nEnvironment:"),
+                "{}",
+                frozen.system
+            );
             let names: Vec<&str> = frozen.tools.iter().map(|tool| tool.name.as_str()).collect();
             assert!(
-                names.ends_with(&["agents_delegate", "agents_overview"]),
+                names.ends_with(&["agents_delegate", "agents_overview"])
+                    && names.contains(&"notes_edit"),
                 "{names:?}"
             );
         }
@@ -14289,7 +14353,10 @@ mod tests {
             tools_of(hired).await.unwrap(),
         );
         assert_eq!(with.hidden_toolsets, ["usage"]);
-        assert_eq!(without.hidden_toolsets, ["history", "usage", "wiki"]);
+        assert_eq!(
+            without.hidden_toolsets,
+            ["history", "notes", "usage", "wiki"]
+        );
         assert_eq!(
             [with.policy("shell_run"), without.policy("shell_run")],
             [Policy::Ask, Policy::Ask]
@@ -14494,6 +14561,174 @@ mod tests {
         assert_eq!(left, 0);
     }
 
+    /// Writes `h.user`'s note `note` as they would in its editor.
+    async fn write_note(h: &Harness, note: notes::Note, text: &'static str) {
+        let user = h.user;
+        h.db.call(move |conn| {
+            let team = teams::personal(conn, user)?.expect("a personal team").id;
+            let by = wiki::Author::Person(user);
+            wiki::write(conn, team, &note.path(), Some(text), by, None).map(|_| ())
+        })
+        .await
+        .unwrap();
+    }
+
+    /// `h.user`'s note `note` as it is now, if it has any text.
+    async fn note_of(h: &Harness, note: notes::Note) -> Option<String> {
+        let user = h.user;
+        h.db.call(move |conn| {
+            let team = teams::personal(conn, user)?.expect("a personal team").id;
+            Ok(wiki::read(conn, team, &note.path())?.map(|page| page.text))
+        })
+        .await
+        .unwrap()
+    }
+
+    /// The system prompt `session`'s branch froze.
+    async fn frozen_prompt(h: &Harness, session: i64) -> String {
+        h.db.call(move |conn| chat_store::frozen(conn, session))
+            .await
+            .unwrap()
+            .expect("a system entry")
+            .system
+    }
+
+    /// A note is in a new chat's prompt; another chat's change to it reaches that chat as a
+    /// change with its next message.
+    #[tokio::test]
+    async fn a_note_is_in_every_chats_prompt_and_its_change_reaches_each_at_its_next_message() {
+        let edit = json!({ "name": "memory", "old_text": "Fridays", "new_text": "Thursdays" });
+        let h = priced_harness(
+            vendor_model_prices(),
+            vec![
+                text_reply("Noted."),
+                calls_reply(&[("n1", "notes_edit", &edit.to_string())]),
+                text_reply("Changed."),
+                text_reply("Seen."),
+            ],
+        )
+        .await;
+        write_note(&h, notes::Note::Memory, "Ships Fridays.").await;
+        let new = || async {
+            let body = json!({ "text": "hi" });
+            let (status, reply) = call(&app(&h), Method::POST, "/sessions", Some(body)).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+            let id = reply["session"]["id"].as_i64().unwrap();
+            h.chat.wait_for_turn(id).await;
+            id
+        };
+        let first = new().await;
+        assert!(
+            frozen_prompt(&h, first)
+                .await
+                .contains("<note name=\"memory\" revision=\"1\">\nShips Fridays.\n</note>")
+        );
+        let second = new().await;
+        assert_eq!(
+            note_of(&h, notes::Note::Memory).await.as_deref(),
+            Some("Ships Thursdays.")
+        );
+        assert!(!h.full_transcript_of(second).await.is_empty());
+
+        h.say_in(first, "and now?").await;
+        let changes: Vec<String> = h
+            .full_transcript_of(first)
+            .await
+            .into_iter()
+            .filter_map(|entry| match entry {
+                ChatEntry::Context { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            changes.iter().any(|text| text
+                .contains("<note name=\"memory\" revision=\"2\">\nShips Thursdays.\n</note>")),
+            "{changes:?}"
+        );
+    }
+
+    /// A chat that keeps the notes is told all five; a No memory chat, the user's own; a hire,
+    /// the user's rules and setup.
+    #[tokio::test]
+    async fn each_chat_is_told_the_notes_its_kind_is_told() {
+        let h = priced_harness(
+            vendor_model_prices(),
+            vec![
+                text_reply("With."),
+                text_reply("Without."),
+                text_reply("Hired."),
+                text_reply("Reported."),
+            ],
+        )
+        .await;
+        for note in notes::Note::ALL {
+            write_note(&h, note, "Something.").await;
+        }
+        let mut chats = Vec::new();
+        for memory in [true, false] {
+            let body = json!({ "text": "hi", "memory": memory });
+            let (_, reply) = call(&app(&h), Method::POST, "/sessions", Some(body)).await;
+            let id = reply["session"]["id"].as_i64().unwrap();
+            h.chat.wait_for_turn(id).await;
+            chats.push(id);
+        }
+        let worker = hire(&h, chats[0], "worker", 1_000_000).await;
+        brief_by_hand(&h, worker, chats[0]).await;
+        h.chat.wait_for_turn(worker).await;
+        h.chat.wait_idle().await;
+
+        let told = |prompt: String| -> Vec<&'static str> {
+            notes::Note::ALL
+                .into_iter()
+                .map(notes::Note::name)
+                .filter(|name| prompt.contains(&format!("<note name=\"{name}\"")))
+                .collect()
+        };
+        assert_eq!(
+            told(frozen_prompt(&h, chats[0]).await),
+            ["agents", "soul", "user", "environment", "memory"]
+        );
+        assert_eq!(told(frozen_prompt(&h, chats[1]).await), ["agents", "soul"]);
+        assert_eq!(
+            told(frozen_prompt(&h, worker).await),
+            ["agents", "environment"]
+        );
+    }
+
+    /// The Director's change to the user's own notes waits for the user, whatever its policy. A
+    /// chat in another team keeps them in the personal team's wiki still.
+    #[tokio::test]
+    async fn a_change_to_the_users_own_notes_waits_for_their_decision() {
+        let write = json!({ "name": "agents", "text": "Answer in French." });
+        let h = priced_harness(
+            vendor_model_prices(),
+            vec![
+                calls_reply(&[("n1", "notes_write", &write.to_string())]),
+                text_reply("Saved."),
+            ],
+        )
+        .await;
+        let second = second_team(&h).await;
+        let body = json!({ "text": "Always answer in French.", "team_id": second });
+        let (_, reply) = call(&app(&h), Method::POST, "/sessions", Some(body)).await;
+        let id = reply["session"]["id"].as_i64().unwrap();
+        h.chat.wait_for_turn(id).await;
+        let (_, state) = call(&app(&h), Method::GET, &format!("/sessions/{id}"), None).await;
+        assert_eq!(state["session"]["awaiting_approval"], "n1");
+        assert_eq!(note_of(&h, notes::Note::Agents).await, None);
+
+        let allow = Decision {
+            call_id: "n1".into(),
+            allow: true,
+        };
+        h.chat.decide(h.user, id, allow).await.unwrap();
+        h.chat.wait_for_turn(id).await;
+        assert_eq!(
+            note_of(&h, notes::Note::Agents).await.as_deref(),
+            Some("Answer in French.")
+        );
+    }
+
     /// A chat from before every chat was the Director's: its next message writes it a fresh
     /// system prompt that says so, even when no new tool would.
     #[tokio::test]
@@ -14506,9 +14741,9 @@ mod tests {
         .await;
         read_prices_from_the_fake(&mut h);
         h.say("first").await;
-        // What migration 41 does to it; the Director's agents hidden, so no tool is new.
+        // What migration 41 does to it; the Director's agents and notes hidden, so no tool is new.
         make_foreman(&h, SESSION, 100_000_000).await;
-        set_director_tools(&h, r#"["agents"]"#, "{}").await;
+        set_director_tools(&h, r#"["agents","notes"]"#, "{}").await;
         h.say("second").await;
 
         let systems: Vec<String> = h

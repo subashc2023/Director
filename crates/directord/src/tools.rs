@@ -20,6 +20,7 @@ use crate::chat_completions::ToolSpec;
 use crate::chat_store;
 use crate::db::Db;
 use crate::money::UsdNanos;
+use crate::notes::{self, NotesCall};
 use crate::openrouter::{Balance, Budget, KeyStatus, OpenRouter, OpenRouterError, PeriodSpend};
 use crate::sessions::Role;
 use crate::teams::Team;
@@ -55,6 +56,8 @@ pub enum Tool {
     /// Reads or changes the chat's team's wiki (`wiki`). A change is one transaction with its
     /// result.
     Wiki(WikiCall),
+    /// Reads or changes one of the Director's notes (`notes`), as `Wiki` does.
+    Notes(NotesCall),
     /// Calls a tool of an MCP server on the chat's machine (`Op::McpCall`), which is told the
     /// name it is offered under. `arguments` are a JSON object, which nothing here checks further:
     /// the server does. It may do anything, so it counts as writing, and Stop cuts it.
@@ -333,6 +336,8 @@ struct Toolset {
     needs_folder: bool,
     /// Offered only to an agent that hires: a foreman or a manager (`agents::hires`).
     hirers_only: bool,
+    /// Offered only to a chat with the Director, not to its hires.
+    directors_only: bool,
 }
 
 /// In offer order: `specs` lists the tools in the same order.
@@ -343,6 +348,7 @@ const TOOLSETS: &[Toolset] = &[
         tools: &["usage_openrouter_credits"],
         needs_folder: false,
         hirers_only: false,
+        directors_only: false,
     },
     Toolset {
         id: "history",
@@ -350,6 +356,7 @@ const TOOLSETS: &[Toolset] = &[
         tools: &["history_search", "history_read"],
         needs_folder: false,
         hirers_only: false,
+        directors_only: false,
     },
     Toolset {
         id: "wiki",
@@ -363,6 +370,15 @@ const TOOLSETS: &[Toolset] = &[
         ],
         needs_folder: false,
         hirers_only: false,
+        directors_only: false,
+    },
+    Toolset {
+        id: "notes",
+        label: "Notes",
+        tools: &["notes_read", "notes_write", "notes_edit"],
+        needs_folder: false,
+        hirers_only: false,
+        directors_only: true,
     },
     Toolset {
         id: "files",
@@ -376,6 +392,7 @@ const TOOLSETS: &[Toolset] = &[
         ],
         needs_folder: true,
         hirers_only: false,
+        directors_only: false,
     },
     Toolset {
         id: "shell",
@@ -383,6 +400,7 @@ const TOOLSETS: &[Toolset] = &[
         tools: &["shell_run"],
         needs_folder: true,
         hirers_only: false,
+        directors_only: false,
     },
     Toolset {
         id: "agents",
@@ -390,12 +408,13 @@ const TOOLSETS: &[Toolset] = &[
         tools: &["agents_delegate", "agents_overview"],
         needs_folder: false,
         hirers_only: true,
+        directors_only: false,
     },
 ];
 
 /// The toolsets that reach past a chat, which a No memory chat hides (`sessions::Session::memory`):
-/// other chats and the team's wiki.
-pub const MEMORY_TOOLSETS: [&str; 2] = ["history", "wiki"];
+/// other chats, the team's wiki and the Director's notes. Sorted, as stored lists are.
+pub const MEMORY_TOOLSETS: [&str; 3] = ["history", "notes", "wiki"];
 
 /// Names a model may still call a tool by, and the tool each is now: a chat under way keeps the
 /// names its system entry froze until its next one, stored calls keep theirs, and a machine's
@@ -651,6 +670,45 @@ pub fn specs() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
+            name: "notes_read".into(),
+            description: "Read one of your notes, which every chat with you is told at its start: agents (the user's standing instructions), soul (who you are), user (what you know of the user), environment (their machines, folders, accounts and conventions) or memory (decisions and lessons worth keeping).".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "enum": ["agents", "soul", "user", "environment", "memory"] }
+                },
+                "required": ["name"],
+                "additionalProperties": false,
+            }),
+        },
+        ToolSpec {
+            name: "notes_write".into(),
+            description: format!("Replace one of your notes whole. A note is at most {} characters: keep it short, merging and dropping older lines. A change to agents or soul, the user's own, waits for the user's OK. To change part of a note, use notes_edit.", notes::MAX_NOTE_CHARS),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "enum": ["agents", "soul", "user", "environment", "memory"] },
+                    "text": { "type": "string", "description": "The note's whole new text." }
+                },
+                "required": ["name", "text"],
+                "additionalProperties": false,
+            }),
+        },
+        ToolSpec {
+            name: "notes_edit".into(),
+            description: "Replace exact text in one of your notes: old_text must match it exactly, whitespace included, once. A change to agents or soul waits for the user's OK.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "enum": ["agents", "soul", "user", "environment", "memory"] },
+                    "old_text": { "type": "string", "description": "The text to replace, as it is in the note." },
+                    "new_text": { "type": "string", "description": "The text to put in its place." }
+                },
+                "required": ["name", "old_text", "new_text"],
+                "additionalProperties": false,
+            }),
+        },
+        ToolSpec {
             name: "files_list".into(),
             description: "List a directory in the chat's folders: one entry a line, sorted, as `d name/`, `f name size` (bytes) or `l name` (a link); at most 1,000.".into(),
             parameters: json!({
@@ -856,9 +914,11 @@ pub fn specs() -> Vec<ToolSpec> {
 }
 
 /// The tools that change state when they run. Every other tool only reads.
-const WRITING_TOOLS: [&str; 6] = [
+const WRITING_TOOLS: [&str; 8] = [
     "wiki_write",
     "wiki_edit",
+    "notes_write",
+    "notes_edit",
     "files_write",
     "files_edit",
     "shell_run",
@@ -867,7 +927,7 @@ const WRITING_TOOLS: [&str; 6] = [
 
 /// The few words a client shows for each tool. The model reads the tool's `description`
 /// instead, which also carries the rules for calling it.
-const SUMMARIES: [(&str, &str); 16] = [
+const SUMMARIES: [(&str, &str); 19] = [
     ("usage_openrouter_credits", "Check credit balance and spend"),
     ("history_search", "Search what was compacted"),
     ("history_read", "Read earlier messages"),
@@ -876,6 +936,9 @@ const SUMMARIES: [(&str, &str); 16] = [
     ("wiki_search", "Search the team's wiki"),
     ("wiki_write", "Create or replace a wiki page"),
     ("wiki_edit", "Replace text in a wiki page"),
+    ("notes_read", "Read a note"),
+    ("notes_write", "Replace a note"),
+    ("notes_edit", "Replace text in a note"),
     ("files_list", "List folder contents"),
     ("files_read", "Read a file"),
     ("files_search", "Find text matching a pattern"),
@@ -923,6 +986,8 @@ pub struct ToolsetInfo {
     pub needs_folder: bool,
     /// Offered only to the Director or a manager, the agents that hire.
     pub hirers_only: bool,
+    /// Offered only to a chat with the Director, not to its hires.
+    pub directors_only: bool,
 }
 
 /// Every toolset with its tools, in offer order.
@@ -934,6 +999,7 @@ pub fn toolsets() -> Vec<ToolsetInfo> {
             label: set.label.to_owned(),
             needs_folder: set.needs_folder,
             hirers_only: set.hirers_only,
+            directors_only: set.directors_only,
             tools: infos()
                 .into_iter()
                 .filter(|info| set.tools.contains(&info.name.as_str()))
@@ -963,9 +1029,21 @@ pub fn hirers_only(id: &str) -> bool {
     TOOLSETS.iter().any(|set| set.id == id && set.hirers_only)
 }
 
+/// Whether toolset `id` is offered only to a chat with the Director.
+pub fn directors_only(id: &str) -> bool {
+    TOOLSETS
+        .iter()
+        .any(|set| set.id == id && set.directors_only)
+}
+
 /// The tools offered to a session that has hidden the toolsets `hidden`, does or doesn't hold a
-/// folder (`has_folders`), and is or isn't an agent that hires (`hires`).
-pub fn offered_specs(hidden: &[String], has_folders: bool, hires: bool) -> Vec<ToolSpec> {
+/// folder (`has_folders`), is or isn't an agent that hires (`hires`), and is or isn't a chat with
+/// the Director (`directs`).
+pub fn offered_specs(
+    hidden: &[String],
+    has_folders: bool,
+    (hires, directs): (bool, bool),
+) -> Vec<ToolSpec> {
     specs()
         .into_iter()
         .filter(|spec| {
@@ -973,6 +1051,7 @@ pub fn offered_specs(hidden: &[String], has_folders: bool, hires: bool) -> Vec<T
                 !hidden.iter().any(|hidden| hidden == id)
                     && (has_folders || !needs_folder(id))
                     && (hires || !hirers_only(id))
+                    && (directs || !directors_only(id))
             })
         })
         .collect()
@@ -1088,6 +1167,9 @@ impl Tool {
             "wiki_list" | "wiki_read" | "wiki_search" | "wiki_write" | "wiki_edit" => {
                 let args: WikiArguments = serde_json::from_str(arguments).map_err(invalid)?;
                 Ok(Tool::Wiki(args.check(name)?))
+            }
+            "notes_read" | "notes_write" | "notes_edit" => {
+                Ok(Tool::Notes(NotesCall::parse(name, arguments)?))
             }
             _ if mcp_toolset(name).is_some() => {
                 match serde_json::from_str::<Value>(arguments).map_err(invalid)? {
@@ -1568,6 +1650,9 @@ mod tests {
                 "wiki_search",
                 "wiki_write",
                 "wiki_edit",
+                "notes_read",
+                "notes_write",
+                "notes_edit",
                 "files_list",
                 "files_read",
                 "files_search",
@@ -1582,8 +1667,8 @@ mod tests {
         assert_eq!(
             writes,
             [
-                false, false, false, false, false, false, true, true, false, false, false, true,
-                true, true, true, false
+                false, false, false, false, false, false, true, true, false, true, true, false,
+                false, false, true, true, true, true, false
             ]
         );
         assert!(specs().iter().all(|s| !s.description.is_empty()));
@@ -1610,7 +1695,7 @@ mod tests {
     #[test]
     fn hidden_toolsets_are_left_out_of_the_offer() {
         let offered = |hidden: &[&str]| -> Vec<String> {
-            offered_specs(&names(hidden), false, false)
+            offered_specs(&names(hidden), false, (false, false))
                 .into_iter()
                 .map(|s| s.name)
                 .collect()
@@ -1642,7 +1727,7 @@ mod tests {
     #[test]
     fn the_agents_tools_are_offered_only_to_an_agent_that_hires() {
         let offered = |hidden: &[&str], hires: bool| -> Vec<String> {
-            offered_specs(&names(hidden), false, hires)
+            offered_specs(&names(hidden), false, (hires, false))
                 .into_iter()
                 .map(|s| s.name)
                 .collect()
@@ -1775,7 +1860,7 @@ mod tests {
     #[test]
     fn the_file_tools_are_offered_only_with_a_folder() {
         let offered = |hidden: &[&str], has_folders: bool| -> Vec<String> {
-            offered_specs(&names(hidden), has_folders, false)
+            offered_specs(&names(hidden), has_folders, (false, false))
                 .into_iter()
                 .map(|s| s.name)
                 .collect()
@@ -1899,6 +1984,9 @@ mod tests {
                 ("wiki_search".to_owned(), Policy::Allow),
                 ("wiki_write".to_owned(), Policy::Allow),
                 ("wiki_edit".to_owned(), Policy::Allow),
+                ("notes_read".to_owned(), Policy::Allow),
+                ("notes_write".to_owned(), Policy::Allow),
+                ("notes_edit".to_owned(), Policy::Allow),
                 ("files_list".to_owned(), Policy::Allow),
                 ("files_read".to_owned(), Policy::Allow),
                 ("files_search".to_owned(), Policy::Allow),
@@ -1974,6 +2062,9 @@ mod tests {
                 "wiki_read" => r#"{"path":"index"}"#,
                 "wiki_write" => r#"{"path":"index","content":""}"#,
                 "wiki_edit" => r#"{"path":"index","old_text":"x","new_text":"y"}"#,
+                "notes_read" => r#"{"name":"memory"}"#,
+                "notes_write" => r#"{"name":"memory","text":""}"#,
+                "notes_edit" => r#"{"name":"memory","old_text":"x","new_text":"y"}"#,
                 "history_read" => r#"{"from":1}"#,
                 "files_write" => r#"{"path":"a","content":""}"#,
                 "files_edit" => r#"{"path":"a","old_text":"x","new_text":"y"}"#,

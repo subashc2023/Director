@@ -21,6 +21,7 @@ mod ledger;
 mod load;
 mod machines;
 mod money;
+mod notes;
 mod openai;
 mod openrouter;
 mod orgs;
