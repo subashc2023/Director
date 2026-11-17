@@ -4,8 +4,8 @@ import { createPortal } from "react-dom";
 import type { QueuedMessage } from "./bindings/QueuedMessage";
 import { FolderMenu } from "./folder-menu";
 import { LockButton } from "./machine-lock";
-import { ModelMenu } from "./model-menu";
-import { useShell, type ChatView } from "./shell-state";
+import { ModelMenu, NoKeyNote } from "./model-menu";
+import { providerReady, useShell, type ChatView } from "./shell-state";
 
 const FORM_ID = "composer-form";
 const KEYS_ID = "composer-keys";
@@ -15,7 +15,9 @@ const KEYS_ID = "composer-keys";
  * under the text. Once there is a session it docks: the textarea sits on the bottom bar and the
  * line moves into the bar, through a portal, so both share the chat width. While a turn runs,
  * Enter still sends: the message is queued for the turn's next step, and shows above the box
- * until then. On a machine that is locked, Unlock takes Send's place.
+ * until then. On a machine that is locked, Unlock takes Send's place. When the chat's team has no
+ * key for the model's provider, a note saying so does, and nothing sends: the key is missing
+ * before the message is written, not after it is sent.
  */
 export function Composer({
   docked,
@@ -51,15 +53,21 @@ export function Composer({
   /** Why a paused agent waits, above the box. */
   note: string | null;
 }) {
-  const { bottomSlot, reloadMachines } = useShell();
+  const { bottomSlot, reloadMachines, providers } = useShell();
   // A refused send may be a machine that locked since the list was loaded: Unlock then shows.
   useEffect(() => {
     if (error !== null) reloadMachines();
   }, [error, reloadMachines]);
+  const provider = providers.status === "ready" ? providers.data.find((p) => p.id === view.provider) : undefined;
+  const noKey = provider !== undefined && !providerReady(provider);
+  const send = () => {
+    if (!noKey) onSend();
+  };
   const line = (
     <ConfigLine
       view={view}
       canSend={!view.running && !sending && text.trim() !== ""}
+      noKey={noKey}
       stopping={stopping}
       onStop={onStop}
       stopLabel={stopLabel}
@@ -97,7 +105,7 @@ export function Composer({
           id={FORM_ID}
           onSubmit={(event) => {
             event.preventDefault();
-            onSend();
+            send();
           }}
         >
           {/* maxLength mirrors MAX_USER_CHARS in crates/directord/src/chat.rs. rows only applies
@@ -114,7 +122,7 @@ export function Composer({
             onKeyDown={(event) => {
               if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
                 event.preventDefault();
-                onSend();
+                send();
               }
             }}
           />
@@ -143,11 +151,13 @@ export function Composer({
 /**
  * The line under the message box: the folder and model dropdowns, then Send, or Stop while a
  * turn runs. While only the agents below it work, Stop shows before Send. While the chat's
- * machine is locked, Unlock shows instead of Send.
+ * machine is locked, Unlock shows instead of Send, and without a key for the model's provider,
+ * the note saying so.
  */
 function ConfigLine({
   view,
   canSend,
+  noKey,
   stopping,
   onStop,
   stopLabel,
@@ -155,6 +165,7 @@ function ConfigLine({
 }: {
   view: ChatView;
   canSend: boolean;
+  noKey: boolean;
   stopping: boolean;
   onStop: () => void;
   stopLabel: string;
@@ -183,6 +194,8 @@ function ConfigLine({
           {agentsWorking && stop}
           {locked ? (
             <LockButton machine={machine} className="send" onChange={reloadMachines} />
+          ) : noKey ? (
+            <NoKeyNote view={view} className="key-note muted small" />
           ) : (
             <button type="submit" form={FORM_ID} className="send" disabled={!canSend}>
               <ArrowUp size={14} aria-hidden="true" />

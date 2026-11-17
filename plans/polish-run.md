@@ -30,6 +30,20 @@ invite, which waits for you.
     can wait 20 + 20 s). Per-call timeouts would leave the next such route with the same bug. A
     timeout now says "directord didn't answer within 45 seconds"; a daemon that's down still
     fails at once. `check:api` fails if the two are merged again.
+- Step 4: the first run.
+  - The model menu's no-key note is now `NoKeyNote`, shared with the composer. When the chat's
+    team has no key for the model's provider, the composer shows it in Send's place, and Enter
+    doesn't send either.
+  - The text is shorter than the plan's: "No key: add one" for a manager (the link's title says
+    Settings → Providers), and "No key: ask an owner or admin" for a member. At 800 px the
+    longer text squeezed both chips.
+  - `chipName` is checked in `check:picker` rather than a new `check:labels`. There is no pure
+    `keyNote`: what's left of it is the component's one branch, checked in the browser.
+  - Checked on a fresh QA daemon. After sign-up the note shows before anything is sent. Enter
+    with text sends nothing: no chat, no error, the text kept. The link opens Settings →
+    Providers. After saving a placeholder key, the note goes and Send returns. The chip reads
+    "Claude Haiku 5.5", titled "OpenRouter: anthropic/claude-haiku-5.5". Nothing was sent with
+    the placeholder, and it was removed after.
 
 ## Goal
 

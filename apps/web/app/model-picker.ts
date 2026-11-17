@@ -153,6 +153,17 @@ export function levelLabel(model: ProviderModel | undefined, effort: Effort | nu
 }
 
 /**
+ * A model's name on the composer's chip: OpenRouter's catalog names say whose model it is ("Anthropic:
+ * Claude Haiku 5.5"), which reads like the Anthropic provider and is what the chip cuts first, so
+ * the vendor goes; the chip's title and the menu name the provider. Other providers' names as they are.
+ */
+export function chipName(provider: string | null, name: string): string {
+  if (provider !== "openrouter") return name;
+  const vendorEnd = name.indexOf(": ");
+  return vendorEnd > 0 ? name.slice(vendorEnd + 2) : name;
+}
+
+/**
  * The levels the Thinking side menu offers after Default, strongest first: the model's, and a
  * picked level it doesn't list (set before a model change or through the API) first, so the
  * menu never shows another level as picked.

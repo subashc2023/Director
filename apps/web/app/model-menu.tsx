@@ -7,6 +7,7 @@ import type { ProviderModel } from "./bindings/ProviderModel";
 import {
   EFFORT_LABELS,
   MACHINE_PROVIDER,
+  chipName,
   levelChoices,
   levelLabel,
   machineLabel,
@@ -35,6 +36,36 @@ const CLOSE_DELAY_MS = 300;
 type Side = "thinking" | "more";
 
 /**
+ * Why a provider can't be used: the chat's team has no key for it. The team's managers get a link
+ * to Settings → Providers (`onAdd` runs first, to close what the note sits in); a member is told
+ * who adds them.
+ */
+export function NoKeyNote({ view, className, onAdd }: { view: ChatView; className: string; onAdd?: () => void }) {
+  const { teams, setSettings } = useShell();
+  const manages = (teams.status === "ready" ? teams.data : []).find((t) => t.id === view.teamId)?.manages ?? true;
+  return manages ? (
+    <p className={className}>
+      No key:{" "}
+      <button
+        type="button"
+        className="link"
+        title="Settings → Providers"
+        onClick={() => {
+          onAdd?.();
+          setSettings("providers");
+        }}
+      >
+        add one
+      </button>
+    </p>
+  ) : (
+    <p className={className} title="The team's organization owners and admins add its keys">
+      No key: ask an owner or admin
+    </p>
+  );
+}
+
+/**
  * The bottom bar's model dropdown: the team whose keys pay (when there is a choice), the pinned
  * models (and the chat's own, always), the chat's thinking level in a side menu, and every
  * provider's models under More models, where they are pinned and unpinned, then the models each
@@ -44,13 +75,10 @@ type Side = "thinking" | "more";
  * says so with `aria-expanded`.
  */
 export function ModelMenu({ view }: { view: ChatView }) {
-  const { providers, modelLists, pins, visibility, setSettings, teams, modelMachines, reloadModelMachines } =
-    useShell();
+  const { providers, modelLists, pins, visibility, teams, modelMachines, reloadModelMachines } = useShell();
   const teamChoices = teams.status === "ready" ? teams.data : [];
   // A chat whose team its account may no longer use shows it, so it can move.
   const teamGone = view.teamId !== null && teams.status === "ready" && !teamChoices.some((t) => t.id === view.teamId);
-  // Only a team's managers can add its keys; a member is told who can.
-  const managesTeam = teamChoices.find((t) => t.id === view.teamId)?.manages ?? true;
   const id = useId();
   const button = useRef<HTMLButtonElement>(null);
   const menu = useRef<HTMLDivElement>(null);
@@ -215,23 +243,7 @@ export function ModelMenu({ view }: { view: ChatView }) {
     const searching = query.trim() !== "";
     let note: ReactNode = null;
     if (!ready) {
-      note = searching ? null : managesTeam ? (
-        <p className="menu-note muted small">
-          No key:{" "}
-          <button
-            type="button"
-            className="link"
-            onClick={() => {
-              close();
-              setSettings("providers");
-            }}
-          >
-            add one in Settings → Providers
-          </button>
-        </p>
-      ) : (
-        <p className="menu-note muted small">No key in this team; its organization's owners and admins add them.</p>
-      );
+      note = searching ? null : <NoKeyNote view={view} className="menu-note muted small" onAdd={close} />;
     } else if (list.status === "loading") {
       note = <p className="menu-note muted small">Loading…</p>;
     } else if (list.status === "error") {
@@ -351,7 +363,7 @@ export function ModelMenu({ view }: { view: ChatView }) {
               : `${labelOf(current.provider)}: ${current.model}`
         }
       >
-        <span className="model-name">{name}</span>
+        <span className="model-name">{chipName(view.provider, name)}</span>
         {modelMachine !== undefined && <span className="muted">· {modelMachine.name}</span>}
         {level !== null && <span className="muted">· {level}</span>}
         <ChevronUp size={14} aria-hidden="true" />

@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import {
   agentMachineName,
+  chipName,
   levelChoices,
   levelLabel,
   machineLabel,
@@ -28,6 +29,14 @@ const pin = (provider, model) => ({ provider, model });
 const ids = (rows) => rows.map((row) => row.id);
 
 const tests = {
+  "the chip drops OpenRouter's vendor, and only OpenRouter's"() {
+    assert.equal(chipName("openrouter", "Anthropic: Claude Haiku 5.5"), "Claude Haiku 5.5");
+    assert.equal(chipName("openrouter", "Qwen: Qwen3 Coder: Exacto"), "Qwen3 Coder: Exacto");
+    assert.equal(chipName("openrouter", "Auto Router"), "Auto Router");
+    assert.equal(chipName("anthropic", "Claude Haiku 5.5"), "Claude Haiku 5.5");
+    assert.equal(chipName("machine", "Org: a local model"), "Org: a local model");
+    assert.equal(chipName(null, "vendor/model"), "vendor/model");
+  },
   "a reply may use the model's whole output limit"() {
     assert.equal(pickConfig("anthropic", model("claude-opus-5-5", [], 128_000), null).maxOutputTokens, 128_000);
   },

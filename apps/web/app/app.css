@@ -2469,6 +2469,12 @@ dialog.sheet::backdrop {
   white-space: nowrap;
 }
 
+/* In Send's place when the model's provider has no key (composer.tsx). */
+.key-note {
+  margin: 0 0 0 auto;
+  text-align: end;
+}
+
 /*
  * The model dropdown (model-menu.tsx). Its button shows the model and thinking level; the popover
  * is see-through and holds the list and, beside it, a side menu, each a menu panel. Where the two
