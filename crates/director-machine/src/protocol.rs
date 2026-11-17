@@ -17,6 +17,7 @@ use crate::context::{LoadedFile, SkillRef};
 use crate::file_tools::FileTool;
 use crate::folders::{self, FolderListing, Roots, SharedFolder};
 use crate::lock::{Challenge, Lock, LockState};
+use crate::mcp_servers::Calls;
 use crate::shell::{self, ShellCall, Shells};
 use crate::{Outcome, fs_scope};
 
@@ -74,6 +75,12 @@ pub enum FromMachine {
         shares: Vec<SharedFolder>,
         lock: LockState,
     },
+    /// The MCP servers this machine runs and the tools they offer (`mcp_servers`): sent after
+    /// `Hello` once every server has started, and again whenever that changes. An older server
+    /// skips it, as it skips any message it can't read.
+    Mcp {
+        servers: Vec<McpServer>,
+    },
     Reply(Reply),
     /// Model call `id`'s response began: its HTTP status, whether it is an event stream, and its
     /// `Retry-After` in seconds.
@@ -89,6 +96,26 @@ pub enum FromMachine {
         id: u64,
         error: Option<String>,
     },
+}
+
+/// An MCP server a machine runs (`director-machine mcp add`), as its server is told.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct McpServer {
+    /// 1 to 20 lowercase letters, digits and `-` (`mcp_servers::check_name`).
+    pub name: String,
+    pub tools: Vec<McpTool>,
+    /// Why it offers nothing, or skipped some: it didn't start, a tool's schema is too large, ...
+    pub problems: Vec<String>,
+}
+
+/// A tool an MCP server offers, under the name the model calls it by.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct McpTool {
+    /// `mcp__<server>__<tool>`, the tool's own name with what models' APIs refuse made `_`.
+    pub name: String,
+    pub description: String,
+    /// A JSON Schema of `"type": "object"`, at most 16 KB.
+    pub input_schema: serde_json::Value,
 }
 
 /// A model server a machine offers (`director-machine models`). Its address stays on the machine.
@@ -170,9 +197,22 @@ pub enum Op {
         ask: bool,
         approved: bool,
     },
-    /// Stop: kills the shell running for this tool call, with everything it started. Its `Run`
-    /// then answers that it was stopped.
+    /// Stop: kills the shell running for this tool call, with everything it started, or tells
+    /// the MCP server running it to cancel it. Its `Run` or `McpCall` then answers that it was
+    /// stopped.
     Cancel { call_id: String },
+    /// A call to a tool an MCP server on this machine offers (`FromMachine::Mcp`), by the name
+    /// it is offered under, with the model's arguments. Answered `Ran`, `NeedsApproval` (when
+    /// `ask` and not `approved`), `NeedsUnlock`, or `Refused` when the machine doesn't list that
+    /// tool now or the arguments aren't a JSON object. Only the `director-machine` program runs
+    /// MCP servers: `serve` refuses it.
+    McpCall {
+        call_id: String,
+        tool: String,
+        arguments: String,
+        ask: bool,
+        approved: bool,
+    },
     /// A chat's project instructions and skills, for its system prompt: the `AGENTS.md` (else
     /// `CLAUDE.md`) in each of its `folders` (stored resolved) and their parents within what this
     /// machine shares, and the skills in the folders themselves (`context`).
@@ -204,14 +244,14 @@ pub enum Answer {
     Folders(Result<FolderListing, String>),
     /// To `CheckFolders`: the folders to store, or why not (a message for the client).
     Checked(Result<Vec<String>, String>),
-    /// To `Run`: what the tool produced.
+    /// To `Run` and `McpCall`: what the tool produced.
     Ran(Outcome),
-    /// To `Run`: nothing ran; the user must allow the call first.
+    /// To `Run` and `McpCall`: nothing ran; the user must allow the call first.
     NeedsApproval,
-    /// To `Run`: nothing ran, and why (a message for the model): the call isn't one this machine
-    /// can parse, or its path isn't allowed.
+    /// To `Run` and `McpCall`: nothing ran, and why (a message for the model): the call isn't one
+    /// this machine can parse, or its path isn't allowed.
     Refused(String),
-    /// To `Cancel`: whether a shell was running for that call (it is stopping now).
+    /// To `Cancel`: whether a shell or an MCP call was running for that call (it is stopping now).
     Cancelled(bool),
     /// To `LoadContext`: what was found, or why not (a message for the client: a folder that
     /// isn't shared here).
@@ -219,7 +259,7 @@ pub enum Answer {
     /// To `MakeFolder`: the new folder as the OS resolves it, or why not (a message for the
     /// client).
     Made(Result<String, String>),
-    /// To `Run`, `LoadContext` and `MakeFolder`: nothing ran; the machine is locked.
+    /// To `Run`, `McpCall`, `LoadContext` and `MakeFolder`: nothing ran; the machine is locked.
     NeedsUnlock,
     /// To `UnlockStart`: what the passkey must sign, or why not (a message for the client: the
     /// machine has no lock, or too many unlocks wait).
@@ -277,6 +317,8 @@ pub struct Shared {
     serving: RwLock<Result<Arc<Serving>, String>>,
     /// The shells running here, for `Cancel`.
     pub shells: Shells,
+    /// The MCP calls running here, for `Cancel`; only the `director-machine` program runs any.
+    pub mcp_calls: Calls,
 }
 
 impl Shared {
@@ -291,6 +333,7 @@ impl Shared {
             data_dir,
             serving: RwLock::new(Ok(Arc::new(Serving { roots, limits }))),
             shells: Shells::default(),
+            mcp_calls: Calls::default(),
         }
     }
 
@@ -303,9 +346,9 @@ impl Shared {
     }
 
     /// Serves `roots` under `limits` from now on. Requests already running keep the set they
-    /// started with, except shells under a new lock. A lock made from the same settings as the
-    /// one in use is that one, unlock and all; a changed lock starts locked, and stops the shells
-    /// that are running.
+    /// started with, except shells and MCP calls under a new lock. A lock made from the same
+    /// settings as the one in use is that one, unlock and all; a changed lock starts locked, and
+    /// stops the shells and MCP calls that are running.
     pub fn reload(&self, roots: Roots, mut limits: Limits) {
         let mut serving = self
             .serving
@@ -321,6 +364,7 @@ impl Shared {
         }
         if limits.lock.is_some() && !kept {
             self.shells.cancel_all();
+            self.mcp_calls.cancel_all();
         }
         *serving = Ok(Arc::new(Serving { roots, limits }));
     }
@@ -362,9 +406,9 @@ fn parse_call(tool: &str, arguments: &str) -> Result<Call, String> {
 /// still be shared: a server can't widen what this machine serves. Blocks: call it on a
 /// blocking thread.
 pub fn serve(op: Op, shared: &Shared) -> Answer {
-    // Stopping a shell is always allowed.
+    // Stopping a shell or an MCP call is always allowed.
     if let Op::Cancel { call_id } = &op {
-        return Answer::Cancelled(shared.shells.cancel(call_id));
+        return Answer::Cancelled(cancel(shared, call_id));
     }
     // One set for the whole request, whatever a reload does meanwhile.
     let serving = match shared.serving() {
@@ -429,7 +473,9 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
                 Call::Shell(shell) => shell::run(&shell, scoped.path(), &shared.shells, &call_id),
             })
         }
-        Op::Cancel { call_id } => Answer::Cancelled(shared.shells.cancel(&call_id)),
+        Op::Cancel { call_id } => Answer::Cancelled(cancel(shared, &call_id)),
+        // The director-machine program answers these before they get here.
+        Op::McpCall { .. } => Answer::Refused(NO_MCP.to_owned()),
         Op::LoadContext { folders } => Answer::Context(context::load(&folders, data_dir, roots)),
         // A machine that offers a model server answers these before they get here.
         Op::Model { .. } => Answer::Refused(
@@ -455,23 +501,37 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
         Op::Lock => {
             if let Some(lock) = &serving.limits.lock {
                 lock.close();
-                // Locked, nothing runs: shells started while it was open stop too.
+                // Locked, nothing runs: shells and MCP calls started while it was open stop too.
                 shared.shells.cancel_all();
+                shared.mcp_calls.cancel_all();
             }
             Answer::Lock(serving.limits.lock_state(now))
         }
     }
 }
 
+/// Stops the shell or MCP call running for tool call `call_id`; whether one was. Both are told,
+/// so whichever starts later doesn't (`Shells::cancel`).
+fn cancel(shared: &Shared, call_id: &str) -> bool {
+    let shell = shared.shells.cancel(call_id);
+    let mcp = shared.mcp_calls.cancel(call_id);
+    shell || mcp
+}
+
 /// Why a machine without a lock refuses to unlock: for the client.
 const NO_LOCK: &str = "this machine has no lock; turn it on there with `director-machine lock on`";
+
+/// Why the server's own disk refuses an MCP call: for the model.
+const NO_MCP: &str = "MCP servers run only on their owner's machines, through director-machine";
 
 /// Whether `op` waits while the machine is locked: everything that reads files, runs a tool or
 /// changes the disk. Listing and checking folders, stopping a shell, model calls and the lock's
 /// own ops don't.
 fn needs_unlock(op: &Op) -> bool {
     match op {
-        Op::Run { .. } | Op::LoadContext { .. } | Op::MakeFolder { .. } => true,
+        Op::Run { .. } | Op::McpCall { .. } | Op::LoadContext { .. } | Op::MakeFolder { .. } => {
+            true
+        }
         Op::ListFolder { .. }
         | Op::CheckFolders { .. }
         | Op::Cancel { .. }
@@ -493,6 +553,7 @@ fn refusal(op: Op, why: String) -> Answer {
         Op::UnlockStart => Answer::Challenge(Err(why)),
         Op::Run { .. }
         | Op::Cancel { .. }
+        | Op::McpCall { .. }
         | Op::Model { .. }
         | Op::UnlockFinish { .. }
         | Op::Lock => Answer::Refused(why),
@@ -500,7 +561,7 @@ fn refusal(op: Op, why: String) -> Answer {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::fs;
 
     use super::*;
@@ -625,6 +686,13 @@ mod tests {
             Op::Cancel {
                 call_id: "c1".to_owned(),
             },
+            Op::McpCall {
+                call_id: "c2".to_owned(),
+                tool: "mcp__github__search".to_owned(),
+                arguments: r#"{"q":"x"}"#.to_owned(),
+                ask: true,
+                approved: false,
+            },
             Op::LoadContext {
                 folders: vec!["/w".to_owned()],
             },
@@ -710,6 +778,17 @@ mod tests {
             FromMachine::Changed {
                 shares: vec![],
                 lock: LockState::Off,
+            },
+            FromMachine::Mcp {
+                servers: vec![McpServer {
+                    name: "github".to_owned(),
+                    tools: vec![McpTool {
+                        name: "mcp__github__search".to_owned(),
+                        description: "Searches.".to_owned(),
+                        input_schema: serde_json::json!({ "type": "object" }),
+                    }],
+                    problems: vec!["x: skipped".to_owned()],
+                }],
             },
             FromMachine::Head {
                 id: 4,
@@ -846,7 +925,7 @@ mod tests {
 
     /// A lock for `http://localhost:7787` opened by one passkey, with the soft authenticator
     /// that holds it and the passkey as the account keeps it.
-    fn locked(
+    pub(crate) fn locked(
         hours: u32,
     ) -> (
         Arc<Lock>,
@@ -875,7 +954,7 @@ mod tests {
 
     /// Unlocks `data`'s lock with `soft`, through the ops a server sends.
     /// Each request and answer crosses as JSON, as on a link.
-    fn unlock(data: &Shared, soft: &mut crate::lock::soft::SoftPasskey) -> Answer {
+    pub(crate) fn unlock(data: &Shared, soft: &mut crate::lock::soft::SoftPasskey) -> Answer {
         let across = |answer: Answer| -> Answer {
             serde_json::from_str(&serde_json::to_string(&answer).unwrap()).unwrap()
         };
@@ -910,6 +989,13 @@ mod tests {
                     folders: vec![ws_str.clone()],
                     tool: "shell".to_owned(),
                     arguments: r#"{"command":"echo ran"}"#.to_owned(),
+                    ask: false,
+                    approved: true,
+                },
+                Op::McpCall {
+                    call_id: "c3".to_owned(),
+                    tool: "mcp__fake__echo".to_owned(),
+                    arguments: "{}".to_owned(),
                     ask: false,
                     approved: true,
                 },

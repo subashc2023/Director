@@ -5,8 +5,8 @@
 //!
 //! `context` reads a chat's instruction files and skills for its system prompt, and `models`
 //! forwards a server's model calls to the model server a machine offers. `lock` keeps a machine
-//! closed until its owner's passkey opens it. `mcp` talks to the MCP servers a machine's owner
-//! runs there.
+//! closed until its owner's passkey opens it. `mcp_servers` runs the MCP servers a machine's
+//! owner set up there, and `mcp` talks to each.
 //!
 //! The server, `directord`, calls `serve` in process for its own disk. The `director-machine`
 //! program calls it for requests from a server elsewhere, so both run the same code.
@@ -17,6 +17,7 @@ pub mod folders;
 mod fs_scope;
 pub mod lock;
 pub mod mcp;
+pub mod mcp_servers;
 pub mod models;
 pub mod protocol;
 pub mod shell;

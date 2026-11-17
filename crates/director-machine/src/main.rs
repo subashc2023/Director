@@ -13,6 +13,8 @@
 //!     director-machine shell on|off
 //!     director-machine lock on [--hours <1-72>]
 //!     director-machine lock off
+//!     director-machine mcp add <name> [--env KEY=VALUE]... [--cwd <folder>] -- <command> [<arg>...]
+//!     director-machine mcp remove <name>
 //!     director-machine status
 //!     director-machine run
 //!     director-machine install
@@ -20,14 +22,17 @@
 //!
 //! `install` starts `run` at login through the OS's service manager (Linux and macOS). `run`
 //! exits 0 once the server says the machine was removed, so the service isn't started again.
+//! `mcp add` sets up an MCP server that `run` runs here, whose tools the owner's chats on this
+//! machine are offered (`mcp_servers`).
 //!
-//! Its config (the server, the machine's token, the shared folders and the model server) is
-//! `machine.json` in `%APPDATA%\Director` on Windows and `$XDG_CONFIG_HOME/director` or
-//! `~/.config/director` elsewhere, or the file `DIRECTOR_MACHINE_CONFIG` names. Nothing in that
-//! folder is ever served. A running `run` applies a change to its shares within 2 seconds
-//! (`ConfigWatch`); the server, the token and the model server need a restart.
+//! Its config (the server, the machine's token, the shared folders, the model server and the MCP
+//! servers) is `machine.json` in `%APPDATA%\Director` on Windows and `$XDG_CONFIG_HOME/director`
+//! or `~/.config/director` elsewhere, or the file `DIRECTOR_MACHINE_CONFIG` names. Nothing in
+//! that folder is ever served. A running `run` applies a change to its shares, shell, lock and
+//! MCP servers within 2 seconds (`ConfigWatch`); the server, the token and the model server need
+//! a restart.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -36,6 +41,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use director_machine::folders::{self, Roots, SharedFolder};
 use director_machine::lock::{self as lock, AccountPasskey, Lock, LockState};
+use director_machine::mcp;
+use director_machine::mcp_servers::{self, McpConfig, Servers};
 use director_machine::models::{self, ModelServer};
 use director_machine::protocol::{
     self, Answer, FromMachine, Join, Joined, Limits, ModelCall, Offered, Op, Reply, Request, Sent,
@@ -88,6 +95,8 @@ const USAGE: &str = "usage:
   director-machine shell on|off
   director-machine lock on [--hours <1-72>]
   director-machine lock off
+  director-machine mcp add <name> [--env KEY=VALUE]... [--cwd <folder>] -- <command> [<arg>...]
+  director-machine mcp remove <name>
   director-machine status
   director-machine run
   director-machine install
@@ -114,6 +123,9 @@ struct Config {
     /// lasts. An older program ignores it: downgrading drops the lock.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     lock: Option<LockConfig>,
+    /// `director-machine mcp add`, by name. An older program ignores it, running none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    mcp: BTreeMap<String, McpConfig>,
 }
 
 /// `director-machine lock on`.
@@ -189,6 +201,8 @@ fn main() -> ExitCode {
         ["lock", "off"] => lock_off(),
         ["models", url] => models(url, None),
         ["models", url, "--window", tokens] => models(url, Some(tokens)),
+        ["mcp", "add", ref rest @ ..] => parse_mcp_add(rest).and_then(mcp_add),
+        ["mcp", "remove", name] => mcp_remove(name),
         ["status"] => status(),
         ["run"] => run(),
         ["install"] => install(),
@@ -411,6 +425,7 @@ fn join(args: JoinArgs) -> Result<(), String> {
         models: None,
         shell: true,
         lock: None,
+        mcp: BTreeMap::new(),
     };
     // Saved before anything else can fail: the code is used up, and the token is the machine's.
     save(&path, &config)?;
@@ -912,6 +927,113 @@ fn set_shell(on: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// `mcp add`'s arguments: `<name> [--env KEY=VALUE]... [--cwd <folder>] -- <command> [<arg>...]`.
+#[derive(Debug, PartialEq)]
+struct McpAddArgs<'a> {
+    name: &'a str,
+    /// `--env`, split at its first `=`: may be given any number of times.
+    env: Vec<(&'a str, &'a str)>,
+    cwd: Option<&'a str>,
+    command: &'a str,
+    args: Vec<&'a str>,
+}
+
+fn parse_mcp_add<'a>(args: &[&'a str]) -> Result<McpAddArgs<'a>, String> {
+    let [name, ref rest @ ..] = *args else {
+        return Err(USAGE.to_owned());
+    };
+    let Some(split) = rest.iter().position(|arg| *arg == "--") else {
+        return Err(USAGE.to_owned());
+    };
+    let [command, ref command_args @ ..] = rest[split + 1..] else {
+        return Err(USAGE.to_owned());
+    };
+    let mut parsed = McpAddArgs {
+        name,
+        env: Vec::new(),
+        cwd: None,
+        command,
+        args: command_args.to_vec(),
+    };
+    let mut flags = rest[..split].iter();
+    while let Some(&flag) = flags.next() {
+        match (flag, flags.next()) {
+            ("--env", Some(&pair)) => {
+                // The value may be a secret: the error doesn't repeat it.
+                let (key, value) = pair
+                    .split_once('=')
+                    .filter(|(key, _)| !key.is_empty())
+                    .ok_or("--env takes KEY=VALUE, with a name before the =")?;
+                parsed.env.push((key, value));
+            }
+            ("--cwd", Some(&cwd)) if parsed.cwd.is_none() => parsed.cwd = Some(cwd),
+            _ => return Err(USAGE.to_owned()),
+        }
+    }
+    Ok(parsed)
+}
+
+/// `mcp add`: sets up the MCP server `name`, replacing one of that name.
+fn mcp_add(args: McpAddArgs) -> Result<(), String> {
+    mcp_servers::check_name(args.name)?;
+    let path = config_path()?;
+    let mut config = load(&path)?;
+    if !config.mcp.contains_key(args.name) && config.mcp.len() >= mcp_servers::MAX_SERVERS {
+        return Err(format!(
+            "this machine runs {} MCP servers at most; remove one first",
+            mcp_servers::MAX_SERVERS
+        ));
+    }
+    let command = mcp_servers::resolve_command(args.command)?;
+    let cwd = args.cwd.map(folders::resolve_folder).transpose()?;
+    let server = McpConfig {
+        command,
+        args: args.args.iter().map(|arg| (*arg).to_owned()).collect(),
+        env: args
+            .env
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect(),
+        cwd,
+    };
+    let shown = shown_command(&server);
+    let replaced = config.mcp.insert(args.name.to_owned(), server).is_some();
+    save(&path, &config)?;
+    println!(
+        "{} the MCP server {}: {shown}. A running director-machine starts it within 2 seconds. \
+         Your chats on this machine ask you before each call to its tools, until you allow them \
+         in a chat's Config.",
+        if replaced { "Replaced" } else { "Added" },
+        args.name
+    );
+    Ok(())
+}
+
+/// `mcp remove <name>`.
+fn mcp_remove(name: &str) -> Result<(), String> {
+    let path = config_path()?;
+    let mut config = load(&path)?;
+    if config.mcp.remove(name).is_none() {
+        return Err(format!("no MCP server is named {name}"));
+    }
+    save(&path, &config)?;
+    println!(
+        "Removed the MCP server {name}. A running director-machine stops it within 2 seconds, \
+         and your chats are told its tools are gone."
+    );
+    Ok(())
+}
+
+/// A server's command line for `status` and `mcp add`: never its `--env` values.
+fn shown_command(server: &McpConfig) -> String {
+    let mut shown = server.command.display().to_string();
+    for arg in &server.args {
+        shown.push(' ');
+        shown.push_str(arg);
+    }
+    shown
+}
+
 fn status() -> Result<(), String> {
     let path = config_path()?;
     let config = load(&path)?;
@@ -956,6 +1078,20 @@ fn status() -> Result<(), String> {
         }
         None => println!("Lock:    off (director-machine lock on turns it on)"),
     }
+    if config.mcp.is_empty() {
+        println!("MCP:     none (director-machine mcp add <name> -- <command>)");
+    }
+    for (name, server) in &config.mcp {
+        let mut line = format!("MCP:     {name}: {}", shown_command(server));
+        if !server.env.is_empty() {
+            let names: Vec<&str> = server.env.keys().map(String::as_str).collect();
+            line.push_str(&format!(" (env: {})", names.join(", ")));
+        }
+        if let Some(cwd) = &server.cwd {
+            line.push_str(&format!(" in {}", cwd.display()));
+        }
+        println!("{line}");
+    }
     Ok(())
 }
 
@@ -988,14 +1124,18 @@ fn run() -> Result<(), String> {
         config.limits()?,
     ));
     let watch = ConfigWatch::new(path, stamp, &config);
-    runtime()?.block_on(serve_server(config, &link, shared, offer, watch))
+    runtime()?.block_on(async {
+        let servers = Servers::new(mcp::PROBE_WAIT, mcp_servers::RESTART_EVERY);
+        servers.apply(&config.mcp);
+        serve_server(config, &link, shared, offer, watch, servers).await
+    })
 }
 
 /// A running program's view of `machine.json`. It notices a change (the file's modified time
-/// or size) and serves the shares in it from the next request on (`Shared::reload`); while the
-/// file doesn't parse, it serves nothing (`Shared::refuse_all`) rather than the shares the owner
-/// may have meant to remove. The server, the token and the model server belong to the link, so
-/// a change to them only says to restart.
+/// or size) and serves the shares in it from the next request on (`Shared::reload`), and runs
+/// the MCP servers in it (`Servers::apply`); while the file doesn't parse, it serves nothing
+/// (`Shared::refuse_all`) rather than the shares the owner may have meant to remove. The server,
+/// the token and the model server belong to the link, so a change to them only says to restart.
 struct ConfigWatch {
     path: PathBuf,
     /// The file's modified time and size when it was last read; `None`: it couldn't be.
@@ -1024,11 +1164,11 @@ impl ConfigWatch {
         }
     }
 
-    /// If the file changed since it was last read, applies it to `shared` and returns what is
-    /// served now, for the server; `None` when nothing changed. While the file can't be used it
-    /// is read again each time, since fixing its permissions changes neither its time nor its
-    /// size. Reads the filesystem.
-    fn check(&mut self, shared: &Shared) -> Option<Vec<SharedFolder>> {
+    /// If the file changed since it was last read, applies it to `shared` and `servers` and
+    /// returns what is served now, for the server; `None` when nothing changed. While the file
+    /// can't be used it is read again each time, since fixing its permissions changes neither
+    /// its time nor its size. Reads the filesystem.
+    fn check(&mut self, shared: &Shared, servers: &Arc<Servers>) -> Option<Vec<SharedFolder>> {
         let stamp = stamp_of(&self.path);
         if stamp == self.stamp && self.broken.is_none() {
             return None;
@@ -1052,6 +1192,7 @@ impl ConfigWatch {
                     );
                 }
                 shared.reload(Roots::Under(config.roots.clone()), limits);
+                servers.apply(&config.mcp);
                 self.shares = config
                     .roots
                     .iter()
@@ -1109,6 +1250,7 @@ async fn serve_server(
     shared: Arc<Shared>,
     offer: Option<Offer>,
     mut watch: ConfigWatch,
+    servers: Arc<Servers>,
 ) -> Result<(), String> {
     eprintln!(
         "director-machine: serving {} to {} as machine {}",
@@ -1135,8 +1277,15 @@ async fn serve_server(
                 eprintln!("director-machine: linked to {}", config.server);
                 reachable = true;
                 let opened_at = Instant::now();
-                match serve_link(socket, &shared, offer.as_ref(), &mut answering, &mut watch).await
-                {
+                let served = serve_link(
+                    socket,
+                    &shared,
+                    offer.as_ref(),
+                    &servers,
+                    &mut answering,
+                    &mut watch,
+                );
+                match served.await {
                     Ended::Stopped => break Ok(()),
                     Ended::Lost(why) => {
                         eprintln!("director-machine: the link dropped ({why}); opening it again");
@@ -1171,10 +1320,13 @@ async fn serve_server(
         }
         backoff = (backoff * 2).min(MAX_BACKOFF);
     };
-    // What a link that dropped left running: shells could run for minutes, so stop them. The
-    // rest finish, and their answers go nowhere: the server has reported each as possibly run.
+    // What a link that dropped left running: shells and MCP calls could run for minutes, so stop
+    // them. The rest finish, and their answers go nowhere: the server has reported each as
+    // possibly run.
     shared.shells.cancel_all();
+    shared.mcp_calls.cancel_all();
     while answering.join_next().await.is_some() {}
+    servers.stop_all().await;
     stopped
 }
 
@@ -1224,16 +1376,19 @@ async fn open_link(url: &str, token: &str) -> Result<Socket, LinkError> {
 }
 
 /// Serves an open link until it drops or Ctrl+C. It says first what this machine shares and
-/// offers (`Hello`). Each request is answered on its own task, and what they send is written as
-/// it is ready by a writer of their own, so reading never waits on writing. A model call goes to
-/// the model server offered, if there is one, until `Abort` ends it. Every `CHECK_CONFIG_EVERY`
-/// it looks for a change to the config (`watch`), and tells the server what it shares after one
-/// (`Changed`). On Ctrl+C it reads no more, ends the model calls, stops the shells running (they
-/// finish as "stopped"), and closes the link once every answer is written.
+/// offers (`Hello`), then what its MCP servers offer once they have all started (`Mcp`), and
+/// again whenever that changes. Each request is answered on its own task, and what they send is
+/// written as it is ready by a writer of their own, so reading never waits on writing. A model
+/// call goes to the model server offered, if there is one, until `Abort` ends it; an MCP call
+/// goes to `servers`. Every `CHECK_CONFIG_EVERY` it looks for a change to the config (`watch`),
+/// and tells the server what it shares after one (`Changed`). On Ctrl+C it reads no more, ends
+/// the model calls, stops the shells and MCP calls running (they finish as "stopped"), and
+/// closes the link once every answer is written.
 async fn serve_link(
     socket: Socket,
     shared: &Arc<Shared>,
     offer: Option<&Offer>,
+    servers: &Arc<Servers>,
     answering: &mut JoinSet<()>,
     watch: &mut ConfigWatch,
 ) -> Ended {
@@ -1258,7 +1413,7 @@ async fn serve_link(
     };
     tokio::pin!(write);
     // A change made while the link was down: the hello says what is served now.
-    watch.check(shared);
+    watch.check(shared, servers);
     let hello = FromMachine::Hello {
         models: offer.map(|offer| offer.offered),
         shares: watch.shares.clone(),
@@ -1266,6 +1421,12 @@ async fn serve_link(
     };
     // The writer has room: nothing else is queued yet.
     let _ = out.send(Sent::Message(hello)).await;
+    let mut catalog = servers.catalog();
+    if let Some(listed) = catalog.borrow_and_update().clone() {
+        let _ = out
+            .send(Sent::Message(FromMachine::Mcp { servers: listed }))
+            .await;
+    }
     // The model calls running, by request id, for `Abort`.
     let mut calls: HashMap<u64, AbortHandle> = HashMap::new();
     let mut check_config = tokio::time::interval_at(
@@ -1290,8 +1451,16 @@ async fn serve_link(
             calls.retain(|_, call| !call.is_finished());
             let next = tokio::select! {
                 next = tokio::time::timeout_at(heard + SILENT_FOR, stream.next()) => next,
+                Ok(()) = catalog.changed() => {
+                    if let Some(listed) = catalog.borrow_and_update().clone() {
+                        // An error means the link dropped: the next one sends it.
+                        let mcp = FromMachine::Mcp { servers: listed };
+                        let _ = out.send(Sent::Message(mcp)).await;
+                    }
+                    continue;
+                }
                 _ = check_config.tick() => {
-                    if let Some(shares) = watch.check(shared) {
+                    if let Some(shares) = watch.check(shared, servers) {
                         // An error means the link dropped: the next one's hello says it.
                         let changed = FromMachine::Changed {
                             shares,
@@ -1348,6 +1517,33 @@ async fn serve_link(
                     });
                     calls.insert(id, call);
                 }
+                Read::Request(Request {
+                    id,
+                    op:
+                        Op::McpCall {
+                            call_id,
+                            tool,
+                            arguments,
+                            ask,
+                            approved,
+                        },
+                }) => {
+                    let (shared, servers) = (Arc::clone(shared), Arc::clone(servers));
+                    answering.spawn(async move {
+                        let started = Instant::now();
+                        let answer = servers
+                            .serve_call(&shared, &call_id, &tool, &arguments, ask, approved)
+                            .await;
+                        eprintln!(
+                            "director-machine: ran {tool} ({} ms)",
+                            started.elapsed().as_millis()
+                        );
+                        // An error means the link dropped: the server reports the call as
+                        // possibly run.
+                        let reply = FromMachine::Reply(Reply { id, answer });
+                        let _ = out.send(Sent::Message(reply)).await;
+                    });
+                }
                 Read::Request(request) => {
                     let shared = Arc::clone(shared);
                     answering.spawn(async move {
@@ -1385,6 +1581,7 @@ async fn serve_link(
         call.abort();
     }
     shared.shells.cancel_all();
+    shared.mcp_calls.cancel_all();
     drop(out);
     // If writing fails now, what is left finishes in `serve_server`, its answers going nowhere.
     let _ = write.await;
@@ -1722,8 +1919,8 @@ fn describe(op: &Op) -> String {
     match op {
         Op::ListFolder { .. } => "listed a folder".to_owned(),
         Op::CheckFolders { folders } => format!("checked {} folder(s)", folders.len()),
-        Op::Run { tool, .. } => format!("ran {tool}"),
-        Op::Cancel { .. } => "stopped a shell".to_owned(),
+        Op::Run { tool, .. } | Op::McpCall { tool, .. } => format!("ran {tool}"),
+        Op::Cancel { .. } => "stopped a call".to_owned(),
         Op::LoadContext { folders } => format!("read context in {} folder(s)", folders.len()),
         Op::Model { call } => describe_call(call),
         Op::MakeFolder { .. } => "made a folder".to_owned(),
@@ -1794,6 +1991,58 @@ mod soft;
 mod tests {
     use super::*;
 
+    /// MCP servers for a config that has none: applying it starts and stops nothing, so it needs
+    /// no runtime.
+    fn no_mcp() -> Arc<Servers> {
+        Servers::new(mcp::PROBE_WAIT, mcp_servers::RESTART_EVERY)
+    }
+
+    #[test]
+    fn mcp_add_takes_env_and_a_folder_before_the_command_and_its_arguments_after() {
+        let parsed = parse_mcp_add(&[
+            "github",
+            "--env",
+            "TOKEN=a=b",
+            "--cwd",
+            "~/w",
+            "--env",
+            "EMPTY=",
+            "--",
+            "npx",
+            "-y",
+            "--env",
+            "pkg",
+        ]);
+        assert_eq!(
+            parsed,
+            Ok(McpAddArgs {
+                name: "github",
+                env: vec![("TOKEN", "a=b"), ("EMPTY", "")],
+                cwd: Some("~/w"),
+                command: "npx",
+                args: vec!["-y", "--env", "pkg"],
+            })
+        );
+        for bad in [
+            &["github", "npx"][..],
+            &["github", "--"],
+            &["--", "npx"],
+            &["github", "--cwd", "a", "--cwd", "b", "--", "npx"],
+            &["github", "--env", "--", "npx"],
+            &["github", "--port", "1", "--", "npx"],
+        ] {
+            assert_eq!(parse_mcp_add(bad), Err(USAGE.to_owned()), "{bad:?}");
+        }
+        // A value with no name is refused without repeating it: it may be a secret.
+        for bad in ["SECRET", "=SECRET"] {
+            let err = parse_mcp_add(&["github", "--env", bad, "--", "npx"]).unwrap_err();
+            assert!(
+                err.contains("KEY=VALUE") && !err.contains("SECRET"),
+                "{err}"
+            );
+        }
+    }
+
     #[test]
     fn the_server_is_https_or_plain_http_to_this_computer_only() {
         for (raw, origin) in [
@@ -1846,6 +2095,15 @@ mod tests {
             }),
             shell: false,
             lock: None,
+            mcp: BTreeMap::from([(
+                "github".to_owned(),
+                McpConfig {
+                    command: PathBuf::from("/usr/bin/npx"),
+                    args: vec!["-y".to_owned(), "github-mcp".to_owned()],
+                    env: BTreeMap::from([("GITHUB_TOKEN".to_owned(), "t".to_owned())]),
+                    cwd: None,
+                },
+            )]),
         };
         save(&path, &config).unwrap();
         assert!(
@@ -1854,6 +2112,7 @@ mod tests {
                 .contains("\"shell\": false")
         );
         let back = load(&path).unwrap();
+        assert!(back.mcp == config.mcp);
         let models = back.models.unwrap();
         assert!(!back.shell);
         assert_eq!(
@@ -1871,12 +2130,17 @@ mod tests {
             r#"{"server":"http://127.0.0.1:7777","machine_id":3,"token":"t","roots":[]}"#,
         )
         .unwrap();
-        // ... and before there was a shell switch, as the shell on.
+        // ... and before there was a shell switch, as the shell on; before MCP, as running none.
         let old = load(&path).unwrap();
-        assert!(old.models.is_none() && old.shell);
-        // On, the switch isn't written, so the file reads the same in an older program.
+        assert!(old.models.is_none() && old.shell && old.mcp.is_empty());
+        // On, the switch isn't written, nor are no MCP servers, so the file reads the same in an
+        // older program.
         save(&path, &old).unwrap();
-        assert!(!std::fs::read_to_string(&path).unwrap().contains("shell"));
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !saved.contains("shell") && !saved.contains("mcp"),
+            "{saved}"
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -2136,6 +2400,7 @@ mod tests {
             models: None,
             shell: true,
             lock: None,
+            mcp: BTreeMap::new(),
         };
         save(&path, &config).unwrap();
         let shared = Shared::new(dir.path().join("data"), Roots::Under(config.roots.clone()));
@@ -2149,16 +2414,19 @@ mod tests {
             )
         };
         // Unchanged: nothing to apply or tell.
-        assert_eq!(watch.check(&shared), None);
+        assert_eq!(watch.check(&shared, &no_mcp()), None);
         assert!(matches!(listed(&b), Answer::Folders(Ok(_))));
 
         // `unshare b`: the next request in it is refused, with no restart.
         config.roots = vec![a.clone()];
         save(&path, &config).unwrap();
-        assert_eq!(watch.check(&shared), Some(vec![SharedFolder::of(&a)]));
+        assert_eq!(
+            watch.check(&shared, &no_mcp()),
+            Some(vec![SharedFolder::of(&a)])
+        );
         assert!(matches!(listed(&b), Answer::Folders(Err(why)) if why.contains("isn't shared")));
         assert!(matches!(listed(&a), Answer::Folders(Ok(_))));
-        assert_eq!(watch.check(&shared), None);
+        assert_eq!(watch.check(&shared, &no_mcp()), None);
 
         // `shell off`: the next shell call is refused, with no restart; `shell on` undoes it.
         let shell = || {
@@ -2175,24 +2443,27 @@ mod tests {
         assert!(matches!(shell(), Answer::Ran(_)));
         config.shell = false;
         save(&path, &config).unwrap();
-        assert!(watch.check(&shared).is_some());
+        assert!(watch.check(&shared, &no_mcp()).is_some());
         assert!(matches!(shell(), Answer::Refused(why) if why == protocol::SHELL_OFF));
         config.shell = true;
         save(&path, &config).unwrap();
-        assert!(watch.check(&shared).is_some());
+        assert!(watch.check(&shared, &no_mcp()).is_some());
         assert!(matches!(shell(), Answer::Ran(_)));
 
         // A hand edit that doesn't parse serves nothing, saying so without the file's path.
         std::fs::write(&path, "{").unwrap();
-        assert_eq!(watch.check(&shared), Some(vec![]));
+        assert_eq!(watch.check(&shared, &no_mcp()), Some(vec![]));
         assert!(matches!(listed(&a), Answer::Folders(Err(why)) if why == CONFIG_BROKEN));
         // Fixed, it serves again.
         save(&path, &config).unwrap();
-        assert_eq!(watch.check(&shared), Some(vec![SharedFolder::of(&a)]));
+        assert_eq!(
+            watch.check(&shared, &no_mcp()),
+            Some(vec![SharedFolder::of(&a)])
+        );
         assert!(matches!(listed(&a), Answer::Folders(Ok(_))));
         // Gone, it serves nothing.
         std::fs::remove_file(&path).unwrap();
-        assert_eq!(watch.check(&shared), Some(vec![]));
+        assert_eq!(watch.check(&shared, &no_mcp()), Some(vec![]));
         assert!(matches!(listed(&a), Answer::Folders(Err(why)) if why == CONFIG_BROKEN));
     }
 
@@ -2245,6 +2516,7 @@ mod tests {
                 passkeys: vec![pinned],
                 pinned_at: 0,
             }),
+            mcp: BTreeMap::new(),
         };
         save(&path, &config).unwrap();
         let back = load(&path).unwrap();
@@ -2290,7 +2562,7 @@ mod tests {
         let mut watch = ConfigWatch::new(path.clone(), stamp_of(&path), &back);
         config.lock = None;
         save(&path, &config).unwrap();
-        assert!(watch.check(&shared).is_some());
+        assert!(watch.check(&shared, &no_mcp()).is_some());
         assert!(matches!(write(), Answer::Ran(_)));
         assert_eq!(lock_state(&shared), LockState::Off);
     }
@@ -2318,6 +2590,7 @@ mod tests {
             models: None,
             shell: true,
             lock: None,
+            mcp: BTreeMap::new(),
         };
         save(&path, &config).unwrap();
         let shared = Shared::new(dir.path().join("data"), Roots::Under(vec![a.clone()]));
@@ -2334,7 +2607,7 @@ mod tests {
                 .contains("at least one passkey")
         );
         save(&path, &config).unwrap();
-        assert_eq!(watch.check(&shared), Some(vec![]));
+        assert_eq!(watch.check(&shared, &no_mcp()), Some(vec![]));
         let listed = protocol::serve(
             Op::ListFolder {
                 path: Some(text(&a).to_owned()),
@@ -2362,6 +2635,7 @@ mod tests {
             models: None,
             shell: true,
             lock: None,
+            mcp: BTreeMap::new(),
         };
         save(&path, &config).unwrap();
         let shared = Shared::new(dir.path().join("data"), Roots::Under(vec![a.clone()]));
@@ -2381,13 +2655,16 @@ mod tests {
                 .unwrap();
         };
         set_time(&path);
-        assert_eq!(watch.check(&shared), Some(vec![]));
-        assert_eq!(watch.check(&shared), None);
+        assert_eq!(watch.check(&shared, &no_mcp()), Some(vec![]));
+        assert_eq!(watch.check(&shared, &no_mcp()), None);
         // Fixed without changing its time or size, as a permission fix would be: served again.
         std::fs::write(&path, &good).unwrap();
         set_time(&path);
-        assert_eq!(watch.check(&shared), Some(vec![SharedFolder::of(&a)]));
-        assert_eq!(watch.check(&shared), None);
+        assert_eq!(
+            watch.check(&shared, &no_mcp()),
+            Some(vec![SharedFolder::of(&a)])
+        );
+        assert_eq!(watch.check(&shared, &no_mcp()), None);
     }
 
     /// An isolated machine's config is root's and the program's user may only read it; a
@@ -2408,6 +2685,7 @@ mod tests {
             models: None,
             shell: true,
             lock: None,
+            mcp: BTreeMap::new(),
         };
         save(&path, &config).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();

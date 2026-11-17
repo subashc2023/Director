@@ -21,7 +21,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 
 use crate::Outcome;
 
@@ -56,7 +56,7 @@ pub enum Era {
 }
 
 /// A tool as a server lists it: the parts the model is offered.
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ListedTool {
     pub name: String,
@@ -65,7 +65,7 @@ pub struct ListedTool {
 }
 
 /// A server's tools: those that can be read, and why any can't.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Listed {
     pub tools: Vec<ListedTool>,
     pub problems: Vec<String>,
@@ -110,6 +110,8 @@ struct State {
     pending: HashMap<u64, oneshot::Sender<Response>>,
     /// Why the connection closed, once it has: nothing more is answered.
     closed: Option<String>,
+    /// A legacy server said its tools changed (`Client::take_list_changed`).
+    list_changed: bool,
 }
 
 fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
@@ -140,7 +142,6 @@ struct Conn {
 pub struct Client {
     conn: Conn,
     era: Era,
-    list_changed: Arc<Notify>,
 }
 
 impl Client {
@@ -154,25 +155,15 @@ impl Client {
     {
         let (out, lines) = mpsc::channel(OUTGOING);
         let state = Arc::new(Mutex::new(State::default()));
-        let list_changed = Arc::new(Notify::new());
         tokio::spawn(write_lines(writer, lines, Arc::clone(&state)));
-        tokio::spawn(read_lines(
-            reader,
-            Arc::clone(&state),
-            out.downgrade(),
-            Arc::clone(&list_changed),
-        ));
+        tokio::spawn(read_lines(reader, Arc::clone(&state), out.downgrade()));
         let conn = Conn {
             out,
             state,
             next_id: AtomicU64::new(1),
         };
         let era = conn.probe(probe_wait).await?;
-        Ok(Client {
-            conn,
-            era,
-            list_changed,
-        })
+        Ok(Client { conn, era })
     }
 
     pub fn era(&self) -> &Era {
@@ -184,11 +175,11 @@ impl Client {
         lock(&self.conn.state).closed.clone()
     }
 
-    /// Returns once a legacy server says its tools changed (`notifications/tools/list_changed`),
-    /// at once if it said so since the last return. A modern server says so only over
-    /// `subscriptions/listen`, which this client doesn't open.
-    pub async fn list_changed(&self) {
-        self.list_changed.notified().await;
+    /// Whether a legacy server said its tools changed (`notifications/tools/list_changed`) since
+    /// this was last asked. A modern server says so only over `subscriptions/listen`, which this
+    /// client doesn't open.
+    pub fn take_list_changed(&self) -> bool {
+        std::mem::take(&mut lock(&self.conn.state).list_changed)
     }
 
     /// The server's tools, every page of them. The error says why they can't be listed.
@@ -586,7 +577,6 @@ async fn read_lines<R: AsyncRead + Unpin>(
     reader: R,
     state: Arc<Mutex<State>>,
     out: mpsc::WeakSender<String>,
-    list_changed: Arc<Notify>,
 ) {
     let mut reader = BufReader::new(reader);
     let mut line = Vec::new();
@@ -628,7 +618,7 @@ async fn read_lines<R: AsyncRead + Unpin>(
                     let _ = out.try_send(reply.to_string());
                 }
             }
-            (Some("notifications/tools/list_changed"), None) => list_changed.notify_one(),
+            (Some("notifications/tools/list_changed"), None) => lock(&state).list_changed = true,
             // Progress, log messages and the rest: nothing here shows them.
             (Some(_), None) => {}
             (None, Some(id)) => {
@@ -982,8 +972,11 @@ mod tests {
         let client = within(Client::connect(read, write, PROBE_WAIT))
             .await
             .unwrap();
+        assert!(!client.take_list_changed());
         within(client.list_tools()).await.unwrap();
-        within(client.list_changed()).await;
+        // Said before the list's answer, so read by now; and once only.
+        assert!(client.take_list_changed());
+        assert!(!client.take_list_changed());
         let deadline = tokio::time::Instant::now() + LIMIT;
         while got.lock().unwrap().len() < 6 {
             assert!(

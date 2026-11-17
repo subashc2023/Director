@@ -24,8 +24,9 @@ regex = "=1.13.1"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
-# `io-util`: the MCP client's line reading and writing (`mcp`).
-tokio = { version = "1.54.1", features = ["io-util", "macros", "rt-multi-thread", "signal", "sync", "time"] }
+# `io-util` and `process`: the MCP servers a machine runs, and the client's line reading and
+# writing (`mcp_servers`, `mcp`).
+tokio = { version = "1.54.1", features = ["io-util", "macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
 # The program's link to its server, a WebSocket: the library and version axum's `ws` uses on the
 # server's end, with rustls and the OS's root certificates.
 tokio-tungstenite = { version = "=0.29.0", default-features = false, features = ["connect", "rustls-tls-native-roots"] }
