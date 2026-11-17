@@ -2,8 +2,8 @@
 
 Status: **approved 2026-11-17 with every pick** ("Approve with picks"), and **built the same
 day**: steps 1–4 are `ba5b5de`, `382d027`, `be615c5` and `270e0f8`, and step 5 is the commit
-that adds this line. The end-to-end check passed. Not pushed or deployed: each needs your
-go-ahead. Parent:
+that adds this line. The end-to-end check passed. Pushed and deployed 2026-11-17 with your
+go-ahead (`4159b97`, live as `director-0.1.0-4159b97a44`; see "Deploy" under Progress). Parent:
 `plans/polish-run.md`, open question 1 ("Serving downloads gets a plan of its own"). The two
 build spikes below ran in scratch folders and changed nothing in the repo.
 
@@ -90,6 +90,29 @@ build spikes below ran in scratch folders and changed nothing in the repo.
        - Settings → Machines showed `e2e-windows` online, and its shared folder listed
          `hello-windows` through the link.
   5. **No downloads:** checked in step 2, on the same `directord` build.
+- **Deploy, 2026-11-17 08:11 UTC, with your go-ahead:** `4159b97` to director.subash.us as
+  `director-0.1.0-4159b97a44` (19.07 MB), by `release-linux.ps1` and `upgrade.sh`, as for `eb9edaa`.
+  - **Before:** the box was quiet (no turns or streams, load 0.15, one machine linked). Neither
+    `deploy/` nor the schema changed since `eb9edaa`. The box's units match the kit except the
+    bridge socket's address, which `install.sh` set. The tarball holds both downloads at the
+    sizes above.
+  - **The run:** the sum checked on the box. `upgrade.sh` took `pre-upgrade-20261117T081108Z.db`,
+    switched and passed its health check in 1.7 s. The old daemon stopped at 08:11:08.582 and the
+    new one listened at 08.709; machine 3 relinked at 10.081. The script pruned the oldest release
+    (`a0737b2450`) and the previous pre-upgrade snapshot.
+  - **After:**
+    - the startup line offers `director-machine-linux-x86_64` and
+      `director-machine-windows-x86_64.exe` from the release's own `downloads/`;
+    - schema 39 and `quick_check` ok, on both the snapshot and the live database;
+    - 0 restarts and 0 warnings or errors;
+    - from TOWER, all 81 tries of the public `/api/health` answered 200, one every 0.5 s across
+      the restart;
+    - without a login, GET and HEAD on both targets, and GET with a made-up code, answer 401 "sign
+      in first, or send a live join code";
+    - the live site serves this build's `shell-main-TO9bQ7X6.js`, which has "Already installed";
+    - the other sites answered 200, 307 or 404 at their roots, as at the last deploy.
+  - **Rollback:** point `current` back at `director-0.1.0-eb9edaaa01` and restart `directord`.
+    No migration ran, so the snapshot isn't needed for it.
 
 ### Not verified
 
@@ -98,12 +121,19 @@ build spikes below ran in scratch folders and changed nothing in the repo.
 - Ubuntu 22.04 and RHEL 9 by name. Bullseye's glibc 2.31 is older than either, and the build
   links no glibc anyway.
 - The README's mDNS note is from musl's documented resolver, not a test.
+- A signed-in download, or one with a live code, on the live site: it needs your sign-in, and a
+  code is a row in the live database. The same code passed the end-to-end check above.
 
 ### Follow-ups found while building
 
 - "starting the HTTP client: builder error" should say the computer has no CA certificates.
 - README's Check section lists only some of the web checks: `check:visibility`, `check:picker`,
   `check:folders`, `check:api` and now `check:downloads` aren't named.
+- `release-linux.ps1`'s check of the image's Rust version passes when Docker isn't running:
+  `docker run` prints nothing, and `$null -notlike "rustc 1.98.1 *"` is false. Found at deploy,
+  when Docker Desktop was stopped; the Linux build then failed on Docker, so no release came out
+  wrong, but the Windows build ran first for nothing. The check should stop on `docker run`'s
+  exit code.
 
 ## Goal
 
