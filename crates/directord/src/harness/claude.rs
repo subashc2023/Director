@@ -233,8 +233,9 @@ impl Claude {
 }
 
 /// What a call of Claude Code's asks to do, in Director's terms; `None` for a tool Director
-/// doesn't decide. Its commands run in `cwd`, the first folder: `--restricted` puts its shell back
-/// there after each one. The driver reads stored calls the same way (`harness::asked_of`).
+/// doesn't decide. Its commands run in `cwd`, the first folder: its shell goes back there after
+/// each one ("Shell cwd was reset to …"). The driver reads stored calls the same way
+/// (`harness::asked_of`).
 pub fn asked(tool: &str, input: &Value, cwd: &str) -> Option<Asked> {
     let text = |name: &str| input[name].as_str().map(str::to_owned);
     match tool {
