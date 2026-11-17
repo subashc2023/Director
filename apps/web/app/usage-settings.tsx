@@ -114,6 +114,8 @@ function sourceLabel(source: SupplySource): string {
       return `${source.name} (machine)`;
     case "removed_machine":
       return "Removed machine";
+    case "harness":
+      return `${source.label} · ${source.machine}`;
     case "reviews":
       return "Sentinel reviews";
   }
@@ -135,6 +137,14 @@ function CostCell({ cost, unpriced }: { cost: number; unpriced: number }) {
       {unpriced > 0 && <small className="muted"> + {unpriced.toLocaleString()} unpriced</small>}
     </td>
   );
+}
+
+/** A source's cost: a harness is paid by its owner's subscription, not here. */
+function SourceCost({ row }: { row: { source: SupplySource; cost: number; unpriced_calls: number } }) {
+  if (row.source.kind === "harness") {
+    return <td className="num muted">subscription</td>;
+  }
+  return <CostCell cost={row.cost} unpriced={row.unpriced_calls} />;
 }
 
 function Supply({ rows }: { rows: SupplyRow[] }) {
@@ -161,7 +171,7 @@ function Supply({ rows }: { rows: SupplyRow[] }) {
                 <td className="num">{row.calls.toLocaleString()}</td>
                 <td className="num">{tokens(row.prompt_tokens)}</td>
                 <td className="num">{tokens(row.completion_tokens)}</td>
-                <CostCell cost={row.cost} unpriced={row.unpriced_calls} />
+                <SourceCost row={row} />
               </tr>
             ))}
           </tbody>
@@ -230,7 +240,7 @@ function Models({ rows }: { rows: ModelRow[] }) {
               <td className="num">{tokens(row.prompt_tokens)}</td>
               <td className="num">{tokens(row.cached_tokens)}</td>
               <td className="num">{tokens(row.completion_tokens)}</td>
-              <CostCell cost={row.cost} unpriced={row.unpriced_calls} />
+              <SourceCost row={row} />
             </tr>
           ))}
         </tbody>

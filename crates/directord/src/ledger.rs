@@ -66,6 +66,15 @@ pub enum SupplySource {
     Machine { id: i64, name: String },
     /// The model server of a machine since removed.
     RemovedMachine,
+    /// A coding CLI on one of the account's machines (`providers::Base::Harness`): the
+    /// provider's id and label, and the machine's: "Codex · TOWER". Paid by its owner's
+    /// subscription, so its cost is 0.
+    Harness {
+        provider: String,
+        label: String,
+        machine_id: i64,
+        machine: String,
+    },
     /// The sentinel's reviews of tool calls.
     Reviews,
 }
@@ -126,7 +135,8 @@ pub const DELETED_CHATS: &str = "Deleted chats";
 /// assistant or compaction entry, and one per review that made any (each its own count of
 /// them), with the chat's tree root (`root`), the team that paid, and where the call went
 /// (`provider`, `machine_id` and `model`; all null for a review); then deleted chats' calls, a
-/// row per group `sessions::delete` kept, with no root.
+/// row per group `sessions::delete` kept, with no root. A harness's replies name no machine
+/// (`chat_store::insert_assistant`): theirs is their chat's, which a harness worker can't move.
 ///
 /// It reads every entry of the account's chats through `chat_entries_by_session`: there is no
 /// index by time. Fine to about a million entries an account; past that, index `created_at`.
@@ -138,10 +148,13 @@ const CALLS: &str = "WITH RECURSIVE
     ),
     calls(root, team_id, review, provider, machine_id, model, calls, unpriced, cost, prompt,
           cached, completion) AS (
-        SELECT mine.root, e.team_id, 0, e.provider, e.model_machine_id, e.model, 1,
-               e.cost_nanos IS NULL, e.cost_nanos, e.prompt_tokens, e.cached_tokens,
+        SELECT mine.root, e.team_id, 0, e.provider,
+               CASE WHEN e.provider IN ('claude-code', 'codex') THEN s.machine_id
+                    ELSE e.model_machine_id END,
+               e.model, 1, e.cost_nanos IS NULL, e.cost_nanos, e.prompt_tokens, e.cached_tokens,
                e.completion_tokens
         FROM mine JOIN chat_entries e ON e.session_id = mine.id
+             JOIN chat_sessions s ON s.id = mine.id
         WHERE e.kind IN ('assistant', 'compaction') AND e.created_at >= ?2
         UNION ALL
         SELECT mine.root, r.team_id, 1, NULL, NULL, NULL, r.model_calls, r.unpriced_calls,
@@ -243,6 +256,14 @@ fn call_source(row: &Row, first: usize) -> rusqlite::Result<SupplySource> {
     let source = match (provider.as_str(), row.get(first + 2)?, row.get(first + 3)?) {
         ("machine", Some(id), Some(name)) => SupplySource::Machine { id, name },
         ("machine", _, _) => SupplySource::RemovedMachine,
+        (id, Some(machine_id), Some(machine)) if providers::harness_of(id).is_some() => {
+            SupplySource::Harness {
+                label: providers::find(id).map_or(id, |def| def.label).to_owned(),
+                provider: provider.clone(),
+                machine_id,
+                machine,
+            }
+        }
         (id, _, _) => SupplySource::Provider {
             // A provider a later build dropped keeps its id as its label.
             label: providers::find(id).map_or(id, |def| def.label).to_owned(),
@@ -317,6 +338,46 @@ mod tests {
         assert_eq!(res.status(), StatusCode::OK);
         let bytes = res.into_body().collect().await.unwrap().to_bytes();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    /// A harness worker's replies are supply of their own, on its chat's machine: "Codex · gufo",
+    /// with its tokens and no cost.
+    #[tokio::test]
+    async fn a_harness_workers_calls_are_supply_on_its_machine() {
+        let db = Db::open_in_memory().unwrap();
+        let ada = db
+            .call(|conn| {
+                let ada = insert_user(conn, "ada@example.com");
+                let mine = teams::personal(conn, ada)?.unwrap().id;
+                conn.execute_batch(&format!(
+                    "INSERT INTO machines (id, user_id, name, os, token_hash)
+                         VALUES (7, {ada}, 'gufo', 'linux', 'h');
+                     INSERT INTO chat_sessions (id, user_id, team_id, title, model, provider,
+                                                machine_id)
+                         VALUES (1, {ada}, {mine}, 'Worker', 'gpt-5.6-luna', 'codex', 7);
+                     INSERT INTO chat_entries (session_id, kind, model, tool_calls, provider,
+                                               team_id, cost_nanos, prompt_tokens,
+                                               completion_tokens)
+                         VALUES (1, 'assistant', 'gpt-5.6-luna', '[]', 'codex', {mine}, 0, 30, 3),
+                                (1, 'assistant', 'gpt-5.6-luna', '[]', 'codex', {mine}, 0, NULL,
+                                 NULL);",
+                    ada = ada.0,
+                ))?;
+                Ok(ada)
+            })
+            .await
+            .unwrap();
+        let ledger = get_ledger(&db, ada).await;
+        let supply = &ledger["supply"][0];
+        assert_eq!(
+            supply["source"],
+            json!({"kind": "harness", "provider": "codex", "label": "Codex", "machine_id": 7,
+                   "machine": "gufo"})
+        );
+        assert_eq!(
+            (&supply["calls"], &supply["cost"], &supply["prompt_tokens"]),
+            (&json!(2), &json!(0), &json!(30))
+        );
     }
 
     /// Ada's foreman and its worker, her plain chat paid by an org's team, her chat whose one

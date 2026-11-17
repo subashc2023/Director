@@ -128,6 +128,8 @@ impl Chat {
             (None, Some(tier)) => tiers.get(tier).cloned(),
             (None, None) => agent_types::model_choice(&kind.model, &tiers),
         };
+        // A harness's `on`, when the choice is one: checked once its machine is known, below.
+        let mut harness_on = None;
         let (provider, model, model_machine) = match chosen {
             None => match &settings.model_machine {
                 Ok(machine) => (
@@ -145,6 +147,10 @@ impl Chat {
                     Err(why) => return Ok(Err(why)),
                 };
                 let on = match (provider.base, choice.on) {
+                    (Base::Harness(_), on) => {
+                        harness_on = Some(on);
+                        None
+                    }
                     (Base::Machine, Some(name)) => {
                         let team = team.id;
                         let named = name.clone();
@@ -186,7 +192,20 @@ impl Chat {
             provider: provider_def,
             machine: model_machine.clone(),
         };
-        if let Err(why) = self.inference.ready(&route) {
+        if let Base::Harness(harness) = provider_def.base {
+            let on = harness_on.flatten();
+            if let Err(why) = harness_hire(role, machine.as_ref(), on.as_deref(), &folders) {
+                return Ok(Err(format!("{}{why}", provider_def.label)));
+            }
+            let id = machine.as_ref().map_or(0, |machine| machine.id);
+            let ready = self
+                .db
+                .call(move |conn| machines::harness_ready(conn, id, harness))
+                .await?;
+            if let Err(why) = ready {
+                return Ok(Err(why.to_string()));
+            }
+        } else if let Err(why) = self.inference.ready(&route) {
             return Ok(Err(why.to_string()));
         }
         let same_model = provider == settings.provider
@@ -235,6 +254,16 @@ impl Chat {
             _ => Vec::new(),
         };
         let tools = agent_types::narrowed(&settings.tools, kind.tools.as_deref(), &mcp);
+        // A harness works by running commands: one that may not can't be a harness worker.
+        if providers::harness_of(&provider).is_some()
+            && (tools.is_hidden("shell") || tools.policy("shell_run") == Policy::Deny)
+        {
+            return Ok(Err(format!(
+                "{} works by running commands, and this hire's shell_run would be hidden or \
+                 denied: hire it with a type that keeps the shell, or on a model",
+                provider_def.label
+            )));
+        }
         let as_kind = match kind.name.as_str() {
             "worker" | "manager" => String::new(),
             name => format!(" as a {name}"),
@@ -413,6 +442,10 @@ impl Chat {
                     .prepare("SELECT id, name, os FROM machines WHERE user_id = ?1 ORDER BY name")?
                     .query_map([user.0], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
                     .collect::<rusqlite::Result<_>>()?;
+                let machines = machines
+                    .into_iter()
+                    .map(|(id, name, os)| Ok((id, name, os, machines::harnesses(conn, id)?)))
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
                 let shared = agents::shared_machines(conn, user, team.id)?;
                 let mut hired = Vec::new();
                 for agent in agents::hired_by(conn, session)? {
@@ -461,11 +494,34 @@ impl Chat {
                                 "online": true, "offers_models": false }),
             );
         }
-        for (id, name, os) in &machines {
-            listed.push(
-                json!({ "name": name, "os": os, "online": self.env.machines.is_online(*id),
-                                "offers_models": self.env.machines.offered(*id).is_some() }),
-            );
+        for (id, name, os, harnesses) in &machines {
+            let mut machine = json!({ "name": name, "os": os,
+                "online": self.env.machines.is_online(*id),
+                "offers_models": self.env.machines.offered(*id).is_some() });
+            if !harnesses.is_empty() {
+                machine["harnesses"] = harnesses
+                    .iter()
+                    .map(|report| {
+                        let provider = match report.kind {
+                            director_machine::harness::HarnessKind::Claude => {
+                                providers::CLAUDE_CODE_PROVIDER
+                            }
+                            director_machine::harness::HarnessKind::Codex => {
+                                providers::CODEX_PROVIDER
+                            }
+                        };
+                        let models: Vec<&str> = report
+                            .models
+                            .iter()
+                            .map(|model| model.id.as_str())
+                            .collect();
+                        json!({ "provider": provider, "version": report.version,
+                                "models": models, "problems": report.problems })
+                    })
+                    .collect();
+                machine["harnesses_note"] = json!(HARNESSES_NOTE);
+            }
+            listed.push(machine);
         }
         // Shared with its team: for models only, and named with their owner.
         for machine in &shared {
@@ -479,7 +535,7 @@ impl Chat {
         type Labelled = (OnMachine, String);
         let model_machines: Vec<Labelled> = machines
             .iter()
-            .map(|(id, name, os)| {
+            .map(|(id, name, os, _)| {
                 let machine = OnMachine {
                     id: *id,
                     name: name.clone(),
@@ -622,4 +678,43 @@ impl Chat {
         });
         Ok(Outcome::ok(overview.to_string()))
     }
+}
+
+/// What the overview says of a machine's harnesses.
+const HARNESSES_NOTE: &str = "Claude Code or Codex on this machine, signed in to its owner's \
+    subscription: no budget is spent. Workers only, in folders on this machine: hire with model \
+    {provider, model}, machine and folders here. Each command it runs goes through the hire's \
+    shell_run policy and the sentinel.";
+
+/// Why a hire on a harness can't be, after its provider's label: it must be a worker, on one of
+/// the account's own machines (the hire's: `on` may only name it), in folders there.
+fn harness_hire(
+    role: Role,
+    machine: Option<&OnMachine>,
+    on: Option<&str>,
+    folders: &[String],
+) -> Result<(), String> {
+    if role != Role::Worker {
+        return Err(" runs only workers: leave role out, or name a worker type".to_owned());
+    }
+    let Some(machine) = machine else {
+        return Err(
+            " runs on one of your machines: give machine, as agents_overview lists \
+                    it, and folders there"
+                .to_owned(),
+        );
+    };
+    if let Some(on) = on.filter(|on| *on != machine.name) {
+        return Err(format!(
+            " runs on the hire's own machine, {}: leave on out, or give machine {on:?} too",
+            machine.name
+        ));
+    }
+    if folders.is_empty() {
+        return Err(format!(
+            " works in folders: give folders on {}",
+            machine.name
+        ));
+    }
+    Ok(())
 }

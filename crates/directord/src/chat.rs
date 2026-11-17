@@ -14202,6 +14202,109 @@ mod tests {
         assert!(hired_by(&h, SESSION).await.is_empty());
     }
 
+    /// A hire on a harness is a worker on the hirer's own machine, in folders there, on a harness
+    /// that machine offers; the overview lists what each machine offers.
+    #[tokio::test]
+    async fn a_hire_on_a_harness_is_a_worker_on_a_machine_that_offers_it() {
+        let codex = json!({ "provider": "codex", "model": "gpt-5.6-luna" });
+        let calls = [
+            (
+                "a",
+                json!({ "brief": "x", "budget_usd": 0.01, "role": "manager", "model": codex }),
+            ),
+            (
+                "b",
+                json!({ "brief": "x", "budget_usd": 0.01,
+                        "model": { "provider": "codex", "model": "gpt-5.6-luna", "on": "OTHER" } }),
+            ),
+            (
+                "c",
+                json!({ "brief": "x", "budget_usd": 0.01,
+                        "model": { "provider": "claude-code", "model": "opus" } }),
+            ),
+            (
+                "d",
+                json!({ "brief": "x", "budget_usd": 0.01, "model": codex }),
+            ),
+            ("e", json!({})),
+        ]
+        .map(|(id, args)| (id, args.to_string()));
+        let refs: Vec<(&str, &str, &str)> = calls
+            .iter()
+            .map(|(id, args)| match *id {
+                "e" => (*id, "agents_overview", args.as_str()),
+                _ => (*id, "agents_delegate", args.as_str()),
+            })
+            .collect();
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            calls_reply(&refs),
+            text_reply("Done."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let user = h.user;
+        h.db.call(move |conn| {
+            let report = r#"[{"kind":"codex","version":"0.153.4","models":[{"id":"gpt-5.6-luna","label":"Luna","efforts":["low"]}],"problems":[],"warnings":[]}]"#;
+            let machine: i64 = conn.query_row(
+                "INSERT INTO machines (user_id, name, os, token_hash, harnesses_json)
+                 VALUES (?1, 'TOWER', 'windows', 'hash', ?2) RETURNING id",
+                rusqlite::params![user.0, report],
+                |row| row.get(0),
+            )?;
+            conn.execute(
+                r#"UPDATE chat_sessions SET machine_id = ?2, folders = '["C:\\work"]' WHERE id = ?1"#,
+                rusqlite::params![SESSION, machine],
+            )
+        })
+        .await
+        .unwrap();
+
+        let got = results(&h.say("hire").await);
+        let said: Vec<&str> = got.iter().map(|(_, output, _)| output.as_str()).collect();
+        assert_eq!(
+            said[0],
+            "Codex runs only workers: leave role out, or name a worker type"
+        );
+        assert_eq!(
+            said[1],
+            "Codex runs on the hire's own machine, TOWER: leave on out, or give machine \"OTHER\" too"
+        );
+        assert_eq!(
+            said[2],
+            "Claude Code isn't offered on this chat's machine: run `director-machine harness add \
+             claude` there"
+        );
+        assert!(!got[3].2, "{}", said[3]);
+        let overview: Value = serde_json::from_str(said[4]).unwrap();
+        let tower = overview["machines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|machine| machine["name"] == "TOWER")
+            .unwrap();
+        assert_eq!(tower["harnesses"][0]["provider"], "codex");
+        assert_eq!(tower["harnesses"][0]["models"], json!(["gpt-5.6-luna"]));
+        let hired = hired_by(&h, SESSION).await;
+        assert_eq!(hired.len(), 1);
+        let worker = hired[0];
+        let (provider, folders): (String, String) =
+            h.db.call(move |conn| {
+                conn.query_row(
+                    "SELECT provider, folders FROM chat_sessions WHERE id = ?1",
+                    [worker],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            (provider.as_str(), folders.as_str()),
+            ("codex", r#"["C:\\work"]"#)
+        );
+    }
+
     #[tokio::test]
     async fn a_hire_and_the_calls_result_are_stored_together_or_not_at_all() {
         let brief = json!({ "brief": "x", "budget_usd": 0.01 }).to_string();

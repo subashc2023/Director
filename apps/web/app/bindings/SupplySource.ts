@@ -3,4 +3,4 @@
 /**
  * Where a supply row's calls went.
  */
-export type SupplySource = { "kind": "provider", id: string, label: string, } | { "kind": "machine", id: number, name: string, } | { "kind": "removed_machine" } | { "kind": "reviews" };
+export type SupplySource = { "kind": "provider", id: string, label: string, } | { "kind": "machine", id: number, name: string, } | { "kind": "removed_machine" } | { "kind": "harness", provider: string, label: string, machine_id: number, machine: string, } | { "kind": "reviews" };
