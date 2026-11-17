@@ -16,7 +16,7 @@ use axum::body::Bytes;
 use director_machine::folders::SharedFolder;
 use director_machine::lock::LockState;
 use director_machine::protocol::{
-    Answer, FromMachine, ModelCall, Offered, Op, Reply, Request, Sent, ToMachine,
+    Answer, FromMachine, Offered, Op, Reply, Request, Sent, ToMachine,
 };
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::Instant;
@@ -243,18 +243,19 @@ impl Relay {
         }
     }
 
-    /// Asks `machine` to make model call `call` (`Op::Model`) and returns its response once it
-    /// begins. `timeout` covers the call to its last byte, as a direct call's does.
+    /// Asks `machine` to do `op`, whose answer streams (a model call, `Op::Model`), and returns
+    /// its response once it begins. `timeout` covers it to its last byte, as a direct call's
+    /// does.
     pub async fn stream(
         &self,
         machine: i64,
-        call: ModelCall,
+        op: impl Into<Op>,
         timeout: Duration,
     ) -> Result<Streamed<'_>, StreamError> {
         let deadline = Instant::now() + timeout;
         let (started, mut start) = oneshot::channel();
         let id = self
-            .queue(machine, Op::Model { call }, Waiter::Head(started))
+            .queue(machine, op.into(), Waiter::Head(started))
             .map_err(StreamError::Relay)?;
         let begun = match tokio::time::timeout_at(deadline, &mut start).await {
             Ok(Ok(begun)) => begun?,
@@ -646,6 +647,7 @@ fn end(line: Line) {
 #[cfg(test)]
 mod tests {
     use director_machine::Outcome;
+    use director_machine::protocol::ModelCall;
 
     use super::*;
 

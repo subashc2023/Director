@@ -151,6 +151,12 @@ pub enum ModelCall {
     Complete { body: String },
 }
 
+impl From<ModelCall> for Op {
+    fn from(call: ModelCall) -> Self {
+        Op::Model { call }
+    }
+}
+
 /// What a machine sends over its link, before it becomes a message: a `FromMachine` as text, or
 /// part of a model call's body as a binary message (`body_frame`).
 #[derive(Debug)]
