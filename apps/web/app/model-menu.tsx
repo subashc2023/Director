@@ -21,6 +21,7 @@ import {
   type ModelMachine,
   type Pick,
 } from "./model-picker";
+import { cuttable } from "./format";
 import { pickable } from "./model-visibility";
 import { providerReady, useShell, type ChatView } from "./shell-state";
 
@@ -161,6 +162,7 @@ export function ModelMenu({ view }: { view: ChatView }) {
   const currentModel = current === null ? undefined : find(currentSource, current.model);
   const level = levelLabel(currentModel, view.effort);
   const name = currentModel?.name ?? view.model ?? "Model";
+  const chip = chipName(view.provider, name);
   const pinned = pins.pins.status === "ready" ? pins.pins.data : [];
   const rules = visibility.rules.status === "ready" ? visibility.rules.data : [];
 
@@ -363,9 +365,11 @@ export function ModelMenu({ view }: { view: ChatView }) {
               : `${labelOf(current.provider)}: ${current.model}`
         }
       >
-        <span className="model-name">{chipName(view.provider, name)}</span>
+        <span className="model-name" data-long={cuttable(chip) ? "" : undefined}>
+          {chip}
+        </span>
         {modelMachine !== undefined && <span className="muted">· {modelMachine.name}</span>}
-        {level !== null && <span className="muted">· {level}</span>}
+        {level !== null && <span className="muted model-level">· {level}</span>}
         <ChevronUp size={14} aria-hidden="true" />
       </button>
       <div

@@ -44,6 +44,30 @@ invite, which waits for you.
     Providers. After saving a placeholder key, the note goes and Send returns. The chip reads
     "Claude Haiku 5.5", titled "OpenRouter: anthropic/claude-haiku-5.5". Nothing was sent with
     the placeholder, and it was removed after.
+- Step 5: phones and narrow widths. Three changes from the pick:
+  - **The breakpoint is the existing 720 px one** (`NARROW` in `prefs.ts`), not a new 40rem.
+    Under it the side columns take no width. A closed sidebar shows only its toggle, at its end
+    of the top bar: the right toggle moved there like the left one, and the logo and account
+    corners hide while their sidebar is closed. Open sidebars cover the page, as before.
+  - **The chips have a floor without padding short labels.** A fixed `min-width` on a
+    non-wrapping label makes the whole text the button's minimum, so it can't shrink. With
+    `min-width: 0` instead, its contents spill over the next chip. So a label longer than seven
+    characters (`cuttable` in `format.ts`, marked `data-long`) breaks anywhere and is clamped to
+    one line. Its minimum is then 7ch: six characters and the ellipsis. Shorter labels stay as
+    they are.
+  - **The chip hides its thinking level under 720 px.** The level is still in its label for
+    screen readers and in the menu. The docked bar is one fixed-height row, so it can't wrap;
+    on the floating card, Send (or the no-key note) wraps under the chips.
+  - Checked in the browser on the QA daemon, with a fake Ollama for a docked chat (nothing sent
+    anywhere else), at 375×812, 800×700 with the chat list open, and 1280×800:
+    - no sideways scroll, and no overlap between the chips and Send;
+    - nothing spills out of a chip, and every icon stays 14 px;
+    - labels show whole where they fit, and long ones keep 7–12 characters and the ellipsis;
+    - short labels ("~", "o3") keep their own width;
+    - on the phone, each sidebar opens over the page with its tabs, the account menu in the
+      left one's footer, and its toggle back in the top bar when closed.
+  - Not covered: below 360 px the docked row's minimum (about 316 px plus the bar's padding)
+    no longer fits, so it scrolls sideways.
 
 ## Goal
 

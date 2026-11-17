@@ -643,18 +643,38 @@ main[data-fill] {
   box-shadow: inset 0 -3px 0 var(--accent);
 }
 
-/* Under 720px the bars are 3rem and an open sidebar covers the page instead of squeezing it. Mirrors NARROW in prefs.ts. */
+/*
+ * Under 720px the bars are 3rem, the side columns take no width, and an open sidebar covers the
+ * page instead of squeezing it. Collapsed, a sidebar shows only its toggle, at its end of the top
+ * bar: its strip's tabs are in the open sidebar's row, and the account menu in the open left
+ * one's footer, so a phone's width goes to the page. Mirrors NARROW in prefs.ts.
+ */
 @media (max-width: 719.98px) {
   :root {
     --bar: 3rem;
   }
 
-  .shell[data-left="open"] {
-    --left-w: var(--bar);
+  .shell,
+  .shell[data-left="open"],
+  .shell[data-right="open"] {
+    --left-w: 0px;
+    --right-w: 0px;
   }
 
-  .shell[data-right="open"] {
-    --right-w: var(--bar);
+  .shell[data-left="closed"] :is(.tl, .side.left, .bl),
+  .shell[data-right="closed"] :is(.side.right, .br) {
+    display: none;
+  }
+
+  .shell[data-right="closed"] .tr {
+    grid-column: 2;
+    justify-self: end;
+    z-index: 1;
+    border: 0;
+  }
+
+  .shell[data-right="closed"] .topbar {
+    padding-right: var(--bar);
   }
 
   .shell[data-left="open"] :is(.tl, .side.left, .bl) {
@@ -689,6 +709,11 @@ main[data-fill] {
   }
 
   .edge {
+    display: none;
+  }
+
+  /* The model chip's thinking level is in its label and the menu; the row needs the room. */
+  .model-button .model-level {
     display: none;
   }
 }
@@ -2460,6 +2485,23 @@ dialog.sheet::backdrop {
   min-width: 0;
 }
 
+/*
+ * The folder and model chips shrink together, down to what each must show (below), before
+ * anything else gives. On the floating card, Send then wraps under them; docked, the bar's one
+ * row holds them (on a phone, with the level left to the menu).
+ */
+.config-chips {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 8px;
+}
+
+.composer.card .config-line {
+  flex-wrap: wrap;
+  row-gap: 8px;
+}
+
 .send {
   display: inline-flex;
   flex: none;
@@ -2487,7 +2529,6 @@ dialog.sheet::backdrop {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  min-width: 0;
   padding: 4px 8px;
   white-space: nowrap;
   background: none;
@@ -2498,6 +2539,26 @@ dialog.sheet::backdrop {
 .folder-button .folder-label {
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/*
+ * A label longer than a cut-short chip shows (`cuttable` in format.ts) may break anywhere but
+ * shows one line, so the chip's smallest width is six characters and the ellipsis, not the whole
+ * label, and it is never cut to nothing. A shorter label stays as it is: a floor would pad it.
+ */
+.model-button .model-name[data-long],
+.folder-button .folder-label[data-long] {
+  display: -webkit-box;
+  min-width: 7ch;
+  white-space: normal;
+  word-break: break-all;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 1;
+}
+
+.model-button svg,
+.folder-button svg {
+  flex: none;
 }
 
 .model-menu,

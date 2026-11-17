@@ -1,3 +1,11 @@
+/**
+ * Whether a composer chip's `label` is longer than what a cut-short chip still shows (six
+ * characters and the ellipsis: app.css's 7ch floor), so it may be cut. A shorter one never is.
+ */
+export function cuttable(label: string): boolean {
+  return Array.from(label).length > 7;
+}
+
 /** "812", "94.8k", "1M": a token count the way a context meter shows it. */
 export function compactTokens(count: number): string {
   if (count >= 1_000_000) return `${Number((count / 1_000_000).toFixed(2))}M`;

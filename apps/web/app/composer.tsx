@@ -185,8 +185,10 @@ function ConfigLine({
   );
   return (
     <div className="config-line">
-      <FolderMenu view={view} />
-      <ModelMenu view={view} />
+      <div className="config-chips">
+        <FolderMenu view={view} />
+        <ModelMenu view={view} />
+      </div>
       {view.running ? (
         stop
       ) : (

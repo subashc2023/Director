@@ -15,6 +15,7 @@ import {
   toggleFolder,
   withSeparator,
 } from "./folder-picker";
+import { cuttable } from "./format";
 import { errorText } from "./load";
 import { LockButton } from "./machine-lock";
 import { useShell, type ChatView } from "./shell-state";
@@ -308,6 +309,7 @@ export function FolderMenu({ view }: { view: ChatView }) {
 
   const cap = { maxHeight: `min(${room.above}px, 70dvh, 32rem)`, maxWidth: `min(${room.right}px, 26rem)` };
   const on = machineName === null ? "" : `${machineName}: `;
+  const label = on + folderLabel(chosen);
   return (
     <>
       <button
@@ -323,9 +325,8 @@ export function FolderMenu({ view }: { view: ChatView }) {
         }
       >
         <Folder size={14} aria-hidden="true" />
-        <span className="folder-label">
-          {on}
-          {folderLabel(chosen)}
+        <span className="folder-label" data-long={cuttable(label) ? "" : undefined}>
+          {label}
         </span>
         <ChevronUp size={14} aria-hidden="true" />
       </button>
