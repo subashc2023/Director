@@ -132,8 +132,11 @@ build spikes below ran in scratch folders and changed nothing in the repo.
 - `release-linux.ps1`'s check of the image's Rust version passes when Docker isn't running:
   `docker run` prints nothing, and `$null -notlike "rustc 1.98.1 *"` is false. Found at deploy,
   when Docker Desktop was stopped; the Linux build then failed on Docker, so no release came out
-  wrong, but the Windows build ran first for nothing. The check should stop on `docker run`'s
-  exit code.
+  wrong, but the Windows build ran first for nothing. Fixed 2026-11-17: the script now stops on
+  `docker run`'s exit code ("docker couldn't run the Rust image: is Docker running?"). Checked on
+  the script's own lines: they passed with Docker stopped before the fix and threw after it, and
+  with a stand-in `docker` they passed on 1.98.1 and threw on another version. Not yet run with
+  the real Docker: Docker Desktop crashed starting, on stale sockets in `%LOCALAPPDATA%\Docker\run`.
 
 ## Goal
 

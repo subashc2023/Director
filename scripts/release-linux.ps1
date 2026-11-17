@@ -23,6 +23,7 @@ $version = ($metadata.packages | Where-Object name -eq "directord").version
 $name = "director-$version-$commit"
 
 $imageRust = docker run --rm $image rustc -V
+if ($LASTEXITCODE -ne 0) { throw "docker couldn't run the Rust image: is Docker running?" }
 if ($imageRust -notlike "rustc $toolchain *") { throw "the image has ${imageRust}: set `$toolchain to its version" }
 cargo "+$toolchain" -V | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "this needs Rust ${toolchain}: rustup toolchain install $toolchain --profile minimal" }
