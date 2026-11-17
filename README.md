@@ -201,8 +201,9 @@ so make them from the public one.
 On a phone, open the public address and use Add to Home Screen (or Install): Director then opens
 in a window of its own, with its icon.
 
-Sign-up, sign-in (both steps), reset links, invite links and machine joins share a limit of 10 a minute per client address
-(then a 429), and failed sign-ins are limited per email too. Behind a proxy the address is the last
+Sign-up, sign-in (both steps), reset links, invite links, machine joins and downloads of
+`director-machine` share a limit of 10 a minute per client address (then a 429), and failed
+sign-ins are limited per email too. Behind a proxy the address is the last
 `X-Forwarded-For` entry, which Caddy and `tailscale serve` set to the client's; a proxy that doesn't
 set it puts every client on one shared limit. Without `DIRECTOR_PUBLIC_URL`, every request counts
 as this computer's. With `DIRECTOR_SIGNUP=open`, accounts are limited only by that, and emails
@@ -340,6 +341,15 @@ The chat's file tools and its `shell` run on that computer.
 ```bash
 cargo build --release -p director-machine
 ```
+
+A server can also hand the program out. A release's `downloads/` folder, beside `directord`,
+holds builds for x86_64 Linux (`director-machine-linux-x86_64`) and Windows
+(`director-machine-windows-x86_64.exe`). The server offers whichever are there:
+- at `/api/machines/download/linux-x86_64` and `/api/machines/download/windows-x86_64`;
+- to a signed-in account, or, without a login, to a join code that's neither used nor expired,
+  sent as `Authorization: Bearer <code>`. The download doesn't use the code up.
+
+Downloads count toward the limit on public requests (see Hosting).
 
 Then, on that computer:
 

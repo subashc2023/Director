@@ -374,8 +374,9 @@ fn is_api_path(path: &str) -> bool {
 
 /// The only `/api` requests that work without a login. Anything not listed here, including
 /// paths that match no route, needs one. A machine's link checks its token instead
-/// (`machines`), and joining checks the join code. An invite's preview shows its link's holder
-/// what it offers before they sign in or up.
+/// (`machines`), and joining checks the join code, as a download of `director-machine` does when
+/// it comes without a login. An invite's preview shows its link's holder what it offers before
+/// they sign in or up.
 fn is_public(method: &Method, path: &str) -> bool {
     match path {
         "/api/health" | "/api/auth" => matches!(*method, Method::GET | Method::HEAD),
@@ -386,15 +387,26 @@ fn is_public(method: &Method, path: &str) -> bool {
         | "/api/auth/reset" => *method == Method::POST,
         "/api/machines/join" | "/api/invites/lookup" => *method == Method::POST,
         "/api/machine/link" | "/api/machine/passkeys" => *method == Method::GET,
-        _ => false,
+        _ => is_download(method, path),
     }
+}
+
+/// `GET` or `HEAD /api/machines/download/{target}`, one segment after the prefix: the
+/// `director-machine` builds (`machines::DownloadTarget`).
+fn is_download(method: &Method, path: &str) -> bool {
+    matches!(*method, Method::GET | Method::HEAD)
+        && path
+            .strip_prefix("/api/machines/download/")
+            .is_some_and(|target| !target.is_empty() && !target.contains('/'))
 }
 
 /// The public requests `PublicLimit` counts: those that cost a password hash (sign-up, sign-in, a
 /// reset) or test a secret (a reset's or an invite's token, a machine's join code, a sign-in's
-/// passkey attempt). A machine's link carries its token, which is checked by a SHA-256 alone.
+/// passkey attempt), and downloads of `director-machine`, which can test a join code and each
+/// send megabytes, so the limit also caps what one address pulls. A machine's link carries its
+/// token, which is checked by a SHA-256 alone.
 fn is_limited(method: &Method, path: &str) -> bool {
-    *method == Method::POST
+    let posted = *method == Method::POST
         && matches!(
             path,
             "/api/auth/signup"
@@ -403,7 +415,8 @@ fn is_limited(method: &Method, path: &str) -> bool {
                 | "/api/auth/reset"
                 | "/api/invites/lookup"
                 | "/api/machines/join"
-        )
+        );
+    posted || is_download(method, path)
 }
 
 /// 429, with `Retry-After`, for an `is_limited` request past its client address's limit, before
@@ -669,6 +682,17 @@ mod tests {
         public_url: Option<PublicUrl>,
         sign_up: SignUpRule,
     ) -> AppState {
+        state_offering(environment, public_url, sign_up, None)
+    }
+
+    /// `state_with`, offering the `director-machine` builds in `downloads`, as `main` does
+    /// with a release's `downloads/` folder.
+    fn state_offering(
+        environment: &[(&str, &str)],
+        public_url: Option<PublicUrl>,
+        sign_up: SignUpRule,
+        downloads: Option<&Path>,
+    ) -> AppState {
         let db = Db::open_in_memory().unwrap();
         // No keys and an address nothing listens on: these tests never reach the model or
         // OpenRouter. The key store shares the app's database, so saved keys persist like real
@@ -683,7 +707,11 @@ mod tests {
         );
         // As `main` builds them for a server with or without a public URL.
         let this_computer = public_url.is_none().then(|| std::env::temp_dir().into());
-        let machines = Arc::new(Machines::new(db.clone(), this_computer));
+        let mut machines = Machines::new(db.clone(), this_computer);
+        if let Some(dir) = downloads {
+            machines = machines.with_downloads(dir);
+        }
+        let machines = Arc::new(machines);
         let inference = Arc::new(Inference::new(
             Arc::clone(&keys),
             PriceBook::new(Arc::clone(&openrouter)),
@@ -1492,6 +1520,166 @@ mod tests {
         }
         let (status, _) = post_unreadable(&app, HOST, "192.0.2.1", "/api/auth/signin").await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    /// Downloads of `director-machine` count toward the same limit, per client address: each
+    /// sends megabytes, and without a login it tests a join code. It counts them before the login
+    /// check, so a refused one counts too.
+    #[tokio::test]
+    async fn machine_downloads_count_toward_the_public_limit() {
+        let app = router(hosted_state(), None).unwrap();
+        let from = [("x-forwarded-for", "203.0.113.7")];
+        let uri = "/api/machines/download/linux-x86_64";
+        for _ in 0..crate::public_limit::PER_MINUTE {
+            let (status, _, _) = send_with(&app, Method::GET, uri, PUBLIC_HOST, &from, None).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+        let (status, _, _) = send_with(&app, Method::HEAD, uri, PUBLIC_HOST, &from, None).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        let (status, _) =
+            post_unreadable(&app, PUBLIC_HOST, "203.0.113.7", "/api/auth/signin").await;
+        assert_eq!(
+            status,
+            StatusCode::TOO_MANY_REQUESTS,
+            "one limit with sign-ins"
+        );
+    }
+
+    /// A folder holding both `director-machine` builds, as a release's `downloads/` does.
+    fn both_builds() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let linux = dir.path().join("director-machine-linux-x86_64");
+        std::fs::write(linux, "linux build").unwrap();
+        let windows = dir.path().join("director-machine-windows-x86_64.exe");
+        std::fs::write(windows, "windows build").unwrap();
+        dir
+    }
+
+    /// A release's `director-machine` builds are listed, and download as files to save for a
+    /// login. Only what the folder holds is offered. (Sign-up and each download count toward the
+    /// public limit, 10 a minute, and every request here is this computer's: stay under it.)
+    #[tokio::test]
+    async fn machine_builds_are_listed_and_download_for_a_login() {
+        let both = both_builds();
+        let state = state_offering(&[], None, SignUpRule::Closed, Some(both.path()));
+        let app = router(state, None).unwrap();
+        let cookie = sign_up_as(&app, EMAIL).await;
+        let login = [("cookie", cookie.as_str())];
+
+        // Listed in order; each downloads under the name the join command runs.
+        let (status, _, body) =
+            send_with(&app, Method::GET, "/api/machines", HOST, &login, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let offered = json!(["linux-x86_64", "windows-x86_64"]);
+        assert_eq!(json_of(&body)["downloads"], offered);
+        for (target, bytes, name) in [
+            ("linux-x86_64", "linux build", "director-machine"),
+            ("windows-x86_64", "windows build", "director-machine.exe"),
+        ] {
+            let uri = format!("/api/machines/download/{target}");
+            let (status, headers, body) =
+                send_with(&app, Method::GET, &uri, HOST, &login, None).await;
+            assert_eq!((status, body.as_str()), (StatusCode::OK, bytes), "{target}");
+            assert_eq!(headers[header::CONTENT_TYPE], "application/octet-stream");
+            let disposition = format!("attachment; filename=\"{name}\"");
+            assert_eq!(headers[header::CONTENT_DISPOSITION], disposition.as_str());
+        }
+        let uri = "/api/machines/download/linux-x86_64";
+        let (status, headers, body) = send_with(&app, Method::HEAD, uri, HOST, &login, None).await;
+        assert_eq!((status, body.as_str()), (StatusCode::OK, ""), "HEAD");
+        assert_eq!(headers[header::CONTENT_LENGTH], "11");
+
+        // Nothing else, whatever the name.
+        for uri in [
+            "/api/machines/download/macos-arm64",
+            "/api/machines/download/director-machine-linux-x86_64",
+            "/api/machines/download/..%2F..%2Fdirector-machine-linux-x86_64",
+        ] {
+            let (status, _, body) = send_with(&app, Method::GET, uri, HOST, &login, None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {body}");
+        }
+
+        // A folder without the Windows build offers Linux alone; without the folder, none.
+        let linux_only = tempfile::tempdir().unwrap();
+        let linux = linux_only.path().join("director-machine-linux-x86_64");
+        std::fs::write(linux, "linux build").unwrap();
+        let uri = "/api/machines/download/windows-x86_64";
+        for (downloads, offered) in [
+            (Some(linux_only.path()), json!(["linux-x86_64"])),
+            (None, json!([])),
+        ] {
+            let state = state_offering(&[], None, SignUpRule::Closed, downloads);
+            let app = signed_in_over(router(state, None).unwrap()).await;
+            let (_, body) = send(&app, Method::GET, "/api/machines", HOST, None).await;
+            assert_eq!(json_of(&body)["downloads"], offered, "{downloads:?}");
+            let (status, _) = send(&app, Method::GET, uri, HOST, None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{downloads:?}");
+        }
+    }
+
+    /// Without a login, a build downloads only for a join code that's neither used nor expired,
+    /// which the download doesn't use up: a computer with no browser fetches the program with the
+    /// code it then joins with. (Under the public limit, as above.)
+    #[tokio::test]
+    async fn machine_builds_download_without_a_login_for_a_live_join_code() {
+        let both = both_builds();
+        let state = state_offering(&[], None, SignUpRule::Closed, Some(both.path()));
+        let db = state.db.clone();
+        let app = router(state, None).unwrap();
+        let cookie = sign_up_as(&app, EMAIL).await;
+        let login = [("cookie", cookie.as_str())];
+
+        // A missing, wrong or malformed code gets nothing, not even whether a build is offered.
+        let uri = "/api/machines/download/windows-x86_64";
+        let wrong = format!("Bearer {}", "ab".repeat(32));
+        for (uri, headers) in [
+            (uri, vec![]),
+            ("/api/machines/download/macos-arm64", vec![]),
+            (uri, vec![("authorization", wrong.as_str())]),
+            (uri, vec![("authorization", "Bearer x")]),
+        ] {
+            let (status, _, _) = send_with(&app, Method::GET, uri, HOST, &headers, None).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri} {headers:?}");
+        }
+
+        // A live code downloads, and still joins after; the join uses it up.
+        let new_code = || async {
+            let uri = "/api/machines/join-codes";
+            let (status, _, body) = send_with(&app, Method::POST, uri, HOST, &login, None).await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            format!("Bearer {}", json_of(&body)["code"].as_str().unwrap())
+        };
+        let bearer = new_code().await;
+        let with_code = [("authorization", bearer.as_str())];
+        let (status, _, body) = send_with(&app, Method::GET, uri, HOST, &with_code, None).await;
+        assert_eq!((status, body.as_str()), (StatusCode::OK, "windows build"));
+        let code = bearer.strip_prefix("Bearer ").unwrap();
+        let join = json!({ "code": code, "name": "Laptop", "os": "windows" });
+        let (status, _, body) = send_with(
+            &app,
+            Method::POST,
+            "/api/machines/join",
+            HOST,
+            &[],
+            Some(join),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let (status, _, _) = send_with(&app, Method::GET, uri, HOST, &with_code, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "used up");
+        // An expired one gets nothing.
+        let late = new_code().await;
+        db.call(|conn| {
+            conn.execute(
+                "UPDATE machine_join_codes SET expires_at = '2000-01-01T00:00:00.000Z'",
+                [],
+            )
+        })
+        .await
+        .unwrap();
+        let with_late = [("authorization", late.as_str())];
+        let (status, _, _) = send_with(&app, Method::GET, uri, HOST, &with_late, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "expired");
     }
 
     /// A server with a public URL answers to that name, through its proxy, and to loopback; its
@@ -3467,7 +3655,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             json_of(&reply),
-            json!({ "this_computer": false, "machines": [] })
+            json!({ "this_computer": false, "machines": [], "downloads": [] })
         );
         // Its keys are its own: the operator's saved key and the deployment's keys don't show,
         // not even as being in the environment.

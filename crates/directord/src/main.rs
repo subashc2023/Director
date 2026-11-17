@@ -189,7 +189,21 @@ async fn run() -> Result<(), BoxError> {
     tracing::info!(%model, "the Director's model");
     // A server with a public URL never offers its own disk to anyone.
     let this_computer = public_url.is_none().then(|| Arc::clone(&data_dir));
-    let machines = Arc::new(machines::Machines::new(db.clone(), this_computer));
+    // A release keeps its `director-machine` builds in `downloads/`, beside this program
+    // (`scripts/release-linux.sh`); a dev build has none.
+    let exe = env::current_exe().map_err(|err| format!("finding this program's path: {err}"))?;
+    let downloads = exe
+        .parent()
+        .expect("a program's path has a folder")
+        .join("downloads");
+    let machines =
+        Arc::new(machines::Machines::new(db.clone(), this_computer).with_downloads(&downloads));
+    let offered: Vec<_> = machines
+        .downloads()
+        .into_iter()
+        .map(machines::DownloadTarget::file)
+        .collect();
+    tracing::info!(folder = %downloads.display(), ?offered, "director-machine builds to download");
     let inference = Arc::new(inference::Inference::new(
         Arc::clone(&keys),
         pricing::PriceBook::new(Arc::clone(&openrouter)),

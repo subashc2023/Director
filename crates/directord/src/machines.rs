@@ -5,15 +5,18 @@
 //! computer", served in process, and only on a server without a public URL.
 //!
 //! The route a machine calls (`/api/machine/link`) takes only its token, never a login; every
-//! other route here takes only a login. `/api/machines/join` takes the join code.
+//! other route here takes only a login. `/api/machines/join` takes the join code, and
+//! `/api/machines/download/{target}` a login or the join code.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::body::Body;
+use axum::extract::rejection::PathRejection;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path as UrlPath, Query, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::extract::{Path as UrlPath, Query, Request, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
 use axum::routing::{get, patch, post, put};
 use axum::{Extension, Json, Router};
@@ -26,10 +29,11 @@ use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use tower_http::services::ServeFile;
 use ts_rs::TS;
 use webauthn_rs::prelude::{PublicKeyCredential, RequestChallengeResponse};
 
-use crate::auth::{self, UserId};
+use crate::auth::{self, Caller, UserId};
 use crate::db::Db;
 use crate::http::ApiError;
 use crate::passkeys;
@@ -76,6 +80,9 @@ pub struct Machines {
     /// `PING_EVERY` and `SILENT_FOR`, which tests shorten.
     ping_every: Duration,
     silent_for: Duration,
+    /// The `director-machine` builds this server offers, each with its file, in
+    /// `DownloadTarget::ALL`'s order (`with_downloads`).
+    downloads: Vec<(DownloadTarget, PathBuf)>,
 }
 
 /// A machine a session's folders are on.
@@ -124,6 +131,9 @@ pub struct MachineList {
     pub this_computer: bool,
     /// The caller's machines, by name.
     pub machines: Vec<Machine>,
+    /// The `director-machine` builds this server offers for download, in `DownloadTarget::ALL`'s
+    /// order; none on a server without them (a dev build, or a release made before them).
+    pub downloads: Vec<DownloadTarget>,
 }
 
 /// `GET /api/teams/:id/machines`: a machine whose models the team's chats may run on because its
@@ -150,6 +160,40 @@ pub struct JoinCode {
     /// For `director-machine join <server> <code>`: works once, until `expires_at`.
     pub code: String,
     pub expires_at: String,
+}
+
+/// A `director-machine` build this server offers (`GET /api/machines/download/{target}`): a file
+/// in a release's `downloads/` folder, beside the running `directord`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub enum DownloadTarget {
+    /// For x86_64 Linux.
+    #[serde(rename = "linux-x86_64")]
+    LinuxX86_64,
+    /// For x86_64 Windows.
+    #[serde(rename = "windows-x86_64")]
+    WindowsX86_64,
+}
+
+impl DownloadTarget {
+    /// In the order `MachineList::downloads` lists them.
+    pub const ALL: [Self; 2] = [Self::LinuxX86_64, Self::WindowsX86_64];
+
+    /// Its file in a release's `downloads/` folder, as `scripts/release-linux.sh` names it.
+    pub fn file(self) -> &'static str {
+        match self {
+            Self::LinuxX86_64 => "director-machine-linux-x86_64",
+            Self::WindowsX86_64 => "director-machine-windows-x86_64.exe",
+        }
+    }
+
+    /// The name it downloads as: the program the join command runs.
+    fn saved_as(self) -> &'static str {
+        match self {
+            Self::LinuxX86_64 => "director-machine",
+            Self::WindowsX86_64 => "director-machine.exe",
+        }
+    }
 }
 
 #[derive(Deserialize, TS)]
@@ -219,7 +263,24 @@ impl Machines {
                 .map(|data_dir| Arc::new(Shared::new(data_dir.to_path_buf(), Roots::All))),
             ping_every: PING_EVERY,
             silent_for: SILENT_FOR,
+            downloads: Vec::new(),
         }
+    }
+
+    /// The same, offering the `director-machine` builds in `dir`, a release's `downloads/`
+    /// folder: each `DownloadTarget` whose file is there. A missing folder offers none.
+    pub fn with_downloads(self, dir: &Path) -> Self {
+        let downloads = DownloadTarget::ALL
+            .into_iter()
+            .map(|target| (target, dir.join(target.file())))
+            .filter(|(_, file)| file.is_file())
+            .collect();
+        Self { downloads, ..self }
+    }
+
+    /// The builds `with_downloads` found, in `DownloadTarget::ALL`'s order.
+    pub fn downloads(&self) -> Vec<DownloadTarget> {
+        self.downloads.iter().map(|(target, _)| *target).collect()
     }
 
     /// The same, with a link pinged every `ping_every` and closed once silent for `silent_for`,
@@ -477,6 +538,34 @@ impl Machines {
             })
             .await?;
         machine.ok_or_else(unauthorized)
+    }
+
+    /// Whether the request carries a join code (`Authorization: Bearer <code>`) that's neither
+    /// used nor expired. The code stays usable.
+    async fn join_code_is_live(&self, headers: &HeaderMap) -> Result<bool, ApiError> {
+        let code = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .filter(|code| auth::is_token_shaped(code));
+        let Some(code) = code else {
+            return Ok(false);
+        };
+        let code_hash = auth::hash_token(code);
+        let live = self
+            .db
+            .call(move |conn| {
+                conn.query_row(
+                    &format!(
+                        "SELECT EXISTS (SELECT 1 FROM machine_join_codes
+                                        WHERE code_hash = ?1 AND expires_at > {NOW})"
+                    ),
+                    [&code_hash],
+                    |row| row.get(0),
+                )
+            })
+            .await?;
+        Ok(live)
     }
 }
 
@@ -787,6 +876,7 @@ pub fn routes() -> Router<Arc<Machines>> {
         .route("/machines", get(list))
         .route("/machines/join-codes", post(new_join_code))
         .route("/machines/join", post(join))
+        .route("/machines/download/{target}", get(download))
         .route("/machines/{id}", patch(rename).delete(remove))
         .route(
             "/machines/{id}/model-teams/{team}",
@@ -1053,6 +1143,7 @@ async fn list(
     Ok(Json(MachineList {
         this_computer,
         machines: listed,
+        downloads: machines.downloads(),
     }))
 }
 
@@ -1152,6 +1243,54 @@ async fn join(
     let machine_id = joined.ok_or_else(bad_code)?;
     tracing::info!(machine_id, "machine joined");
     Ok((StatusCode::CREATED, Json(Joined { machine_id, token })))
+}
+
+/// `GET /api/machines/download/{target}`: a `director-machine` build this server offers, as a
+/// file to save. For a login or, with none, a join code that's neither used nor expired
+/// (`Authorization: Bearer <code>`), which this doesn't use up: a computer with no browser fetches
+/// the program with the code it then joins with. 401 with neither, 404 for a build this server
+/// doesn't offer.
+async fn download(
+    State(machines): State<Arc<Machines>>,
+    Extension(Caller(caller)): Extension<Caller>,
+    target: Result<UrlPath<DownloadTarget>, PathRejection>,
+    req: Request,
+) -> Result<Response, ApiError> {
+    if caller.is_none() && !machines.join_code_is_live(req.headers()).await? {
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "sign in first, or send a live join code",
+        ));
+    }
+    let no_such_download = || ApiError::new(StatusCode::NOT_FOUND, "no such download");
+    // A name that isn't a `DownloadTarget` is one more build this server doesn't offer; the
+    // target only ever picks a file from `downloads`, so nothing in it reaches a path.
+    let UrlPath(target) = target.map_err(|_| no_such_download())?;
+    let (_, file) = machines
+        .downloads
+        .iter()
+        .find(|(offered, _)| *offered == target)
+        .ok_or_else(no_such_download)?;
+    let res = ServeFile::new(file).try_call(req).await.map_err(|err| {
+        tracing::error!(error = %err, file = %file.display(), "reading a download failed");
+        ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+    })?;
+    // Its file was there at startup; a release's files don't go while it runs.
+    if res.status() == StatusCode::NOT_FOUND {
+        return Err(no_such_download());
+    }
+    let mut res = res.map(Body::new);
+    let headers = res.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    let disposition = format!("attachment; filename=\"{}\"", target.saved_as());
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_str(&disposition).expect("a file name in plain ASCII"),
+    );
+    Ok(res)
 }
 
 /// `PATCH /api/machines/:id`: renames one of the caller's machines.
