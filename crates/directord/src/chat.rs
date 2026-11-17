@@ -4633,10 +4633,10 @@ mod tests {
             panic!("expected a tool result, got {:?}", entries[2]);
         };
         assert_eq!(tool_name, "usage_openrouter_credits");
-        // Both sections failed, each naming the variable to set, so the call is an error.
+        // Both sections failed, each naming the key to add, so the call is an error.
         assert!(is_error);
-        assert!(output.contains("OPENROUTER_MANAGEMENT_KEY"), "{output}");
-        assert!(output.contains("OPENROUTER_API_KEY"), "{output}");
+        assert!(output.contains("No OpenRouter Management key"), "{output}");
+        assert!(output.contains("No OpenRouter API key"), "{output}");
         let sent = h.request_messages(1);
         assert_eq!(sent.last().unwrap()["role"], "tool");
         assert_eq!(sent.last().unwrap()["content"], output.as_str());
@@ -5896,10 +5896,12 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-        // The message names both ways to set the key.
+        // The message says where to add the key.
         let message = body["error"].as_str().unwrap();
-        assert!(message.contains("OPENROUTER_API_KEY"), "{message}");
-        assert!(message.contains("Settings → Providers"), "{message}");
+        assert_eq!(
+            message,
+            "No OpenRouter API key: add one in Settings → Providers."
+        );
         let (status, _) = call(
             &app,
             Method::POST,
@@ -7556,7 +7558,7 @@ mod tests {
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
             body["error"],
-            "No OpenAI API key: add one in Settings → Providers or set OPENAI_API_KEY"
+            "No OpenAI API key: add one in Settings → Providers."
         );
         let (status, _) = call(
             &app,
@@ -11647,7 +11649,7 @@ mod tests {
             body["error"]
                 .as_str()
                 .unwrap()
-                .contains("OPENROUTER_API_KEY")
+                .contains("No OpenRouter API key")
         );
         let waiting: Option<String> = db
             .call(|conn| {

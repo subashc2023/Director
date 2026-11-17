@@ -1,6 +1,12 @@
 import type { ApiErrorBody } from "./bindings/ApiErrorBody";
 
-const TIMEOUT_MS = 10_000;
+/**
+ * Longer than the daemon's own longest wait on someone else (a provider's model list, 20 s, then
+ * OpenRouter's prices, 20 s), so a slow machine or provider shows the daemon's own error rather
+ * than this one. Only a daemon that took the request and hung waits this long; one that is down
+ * fails at once.
+ */
+const TIMEOUT_MS = 45_000;
 
 /** The daemon answered with a non-2xx status. */
 export class ApiError extends Error {
@@ -16,9 +22,9 @@ export class ApiError extends Error {
  * Calls the daemon's JSON API at `/api${path}` and resolves with the parsed body. `/api` is
  * always same-origin: the daemon serves this UI, or Vite proxies to it, and the login cookie
  * rides along.
- * Throws ApiError for a non-2xx response, and Error when the daemon is unreachable or takes
- * longer than 10 s. A 401 (no valid login) also sends the page to /signin; the `/auth/*` calls
- * are exempt, since there a 401 means "wrong email or password".
+ * Throws ApiError for a non-2xx response, and Error (`noResponse`) when the daemon is unreachable
+ * or takes longer than `TIMEOUT_MS`. A 401 (no valid login) also sends the page to /signin; the
+ * `/auth/*` calls are exempt, since there a 401 means "wrong email or password".
  */
 export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   let res: Response;
@@ -28,8 +34,7 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
   } catch (cause) {
-    const why = cause instanceof Error ? cause.message : String(cause);
-    throw new Error(`Can't reach directord at ${window.location.origin}: ${why}`, { cause });
+    throw noResponse(cause, window.location.origin);
   }
   if (res.status === 401 && !path.startsWith("/auth/")) goToSignIn();
   if (!res.ok) throw new ApiError(res.status, await errorMessage(res));
@@ -38,6 +43,18 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   if (res.status === 204 || res.headers.get("content-length") === "0") return undefined as T;
   // Unchecked: T comes from bindings/, generated from the daemon's own Rust types.
   return (await res.json()) as T;
+}
+
+/**
+ * What a request that got no response says: the daemon at `origin` took too long, which is not
+ * the same as being out of reach.
+ */
+export function noResponse(cause: unknown, origin: string): Error {
+  if (cause instanceof DOMException && cause.name === "TimeoutError") {
+    return new Error(`directord didn't answer within ${TIMEOUT_MS / 1000} seconds`, { cause });
+  }
+  const why = cause instanceof Error ? cause.message : String(cause);
+  return new Error(`Can't reach directord at ${origin}: ${why}`, { cause });
 }
 
 /** POST/PATCH helper: a JSON body with the content type the daemon requires. */

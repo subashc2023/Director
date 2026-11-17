@@ -257,14 +257,16 @@ pub fn find_key(name: &str) -> Option<(&'static ProviderDef, &'static KeyDef)> {
     })
 }
 
-/// What to tell someone whose call needs the key in slot `name` and has none: both ways to set it.
+/// What to tell someone whose call needs the key in slot `name` and has none: where to add it.
+/// Not the environment variable: on a hosted server only its operator can set one, and the
+/// README lists them.
 pub fn missing_key_message(name: &str) -> String {
     match find_key(name) {
         Some((provider, key)) => format!(
-            "No {} {}: add one in Settings → Providers or set {name}",
+            "No {} {}: add one in Settings → Providers.",
             provider.label, key.label
         ),
-        None => format!("No key for {name}: add one in Settings → Providers or set {name}"),
+        None => format!("No key for {name}: add one in Settings → Providers."),
     }
 }
 
@@ -652,13 +654,14 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_key_message_names_both_fixes() {
+    fn a_missing_key_message_says_where_to_add_one_and_names_no_variable() {
         assert_eq!(
             missing_key_message("OPENROUTER_API_KEY"),
-            "No OpenRouter API key: add one in Settings → Providers or set OPENROUTER_API_KEY"
+            "No OpenRouter API key: add one in Settings → Providers."
         );
-        assert!(
-            missing_key_message("OPENROUTER_MANAGEMENT_KEY").contains("OPENROUTER_MANAGEMENT_KEY")
+        assert_eq!(
+            missing_key_message("OPENROUTER_MANAGEMENT_KEY"),
+            "No OpenRouter Management key: add one in Settings → Providers."
         );
     }
 }

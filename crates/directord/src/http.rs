@@ -1005,7 +1005,7 @@ mod tests {
             body["error"]
                 .as_str()
                 .unwrap()
-                .contains("OPENROUTER_MANAGEMENT_KEY")
+                .contains("No OpenRouter Management key")
         );
     }
 
@@ -3535,7 +3535,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reply}");
-        assert!(reply.contains("OPENROUTER_API_KEY"), "{reply}");
+        assert!(reply.contains("No OpenRouter API key"), "{reply}");
         let (status, _) = as_user(&app, &other, Method::GET, "/api/openrouter/balance", None).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         // The operator's balance is asked for with the deployment's key (and the address

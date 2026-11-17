@@ -892,9 +892,55 @@ fn transport_error(err: reqwest::Error, timeout: Duration) -> ChatError {
     } else if err.is_timeout() {
         ChatError::Timeout(timeout)
     } else {
-        // Without the URL: it is configuration, not information.
-        ChatError::Unavailable(err.without_url().to_string())
+        ChatError::Unavailable(network_failure(err))
     }
+}
+
+/// What a request that failed without timing out says, with its cause: "couldn't connect:
+/// connection refused", or reqwest's own text and the cause ("error sending request: connection
+/// reset"). reqwest's text alone names no cause. Never the URL: it is configuration, not
+/// information.
+pub(crate) fn network_failure(err: reqwest::Error) -> String {
+    let cause = cause(&err);
+    let what = if err.is_connect() {
+        "couldn't connect".to_owned()
+    } else {
+        err.without_url().to_string()
+    };
+    match cause {
+        Some(cause) => format!("{what}: {cause}"),
+        None => what,
+    }
+}
+
+/// The kind of the first network I/O error among `err`'s sources, which reads the same on every
+/// OS ("connection refused"); else the deepest source's text (a DNS lookup's, say); `None`
+/// without a source.
+fn cause(err: &reqwest::Error) -> Option<String> {
+    use std::io::ErrorKind;
+    let mut deepest = None;
+    let mut next = std::error::Error::source(err);
+    while let Some(source) = next {
+        if let Some(io) = source.downcast_ref::<std::io::Error>()
+            && matches!(
+                io.kind(),
+                ErrorKind::ConnectionRefused
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::NotConnected
+                    | ErrorKind::AddrNotAvailable
+                    | ErrorKind::HostUnreachable
+                    | ErrorKind::NetworkUnreachable
+                    | ErrorKind::BrokenPipe
+                    | ErrorKind::UnexpectedEof
+            )
+        {
+            return Some(io.kind().to_string());
+        }
+        deepest = Some(source);
+        next = source.source();
+    }
+    deepest.map(ToString::to_string)
 }
 
 /// Maps an HTTP status (or an `error.code` the endpoint put in a 200 body) to the error. `key` is
@@ -2438,7 +2484,11 @@ mod tests {
             .complete("vendor/model", &user("x"), &[])
             .await
             .unwrap_err();
-        assert!(matches!(err, ChatError::Unavailable(_)), "{err:?}");
+        // Its cause, not reqwest's "error sending request".
+        assert_eq!(
+            err,
+            ChatError::Unavailable("couldn't connect: connection refused".into())
+        );
     }
 
     #[tokio::test]

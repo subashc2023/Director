@@ -1374,10 +1374,13 @@ mod tests {
         );
         // Only OpenRouter's catalog was asked for.
         assert_eq!(fake.seen().len(), 1);
-        // The message names both ways to fix it.
+        // The message says where to add one, and names no variable: on a hosted server only its
+        // operator could set it.
         let message = ChatError::NotConfigured(NotReady::NoKey(anthropic::KEY_VAR)).to_string();
-        assert!(message.contains("Settings → Providers"), "{message}");
-        assert!(message.contains("ANTHROPIC_API_KEY"), "{message}");
+        assert_eq!(
+            message,
+            "No Anthropic API key: add one in Settings → Providers."
+        );
     }
 
     #[tokio::test]

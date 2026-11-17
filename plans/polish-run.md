@@ -8,7 +8,28 @@ invite, which waits for you.
 
 ## Progress
 
-- Not started.
+- Step 1 `8ca13f4`: redaction. The sentinel builds its own endpoint and stores "it couldn't be
+  reviewed: {err}" as the review's reason, so `redact` became a method on `Endpoint` rather than
+  one point in `Inference`. Every holder calls it: `Inference`'s calls and lists, the sentinel's
+  two calls, and the two log lines that print a provider's text. A key that the 300-character
+  cut splits is blanked too (a tail under 4 characters stays: the public `sk-`). Tests: a call,
+  a cut message, a model list, a review reason. Each fails with redaction off, showing the key.
+- Step 2 `94c3549`: the Tauri cut. The lock went from 616 packages to 375, with nothing added or
+  changed. The README's web line now says the app can be installed (`manifest.webmanifest`,
+  `standalone`). Left on disk, untracked and waiting for your OK to delete: `apps/desktop/`
+  (`node_modules` and the generated `src-tauri/gen`).
+- Step 3: error text.
+  - The missing-key message says "No OpenRouter API key: add one in Settings → Providers." Nine
+    tests asserted the variable name. They now assert the key's label, except
+    `an_upstream_401_is_a_502_naming_the_variable`, a rejection message this step doesn't touch.
+  - `network_failure` names the cause from the source chain. Both refused-connection tests
+    failed on the old text ("error sending request").
+  - **L2 changed from the pick:** one timeout of 45 s instead of per-call ones. The calls that
+    wait on someone else turned out wider than machine listings. Folder listings and locks wait
+    up to 10 s on the daemon, and model lists and the OpenRouter pages up to 20 s (a priced list
+    can wait 20 + 20 s). Per-call timeouts would leave the next such route with the same bug. A
+    timeout now says "directord didn't answer within 45 seconds"; a daemon that's down still
+    fails at once. `check:api` fails if the two are merged again.
 
 ## Goal
 

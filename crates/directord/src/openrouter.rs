@@ -581,7 +581,7 @@ fn transport_error(err: reqwest::Error) -> OpenRouterError {
     } else if err.is_timeout() {
         OpenRouterError::Timeout
     } else {
-        OpenRouterError::Unavailable(err.without_url().to_string())
+        OpenRouterError::Unavailable(crate::chat_completions::network_failure(err))
     }
 }
 
@@ -1982,10 +1982,12 @@ mod tests {
                 env_var: "OPENROUTER_API_KEY"
             }
         ));
-        // The message names both fixes.
+        // The message says where to add the key.
         let message = err.to_string();
-        assert!(message.contains("Settings → Providers"), "{message}");
-        assert!(message.contains("OPENROUTER_API_KEY"), "{message}");
+        assert_eq!(
+            message,
+            "No OpenRouter API key: add one in Settings → Providers."
+        );
         assert!(seen.lock().unwrap().is_empty());
     }
 
@@ -2284,7 +2286,10 @@ mod tests {
             Url::parse(&format!("http://{}/api/v1", listener.local_addr().unwrap())).unwrap();
         drop(listener);
         let err = client(base, false, false).models().await.unwrap_err();
-        assert!(matches!(err, OpenRouterError::Unavailable(_)), "{err:?}");
+        assert!(
+            matches!(&err, OpenRouterError::Unavailable(why) if why == "couldn't connect: connection refused"),
+            "{err:?}"
+        );
     }
 
     // --- routes ---------------------------------------------------------------------------
@@ -2314,7 +2319,7 @@ mod tests {
             body["error"]
                 .as_str()
                 .unwrap()
-                .contains("OPENROUTER_API_KEY")
+                .contains("No OpenRouter API key")
         );
         for (uri, field) in [
             ("/api/openrouter/balance", "remaining"),

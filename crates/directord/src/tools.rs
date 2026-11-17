@@ -1405,7 +1405,7 @@ mod tests {
         assert!(!half.is_error);
         let report: Value = serde_json::from_str(&half.output).unwrap();
         let why = report["openrouter_credits"]["error"].as_str().unwrap();
-        assert!(why.contains("OPENROUTER_MANAGEMENT_KEY"), "{why}");
+        assert!(why.contains("No OpenRouter Management key"), "{why}");
         assert_eq!(report["this_key"]["limit"]["limit"], "10.00");
 
         let none = budget_report(Err(unset()), Err(OpenRouterError::Timeout));
