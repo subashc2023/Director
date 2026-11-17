@@ -1,9 +1,10 @@
 # The road to v1: review, hosting, harness, agents
 
-Status: **approved 2026-11-14.** Phases A to D are built and deployed to TOWER's 7777
-(`plans/harness-core.md`, `plans/host-load-and-tenancy.md`, `plans/machines-as-supply.md`,
-`plans/foreman.md`). Phase E (`plans/managed-deployment.md`) is approved, with steps 1 to 6 built; deploy day
-waits for approval.
+Status: **approved 2026-11-14.** Phases A to D are built (`plans/harness-core.md`,
+`plans/host-load-and-tenancy.md`, `plans/machines-as-supply.md`, `plans/foreman.md`). Phase E
+(`plans/managed-deployment.md`) is built and live at director.subash.us: deploy day's items 1 to
+9 are done, and item 10, the first invite, waits for you. The polish run's plan
+(`plans/polish-run.md`) was approved 2026-11-17 and is being built.
 
 ## Goal
 

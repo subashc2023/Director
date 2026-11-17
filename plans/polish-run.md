@@ -1,0 +1,205 @@
+# The polish run
+
+Status: **approved 2026-11-17 with every pick** ("Approve with picks"). Open question 1 takes its
+pick: the copy changes, and downloads get a plan of their own. Open question 2 had no pick; the
+approval is read as going ahead with the Tauri cut. Parent: `plans/v1-roadmap.md` ("Then the
+polish run"), which comes after phase E. Phase E's deploy day is done except item 10, the first
+invite, which waits for you.
+
+## Progress
+
+- Not started.
+
+## Goal
+
+A new user gets from sign-up to a first answer without help, on a phone and on a laptop. Then a
+shared team key can't leak through an error. Then the roadmap's last cut (the Tauri app) is made,
+and the low findings that were held for this run are closed.
+
+"Done" is the walk below passing on a fresh data directory at 375, 800 and 1280 px, plus
+`pnpm check` and the new tests.
+
+## What the walk found
+
+2026-11-17, on `a64eb64`: a QA daemon on 127.0.0.1:7797 over a fresh data directory, with open
+sign-up and no keys. Sign-up as owner, then a chat, Settings and the Wiki at each width.
+
+| # | Seen | Where |
+|---|---|---|
+| F1 | Sign-up lands in a new chat with **"Anthropic: Claude Haiku 5.5"** chosen and no key anywhere. Nothing says so until you send. Then a red line says **"No OpenRouter API key: add one in Settings → Providers or set OPENROUTER_API_KEY"**. The chip reads like the Anthropic provider, but the call goes to OpenRouter. On a hosted server only the operator can set a variable. The text isn't a link, though the Models tab and the model menu already link the same words. | `providers.rs:261-268`; tests `providers.rs:658`, `chat.rs:7559`; `main.rs:64` (the default model) |
+| N1 | **375 px:** both icon strips stay, about 100 px of 375. The composer's folder chip shows "N" and the model chip **shows nothing**, leaving "· Medium". | `app.css` `.config-line`, the 719.98 px query |
+| N2 | **800 px with the chat list open:** "No f…" and "Anthropic: C…", while the main area has room. The roadmap's 800 px finding still holds when the panel is open. | the same |
+| E1 | Settings → Machines, empty: "Install director-machine on the computer **(see the README)**". A hosted user has no README, and the repository is private. | `machine-settings.tsx:242` |
+| E2 | Under the **Wiki** tab, the left panel still shows the chat list ("+ New chat", "No chats yet."), and the Wiki page has a second list of its own. That second list doesn't show a page just made until the open page changes (superagent phase 4e). | `left-sidebar.tsx:60-64` |
+
+Held up: Settings works at 375 px (its tabs scroll sideways). The side panels slide over the
+content on a phone. The empty chat list, Usage ("No model calls.") and Models (a linked "No …
+key") are fine.
+
+### Lows held for this run
+
+| # | Finding | Evidence |
+|---|---|---|
+| L1 | **A provider's error text isn't redacted on the chat path.** `openrouter.rs:616` swaps the key for `[redacted]` in OpenRouter's account-API errors. Model calls (`chat_completions.rs`, `anthropic.rs`, `openai.rs`) pass the provider's text through to the chat. A provider that echoes the key would show a **team's shared key to every member**, though "Teams share provider keys without revealing them". | superagent review; code read |
+| L2 | `api()` has one 10 s timeout for every call, and a timeout reads **"Can't reach directord at …"**, the same as a dead server. Slow machine listings hit it. | `api.ts:3`, `:32` |
+| L3 | A chat over **500 entries** shows the newest 500 with no notice. | `chat_store.rs:30` `PAGE_LIMIT` |
+| L4 | A refused or reset connection says **"the model is unavailable: error sending request"**: reqwest's top-level text, with the cause in its source chain. | `chat_completions.rs:827`, `openrouter.rs` `transport_error` |
+| L5 | The manual's `director/limits` page leaves out the turn limits (200 model calls, 2 hours) and retries (4 tries per call, waits of up to 60 s). The model can't tell a user why a turn stopped. | `docs/manual/limits.md`; `chat.rs:99-110` |
+| L6 | The Config tab doesn't show a hired agent's **agent type**, though the context snapshot carries it. | `bindings/ContextSnapshot.ts`; `right-sidebar.tsx` |
+| L7 | **Flaky log test:** `http::tests::a_request_logs_its_route_pattern_and_status_never_its_path` failed once and passed alone. `load::capture::logs` uses a thread-local subscriber. | superagent review |
+
+### The cut: retire the Tauri app
+
+This was the roadmap's question 4 pick, "the PWA does what it does". It touches:
+
+- `apps/desktop/` (deleted);
+- the workspace member in `Cargo.toml:3`;
+- the `desktop` script in `package.json:8`;
+- `README.md:41`, `:49`, `:69-72`, and `.gitignore:9`;
+- comments in `app.css:138`, `vite.config.ts:8` and `react-router.config.ts:4`;
+- `docs/ARCHITECTURE.md`: the diagram line, and decision 5 marked retired with the date. The
+  decision stays as a record rather than being deleted.
+
+`Cargo.lock` drops the desktop crate's tree (about 286 crates; the shared ones stay). The
+pnpm lockfile drops `@tauri-apps/cli`. directord is unchanged: `tauri://localhost` and
+`http://tauri.localhost` appear only in `http.rs`'s origin test, as origins that are refused,
+and they stay there. There is no CI to change.
+
+## Options and picks
+
+1. **The first run (F1).**
+   - *Pick:* when the chosen model's provider isn't ready for this account, the composer says
+     so **before you send**. In place of Send it shows the model menu's existing note: "No key:
+     add one in Settings → Providers" (a link that opens that tab). A member whose team holds
+     no key sees "No key in this team; its organization's owners and admins add them." This
+     reuses `providerReady` and `setSettings`. The server's message drops "or set
+     OPENROUTER_API_KEY", since the README covers the variables for operators. The chip drops
+     OpenRouter's "Vendor: " prefix ("Claude Haiku 5.5"), and its title names the provider.
+   - *Else (a):* a first-run page after sign-up asking for a key. That's a new route and state,
+     and it still leaves a later keyless chat to the red line.
+   - *Else (b):* keep the full catalog name on the chip. It's honest about the vendor, but it's
+     the longest label and the one that gets cut.
+2. **Phones (N1, N2).**
+   - *Pick:* under 40rem the collapsed icon strips are hidden, but the two panel toggles stay
+     in the top bar. They already open each panel over the content with its tabs in a row, and
+     the account menu is in the open left panel's footer, so nothing is lost. The composer's config line wraps under
+     30rem: the chips on one row, Send on the next. A chip shrinks to its icon and at least six
+     characters, never to nothing.
+   - *Else:* a bottom tab bar on phones. That's a new navigation for two tabs.
+3. **The Wiki's list (E2).**
+   - *Pick:* under `/wiki` the left panel lists the wiki's pages (with the filter and New page),
+     and the Wiki page drops its own list. The list lives in shell state, so it refreshes when a
+     page is saved. That fixes 4e.
+   - *Else:* keep both lists, and only refresh the page's list after a save.
+4. **Machines on a hosted server (E1).** See open question 1.
+5. **The 500-entry window (L3).**
+   - *Pick:* `SessionState` gains `has_older: bool`. The chat shows "Older entries aren't
+     shown: this chat has more than 500." at its top.
+   - *Else:* "Load older" with a `before` cursor. That's real paging in the client, a follow-up
+     if you want it.
+6. **Timeouts in `api()` (L2).**
+   - *Pick:* a timeout says "directord didn't answer within N s", and only a network failure
+     says "Can't reach directord". Calls that wait on machines (listings) pass a longer
+     timeout, through an optional `timeoutMs` that those callers use.
+   - *Else:* one longer timeout for everything. That makes a dead server slower to report.
+
+## Open questions (my pick first)
+
+1. **How does a hosted user get `director-machine`?** The Linux build is already in every
+   release tarball. Windows and macOS builds are made only from source.
+   - *Pick:* the copy says what's true without the README: "Ask whoever runs this server for the
+     director-machine program, then run the join command there." Serving downloads gets a plan
+     of its own.
+   - *Else:* directord serves the Linux binary from its release at
+     `/download/director-machine-linux-x86_64`, and the page shows a `curl` line. Windows still
+     needs a build.
+2. **Do you still use the desktop window anywhere?** If so, the Tauri cut waits.
+
+## Interfaces
+
+- `providers::missing_key_message(name)`: "No {provider} {key}: add one in Settings →
+  Providers." The variable name is no longer in the text.
+- One redaction point. `Inference::endpoint` (`inference.rs:497`) builds every call's key and
+  header secrets before any wire sees them. Each use of the endpoint (model calls at `:307`,
+  `:385`; model lists at `:420`, `:434`) maps its error through
+  `ChatError::redact(self, &Endpoint)`, which replaces each secret's text with `[redacted]`, as
+  `openrouter.rs:616` does.
+- `transport_error` (both clients): a connection that fails without a timeout names its cause
+  from the source chain: "couldn't connect: connection refused", and the same for reset or DNS.
+  The URL still stays out.
+- `SessionState.has_older: bool`, a binding change: true when the branch has entries before
+  the first one returned.
+- `api(path, init, { timeoutMs })`: the third argument is optional. Its timeout error is
+  distinct from a network failure.
+- Web, pure and checked by script like `check:picker`:
+  - `chipLabel(model)`: OpenRouter's "Vendor: Name" becomes "Name";
+  - `keyNote(provider, managesTeam)`: which no-key note to show, or none.
+
+## Tests and the end-to-end check
+
+- directord (each fails if its change is reverted):
+  - a fake provider that answers 401 with the key in its body. The chat entry's text and the
+    API response say `[redacted]`, and the key appears in neither.
+  - `missing_key_message` has no variable name. Its existing test,
+    `a_missing_key_message_names_both_fixes` (`providers.rs:655`), changes its expected text
+    and its name: an agreed behavior change.
+  - a refused connection says "couldn't connect: connection refused".
+    `a_dead_endpoint_is_unavailable` checks only the variant, so the text gets its own
+    assertion.
+  - `has_older` with 500 entries and with 501.
+  - L7: the log test captures through a per-test global dispatcher. Then 20 runs of the http
+    tests in a row, recorded.
+- web: `check:labels` for `chipLabel` and `keyNote`, wired into `pnpm check`.
+- **The walk again** (a scratch script, headless Chrome over CDP as in the earlier QA, on a fresh
+  data directory, no paid calls):
+  - first run: before sending, the composer shows the no-key note. Its link opens Settings →
+    Providers. After a fake key is saved, Send returns.
+  - 375×812, 800×700 with the chat list open, and 1280×800: no sideways scroll on the page.
+    The folder and model chips each show at least six characters. Screenshots go in Progress.
+  - Wiki: the panel lists pages, and a page just made appears there at once.
+  - Machines, empty: the new text.
+
+## Steps
+
+Each step is its own commit and leaves `pnpm check` green.
+
+1. **L1, redaction.** A security fix, so it goes first, with its test.
+2. **The Tauri cut:** structural, with no behavior change in directord or the web.
+3. **Error text:** the missing-key message, L4's causes, and L2's timeouts.
+4. **The first run (F1):** the composer's no-key note, and the chip label.
+5. **Phones (N1, N2):** CSS only, checked by the walk.
+6. **The Wiki's list (E2)** and the Machines copy (E1).
+7. **L3** `has_older` and its notice. **L6** the agent type in Config. **L5** the manual's limits.
+8. **L7**, the flaky test.
+9. The walk, then one deploy, with your approval at that time.
+
+## Risks, rollback and what you'll see
+
+- **Risks:**
+  - Hiding the strips on phones changes navigation there. The walk checks every section is
+    still reachable.
+  - Dropping "Vendor: " could make two models look alike. The menu still groups by provider,
+    and the chip's title names it.
+- **Rollback:** each step reverts on its own. `has_older` is an added field. There's no
+  migration.
+- **What you'll see:**
+  - new error texts (the variable name gone, connection causes named, timeouts told apart);
+  - the no-key note before sending;
+  - shorter model chips;
+  - the phone layout;
+  - the Wiki list in the panel;
+  - the 500-entry notice;
+  - the agent type in Config;
+  - no desktop app, and no `pnpm desktop`.
+- **No new dependency.**
+
+## Not in this plan
+
+- Serving `director-machine` downloads (open question 1's else).
+- Paging older entries.
+- **Ops follow-ups:**
+  - `upgrade.sh` doesn't install or warn about unit-file differences;
+  - the leftover `replaced-*` folders in `/var/lib/director`;
+  - fail2ban;
+  - closing port 22 behind CI over Tailscale.
+- P2's paid check, which waits for your approval.
