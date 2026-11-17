@@ -1,8 +1,10 @@
 # Claude Code and Codex as workers
 
 Status: approved 2026-11-17 with all six picks, including the real turns (open question 6).
-Being built; see Progress. It is item 3 of "What else" in `plans/superagent.md`. Items 1 (MCP
-on machines) and 2 (wake timers) are built and deployed.
+Built the same day, Codex then Claude Code, both checked end to end with the real CLIs; see
+Progress. The Codex half is deployed (`director-0.1.0-f135d466ca`); the Claude Code half
+(`59cb8c1..281eb56`) is local. It is item 3 of "What else" in `plans/superagent.md`. Items 1
+(MCP on machines) and 2 (wake timers) are built and deployed.
 
 ## Goal
 
@@ -746,9 +748,89 @@ balance didn't move):
   rerun), more than the "about four" planned, all on Luna. No Claude Code turn ran: its sign-in
   failed before any model call.
 
-**Left:** Claude Code's recording, translator (`harness/claude.rs`) and its end-to-end run,
-which wait for `claude auth login` on this PC; then deploying (needs approval), and updating
-director-machine on each machine that should offer a harness.
+**Deploy, 2026-11-17 22:52 UTC, with your go-ahead:** pushed `89b2c63..f135d46`, then deployed
+`f135d46` to director.subash.us as `director-0.1.0-f135d466ca` (20.7 MB) by `release-linux.ps1`
+and `upgrade.sh`, as for `13d2422` (`deploy/` and `scripts/` unchanged, no new environment
+variable).
+- **Before:** quiet: no turns or streams, one machine linked (fedora), load 0.14.
+- **After:** schema 46 → 47, `quick_check` ok on the live database and on the snapshot
+  `pre-upgrade-20261117T225221Z.db` (at 46), no broken foreign key; both new columns there and
+  empty. 0 restarts, no warnings or errors; fedora relinked a second after the start. All 120 tries
+  of the public `/api/health` (22:52:14 to 22:56:09) answered 200. The page's 10 scripts and styles
+  are all in this build, and the chunk with the harness text answers 200. The other sites answered
+  200, 307, 404, 200 and 307 at their roots, as before.
+- **Rollback:** stop `directord`, put the snapshot back, point `current` at
+  `director-0.1.0-13d2422409` and start it (that build refuses schema 47).
+
+### Claude Code (built 2026-11-17, after `claude auth login`)
+
+**Recordings** (scratchpad `harness-probe/record-claude.mjs` with the machine's command line;
+fixtures `claude-asks.jsonl` and `claude-allowed.jsonl`, made by `make-fixtures-claude.mjs`,
+scrubbed of this PC's agents, skills, account and paths). Claude Code 2.1.316, Haiku, low effort:
+- **`acceptEdits` ran `mkdir sub` (Bash) without asking,** so file commands would skip the
+  sentinel. In `default` mode it asked before every write and every command (`rm -r sub`, and
+  `Get-Content C:\Windows\win.ini`, outside its folder); only read-only commands inside its folder
+  (`Get-Content hello.txt`) ran unasked.
+- **`--restricted`** refused a file tool's read outside the folder without asking
+  (`system/permission_denied`, then an error result). A read of `.env` asked (the machine's ask
+  rules).
+- **Each `assistant` line is one block** of a message, sharing its id; `tool_use` comes before its
+  `can_use_tool`. Thinking text is empty on Haiku 5.5 (`thinking_display: "updates"`).
+- **Deny with `interrupt`:** Claude Code answers the call with its own stock text ("The user
+  doesn't want to proceed…"), then a user text block, then `result` `error_during_execution`
+  (`terminal_reason: "aborted_tools"`), and exits 1 once its input closes.
+- **`result.usage`** is the turn's own (it equals `model_usage_since_last_result`);
+  `modelUsage` and `total_cost_usd` are the whole conversation's.
+- **Resuming** keeps the session id. Resuming one the machine doesn't have (free to try) writes
+  a `result` with "No conversation found with session ID: …", no init line, and exits 1.
+
+**Built:**
+- `be3f3ae` (machine): **interface change:** `Launch::Claude` loses `edits`; Claude Code always
+  runs `--permission-mode default`, so Director decides each edit (by `files_write`'s policy).
+- `7d3c7ff`: `harness/claude.rs` and the driver's Claude branch. **Interface additions:**
+  `Asked::Read` (a protected name's read, decided as `files_read`), `Event::SessionGone`, and
+  `asked_of(call, cwd)` reading Claude Code's stored calls. A conversation that is gone is said
+  so and started anew, once, as Codex does. After the driver closes a CLI's input, how it exits
+  is logged, not a notice (Claude Code exits 1 after an interrupted turn). A new conversation's
+  uuid comes from `getrandom`.
+- `77b594d`, found while building it: **a file change outside the chat's folders now asks**
+  (before, `files_write`'s Allow let Codex change files anywhere, since Codex applies an allowed
+  change outside its sandbox), and a path is read by the machine's rules: on the Linux server, a
+  Windows machine's `C:\work\.env` was one name, not `.env`, so it wasn't protected. Shown in the
+  release's Rust image (`components: [Normal("C:\\work\\.env")]`); the new tests pass there too.
+  Checked by name, not on the disk.
+- `281eb56`, found by the end-to-end run: the input after Allow said "`cp …` in C:\…\ws", and
+  Claude Code made `cd "C:/…/ws" && cp …`, which didn't match, so Allow brought a second card.
+  The input now reads "Make it again now, exactly as it was: `<command>`." and names the folder
+  only when the call ran outside the chat's first folder.
+
+**Checks:** `pnpm check` green after `7d3c7ff` (directord 781, director-machine 117 + 17, web
+typecheck, checks and build); clippy and the harness tests after `281eb56`. Each new behavior's
+test was watched failing with its change reverted: the outside-folder ask, `default` mode, the
+exit after an interrupted turn, the new conversation, and the input's wording (both CLIs).
+
+**Real end to end** (`e2e-harness.mjs --claude`, Allow clicked in the browser): the fake Director
+hires a Claude Code worker on Haiku; it writes hello.txt (asked, `files_write` allows); its `cp
+hello.txt copy.txt && cat copy.txt` waits on the card ("Not reviewed: left to you", no key); one
+Allow, and the same command runs once and prints the line; the report reaches the Director;
+Settings → Machines shows "Claude Code 2.1.316" with no problems; Usage shows "Claude Code ·
+qa-harness", 4 calls, 44,991 input tokens (44,167 cached), cost "subscription". ALL PASS on the
+third run: the first brief's command was read-only, so it ran unasked and nothing waited (the
+brief now copies the file); the second found the `cd` above.
+
+**Real Claude Code turns spent:** 9, all on Haiku: 4 recording (one cut short by my recorder's
+own crash), 5 in the three end-to-end runs.
+
+**Left:** pushing and deploying `59cb8c1..` (each needs your go-ahead); updating
+`director-machine` on each machine that should offer a harness (it must be this build or later
+for Claude Code: older ones still take `edits`).
+
+**Noticed, not changed:**
+- A harness chat stores and shows Director's own system prompt ("System prompt · 1 folder"),
+  though its CLI never sees it: it gets its own prompt plus `instructions()`.
+- `unseen()` takes a stored result that starts with "not run" for Director's own; a CLI command
+  whose output starts so, left unanswered by a later reply (only after an interrupt), would be
+  given back to the CLI as not made.
 
 ### Step 6 notes from before it was built
 
