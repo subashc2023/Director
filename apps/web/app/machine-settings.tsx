@@ -1,8 +1,10 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { api, json } from "./api";
+import type { DownloadTarget } from "./bindings/DownloadTarget";
 import type { JoinCode } from "./bindings/JoinCode";
 import type { Machine } from "./bindings/Machine";
 import type { MachineUpdate } from "./bindings/MachineUpdate";
+import { downloadPath, guessTarget, joinLines, TARGET_LABELS } from "./machine-downloads";
 import { LockButton, timeLeft } from "./machine-lock";
 import { errorText } from "./load";
 import { useShell } from "./shell-state";
@@ -14,7 +16,8 @@ const REFRESH_MS = 5000;
 /**
  * Settings → Machines: the computers running `director-machine` whose folders chats can work in,
  * whether each is online and offers models, what each shares (whole drives tagged), its lock with
- * Unlock or Lock now, the teams its models are shared with, and how to add one. Shares and the
+ * Unlock or Lock now, the teams its models are shared with, and how to add one, with the
+ * server's own builds of the program when it offers them. Shares and the
  * lock itself are set on the machine. Removing one stops its token at once, its chats lose their
  * folders, and every chat whose model ran on it, a teammate's too, needs another.
  */
@@ -66,7 +69,7 @@ export function MachineSettings() {
       </section>
       <section>
         <h3>Add a machine</h3>
-        <JoinCommand />
+        <JoinCommand downloads={machines.status === "ready" ? machines.data.downloads : []} />
       </section>
     </>
   );
@@ -214,12 +217,21 @@ function ModelTeams({ machine, onChange }: { machine: Machine; onChange: () => v
   );
 }
 
-/** A join code, shown as the whole command to run on the other computer. */
-function JoinCommand() {
+/**
+ * A join code, shown as the whole command to run on the other computer. Where the server offers
+ * builds of `director-machine` (`downloads`), each has a link, and the command can download one
+ * first: the build for this browser's OS to start with, or the one picked under For.
+ */
+function JoinCommand({ downloads }: { downloads: DownloadTarget[] }) {
   const [code, setCode] = useState<JoinCode | null>(null);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState<"copied" | "failed" | null>(null);
+  // What's picked under For; until something is, the guess.
+  const [choice, setChoice] = useState<DownloadTarget | "installed" | null>(null);
+  const guessed = guessTarget(navigator.userAgent, downloads);
+  const target = choice === "installed" ? null : choice !== null && downloads.includes(choice) ? choice : guessed;
+  const links = guessed === null ? downloads : [guessed, ...downloads.filter((offered) => offered !== guessed)];
 
   async function make() {
     setPending(true);
@@ -235,15 +247,52 @@ function JoinCommand() {
   }
 
   // The server's address as this page reaches it; the machine refuses plain http to another computer.
-  const command = code === null ? null : `director-machine join ${window.location.origin} ${code.code}`;
+  const command = code === null ? null : joinLines(target, window.location.origin, code.code);
   return (
     <div className="stack">
-      <p className="muted small">
-        Get <code>director-machine</code> from whoever runs this server. On the computer, run the join command,
-        then <code>director-machine run</code>. Run it alone to list its other commands.
-      </p>
+      {downloads.length === 0 ? (
+        <p className="muted small">
+          Get <code>director-machine</code> from whoever runs this server. On the computer, run the join command,
+          then <code>director-machine run</code>. Run it alone to list its other commands.
+        </p>
+      ) : (
+        <>
+          <p className="muted small">
+            On the computer, run the join command, then the program with <code>run</code>. Run alone, it lists its
+            other commands.
+          </p>
+          <div className="row small">
+            <span>Download</span>
+            {links.map((offered) => (
+              <a key={offered} href={downloadPath(offered)} download>
+                {TARGET_LABELS[offered]}
+              </a>
+            ))}
+          </div>
+        </>
+      )}
       {command !== null && code !== null && (
         <>
+          {downloads.length > 0 && (
+            <label className="row small">
+              For
+              <select
+                value={target ?? "installed"}
+                onChange={(event) => {
+                  const picked = event.target.value;
+                  setChoice(downloads.find((offered) => offered === picked) ?? "installed");
+                  setCopied(null);
+                }}
+              >
+                {links.map((offered) => (
+                  <option key={offered} value={offered}>
+                    {TARGET_LABELS[offered]}
+                  </option>
+                ))}
+                <option value="installed">Already installed</option>
+              </select>
+            </label>
+          )}
           <code className="join-command">{command}</code>
           <div className="row">
             <button

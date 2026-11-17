@@ -2671,6 +2671,8 @@ dialog.sheet::backdrop {
 .join-command {
   display: block;
   padding: 8px 10px;
+  /* A download line, then the join: one line each. */
+  white-space: pre-wrap;
   overflow-wrap: anywhere;
   user-select: all;
   border: 1px solid var(--line-strong);

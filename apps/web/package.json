@@ -10,6 +10,7 @@
     "check:visibility": "node scripts/check-model-visibility.mjs",
     "check:picker": "node scripts/check-model-picker.mjs",
     "check:folders": "node scripts/check-folder-picker.mjs",
+    "check:downloads": "node scripts/check-machine-downloads.mjs",
     "check:api": "node scripts/check-api.mjs"
   },
   "dependencies": {
