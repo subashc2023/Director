@@ -136,7 +136,7 @@ pub fn asked_of(call: &ToolCall) -> Option<Asked> {
     match call.name.as_str() {
         // Codex's.
         "shell" => Some(Asked::Command {
-            command: text("command")?,
+            command: codex::inner_command(&text("command")?),
             cwd: text("cwd").unwrap_or_default(),
         }),
         "apply_patch" => Some(Asked::Files {

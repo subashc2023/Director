@@ -168,10 +168,11 @@ impl Codex {
         let call_id = params["itemId"].as_str().unwrap_or_default().to_owned();
         let asked = match method {
             "item/commandExecution/requestApproval" => Asked::Command {
-                command: params["command"]
-                    .as_str()
-                    .ok_or("a command approval has no command")?
-                    .to_owned(),
+                command: inner_command(
+                    params["command"]
+                        .as_str()
+                        .ok_or("a command approval has no command")?,
+                ),
                 cwd: params["cwd"].as_str().unwrap_or_default().to_owned(),
             },
             "item/fileChange/requestApproval" => Asked::Files {
@@ -375,6 +376,59 @@ impl Codex {
     }
 }
 
+/// The command Codex asks to run, without the shell it wraps every command in: on Windows
+/// `"…\pwsh.exe" -NoProfile -Command '<command>'` (or "…"), elsewhere `bash -lc '<command>'`. A
+/// wrapper inside a wrapper is taken off too: told to make a command again, Codex wraps what it
+/// was told anew. Director decides by this (the sentinel, the one-time allowance of a call the
+/// user allowed), so the same command reads the same however it was wrapped; the stored call
+/// keeps what Codex sent.
+pub fn inner_command(command: &str) -> String {
+    let mut command = command.trim().to_owned();
+    // A few layers at most; one that isn't a wrapper ends it.
+    for _ in 0..4 {
+        let Some((rest, powershell)) = strip_shell(&command) else {
+            break;
+        };
+        let rest = rest.trim();
+        let quoted =
+            |quote: char| rest.len() >= 2 && rest.starts_with(quote) && rest.ends_with(quote);
+        command = if quoted('\'') {
+            let inside = &rest[1..rest.len() - 1];
+            match powershell {
+                true => inside.replace("''", "'"),
+                false => inside.replace("'\\''", "'"),
+            }
+        } else if quoted('"') {
+            rest[1..rest.len() - 1].replace("\\\"", "\"")
+        } else {
+            rest.to_owned()
+        };
+    }
+    command
+}
+
+/// What follows the shell Codex wraps commands in and its flags, when `command` starts with one,
+/// and whether that shell is PowerShell.
+fn strip_shell(command: &str) -> Option<(&str, bool)> {
+    let (program, rest) = match command.strip_prefix('"') {
+        Some(quoted) => quoted.split_once('"')?,
+        None => command.split_once(char::is_whitespace)?,
+    };
+    let name = program.rsplit(['\\', '/']).next()?.to_ascii_lowercase();
+    let (flags, powershell): (&[&str], bool) = match name.as_str() {
+        "pwsh.exe" | "pwsh" | "powershell.exe" | "powershell" => {
+            (&["-NoProfile", "-Command"], true)
+        }
+        "bash" | "sh" | "zsh" => (&["-lc"], false),
+        _ => return None,
+    };
+    let mut rest = rest.trim_start();
+    for flag in flags {
+        rest = rest.strip_prefix(flag)?.trim_start();
+    }
+    Some((rest, powershell))
+}
+
 /// A Unix time in seconds as UTC, to the minute ("2026-12-17 21:21 UTC"): Howard Hinnant's
 /// days-to-civil-date algorithm.
 fn unix_time(seconds: i64) -> String {
@@ -567,7 +621,8 @@ mod tests {
                 r#"ask Files { paths: ["C:\\work\\hello.txt"] }"#,
                 r#"result "applied" false"#,
                 r#"reply "" ["shell"]"#,
-                r#"ask Command { command: "\"C:\\\\Program Files\\\\PowerShell\\\\7\\\\pwsh.exe\" -NoProfile -Command 'Get-Content hello.txt'", cwd: "C:\\work" }"#,
+                // Without Codex's shell wrapper: what Director decides by.
+                r#"ask Command { command: "Get-Content hello.txt", cwd: "C:\\work" }"#,
                 r#"result "declined" true"#,
                 "usage Usage { prompt: 13432, completion: 328, cached: 0 }",
                 "end None",
@@ -640,6 +695,38 @@ mod tests {
             events.last(),
             Some(Event::TurnEnded { error: None })
         ));
+    }
+
+    /// Codex's shell wrapper comes off, however deep: what step 11's run asked, the second time
+    /// wrapped inside the first.
+    #[test]
+    fn a_command_reads_the_same_however_codex_wrapped_it() {
+        let pwsh = r#""C:\\Program Files\\PowerShell\\7\\pwsh.exe" -NoProfile -Command"#;
+        assert_eq!(
+            inner_command(&format!("{pwsh} 'Get-Content hello.txt'")),
+            "Get-Content hello.txt"
+        );
+        let once = format!(r#"{pwsh} "Get-Content -Raw -LiteralPath .\hello.txt""#);
+        let twice = format!(
+            r#"{pwsh} "\"C:\Program Files\PowerShell\7\pwsh.exe\" -NoProfile -Command \"Get-Content -Raw -LiteralPath .\hello.txt\"""#
+        );
+        assert_eq!(
+            inner_command(&once),
+            r"Get-Content -Raw -LiteralPath .\hello.txt"
+        );
+        assert_eq!(inner_command(&twice), inner_command(&once));
+        assert_eq!(inner_command(&format!("{pwsh} 'echo ''hi'''")), "echo 'hi'");
+        assert_eq!(
+            inner_command(r"/bin/bash -lc 'echo '\''hi'\'''"),
+            "echo 'hi'"
+        );
+        // Not a wrapper: as it was.
+        assert_eq!(inner_command("npm test"), "npm test");
+        assert_eq!(inner_command("node -e 'x'"), "node -e 'x'");
+        assert_eq!(
+            inner_command(r#""C:\tools\pwsh.exe" -File x.ps1"#),
+            r#""C:\tools\pwsh.exe" -File x.ps1"#
+        );
     }
 
     #[test]
