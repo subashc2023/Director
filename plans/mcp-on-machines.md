@@ -1,7 +1,7 @@
 # MCP servers on machines
 
-Status: approved 2026-11-17 with the four picks, and built the same day (see Built, at the end);
-not pushed or deployed. It is item 1 of "What else" in
+Status: approved 2026-11-17 with the four picks, built the same day (see Built, at the end),
+pushed (`c6089ab`) and deployed as `director-0.1.0-c6089ab8f4` (see Deploy). It is item 1 of "What else" in
 `plans/superagent.md`, which also set the shape: MCP servers run on a machine, never on the
 server, and only the machine's owner can switch one on.
 
@@ -421,11 +421,45 @@ and these docs.
 
 **Not verified:**
 - The Unix code paths (`Tree::led_by`, `process_group`) weren't compiled here: the Linux build
-  needs Docker, which is broken on this PC.
+  needs Docker, which is broken on this PC. (They compiled without warnings in the release build
+  below, but no MCP server has run under a Linux machine.)
 - A real MCP server (`@modelcontextprotocol/server-everything` through `npx`) and a paid call
   with a real schema: both optional, each needing your OK.
 - A legacy (handshake) server as a process: the fallback is tested over in-memory streams only.
 - The lock end to end: the QA account has no passkey; the machine's tests cover it with the soft
   passkey.
 
-**Deploy:** waits on Docker, and each machine needs the new `director-machine` to offer MCP.
+**Deploy, 2026-11-17 16:20 UTC, with your go-ahead:** `c6089ab` to director.subash.us as
+`director-0.1.0-c6089ab8f4` (19.8 MB), by `release-linux.ps1` and `upgrade.sh`, as for `4159b97`.
+It also carries the Director rename (`b0c84e7`), which changes no stored value.
+- **Before:**
+  - Docker started once the folders holding its stuck sockets were renamed aside: `run` became
+    `run.stale-20261117b` and `docker-secrets-engine` became `docker-secrets-engine.stale-20261117`,
+    both under `%LOCALAPPDATA%`. Nothing was deleted.
+  - The release script's exit-code check (`6aeb7b7`) ran against a working Docker for the first
+    time. The build took 87 s with no warnings.
+  - The box was quiet: no turns or streams, load 0.5, and one machine linked (3, "fedora").
+    `deploy/` hadn't changed since `4159b97`, and migration 40 is the only one.
+- **The run:**
+  - The sum checked on the box. `upgrade.sh` took `pre-upgrade-20261117T162052Z.db`.
+  - The old daemon stopped at 16:20:52.315 and the new one listened at .463. Fedora relinked at
+    53.836.
+  - The script pruned the oldest release (`a64eb64f61`).
+- **After:**
+  - The schema is 40, and `quick_check` is ok on the live database; the snapshot is at 39 and ok.
+  - The startup line offers both `director-machine` downloads from this release.
+  - 0 restarts, and 0 warnings or errors.
+  - From TOWER, all 100 tries of the public `/api/health` (16:20:44.9 to 16:22:18) answered 200
+    across the restart.
+  - The live page's 8 scripts are all in this build. Its chunk with the Machines page's MCP list
+    (`shell-main-DDKLebuw.js`) answers 200.
+  - The other sites answered 200, 307, 404 and 200 at their roots, as at the last deploy.
+- **Machines:**
+  - TOWER (machine 2) wasn't running. Its `target\release\director-machine.exe` was rebuilt from
+    `c6089ab`, so its next `run` offers MCP.
+  - Fedora (machine 3) still runs its older build. It keeps working but offers no MCP servers
+    until it gets this release's download.
+- **Rollback:** stop `directord`, put `pre-upgrade-20261117T162052Z.db` back as the database,
+  point `current` back at `director-0.1.0-4159b97a44` and start it, as `upgrade.sh`'s own rollback
+  does. The older build refuses schema 40, so it needs the snapshot, and anything written since
+  16:20:52 UTC would be lost.
