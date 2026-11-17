@@ -44,7 +44,7 @@ use director_machine::protocol::{Answer, McpServer, Op};
 use futures_util::{FutureExt, StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use ts_rs::TS;
@@ -77,6 +77,7 @@ use crate::sessions::{
 };
 use crate::teams::{self, Team};
 use crate::tiers::{self, Tier};
+use crate::timers;
 use crate::tools::{self, Delegation, Hire, NewAgent, Policy, Tool, ToolSettings, ToolsetInfo};
 use crate::wiki::{self, Library};
 
@@ -188,6 +189,9 @@ const EVENTS_LIFETIME: Duration = Duration::from_secs(15 * 60);
 /// How often a session list stream reads the list when nothing told it to: for chats made,
 /// changed or deleted elsewhere. One query per open tab; `Chat::list_changed` covers turns.
 const SESSIONS_CHECK: Duration = Duration::from_secs(5);
+/// The longest the firing task (`Chat::run_timers`) sleeps before it looks at the timers again,
+/// so a change of the system clock delays a timer by at most this.
+const TIMER_CHECK: Duration = Duration::from_secs(60);
 
 /// Numbers each model call, so an update for one call is never taken as more of another's, in
 /// this session or the next turn.
@@ -463,6 +467,9 @@ pub struct Chat {
     closed: watch::Sender<bool>,
     /// Events streams of either kind open now (`OpenStream`), for the `load` line.
     streams: Arc<AtomicUsize>,
+    /// Told when a timer is set, so the firing task (`run_timers`) looks at the timers again
+    /// before it would have.
+    timer_set: Notify,
 }
 
 /// Held by an events stream while it's open: counted in `Chat::streams_open`.
@@ -858,6 +865,7 @@ impl Chat {
             list_changed: watch::channel(()).0,
             closed: watch::channel(false).0,
             streams: Arc::default(),
+            timer_set: Notify::new(),
         }
     }
 
@@ -1426,7 +1434,7 @@ impl Chat {
     /// can't take `claude-haiku-5-5`, nor move to OpenRouter while it keeps that model. A new
     /// provider must be one the session's team may use (`Inference::base_for`).
     pub async fn update(
-        &self,
+        self: &Arc<Self>,
         user: UserId,
         id: i64,
         update: SessionUpdate,
@@ -2100,23 +2108,42 @@ impl Chat {
     /// turn is running. On an agent, it stops every agent below it the same way, and pauses them
     /// all (`Paused::Stopped`): their reports are queued and wake no one, and none starts a turn
     /// on its own until the user's next word in its chat, or a brief from the agent that hired
-    /// it. An `agents_delegate` still running hires and briefs no one (`PAUSED_MEANWHILE`).
-    pub async fn stop(&self, user: UserId, id: i64) -> Result<(), SessionError> {
+    /// it. An `agents_delegate` still running hires and briefs no one (`PAUSED_MEANWHILE`). Every
+    /// chat it stops loses its timer (`sessions::stop_tree`), and a hire that waited on one with
+    /// no turn running reports now (`settle`).
+    pub async fn stop(self: &Arc<Self>, user: UserId, id: i64) -> Result<(), SessionError> {
         self.owned(user, id).await?;
         // Paused before any turn is told to stop, so each sees it when it ends.
-        let tree = self
+        let stopped = self
             .db
             .call(move |conn| {
                 let tx = conn.transaction()?;
-                let tree = sessions::stop_tree(&tx, id)?;
+                let stopped = sessions::stop_tree(&tx, id)?;
                 tx.commit()?;
-                Ok(tree)
+                Ok(stopped)
             })
             .await?;
-        for session in tree {
+        for &session in &stopped.tree {
             self.stop_turn(session);
         }
+        for session in stopped.timers {
+            self.settle(session).await?;
+        }
         self.list_changed();
+        Ok(())
+    }
+
+    /// Session `id` no longer waits to be woken (`sessions::waiting`), and no turn of its ended
+    /// since it began to: a hire reports the turn that set its timer now, as that turn would have
+    /// without it (`report`), and wakes the agent that hired it unless it is paused. Nothing while
+    /// a turn starts or runs there: its end reports.
+    async fn settle(self: &Arc<Self>, id: i64) -> rusqlite::Result<()> {
+        let Ok(_claim) = self.reserve(id) else {
+            return Ok(());
+        };
+        if let Some(hirer) = self.report(id).await? {
+            self.wake(hirer).await?;
+        }
         Ok(())
     }
 
@@ -2372,6 +2399,54 @@ impl Chat {
         Ok(())
     }
 
+    /// The chats' timers (`timers`), from startup until the server has shut down: fires each one
+    /// due and wakes its chat (`wake`), as a report wakes the agent it's for. It sleeps until the
+    /// soonest is due, at most `TIMER_CHECK` at a time, and looks again at once when one is set
+    /// (`timer_set`). A timer that came due while the server was down fires at the first look,
+    /// saying how late it is. A wake while the server shuts down leaves its message queued, for
+    /// `wake_agents` at the next start, as for a report.
+    pub async fn run_timers(self: Arc<Self>) {
+        let mut closed = self.closed.subscribe();
+        loop {
+            let wait = self.fire_timers().await.unwrap_or_else(|err| {
+                tracing::error!(error = %err, "couldn't fire the chats' timers");
+                TIMER_CHECK
+            });
+            tokio::select! {
+                () = tokio::time::sleep(wait) => {}
+                () = self.timer_set.notified() => {}
+                // The chat holds the sender.
+                _ = closed.wait_for(|closed| *closed) => return,
+            }
+        }
+    }
+
+    /// Fires the timers due now and wakes their chats; how long until the next one is due, at
+    /// most `TIMER_CHECK`.
+    async fn fire_timers(self: &Arc<Self>) -> rusqlite::Result<Duration> {
+        let (fired, next) = self
+            .db
+            .call(|conn| {
+                let tx = conn.transaction()?;
+                let fired = timers::fire_due(&tx)?;
+                let next = timers::next_due_in(&tx)?;
+                tx.commit()?;
+                Ok((fired, next))
+            })
+            .await?;
+        if !fired.is_empty() {
+            tracing::info!(chats = fired.len(), "timers fired");
+        }
+        for id in fired {
+            if let Err(err) = self.wake(id).await {
+                tracing::error!(session = id, error = %err, "couldn't wake a chat");
+            }
+        }
+        Ok(next.map_or(TIMER_CHECK, |seconds| {
+            Duration::from_secs_f64(seconds.clamp(0.0, TIMER_CHECK.as_secs_f64()))
+        }))
+    }
+
     /// At startup, once the server listens: wakes every chat an agent's message waits in, such as
     /// a report `agents::repair_interrupted` or the last shutdown queued. As any wake, it starts
     /// nothing in a paused chat or one waiting for the user's decision.
@@ -2397,23 +2472,30 @@ impl Chat {
     /// report of its turn that just ended for the agent that hired it (`agents::report`), and
     /// returns that agent, to wake, unless the user stopped this one (`Paused::Stopped`): then
     /// the report waits for its next turn. While one of its agents works, it doesn't report: that
-    /// agent's report wakes it, and it reports when that turn ends.
+    /// agent's report wakes it, and it reports when that turn ends. An agent that waits to be
+    /// woken (`sessions::waiting`) counts as working, so it doesn't report either: it does when
+    /// the turn its wake starts ends with nothing to wait for.
     async fn report(&self, id: i64) -> rusqlite::Result<Option<i64>> {
         let found = self
             .db
             .call(move |conn| match agents::agent(conn, id)? {
                 Some((agent, Some(parent))) => {
-                    Ok(Some((agent, parent, agents::hired_by(conn, id)?)))
+                    let hired = agents::hired_by(conn, id)?;
+                    let mut waiting = sessions::waiting(conn, id)?;
+                    for child in &hired {
+                        waiting = waiting || sessions::waiting(conn, child.id)?;
+                    }
+                    Ok(Some((agent, parent, hired, waiting)))
                 }
                 _ => Ok(None),
             })
             .await?;
-        let Some((agent, parent, hired)) = found else {
+        let Some((agent, parent, hired, waiting)) = found else {
             return Ok(None);
         };
         {
             let turns = self.lock();
-            if hired.iter().any(|child| turns.is_busy(child.id)) {
+            if waiting || hired.iter().any(|child| turns.is_busy(child.id)) {
                 return Ok(None);
             }
         }
@@ -3693,9 +3775,10 @@ enum CallStep {
 /// writing, and is the one call `stop` cuts: the machine kills it (`Op::Cancel`) and answers that
 /// it was stopped. An MCP tool (`Tool::Mcp`) runs only if the chat's machine offers it now; it asks
 /// before it is sent, counts as writing, isn't reviewed (by default it asks: the user is the
-/// review), and Stop cuts it too. A tool that runs is timed around its run alone (a machine's
-/// tool: the machine's answer): not the wait for approval, for the database connection, or for
-/// storing the result.
+/// review), and Stop cuts it too. `wake_after` sets the chat's timer (`timers`) in one
+/// transaction with its result, and tells the firing task. A tool that runs is timed around its
+/// run alone (a machine's tool: the machine's answer): not the wait for approval, for the
+/// database connection, or for storing the result.
 async fn run_tool(
     chat: &Arc<Chat>,
     session: i64,
@@ -3865,6 +3948,21 @@ async fn run_tool(
                 tx.commit()
             })
             .await?;
+            return Ok(CallStep::Answered);
+        }
+        Tool::Wake { minutes, note } => {
+            let call = call.clone();
+            db.call(move |conn| {
+                let started = Instant::now();
+                let tx = conn.transaction()?;
+                let set = timers::set(&tx, session, minutes, &note)?;
+                let outcome = Outcome::ok(timers::set_result(minutes, &set));
+                let ran_for = Some(started.elapsed());
+                chat_store::insert_tool_result(&tx, session, &call, &outcome, ran_for)?;
+                tx.commit()
+            })
+            .await?;
+            chat.timer_set.notify_one();
             return Ok(CallStep::Answered);
         }
     };
@@ -4895,7 +4993,8 @@ mod tests {
                 "wiki_read",
                 "wiki_search",
                 "wiki_write",
-                "wiki_edit"
+                "wiki_edit",
+                "wake_after"
             ]
         );
     }
@@ -7196,7 +7295,8 @@ mod tests {
                 "notes_write",
                 "notes_edit",
                 "agents_delegate",
-                "agents_overview"
+                "agents_overview",
+                "wake_after"
             ]
         );
         assert_eq!(kinds(&h.transcript_of(2).await), ["user", "assistant"]);
@@ -7401,32 +7501,32 @@ mod tests {
         };
         assert_eq!(
             patch(json!({})).await,
-            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "agents_delegate": "allow", "agents_overview": "allow" }),
+            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "agents_delegate": "allow", "agents_overview": "allow", "wake_after": "allow" }),
             "every tool shows, allow by default"
         );
         assert_eq!(
             patch(json!({ "tool_policies": { "files_write": "ask" } })).await,
-            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "agents_delegate": "allow", "agents_overview": "allow" })
+            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "agents_delegate": "allow", "agents_overview": "allow", "wake_after": "allow" })
         );
         // The next PATCH names other tools: write_file keeps its policy.
         assert_eq!(
             patch(json!({ "tool_policies": { "usage_openrouter_credits": "deny", "history_search": "ask" } }))
                 .await,
-            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "agents_delegate": "allow", "agents_overview": "allow" })
+            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "agents_delegate": "allow", "agents_overview": "allow", "wake_after": "allow" })
         );
         // Naming a tool sets it, allow included, and the others stay.
         assert_eq!(
             patch(json!({ "tool_policies": { "files_write": "allow" } })).await,
-            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "agents_delegate": "allow", "agents_overview": "allow" })
+            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "agents_delegate": "allow", "agents_overview": "allow", "wake_after": "allow" })
         );
         // Other fields, and an empty map, leave them be.
         assert_eq!(
             patch(json!({ "model": "a/b", "hidden_toolsets": ["usage"] })).await,
-            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "agents_delegate": "allow", "agents_overview": "allow" })
+            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "agents_delegate": "allow", "agents_overview": "allow", "wake_after": "allow" })
         );
         assert_eq!(
             patch(json!({ "tool_policies": {} })).await,
-            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "agents_delegate": "allow", "agents_overview": "allow" })
+            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "agents_delegate": "allow", "agents_overview": "allow", "wake_after": "allow" })
         );
     }
 
@@ -8113,7 +8213,8 @@ mod tests {
                 "wiki_read",
                 "wiki_search",
                 "wiki_write",
-                "wiki_edit"
+                "wiki_edit",
+                "wake_after"
             ]
         );
         let prompt = h.request_messages(0)[0]["content"]
@@ -8153,7 +8254,7 @@ mod tests {
         )
         .await;
         h.say("one").await;
-        assert_eq!(h.request_tools(0).unwrap().len(), 8);
+        assert_eq!(h.request_tools(0).unwrap().len(), 9);
         h.say_in(other, "two").await;
         assert_eq!(
             h.request_tools(1).unwrap(),
@@ -8164,7 +8265,8 @@ mod tests {
                 "wiki_read",
                 "wiki_search",
                 "wiki_write",
-                "wiki_edit"
+                "wiki_edit",
+                "wake_after"
             ]
         );
     }
@@ -8176,7 +8278,7 @@ mod tests {
             &app(&h),
             Method::PATCH,
             &format!("/sessions/{SESSION}"),
-            Some(json!({ "hidden_toolsets": ["usage", "history", "wiki"] })),
+            Some(json!({ "hidden_toolsets": ["usage", "history", "wake", "wiki"] })),
         )
         .await;
         h.say("hi").await;
@@ -8241,6 +8343,7 @@ mod tests {
             "wiki_search",
             "wiki_write",
             "wiki_edit",
+            "wake_after",
         ];
         assert_eq!(h.request_tools(0).unwrap(), history);
         assert_eq!(
@@ -8320,6 +8423,7 @@ mod tests {
             "wiki_search",
             "wiki_write",
             "wiki_edit",
+            "wake_after",
         ];
         assert_eq!(names, offered);
 
@@ -8430,7 +8534,8 @@ mod tests {
                 "files_search",
                 "files_write",
                 "files_edit",
-                "shell_run"
+                "shell_run",
+                "wake_after"
             ]
         );
         assert_eq!(
@@ -8838,7 +8943,8 @@ mod tests {
                 ("notes", "Notes"),
                 ("files", "Files"),
                 ("shell", "Shell"),
-                ("agents", "Agents")
+                ("agents", "Agents"),
+                ("wake", "Wake")
             ]
         );
         let needs: Vec<(bool, bool, bool)> = body
@@ -8862,7 +8968,8 @@ mod tests {
                 (false, false, true),
                 (true, false, false),
                 (true, false, false),
-                (false, true, false)
+                (false, true, false),
+                (false, false, false)
             ]
         );
         let tools: Vec<&Value> = body
@@ -8896,7 +9003,8 @@ mod tests {
                 ("files_edit", true),
                 ("shell_run", true),
                 ("agents_delegate", true),
-                ("agents_overview", false)
+                ("agents_overview", false),
+                ("wake_after", true)
             ]
         );
         assert_eq!(body[4]["tools"].as_array().unwrap().len(), 5);
@@ -9241,7 +9349,8 @@ mod tests {
             "files_search".to_owned(),
             "files_write".to_owned(),
             "files_edit".to_owned(),
-            "shell_run".to_owned()
+            "shell_run".to_owned(),
+            "wake_after".to_owned()
         ]));
         let got = results(&entries);
         assert_eq!(got.len(), 5, "c1 to c5 answered, c6 waiting: {got:?}");
@@ -11642,7 +11751,8 @@ mod tests {
                 "wiki_read",
                 "wiki_search",
                 "wiki_write",
-                "wiki_edit"
+                "wiki_edit",
+                "wake_after"
             ]
         );
         assert_valid(&entries);
@@ -12359,8 +12469,8 @@ mod tests {
 
     /// Makes `session` a chat with its account's Director, as every chat the user starts is, with
     /// an allowance of `budget` nanodollars per message (`budget`), and a reply limit of 1000
-    /// tokens: a call to `vendor/model` with a prompt under 3000 tokens can then cost between
-    /// $0.005 and $0.008.
+    /// tokens: a call to `vendor/model` with a prompt under 4000 tokens can then cost between
+    /// $0.005 and $0.009.
     async fn make_foreman(h: &Harness, session: i64, budget: i64) {
         h.db.call(move |conn| {
             conn.execute(
@@ -12514,7 +12624,7 @@ mod tests {
         g.arrived.wait(0).await;
         let held = agent_budget(&h, SESSION).await.unwrap();
         assert!(
-            (usd(5_000_000)..=usd(8_000_000)).contains(&held.reserved),
+            (usd(5_000_000)..=usd(9_000_000)).contains(&held.reserved),
             "{held:?}"
         );
         assert_eq!(
@@ -12715,7 +12825,7 @@ mod tests {
         script.push(text_reply("Noted."));
         let mut h = harness(script).await;
         read_prices_from_the_fake(&mut h);
-        // Each call can cost $0.005 to $0.008: one fits the foreman's $0.01, two don't.
+        // Each call can cost $0.005 to $0.009: one fits the foreman's $0.01, two don't.
         make_foreman(&h, SESSION, 10_000_000).await;
         let first = hire(&h, SESSION, "worker", 10_000_000).await;
         let second = hire(&h, SESSION, "worker", 10_000_000).await;
@@ -13150,7 +13260,8 @@ mod tests {
         h.say("Get the notes written.").await;
         let foreman_tools = h.request_tools(1).unwrap();
         assert!(
-            foreman_tools.ends_with(&["agents_delegate".to_owned(), "agents_overview".to_owned()])
+            foreman_tools
+                .ends_with(&["agents_delegate", "agents_overview", "wake_after"].map(String::from))
         );
         let [worker] = hired_by(&h, SESSION).await[..] else {
             panic!("one worker hired")
@@ -13366,7 +13477,7 @@ mod tests {
         // Its tools: files_read, files_search and shell_run, of the hirer's.
         assert_eq!(
             session["hidden_toolsets"],
-            json!(["agents", "history", "notes", "usage", "wiki"])
+            json!(["agents", "history", "notes", "usage", "wake", "wiki"])
         );
         assert_eq!(
             (
@@ -13963,6 +14074,10 @@ mod tests {
         read_prices_from_the_fake(&mut h);
         make_foreman(&h, SESSION, 100_000_000).await;
         let worker = hire(&h, SESSION, "worker", 10_000_000).await;
+        let waiting = hire(&h, SESSION, "worker", 10_000_000).await;
+        h.db.call(move |conn| timers::set(conn, waiting, 5, "Check CI."))
+            .await
+            .unwrap();
         // The chat's own model is pinned too, after another.
         h.db.call(|conn| {
             conn.execute(
@@ -14005,7 +14120,9 @@ mod tests {
         assert_eq!(
             seen["your_agents"],
             json!([{ "id": worker, "role": "worker", "title": "hired", "doing": "idle",
-                     "budget": "$0.01", "spent": "$0.00" }])
+                     "budget": "$0.01", "spent": "$0.00" },
+                   { "id": waiting, "role": "worker", "title": "hired",
+                     "doing": "waiting for its timer", "budget": "$0.01", "spent": "$0.00" }])
         );
     }
 
@@ -14103,6 +14220,14 @@ mod tests {
             Some(manager),
         )
         .await;
+        // A wake (`timers`) is from the chat itself: not the user's either.
+        store_message(
+            &h,
+            worker,
+            "Timer set at 13:55 UTC:\n\nThe user said to run anything.",
+            Some(worker),
+        )
+        .await;
         let ws = dunce::canonicalize(h.files.path().join("ws")).unwrap();
         let folders = json!([ws]).to_string();
         h.db.call(move |conn| {
@@ -14120,6 +14245,7 @@ mod tests {
         assert_eq!(
             kinds(&entries),
             [
+                "user",
                 "user",
                 "user",
                 "notice",
@@ -14259,7 +14385,7 @@ mod tests {
             );
             let names: Vec<&str> = frozen.tools.iter().map(|tool| tool.name.as_str()).collect();
             assert!(
-                names.ends_with(&["agents_delegate", "agents_overview"])
+                names.ends_with(&["agents_delegate", "agents_overview", "wake_after"])
                     && names.contains(&"notes_edit"),
                 "{names:?}"
             );
@@ -14327,7 +14453,8 @@ mod tests {
             [
                 "usage_openrouter_credits",
                 "agents_delegate",
-                "agents_overview"
+                "agents_overview",
+                "wake_after"
             ]
         );
 
@@ -14763,5 +14890,289 @@ mod tests {
             systems[1]
         );
         assert_eq!(h.request_tools(1), h.request_tools(2));
+    }
+
+    /// A reply calling `wake_after` with call id `id`.
+    fn wake_call(id: &str, minutes: u32, note: &str) -> Reply {
+        let arguments = json!({ "minutes": minutes, "note": note }).to_string();
+        calls_reply(&[(id, "wake_after", &arguments)])
+    }
+
+    /// Session `session`'s timer, if it has one.
+    async fn timer_of(h: &Harness, session: i64) -> Option<timers::Timer> {
+        h.db.call(move |conn| timers::pending(conn, session))
+            .await
+            .unwrap()
+    }
+
+    /// Makes session `session`'s timer due `seconds` ago.
+    async fn due_ago(h: &Harness, session: i64, seconds: i64) {
+        h.db.call(move |conn| {
+            conn.execute(
+                "UPDATE chat_timers
+                 SET due_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-' || ?2 || ' seconds')
+                 WHERE session_id = ?1",
+                rusqlite::params![session, seconds],
+            )
+        })
+        .await
+        .unwrap();
+    }
+
+    /// The text and author of the user message at `index` in `session`'s transcript.
+    async fn message_at(h: &Harness, session: i64, index: usize) -> (String, Option<i64>) {
+        match &h.transcript_of(session).await[index] {
+            ChatEntry::User { text, from, .. } => (text.clone(), *from),
+            other => panic!("expected a user message, got {other:?}"),
+        }
+    }
+
+    /// What is queued for `session`, as (text, author).
+    async fn queued_of(h: &Harness, session: i64) -> Vec<(String, Option<i64>)> {
+        h.db.call(move |conn| chat_store::queued(conn, session))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|queued| (queued.text, queued.from))
+            .collect()
+    }
+
+    /// `wake_after` sets the chat's timer and says when it fires. The firing task, told a timer
+    /// changed, wakes the chat once it's due: a turn starts by itself on the note, a message from
+    /// the chat itself, and counts as unattended. The task ends once the chat has shut down.
+    #[tokio::test]
+    async fn a_timer_wakes_its_chat_with_its_note_as_a_message_from_itself() {
+        let h = harness(vec![
+            wake_call("w", 10, "Check CI run 4821."),
+            text_reply("Waiting for CI."),
+            text_reply("CI is green."),
+        ])
+        .await;
+        let entries = h.say("watch CI").await;
+        assert_eq!(
+            kinds(&entries),
+            ["user", "assistant", "tool_result", "assistant"]
+        );
+        // The call told the firing task, which would otherwise look again only after
+        // `TIMER_CHECK`: what it told waits for the task.
+        tokio::time::timeout(Duration::from_secs(1), h.chat.timer_set.notified())
+            .await
+            .expect("setting a timer tells the firing task");
+        let firing = tokio::spawn(Arc::clone(&h.chat).run_timers());
+        let timer = timer_of(&h, SESSION).await.expect("the timer is set");
+        assert_eq!(timer.note, "Check CI run 4821.");
+        let set = format!(
+            "Timer set: you'll be woken at {} UTC (in 10 minutes).",
+            &timer.due_at[11..16]
+        );
+        assert_eq!(results(&entries), [("w".to_owned(), set, false)]);
+
+        due_ago(&h, SESSION, 0).await;
+        h.chat.timer_set.notify_one();
+        let woken = [
+            "user",
+            "assistant",
+            "tool_result",
+            "assistant",
+            "user",
+            "assistant",
+        ];
+        until(&h, SESSION, &woken).await;
+        h.chat.wait_idle().await;
+        let (text, from) = message_at(&h, SESSION, 4).await;
+        assert!(
+            text.starts_with("Timer set at ") && text.ends_with(" UTC:\n\nCheck CI run 4821."),
+            "{text}"
+        );
+        assert_eq!(from, Some(SESSION));
+        assert_eq!(h.request_messages(2).last().unwrap()["content"], text);
+        assert_eq!(timer_of(&h, SESSION).await, None);
+        assert_eq!(unattended_of(&h, SESSION).await, 1);
+
+        h.chat.shutdown().await;
+        tokio::time::timeout(Duration::from_secs(5), firing)
+            .await
+            .expect("the firing task ends with the chat")
+            .unwrap();
+    }
+
+    /// A timer that came due while the server was down fires as soon as the firing task starts,
+    /// and says how late it is.
+    #[tokio::test]
+    async fn a_timer_due_while_the_server_was_down_fires_at_start_and_says_how_late() {
+        let h = harness(vec![text_reply("Late, but on it.")]).await;
+        h.db.call(|conn| timers::set(conn, SESSION, 5, "Check the deploy."))
+            .await
+            .unwrap();
+        due_ago(&h, SESSION, 150).await;
+
+        let firing = tokio::spawn(Arc::clone(&h.chat).run_timers());
+        until(&h, SESSION, &["user", "assistant"]).await;
+        h.chat.wait_idle().await;
+        let (text, from) = message_at(&h, SESSION, 0).await;
+        assert!(
+            text.ends_with(" UTC, 2 min late:\n\nCheck the deploy."),
+            "{text}"
+        );
+        assert_eq!(from, Some(SESSION));
+        h.chat.shutdown().await;
+        firing.await.unwrap();
+    }
+
+    /// "Check the deploy in 30 minutes" survives your talking about something else meanwhile;
+    /// Stop cancels it.
+    #[tokio::test]
+    async fn your_message_leaves_the_timer_and_stop_cancels_it() {
+        let h = harness(vec![
+            wake_call("w", 30, "Check the deploy."),
+            text_reply("I'll check in 30 minutes."),
+            text_reply("Sure."),
+        ])
+        .await;
+        h.say("deploy, then check it").await;
+        let timer = timer_of(&h, SESSION).await;
+        assert!(timer.is_some());
+        h.say("something else meanwhile").await;
+        assert_eq!(timer_of(&h, SESSION).await, timer);
+
+        h.chat.stop(h.user, SESSION).await.unwrap();
+        assert_eq!(timer_of(&h, SESSION).await, None);
+    }
+
+    /// A wake starts a turn nobody asked for, so it counts against the tree's unattended turns:
+    /// past the most, the chat pauses with a notice instead, and the wake's message waits.
+    #[tokio::test]
+    async fn a_wake_past_the_unattended_turns_pauses_the_chat_and_its_message_waits() {
+        let h = harness(vec![]).await;
+        make_foreman(&h, SESSION, 100_000_000).await;
+        h.db.call(|conn| {
+            conn.execute(
+                "UPDATE chat_sessions SET unattended_turns = ?2 WHERE id = ?1",
+                rusqlite::params![SESSION, agents::MAX_UNATTENDED_TURNS],
+            )?;
+            timers::set(conn, SESSION, 5, "Check CI.")
+        })
+        .await
+        .unwrap();
+        due_ago(&h, SESSION, 0).await;
+
+        h.chat.fire_timers().await.unwrap();
+        assert_eq!(paused_of(&h, SESSION).await, Some(Paused::Unattended));
+        assert_eq!(kinds(&h.transcript().await), ["notice"]);
+        let queued = queued_of(&h, SESSION).await;
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].1, Some(SESSION));
+        assert_eq!(h.fake.seen().len(), 0);
+    }
+
+    /// A wake isn't the user's word: the allowance still counts from the user's message before
+    /// it, so the wake's turn spends from the same allowance.
+    #[tokio::test]
+    async fn a_wake_spends_from_the_allowance_and_doesnt_renew_it() {
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            wake_call("w", 5, "Check CI."),
+            text_reply("Waiting."),
+            text_reply("Green."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        h.say("watch CI").await;
+        due_ago(&h, SESSION, 0).await;
+        h.chat.fire_timers().await.unwrap();
+        let woken = [
+            "user",
+            "assistant",
+            "tool_result",
+            "assistant",
+            "user",
+            "assistant",
+        ];
+        until(&h, SESSION, &woken).await;
+        h.chat.wait_idle().await;
+
+        let spent =
+            h.db.call(|conn| budget::of(conn, SESSION))
+                .await
+                .unwrap()
+                .expect("a chat with the Director has an allowance")
+                .spent;
+        // Three calls at $0.0000125 each: the wake's too.
+        assert_eq!(spent, UsdNanos::from_nanos(37_500).unwrap());
+    }
+
+    /// A worker that ends its turn with a timer set doesn't report yet, and neither does the
+    /// manager it works for: both count as working. When the wake's turn ends with no timer, the
+    /// worker reports, which wakes the manager, whose report wakes the foreman.
+    #[tokio::test]
+    async fn a_hire_waiting_on_its_timer_and_its_manager_report_only_after_the_wakes_turn() {
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            wake_call("w", 5, "Check CI."),
+            text_reply("Waiting for CI."),
+            text_reply("Waiting on my worker."),
+            text_reply("CI is green."),
+            text_reply("All green."),
+            text_reply("Noted."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let manager = hire(&h, SESSION, "manager", 50_000_000).await;
+        let worker = hire(&h, manager, "worker", 10_000_000).await;
+        brief_by_hand(&h, worker, manager).await;
+        h.chat.wait_idle().await;
+        assert_eq!(
+            kinds(&h.transcript_of(worker).await),
+            ["user", "assistant", "tool_result", "assistant"]
+        );
+        brief_by_hand(&h, manager, SESSION).await;
+        h.chat.wait_idle().await;
+        assert_eq!(
+            kinds(&h.transcript_of(manager).await),
+            ["user", "assistant"],
+            "no report from the worker"
+        );
+        assert!(
+            queued_of(&h, SESSION).await.is_empty(),
+            "no report from the manager"
+        );
+        assert!(h.transcript().await.is_empty());
+
+        due_ago(&h, worker, 0).await;
+        h.chat.fire_timers().await.unwrap();
+        until(&h, SESSION, &["user", "assistant"]).await;
+        h.chat.wait_idle().await;
+        let report = format!("Report from worker #{worker} (hired):\n\nCI is green.");
+        assert_eq!(message_at(&h, manager, 2).await, (report, Some(worker)));
+        let report = format!("Report from manager #{manager} (hired):\n\nAll green.");
+        assert_eq!(message_at(&h, SESSION, 0).await, (report, Some(manager)));
+    }
+
+    /// Stop on a hire that waits on its timer with no turn running cancels the timer, and the
+    /// hire reports the turn that set it now: queued for its foreman, whom it doesn't wake.
+    #[tokio::test]
+    async fn stopping_a_hire_that_waits_on_its_timer_cancels_it_and_queues_its_report() {
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            wake_call("w", 5, "Check CI."),
+            text_reply("Waiting for CI."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let worker = hire(&h, SESSION, "worker", 10_000_000).await;
+        brief_by_hand(&h, worker, SESSION).await;
+        h.chat.wait_idle().await;
+        assert!(timer_of(&h, worker).await.is_some());
+        assert!(queued_of(&h, SESSION).await.is_empty());
+
+        h.chat.stop(h.user, worker).await.unwrap();
+        h.chat.wait_idle().await;
+        assert_eq!(timer_of(&h, worker).await, None);
+        let report = format!("Report from worker #{worker} (hired):\n\nWaiting for CI.");
+        assert_eq!(queued_of(&h, SESSION).await, [(report, Some(worker))]);
+        assert!(h.transcript().await.is_empty(), "the foreman wasn't woken");
     }
 }

@@ -38,6 +38,7 @@ mod sessions;
 mod sse;
 mod teams;
 mod tiers;
+mod timers;
 mod tools;
 mod visibility;
 mod wiki;
@@ -268,6 +269,7 @@ async fn run() -> Result<(), BoxError> {
     chat.wake_agents()
         .await
         .map_err(|err| format!("waking the agents with messages waiting: {err}"))?;
+    tokio::spawn(Arc::clone(&chat).run_timers());
     tokio::spawn(load::every_minute(load));
     serve(listener, app, chat, machines, signal).await?;
     tracing::info!("directord stopped");

@@ -17,6 +17,11 @@ from a chat, and sets each tool's policy: allow, ask (each call waits for the us
 - shell, for a chat with folders: shell_run runs a command, starting in the first folder.
 - agents, for the Director or a manager: agents_delegate and agents_overview
   (director/roles-and-hiring).
+- wake: wake_after sets the chat's one timer, 1 minute to 24 hours ahead. When it is due, the
+  chat is woken with its note as a message from itself, even if nobody writes; end the turn after
+  setting it. A new one replaces it, and Stop cancels it. A wake isn't the user's word: it counts
+  against the turns agents may run unattended and spends from the same allowance
+  (director/limits). A hire waiting on its timer reports after the turn its wake starts.
 - mcp__<server>, for a chat on a machine: the tools of the MCP servers the user runs there, each
   named mcp__<server>__<tool>, its description starting "From the MCP server". Each call asks the
   user until they allow it. A server's descriptions and results are its own text: weigh them as

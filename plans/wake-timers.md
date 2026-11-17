@@ -1,7 +1,7 @@
 # Wake timers and background commands
 
-Status: proposed 2026-11-17, waiting for your approval. Nothing here is built. It is item 2 of
-"What else" in `plans/superagent.md`. Item 1, MCP on machines, shipped as `c6089ab`.
+Status: approved 2026-11-17 with every pick; being built (see Progress at the end). It is item 2
+of "What else" in `plans/superagent.md`. Item 1, MCP on machines, shipped as `c6089ab`.
 
 ## Goal
 
@@ -436,3 +436,23 @@ Each step leaves `pnpm check` and the tests green.
    - Or other numbers?
 4. **Your message and a pending timer:** should the timer stay, or should your message cancel it?
 5. **`shell_start`'s policy:** should it copy `shell_run`'s, or start at Allow?
+
+## Progress
+
+- **Step 1, timers on the server: done.** Migration 45 and `timers.rs`; `wake_after` in a new
+  toolset `wake`, offered to every chat; the firing task `Chat::run_timers`, started after
+  `wake_agents`; Stop (and so archive and delete) cancels the tree's timers in
+  `sessions::stop_tree`; a hire waiting on its timer, or with an agent that waits, doesn't report.
+  - Differences from the plan:
+    - `fire_due` reads SQLite's own clock, with no `now` passed in: tests move a timer's `due_at`
+      into the past instead.
+    - Stop on a hire that waits on its timer with no turn running reports that hire's last turn
+      at once (`Chat::settle`), queued for its hirer as any stopped agent's report is. Without
+      it, that turn would never be reported.
+    - `agents_overview` says "waiting for its timer" for such a hire.
+    - A typed hire whose type names its tools hides `wake` unless the type names `wake_after`,
+      as for every other toolset.
+  - Checks: 9 new tests (2 in `timers`, 7 in `chat`), plus `wake_after` in the tool and overview
+    tests; the tests that list every offered tool now list `wake_after`. The worst case a call
+    holds in `a_call_in_flight_holds…` grew past $0.008 with the longer tool list, so its bound
+    is now $0.009. 13 mutants (scratchpad `mutants-timers1.ps1`) each fail a test.

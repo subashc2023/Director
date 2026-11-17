@@ -421,7 +421,9 @@ impl Chat {
                         [agent.id],
                         |row| row.get(0),
                     )?;
-                    hired.push((budget::of(conn, agent.id)?, awaiting.is_some(), agent));
+                    let waiting = sessions::waiting(conn, agent.id)?;
+                    let budget = budget::of(conn, agent.id)?;
+                    hired.push((budget, awaiting.is_some(), waiting, agent));
                 }
                 Ok((
                     budget::of(conn, session)?,
@@ -571,11 +573,13 @@ impl Chat {
             let turns = self.lock();
             hired
                 .into_iter()
-                .map(|(budget, awaiting, agent)| {
+                .map(|(budget, awaiting, waiting, agent)| {
                     let doing = if turns.is_busy(agent.id) {
                         "working"
                     } else if awaiting {
                         "waiting for the user to decide on a tool call"
+                    } else if waiting {
+                        "waiting for its timer"
                     } else {
                         "idle"
                     };

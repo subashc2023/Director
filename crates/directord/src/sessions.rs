@@ -26,6 +26,7 @@ use crate::money::UsdNanos;
 use crate::providers::NotReady;
 use crate::sentinel::ToolReview;
 use crate::teams::{self, Team};
+use crate::timers;
 use crate::tools::{self, Policy, ToolSettings};
 
 /// Longest session title before the ellipsis, in characters.
@@ -772,15 +773,41 @@ pub fn pause(conn: &Connection, id: i64, why: Paused) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// What `stop_tree` stopped.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Stopped {
+    /// Every session in the tree from the one stopped down, whose turns are to stop: just that
+    /// one for a plain chat.
+    pub tree: Vec<i64>,
+    /// Those of them whose timer it cancelled, which no longer wait to be woken (`waiting`).
+    pub timers: Vec<i64>,
+}
+
 /// The user stopped session `id`: when it is an agent, it and every agent below it are paused
-/// (`Paused::Stopped`). Every session in its tree from it down, whose turns are to stop: just
-/// `id` for a plain chat.
-pub fn stop_tree(conn: &Connection, id: i64) -> rusqlite::Result<Vec<i64>> {
-    let tree = tree(conn, id)?;
-    for &session in &tree {
+/// (`Paused::Stopped`), and every session in its tree from it down loses its timer (`timers`), so
+/// nothing wakes where the user stopped it.
+pub fn stop_tree(conn: &Connection, id: i64) -> rusqlite::Result<Stopped> {
+    let mut stopped = Stopped {
+        tree: tree(conn, id)?,
+        timers: Vec::new(),
+    };
+    for &session in &stopped.tree {
         pause(conn, session, Paused::Stopped)?;
+        if timers::cancel(conn, session)? {
+            stopped.timers.push(session);
+        }
     }
-    Ok(tree)
+    Ok(stopped)
+}
+
+/// Whether session `id` waits to be woken without a turn running: its timer is set (`timers`).
+/// An agent that waits reports when the turn its wake starts ends (`Chat::report`).
+pub fn waiting(conn: &Connection, id: i64) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM chat_timers WHERE session_id = ?1)",
+        [id],
+        |row| row.get(0),
+    )
 }
 
 /// Session `id` and every agent below it.
@@ -1465,6 +1492,7 @@ pub mod tests {
                     ("shell_run", Policy::Allow),
                     ("agents_delegate", Policy::Allow),
                     ("agents_overview", Policy::Allow),
+                    ("wake_after", Policy::Allow),
                 ])
             );
 

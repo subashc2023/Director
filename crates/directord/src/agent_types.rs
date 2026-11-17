@@ -603,6 +603,7 @@ mod tests {
                 "notes",
                 "shell",
                 "usage",
+                "wake",
                 "wiki"
             ]
         );

@@ -861,6 +861,16 @@ const MIGRATIONS: &[&str] = &[
     // memory chat, which migration 42 left hiding exactly those two, hides the notes too.
     "UPDATE chat_sessions SET hidden_toolsets = '[\"history\",\"notes\",\"wiki\"]'
         WHERE parent_id IS NULL AND hidden_toolsets = '[\"history\",\"wiki\"]';",
+    // 45: wake timers (`plans/wake-timers.md`, `timers`). A chat's one pending "wake me in N
+    // minutes": when it is due (UTC, as `created_at`), its note is queued as a message from the
+    // chat itself, and the row goes. It goes with its chat. Only adds.
+    "CREATE TABLE chat_timers (
+        session_id INTEGER PRIMARY KEY REFERENCES chat_sessions(id) ON DELETE CASCADE,
+        due_at     TEXT NOT NULL,
+        note       TEXT NOT NULL CHECK (length(note) BETWEEN 1 AND 2000),
+        set_at     TEXT NOT NULL
+    ) STRICT;
+    CREATE INDEX chat_timers_by_due ON chat_timers (due_at);",
 ];
 
 /// The schema version this build writes: the number of migrations.

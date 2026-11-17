@@ -25,6 +25,7 @@ use crate::openrouter::{Balance, Budget, KeyStatus, OpenRouter, OpenRouterError,
 use crate::sessions::Role;
 use crate::teams::Team;
 use crate::tiers::Tier;
+use crate::timers;
 use crate::wiki::{self, WikiCall};
 
 /// Longest unknown tool name echoed back to the model, in characters.
@@ -62,6 +63,9 @@ pub enum Tool {
     /// name it is offered under. `arguments` are a JSON object, which nothing here checks further:
     /// the server does. It may do anything, so it counts as writing, and Stop cuts it.
     Mcp { arguments: String },
+    /// Sets the chat's timer (`timers`): `minutes` from now, the chat is woken with `note`, a
+    /// message from itself. A change and its result land together, as for `Wiki`.
+    Wake { minutes: u32, note: String },
 }
 
 /// Most entries `history_search` lists, and its default.
@@ -200,6 +204,38 @@ impl DelegateArguments {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NoArguments {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WakeArguments {
+    minutes: u32,
+    note: String,
+}
+
+impl WakeArguments {
+    fn check(self) -> Result<Tool, String> {
+        if !(timers::MIN_MINUTES..=timers::MAX_MINUTES).contains(&self.minutes) {
+            return Err(format!(
+                "minutes must be {} to {}",
+                timers::MIN_MINUTES,
+                timers::MAX_MINUTES
+            ));
+        }
+        if self.note.trim().is_empty() {
+            return Err("note must not be blank".into());
+        }
+        if self.note.chars().count() > timers::MAX_NOTE_CHARS {
+            return Err(format!(
+                "note must be at most {} characters",
+                timers::MAX_NOTE_CHARS
+            ));
+        }
+        Ok(Tool::Wake {
+            minutes: self.minutes,
+            note: self.note,
+        })
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -408,6 +444,14 @@ const TOOLSETS: &[Toolset] = &[
         tools: &["agents_delegate", "agents_overview"],
         needs_folder: false,
         hirers_only: true,
+        directors_only: false,
+    },
+    Toolset {
+        id: "wake",
+        label: "Wake",
+        tools: &["wake_after"],
+        needs_folder: false,
+        hirers_only: false,
         directors_only: false,
     },
 ];
@@ -910,11 +954,32 @@ pub fn specs() -> Vec<ToolSpec> {
             description: "See what you can hire with and whom you've hired: the user's machines and those their team shares for models only, the models you may use with their prices and windows, your budget, and your agents with what each is doing.".into(),
             parameters: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
         },
+        ToolSpec {
+            name: "wake_after".into(),
+            description: "Be woken in this chat after `minutes` (1 to 1440), with `note` as a message from yourself. End your turn after setting it: you'll be woken even if nobody writes. One timer per chat; a new one replaces it. A wake counts against the turns agents may run unattended, and spends from the same allowance.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "minutes": {
+                        "type": "integer",
+                        "minimum": timers::MIN_MINUTES,
+                        "maximum": timers::MAX_MINUTES,
+                        "description": "How long to wait, 1 to 1440 (24 hours)."
+                    },
+                    "note": {
+                        "type": "string",
+                        "description": "What you'll be told then: what to check or do. 1 to 2,000 characters."
+                    }
+                },
+                "required": ["minutes", "note"],
+                "additionalProperties": false,
+            }),
+        },
     ]
 }
 
 /// The tools that change state when they run. Every other tool only reads.
-const WRITING_TOOLS: [&str; 8] = [
+const WRITING_TOOLS: [&str; 9] = [
     "wiki_write",
     "wiki_edit",
     "notes_write",
@@ -923,11 +988,12 @@ const WRITING_TOOLS: [&str; 8] = [
     "files_edit",
     "shell_run",
     "agents_delegate",
+    "wake_after",
 ];
 
 /// The few words a client shows for each tool. The model reads the tool's `description`
 /// instead, which also carries the rules for calling it.
-const SUMMARIES: [(&str, &str); 19] = [
+const SUMMARIES: [(&str, &str); 20] = [
     ("usage_openrouter_credits", "Check credit balance and spend"),
     ("history_search", "Search what was compacted"),
     ("history_read", "Read earlier messages"),
@@ -947,6 +1013,7 @@ const SUMMARIES: [(&str, &str); 19] = [
     ("shell_run", "Run a command"),
     ("agents_delegate", "Hire or brief an agent"),
     ("agents_overview", "See machines, models and agents"),
+    ("wake_after", "Set a timer to be woken"),
 ];
 
 /// What a client shows about a tool, in the order the model is offered them.
@@ -1170,6 +1237,10 @@ impl Tool {
             }
             "notes_read" | "notes_write" | "notes_edit" => {
                 Ok(Tool::Notes(NotesCall::parse(name, arguments)?))
+            }
+            "wake_after" => {
+                let args: WakeArguments = serde_json::from_str(arguments).map_err(invalid)?;
+                args.check()
             }
             _ if mcp_toolset(name).is_some() => {
                 match serde_json::from_str::<Value>(arguments).map_err(invalid)? {
@@ -1498,6 +1569,20 @@ mod tests {
         assert_eq!(Tool::parse("usage_openrouter_credits", "{}"), budget);
         assert_eq!(Tool::parse("usage_openrouter_credits", ""), budget);
         assert_eq!(Tool::parse("usage_openrouter_credits", " \n"), budget);
+        let wake = |minutes: u32, note: &str| {
+            let arguments = json!({ "minutes": minutes, "note": note }).to_string();
+            Tool::parse("wake_after", &arguments)
+        };
+        let longest = "n".repeat(timers::MAX_NOTE_CHARS);
+        assert_eq!(
+            wake(1440, &longest),
+            Ok(Tool::Wake {
+                minutes: 1440,
+                note: longest.clone()
+            })
+        );
+        let err = wake(1, &format!("{longest}n")).unwrap_err();
+        assert_eq!(err, "note must be at most 2000 characters");
     }
 
     fn dollars(usd: f64) -> UsdNanos {
@@ -1611,6 +1696,27 @@ mod tests {
             // The Projects toolset is gone (migration 28), and so is the Calculator (35).
             ("list_projects", "{}", "unknown tool"),
             ("calculate", r#"{"expression":"1"}"#, "unknown tool"),
+            (
+                "wake_after",
+                r#"{"minutes":0,"note":"x"}"#,
+                "minutes must be 1 to 1440",
+            ),
+            (
+                "wake_after",
+                r#"{"minutes":1441,"note":"x"}"#,
+                "minutes must be 1 to 1440",
+            ),
+            (
+                "wake_after",
+                r#"{"minutes":1.5,"note":"x"}"#,
+                "invalid type",
+            ),
+            (
+                "wake_after",
+                r#"{"minutes":5,"note":" \n"}"#,
+                "note must not be blank",
+            ),
+            ("wake_after", r#"{"minutes":5}"#, "missing field `note`"),
         ];
         for (name, arguments, expected) in cases {
             let err = Tool::parse(name, arguments).unwrap_err();
@@ -1660,7 +1766,8 @@ mod tests {
                 "files_edit",
                 "shell_run",
                 "agents_delegate",
-                "agents_overview"
+                "agents_overview",
+                "wake_after"
             ]
         );
         let writes: Vec<bool> = infos.iter().map(|i| i.writes).collect();
@@ -1668,7 +1775,7 @@ mod tests {
             writes,
             [
                 false, false, false, false, false, false, true, true, false, true, true, false,
-                false, false, true, true, true, true, false
+                false, false, true, true, true, true, false, true
             ]
         );
         assert!(specs().iter().all(|s| !s.description.is_empty()));
@@ -1711,17 +1818,22 @@ mod tests {
             offered(&[]),
             [
                 &["usage_openrouter_credits", "history_search", "history_read"][..],
-                &wiki
+                &wiki,
+                &["wake_after"]
             ]
             .concat()
         );
         assert_eq!(
-            offered(&["usage", "wiki"]),
+            offered(&["usage", "wake", "wiki"]),
             ["history_search", "history_read"]
         );
-        assert_eq!(offered(&["history", "wiki"]), ["usage_openrouter_credits"]);
-        assert_eq!(offered(&["usage", "history"]), wiki);
-        assert!(offered(&["usage", "history", "wiki"]).is_empty());
+        assert_eq!(
+            offered(&["history", "wake", "wiki"]),
+            ["usage_openrouter_credits"]
+        );
+        assert_eq!(offered(&["usage", "history", "wake"]), wiki);
+        assert_eq!(offered(&["usage", "history", "wiki"]), ["wake_after"]);
+        assert!(offered(&["usage", "history", "wake", "wiki"]).is_empty());
     }
 
     #[test]
@@ -1733,7 +1845,7 @@ mod tests {
                 .collect()
         };
         // The tools every chat has, which these tests leave out to show the agents' alone.
-        let others = ["usage", "history", "wiki"];
+        let others = ["usage", "history", "wake", "wiki"];
         assert_eq!(
             offered(&others, true),
             ["agents_delegate", "agents_overview"]
@@ -1865,7 +1977,7 @@ mod tests {
                 .map(|s| s.name)
                 .collect()
         };
-        let all = ["usage", "history", "wiki"];
+        let all = ["usage", "history", "wake", "wiki"];
         assert!(offered(&all, false).is_empty());
         assert_eq!(
             offered(&all, true),
@@ -1879,10 +1991,11 @@ mod tests {
             ]
         );
         assert_eq!(
-            offered(&["usage", "history", "wiki", "files"], true),
+            offered(&["usage", "history", "wake", "wiki", "files"], true),
             ["shell_run"]
         );
-        assert!(offered(&["usage", "history", "wiki", "files", "shell"], true).is_empty());
+        let hidden = ["usage", "history", "wake", "wiki", "files", "shell"];
+        assert!(offered(&hidden, true).is_empty());
         assert!(needs_folder("files") && !needs_folder("usage"));
     }
 
@@ -1995,6 +2108,7 @@ mod tests {
                 ("shell_run".to_owned(), Policy::Allow),
                 ("agents_delegate".to_owned(), Policy::Allow),
                 ("agents_overview".to_owned(), Policy::Allow),
+                ("wake_after".to_owned(), Policy::Allow),
             ])
         );
     }
@@ -2070,6 +2184,7 @@ mod tests {
                 "files_edit" => r#"{"path":"a","old_text":"x","new_text":"y"}"#,
                 "shell_run" => r#"{"command":"git status"}"#,
                 "agents_delegate" => r#"{"brief":"x","budget_usd":1}"#,
+                "wake_after" => r#"{"minutes":5,"note":"x"}"#,
                 _ => "{}",
             };
             assert!(Tool::parse(&spec.name, args).is_ok(), "{}", spec.name);
