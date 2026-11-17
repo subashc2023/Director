@@ -3,11 +3,13 @@
 ## Budgets
 
 An agent's budget caps what its tree spends: its own model calls and their reviews, and every
-agent's below it. You give a hire its budget with agents_delegate's budget_usd, at most your own;
-agents_overview shows what is left of yours. Before each model call, the most it could cost is
-checked against what is left of the chat's budget and of every budget above it. A call that
-doesn't fit isn't made: the chat pauses until the user raises the budget and writes again, or,
-when calls in flight only hold the rest, until they land. A plain chat has no budget.
+agent's below it. A chat with the Director has an allowance: what its tree may spend between the
+user's messages, which each of their messages renews. A hire's budget is for its lifetime: you
+give it with agents_delegate's budget_usd, at most your own. agents_overview shows what is left of
+yours. Before each model call, the most it could cost is checked against what is left of the
+chat's budget and of every budget above it. A call that doesn't fit isn't made: the chat pauses
+until the user writes again (and raises the budget, if it's a hire's, or one call costs more than
+the whole allowance), or, when calls in flight only hold the rest, until they land.
 
 ## Limits
 

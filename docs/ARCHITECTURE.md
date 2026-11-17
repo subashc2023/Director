@@ -58,10 +58,11 @@ features:
   the account's chats went over the last 30 UTC days, and which chats made them. Supply is each
   paying team and where its calls went: a provider's API, a machine's model server (each reply
   records the machine that made it, `chat_entries.model_machine_id`, migration 32), or the
-  sentinel's reviews; each row has calls, tokens, cost and unpriced calls. Demand is each agent
-  tree, by its Director, and each plain chat. Models is each model by where it ran, with cached
-  tokens too; the sentinel's reviews are one row there, as a review keeps only its deciding model
-  and no tokens. All three count the same calls, so their totals match.
+  sentinel's reviews; each row has calls, tokens, cost and unpriced calls. Demand is each chat's
+  tree, by the chat with the Director at its top, and one row ("Deleted chats", no session) for
+  what deleted chats spent (`deleted_spend`, below). Models is each model by where it ran, with
+  cached tokens too; the sentinel's reviews are one row there, as a review keeps only its
+  deciding model and no tokens. All three count the same calls, so their totals match.
   It reads every entry of the account's chats, as there is no index by time. The web app's
   Settings → Usage shows it, below each managed team's spend (`GET /api/teams/:id/spend`).
 - **OpenRouter's own views** (`openrouter.rs`, `/providers/openrouter` pages, linked from
@@ -158,6 +159,8 @@ features:
       `shell`: `shell_run`, both run by the machine holding the chat's folders;
     - `agents`: `agents_delegate` and `agents_overview`, offered only to the Director or a
       manager (below);
+    - `notes`: `notes_read`, `notes_write` and `notes_edit`, offered only to a chat with the
+      Director (the Director's notes, below);
     - `mcp__<server>`: the tools of an MCP server on the chat's machine
       (`plans/mcp-on-machines.md`). The owner sets servers up there (`director-machine mcp add`),
       and `director-machine` runs each over stdio (`mcp_servers.rs`, with a client for both the
@@ -175,7 +178,11 @@ features:
     name now (migration 36 moved stored ones). A machine is sent its own name for each of its
     tools (`tools::machine_name`), so installed `director-machine`s need no update, and the
     sentinel is shown that name too, as its prompt and evaluation use.
-  - **Tool settings per session:**
+  - **Tool settings** are the Director's for every chat with it (`director.rs`,
+    `GET/PATCH /api/director`, migration 41): `sessions::settings` gives such a chat the
+    Director's, with its own hidden toolsets on top, which are only a No memory chat's `history`,
+    `notes` and `wiki` (migrations 42 and 44). `PATCH /api/sessions/:id` refuses tool settings
+    for one; a hire keeps the copy it took at the hire, narrowed by its type, and changes its own.
     - A hidden toolset's tools aren't offered to a new chat or branch, and are refused if called
       anyway. A chat already under way keeps sending them until its next system entry (below),
       and its next message tells the model which are off.
@@ -186,16 +193,23 @@ features:
     - **Ask** ends the turn and stores the waiting call on the session. Nothing waits in memory.
     - The user's decision goes to `POST /api/sessions/:id/decision`. Allow resumes the turn with
       that call. Deny answers it and ends the turn. A new message instead answers it "not run".
-  - **The Director and budgets** (`budget.rs`, migrations 29 and 30, `plans/foreman.md`). A chat
-    with a role is an agent, and has a budget in nanodollars; a plain chat has neither and is
-    never checked. Each account may start one Director (`POST /api/sessions` with `role:
-    "foreman"` and a `budget`; a second is a 409), whose system prompt says what it is after the
-    base prompt; no other chat is told it's the Director. Its id is `foreman` in the API, the
-    database and the code, and text people and models read calls it the Director (`Role::label`,
-    `plans/director-rename.md`). A manager or a worker names the agent that hired it
-    (`parent_id`, in the same account), so agents form a tree under their Director, which runs in
-    one team: moving the Director moves the tree, and a hired agent can't move alone. An agent's budget covers its
-    tree: its own calls and reviews and every agent's below it.
+  - **The Director and budgets** (`budget.rs`, migrations 29, 30 and 41, `plans/foreman.md`,
+    `plans/director-chats.md`). A chat with a role is an agent, and has a budget in nanodollars.
+    Every chat the user starts is a chat with their one Director (`role` `foreman`, as many as
+    they like): what makes each the same Director is what they share, its prompt and notes, its
+    tool settings and the team wiki. Its system prompt says what it is after the base prompt. Its
+    id is `foreman` in the API, the database and the code, and text people and models read calls
+    it the Director (`Role::label`, `plans/director-rename.md`). A plain chat, with neither role
+    nor budget and never checked, is only a test's now: migration 41 made every chat nobody hired
+    a Director's, whose next message writes it a fresh system prompt. A manager or a worker names
+    the agent that hired it (`parent_id`, in the same account), so agents form a tree under their
+    chat, which runs in one team: moving the chat moves the tree, and a hired agent can't move
+    alone. An agent's budget covers its tree: its own calls and reviews and every agent's below
+    it. A hire's is for its lifetime. A chat with the Director's is an allowance: it counts only
+    what its tree spent since the user's newest message anywhere in it (entries after that
+    message, reviews from its time), so each message renews it and a report doesn't. A new chat
+    gets the account's allowance (`director_settings`, $5 by default, Settings → Director); its
+    Config changes its own.
     - **Before each model call** of an agent, compaction's included, the most the call can cost
       is worked out (`Inference::worst_case`): the prompt's estimate at the dearer of the prompt
       and cache-write prices, at the tier it falls in, plus the reply limit at the completion
@@ -207,11 +221,12 @@ features:
       refused. The reply's real cost takes the hold's place when it is stored; the turn's end,
       and startup, let go of whatever is left.
     - **When it doesn't fit,** or the model's price isn't fixed (a router) or can't be read, the
-      turn ends with a notice that says whose budget is short and what's left, and the chat
-      pauses (`paused: "budget"`, below). When only what other calls in flight hold is short, it
-      doesn't pause: once those calls land, their agents' reports start it again. `PATCH
-      /api/sessions/:id` changes an agent's budget. A parent may hand out more than it has: its
-      agents then share what's left.
+      turn ends with a notice that says whose budget or allowance is short and what's left, and
+      the chat pauses (`paused: "budget"`, below): an allowance's next message renews it, unless
+      one call can cost more than all of it, when the notice says to raise it. When only what
+      other calls in flight hold is short, it doesn't pause: once those calls land, their agents'
+      reports start it again. `PATCH /api/sessions/:id` changes an agent's budget or a chat's
+      allowance. A parent may hand out more than it has: its agents then share what's left.
     - Unknown costs count as zero, as in the spend, and a review counts once it has run, so a
       budget can be passed by those.
     - **Hiring** (`chat/hiring.rs` and `agents.rs`, the `agents` toolset, offered only to the
@@ -280,6 +295,27 @@ features:
       a machine's). A hire names a caliber with `agents_delegate`'s `tier` instead of a `model`;
       the tier's model is then checked like any model a hire names, and an unset tier is the
       hirer's own model.
+    - **The Director's notes** (`notes.rs`, migration 44). Five short notes it keeps across
+      every chat with it, as current agents keep AGENTS.md and the like: `agents` (the user's
+      standing instructions), `soul`, `user`, `environment` and `memory`. They are pages under
+      `notes/` in the account's personal team's wiki, so they have its revisions, editor and
+      search; the `notes` toolset reaches them from a chat in any team. A write over 6,000
+      characters is refused, so the Director condenses; a change to `agents` or `soul`, the
+      user's own, asks first whatever its policy, from a `notes` tool or a wiki tool. A chat
+      with the `notes` tools is told every note after its role, with how to keep them; a No
+      memory chat, `agents` and `soul`; a hire, `agents` and `environment`
+      (`notes::told`). The `agents` note sits beside the folders' instruction files, which win
+      where they differ. A changed note comes as a context entry, found by its SHA-256 as an
+      instruction file's change is.
+    - **Star, archive and delete** (migration 43), for a chat nobody hired; its hires go with it
+      (400 on a hire). `PATCH /api/sessions/:id` stars or archives (`starred_at`, `archived_at`,
+      neither moving `updated_at`), and the list puts starred chats first and archived ones last.
+      Archiving stops the tree as Stop does; the user's next word in the tree brings it back
+      (`sessions::attended`). `DELETE /api/sessions/:id` stops the tree, claims each of its chats
+      as its turn ends (at most 10 s, else 409), then in one transaction keeps the tree's calls
+      and reviews as `deleted_spend` (by team, account, day, source, provider, machine and
+      model) and deletes it, its entries, queue and reviews going by `ON DELETE CASCADE`. A
+      team's spend and the ledger add `deleted_spend`, so a delete lowers neither.
     - **Briefs and reports** are user entries naming the agent that wrote them
       (`from_session_id`), and their text begins by naming it. When a manager's or a worker's
       turn ends and none of its own agents still works, its final answer, or how it stopped
@@ -303,17 +339,18 @@ features:
       hired agent among them queues its report ("…stopped without a final answer: The previous
       turn was interrupted…") for its parent. A turn a shutdown stopped has queued its report
       already. Once the server listens, every chat an agent's message waits in is woken.
-    - **In the web app,** the chat list comes from the session list stream and shows the
-      Director's tree first, with a dot for each agent working, asking or paused
-      (`left-sidebar.tsx`). A new chat's draft picks Chat, Director (with a budget field, or a
-      link to the account's Director when it has one) or No memory (the `history` and `wiki`
-      toolsets hidden) under its card. Briefs and
+    - **In the web app,** the chat list comes from the session list stream: starred chats, then
+      the rest, then Archived, folded, each with its tree below it and a dot for each agent
+      working, asking or paused, and a menu to star, archive or delete it (`left-sidebar.tsx`). A
+      new chat's draft has a No memory switch under its card. Briefs and
       reports show as cards linking to their sender, an `agents_delegate` result links to its
       agent, a paused chat says why above the composer, and Stop on an agent with agents is "Stop all",
       shown beside Send while only its agents work (`conversation.tsx`, `composer.tsx`). The
-      Config tab shows an agent's role and hirer, its budget (editable), spend and agents
-      (`right-sidebar.tsx`). An open chat starts following its events when the list says a
-      turn started there.
+      Config tab shows a chat's allowance per message (editable) and what's spent since your
+      message, or a hire's role, hirer and budget, and the agents it hired; its Tools are the
+      Director's in a chat with it, for every chat (`right-sidebar.tsx`). Settings → Director
+      sets the allowance and lists the notes, each opening in the wiki's editor. An open chat
+      starts following its events when the list says a turn started there.
   - **Turns.** A turn runs as a background task that appends every step to `chat_entries` as it
     happens, and the UI follows it over the session's events stream (below). One turn runs per
     session, at most four per team, and at most `DIRECTOR_MAX_TURNS` (16) across the server. Of

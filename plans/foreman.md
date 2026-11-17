@@ -3,6 +3,10 @@
 The foreman is now called the Director wherever people and models read about it; `foreman` stays
 its id (`plans/director-rename.md`).
 
+Since `plans/director-chats.md` (2026-11-17), an account has one Director with many chats: every
+chat the user starts is a chat with it, on an allowance per message instead of a typed budget.
+The one-Director-per-account rule and plain chats below no longer hold.
+
 Status: **approved 2026-11-15 with the four picks below; built, pushed, and deployed to TOWER's
 7777 the same day** (its database from schema 23 to 32). Parent plan: `plans/v1-roadmap.md`,
 phase D. Follows phase C (`plans/machines-as-supply.md`).

@@ -400,6 +400,8 @@ docs.
     boxes. A person may write a longer note there; chats are told it cut at 6,000.
   - A wiki tool's change to `notes/agents` or `notes/soul` asks first in any team, as a `notes`
     tool's does.
+- **Step 5** done: README, ARCHITECTURE, the manual's roles, limits and tools pages, and pointers
+  from `plans/foreman.md` and `plans/superagent.md`.
 
 ## Risks, rollback, what you'll see
 

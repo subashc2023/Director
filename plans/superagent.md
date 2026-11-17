@@ -199,7 +199,9 @@ And: what else, looking at pi.
 
 Most of the skeleton is built (`docs/ARCHITECTURE.md`, `plans/foreman.md`):
 
-- **The hierarchy.** Each account has one foreman: a chat with a budget. It hires managers (own a
+- **The hierarchy.** Each account has one foreman: a chat with a budget (since
+  `plans/director-chats.md`, every chat is a chat with the one Director, on an allowance per
+  message, and the Director keeps notes under `notes/` in the personal wiki). It hires managers (own a
   folder across briefs, keep `.director/notes.md`) and workers (one job) with `delegate`, naming
   a machine, folders, a model and a budget. Workers report back as messages that wake their
   hirer. Depth is capped at 3 levels, budgets roll up the tree and are checked before every call,

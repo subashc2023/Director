@@ -1,10 +1,11 @@
 # Roles and hiring
 
-Every chat is one of four kinds:
+Every chat is one of three kinds:
 
-- A plain chat works for the user itself and hires no one.
-- The Director is the user's top agent. It runs their work across their computers by hiring
-  agents, and tells the user what it hired and what came back.
+- A chat with the Director, the user's top agent: every chat the user starts is one, as many as
+  they like. The Director runs their work across their computers by hiring agents, and tells the
+  user what it hired and what came back. Its chats share its notes (director/tools), its tool
+  settings and the team wiki; nothing else carries from one to another.
 - A manager owns its folders across briefs, and hires workers for the building.
 - A worker does one job, its brief, and reports. It hires no one and can't ask the user anything:
   when it is blocked, it stops and says so in its report.
@@ -28,8 +29,10 @@ names others:
 - `model`, or `tier`: fast, standard or strong, the models the user chose for each. The agent's
   model is the call's `model`, else its `tier`, else the type's model, else yours; a tier the user
   hasn't set is yours.
-- `budget_usd`: what it and the agents it hires may spend, at most your own budget. Needed to hire
-  (director/limits).
+- `budget_usd`: what it and the agents it hires may spend in all, at most your own budget. Needed
+  to hire (director/limits). A chat with the Director has an allowance instead: what its tree may
+  spend between the user's messages, which each message renews; a hire's budget is for its
+  lifetime.
 
 ```agents_delegate
 {"brief": "Review the change on branch fix-login against main in C:\\src\\app. Report each bug with the file, line and the input that makes it fail.", "type": "reviewer", "tier": "strong", "budget_usd": 0.5}

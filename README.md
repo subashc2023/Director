@@ -15,12 +15,16 @@ end to end. They support three features:
   one team, whose keys pay for it.
 - **Chat with the Director:** many sessions, each with its own provider (OpenRouter, Anthropic,
   OpenAI or the owner's Ollama), model (any the provider lists), thinking level (whichever levels the
-  model has), replies as long as the model allows, tool settings (allow, ask or deny per tool), context and spend. Each one is an agent loop with tools, a persisted transcript, and the
+  model has), replies as long as the model allows, context and spend. Each one is an agent loop with tools (allow, ask or deny per tool), a persisted transcript, and the
   cost of every call. Replies stream in, thinking first. Any message can be copied (a reply's
   answer, or with its thinking too); editing or retrying a message keeps the earlier versions,
-  with arrows to switch between them. One chat per account can be its Director (picked under a
-  new chat's message box), which hires managers and workers that report back to it, all within
-  the budgets set above them. Stop on an agent stops and pauses everything below it too.
+  with arrows to switch between them. Every chat is a chat with your one Director: they share its
+  tool settings, the notes it keeps (your standing instructions, what it knows of you and your
+  setup, what it has learned) and the team wiki. It hires managers and workers that report back
+  to it, and each of your messages lets a chat and its agents spend up to its allowance ($5 by
+  default, Settings → Director) before it pauses for your next one. Stop on an agent stops and
+  pauses everything below it too. Chats can be starred, archived and deleted; a deleted chat's
+  spend still counts.
 - **Usage** (Settings → Usage, or Usage in the account menu): what each team you manage spent,
   then the ledger, your chats' model calls over the last 30 days, by the team that paid and where
   each went (a provider, a machine, the sentinel), then by model (input, cached and output tokens,
