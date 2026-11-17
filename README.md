@@ -488,6 +488,36 @@ director-machine mcp remove <name>
 - **Cache:** a server's tools reach a chat with its next message, which misses the provider's
   cache once. Every tool is sent with every call in that chat; hide a server's toolset in a chat
   that doesn't need it.
+
+### Claude Code and Codex on a machine
+
+The Director can hire workers that run on Claude Code or Codex on your own machine, signed in
+there with your own account, so your subscription does the work instead of an API key.
+
+```bash
+director-machine harness add claude|codex [--program <path>]
+director-machine harness remove claude|codex
+```
+
+- **Sign the CLI in first,** on that machine, as the user `director-machine` runs as
+  (`claude auth login`, `codex login`). `harness add` finds the program on `PATH` (or takes
+  `--program`), asks it what it offers without calling a model, and prints any problem: not
+  signed in, Codex's Windows sandbox not set up. Settings → Machines shows the same.
+- **Workers only,** in folders on that machine, hired with `model: {provider: "claude-code" or
+  "codex", model}`. Nobody else's chats can use your harness, not even through a team.
+- **Your rules still apply:** each command it wants to run goes through the worker's
+  `shell_run` policy and the sentinel, and a file change through `files_write`'s, with protected
+  names asking you. When you must decide, the CLI is told no and the approval card shows; Allow
+  lets it make that call again, once.
+- **Its own setup is ignored** (Claude Code runs `--restricted`; Codex without plugins, hooks or
+  its MCP servers), except its instruction files. But Codex's own allow rules
+  (`~/.codex/rules`) still let matching commands run without asking: Settings → Machines warns
+  when there are any. Running `director-machine` as its own user (`docs/machine-isolation.md`)
+  avoids both that and read-only commands reaching your own files.
+- **Cost:** none here. Usage shows it as its own supply, "Codex · TOWER", with its tokens; heavy
+  use may still hit the vendor's own plan limits.
+- **Each turn starts the CLI and resumes its conversation;** Stop interrupts it, and a dropped
+  link ends it. Its history stays on the machine, in the CLI's own folders.
 - **Not yet:** remote (HTTP) servers, resources and prompts, and a tool asking for input
   mid-call.
 

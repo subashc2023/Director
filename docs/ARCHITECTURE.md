@@ -478,6 +478,17 @@ features:
     the exact body the next call would send, built by the same code the turn uses, without the
     headers. `GET /api/sessions/:id/export` downloads the session as JSON Lines: a header, then
     every entry of every branch with its `parent_id`, without providers' native content.
+  - **Harness workers** (`chat/harness_turn.rs`, `harness.rs`, `plans/subscription-workers.md`).
+    A hire on provider `codex` (or `claude-code`, once its translator lands) runs each turn in
+    that CLI on its machine, signed in there by its owner: the machine starts it
+    (`director-machine`'s `harness_runs`, `Op::Harness`) and passes its JSON lines both ways;
+    the server speaks its protocol (`harness/codex.rs`, pure, tested on recorded runs). The turn
+    stores what it streams as entries (cost 0, its tokens on its last reply), and decides each
+    command as `shell_run` (policy, then the sentinel) and each file change as `files_write`.
+    When the user must decide, the CLI is told no and the call waits as any chat's; Allow starts
+    a turn that lets it make that call again, once. One CLI process per turn, resumed by its id
+    (`chat_sessions.harness_session`); its history is its own, so compact, the request view,
+    edit/retry and branches are 400s in such a chat. Workers only, on the account's own machine.
 
 **Keys** (`keys.rs`):
 
@@ -688,8 +699,9 @@ it), with its tables in `db.rs` migrations and its types in `bindings/`.
 
   The budget shows each kind separately rather than folding them into one dollar figure.
 - **Runtime adapters, one module each:**
-  - Claude Code over its stream-json stdio protocol.
-  - Codex over `codex app-server` JSON-RPC.
+  - Codex over `codex app-server` JSON-RPC: built for workers (`harness/codex.rs`,
+    `plans/subscription-workers.md`). Claude Code over its stream-json stdio protocol: planned
+    there, waiting on a recording.
   - Plain models over OpenAI-compatible chat completions, OpenAI's Responses API or Anthropic's
     Messages API. These exist (`chat_completions.rs`, `openai.rs`, `anthropic.rs`, behind
     `inference.rs`) for the Director chat.
@@ -703,5 +715,5 @@ it), with its tables in `db.rs` migrations and its types in `bindings/`.
   75 s of silence) and runs chats' file tools and shell in the folders shared on it
   (`plans/organizations-and-machines.md`). Phase C (`plans/machines-as-supply.md`) has it offer a
   model server it reaches as supply, and it runs its owner's MCP servers
-  (`plans/mcp-on-machines.md`); later, its harnesses.
+  (`plans/mcp-on-machines.md`), and its harnesses (below).
 - **TUI.** Another HTTP client, in its own crate.

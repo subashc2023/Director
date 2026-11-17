@@ -31,6 +31,13 @@ drive grants.
 git hook, a build script or a `package.json` script. Review changes before you run them. A global
 `core.hooksPath` (step 7 on Windows, 5 on Linux) keeps a repo's own hooks from running for you.
 
+**Claude Code and Codex** (`director-machine harness add`) run as the same user. Sign each in as
+that user (`claude auth login`, `codex login`, from a shell running as it), so the worker uses
+its own sign-in and its own CLI settings. Both CLIs run some commands without asking Director:
+Codex anything its own rules (`~/.codex/rules`) allow, and read-only commands. As its own user,
+those reach only what that user may; as you, they reach your profile, and your own Codex rules
+apply.
+
 ## Windows
 
 Run these in an elevated PowerShell (Run as administrator) unless a step says otherwise. Group

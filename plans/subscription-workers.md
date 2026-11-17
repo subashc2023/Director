@@ -712,6 +712,24 @@ balance didn't move):
   here"). **Still to test:** the sentinel under Allow (a denial, three in a row), Stop's
   interrupt then abort, a message queued mid-turn going in the same process, a dropped link.
 
+### Steps 7, 9 and 10 (built)
+
+- **Step 7** (0e250bd): `agents_delegate` on a harness (workers only; `on` may only name the
+  hire's own machine; folders there; `shell_run` neither hidden nor denied; the machine offers it
+  with no problems), the overview's `harnesses` per machine, the ledger's `Harness` source
+  ("Codex · TOWER", cost shown as "subscription").
+- **Step 9** (5b3cd74): the harness chat's model menu (from the machine's report,
+  `harnesses.ts`), Edit/Retry/branch switching disabled with "<CLI> keeps its own history.",
+  the Context section's note in place of Compact and the request view. **Deviation:** disabled
+  with a reason rather than hidden, as busy states already do.
+- **Step 10:** README ("Claude Code and Codex on a machine"), ARCHITECTURE (the harness bullet;
+  runtime adapters), machine-isolation (sign the CLIs in as the machine's user), the manual's
+  hiring section with a checked `agents_delegate` example.
+
+**Left:** the Claude Code recording and translator (needs `claude auth login` on this PC), the
+driver tests listed under step 6, and step 11's end-to-end checks (free with fake CLIs on QA
+7787, then the real one).
+
 ### Step 6 notes from before it was built
 
 Done, compiling: `harness.rs` (types, `cut`), `harness/codex.rs` with its tests and fixtures

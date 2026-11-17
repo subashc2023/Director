@@ -48,6 +48,24 @@ only the brief and, if it needs one, a new budget:
 A hired agent's tools are never wider than its hirer's: a type that names tools hides the toolsets
 it names none of and denies the rest, and every call keeps the hirer's policies (director/tools).
 
+### On Claude Code or Codex
+
+agents_overview lists the harnesses each of the user's machines offers: Codex or Claude Code,
+signed in there to the user's own subscription, so they spend no budget. A worker hired on one
+runs its turns in that CLI, with the CLI's own tools, in folders on that machine. Name its
+provider and model in `model`, and its `machine` and `folders` when they aren't yours:
+
+```agents_delegate
+{"brief": "Make the failing test in tests/login.rs pass in C:\\src\\app, run the tests, and report what you changed.", "model": {"provider": "codex", "model": "gpt-5.6-luna"}, "machine": "TOWER", "folders": ["C:\\src\\app"], "budget_usd": 0.1}
+```
+
+- Only workers, and only on the user's own machines: never a machine a team shares.
+- It works by running commands: each goes through its shell_run policy and the sentinel, so a
+  type that hides or denies shell_run can't be hired on one.
+- It has none of your tools (no wiki, notes, timers or hiring): put what it needs in the brief.
+  Its final message is its report.
+- A problem agents_overview lists for a harness (not signed in, no sandbox) stops a hire on it.
+
 ## Seeing what you have
 
 agents_overview shows the user's machines and those their team shares for models, the models you
