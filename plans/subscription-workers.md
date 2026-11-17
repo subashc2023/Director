@@ -726,9 +726,29 @@ balance didn't move):
   runtime adapters), machine-isolation (sign the CLIs in as the machine's user), the manual's
   hiring section with a checked `agents_delegate` example.
 
-**Left:** the Claude Code recording and translator (needs `claude auth login` on this PC), the
-driver tests listed under step 6, and step 11's end-to-end checks (free with fake CLIs on QA
-7787, then the real one).
+### Step 11: the checks (Codex done)
+
+- `pnpm check`: 904 tests pass, clippy clean, web typecheck and build (0ae4781).
+- Driver tests added (79ee176): the sentinel denying a command (declined, the turn goes on,
+  nothing waits), a message sent mid-turn reaching the same Codex process after its turn, Stop
+  interrupting it. A dropped link isn't tested (it ends the stream; the notice says the outcome
+  is unknown).
+- **Real end to end with Codex** (scratchpad `e2e-harness.mjs` + `fake-harness-model.mjs`: a QA
+  daemon on 7787, a fake Director model, a real Codex 0.153.4 on this PC, Allow clicked in the
+  browser): the fake Director hires a Codex worker; Codex writes hello.txt (files_write allows);
+  its command waits on the card (no key, so no sentinel review); one Allow and it runs once,
+  prints the file, reports; Settings → Machines shows "Codex 0.153.4" with 1 warning; Usage shows
+  "Codex · qa-harness" at "subscription". ALL PASS.
+- **Found and fixed by it** (0ae4781): Codex wraps each command in its shell and wrapped the
+  command it was told to make again a second time, so the allowance never matched and every
+  Allow brought another card. Director now decides by the command without Codex's wrapper.
+- Real Codex turns spent: 7 in all (2 in step 1, 3 in the run that found the bug, 2 in the
+  rerun), more than the "about four" planned, all on Luna. No Claude Code turn ran: its sign-in
+  failed before any model call.
+
+**Left:** Claude Code's recording, translator (`harness/claude.rs`) and its end-to-end run,
+which wait for `claude auth login` on this PC; then deploying (needs approval), and updating
+director-machine on each machine that should offer a harness.
 
 ### Step 6 notes from before it was built
 
