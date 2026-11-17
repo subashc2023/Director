@@ -579,7 +579,7 @@ impl Chat {
                     } else if awaiting {
                         "waiting for the user to decide on a tool call"
                     } else if waiting {
-                        "waiting for its timer"
+                        "waiting for its timer or a background command"
                     } else {
                         "idle"
                     };

@@ -21,6 +21,7 @@ use crate::chat_completions::{CallOptions, Effort};
 use crate::chat_store::{self, ChatEntry};
 use crate::compaction;
 use crate::director;
+use crate::jobs;
 use crate::machines::{self, ModelAccess, OnMachine};
 use crate::money::UsdNanos;
 use crate::providers::NotReady;
@@ -792,32 +793,43 @@ pub struct Stopped {
     /// Every session in the tree from the one stopped down, whose turns are to stop: just that
     /// one for a plain chat.
     pub tree: Vec<i64>,
-    /// Those of them whose timer it cancelled, which no longer wait to be woken (`waiting`).
+    /// Those of them whose timer it cancelled, which no longer wait for it (`waiting`).
     pub timers: Vec<i64>,
+    /// The background commands running in the tree (`jobs`), to stop: each job and its machine
+    /// (`None`: this computer). Each ends when its machine says so, its message queued and
+    /// waking no one, since its chat is paused.
+    pub jobs: Vec<(i64, Option<i64>)>,
 }
 
 /// The user stopped session `id`: when it is an agent, it and every agent below it are paused
-/// (`Paused::Stopped`), and every session in its tree from it down loses its timer (`timers`), so
-/// nothing wakes where the user stopped it.
+/// (`Paused::Stopped`), and every session in its tree from it down loses its timer (`timers`),
+/// so nothing wakes where the user stopped it. Its background commands are for the caller to
+/// stop, on their machines.
 pub fn stop_tree(conn: &Connection, id: i64) -> rusqlite::Result<Stopped> {
     let mut stopped = Stopped {
         tree: tree(conn, id)?,
-        timers: Vec::new(),
+        ..Stopped::default()
     };
     for &session in &stopped.tree {
         pause(conn, session, Paused::Stopped)?;
         if timers::cancel(conn, session)? {
             stopped.timers.push(session);
         }
+        let running = jobs::running_in(conn, session)?;
+        stopped
+            .jobs
+            .extend(running.into_iter().map(|run| (run.job.id, run.machine_id)));
     }
     Ok(stopped)
 }
 
-/// Whether session `id` waits to be woken without a turn running: its timer is set (`timers`).
-/// An agent that waits reports when the turn its wake starts ends (`Chat::report`).
+/// Whether session `id` waits to be woken without a turn running: its timer is set (`timers`),
+/// or a background command of its runs (`jobs`). An agent that waits reports when the turn its
+/// wake starts ends (`Chat::report`).
 pub fn waiting(conn: &Connection, id: i64) -> rusqlite::Result<bool> {
     conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM chat_timers WHERE session_id = ?1)",
+        "SELECT EXISTS (SELECT 1 FROM chat_timers WHERE session_id = ?1)
+             OR EXISTS (SELECT 1 FROM shell_jobs WHERE session_id = ?1 AND ended_at IS NULL)",
         [id],
         |row| row.get(0),
     )
@@ -1503,6 +1515,8 @@ pub mod tests {
                     ("files_write", Policy::Ask),
                     ("files_edit", Policy::Allow),
                     ("shell_run", Policy::Allow),
+                    ("shell_start", Policy::Allow),
+                    ("shell_stop", Policy::Allow),
                     ("agents_delegate", Policy::Allow),
                     ("agents_overview", Policy::Allow),
                     ("wake_after", Policy::Allow),

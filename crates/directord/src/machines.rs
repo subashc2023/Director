@@ -9,7 +9,7 @@
 //! `/api/machines/download/{target}` a login or the join code.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::body::Body;
@@ -21,6 +21,7 @@ use axum::response::Response;
 use axum::routing::{get, patch, post, put};
 use axum::{Extension, Json, Router};
 use director_machine::folders::{FolderListing, Roots, SharedFolder};
+use director_machine::jobs::Job;
 use director_machine::lock::{AccountPasskey, LockState};
 use director_machine::mcp_servers;
 use director_machine::protocol::{
@@ -30,6 +31,7 @@ use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
 use tower_http::services::ServeFile;
 use ts_rs::TS;
 use webauthn_rs::prelude::{PublicKeyCredential, RequestChallengeResponse};
@@ -37,6 +39,7 @@ use webauthn_rs::prelude::{PublicKeyCredential, RequestChallengeResponse};
 use crate::auth::{self, Caller, UserId};
 use crate::db::Db;
 use crate::http::ApiError;
+use crate::jobs;
 use crate::passkeys;
 use crate::relay::{Link, Relay, RelayError, StreamError, Streamed};
 use crate::teams;
@@ -89,6 +92,10 @@ pub struct Machines {
     /// The `director-machine` builds this server offers, each with its file, in
     /// `DownloadTarget::ALL`'s order (`with_downloads`).
     downloads: Vec<(DownloadTarget, PathBuf)>,
+    /// The chats a machine's report of its background commands queued a message for
+    /// (`take_jobs`), to wake: the chat takes them (`take_woken`), as `Machines` can't reach it.
+    woken: mpsc::UnboundedSender<i64>,
+    woken_rx: Mutex<Option<mpsc::UnboundedReceiver<i64>>>,
 }
 
 /// A test's answers for `Machines::serve_in_process`: an op's answer, or the op back for `serve`.
@@ -293,6 +300,7 @@ impl Machines {
     /// With `this_computer`, the daemon's data directory, resolved (`dunce::canonicalize`), this
     /// computer serves any other folder; without, it serves nothing.
     pub fn new(db: Db, this_computer: Option<Arc<Path>>) -> Self {
+        let (woken, woken_rx) = mpsc::unbounded_channel();
         Self {
             db,
             relay: Relay::default(),
@@ -301,6 +309,98 @@ impl Machines {
             ping_every: PING_EVERY,
             silent_for: SILENT_FOR,
             downloads: Vec::new(),
+            woken,
+            woken_rx: Mutex::new(Some(woken_rx)),
+        }
+    }
+
+    /// The chats to wake, each after a message its background command's end queued: `None` once
+    /// taken, by the one chat that wakes them.
+    pub fn take_woken(&self) -> Option<mpsc::UnboundedReceiver<i64>> {
+        self.woken_rx
+            .lock()
+            .expect("the woken receiver's lock is never poisoned")
+            .take()
+    }
+
+    /// Takes machine `machine`'s (`None`: this computer's) report of its background commands,
+    /// `reported` (`jobs::reconcile`; `first`: the first on its link): wakes the chats whose
+    /// messages it queued, and tells the machine which ends it may forget and which jobs nobody
+    /// owns to stop, without waiting for its answers, which its next report shows.
+    async fn take_jobs(self: &Arc<Self>, machine: Option<i64>, reported: Vec<Job>, first: bool) {
+        let reconciled = self
+            .db
+            .call(move |conn| {
+                let tx = conn.transaction()?;
+                let done = jobs::reconcile(&tx, machine, &reported, first)?;
+                tx.commit()?;
+                Ok(done)
+            })
+            .await;
+        let done = match reconciled {
+            Ok(done) => done,
+            Err(err) => {
+                tracing::error!(machine_id = machine, error = %err, "taking a machine's jobs failed");
+                return;
+            }
+        };
+        for session in done.wake {
+            // The chat holds the receiver for as long as the server runs.
+            let _ = self.woken.send(session);
+        }
+        if done.forget.is_empty() && done.cancel.is_empty() {
+            return;
+        }
+        let machines = Arc::clone(self);
+        tokio::spawn(async move {
+            if !done.forget.is_empty() {
+                let forget = Op::Forget {
+                    call_ids: done.forget,
+                };
+                // Unanswered, it is asked again after the next report.
+                let _ = machines.ask(machine, forget, FOLDER_TIMEOUT).await;
+            }
+            for call_id in done.cancel {
+                tracing::warn!(
+                    machine_id = machine,
+                    job = call_id,
+                    "stopping a background command no chat waits for"
+                );
+                let cancel = Op::Cancel { call_id };
+                let _ = machines.ask(machine, cancel, FOLDER_TIMEOUT).await;
+            }
+        });
+    }
+
+    /// This computer's background commands, from startup until the server ends: each change to
+    /// them is taken as a machine's report is (`take_jobs`). Nothing without this computer.
+    pub async fn follow_jobs_here(self: Arc<Self>) {
+        let Some(shared) = self.this_computer.clone() else {
+            return;
+        };
+        let mut changed = shared.jobs.watch();
+        loop {
+            // Marked seen before the report is read, so a change meanwhile brings another.
+            changed.borrow_and_update();
+            self.take_jobs(None, shared.jobs.snapshot(), false).await;
+            if changed.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// This computer's background commands, for a test to watch.
+    #[cfg(test)]
+    pub fn jobs_here(&self) -> Arc<director_machine::jobs::Jobs> {
+        let shared = self.this_computer.as_ref().expect("this computer serves");
+        Arc::clone(&shared.jobs)
+    }
+
+    /// Stops this computer's background commands and waits for them, a few seconds at most: the
+    /// server is stopping, and on Unix nothing else would kill what they started.
+    pub async fn stop_jobs_here(&self) {
+        if let Some(shared) = self.this_computer.clone() {
+            let _ = tokio::task::spawn_blocking(move || shared.jobs.stop_all()).await;
         }
     }
 
@@ -527,7 +627,7 @@ impl Machines {
     /// what it offers (`Hello`); only then is it online. Requests go out as the relay hands them
     /// over, with a ping every `PING_EVERY`, and what the machine sends is read on its own task,
     /// so neither direction waits on the other. The machine is marked seen when its link closes.
-    async fn serve_link(&self, machine: i64, socket: WebSocket) {
+    async fn serve_link(self: &Arc<Self>, machine: i64, socket: WebSocket) {
         let (sink, mut stream) = socket.split();
         let Some((offered, shares, lock)) = read_hello(&mut stream, machine, self.silent_for).await
         else {
@@ -544,7 +644,7 @@ impl Machines {
         self.relay.set_lock(machine, lock);
         tokio::select! {
             () = write_link(&link, sink, self.ping_every) => {}
-            () = read_link(&self.relay, &self.db, machine, stream, self.silent_for) => {}
+            () = read_link(self, machine, stream) => {}
         }
         drop(link);
         let seen = self
@@ -718,25 +818,26 @@ async fn read_hello(
 }
 
 /// Reads what machine `machine` writes to its link until it closes, fails, or goes silent
-/// (`next_message`): what its MCP servers offer is stored (`store_mcp`), and the rest goes to the
-/// relay: answers, and model calls' responses. A message this build can't read is logged and
-/// skipped, so a newer machine keeps its link.
-async fn read_link(
-    relay: &Relay,
-    db: &Db,
-    machine: i64,
-    mut stream: SplitStream<WebSocket>,
-    silent_for: Duration,
-) {
-    while let Some(message) = next_message(&mut stream, machine, silent_for).await {
+/// (`next_message`): what its MCP servers offer is stored (`store_mcp`), its background commands
+/// are taken (`Machines::take_jobs`), each report before the next message is read, and the rest
+/// goes to the relay: answers, and model calls' responses. A message this build can't read is
+/// logged and skipped, so a newer machine keeps its link.
+async fn read_link(machines: &Arc<Machines>, machine: i64, mut stream: SplitStream<WebSocket>) {
+    let (relay, db) = (&machines.relay, &machines.db);
+    // The machine sends its first report of its jobs before it reads any request.
+    let mut first_jobs = true;
+    while let Some(message) = next_message(&mut stream, machine, machines.silent_for).await {
         let sent = match message {
             Message::Text(text) => match serde_json::from_str::<FromMachine>(text.as_str()) {
                 Ok(FromMachine::Mcp { servers }) => {
                     store_mcp(db, machine, servers).await;
                     continue;
                 }
-                // No chat starts a background command here yet (`plans/wake-timers.md`, step 4).
-                Ok(FromMachine::Jobs { .. }) => continue,
+                Ok(FromMachine::Jobs { jobs }) => {
+                    let first = std::mem::replace(&mut first_jobs, false);
+                    machines.take_jobs(Some(machine), jobs, first).await;
+                    continue;
+                }
                 Ok(message) => Sent::Message(message),
                 Err(err) => {
                     tracing::warn!(
@@ -1584,7 +1685,8 @@ async fn unshare_models(
 
 /// `DELETE /api/machines/:id`: removes one of the caller's machines. Its token stops working at
 /// once, its link closes, calls waiting on it fail, the caller's chats on it lose their folders,
-/// and every chat whose model ran on it, whoever's, loses its model machine.
+/// every chat whose model ran on it, whoever's, loses its model machine, and each background
+/// command running on it is lost, its chat told so and woken.
 async fn remove(
     State(machines): State<Arc<Machines>>,
     Extension(user): Extension<UserId>,
@@ -1596,7 +1698,7 @@ async fn remove(
             let tx = conn.transaction()?;
             // Before any chat is changed: someone else's machine is left as it is.
             if find(&tx, user, id)?.is_none() {
-                return Ok(false);
+                return Ok(None);
             }
             // Only its owner's chats can have folders on it (`find`).
             tx.execute(
@@ -1606,13 +1708,19 @@ async fn remove(
             )?;
             // They keep provider `machine`, so they make no call until another model is picked.
             clear_model_machine(&tx, id)?;
+            // Its jobs' rows go with it, after their ends are told.
+            let woken = jobs::lose_all(&tx, Some(id), jobs::MACHINE_REMOVED)?;
             tx.execute("DELETE FROM machines WHERE id = ?1", [id])?;
             tx.commit()?;
-            Ok(true)
+            Ok(Some(woken))
         })
         .await?;
-    if !removed {
+    let Some(woken) = removed else {
         return Err(no_such_machine());
+    };
+    for session in woken {
+        // The chat holds the receiver for as long as the server runs.
+        let _ = machines.woken.send(session);
     }
     machines.relay.remove(id);
     tracing::info!(machine_id = id, "machine removed");
@@ -2401,6 +2509,189 @@ mod tests {
         });
         offline.await.expect("offline within 10 s");
         assert_eq!(mcp_of().await[0].tools, ["mcp__github__list"]);
+    }
+
+    /// A machine's reports of its background commands, over its link: the first loses the jobs
+    /// it had said started that it doesn't name; an end queues its chat's message, wakes the
+    /// chat, and has the machine told to forget it; a job no chat owns is stopped. Removing the
+    /// machine loses the job still running.
+    #[tokio::test]
+    async fn a_machines_job_reports_wake_their_chats_and_are_forgotten() {
+        use director_machine::jobs::{JobEnd, JobExit};
+        use director_machine::protocol::{Reply, Request, ToMachine};
+        use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
+
+        let db = Db::open_in_memory().unwrap();
+        let token = "cd".repeat(32);
+        let token_hash = auth::hash_token(&token);
+        let (user, id, session, jobs) = db
+            .call(move |conn| {
+                let user = insert_user(conn, "ann@example.com");
+                let id = conn.query_row(
+                    "INSERT INTO machines (user_id, name, os, token_hash)
+                     VALUES (?1, 'fedora', 'linux', ?2) RETURNING id",
+                    params![user.0, token_hash],
+                    |row| row.get::<_, i64>(0),
+                )?;
+                let session = crate::sessions::create(
+                    conn,
+                    crate::sessions::tests::owner(conn, user),
+                    "t",
+                    "a/b",
+                    &Default::default(),
+                    "openrouter",
+                    Default::default(),
+                )?
+                .id;
+                let mut jobs = Vec::new();
+                for (command, started) in
+                    [("make", true), ("make test", true), ("make docs", false)]
+                {
+                    let job = crate::jobs::insert(conn, session, Some(id), command)?;
+                    if started {
+                        crate::jobs::mark_started(conn, job)?;
+                    }
+                    jobs.push(job);
+                }
+                Ok((user, id, session, jobs))
+            })
+            .await
+            .unwrap();
+        let machines = Arc::new(Machines::new(db.clone(), None));
+        let mut woken = machines.take_woken().unwrap();
+        assert!(machines.take_woken().is_none(), "taken once");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = routes().with_state(Arc::clone(&machines));
+        tokio::spawn(axum::serve(listener, app).into_future());
+        let mut request = format!("ws://{addr}/machine/link")
+            .into_client_request()
+            .unwrap();
+        let bearer = format!("Bearer {token}").parse().unwrap();
+        request.headers_mut().insert(header::AUTHORIZATION, bearer);
+        let mut socket = tokio_tungstenite::connect_async(request).await.unwrap().0;
+        let send = |message: FromMachine| {
+            tungstenite::Message::text(serde_json::to_string(&message).unwrap())
+        };
+        let hello = FromMachine::Hello {
+            models: None,
+            shares: vec![],
+            lock: LockState::Off,
+        };
+        socket.send(send(hello)).await.unwrap();
+        let queued = || {
+            let db = db.clone();
+            async move {
+                db.call(move |conn| crate::chat_store::queued(conn, session))
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|queued| (queued.text, queued.from))
+                    .collect::<Vec<_>>()
+            }
+        };
+        let next_woken = async |woken: &mut mpsc::UnboundedReceiver<i64>| {
+            tokio::time::timeout(Duration::from_secs(10), woken.recv())
+                .await
+                .expect("a chat is woken within 10 s")
+        };
+        let job = |n: usize| crate::jobs::call_id(jobs[n]);
+
+        // The first report names the first job alone: the second is lost; the third hasn't
+        // started, so it isn't judged.
+        let first = vec![Job {
+            call_id: job(0),
+            ended: None,
+        }];
+        socket
+            .send(send(FromMachine::Jobs { jobs: first }))
+            .await
+            .unwrap();
+        assert_eq!(next_woken(&mut woken).await, Some(session));
+        let lost = format!(
+            "Job {} (`make test`) on fedora was lost:\n\ndirector-machine on fedora restarted \
+             while it ran, so how it ended is unknown.",
+            jobs[1]
+        );
+        assert_eq!(queued().await, [(lost.clone(), Some(session))]);
+
+        // An end, and a job no chat owns.
+        let ended = Job {
+            call_id: job(0),
+            ended: Some(JobEnd {
+                how: JobExit::Exited { code: Some(0) },
+                after_ms: 2_000,
+                output: "stdout:\nok".to_owned(),
+            }),
+        };
+        let stranger = Job {
+            call_id: "job-99".to_owned(),
+            ended: None,
+        };
+        socket
+            .send(send(FromMachine::Jobs {
+                jobs: vec![ended, stranger],
+            }))
+            .await
+            .unwrap();
+        assert_eq!(next_woken(&mut woken).await, Some(session));
+        let message = format!(
+            "Job {} (`make`) on fedora exited with 0 after 2 s:\n\nstdout:\nok",
+            jobs[0]
+        );
+        assert_eq!(
+            queued().await,
+            [(lost, Some(session)), (message, Some(session))]
+        );
+        // The machine is told to forget the end, and to stop the stranger.
+        let mut asked = Vec::new();
+        while asked.len() < 2 {
+            let read = tokio::time::timeout(Duration::from_secs(10), socket.next());
+            let message = read.await.expect("asked within 10 s").unwrap().unwrap();
+            let tungstenite::Message::Text(text) = message else {
+                continue;
+            };
+            let ToMachine::Request(Request { id: request, op }) =
+                serde_json::from_str(text.as_str()).unwrap()
+            else {
+                panic!("a request: {text}");
+            };
+            let answer = match &op {
+                Op::Forget { .. } => Answer::Forgot,
+                _ => Answer::Cancelled(true),
+            };
+            asked.push(op);
+            let reply = FromMachine::Reply(Reply {
+                id: request,
+                answer,
+            });
+            socket.send(send(reply)).await.unwrap();
+        }
+        assert!(
+            matches!(&asked[0], Op::Forget { call_ids } if *call_ids == [job(0)]),
+            "{asked:?}"
+        );
+        assert!(
+            matches!(&asked[1], Op::Cancel { call_id } if call_id == "job-99"),
+            "{asked:?}"
+        );
+
+        // Removed, the machine's running job is lost too, and the rows go with it.
+        remove(State(Arc::clone(&machines)), Extension(user), UrlPath(id))
+            .await
+            .unwrap();
+        assert_eq!(next_woken(&mut woken).await, Some(session));
+        let removed = format!(
+            "Job {} (`make docs`) on fedora was lost:\n\n{}",
+            jobs[2],
+            crate::jobs::MACHINE_REMOVED
+        );
+        assert_eq!(queued().await.last(), Some(&(removed, Some(session))));
+        let rows: i64 = db
+            .call(|conn| conn.query_row("SELECT COUNT(*) FROM shell_jobs", [], |row| row.get(0)))
+            .await
+            .unwrap();
+        assert_eq!(rows, 0);
     }
 
     /// A machine's model calls reach the model server it offers and come back as they arrive:

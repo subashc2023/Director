@@ -477,3 +477,34 @@ Each step leaves `pnpm check` and the tests green.
     left anyway; the new exit case checks it on Unix.
   - Not checked here: the program's sending of `Jobs` (no test drives `serve_link`); the
     end-to-end check in step 7 does, on TOWER.
+- **Step 4, jobs on the server: done.** Migration 46 (`shell_jobs`, and `shell_run`'s stored
+  policy copied to `shell_start` for the Director and every hire); `jobs.rs` (rows, `reconcile`,
+  the messages, `lose_all`, the startup repair); `shell_start` and `shell_stop` in the `shell`
+  toolset, run by `chat/background.rs`; the sentinel shown `shell_start` as a `shell` call with
+  a `background` argument saying how long it may run (its prompt and its eval unchanged);
+  `Machines` takes each report in `read_link` before the next message, and follows this
+  computer's jobs in process (`follow_jobs_here`); the chats to wake go to `Chat::run_woken`
+  through a channel; Stop stops the tree's jobs; removing a machine loses its running jobs, in
+  its transaction; startup loses this computer's.
+  - Differences from the plan:
+    - Fencing: no `link_opened` time. A new link's first report judges the rows the machine had
+      said started (`started = 1`), since its answers on the new link come after that report and
+      are read after it, in order, in `read_link`. A row still starting is never judged; if its
+      answer is lost, the start ends it, and a report that names it running stops it.
+    - `shell_stop` ends the job at once with no message, since its result says so, and the
+      machine's report then only forgets it. The Stop above the composer and the tree's Stop go
+      through the report, with the job's output.
+    - A woken chat that can't run (paused, or waiting for a decision), whose message still
+      waits, settles: a hire then reports its last turn, as for a timer cancelled by Stop. One
+      whose message another turn took meanwhile doesn't, so nothing is reported twice.
+    - An older machine's refusal reads "not started on fedora: this machine doesn't have that
+      tool; update director-machine".
+    - `agents_overview` says "waiting for its timer or a background command".
+  - Checks: tests in `jobs` (5), `machines` (a real link: first report, end, forget, cancel,
+    removal), `chat` (start and end on this computer, the sentinel's view, `shell_stop`, a hire
+    and Stop, an older machine), `db` (migration 46); the tool lists in the tests now include
+    `shell_start` and `shell_stop`. 15 mutants (scratchpad `mutants-jobs4.ps1` and
+    `mutants-jobs4b.ps1`) each fail a test.
+  - Not checked: `start_job`'s `mark_started` alone (a report marks a running job started
+    too, so dropping it shows only in a corner of the fencing); `main`'s startup and shutdown
+    wiring, which the end-to-end check in step 7 covers.

@@ -16,6 +16,7 @@ mod director;
 mod families;
 mod http;
 mod inference;
+mod jobs;
 mod keys;
 mod ledger;
 mod load;
@@ -144,12 +145,13 @@ async fn run() -> Result<(), BoxError> {
     let db =
         db::Db::open(&db_path).map_err(|err| format!("opening {}: {err}", db_path.display()))?;
     // Before anything is served, so a chat the last run died in says so without a message sent.
-    let repaired = db
+    let (repaired, lost) = db
         .call(|conn| {
             let tx = conn.transaction()?;
             let repaired = agents::repair_interrupted(&tx)?;
+            let lost = jobs::repair_interrupted(&tx)?;
             tx.commit()?;
-            Ok(repaired)
+            Ok((repaired, lost))
         })
         .await
         .map_err(|err| format!("repairing the chat turns the last run left unfinished: {err}"))?;
@@ -157,6 +159,12 @@ async fn run() -> Result<(), BoxError> {
         tracing::warn!(
             sessions = repaired,
             "repaired the chat turns the last run left unfinished"
+        );
+    }
+    if lost > 0 {
+        tracing::warn!(
+            jobs = lost,
+            "this computer's background commands died with the last run"
         );
     }
 
@@ -270,6 +278,8 @@ async fn run() -> Result<(), BoxError> {
         .await
         .map_err(|err| format!("waking the agents with messages waiting: {err}"))?;
     tokio::spawn(Arc::clone(&chat).run_timers());
+    tokio::spawn(Arc::clone(&chat).run_woken());
+    tokio::spawn(Arc::clone(&machines).follow_jobs_here());
     tokio::spawn(load::every_minute(load));
     serve(listener, app, chat, machines, signal).await?;
     tracing::info!("directord stopped");
@@ -277,8 +287,9 @@ async fn run() -> Result<(), BoxError> {
 }
 
 /// Serves `app` on `listener` until `signal`, then shuts down: stops the chat's turns and ends
-/// its event streams (`Chat::shutdown`), closes machines' links, and only then waits for the
-/// connections, which have all ended or are about to. Until the chat is shut down, requests are
+/// its event streams (`Chat::shutdown`), closes machines' links, stops this computer's
+/// background commands, and only then waits for the connections, which have all ended or are
+/// about to. Until the chat is shut down, requests are
 /// still served, and new turns are refused.
 async fn serve(
     listener: tokio::net::TcpListener,
@@ -294,6 +305,7 @@ async fn serve(
             chat.shutdown().await;
             // Machines' links stay open until closed; close them, and fail the calls waiting.
             machines.close();
+            machines.stop_jobs_here().await;
         })
         .await
 }

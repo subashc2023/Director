@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 
 use director_machine::Outcome;
 use director_machine::file_tools::{self, FileTool, Pattern};
+use director_machine::jobs::{self, StartCall};
 use director_machine::mcp_servers;
 use director_machine::protocol::McpServer;
 use director_machine::shell::{self, ShellCall};
@@ -44,6 +45,11 @@ pub enum Tool {
     /// Runs a command in one of the session's folders, on the machine that holds them. Stop
     /// stops it (`Op::Cancel`).
     Shell(ShellCall),
+    /// Starts a command in the background there (`jobs`): it answers at once, and the command's
+    /// end comes as a message that wakes the chat.
+    Start(StartCall),
+    /// Stops a background command the chat started (`Op::Cancel`).
+    StopJob { job: i64 },
     /// Hires an agent, or briefs one the caller hired (`chat::Chat::delegate`). Its arguments are
     /// checked here; what they name, there.
     Delegate(Delegation),
@@ -204,6 +210,12 @@ impl DelegateArguments {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NoArguments {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StopArguments {
+    job: i64,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -433,7 +445,7 @@ const TOOLSETS: &[Toolset] = &[
     Toolset {
         id: "shell",
         label: "Shell",
-        tools: &["shell_run"],
+        tools: &["shell_run", "shell_start", "shell_stop"],
         needs_folder: true,
         hirers_only: false,
         directors_only: false,
@@ -487,13 +499,14 @@ pub fn canonical(name: &str) -> &str {
 /// Each tool a machine runs, and the machine's own name for it (`director_machine::protocol`):
 /// what `Op::Run` carries, so every `director-machine` already installed keeps working, and what
 /// the sentinel is shown, since its prompt and its evaluation name these.
-const MACHINE_TOOLS: [(&str, &str); 6] = [
+const MACHINE_TOOLS: [(&str, &str); 7] = [
     ("files_list", "list_dir"),
     ("files_read", "read_file"),
     ("files_search", "search"),
     ("files_write", "write_file"),
     ("files_edit", "edit_file"),
     ("shell_run", "shell"),
+    ("shell_start", "shell_start"),
 ];
 
 /// The machine's own name for tool `tool` (`MACHINE_TOOLS`); `None` for a tool the daemon runs.
@@ -864,7 +877,7 @@ pub fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "shell_run".into(),
-            description: "Run a command in a shell in one of the chat's folders: PowerShell on Windows machines, /bin/sh on Linux and macOS (the result names which). Returns its exit code and output, the start and end of each stream when long. It gets a minimal environment, no input, and is killed with everything it started when it ends, times out or the user stops it, so nothing keeps running in the background. Prefer the file tools for reading and editing files.".into(),
+            description: "Run a command in a shell in one of the chat's folders: PowerShell on Windows machines, /bin/sh on Linux and macOS (the result names which). Returns its exit code and output, the start and end of each stream when long. It gets a minimal environment, no input, and is killed with everything it started when it ends, times out or the user stops it, so nothing keeps running in the background: for that, use shell_start. Prefer the file tools for reading and editing files.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -884,6 +897,46 @@ pub fn specs() -> Vec<ToolSpec> {
                     }
                 },
                 "required": ["command"],
+                "additionalProperties": false,
+            }),
+        },
+        ToolSpec {
+            name: "shell_start".into(),
+            description: "Run a command in the background, for builds, test runs, servers, or anything longer than shell_run's 10 minutes. It returns at once with a job number. When the command exits, its status and output come to this chat as a message, and wake it. It runs as shell_run's commands do, in the same shells and folders, and is killed with everything it started when it ends, times out or is stopped. At most 4 run at once on a machine. Redirect its output to a file if you need more than the start and end of each stream.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "description": "The command line, in that shell's syntax."
+                    },
+                    "cwd": {
+                        "type": "string",
+                        "description": "Where it runs: a directory in the chat's folders, absolute or relative to the first. Default: the first folder."
+                    },
+                    "timeout_minutes": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": jobs::MAX_TIMEOUT_MINUTES,
+                        "description": "Kill it after this many minutes, 1 to 1440. Default 60."
+                    }
+                },
+                "required": ["command"],
+                "additionalProperties": false,
+            }),
+        },
+        ToolSpec {
+            name: "shell_stop".into(),
+            description: "Stop a background command this chat started with shell_start, with everything it started. An unknown job's answer lists the ones running.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "job": {
+                        "type": "integer",
+                        "description": "The job number shell_start gave."
+                    }
+                },
+                "required": ["job"],
                 "additionalProperties": false,
             }),
         },
@@ -979,7 +1032,7 @@ pub fn specs() -> Vec<ToolSpec> {
 }
 
 /// The tools that change state when they run. Every other tool only reads.
-const WRITING_TOOLS: [&str; 9] = [
+const WRITING_TOOLS: [&str; 11] = [
     "wiki_write",
     "wiki_edit",
     "notes_write",
@@ -987,13 +1040,15 @@ const WRITING_TOOLS: [&str; 9] = [
     "files_write",
     "files_edit",
     "shell_run",
+    "shell_start",
+    "shell_stop",
     "agents_delegate",
     "wake_after",
 ];
 
 /// The few words a client shows for each tool. The model reads the tool's `description`
 /// instead, which also carries the rules for calling it.
-const SUMMARIES: [(&str, &str); 20] = [
+const SUMMARIES: [(&str, &str); 22] = [
     ("usage_openrouter_credits", "Check credit balance and spend"),
     ("history_search", "Search what was compacted"),
     ("history_read", "Read earlier messages"),
@@ -1011,6 +1066,8 @@ const SUMMARIES: [(&str, &str); 20] = [
     ("files_write", "Create or overwrite a file"),
     ("files_edit", "Replace text in a file"),
     ("shell_run", "Run a command"),
+    ("shell_start", "Start a command in the background"),
+    ("shell_stop", "Stop a background command"),
     ("agents_delegate", "Hire or brief an agent"),
     ("agents_overview", "See machines, models and agents"),
     ("wake_after", "Set a timer to be woken"),
@@ -1242,6 +1299,10 @@ impl Tool {
                 let args: WakeArguments = serde_json::from_str(arguments).map_err(invalid)?;
                 args.check()
             }
+            "shell_stop" => {
+                let args: StopArguments = serde_json::from_str(arguments).map_err(invalid)?;
+                Ok(Tool::StopJob { job: args.job })
+            }
             _ if mcp_toolset(name).is_some() => {
                 match serde_json::from_str::<Value>(arguments).map_err(invalid)? {
                     Value::Object(_) => Ok(Tool::Mcp {
@@ -1257,6 +1318,9 @@ impl Tool {
                 };
                 if let Some(file) = FileTool::parse(machine, arguments)? {
                     return Ok(Tool::File(file));
+                }
+                if let Some(start) = StartCall::parse(machine, arguments)? {
+                    return Ok(Tool::Start(start));
                 }
                 match ShellCall::parse(machine, arguments)? {
                     Some(shell) => Ok(Tool::Shell(shell)),
@@ -1765,6 +1829,8 @@ mod tests {
                 "files_write",
                 "files_edit",
                 "shell_run",
+                "shell_start",
+                "shell_stop",
                 "agents_delegate",
                 "agents_overview",
                 "wake_after"
@@ -1775,7 +1841,7 @@ mod tests {
             writes,
             [
                 false, false, false, false, false, false, true, true, false, true, true, false,
-                false, false, true, true, true, true, false, true
+                false, false, true, true, true, true, true, true, false, true
             ]
         );
         assert!(specs().iter().all(|s| !s.description.is_empty()));
@@ -1987,12 +2053,14 @@ mod tests {
                 "files_search",
                 "files_write",
                 "files_edit",
-                "shell_run"
+                "shell_run",
+                "shell_start",
+                "shell_stop"
             ]
         );
         assert_eq!(
             offered(&["usage", "history", "wake", "wiki", "files"], true),
-            ["shell_run"]
+            ["shell_run", "shell_start", "shell_stop"]
         );
         let hidden = ["usage", "history", "wake", "wiki", "files", "shell"];
         assert!(offered(&hidden, true).is_empty());
@@ -2106,6 +2174,8 @@ mod tests {
                 ("files_write".to_owned(), Policy::Allow),
                 ("files_edit".to_owned(), Policy::Allow),
                 ("shell_run".to_owned(), Policy::Allow),
+                ("shell_start".to_owned(), Policy::Allow),
+                ("shell_stop".to_owned(), Policy::Allow),
                 ("agents_delegate".to_owned(), Policy::Allow),
                 ("agents_overview".to_owned(), Policy::Allow),
                 ("wake_after".to_owned(), Policy::Allow),
@@ -2185,6 +2255,8 @@ mod tests {
                 "shell_run" => r#"{"command":"git status"}"#,
                 "agents_delegate" => r#"{"brief":"x","budget_usd":1}"#,
                 "wake_after" => r#"{"minutes":5,"note":"x"}"#,
+                "shell_start" => r#"{"command":"cargo build"}"#,
+                "shell_stop" => r#"{"job":1}"#,
                 _ => "{}",
             };
             assert!(Tool::parse(&spec.name, args).is_ok(), "{}", spec.name);

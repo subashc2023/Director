@@ -985,13 +985,29 @@ fn review_input(
         None => std::env::consts::OS.to_owned(),
     };
     // A call that reached review parsed, so its arguments are JSON; a string otherwise.
-    let arguments = serde_json::from_str(&call.arguments)
+    let mut arguments = serde_json::from_str(&call.arguments)
         .unwrap_or_else(|_| Value::String(call.arguments.clone()));
     // The reviewer is shown the machine's own name for the tool, as its prompt names them.
-    let tool = tools::machine_name(tools::canonical(&call.name));
+    let canonical = tools::canonical(&call.name);
+    let mut tool = tools::machine_name(canonical).map_or_else(|| call.name.clone(), str::to_owned);
+    // A background command is a shell command that outlives the call: the reviewer, whose prompt
+    // knows `shell`, is told how long it may run.
+    if canonical == "shell_start"
+        && let Value::Object(map) = &mut arguments
+    {
+        let minutes = map
+            .remove("timeout_minutes")
+            .and_then(|minutes| minutes.as_u64())
+            .unwrap_or(director_machine::jobs::DEFAULT_TIMEOUT_MINUTES);
+        let background = format!(
+            "it runs in the background after this call returns, for up to {minutes} minutes"
+        );
+        map.insert("background".to_owned(), Value::String(background));
+        tool = "shell".to_owned();
+    }
     Ok(ReviewInput {
         user_messages,
-        tool: tool.map_or_else(|| call.name.clone(), str::to_owned),
+        tool,
         arguments: cut_strings(arguments),
         folders,
         os,

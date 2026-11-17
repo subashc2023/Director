@@ -871,6 +871,31 @@ const MIGRATIONS: &[&str] = &[
         set_at     TEXT NOT NULL
     ) STRICT;
     CREATE INDEX chat_timers_by_due ON chat_timers (due_at);",
+    // 46: background commands (`plans/wake-timers.md`, `jobs`). A job a chat started with
+    // `shell_start` on a machine (NULL: this computer), numbered by its id, which its machine knows
+    // as `job-<id>`. `started`: the machine said it started. `ended_at` NULL: running. A job goes
+    // with its chat, and with its machine, whose removal first ends its running jobs as lost. Each
+    // stored policy of `shell_run`'s, the Director's and every hire's, becomes `shell_start`'s too,
+    // so a chat that asks before a shell command asks before a background one.
+    "CREATE TABLE shell_jobs (
+        id         INTEGER PRIMARY KEY,
+        session_id INTEGER NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE,
+        machine_id INTEGER REFERENCES machines(id) ON DELETE CASCADE,
+        command    TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        started    INTEGER NOT NULL DEFAULT 0 CHECK (started IN (0, 1)),
+        ended_at   TEXT
+    ) STRICT;
+    CREATE INDEX shell_jobs_running ON shell_jobs (machine_id) WHERE ended_at IS NULL;
+    CREATE INDEX shell_jobs_running_in ON shell_jobs (session_id) WHERE ended_at IS NULL;
+    UPDATE director_settings
+        SET tool_policies = json_set(tool_policies, '$.shell_start',
+                                     json_extract(tool_policies, '$.shell_run'))
+        WHERE json_extract(tool_policies, '$.shell_run') IS NOT NULL;
+    UPDATE chat_sessions
+        SET tool_policies = json_set(tool_policies, '$.shell_start',
+                                     json_extract(tool_policies, '$.shell_run'))
+        WHERE json_extract(tool_policies, '$.shell_run') IS NOT NULL;",
 ];
 
 /// The schema version this build writes: the number of migrations.
@@ -2866,6 +2891,53 @@ mod tests {
                 r#"["history","notes","wiki"]"#,
                 "[]",
                 r#"["history","wiki"]"#
+            ]
+        );
+    }
+
+    #[test]
+    fn migration_46_gives_shell_start_the_shell_runs_stored_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("director.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        for sql in &MIGRATIONS[..45] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 45).unwrap();
+        conn.execute_batch(
+            r#"INSERT INTO users (id, email, name, password_hash)
+                 VALUES (1, 'a@x', 'A', 'x'), (2, 'b@x', 'B', 'x');
+             INSERT INTO director_settings (user_id, tool_policies)
+                 VALUES (1, '{"files_write":"deny","shell_run":"ask"}'), (2, '{}');
+             INSERT INTO chat_sessions (id, title, model, role, budget_nanos, tool_policies)
+                 VALUES (1, 'Director', 'a/b', 'foreman', 1, '{}');
+             INSERT INTO chat_sessions (id, title, model, role, budget_nanos, parent_id,
+                                        tool_policies)
+                 VALUES (2, 'Asks', 'a/b', 'worker', 1, 1, '{"shell_run":"deny"}'),
+                        (3, 'Allows', 'a/b', 'worker', 1, 1, '{"files_edit":"ask"}');"#,
+        )
+        .unwrap();
+        drop(conn);
+
+        let db = Db::open(&path).unwrap();
+
+        assert_eq!(
+            query::<String>(
+                &db,
+                "SELECT tool_policies FROM director_settings ORDER BY user_id"
+            ),
+            [
+                r#"{"files_write":"deny","shell_run":"ask","shell_start":"ask"}"#,
+                "{}"
+            ]
+        );
+        assert_eq!(
+            query::<String>(&db, "SELECT tool_policies FROM chat_sessions ORDER BY id"),
+            [
+                "{}",
+                r#"{"shell_run":"deny","shell_start":"deny"}"#,
+                r#"{"files_edit":"ask"}"#
             ]
         );
     }
