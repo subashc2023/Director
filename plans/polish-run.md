@@ -1,6 +1,7 @@
 # The polish run
 
-Status: **approved 2026-11-17 with every pick** ("Approve with picks"). Open question 1 takes its
+Status: **approved 2026-11-17 with every pick** ("Approve with picks"), and **built the same day**
+(steps 1–9, `8ca13f4..7d9e0c5`). Not pushed or deployed; each needs your go-ahead. Open question 1 takes its
 pick: the copy changes, and downloads get a plan of their own. Open question 2 had no pick; the
 approval is read as going ahead with the Tauri cut. Parent: `plans/v1-roadmap.md` ("Then the
 polish run"), which comes after phase E. Phase E's deploy day is done except item 10, the first
