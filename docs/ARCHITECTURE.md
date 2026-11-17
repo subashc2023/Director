@@ -5,7 +5,7 @@
 ```
  browser, or installed (PWA) ──┐                   ┌─ SQLite (data/director.db)
                                 ├── HTTP /api ── directord ─┼─ OpenRouter: account and catalog API
- later: TUI, Discord, SMS, ... ─┘        │          └─ the Director's model: OpenRouter or Ollama
+ later: TUI, Discord, SMS, ... ─┘        │          └─ the models: OpenRouter or Ollama
                                          │             (chat completions), OpenAI (Responses
                                          │             API), or Anthropic (Messages API)
                                          └─ serves the built web UI

@@ -60,7 +60,7 @@ const DEFAULT_ADDR: &str = "127.0.0.1:7777";
 const DEFAULT_DATA_DIR: &str = "data";
 /// Where `pnpm --filter @director/web build` writes the UI, relative to the repo root.
 const DEFAULT_WEB_DIR: &str = "apps/web/build/client";
-/// The model the Director thinks with unless `DIRECTOR_MODEL` names another.
+/// The model new OpenRouter chats start with unless `DIRECTOR_MODEL` names another.
 const DEFAULT_MODEL: &str = "anthropic/claude-haiku-5.5";
 
 /// The daemon takes no arguments. Its commands, run by hand: `sentinel-eval`, a paid
@@ -186,7 +186,7 @@ async fn run() -> Result<(), BoxError> {
         Arc::clone(&keys),
     )?);
     let model = env_or("DIRECTOR_MODEL", DEFAULT_MODEL)?;
-    tracing::info!(%model, "the Director's model");
+    tracing::info!(%model, "the model new OpenRouter chats start with");
     // A server with a public URL never offers its own disk to anyone.
     let this_computer = public_url.is_none().then(|| Arc::clone(&data_dir));
     // A release keeps its `director-machine` builds in `downloads/`, beside this program

@@ -5997,6 +5997,8 @@ mod tests {
         // The wire shape the UI relies on. A system entry shows its snapshot, without file texts.
         assert_eq!(entries[1]["kind"], "system");
         assert!(entries[1]["text"].as_str().unwrap().starts_with("You are"));
+        // A plain chat on the server isn't told of any Director, its computer included.
+        assert!(!entries[1]["text"].as_str().unwrap().contains("Director"));
         let snapshot = &entries[1]["snapshot"];
         assert_eq!(snapshot["computer"], context::THIS_COMPUTER);
         assert_eq!(snapshot["folders"], json!([]));

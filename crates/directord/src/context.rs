@@ -64,7 +64,7 @@ fn hired_lines(role: Role, hirer: &str, as_kind: &str) -> String {
 }
 
 /// What "Computer" says for a chat whose tools run on the server itself.
-pub const THIS_COMPUTER: &str = "the Director's own server";
+pub const THIS_COMPUTER: &str = "the server";
 
 /// A chat's context as it is now: its snapshot, the text of each of its instruction files
 /// (`snapshot.instructions`, in the same order), and the tools it offers. Stored whole as a
@@ -365,7 +365,7 @@ pub struct ContextSnapshot {
     /// `null` when the team has none.
     #[serde(default)]
     pub wiki_index: Option<WikiIndex>,
-    /// Where the chat's tools run: a machine's name, or the Director's own server.
+    /// Where the chat's tools run: a machine's name, or the server (`THIS_COMPUTER`).
     pub computer: String,
     /// That computer's OS, as Rust names it (`windows`, `linux`, `macos`).
     pub os: String,

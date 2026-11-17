@@ -32,7 +32,7 @@ pub const PAGE_LIMIT: usize = 500;
 /// but is still the answer (`agents::report`).
 pub const CUT_AT_LIMIT: &str = "The model's reply hit the token limit and may be cut off.";
 /// The result `repair` gives a call that was running when the turn died (`running_call_id`).
-const OUTCOME_UNKNOWN: &str = "outcome unknown: the Director stopped while this was running, so \
+const OUTCOME_UNKNOWN: &str = "outcome unknown: the server stopped while this was running, so \
      it may have run in part or in full; check before trying again";
 
 /// One transcript entry, as the API shows it. Ids ascend in the order entries happened.
@@ -675,7 +675,7 @@ pub fn repair(conn: &Connection, session: i64) -> rusqlite::Result<()> {
     let reason = if was_waiting {
         "not run: the user sent a message instead of approving it"
     } else {
-        "not run: the Director stopped before this ran"
+        "not run: the server stopped before this ran"
     };
     let mut repaired = false;
     for (_, call) in unanswered_calls(conn, session)? {
@@ -1919,10 +1919,16 @@ mod tests {
             outputs,
             [
                 ("a".to_owned(), "ok".to_owned(), false),
-                ("b".to_owned(), OUTCOME_UNKNOWN.to_owned(), true),
+                (
+                    "b".to_owned(),
+                    "outcome unknown: the server stopped while this was running, so it may have \
+                     run in part or in full; check before trying again"
+                        .to_owned(),
+                    true
+                ),
                 (
                     "c".to_owned(),
-                    "not run: the Director stopped before this ran".to_owned(),
+                    "not run: the server stopped before this ran".to_owned(),
                     true
                 ),
             ]

@@ -162,3 +162,21 @@ stopped", and a new name for `THIS_COMPUTER` that still accepts the old one.
   - the sidebar shows the tree;
   - the Config role reads Director;
   - a worker's briefs are headed "Brief from director #1 (…)".
+
+## Follow-up built (2026-11-17)
+
+- The two tool results say "the server stopped".
+- `context::THIS_COMPUTER`, the "Computer" line of a chat on no machine, says "the server". Nothing
+  needs the old name: what `agents_delegate` takes is `agents::THIS_COMPUTER`, "this computer",
+  which never named the Director.
+- The startup log line and ARCHITECTURE's diagram say "the model new OpenRouter chats start with"
+  and "the models".
+- An existing chat on no machine is told once, on its next turn, that its computer is now "the
+  server" (`context::change_text`).
+
+**Checks:**
+- `run-tests.ps1`: 701 passed. With the old texts put back, two tests failed for that reason: the
+  repair test, and a plain chat's system entry naming the Director.
+- clippy -D warnings, rustfmt and the web typecheck pass.
+- `e2e-foreman.mjs`: ALL PASS, with two new checks: the Director's computer is "the server", and
+  the startup log has the new line.

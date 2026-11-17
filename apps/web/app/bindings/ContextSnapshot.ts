@@ -37,7 +37,7 @@ agent_types: Array<TypeRef>,
  */
 wiki_index: WikiIndex | null, 
 /**
- * Where the chat's tools run: a machine's name, or the Director's own server.
+ * Where the chat's tools run: a machine's name, or the server (`THIS_COMPUTER`).
  */
 computer: string, 
 /**
