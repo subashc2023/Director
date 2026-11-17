@@ -381,7 +381,7 @@ fn shell_for(command: &str) -> (PathBuf, &'static str, Vec<String>) {
 }
 
 /// The serving program's environment variables that `ALLOWED_VARS` names.
-fn allowed_env() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+pub(crate) fn allowed_env() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
     std::env::vars_os()
         .filter(|(name, _)| {
             let name = name.to_string_lossy();
@@ -478,22 +478,32 @@ fn capture(pipe: Option<impl Read + Send + 'static>) -> Reader {
 
 /// A command's process tree, killed whole.
 #[cfg(windows)]
-struct Tree {
+pub(crate) struct Tree {
     job: windows_sys::Win32::Foundation::HANDLE,
 }
+
+// SAFETY: a job's handle is a kernel object's, usable from any thread, and only `Tree` holds it.
+#[cfg(windows)]
+unsafe impl Send for Tree {}
 
 #[cfg(windows)]
 impl Tree {
     /// A Job Object holding `child`. Closing it kills whatever is still in it.
     fn of(child: &Child) -> io::Result<Tree> {
         use std::os::windows::io::AsRawHandle;
+        Self::holding(child.as_raw_handle())
+    }
+
+    /// A Job Object holding the process `process` is a handle to.
+    pub(crate) fn holding(process: std::os::windows::io::RawHandle) -> io::Result<Tree> {
         use windows_sys::Win32::System::JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
             SetInformationJobObject,
         };
-        // SAFETY: plain Win32 calls on a job this function creates and a process handle `child`
-        // owns for the duration of the call; the limits struct outlives the call that reads it.
+        // SAFETY: plain Win32 calls on a job this function creates and a process handle its
+        // caller's child owns for the duration of the call; the limits struct outlives the call
+        // that reads it.
         unsafe {
             let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
             if job.is_null() {
@@ -509,14 +519,14 @@ impl Tree {
                 (&raw const limits).cast(),
                 size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
             );
-            if set == 0 || AssignProcessToJobObject(job, child.as_raw_handle()) == 0 {
+            if set == 0 || AssignProcessToJobObject(job, process) == 0 {
                 return Err(io::Error::last_os_error());
             }
             Ok(tree)
         }
     }
 
-    fn kill(&self) {
+    pub(crate) fn kill(&self) {
         // SAFETY: `job` is a live job handle until `drop`. A failure (the job is empty) is fine.
         unsafe {
             windows_sys::Win32::System::JobObjects::TerminateJobObject(self.job, 1);
@@ -535,7 +545,7 @@ impl Drop for Tree {
 }
 
 #[cfg(unix)]
-struct Tree {
+pub(crate) struct Tree {
     group: libc::pid_t,
 }
 
@@ -543,12 +553,17 @@ struct Tree {
 impl Tree {
     /// `child`'s process group, which it leads (`process_group(0)`).
     fn of(child: &Child) -> io::Result<Tree> {
-        let group = libc::pid_t::try_from(child.id())
+        Self::led_by(child.id())
+    }
+
+    /// The process group the process `pid` leads (`process_group(0)`).
+    pub(crate) fn led_by(pid: u32) -> io::Result<Tree> {
+        let group = libc::pid_t::try_from(pid)
             .map_err(|_| io::Error::other("the process id doesn't fit a pid_t"))?;
         Ok(Tree { group })
     }
 
-    fn kill(&self) {
+    pub(crate) fn kill(&self) {
         // SAFETY: signals the group this command leads. A failure (the group is gone) is fine.
         unsafe {
             libc::kill(-self.group, libc::SIGKILL);
