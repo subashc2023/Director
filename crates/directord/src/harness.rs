@@ -3,6 +3,7 @@
 //! turns its protocol into `Event`s and writes its input; both are pure, so the turn that drives
 //! them (`chat::harness_turn`) stores, decides and streams the same way for either.
 
+pub mod claude;
 pub mod codex;
 
 use std::path::PathBuf;
@@ -59,6 +60,9 @@ pub enum Event {
     Write(String),
     /// The CLI's own id for the chat's conversation, to resume it next turn.
     Session(String),
+    /// The conversation it was started to resume is gone from its machine (Claude Code deletes
+    /// old ones), as `why` says: it ended without starting.
+    SessionGone(String),
     /// Text or thinking of the reply in flight, for the live view.
     Delta { text: String, thinking: String },
     /// A whole reply: stored as the chat's next assistant entry.
@@ -100,6 +104,8 @@ pub enum Asked {
     Command { command: String, cwd: String },
     /// Write or change these files: decided as `files_write`/`files_edit`.
     Files { paths: Vec<String> },
+    /// Read these files: decided as `files_read`. Claude Code asks only for protected names.
+    Read { paths: Vec<String> },
 }
 
 /// Director's answer to an `Ask`.
@@ -130,9 +136,9 @@ pub trait Cli: Send {
 }
 
 /// What a call a CLI made asks to do, as its `Ask` says it, from the call as stored: what lets the
-/// call the user allowed be made again (`Start::Approved`). `None` for a call no CLI asks about
-/// in Director's terms.
-pub fn asked_of(call: &ToolCall) -> Option<Asked> {
+/// call the user allowed be made again (`Start::Approved`). `cwd` is the chat's first folder,
+/// where Claude Code's commands run. `None` for a call no CLI asks about in Director's terms.
+pub fn asked_of(call: &ToolCall, cwd: &str) -> Option<Asked> {
     let arguments: Value = serde_json::from_str(&call.arguments).ok()?;
     let text = |name: &str| arguments[name].as_str().map(str::to_owned);
     match call.name.as_str() {
@@ -148,7 +154,8 @@ pub fn asked_of(call: &ToolCall) -> Option<Asked> {
                 .filter_map(|change| change["path"].as_str().map(str::to_owned))
                 .collect(),
         }),
-        _ => None,
+        // Claude Code's, under its own names.
+        name => claude::asked(name, &arguments, cwd),
     }
 }
 

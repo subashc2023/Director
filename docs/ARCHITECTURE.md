@@ -699,9 +699,8 @@ it), with its tables in `db.rs` migrations and its types in `bindings/`.
 
   The budget shows each kind separately rather than folding them into one dollar figure.
 - **Runtime adapters, one module each:**
-  - Codex over `codex app-server` JSON-RPC: built for workers (`harness/codex.rs`,
-    `plans/subscription-workers.md`). Claude Code over its stream-json stdio protocol: planned
-    there, waiting on a recording.
+  - Codex over `codex app-server` JSON-RPC, and Claude Code over `claude -p`'s stream-json lines:
+    built for workers (`harness/codex.rs`, `harness/claude.rs`, `plans/subscription-workers.md`).
   - Plain models over OpenAI-compatible chat completions, OpenAI's Responses API or Anthropic's
     Messages API. These exist (`chat_completions.rs`, `openai.rs`, `anthropic.rs`, behind
     `inference.rs`) for the Director chat.

@@ -4640,6 +4640,7 @@ async fn list_tools() -> Json<Vec<ToolsetInfo>> {
 mod tests {
     use axum::body::Body;
     use axum::http::{Method, Request, header};
+    use director_machine::harness_runs::{ClaudeSession, Launch};
     use http_body_util::BodyExt;
     use serde_json::{Value, json};
     use tokio::sync::Notify;
@@ -6967,7 +6968,7 @@ mod tests {
                             send(item("item/started", started.clone()));
                             send(asked);
                             let Some(Some(answer)) = input.recv().await else {
-                                return;
+                                return None;
                             };
                             let answer: Value = serde_json::from_str(&answer).unwrap();
                             heard.lock().unwrap().push(answer.clone());
@@ -7016,6 +7017,7 @@ mod tests {
                         _ => {}
                     }
                 }
+                None
             })
         })
     }
@@ -7023,10 +7025,25 @@ mod tests {
     /// A worker on Codex in `C:\work` on machine TOWER, which offers it, with shell_run's policy
     /// `policy`: its session and machine.
     async fn codex_worker(h: &Harness, policy: &'static str) -> (i64, i64) {
+        harness_worker(h, "codex", policy).await
+    }
+
+    /// A worker on `provider`'s harness in `C:\work` on machine TOWER, which offers it, with
+    /// shell_run's policy `policy`: its session and machine.
+    async fn harness_worker(
+        h: &Harness,
+        provider: &'static str,
+        policy: &'static str,
+    ) -> (i64, i64) {
         let user = h.user;
+        let (kind, model) = match provider {
+            "codex" => ("codex", "gpt-5.6-luna"),
+            _ => ("claude", "haiku"),
+        };
         h.db.call(move |conn| {
-            let report =
-                r#"[{"kind":"codex","version":"0.153.4","models":[],"problems":[],"warnings":[]}]"#;
+            let report = format!(
+                r#"[{{"kind":"{kind}","version":"1","models":[],"problems":[],"warnings":[]}}]"#
+            );
             let machine: i64 = conn.query_row(
                 "INSERT INTO machines (user_id, name, os, token_hash, harnesses_json)
                  VALUES (?1, 'TOWER', 'windows', 'hash', ?2) RETURNING id",
@@ -7037,9 +7054,9 @@ mod tests {
                 conn,
                 owner(conn, user),
                 "worker",
-                "gpt-5.6-luna",
+                model,
                 &Default::default(),
-                "codex",
+                provider,
                 CallOptions::default(),
             )?;
             let policies = format!(r#"{{"shell_run":"{policy}"}}"#);
@@ -7052,6 +7069,257 @@ mod tests {
         })
         .await
         .unwrap()
+    }
+
+    /// A Claude Code conversation the fake one no longer has.
+    const GONE_CONVERSATION: &str = "00000000-0000-4000-8000-000000000000";
+
+    /// A fake Claude Code behind `Machines::serve_fake_harness`, as the recordings show the real
+    /// one: on each message it asks to run `command`; allowed, it runs it and reports; denied with
+    /// an interrupt, its turn ends as an error, and it exits 1 once its input closes. Resuming
+    /// `GONE_CONVERSATION`, it ends at once saying so. Its launches and what it was sent go in
+    /// `heard`.
+    fn fake_claude(command: &'static str, heard: Arc<Mutex<Vec<Value>>>) -> machines::FakeCli {
+        Arc::new(move |launch, mut input, output| {
+            let heard = Arc::clone(&heard);
+            Box::pin(async move {
+                heard
+                    .lock()
+                    .unwrap()
+                    .push(serde_json::to_value(&launch).unwrap());
+                let send = |value: Value| {
+                    let _ = output.send(value.to_string());
+                };
+                let Launch::Claude { session, .. } = launch else {
+                    panic!("{launch:?}")
+                };
+                let id = match session {
+                    ClaudeSession::Resume(id) if id == GONE_CONVERSATION => {
+                        send(
+                            json!({"type": "result", "subtype": "error_during_execution",
+                            "is_error": true, "num_turns": 0,
+                            "usage": {"input_tokens": 0, "cache_creation_input_tokens": 0,
+                                      "cache_read_input_tokens": 0, "output_tokens": 0},
+                            "errors": [format!("No conversation found with session ID: {id}")]}),
+                        );
+                        return Some("it exited (exit code: 1)".to_owned());
+                    }
+                    ClaudeSession::New(id) | ClaudeSession::Resume(id) => id,
+                };
+                let (mut runs, mut failed) = (0, false);
+                while let Some(Some(line)) = input.recv().await {
+                    let message: Value = serde_json::from_str(&line).unwrap();
+                    heard.lock().unwrap().push(message.clone());
+                    if message["type"] != "user" {
+                        continue;
+                    }
+                    runs += 1;
+                    send(json!({"type": "system", "subtype": "init", "session_id": id}));
+                    let call = format!("toolu_{runs}");
+                    let bash = json!({"command": command, "description": "Run it"});
+                    send(
+                        json!({"type": "assistant", "message": {"id": format!("msg_{runs}a"),
+                        "content": [{"type": "tool_use", "id": call, "name": "Bash", "input": bash}]}}),
+                    );
+                    send(
+                        json!({"type": "control_request", "request_id": format!("req-{runs}"),
+                        "request": {"subtype": "can_use_tool", "tool_name": "Bash", "input": bash,
+                                    "tool_use_id": call}}),
+                    );
+                    let Some(Some(answer)) = input.recv().await else {
+                        return None;
+                    };
+                    let answer: Value = serde_json::from_str(&answer).unwrap();
+                    heard.lock().unwrap().push(answer.clone());
+                    let decided = &answer["response"]["response"];
+                    let usage = json!({"input_tokens": 10 * runs, "cache_creation_input_tokens": 0,
+                        "cache_read_input_tokens": 1000 * runs, "output_tokens": 5 * runs});
+                    let result = |output: &str, is_error: bool| {
+                        json!({"type": "user", "message": {"role": "user", "content": [
+                            {"type": "tool_result", "tool_use_id": call, "content": output,
+                             "is_error": is_error}]}})
+                    };
+                    failed = decided["interrupt"] == true;
+                    if failed {
+                        send(result(
+                            "The user doesn't want to proceed with this tool use.",
+                            true,
+                        ));
+                        send(
+                            json!({"type": "user", "message": {"role": "user", "content": [
+                            {"type": "text", "text": "[Request interrupted by user for tool use]"}]}}),
+                        );
+                        send(
+                            json!({"type": "result", "subtype": "error_during_execution",
+                            "is_error": true, "errors": ["[ede_diagnostic] stop_reason=tool_use"],
+                            "usage": usage}),
+                        );
+                        continue;
+                    }
+                    let (output, said) = match decided["behavior"].as_str() {
+                        Some("allow") => ("ran".to_owned(), "It ran."),
+                        _ => (
+                            decided["message"].as_str().unwrap().to_owned(),
+                            "It didn't run.",
+                        ),
+                    };
+                    send(result(&output, decided["behavior"] != "allow"));
+                    send(
+                        json!({"type": "assistant", "message": {"id": format!("msg_{runs}b"),
+                        "content": [{"type": "text", "text": said}]}}),
+                    );
+                    send(
+                        json!({"type": "result", "subtype": "success", "is_error": false,
+                        "result": said, "usage": usage}),
+                    );
+                }
+                failed.then(|| "it exited (exit code: 1)".to_owned())
+            })
+        })
+    }
+
+    /// A worker on Claude Code: its message starts a new conversation on its machine; a command
+    /// its policy asks about waits for the user, with Claude Code denied and interrupted, and its
+    /// exit 1 after that adds nothing; allowing it resumes the same conversation, which makes the
+    /// call again, once, without review; the turn's tokens go on its last reply.
+    #[tokio::test]
+    async fn a_claude_code_worker_asks_through_director_and_runs_what_the_user_allows() {
+        let h = harness(vec![]).await;
+        let (session, machine) = harness_worker(&h, "claude-code", "ask").await;
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let machines = Arc::clone(&h.chat.env.machines);
+        let cli = fake_claude("npm test", Arc::clone(&heard));
+        let _machine = tokio::spawn(async move { machines.serve_fake_harness(machine, cli).await });
+
+        let entries = h.say_in(session, "Run the tests.").await;
+        assert_eq!(kinds(&entries), ["user", "assistant"], "{entries:?}");
+        let ChatEntry::Assistant { tool_calls, .. } = &entries[1] else {
+            panic!()
+        };
+        assert_eq!(tool_calls[0].name, "Bash");
+        let awaiting = h
+            .chat
+            .owned(h.user, session)
+            .await
+            .unwrap()
+            .awaiting_approval;
+        assert_eq!(awaiting.as_deref(), Some("toolu_1"));
+        let sent = heard.lock().unwrap().clone();
+        let conversation = sent[0]["session"]["new"].as_str().unwrap().to_owned();
+        assert_eq!(sent[0]["kind"], "claude");
+        assert_eq!(sent[0]["model"], "haiku");
+        let message = sent.iter().find(|line| line["type"] == "user").unwrap();
+        assert_eq!(message["message"]["content"], "Run the tests.");
+        assert_eq!(
+            sent.last().unwrap()["response"]["response"],
+            json!({"behavior": "deny", "message": "Waiting for the user's approval.",
+                   "interrupt": true})
+        );
+
+        h.chat
+            .decide(
+                h.user,
+                session,
+                Decision {
+                    call_id: "toolu_1".to_owned(),
+                    allow: true,
+                },
+            )
+            .await
+            .unwrap();
+        h.chat.wait_for_turn(session).await;
+        let entries = h.transcript_of(session).await;
+        assert_eq!(
+            kinds(&entries),
+            [
+                "user",
+                "assistant",
+                "tool_result",
+                "assistant",
+                "tool_result",
+                "assistant"
+            ],
+            "{entries:?}"
+        );
+        assert_valid(&entries);
+        let sent = heard.lock().unwrap().clone();
+        let launches: Vec<&Value> = sent
+            .iter()
+            .filter(|line| line["kind"] == "claude")
+            .collect();
+        assert_eq!(launches[1]["session"]["resume"], conversation.as_str());
+        let again = sent
+            .iter()
+            .filter(|line| line["type"] == "user")
+            .nth(1)
+            .unwrap();
+        let text = again["message"]["content"].as_str().unwrap();
+        assert!(text.contains("`npm test` in C:\\work"), "{text}");
+        // Made again once, with no review: the one call the user allowed.
+        assert_eq!(
+            sent.last().unwrap()["response"]["response"]["behavior"],
+            "allow"
+        );
+        let ChatEntry::Assistant {
+            text,
+            cost,
+            prompt_tokens,
+            completion_tokens,
+            ..
+        } = &entries[5]
+        else {
+            panic!()
+        };
+        assert_eq!(text.as_deref(), Some("It ran."));
+        assert_eq!(*cost, Some(UsdNanos::ZERO));
+        // The second process's turn: 10 new and 1000 cached prompt tokens.
+        assert_eq!((*prompt_tokens, *completion_tokens), (Some(1010), Some(5)));
+    }
+
+    /// A conversation Claude Code no longer has is said so, and the turn starts a new one in its
+    /// place, which is kept for the next turn.
+    #[tokio::test]
+    async fn a_claude_code_conversation_that_is_gone_starts_anew_and_says_so() {
+        let h = harness(vec![]).await;
+        let (session, machine) = harness_worker(&h, "claude-code", "ask").await;
+        h.db.call(move |conn| sessions::set_harness_session(conn, session, GONE_CONVERSATION))
+            .await
+            .unwrap();
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let machines = Arc::clone(&h.chat.env.machines);
+        let cli = fake_claude("npm test", Arc::clone(&heard));
+        let _machine = tokio::spawn(async move { machines.serve_fake_harness(machine, cli).await });
+
+        let entries = h.say_in(session, "Run the tests.").await;
+        assert_eq!(
+            kinds(&entries),
+            ["user", "notice", "assistant"],
+            "{entries:?}"
+        );
+        assert_eq!(
+            notice_text(&entries[1]),
+            format!(
+                "Claude Code couldn't resume this chat's conversation (No conversation found \
+                 with session ID: {GONE_CONVERSATION}), so it starts a new one: it doesn't \
+                 remember what came before."
+            )
+        );
+        let sent = heard.lock().unwrap().clone();
+        let launches: Vec<&Value> = sent
+            .iter()
+            .filter(|line| line["kind"] == "claude")
+            .collect();
+        assert_eq!(launches.len(), 2);
+        assert_eq!(launches[0]["session"]["resume"], GONE_CONVERSATION);
+        let new = launches[1]["session"]["new"].as_str().unwrap().to_owned();
+        // The new one's message is the same.
+        let message = sent.iter().find(|line| line["type"] == "user").unwrap();
+        assert_eq!(message["message"]["content"], "Run the tests.");
+        let stored =
+            h.db.call(move |conn| sessions::harness_session(conn, session))
+                .await
+                .unwrap();
+        assert_eq!(stored, Some(new));
     }
 
     /// Waits until the fake CLI has heard Director's answer `decision`, at most 10 s.

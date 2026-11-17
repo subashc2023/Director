@@ -102,14 +102,14 @@ pub struct Machines {
 
 /// A test's CLI behind `Op::Harness` (`Machines::serve_fake_harness`): from its launch, the lines
 /// written to its input (`None`: closed), and where its own lines go, the run, which ends when it
-/// does.
+/// does, with how it exited: `End`'s error, `None` for exit 0.
 #[cfg(test)]
 pub type FakeCli = Arc<
     dyn Fn(
             director_machine::harness_runs::Launch,
             tokio::sync::mpsc::UnboundedReceiver<Option<String>>,
             tokio::sync::mpsc::UnboundedSender<String>,
-        ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>>
+        ) -> std::pin::Pin<Box<dyn Future<Output = Option<String>> + Send>>
         + Send
         + Sync,
 >;
@@ -604,8 +604,8 @@ impl Machines {
                                             let _ = out.send(Sent::Body { id: call, bytes }).await;
                                         }
                                     };
-                                    tokio::join!(run, forward);
-                                    let end = FromMachine::End { id: call, error: None };
+                                    let (error, ()) = tokio::join!(run, forward);
+                                    let end = FromMachine::End { id: call, error };
                                     let _ = out.send(Sent::Message(end)).await;
                                 });
                                 runs.insert(call, task);

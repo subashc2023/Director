@@ -507,8 +507,8 @@ director-machine harness remove claude|codex
   "codex", model}`. Nobody else's chats can use your harness, not even through a team.
 - **Your rules still apply:** each command it wants to run goes through the worker's
   `shell_run` policy and the sentinel, and a file change through `files_write`'s, with protected
-  names asking you. When you must decide, the CLI is told no and the approval card shows; Allow
-  lets it make that call again, once.
+  names and anything outside its folders asking you. When you must decide, the CLI is told no
+  and the approval card shows; Allow lets it make that call again, once.
 - **Its own setup is ignored** (Claude Code runs `--restricted`; Codex without plugins, hooks or
   its MCP servers), except its instruction files. But Codex's own allow rules
   (`~/.codex/rules`) still let matching commands run without asking: Settings → Machines warns
@@ -517,7 +517,8 @@ director-machine harness remove claude|codex
 - **Cost:** none here. Usage shows it as its own supply, "Codex · TOWER", with its tokens; heavy
   use may still hit the vendor's own plan limits.
 - **Each turn starts the CLI and resumes its conversation;** Stop interrupts it, and a dropped
-  link ends it. Its history stays on the machine, in the CLI's own folders.
+  link ends it. Its history stays on the machine, in the CLI's own folders; when the CLI has
+  deleted it (Claude Code does after a while), a new one starts and the chat says so.
 - **Not yet:** remote (HTTP) servers, resources and prompts, and a tool asking for input
   mid-call.
 

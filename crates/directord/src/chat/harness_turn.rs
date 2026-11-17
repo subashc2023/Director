@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use director_machine::Outcome;
 use director_machine::harness::HarnessKind;
-use director_machine::harness_runs::Launch;
+use director_machine::harness_runs::{ClaudeSession, Launch};
 use director_machine::protocol::{Answer, Op};
 use serde_json::json;
 use tokio::sync::watch;
@@ -22,6 +22,7 @@ use super::{
 };
 use crate::chat_completions::{Completion, FinishReason, ToolCall};
 use crate::chat_store;
+use crate::harness::claude::{self, Claude};
 use crate::harness::codex::Codex;
 use crate::harness::{self, Ask, Asked, Cli, Decision, Event, Opening, Usage};
 use crate::machines;
@@ -96,7 +97,8 @@ pub(super) async fn drive_turn(
             let Some(call) = call else {
                 return notice(db, session, "The allowed call is gone; nothing to run.").await;
             };
-            let asked = harness::asked_of(&call);
+            let cwd = settings.folders.first().map_or("", String::as_str);
+            let asked = harness::asked_of(&call, cwd);
             let input = format!(
                 "The user allowed your call. You may now make it: {}.",
                 said(&call, asked.as_ref())
@@ -119,7 +121,7 @@ pub(super) async fn drive_turn(
     if input.is_empty() {
         return notice(db, session, format!("Nothing new for {label}.")).await;
     }
-    let opening = Opening {
+    let mut opening = Opening {
         folders: settings.folders.clone(),
         model: settings.model.clone(),
         effort: settings
@@ -130,52 +132,6 @@ pub(super) async fn drive_turn(
         session: stored,
         input,
     };
-    let (launch, mut cli): (Launch, Box<dyn Cli>) = match kind {
-        HarnessKind::Codex => (Launch::Codex, Box::new(Codex::new(opening))),
-        HarnessKind::Claude => {
-            return notice(
-                db,
-                session,
-                format!("{label} isn't supported by this server yet."),
-            )
-            .await;
-        }
-    };
-    let op = Op::Harness {
-        folders: settings.folders.clone(),
-        launch: Box::new(launch),
-    };
-    let mut streamed = match env.machines.stream(machine.id, op, env.limits.time).await {
-        Ok(streamed) => streamed,
-        Err(err) => {
-            let why = machines::unavailable_harness(&machine.name, &err);
-            return notice(db, session, format!("{label} didn't start: {why}")).await;
-        }
-    };
-    let harness = streamed.id();
-    let write = |lines: Vec<String>| async move {
-        for line in lines {
-            let op = Op::HarnessWrite {
-                harness,
-                line: Some(line),
-            };
-            // A CLI that can't take its input has ended, or will: its end says why.
-            if !matches!(
-                env.machines.ask(Some(machine.id), op, WRITE_TIMEOUT).await,
-                Ok(Answer::Written(true))
-            ) {
-                return;
-            }
-        }
-    };
-    let close = || async move {
-        let op = Op::HarnessWrite {
-            harness,
-            line: None,
-        };
-        let _ = env.machines.ask(Some(machine.id), op, WRITE_TIMEOUT).await;
-    };
-    write(cli.open()).await;
     let mut turn = Turn {
         chat,
         settings: &settings,
@@ -188,92 +144,186 @@ pub(super) async fn drive_turn(
         last_reply: None,
         allowed_once,
     };
-    turn.next_reply();
-    let mut buffer: Vec<u8> = Vec::new();
     let mut stop = stop.clone();
     // When the turn was interrupted (Stop, its limits), and why; it is ended once the grace is
     // over.
     let mut interrupted: Option<(Instant, String)> = None;
     let deadline = tokio::time::Instant::from_std(started + env.limits.time);
+    // Started again at most once, in a new conversation, when the one to resume is gone.
     loop {
-        let grace_over = async {
-            match &interrupted {
-                Some((at, _)) => tokio::time::sleep_until((*at + INTERRUPT_GRACE).into()).await,
-                None => std::future::pending().await,
+        let (launch, mut cli): (Launch, Box<dyn Cli>) = match kind {
+            HarnessKind::Codex => (Launch::Codex, Box::new(Codex::new(opening.clone()))),
+            HarnessKind::Claude => {
+                let conversation = match &opening.session {
+                    Some(id) => ClaudeSession::Resume(id.clone()),
+                    None => match claude::new_session() {
+                        Ok(id) => ClaudeSession::New(id),
+                        Err(err) => {
+                            let said = format!("{label} didn't start: no id for it ({err}).");
+                            return notice(db, session, said).await;
+                        }
+                    },
+                };
+                let launch = Launch::Claude {
+                    model: opening.model.clone(),
+                    effort: opening.effort.clone(),
+                    session: conversation,
+                    prompt: opening.instructions.clone(),
+                };
+                (launch, Box::new(Claude::new(opening.clone())))
             }
         };
-        tokio::select! {
-            chunk = streamed.chunk() => match chunk {
-                Ok(Some(bytes)) => {
-                    buffer.extend_from_slice(&bytes);
-                    while let Some(at) = buffer.iter().position(|byte| *byte == b'\n') {
-                        let line: Vec<u8> = buffer.drain(..=at).collect();
-                        let events = match cli.read(&line[..line.len() - 1]) {
-                            Ok(events) => events,
-                            Err(why) => {
-                                let said = format!(
-                                    "{label} wrote something this server doesn't read ({why}), \
-                                     so the turn stops. Updating Director may fix it."
-                                );
-                                notice(db, session, said).await?;
-                                return Ok(());
-                            }
-                        };
-                        for event in events {
-                            match turn.handle(event, cli.as_mut()).await? {
-                                Next::Write(lines) => write(lines).await,
-                                Next::Go => {}
-                                Next::TurnEnded => {
-                                    let more = match (&interrupted, turn.asked_user.is_some()) {
-                                        (None, false) => turn.queued().await?,
-                                        _ => None,
-                                    };
-                                    match more {
-                                        Some(text) => {
-                                            turn.next_reply();
-                                            write(cli.next_input(&text)).await;
+        let op = Op::Harness {
+            folders: settings.folders.clone(),
+            launch: Box::new(launch),
+        };
+        let mut streamed = match env.machines.stream(machine.id, op, env.limits.time).await {
+            Ok(streamed) => streamed,
+            Err(err) => {
+                let why = machines::unavailable_harness(&machine.name, &err);
+                return notice(db, session, format!("{label} didn't start: {why}")).await;
+            }
+        };
+        let harness = streamed.id();
+        let write = |lines: Vec<String>| async move {
+            for line in lines {
+                let op = Op::HarnessWrite {
+                    harness,
+                    line: Some(line),
+                };
+                // A CLI that can't take its input has ended, or will: its end says why.
+                if !matches!(
+                    env.machines.ask(Some(machine.id), op, WRITE_TIMEOUT).await,
+                    Ok(Answer::Written(true))
+                ) {
+                    return;
+                }
+            }
+        };
+        let close = || async move {
+            let op = Op::HarnessWrite {
+                harness,
+                line: None,
+            };
+            let _ = env.machines.ask(Some(machine.id), op, WRITE_TIMEOUT).await;
+        };
+        write(cli.open()).await;
+        turn.next_reply();
+        let mut buffer: Vec<u8> = Vec::new();
+        // Its input is closed once its turn is over; how it exits then adds nothing to what its
+        // turn said (Claude Code exits 1 after a turn that was interrupted).
+        let mut closed = false;
+        let mut gone = None;
+        loop {
+            let grace_over = async {
+                match &interrupted {
+                    Some((at, _)) => {
+                        tokio::time::sleep_until((*at + INTERRUPT_GRACE).into()).await;
+                    }
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                chunk = streamed.chunk() => match chunk {
+                    Ok(Some(bytes)) => {
+                        buffer.extend_from_slice(&bytes);
+                        while let Some(at) = buffer.iter().position(|byte| *byte == b'\n') {
+                            let line: Vec<u8> = buffer.drain(..=at).collect();
+                            let events = match cli.read(&line[..line.len() - 1]) {
+                                Ok(events) => events,
+                                Err(why) => {
+                                    let said = format!(
+                                        "{label} wrote something this server doesn't read \
+                                         ({why}), so the turn stops. Updating Director may fix it."
+                                    );
+                                    notice(db, session, said).await?;
+                                    return Ok(());
+                                }
+                            };
+                            for event in events {
+                                match turn.handle(event, cli.as_mut()).await? {
+                                    Next::Write(lines) => write(lines).await,
+                                    Next::Go => {}
+                                    Next::TurnEnded => {
+                                        let more =
+                                            match (&interrupted, turn.asked_user.is_some()) {
+                                                (None, false) => turn.queued().await?,
+                                                _ => None,
+                                            };
+                                        match more {
+                                            Some(text) => {
+                                                turn.next_reply();
+                                                write(cli.next_input(&text)).await;
+                                            }
+                                            None => {
+                                                close().await;
+                                                closed = true;
+                                            }
                                         }
-                                        None => close().await,
+                                    }
+                                    Next::SessionGone(why) => {
+                                        gone = Some(why);
+                                        close().await;
+                                        closed = true;
                                     }
                                 }
                             }
                         }
                     }
+                    // The CLI exited.
+                    Ok(None) => break,
+                    Err(err) if closed => {
+                        let error = machines::harness_failed(&err);
+                        tracing::info!(session, %error, "a harness ended with an error after its turn");
+                        break;
+                    }
+                    Err(err) => {
+                        let said = format!("{label} ended: {}", machines::harness_failed(&err));
+                        notice(db, session, said).await?;
+                        break;
+                    }
+                },
+                Ok(()) = stop.changed(), if interrupted.is_none() => {
+                    if let Some(reason) = stop_asked(&stop) {
+                        interrupted = Some((Instant::now(), format!("{}.", reason.stopped())));
+                        write(cli.interrupt()).await;
+                    }
                 }
-                // The CLI exited.
-                Ok(None) => break,
-                Err(err) => {
-                    let said = format!("{label} ended: {}", machines::harness_failed(&err));
-                    notice(db, session, said).await?;
-                    break;
-                }
-            },
-            Ok(()) = stop.changed(), if interrupted.is_none() => {
-                if let Some(reason) = stop_asked(&stop) {
-                    interrupted = Some((Instant::now(), format!("{}.", reason.stopped())));
+                () = tokio::time::sleep_until(deadline), if interrupted.is_none() => {
+                    let why = format!("The turn reached its time limit; {label} was interrupted.");
+                    interrupted = Some((Instant::now(), why));
                     write(cli.interrupt()).await;
                 }
+                () = grace_over => {
+                    // Dropping its response ends it on the machine.
+                    drop(streamed);
+                    let (_, why) = interrupted.take().expect("set before the grace ran");
+                    let said = format!("{why} {label} didn't stop in time, so it was ended.");
+                    return notice(db, session, said).await;
+                }
             }
-            () = tokio::time::sleep_until(deadline), if interrupted.is_none() => {
-                let why = format!("The turn reached its time limit; {label} was interrupted.");
+            if turn.stats.model_calls as usize >= env.limits.model_calls && interrupted.is_none() {
+                let why = format!(
+                    "The turn reached its limit of {} replies; {label} was interrupted.",
+                    env.limits.model_calls
+                );
                 interrupted = Some((Instant::now(), why));
                 write(cli.interrupt()).await;
             }
-            () = grace_over => {
-                // Dropping its response ends it on the machine.
-                drop(streamed);
-                let (_, why) = interrupted.take().expect("set before the grace ran");
-                return notice(db, session, format!("{why} {label} didn't stop in time, so it was ended.")).await;
+        }
+        // Only a resumed conversation can be gone, so a new one is started once at most.
+        if let Some(why) = gone {
+            let mut said = format!("{label} couldn't resume this chat's conversation ({why})");
+            if interrupted.is_none() {
+                said.push_str(", so it starts a new one: it doesn't remember what came before.");
+                notice(db, session, said).await?;
+                opening.session = None;
+                continue;
             }
+            said.push('.');
+            notice(db, session, said).await?;
         }
-        if turn.stats.model_calls as usize >= env.limits.model_calls && interrupted.is_none() {
-            let why = format!(
-                "The turn reached its limit of {} replies; {label} was interrupted.",
-                env.limits.model_calls
-            );
-            interrupted = Some((Instant::now(), why));
-            write(cli.interrupt()).await;
-        }
+        break;
     }
     if let Some((_, why)) = interrupted {
         notice(db, session, why).await?;
@@ -291,6 +341,8 @@ enum Next {
     Write(Vec<String>),
     /// The CLI's turn ended: give it what is queued, or close its input.
     TurnEnded,
+    /// The conversation it was to resume is gone, as this says: it ended without starting.
+    SessionGone(String),
 }
 
 struct Turn<'a> {
@@ -329,6 +381,7 @@ impl Turn<'_> {
                     .await?;
                 Next::Go
             }
+            Event::SessionGone(why) => Next::SessionGone(why),
             Event::Delta { text, thinking } => {
                 self.live.send_modify(|live| {
                     live.text.push_str(&text);
@@ -510,11 +563,15 @@ impl Turn<'_> {
                     }
                 })
             }
-            Asked::Files { paths } => {
-                let policy = settings.tools.policy("files_write");
+            Asked::Files { paths } | Asked::Read { paths } => {
+                let (tool, doing) = match &ask.asked {
+                    Asked::Read { .. } => ("files_read", "reading"),
+                    _ => ("files_write", "changing"),
+                };
+                let policy = settings.tools.policy(tool);
                 if settings.tools.is_hidden("files") || policy == Policy::Deny {
                     return Ok(Decision::Deny {
-                        why: "Director's settings for this chat deny changing files.".to_owned(),
+                        why: format!("Director's settings for this chat deny {doing} files."),
                         interrupt: false,
                     });
                 }
@@ -555,6 +612,7 @@ fn said(call: &ToolCall, asked: Option<&Asked>) -> String {
         Some(Asked::Command { command, cwd }) if !cwd.is_empty() => format!("`{command}` in {cwd}"),
         Some(Asked::Command { command, .. }) => format!("`{command}`"),
         Some(Asked::Files { paths }) => format!("the change to {}", paths.join(", ")),
+        Some(Asked::Read { paths }) => format!("the read of {}", paths.join(", ")),
         _ => format!("{} {}", call.name, call.arguments),
     }
 }
