@@ -148,9 +148,13 @@ select:disabled {
     color: var(--fg-muted);
   }
 
-  /* As wide as the select; long names wrap. */
+  /*
+   * The select is only as wide as the chosen name, so the list is at least that wide and
+   * otherwise as wide as its longest name, up to the window less a gutter; past that, names wrap.
+   */
   ::picker(select) {
-    width: anchor-size(width);
+    min-width: anchor-size(width);
+    max-width: calc(100vw - 16px);
     margin-block: 4px;
     padding: 4px;
     color: var(--fg);
