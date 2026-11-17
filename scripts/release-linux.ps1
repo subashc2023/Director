@@ -1,8 +1,9 @@
 # Builds a Linux release of Director on this PC:
 #   target/release-linux/director-<version>-<commit>-linux-x86_64.tar.gz, and its .sha256
 # The web UI builds here with pnpm (its output is the same on every OS); directord and
-# director-machine build in Docker, in the official Rust image on Debian trixie, pinned by digest,
-# with release-linux.sh packing them with the UI and deploy/. deploy/upgrade.sh installs it.
+# director-machine (static, into downloads/) build in Docker, in the official Rust image on Debian
+# trixie, pinned by digest, with release-linux.sh packing them with the UI and deploy/.
+# deploy/upgrade.sh installs it.
 # It refuses a checkout with changes, since the name says which commit the release is.
 $ErrorActionPreference = "Stop"
 $image = "rust:1.98-trixie@sha256:a8a5f0a1e5fe7dfe1d352591e4a1c7dd2c08fd70475cae872cf3458ba0df0546"

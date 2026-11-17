@@ -236,7 +236,11 @@ key comes from").
 `deploy/` holds what runs Director as a service on a Debian server, with Caddy in front.
 
 1. **Build a release** on a computer with Docker: `scripts/release-linux.ps1`.
-   - It builds the web UI, then both programs in the official Rust image, pinned by digest.
+   - It builds the web UI, then `directord` and `director-machine` in the official Rust image,
+     pinned by digest.
+   - `director-machine` is built static (musl), so it runs on any x86_64 Linux. It goes in the
+     release's `downloads/` folder, which the server hands out (see Machines). Each build fetches
+     the musl target and its C compiler (Debian's `musl-tools`) into the container.
    - Its output is `target/release-linux/director-<version>-<commit>-linux-x86_64.tar.gz` and
      a `.sha256` beside it.
    - It refuses a checkout with changes, since the name says which commit it is.
