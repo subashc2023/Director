@@ -2,7 +2,9 @@
 
 Status: **approved 2026-11-15 with the four picks. Steps 1 to 6 are built and pushed (to
 371f81f). Step 7, deploy day, moved to the netcup box: items 1-6 done 2026-11-15, item 7's
-off-server copies 2026-11-16 (storing `secret.key` apart is yours); 8-10 wait for your approval
+off-server copies 2026-11-16 (storing `secret.key` apart is yours), item 8's restore drill
+and item 9's ceiling 2026-11-17 UTC (none at 64 turns, settled there for now); 10 waits for
+your approval
 (Progress, step 7).** Parent plan: `plans/v1-roadmap.md`, phase E.
 Follows phase D (`plans/foreman.md`), which is built, pushed and deployed to TOWER's 7777.
 
@@ -366,6 +368,31 @@ Follows phase D (`plans/foreman.md`), which is built, pushed and deployed to TOW
            path), and `director-pull`. Without a key, both addresses now offer `publickey` only,
            where before they offered `publickey,password`.
     8. **A timed restore drill** (`restore.sh` with an hour-old snapshot).
+
+       **Done 2026-11-17 at 02:01 UTC, with your go-ahead.**
+       - **Before:**
+         - The box was quiet: no turns or streams, and a load under 1.
+         - `director.db` hadn't changed since the 19:42 UTC upgrade. The six hourly snapshots
+           from 20:00 to 01:00 UTC had one SHA-256.
+         - So the hour-old `director-20261117T010006Z.db` held what was live. Both had integrity
+           `ok`, schema 39, and the same row counts in all 24 tables, each read from a copy.
+         - The drill ran after the 02:00 snapshot had finished, so the two didn't overlap.
+       - **The run:** `time restore.sh` took 1.19 s and exited 0. From the journal:
+         - shutdown began at 02:01:44.431, and the daemon had stopped 14 ms later;
+         - the new one was listening at 44.603, so there was no daemon for 0.17 s;
+         - its first health answer was at 44.801;
+         - machine 3 relinked by itself at 45.77.
+       - **Seen from TOWER:** every try of the public `/api/health` through Caddy answered 200,
+         about one every 0.75 s across the drill. The 0.17 s gap fell between two tries, so what a
+         request inside it gets (likely a 502) wasn't seen.
+       - **After:**
+         - The restored database matches the replaced one and the live one from before the drill:
+           integrity, schema, and the counts in all 24 tables.
+         - The daemon has logged 0 warnings or errors since.
+         - The replaced database is in `/var/lib/director/replaced-20261117T020144Z`. It's one
+           file, since the clean stop folded its WAL in.
+       - **Not timed:** recovering onto a fresh VM (install, `secret.key`, DNS). That's still the
+         15-minute estimate under "Restoring".
     9. **The ceiling on the box,** at a quiet hour:
        - a QA daemon on 127.0.0.1:7787 with the fake model, reached from TOWER through an SSH
          tunnel.
@@ -373,6 +400,57 @@ Follows phase D (`plans/foreman.md`), which is built, pushed and deployed to TOW
          box's load past 4, before 256 if need be.
        - The read sample then includes the network trip, so the `load` line's database wait is the
          number that counts.
+
+       **Run 2026-11-17, 02:25 to 02:33 UTC, with your go-ahead. 16 and 64 turns measured; 256
+       ran, but my harness failed it, so it didn't measure the box.**
+       - **The setup** (scratchpad `ceiling/`):
+         - **The QA daemon:** for each level, a transient unit, `director-qa-<turns>`. It ran
+           production's release under a throwaway user (`DynamicUser`), with production's
+           hardening. It was capped at 4 CPUs, 2 GB and 15 minutes, and ran in proxy mode, so it
+           offered no folders. Each level got fresh data, with turns/4 teams.
+         - **The tunnel:** one SSH connection from TOWER. `-L 7787` carried step 6's unchanged
+           client; `-R 11536` reached the fake model on TOWER.
+         - **The box-side sample** (`qa-sample.py`, during the busy minute):
+           - reads without the 148 ms trip, so they compare with step 6's 20 ms rule (the plan
+             had only the tunnel's reads);
+           - the box's load each second, with the unit stopped if it passed 4.
+         - **Cleanup:** the units, their data folders and the scripts are gone, and TOWER's tunnel
+           and fake model are stopped.
+
+       | turns | box reads p50 / p99 / max | failed: box, TOWER | streams cut | replies | `load` line: DB calls, wait p99 | box load, max | QA CPU, all cores | QA peak memory |
+       |---|---|---|---|---|---|---|---|---|
+       | 16 | 2.35 / 4.57 / 9.16 ms | 0 of 2,877, 0 of 367 | 0 | 16 | 6,984, ≤5 ms | 0.77 | 1.7% | 37 MB |
+       | 64 | 2.41 / 5.53 / 14.42 ms | 0 of 2,865, 0 of 336 | 0 | 64 | 10,184, ≤20 ms | 1.42 | 2.9% | 74 MB |
+       | 256 | 2.51 / 5.25 / 27.42 ms | 0 of 2,850, 1 of 359 | 126 | 0 | 5,490, ≤1 ms, with 2 streams open | 1.99 | 3.5% | 66 MB |
+
+       - **No ceiling at 16 or 64.**
+         - Reads on the box stayed far under 20 ms at p99.
+         - Every turn ran at once, every chat got its reply, and no stream was cut.
+         - Against TOWER's step 6 at the same levels (2.79 and 4.17 ms at p99; database waits
+           ≤2.5 and ≤10 ms), the box's reads are about 1.5 times slower at p99, and its database
+           wait one bucket higher. Its p50 is 2.4 ms against 0.9, partly because the box's sampler
+           opens a connection for each read, where step 6's client reused one.
+         - Production's `load` lines over the run showed 0 turns, 0 5xx and an idle database.
+       - **256 didn't measure the box.** Two faults in my harness, both on TOWER's side:
+         - **Calls longer than the limit.** The fake model's calls ran 132 s: 65 + 15 + 52, the
+           last to cover making 256 sessions over the trip. The daemon gives a model call 120 s,
+           so 186 calls failed from 02:31:50 on, 120 s after their sessions were made. No chat
+           could reply.
+         - **A tunnel too small.** The one SSH connection didn't carry the load.
+           - 126 of the 256 event streams never reached the daemon (`fetch failed` on TOWER). The
+             daemon logged 130 `/events` requests.
+           - 32 model calls failed as timeouts within the first minute, before any 120 s mark,
+             probably at the 10 s connect limit.
+           - The likely cap is Windows OpenSSH's: its listen backlog of 128, perhaps its socket
+             table too. That isn't verified.
+         - **What it does show:** with 256 turns started and about 250 running, the box's load
+           peaked at 1.99, the QA daemon used 3.5% of the CPUs and 66 MB, and reads on the box
+           held 5.25 ms at p99.
+       - **Not measured:** 256 turns on the box. A re-run needs calls under 120 s, and the client
+         and fake model on the box, so no tunnel sits in the busy path.
+       - **Settled at 64 for now,** your call on 2026-11-17. Real use is a few people, and 64
+         turns at once left the box at a load of 1.42. The 256 re-run waits until use grows
+         toward it; it needs a new harness (Python, since the box has no node).
     10. **The first invite.**
   - **Risks this adds** to the ones below:
     - **Reloads touch every site.** Reloading the front Caddy re-reads the config for every site
@@ -570,8 +648,9 @@ Sign-up stays `closed` (invites only), as it is by default.
   4. starts the daemon;
   5. waits up to 30 s for `/api/health` to answer 200.
 - **What a loss costs.** At most an hour of data on the VM, or a day if the VM's disk is lost.
-  Recovering takes a fresh VM, `install.sh`, `restore.sh` and the DNS record: about 15 minutes.
-  Step 7 times it.
+  Recovering takes a fresh VM, `install.sh`, `restore.sh` and the DNS record: about 15 minutes,
+  an estimate. Step 7's item 8 timed the restore itself on the box: 1.2 s, with the daemon down
+  for 0.17 s.
 
 ### Install and upgrade (E6)
 
