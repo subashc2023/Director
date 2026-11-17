@@ -345,18 +345,38 @@ The chat's file tools and its `shell` run on that computer.
   offers the shell tool to chats on that machine; its calls are refused with how to turn it on.
 - **Stopping:** Stop, its timeout or the command ending kills it with everything it started.
 
-```bash
-cargo build --release -p director-machine
-```
+**Getting the program.** A server installed from a release offers its own builds, matching its
+version.
+- **In Settings → Machines** there's a link for each build, with the one for your browser's OS
+  first.
+- **After Get join command**, **For** picks what the command does:
+  - a build: download it into the current folder, then join with it. A computer without a
+    browser can run this, since the download takes the same join code;
+  - **Already installed:** the join alone.
+- **Windows (x86_64):** the build links in its C runtime, so it needs nothing Windows 10 and 11
+  lack. It isn't signed, so Windows may warn before it first runs (SmartScreen: More info → Run
+  anyway), and Smart App Control, where it's on, may block it.
+- **Linux (x86_64):** the build is static, so it runs on any distribution, given the system's CA
+  certificates (the `ca-certificates` package, which a minimal container may lack). It resolves
+  names from `/etc/resolv.conf` itself, so a server reached by an mDNS `.local` name won't
+  resolve.
+- **From source,** for a Mac, an ARM computer, or a server that offers no builds:
 
-A server can also hand the program out. A release's `downloads/` folder, beside `directord`,
-holds builds for x86_64 Linux (`director-machine-linux-x86_64`) and Windows
-(`director-machine-windows-x86_64.exe`). The server offers whichever are there:
+  ```bash
+  cargo build --release -p director-machine
+  ```
+
+- **A program from the server is the server's choice** (see The lock).
+
+**For the operator.** A release's `downloads/` folder, beside `directord`, holds the builds:
+`director-machine-linux-x86_64` and `director-machine-windows-x86_64.exe`. The server offers
+whichever are there:
 - at `/api/machines/download/linux-x86_64` and `/api/machines/download/windows-x86_64`;
 - to a signed-in account, or, without a login, to a join code that's neither used nor expired,
   sent as `Authorization: Bearer <code>`. The download doesn't use the code up.
 
-Downloads count toward the limit on public requests (see Hosting).
+Downloads count toward the limit on public requests (see Hosting). A server run from source
+offers none, and its page then says to get the program from whoever runs it.
 
 Then, on that computer:
 
@@ -461,6 +481,10 @@ at the computer, so a stolen login or a compromised server can't open it.
   "Running it as its own user", a shell could also change the config to keep it open.
 - **An older `director-machine` ignores the lock,** so downgrading drops it, and the web then
   shows the lock as off.
+- **The lock is only as good as the program enforcing it.** A program downloaded from the server
+  is whatever the server sent, and a compromised server could send one that ignores the lock.
+  On a machine that must hold against its server, build the program from source, or keep a copy
+  you checked.
 
 ### Running it as its own user
 

@@ -1,12 +1,109 @@
 # Machine downloads
 
-Status: **approved 2026-11-17 with every pick** ("Approve with picks"). Parent:
+Status: **approved 2026-11-17 with every pick** ("Approve with picks"), and **built the same
+day**: steps 1–4 are `ba5b5de`, `382d027`, `be615c5` and `270e0f8`, and step 5 is the commit
+that adds this line. The end-to-end check passed. Not pushed or deployed: each needs your
+go-ahead. Parent:
 `plans/polish-run.md`, open question 1 ("Serving downloads gets a plan of its own"). The two
 build spikes below ran in scratch folders and changed nothing in the repo.
 
 ## Progress
 
-- Not started.
+- **Step 1 `ba5b5de`: the server.** Built as planned, with two changes from the interfaces:
+  - `Machines::with_downloads(dir)`, a builder like `with_link_times`, instead of a third argument
+    to `new`, which has thirteen callers.
+  - The handler takes the target as `Result<Path<DownloadTarget>, PathRejection>`, so it checks
+    the login or code first and only then turns an unknown name into a 404. That way a caller
+    without a login can't learn which names exist.
+
+  Other notes:
+  - The startup line logs the offered files: `offered=[]` in a dev build.
+  - `is_download` matches one path segment after the prefix, so the route stays the only public
+    path under it.
+  - The tests became three. Every request in a test without a public URL is this computer's, so
+    sign-up plus more than nine downloads met the public limit (a 429). Each test now stays
+    under it, and says so.
+  - One existing test's expected machine list gained `"downloads": []`, the agreed field.
+  - Revert checks: 8 mutants (`scratchpad/mutants-downloads.ps1`), all caught by the test meant
+    for each, with both files restored byte for byte:
+    - the route removed;
+    - no code check;
+    - a code that never downloads;
+    - expiry ignored;
+    - files offered without existing;
+    - an inline, unnamed download;
+    - not in `is_public`;
+    - not in `is_limited`.
+  - `pnpm check`'s parts all passed: fmt, clippy `-D warnings`, 701 `directord` tests, 91
+    `director-machine` tests, then typecheck, the five web checks and the build. The web parts also
+    ran on this commit alone, with step 2's files stashed.
+- **Step 2 `382d027`: the web.** As planned. The For menu lists the builds in the links' order
+  (the guess first). Checked in the browser on a QA daemon with fake builds:
+  - Windows first;
+  - each link answers 200 `application/octet-stream` with its attachment name and the file's
+    bytes (fetched in the page, so nothing was saved to disk);
+  - the Windows, Linux and "Already installed" blocks, as `check:downloads` pins them;
+  - a daemon with no `downloads/` shows today's text and single line.
+- **Step 3 `be615c5`: the static Linux build.**
+  - The release from this commit (`director-0.1.0-be615c51e3`, 15.1 MB) holds
+    `downloads/director-machine-linux-x86_64` (13.9 MB) and no top-level `director-machine`.
+  - musl-tools 1.2.5-3.1~deb13u1. The musl build took 65 s from clean in the release volume.
+  - The NEEDED check, run on the old glibc build, refuses it and lists its four libraries.
+- **Step 4 `270e0f8`: the Windows build.**
+  - Rust 1.98.1 was installed here with `--profile minimal`. rustup updated itself as it did so
+    (1.29.1 → 1.29.3) and couldn't relink `cargo-miri.exe`, which keeps its older copy; cargo,
+    rustc and rustup all work.
+  - The script also checks that the image's `rustc -V` matches `$toolchain`, so a new image
+    digest can't silently split the compilers.
+  - It passes the flag through `--config`, not an environment variable, so nothing leaks into the
+    shell that runs it.
+  - The first Windows build took 4 min 08 s from clean.
+  - The `VCRUNTIME140` check refuses this PC's old dynamic build (`target/release`) and passes the
+    new one, which runs.
+- **Step 5: the end-to-end check, on the release from `270e0f8`.**
+  1. **The release.** `director-0.1.0-270e0f81af` is 19.07 MB (the plan said about 19), with
+     `downloads/director-machine-linux-x86_64` (13,934,752 bytes) and
+     `downloads/director-machine-windows-x86_64.exe` (9,672,192 bytes).
+  2. **Linux** (`scratchpad/e2e-downloads-linux.ps1`):
+     - The release's `directord` ran in the release image and listed both downloads.
+     - The page's curl line, run with a join code, fetched a file whose sha256 matches the
+       release's.
+     - `debian:bullseye-slim` (glibc 2.31) and `alpine:3` (musl) each joined with their own code
+       and ran. Both showed online, and each listed its own `/tmp/w` (`hello-bullseye`,
+       `hello-alpine`) through the link.
+     - **Found:** `debian:bullseye-slim` has no CA certificates, and without any the program can't
+       start its HTTP client ("starting the HTTP client: builder error"). The old glibc build
+       fails the same way on `debian:trixie`, which has none either, so this isn't new. A real
+       Debian install has `ca-certificates`. The image's archive no longer serves that package
+       (404), so Alpine's bundle went in at Debian's path. The README now names the package.
+  3. **TLS and DNS:** `join https://example.com …` got example.com's `405 Method Not Allowed`, on
+     Alpine and on bullseye with the bundle.
+  4. **Windows, through the page:**
+     - The QA daemon had the release's own builds in `downloads/`.
+     - The links fetched both at their exact sizes. Get join command showed the Windows lines,
+       with Windows picked.
+     - Run here in PowerShell (`scratchpad/e2e-win-join.ps1`, with `DIRECTOR_MACHINE_CONFIG` in
+       scratch so this PC's own `machine.json` was untouched, as its unchanged 15 November time
+       shows):
+       - `curl.exe` fetched 9,672,192 bytes;
+       - the join made machine 1, and `run` linked it;
+       - Settings → Machines showed `e2e-windows` online, and its shared folder listed
+         `hello-windows` through the link.
+  5. **No downloads:** checked in step 2, on the same `directord` build.
+
+### Not verified
+
+- SmartScreen and Smart App Control on a fresh Windows. This PC built the exe, and it ran here
+  from a terminal.
+- Ubuntu 22.04 and RHEL 9 by name. Bullseye's glibc 2.31 is older than either, and the build
+  links no glibc anyway.
+- The README's mDNS note is from musl's documented resolver, not a test.
+
+### Follow-ups found while building
+
+- "starting the HTTP client: builder error" should say the computer has no CA certificates.
+- README's Check section lists only some of the web checks: `check:visibility`, `check:picker`,
+  `check:folders`, `check:api` and now `check:downloads` aren't named.
 
 ## Goal
 
