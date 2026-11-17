@@ -2133,6 +2133,18 @@ impl Chat {
         Ok(())
     }
 
+    /// Cancels the timer of `user`'s session `id`, the timer line's ×. A hire that waited on it
+    /// with no turn running reports its last turn now (`settle`), which wakes its hirer.
+    pub async fn cancel_timer(self: &Arc<Self>, user: UserId, id: i64) -> Result<(), SessionError> {
+        self.owned(user, id).await?;
+        let cancelled = self.db.call(move |conn| timers::cancel(conn, id)).await?;
+        if cancelled {
+            self.settle(id).await?;
+        }
+        self.list_changed();
+        Ok(())
+    }
+
     /// Session `id` no longer waits to be woken (`sessions::waiting`), and no turn of its ended
     /// since it began to: a hire reports the turn that set its timer now, as that turn would have
     /// without it (`report`), and wakes the agent that hired it unless it is paused. Nothing while
@@ -4202,6 +4214,7 @@ pub fn routes() -> Router<Arc<Chat>> {
         .route("/sessions/{id}/stop", post(stop))
         .route("/sessions/{id}/compact", post(compact))
         .route("/sessions/{id}/queue/{queued}", delete(unqueue))
+        .route("/sessions/{id}/timer", delete(cancel_timer))
         .route("/sessions/{id}/request", get(next_request))
         .route("/sessions/{id}/export", get(export))
         .route("/me/export", get(export_account))
@@ -4395,6 +4408,16 @@ async fn export_account(
         ),
     ];
     Ok((headers, lines).into_response())
+}
+
+/// 204 once the session has no timer, whether or not it had one.
+async fn cancel_timer(
+    State(chat): State<Arc<Chat>>,
+    Extension(user): Extension<UserId>,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, SessionError> {
+    chat.cancel_timer(user, id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// 204 once queued message `queued` is taken back; 404 when its turn already took it.
@@ -15148,6 +15171,66 @@ mod tests {
         assert_eq!(message_at(&h, manager, 2).await, (report, Some(worker)));
         let report = format!("Report from manager #{manager} (hired):\n\nAll green.");
         assert_eq!(message_at(&h, SESSION, 0).await, (report, Some(manager)));
+    }
+
+    /// A chat shows its timer, in its state and in the list; `DELETE …/timer` cancels it, and
+    /// again is still 204. Someone else's chat is 404.
+    #[tokio::test]
+    async fn a_chat_shows_its_timer_and_delete_cancels_it() {
+        let h = harness(vec![]).await;
+        let set =
+            h.db.call(|conn| timers::set(conn, SESSION, 5, "Check CI."))
+                .await
+                .unwrap();
+        let expected = json!({ "due_at": set.due_at, "note": "Check CI." });
+        let app = app(&h);
+        let (_, state) = call(&app, Method::GET, &format!("/sessions/{SESSION}"), None).await;
+        assert_eq!(state["session"]["timer"], expected);
+        let (_, list) = call(&app, Method::GET, "/sessions", None).await;
+        assert_eq!(list[0]["timer"], expected);
+
+        let uri = format!("/sessions/{SESSION}/timer");
+        let bob =
+            h.db.call(|conn| Ok(insert_user(conn, "bob@example.com")))
+                .await
+                .unwrap();
+        let (status, _) = call(&app_as(&h, bob), Method::DELETE, &uri, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(timer_of(&h, SESSION).await.is_some());
+        for _ in 0..2 {
+            let (status, _) = call(&app, Method::DELETE, &uri, None).await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+        }
+        assert_eq!(timer_of(&h, SESSION).await, None);
+        let (_, list) = call(&app, Method::GET, "/sessions", None).await;
+        assert_eq!(list[0]["timer"], Value::Null);
+    }
+
+    /// The × on a hire's timer, while no turn runs there, has it report its last turn now, which
+    /// wakes its foreman: it no longer waits for anything.
+    #[tokio::test]
+    async fn cancelling_a_waiting_hires_timer_reports_it_and_wakes_its_foreman() {
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            wake_call("w", 5, "Check CI."),
+            text_reply("Waiting for CI."),
+            text_reply("Noted."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let worker = hire(&h, SESSION, "worker", 10_000_000).await;
+        brief_by_hand(&h, worker, SESSION).await;
+        h.chat.wait_idle().await;
+        assert!(h.transcript().await.is_empty());
+
+        let uri = format!("/sessions/{worker}/timer");
+        let (status, _) = call(&app(&h), Method::DELETE, &uri, None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        until(&h, SESSION, &["user", "assistant"]).await;
+        h.chat.wait_idle().await;
+        let report = format!("Report from worker #{worker} (hired):\n\nWaiting for CI.");
+        assert_eq!(message_at(&h, SESSION, 0).await, (report, Some(worker)));
     }
 
     /// Stop on a hire that waits on its timer with no turn running cancels the timer, and the

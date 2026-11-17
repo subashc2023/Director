@@ -177,6 +177,7 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
   const agents = sessions.status === "ready" && sessionId !== null ? below(sessions.data, sessionId) : [];
   const agentsWorking = agents.some((agent) => agent.running);
   const paused = listedSession?.paused ?? session?.paused ?? null;
+  const timer = listedSession !== undefined ? listedSession.timer : (session?.timer ?? null);
 
   useEffect(() => {
     lastId.current = entries.at(-1)?.id ?? 0;
@@ -483,6 +484,17 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
     }
   }
 
+  /** Cancels the chat's timer; the session list shows it gone. */
+  async function cancelTimer() {
+    if (session === null) return;
+    setError(null);
+    try {
+      await api<void>(`/sessions/${session.id}/timer`, { method: "DELETE" });
+    } catch (cause) {
+      setError(errorText(cause));
+    }
+  }
+
   /** Takes queued message `id` back; one its turn already took is just dropped from the list. */
   async function unqueue(id: number) {
     if (session === null) return;
@@ -646,6 +658,8 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
       stopLabel={agents.length > 0 ? "Stop all" : "Stop"}
       agentsWorking={agentsWorking}
       note={paused === null ? null : pausedNote(paused, listedSession ?? session)}
+      timer={timer}
+      onCancelTimer={() => void cancelTimer()}
     />
   );
 
@@ -692,7 +706,7 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
                     (first.from === null ? (
                       <UserMessage entry={first} actions={actions} />
                     ) : (
-                      <AgentMessage entry={first} from={first.from} />
+                      <AgentMessage entry={first} from={first.from === sessionId ? null : first.from} />
                     ))}
                   {answering && live?.waiting === true && (
                     <p className="muted" role="status">
@@ -1513,20 +1527,26 @@ function AgentLink({ output }: { output: string }) {
 
 /**
  * A brief or a report: a message another agent wrote (`from`). Its first line names the sender,
- * and links to its chat; the rest is what it says. No Edit or Retry: it isn't the user's.
+ * and links to its chat; the rest is what it says. No Edit or Retry: it isn't the user's. A wake
+ * (`timers`) is the chat's own message, `from` null: its heading links nowhere.
  */
-function AgentMessage({ entry, from }: { entry: UserEntry; from: number }) {
-  // "Brief from director #1 (…):\n\n…", "Report from worker #12 (…):\n\n…", or
-  // "Worker #12 (…) stopped without a final answer: …" (`agents::report`).
+function AgentMessage({ entry, from }: { entry: UserEntry; from: number | null }) {
+  // "Brief from director #1 (…):\n\n…", "Report from worker #12 (…):\n\n…",
+  // "Worker #12 (…) stopped without a final answer: …" (`agents::report`), or
+  // "Timer set at 13:55 UTC:\n\n…" (`timers::fire_due`).
   const parts =
     /^([^\n]*?):\n\n([\s\S]*)$/.exec(entry.text) ?? /^(.* stopped without a final answer): ([\s\S]*)$/.exec(entry.text);
   const [heading, body] = parts === null ? [entry.text, ""] : [parts[1] ?? "", parts[2] ?? ""];
   return (
     <div className="user-message">
       <div className="msg agent">
-        <Link to={`/chat/${from}`} className="agent-from">
-          {heading}
-        </Link>
+        {from === null ? (
+          <span className="agent-from">{heading}</span>
+        ) : (
+          <Link to={`/chat/${from}`} className="agent-from">
+            {heading}
+          </Link>
+        )}
         {body !== "" && <div className="agent-body">{body}</div>}
       </div>
       <div className="msg-actions">

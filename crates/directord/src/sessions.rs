@@ -26,7 +26,7 @@ use crate::money::UsdNanos;
 use crate::providers::NotReady;
 use crate::sentinel::ToolReview;
 use crate::teams::{self, Team};
-use crate::timers;
+use crate::timers::{self, Timer};
 use crate::tools::{self, Policy, ToolSettings};
 
 /// Longest session title before the ellipsis, in characters.
@@ -204,6 +204,9 @@ pub struct Session {
     pub archived: bool,
     /// Whether a turn is running in this session.
     pub running: bool,
+    /// The timer it set (`wake_after`), until it fires or is cancelled (`DELETE
+    /// /api/sessions/:id/timer`, or Stop).
+    pub timer: Option<Timer>,
     /// UTC, RFC 3339 with milliseconds, like every timestamp in the API.
     pub created_at: String,
     /// When the newest message arrived or the settings last changed.
@@ -494,10 +497,16 @@ pub struct Settings {
     pub agent_type: Option<HiredAs>,
 }
 
+/// A session's columns, and its timer's (`timers`) as `timer_due_at` and `timer_note`: NULL
+/// without one. Also a `RETURNING` clause's, so the timer's are subqueries rather than a join.
 const COLUMNS: &str = "id, title, role, budget_nanos, parent_id, paused, model, hidden_toolsets, \
                        tool_policies, awaiting_call_id, provider, model_machine_id, effort, \
                        max_output_tokens, folders, machine_id, team_id, created_at, updated_at, \
-                       agent_type, starred_at, archived_at";
+                       agent_type, starred_at, archived_at, \
+                       (SELECT due_at FROM chat_timers WHERE session_id = chat_sessions.id) \
+                           AS timer_due_at, \
+                       (SELECT note FROM chat_timers WHERE session_id = chat_sessions.id) \
+                           AS timer_note";
 
 fn session_from_row(row: &rusqlite::Row) -> rusqlite::Result<Session> {
     let tools = tool_settings_from_row(row)?;
@@ -535,6 +544,10 @@ fn session_from_row(row: &rusqlite::Row) -> rusqlite::Result<Session> {
         starred: row.get::<_, Option<String>>("starred_at")?.is_some(),
         archived: row.get::<_, Option<String>>("archived_at")?.is_some(),
         running: false,
+        timer: match (row.get("timer_due_at")?, row.get("timer_note")?) {
+            (Some(due_at), Some(note)) => Some(Timer { due_at, note }),
+            _ => None,
+        },
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
     })

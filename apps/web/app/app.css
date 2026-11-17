@@ -887,6 +887,13 @@ main[data-fill] {
   animation: none;
 }
 
+/* A chat waiting for its timer: a still outline in the muted text color. */
+.dot.waiting {
+  background: transparent;
+  border: 2px solid var(--fg-muted);
+  animation: none;
+}
+
 @keyframes pulse {
   50% {
     opacity: 0.3;

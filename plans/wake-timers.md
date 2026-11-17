@@ -456,3 +456,12 @@ Each step leaves `pnpm check` and the tests green.
     tests; the tests that list every offered tool now list `wake_after`. The worst case a call
     holds in `a_call_in_flight_holds…` grew past $0.008 with the longer tool list, so its bound
     is now $0.009. 13 mutants (scratchpad `mutants-timers1.ps1`) each fail a test.
+- **Step 2, timers in the API and the web app: done.** `Session.timer` (subqueries in
+  `sessions::COLUMNS`, which `RETURNING` takes too), `DELETE /api/sessions/:id/timer` (204, also
+  without a timer; 404 for someone else's chat), the timer line above the box ("Wakes at 14:05",
+  the note, and ×, on the device's clock), a still outlined "waiting" dot in the sidebar, and the
+  wake card's heading as plain text.
+  - Difference from the plan: the × on a hire that waits with no turn running has it report its
+    last turn now, as Stop does, and that report wakes its hirer.
+  - Checks: 2 new tests (the timer in the state and the list, the route; the ×'s report). The
+    browser pass is in step 7.

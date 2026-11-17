@@ -24,6 +24,16 @@ export function formatDuration(ms: number): string {
   return `${Math.floor(seconds / 60)} min ${seconds % 60} s`;
 }
 
+/**
+ * "14:05", or "tomorrow 09:00" when it falls on a later day: a time within the next day (a chat's
+ * timer), on this device's clock.
+ */
+export function clockTime(iso: string, now: Date = new Date()): string {
+  const at = new Date(iso);
+  const time = at.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  return at > now && at.toDateString() !== now.toDateString() ? `tomorrow ${time}` : time;
+}
+
 const units: [limit: number, unit: Intl.RelativeTimeFormatUnit, seconds: number][] = [
   [60, "second", 1],
   [3600, "minute", 60],

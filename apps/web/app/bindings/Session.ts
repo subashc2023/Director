@@ -3,6 +3,7 @@ import type { AgentRole } from "./AgentRole";
 import type { Effort } from "./Effort";
 import type { Paused } from "./Paused";
 import type { Policy } from "./Policy";
+import type { Timer } from "./Timer";
 import type { UsdNanos } from "./UsdNanos";
 
 export type Session = { id: number, 
@@ -111,6 +112,11 @@ archived: boolean,
  * Whether a turn is running in this session.
  */
 running: boolean, 
+/**
+ * The timer it set (`wake_after`), until it fires or is cancelled (`DELETE
+ * /api/sessions/:id/timer`, or Stop).
+ */
+timer: Timer | null, 
 /**
  * UTC, RFC 3339 with milliseconds, like every timestamp in the API.
  */

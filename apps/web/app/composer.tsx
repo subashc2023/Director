@@ -2,7 +2,9 @@ import { ArrowUp, Square, X } from "lucide-react";
 import { useEffect } from "react";
 import { createPortal } from "react-dom";
 import type { QueuedMessage } from "./bindings/QueuedMessage";
+import type { Timer } from "./bindings/Timer";
 import { FolderMenu } from "./folder-menu";
+import { clockTime } from "./format";
 import { LockButton } from "./machine-lock";
 import { ModelMenu, NoKeyNote } from "./model-menu";
 import { providerReady, useShell, type ChatView } from "./shell-state";
@@ -17,7 +19,8 @@ const KEYS_ID = "composer-keys";
  * Enter still sends: the message is queued for the turn's next step, and shows above the box
  * until then. On a machine that is locked, Unlock takes Send's place. When the chat's team has no
  * key for the model's provider, a note saying so does, and nothing sends: the key is missing
- * before the message is written, not after it is sent.
+ * before the message is written, not after it is sent. A timer the chat set (`wake_after`) shows
+ * above the box too, with its note, until it fires or its × cancels it.
  */
 export function Composer({
   docked,
@@ -34,6 +37,8 @@ export function Composer({
   stopLabel,
   agentsWorking,
   note,
+  timer,
+  onCancelTimer,
 }: {
   docked: boolean;
   view: ChatView;
@@ -52,6 +57,9 @@ export function Composer({
   agentsWorking: boolean;
   /** Why a paused agent waits, above the box. */
   note: string | null;
+  /** The chat's timer, if it set one. */
+  timer: Timer | null;
+  onCancelTimer: () => void;
 }) {
   const { bottomSlot, reloadMachines, providers } = useShell();
   // A refused send may be a machine that locked since the list was loaded: Unlock then shows.
@@ -81,6 +89,25 @@ export function Composer({
           <p className="notice paused-note" role="status">
             {note}
           </p>
+        )}
+        {timer !== null && (
+          <ul className="queued" aria-label="Timer">
+            <li>
+              <span className="muted small">Wakes at {clockTime(timer.due_at)}</span>
+              <span className="queued-text" title={timer.note}>
+                {timer.note}
+              </span>
+              <button
+                type="button"
+                className="icon-button"
+                aria-label="Cancel timer"
+                title="Cancel timer"
+                onClick={onCancelTimer}
+              >
+                <X size={14} aria-hidden="true" />
+              </button>
+            </li>
+          </ul>
         )}
         {queued.length > 0 && (
           <ul className="queued" aria-label="Queued messages">
