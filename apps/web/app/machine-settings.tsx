@@ -15,10 +15,10 @@ const REFRESH_MS = 5000;
 
 /**
  * Settings → Machines: the computers running `director-machine` whose folders chats can work in,
- * whether each is online and offers models, what each shares (whole drives tagged), its lock with
- * Unlock or Lock now, the teams its models are shared with, and how to add one, with the
- * server's own builds of the program when it offers them. Shares and the
- * lock itself are set on the machine. Removing one stops its token at once, its chats lose their
+ * whether each is online and offers models, what each shares (whole drives tagged), the MCP
+ * servers it runs with their tool counts and problems, its lock with Unlock or Lock now, the teams
+ * its models are shared with, and how to add one, with the server's own builds of the program
+ * when it offers them. Shares, MCP servers and the lock itself are set on the machine. Removing one stops its token at once, its chats lose their
  * folders, and every chat whose model ran on it, a teammate's too, needs another.
  */
 export function MachineSettings() {
@@ -155,6 +155,28 @@ function MachineRow({ machine, onChange }: { machine: Machine; onChange: () => v
               <li key={share.path}>
                 {share.path}
                 {share.whole_drive && <span className="tag">whole drive</span>}
+              </li>
+            ))}
+          </ul>
+        )}
+        {machine.mcp.length > 0 && (
+          <ul className="share-list small" aria-label={`MCP servers on ${machine.name}`}>
+            {machine.mcp.map((server) => (
+              <li key={server.name}>
+                <span className="tag">MCP</span> {server.name} · {server.tools.length}{" "}
+                {server.tools.length === 1 ? "tool" : "tools"}
+                {server.problems.length > 0 && (
+                  <details>
+                    <summary className="muted">
+                      {server.problems.length} {server.problems.length === 1 ? "problem" : "problems"}
+                    </summary>
+                    <ul>
+                      {server.problems.map((problem, i) => (
+                        <li key={i}>{problem}</li>
+                      ))}
+                    </ul>
+                  </details>
+                )}
               </li>
             ))}
           </ul>

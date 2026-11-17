@@ -147,7 +147,7 @@ export interface ChatView {
   effort: Effort | null;
   /** Toolsets the model isn't offered. */
   hiddenToolsets: string[];
-  /** Each tool's policy; a tool that isn't in it is allowed. */
+  /** Each tool's policy; a tool that isn't in it is allowed, an MCP tool asks (`policyOf`). */
   toolPolicies: ToolPolicies;
   /** The folders its file tools work in; on a draft, the ones picked so far. */
   folders: string[];
@@ -372,10 +372,13 @@ export function providerReady(provider: ProviderInfo): boolean {
   return key?.source === "saved" || key?.source === "environment";
 }
 
-/** A tool's policy as it applies: unset is allow. */
+/** A tool's policy as it applies: unset is allow, or ask for an MCP tool (tools.rs `default_policy`). */
 export function policyOf(policies: ToolPolicies, tool: string): Policy {
-  return policies[tool] ?? "allow";
+  return policies[tool] ?? (tool.startsWith(MCP_PREFIX) ? "ask" : "allow");
 }
+
+/** What an MCP tool's name and its server's toolset id start with (tools.rs `MCP_PREFIX`). */
+export const MCP_PREFIX = "mcp__";
 
 interface ShellState {
   view: ChatView | null;

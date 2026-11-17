@@ -8,6 +8,7 @@ import type { NextRequest } from "./bindings/NextRequest";
 import type { Policy } from "./bindings/Policy";
 import type { ProviderModel } from "./bindings/ProviderModel";
 import type { SessionContext } from "./bindings/SessionContext";
+import type { ToolsetInfo } from "./bindings/ToolsetInfo";
 import { contextUsage, meterRows, usageLabel } from "./context-usage";
 import { ESTIMATE_NOTE, EstimateInfo } from "./estimate-info";
 import { compactTokens } from "./format";
@@ -16,7 +17,7 @@ import { MACHINE_PROVIDER, machineLabel } from "./model-picker";
 import { formatCost, formatUsd } from "./money";
 import { openRight, setPrefs, usePrefs, type RightTab } from "./prefs";
 import { formatDateTime, formatPrice, formatTokens } from "./usage";
-import { policyOf, useShell, type ChatView, type Loadable } from "./shell-state";
+import { MCP_PREFIX, policyOf, useShell, type ChatView, type Loadable } from "./shell-state";
 
 const TABS: { id: RightTab; label: string; icon: typeof Wrench }[] = [
   { id: "config", label: "Config", icon: SlidersHorizontal },
@@ -532,14 +533,27 @@ const POLICIES: { id: Policy; label: string }[] = [
 ];
 
 /**
- * Which toolsets the model is offered, and what each tool may do when called. The "All tools"
- * row and each toolset's row set everything below them at once; their policy shows no choice
- * while the tools below differ. A toolset of one tool has its picker on the toolset's row only.
+ * Which toolsets the model is offered, and what each tool may do when called: the built-in ones,
+ * then the MCP servers' on the chat's machine, as it last reported them. The "All tools" row and
+ * each toolset's row set everything below them at once; their policy shows no choice while the
+ * tools below differ. A toolset of one tool has its picker on the toolset's row only.
  */
 function ToolsTab({ view }: { view: ChatView }) {
-  const { tools, reloadTools } = useShell();
+  const { tools, reloadTools, machines } = useShell();
   if (tools.status !== "ready") return <Pending what="the tools" state={tools} retry={reloadTools} />;
-  const toolsets = tools.data;
+  const machine =
+    machines.status === "ready" ? machines.data.machines.find((m) => m.id === view.machineId) : undefined;
+  const mcp: ToolsetInfo[] = (machine?.mcp ?? [])
+    .filter((server) => server.tools.length > 0)
+    .map((server) => ({
+      id: `${MCP_PREFIX}${server.name}`,
+      label: server.name,
+      needs_folder: false,
+      hirers_only: false,
+      // An MCP tool may do anything; the model's description of it isn't UI copy.
+      tools: server.tools.map((name) => ({ name, summary: "", writes: true })),
+    }));
+  const toolsets = [...tools.data, ...mcp];
   const hidden = new Set(view.hiddenToolsets);
   const setShown = (ids: string[], shown: boolean) => {
     const next = new Set(hidden);
@@ -576,6 +590,7 @@ function ToolsTab({ view }: { view: ChatView }) {
             <div className="tool-head">
               <ToolSwitch checked={!hidden.has(toolset.id)} onChange={(on) => setShown([toolset.id], on)}>
                 <strong>{toolset.label}</strong>
+                {toolset.id.startsWith(MCP_PREFIX) && <span className="tag">MCP</span>}
                 {hidden.has(toolset.id) && <span className="tag">hidden</span>}
               </ToolSwitch>
               <PolicyPicker
@@ -602,7 +617,7 @@ function ToolsTab({ view }: { view: ChatView }) {
                       />
                     )}
                   </div>
-                  <p className="muted small">{tool.summary}</p>
+                  {tool.summary && <p className="muted small">{tool.summary}</p>}
                 </li>
               ))}
             </ul>
