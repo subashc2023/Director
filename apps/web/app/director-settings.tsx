@@ -43,71 +43,77 @@ export function DirectorSettings() {
   const usd = typed === null ? null : Number(typed);
   const nanos = usd === null || !Number.isFinite(usd) ? null : Math.round(usd * 1e9);
   return (
-    <section>
-      <h3>Allowance</h3>
-      <p className="muted small">What a new chat and its agents may spend per message from you.</p>
-      {director.error && (
-        <p role="alert" className="error">
-          Couldn't save: {director.error}
-        </p>
-      )}
-      <form
-        className="budget-form"
-        onSubmit={(event) => {
-          event.preventDefault();
-          if (nanos === null || nanos <= 0) return;
-          director.save({ allowance: nanos });
-          setTyped(null);
-        }}
-      >
-        <label htmlFor={id}>Dollars</label>
-        <input
-          id={id}
-          type="number"
-          min="0.01"
-          step="0.01"
-          inputMode="decimal"
-          value={typed ?? String(settings.data.allowance / 1e9)}
-          onChange={(event) => setTyped(event.target.value)}
-        />
-        {typed !== null && (
-          <button type="submit" disabled={nanos === null || nanos <= 0}>
-            Save
-          </button>
+    <>
+      <section>
+        <h3>Allowance</h3>
+        <p className="muted small">What a new chat and its agents may spend per message from you.</p>
+        {director.error && (
+          <p role="alert" className="error">
+            Couldn't save: {director.error}
+          </p>
         )}
-      </form>
-      <h3>Notes</h3>
-      <p className="muted small">Every chat with it is told them. Agents and soul are yours.</p>
-      {pages.status === "error" && (
-        <p role="alert" className="error">
-          Couldn't load your notes: {pages.message}
-        </p>
-      )}
-      {personal !== null && (
-        <ul className="note-list">
-          {NOTES.map((note) => {
-            const path = `notes/${note.name}`;
-            const page = pages.status === "ready" ? pages.data.pages.find((p) => p.path === path) : undefined;
-            const size =
-              page === undefined || page.chars === 0
-                ? "empty"
-                : `${page.chars.toLocaleString()} / ${MAX_NOTE_CHARS.toLocaleString()}`;
-            return (
-              <li key={note.name}>
-                <Link to={wikiHref(personal, path)} onClick={() => setSettings(null)}>
-                  {note.name}
-                </Link>
-                <span className="muted small">
-                  {" "}
-                  {note.holds} · {size}
-                </span>
-              </li>
-            );
-          })}
-        </ul>
-      )}
-      <h3>Tools</h3>
-      <p className="muted small">Set in any chat's Config → Tools, for every chat.</p>
-    </section>
+        <form
+          className="budget-form"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (nanos === null || nanos <= 0) return;
+            director.save({ allowance: nanos });
+            setTyped(null);
+          }}
+        >
+          <label htmlFor={id}>Dollars</label>
+          <input
+            id={id}
+            type="number"
+            min="0.01"
+            step="0.01"
+            inputMode="decimal"
+            value={typed ?? String(settings.data.allowance / 1e9)}
+            onChange={(event) => setTyped(event.target.value)}
+          />
+          {typed !== null && (
+            <button type="submit" disabled={nanos === null || nanos <= 0}>
+              Save
+            </button>
+          )}
+        </form>
+      </section>
+      <section>
+        <h3>Notes</h3>
+        <p className="muted small">Every chat with it is told them. Agents and soul are yours.</p>
+        {pages.status === "error" && (
+          <p role="alert" className="error">
+            Couldn't load your notes: {pages.message}
+          </p>
+        )}
+        {personal !== null && (
+          <ul className="note-list">
+            {NOTES.map((note) => {
+              const path = `notes/${note.name}`;
+              const page = pages.status === "ready" ? pages.data.pages.find((p) => p.path === path) : undefined;
+              const size =
+                page === undefined || page.chars === 0
+                  ? "empty"
+                  : `${page.chars.toLocaleString()} / ${MAX_NOTE_CHARS.toLocaleString()}`;
+              return (
+                <li key={note.name}>
+                  <Link to={wikiHref(personal, path)} onClick={() => setSettings(null)}>
+                    {note.name}
+                  </Link>
+                  <span className="muted small">
+                    {" "}
+                    {note.holds} · {size}
+                  </span>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </section>
+      <section>
+        <h3>Tools</h3>
+        <p className="muted small">Set in any chat's Config → Tools, for every chat.</p>
+      </section>
+    </>
   );
 }
