@@ -2475,13 +2475,20 @@ dialog.sheet::backdrop {
 /*
  * The folder and model chips shrink together, down to what each must show (below), before
  * anything else gives. On the floating card, Send then wraps under them; docked, the bar's one
- * row holds them (on a phone, with the level left to the menu).
+ * row holds them (on a phone, with the level left to the menu). With less room than even that
+ * (both sidebars open on a small window), the chips are cut at the group's edge rather than
+ * pushing Send out of the bar; the padding and clip margin keep focus rings whole.
  */
 .config-chips {
   display: flex;
   flex: 1 1 auto;
   align-items: center;
   gap: 8px;
+  min-width: 0;
+  margin-block: -3px;
+  padding-block: 3px;
+  overflow: clip;
+  overflow-clip-margin: 3px;
 }
 
 .composer.card .config-line {
