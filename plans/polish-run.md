@@ -93,6 +93,39 @@ invite, which waits for you.
     or a refusal). `the_manual_states_the_turn_limits_and_the_retries` pins the numbers to the
     constants; it failed with the page saying 199.
   - Not seen in the browser yet: the notice and the Type row (left for the walk).
+- Step 8: the flaky log test (L7). `load::capture::logs` installed the one global subscriber
+  once and rebuilt tracing's interest cache only then. In tracing-core 0.1.36,
+  `DefaultCallsite::register` adds the callsite to the list, works its interest out from the
+  dispatcher it sees, then stores it, unlocked. A callsite first hit on another test's thread
+  can store "never" just after the installer's rebuild set "always", and then never logs again
+  in that run. The "request" line missing from this test's capture fits that, and so does it
+  passing alone. Now every `logs` call rebuilds the cache, after the subscriber is surely set.
+  There's no failing-first check: the race couldn't be produced on demand. The evidence is 10
+  whole-suite runs in a row (`scratchpad\repeat-tests.ps1`): 697 passed and 0 failed each time,
+  in 37–44 s. The script's own "runs with a failure" count read 10, but that was wrong:
+  PowerShell's `-match` ignores case, so "FAILED" matched the test name
+  `a_model_call_refused_failed_cut_off_…`. That says little about a race seen once before, so
+  the flake isn't proven gone.
+- Step 9, the walk: on a fresh QA daemon (data directory `scratchpad\qa-polish`, open sign-up,
+  no keys), with the fake Ollama for a chat (nothing sent anywhere else).
+  - First run on the phone: the no-key note before anything is sent; its link opens Providers.
+  - Composer, with the label check, sideways scroll, overlap, and whether Send stays inside its
+    card or bar (both docked and on the card, the real labels and long ones):
+    - 375 px: 7–12 characters per chip;
+    - 800 px with the chat list open: whole labels;
+    - 1280 px with both sidebars: whole labels;
+    - all clean.
+  - **Found and fixed in the walk:** with both sidebars open at 800 px, the page is 200 px wide.
+    There the chips' floors pushed Send out of the bar and over the right sidebar's corner.
+    `.config-chips` now clips at its edge (`overflow: clip`, with room for focus rings): Send
+    stays whole and clickable in the bar, and the chips are cut there. That layout has no room
+    for both chips, and closing either sidebar brings them back.
+  - The 500-entry notice and the Type row: seen by changing the chat's response in the browser
+    (`has_older`, and a worker hired as "tester"), since 501 entries and a real hire need many
+    model calls. Both rendered: the notice at the top of the transcript, "Type: tester" under
+    "Role: Worker".
+  - Wiki on the phone: the open sidebar lists the pages, and one made there appears at once.
+  - Machines: the new text, and no README.
 
 ## Goal
 

@@ -131,10 +131,12 @@ pub mod capture {
                 .finish();
             tracing::subscriber::set_global_default(subscriber)
                 .expect("no test sets another global subscriber");
-            // A line first logged by another thread while the subscriber was being set may have
-            // cached no interest.
-            tracing::callsite::rebuild_interest_cache();
         });
+        // Every time, not once: a line first logged by another test's thread while the subscriber
+        // was being set can store "no interest" after setting it rebuilt the cache (tracing-core
+        // works a callsite's interest out, then stores it, unlocked), and would never be logged
+        // again. Rebuilt now, with the subscriber surely set, every line asks it afresh.
+        tracing::callsite::rebuild_interest_cache();
         LINES.set(Some(Vec::new()));
         let output = f.await;
         let lines = LINES.take().expect("set before `f` ran");
