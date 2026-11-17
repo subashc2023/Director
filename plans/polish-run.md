@@ -1,7 +1,8 @@
 # The polish run
 
 Status: **approved 2026-11-17 with every pick** ("Approve with picks"), and **built the same day**
-(steps 1–9, `8ca13f4..7d9e0c5`). Pushed 2026-11-17 (`de8e218`); not deployed, which needs your go-ahead. Open question 1 takes its
+(steps 1–9, `8ca13f4..7d9e0c5`). Pushed and deployed 2026-11-17 with your go-ahead (`eb9edaa`, live as
+`director-0.1.0-eb9edaaa01`; see "Deploy" under Progress). Open question 1 takes its
 pick: the copy changes, and downloads get a plan of their own. Open question 2 had no pick; the
 approval is read as going ahead with the Tauri cut. Parent: `plans/v1-roadmap.md` ("Then the
 polish run"), which comes after phase E. Phase E's deploy day is done except item 10, the first
@@ -127,6 +128,27 @@ invite, which waits for you.
     "Role: Worker".
   - Wiki on the phone: the open sidebar lists the pages, and one made there appears at once.
   - Machines: the new text, and no README.
+- **Deploy, 2026-11-17 04:58 UTC, with your go-ahead:** `eb9edaa` to director.subash.us as
+  `director-0.1.0-eb9edaaa01`, by `release-linux.ps1` and `upgrade.sh`, as for `a64eb64`.
+  - **Before:** the box was quiet (no turns or streams, load 0.06). The deploy kit and the schema
+    code hadn't changed since `a64eb64`, and the box's units match the kit except the bridge
+    socket's address, which `install.sh` set. The unpacked tarball held the new texts in
+    `directord` and in the web assets.
+  - **The run:** the sum checked on the box. `upgrade.sh` took `pre-upgrade-20261117T045835Z.db`,
+    switched and passed its health check in 1.5 s. The old daemon stopped at 04:58:35.263 and the
+    new one listened at 35.400; machine 3 relinked at 37.011. As the script does after a good
+    upgrade, it pruned the oldest release (`13f6dbfc75`) and the previous pre-upgrade snapshot.
+  - **After:**
+    - schema 39 and `quick_check` ok, on both the snapshot and the live database;
+    - 0 restarts and 0 warnings or errors;
+    - from TOWER, all 85 tries of the public `/api/health` answered 200, one every 0.5 s across
+      the restart;
+    - the live site serves this build's `conversation-CFLvdG04.js`, with the 500-entry notice and
+      the no-key note;
+    - the other sites answered 200, 307 or 404 at their roots. I had no earlier list to compare
+      them with, and the upgrade doesn't touch Caddy or their stacks.
+  - **Rollback:** point `current` back at `director-0.1.0-a64eb64f61` and restart `directord`.
+    No migration ran, so the snapshot isn't needed for it.
 
 ## Goal
 

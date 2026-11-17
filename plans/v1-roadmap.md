@@ -4,7 +4,8 @@ Status: **approved 2026-11-14.** Phases A to D are built (`plans/harness-core.md
 `plans/host-load-and-tenancy.md`, `plans/machines-as-supply.md`, `plans/foreman.md`). Phase E
 (`plans/managed-deployment.md`) is built and live at director.subash.us: deploy day's items 1 to
 9 are done, and item 10, the first invite, waits for you. The polish run
-(`plans/polish-run.md`) was approved, built and pushed 2026-11-17; it isn't deployed yet.
+(`plans/polish-run.md`) was approved, built, pushed and deployed 2026-11-17
+(`director-0.1.0-eb9edaaa01`).
 
 ## Goal
 
