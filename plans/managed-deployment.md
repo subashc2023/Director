@@ -441,6 +441,14 @@ Follows phase D (`plans/foreman.md`), which is built, pushed and deployed to TOW
              daemon logged 130 `/events` requests.
            - 32 model calls failed as timeouts within the first minute, before any 120 s mark,
              probably at the 10 s connect limit.
+           - **Found from this: a connect timeout was reported as the call's whole limit,** and
+             never retried. Fixed in `a64eb64` ("couldn't connect within 10 seconds", retried like
+             a refused connection) and deployed 2026-11-17 03:38 UTC with your go-ahead as
+             `director-0.1.0-a64eb64f61`. `upgrade.sh` took `pre-upgrade-20261117T033824Z.db`
+             (schema 39 before and after; no migration), and the kit's units were unchanged
+             (the bridge socket differs only in the address `install.sh` set). After: 0 restarts,
+             no warnings or errors, machine 3 relinked within a second, and the other sites gave
+             their usual codes. Rollback: point `current` back at `director-0.1.0-a0737b2450`.
            - The likely cap is Windows OpenSSH's: its listen backlog of 128, perhaps its socket
              table too. That isn't verified.
          - **What it does show:** with 256 turns started and about 250 running, the box's load
