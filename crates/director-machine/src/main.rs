@@ -1381,13 +1381,13 @@ async fn open_link(url: &str, token: &str) -> Result<Socket, LinkError> {
 /// Serves an open link until it drops or Ctrl+C. It says first what this machine shares and
 /// offers (`Hello`), then what its MCP servers offer once they have all started (`Mcp`), and
 /// again whenever that changes, and which background commands it runs and how those the server
-/// hasn't forgotten ended (`Jobs`), at once and whenever that changes. Each request is answered on its own task, and what they send is
-/// written as it is ready by a writer of their own, so reading never waits on writing. A model
-/// call goes to the model server offered, if there is one, until `Abort` ends it; an MCP call
-/// goes to `servers`. Every `CHECK_CONFIG_EVERY` it looks for a change to the config (`watch`),
-/// and tells the server what it shares after one (`Changed`). On Ctrl+C it reads no more, ends
-/// the model calls, stops the shells and MCP calls running (they finish as "stopped"), and
-/// closes the link once every answer is written.
+/// hasn't forgotten ended (`Jobs`), at once and whenever that changes. Each request is answered
+/// on its own task, and what they send is written as it is ready by a writer of their own, so
+/// reading never waits on writing. A model call goes to the model server offered, if there is
+/// one, until `Abort` ends it; an MCP call goes to `servers`. Every `CHECK_CONFIG_EVERY` it looks
+/// for a change to the config (`watch`), and tells the server what it shares after one
+/// (`Changed`). On Ctrl+C it reads no more, ends the model calls, stops the shells and MCP calls
+/// running (they finish as "stopped"), and closes the link once every answer is written.
 async fn serve_link(
     socket: Socket,
     shared: &Arc<Shared>,
