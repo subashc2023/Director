@@ -1,7 +1,8 @@
 # One Director, many chats
 
 Status: approved 2026-11-17 with every pick (D at $5, the Director's tools, delete keeps spend,
-five notes in the personal wiki). Being built; progress is under Steps.
+five notes in the personal wiki). Built the same day, a054f69..a636f34, and checked end to end
+(below). Not pushed or deployed.
 
 ## Goal
 
@@ -402,6 +403,26 @@ docs.
     tool's does.
 - **Step 5** done: README, ARCHITECTURE, the manual's roles, limits and tools pages, and pointers
   from `plans/foreman.md` and `plans/superagent.md`.
+- **Checked:**
+  - Each step's behavior was reverted piece by piece (45 reverts in all), and a test failed for
+    each.
+  - Free end to end (`e2e-chats.mjs` with `fake-chats.mjs` as Ollama, a fresh QA daemon on 7787):
+    23 checks pass. They cover the default allowance and a new chat taking the account's, two
+    chats with no 409, a No memory chat's tools, a policy set through `/api/director` holding in
+    another chat and a chat's own refused, a note reaching another chat with its next message and
+    a new chat's prompt, a hire, star and archive order, a hire refused, delete taking the hire,
+    the ledger keeping the tree's calls as one row, the team's spend unchanged, and a message
+    unarchiving.
+  - Migrations on a copy of the 2026-11-17 10:00 UTC snapshot (schema 39 → 44): the Director
+    chat and the 6 plain chats all became Director chats at $5, the old Director's tool settings
+    became the account's, integrity and foreign keys check out.
+  - A browser pass on the QA daemon: New chat's No memory switch, the Tools tab (shared, a No
+    memory chat's memory toolsets off and fixed), the sidebar menu (star, archive; Starred and a
+    folded Archived), Settings → Director (allowance saved, notes linking to the wiki editor),
+    and Config's per-message allowance.
+- **Not verified:** running out of an allowance end to end (a QA daemon can only fake free
+  providers; the integration tests cover it with a priced catalog), Delete through the browser's
+  confirm dialog (the API run covers delete), and the optional paid check.
 
 ## Risks, rollback, what you'll see
 
