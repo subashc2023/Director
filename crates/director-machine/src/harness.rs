@@ -441,7 +441,8 @@ async fn probe_codex(program: &Path, probe: &mut Probe) -> Result<(), String> {
     let allowed = codex_allow_rules();
     if allowed > 0 {
         probe.report.warnings.push(format!(
-            "Codex's own rules allow {allowed} command pattern(s) to run without asking              Director, its policy or its sentinel"
+            "Codex's own rules allow {allowed} command pattern(s) to run without asking \
+             Director, its policy or its sentinel"
         ));
     }
     Ok(())
