@@ -318,8 +318,10 @@ pub enum OpenRouterError {
         message: String,
     },
     NotFound,
+    /// The request didn't finish within its total timeout.
     Timeout,
-    /// Network failure, 429, 5xx, or any other unexpected status.
+    /// Network failure (a connection not made within `CONNECT_TIMEOUT` included), 429, 5xx, or
+    /// any other unexpected status.
     Unavailable(String),
     /// The body was too large or didn't parse.
     BadResponse(String),
@@ -568,8 +570,15 @@ impl OpenRouter {
     }
 }
 
+/// reqwest counts a connection not made within `CONNECT_TIMEOUT` as a timeout too; that one is a
+/// network failure, named by its own limit rather than the request's.
 fn transport_error(err: reqwest::Error) -> OpenRouterError {
-    if err.is_timeout() {
+    if err.is_connect() && err.is_timeout() {
+        OpenRouterError::Unavailable(format!(
+            "couldn't connect within {} seconds",
+            CONNECT_TIMEOUT.as_secs()
+        ))
+    } else if err.is_timeout() {
         OpenRouterError::Timeout
     } else {
         OpenRouterError::Unavailable(err.without_url().to_string())
@@ -2153,6 +2162,28 @@ mod tests {
                 .unwrap();
         let err = client.models().await.unwrap_err();
         assert!(matches!(err, OpenRouterError::Timeout), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_never_opens_is_unavailable_within_the_connect_limit() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = Url::parse(&format!(
+            "https://{}/api/v1",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        std::thread::spawn(move || {
+            // Accept and hold every connection without a word, so the TLS handshake, which
+            // reqwest's connect limit covers, never ends.
+            let held: Vec<_> = listener.incoming().collect();
+            drop(held);
+        });
+        let client = OpenRouter::new(base, Keys::detached(&[])).unwrap();
+        let err = client.models().await.unwrap_err();
+        assert!(
+            matches!(&err, OpenRouterError::Unavailable(why) if why == "couldn't connect within 5 seconds"),
+            "{err:?}"
+        );
     }
 
     #[test]

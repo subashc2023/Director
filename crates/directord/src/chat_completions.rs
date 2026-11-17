@@ -334,7 +334,8 @@ pub enum ChatError {
     },
     /// 402: out of credits, or a spending limit of the key or account is reached.
     PaymentRequired(String),
-    /// Network failure, 408, 5xx, or an error the model's provider reported.
+    /// Network failure (a connection not made within `CONNECT_TIMEOUT` included), 408, 5xx, or an
+    /// error the model's provider reported.
     Unavailable(String),
     /// 429: the provider is limiting the key's rate. `retry_after`: how long it asked callers to
     /// wait (its `Retry-After` header), when it said.
@@ -810,9 +811,16 @@ async fn read_capped(incoming: &mut impl Incoming) -> Result<Vec<u8>, ChatError>
     Ok(body)
 }
 
-/// `timeout`: the request's, which is what a timeout means it passed.
+/// `timeout`: the request's, which is what a timeout means it passed. reqwest counts a connection
+/// not made within `CONNECT_TIMEOUT` as a timeout too; that one is a network failure: nothing was
+/// sent, so it's tried again, and its message names its own limit.
 fn transport_error(err: reqwest::Error, timeout: Duration) -> ChatError {
-    if err.is_timeout() {
+    if err.is_connect() && err.is_timeout() {
+        ChatError::Unavailable(format!(
+            "couldn't connect within {} seconds",
+            CONNECT_TIMEOUT.as_secs()
+        ))
+    } else if err.is_timeout() {
         ChatError::Timeout(timeout)
     } else {
         // Without the URL: it is configuration, not information.
@@ -2362,6 +2370,25 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, ChatError::Unavailable(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_never_opens_is_unavailable_within_the_connect_limit() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("https://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            // Accept and hold every connection without a word, so the TLS handshake, which
+            // reqwest's connect limit covers, never ends.
+            let held: Vec<_> = listener.incoming().collect();
+            drop(held);
+        });
+        let err = send(http_client().get(base), Duration::from_secs(60))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            ChatError::Unavailable("couldn't connect within 10 seconds".into())
+        );
     }
 
     #[tokio::test]
