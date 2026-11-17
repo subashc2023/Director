@@ -743,6 +743,8 @@ pub enum SessionError {
     AwaitingDecision,
     /// The queued message was already stored by its turn, or taken back.
     NotQueued,
+    /// No such job runs in the session.
+    NoSuchJob,
     /// A delete stopped the chat's tree, and a turn in it hadn't ended within `DELETE_WAIT`.
     StillStopping,
     /// The session's machine couldn't check its folders: offline, busy, no answer in time, or a
@@ -801,6 +803,10 @@ impl SessionError {
                 StatusCode::NOT_FOUND,
                 "that message isn't queued any more: its turn took it, or it was taken back"
                     .to_owned(),
+            ),
+            SessionError::NoSuchJob => (
+                StatusCode::NOT_FOUND,
+                "no such job runs in this chat: it ended, or never ran here".to_owned(),
             ),
             SessionError::StillStopping => (
                 StatusCode::CONFLICT,
@@ -4257,6 +4263,7 @@ pub fn routes() -> Router<Arc<Chat>> {
         .route("/sessions/{id}/compact", post(compact))
         .route("/sessions/{id}/queue/{queued}", delete(unqueue))
         .route("/sessions/{id}/timer", delete(cancel_timer))
+        .route("/sessions/{id}/jobs/{job}/stop", post(stop_job))
         .route("/sessions/{id}/request", get(next_request))
         .route("/sessions/{id}/export", get(export))
         .route("/me/export", get(export_account))
@@ -4450,6 +4457,17 @@ async fn export_account(
         ),
     ];
     Ok((headers, lines).into_response())
+}
+
+/// 204 once job `job` is told to stop: its end comes as a message, as any job's does. 404 for a
+/// job that isn't running in that chat.
+async fn stop_job(
+    State(chat): State<Arc<Chat>>,
+    Extension(user): Extension<UserId>,
+    Path((id, job)): Path<(i64, i64)>,
+) -> Result<StatusCode, SessionError> {
+    chat.stop_job_for(user, id, job).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// 204 once the session has no timer, whether or not it had one.
@@ -15500,6 +15518,66 @@ mod tests {
             [("j1".to_owned(), refused.to_owned(), true)]
         );
         assert_eq!(jobs_of(&h, SESSION).await, [(1, true)]);
+    }
+
+    /// A chat lists the jobs it runs in its state and in the list, until each ends. The Stop
+    /// beside one stops it, and its end then wakes the chat; a job that isn't running there, or
+    /// someone else's chat, is 404.
+    #[tokio::test]
+    async fn a_chat_lists_its_running_jobs_and_their_stop_stops_one() {
+        let command = os_command("Start-Sleep 60", "sleep 60");
+        let start = json!({ "command": command }).to_string();
+        let h = harness(vec![
+            calls_reply(&[("j1", "shell_start", &start)]),
+            screen_reply(0.1),
+            text_reply("Serving."),
+            text_reply("It stopped."),
+        ])
+        .await;
+        give_folder(&h).await;
+        follow_jobs(&h);
+        h.say("serve it").await;
+
+        let app = app(&h);
+        let (_, state) = call(&app, Method::GET, &format!("/sessions/{SESSION}"), None).await;
+        let jobs = &state["session"]["jobs"];
+        assert_eq!(
+            (&jobs[0]["id"], &jobs[0]["command"], &jobs[0]["machine"]),
+            (&json!(1), &json!(command), &Value::Null),
+            "{jobs}"
+        );
+        assert!(jobs[0]["started_at"].is_string() && jobs.as_array().unwrap().len() == 1);
+        let (_, list) = call(&app, Method::GET, "/sessions", None).await;
+        assert_eq!(&list[0]["jobs"], jobs);
+
+        let bob =
+            h.db.call(|conn| Ok(insert_user(conn, "bob@example.com")))
+                .await
+                .unwrap();
+        let stop = format!("/sessions/{SESSION}/jobs/1/stop");
+        let (status, _) = call(&app_as(&h, bob), Method::POST, &stop, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let unknown = format!("/sessions/{SESSION}/jobs/7/stop");
+        let (status, body) = call(&app, Method::POST, &unknown, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        let (status, _) = call(&app, Method::POST, &stop, None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        let woken = [
+            "user",
+            "assistant",
+            "tool_result",
+            "assistant",
+            "user",
+            "assistant",
+        ];
+        until(&h, SESSION, &woken).await;
+        h.chat.wait_idle().await;
+        let (text, _) = message_at(&h, SESSION, 4).await;
+        let heading = format!("Job 1 (`{command}`) on this computer was stopped after ");
+        assert!(text.starts_with(&heading), "{text}");
+        let (_, list) = call(&app, Method::GET, "/sessions", None).await;
+        assert_eq!(list[0]["jobs"], json!([]));
     }
 
     /// A hire whose job runs doesn't report. Stop ends the job on its machine; its end is queued

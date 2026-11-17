@@ -165,6 +165,32 @@ impl Chat {
         .await
     }
 
+    /// Stops job `job` of `user`'s session `id`, the Stop beside it above the composer: asks its
+    /// machine to stop it, and its end then comes as a message, as any job's does. `NoSuchJob`
+    /// when it isn't running there, and `Machine` when its machine can't be asked.
+    pub async fn stop_job_for(&self, user: UserId, id: i64, job: i64) -> Result<(), SessionError> {
+        self.owned(user, id).await?;
+        let running = self.db.call(move |conn| jobs::running_in(conn, id)).await?;
+        let Some(run) = running.into_iter().find(|run| run.job.id == job) else {
+            return Err(SessionError::NoSuchJob);
+        };
+        let cancel = Op::Cancel {
+            call_id: jobs::call_id(job),
+        };
+        let answer = self
+            .env
+            .machines
+            .ask(run.machine_id, cancel, machines::FOLDER_TIMEOUT)
+            .await;
+        match answer {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                let name = run.job.machine.as_deref().unwrap_or("this computer");
+                Err(SessionError::Machine(machines::unavailable(name, &err)))
+            }
+        }
+    }
+
     /// Asks each job's machine to stop it, without waiting: Stop's cancels, and a job whose start
     /// went unanswered. Each one's end comes in its machine's next report.
     pub(super) fn cancel_jobs(&self, jobs: Vec<(i64, Option<i64>)>) {

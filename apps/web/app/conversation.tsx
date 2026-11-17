@@ -178,6 +178,7 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
   const agentsWorking = agents.some((agent) => agent.running);
   const paused = listedSession?.paused ?? session?.paused ?? null;
   const timer = listedSession !== undefined ? listedSession.timer : (session?.timer ?? null);
+  const jobs = listedSession !== undefined ? listedSession.jobs : (session?.jobs ?? []);
 
   useEffect(() => {
     lastId.current = entries.at(-1)?.id ?? 0;
@@ -495,6 +496,17 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
     }
   }
 
+  /** Stops background command `job`; its end then comes as a message. One that ended meanwhile is 404. */
+  async function stopJob(job: number) {
+    if (session === null) return;
+    setError(null);
+    try {
+      await api<void>(`/sessions/${session.id}/jobs/${job}/stop`, { method: "POST" });
+    } catch (cause) {
+      if (!(cause instanceof ApiError && cause.status === 404)) setError(errorText(cause));
+    }
+  }
+
   /** Takes queued message `id` back; one its turn already took is just dropped from the list. */
   async function unqueue(id: number) {
     if (session === null) return;
@@ -660,6 +672,8 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
       note={paused === null ? null : pausedNote(paused, listedSession ?? session)}
       timer={timer}
       onCancelTimer={() => void cancelTimer()}
+      jobs={jobs}
+      onStopJob={(job) => void stopJob(job)}
     />
   );
 

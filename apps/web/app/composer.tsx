@@ -1,6 +1,7 @@
 import { ArrowUp, Square, X } from "lucide-react";
 import { useEffect } from "react";
 import { createPortal } from "react-dom";
+import type { Job } from "./bindings/Job";
 import type { QueuedMessage } from "./bindings/QueuedMessage";
 import type { Timer } from "./bindings/Timer";
 import { FolderMenu } from "./folder-menu";
@@ -20,7 +21,8 @@ const KEYS_ID = "composer-keys";
  * until then. On a machine that is locked, Unlock takes Send's place. When the chat's team has no
  * key for the model's provider, a note saying so does, and nothing sends: the key is missing
  * before the message is written, not after it is sent. A timer the chat set (`wake_after`) shows
- * above the box too, with its note, until it fires or its × cancels it.
+ * above the box too, with its note, until it fires or its × cancels it; so does each background
+ * command it runs (`shell_start`), until it ends or its Stop stops it.
  */
 export function Composer({
   docked,
@@ -39,6 +41,8 @@ export function Composer({
   note,
   timer,
   onCancelTimer,
+  jobs,
+  onStopJob,
 }: {
   docked: boolean;
   view: ChatView;
@@ -60,6 +64,9 @@ export function Composer({
   /** The chat's timer, if it set one. */
   timer: Timer | null;
   onCancelTimer: () => void;
+  /** The background commands it runs. */
+  jobs: Job[];
+  onStopJob: (id: number) => void;
 }) {
   const { bottomSlot, reloadMachines, providers } = useShell();
   // A refused send may be a machine that locked since the list was loaded: Unlock then shows.
@@ -107,6 +114,30 @@ export function Composer({
                 <X size={14} aria-hidden="true" />
               </button>
             </li>
+          </ul>
+        )}
+        {jobs.length > 0 && (
+          <ul className="queued" aria-label="Background commands">
+            {jobs.map((job) => (
+              <li key={job.id}>
+                <span className="muted small">Running</span>
+                <code className="queued-text" title={job.command}>
+                  {job.command}
+                </code>
+                <span className="muted small">
+                  {job.machine ?? "this computer"} · since {clockTime(job.started_at)}
+                </span>
+                <button
+                  type="button"
+                  className="icon-button"
+                  aria-label="Stop job"
+                  title="Stop job"
+                  onClick={() => onStopJob(job.id)}
+                >
+                  <Square size={12} aria-hidden="true" />
+                </button>
+              </li>
+            ))}
           </ul>
         )}
         {queued.length > 0 && (

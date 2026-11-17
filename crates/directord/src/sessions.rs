@@ -21,7 +21,7 @@ use crate::chat_completions::{CallOptions, Effort};
 use crate::chat_store::{self, ChatEntry};
 use crate::compaction;
 use crate::director;
-use crate::jobs;
+use crate::jobs::{self, Job};
 use crate::machines::{self, ModelAccess, OnMachine};
 use crate::money::UsdNanos;
 use crate::providers::NotReady;
@@ -208,6 +208,9 @@ pub struct Session {
     /// The timer it set (`wake_after`), until it fires or is cancelled (`DELETE
     /// /api/sessions/:id/timer`, or Stop).
     pub timer: Option<Timer>,
+    /// The background commands it runs (`shell_start`), oldest first, until each ends: then its
+    /// end comes as a message. `POST /api/sessions/:id/jobs/:job/stop` stops one.
+    pub jobs: Vec<Job>,
     /// UTC, RFC 3339 with milliseconds, like every timestamp in the API.
     pub created_at: String,
     /// When the newest message arrived or the settings last changed.
@@ -498,8 +501,9 @@ pub struct Settings {
     pub agent_type: Option<HiredAs>,
 }
 
-/// A session's columns, and its timer's (`timers`) as `timer_due_at` and `timer_note`: NULL
-/// without one. Also a `RETURNING` clause's, so the timer's are subqueries rather than a join.
+/// A session's columns, its timer's (`timers`) as `timer_due_at` and `timer_note` (NULL
+/// without one), and its running jobs (`jobs`) as `jobs_json`, a JSON array. Also a `RETURNING`
+/// clause's, so the timer's and the jobs' are subqueries rather than joins.
 const COLUMNS: &str = "id, title, role, budget_nanos, parent_id, paused, model, hidden_toolsets, \
                        tool_policies, awaiting_call_id, provider, model_machine_id, effort, \
                        max_output_tokens, folders, machine_id, team_id, created_at, updated_at, \
@@ -507,7 +511,14 @@ const COLUMNS: &str = "id, title, role, budget_nanos, parent_id, paused, model, 
                        (SELECT due_at FROM chat_timers WHERE session_id = chat_sessions.id) \
                            AS timer_due_at, \
                        (SELECT note FROM chat_timers WHERE session_id = chat_sessions.id) \
-                           AS timer_note";
+                           AS timer_note, \
+                       (SELECT json_group_array(json_object('id', j.id, 'command', j.command, \
+                                                            'machine', m.name, \
+                                                            'started_at', j.created_at) \
+                                                ORDER BY j.id) \
+                        FROM shell_jobs j LEFT JOIN machines m ON m.id = j.machine_id \
+                        WHERE j.session_id = chat_sessions.id AND j.ended_at IS NULL) \
+                           AS jobs_json";
 
 fn session_from_row(row: &rusqlite::Row) -> rusqlite::Result<Session> {
     let tools = tool_settings_from_row(row)?;
@@ -549,6 +560,7 @@ fn session_from_row(row: &rusqlite::Row) -> rusqlite::Result<Session> {
             (Some(due_at), Some(note)) => Some(Timer { due_at, note }),
             _ => None,
         },
+        jobs: parse_json("jobs", &row.get::<_, String>("jobs_json")?)?,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
     })

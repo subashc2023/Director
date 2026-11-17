@@ -887,7 +887,7 @@ main[data-fill] {
   animation: none;
 }
 
-/* A chat waiting for its timer: a still outline in the muted text color. */
+/* A chat waiting for its timer or a background command: a still outline in the muted text color. */
 .dot.waiting {
   background: transparent;
   border: 2px solid var(--fg-muted);

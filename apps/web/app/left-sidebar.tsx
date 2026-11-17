@@ -249,13 +249,14 @@ function ChatMenu({ chat, all }: { chat: Session; all: Session[] }) {
   );
 }
 
-/** Working, asking for a decision, paused, or waiting for its timer; nothing when idle. */
+/** Working, asking for a decision, paused, or waiting for its timer or a background command; nothing when idle. */
 function StatusDot({ session }: { session: Session }) {
   if (session.running) return <span className="dot" role="img" aria-label="working" />;
   if (session.awaiting_approval !== null)
     return <span className="dot asking" role="img" aria-label="needs approval" />;
   if (session.paused !== null) return <span className="dot paused" role="img" aria-label="paused" />;
-  if (session.timer !== null) return <span className="dot waiting" role="img" aria-label="waiting" />;
+  if (session.timer !== null || session.jobs.length > 0)
+    return <span className="dot waiting" role="img" aria-label="waiting" />;
   return null;
 }
 

@@ -508,3 +508,13 @@ Each step leaves `pnpm check` and the tests green.
   - Not checked: `start_job`'s `mark_started` alone (a report marks a running job started
     too, so dropping it shows only in a corner of the fencing); `main`'s startup and shutdown
     wiring, which the end-to-end check in step 7 covers.
+- **Step 5, jobs in the API and the web app: done.** `Session.jobs`, the running jobs oldest
+  first (a JSON subquery in `sessions::COLUMNS`); `POST /api/sessions/:id/jobs/:job/stop` (204,
+  and the job's end then comes as a message that wakes the chat; 404 for a job not running
+  there or someone else's chat; 503 when its machine can't be asked); a line per job above the
+  box ("Running", the command, its machine, "since 14:05", and a Stop button); the sidebar's
+  "waiting" dot for a chat with a job running too.
+  - Difference from the plan: each line says since when it runs, not for how long, so nothing
+    has to tick to keep it true.
+  - Checks: 1 new test (the state and the list, the route's 404s and 204, the end's wake);
+    3 mutants (scratchpad `mutants-jobs5.ps1`) each fail it. The browser pass is in step 7.
