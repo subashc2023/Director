@@ -393,6 +393,10 @@ const TOOLSETS: &[Toolset] = &[
     },
 ];
 
+/// The toolsets that reach past a chat, which a No memory chat hides (`sessions::Session::memory`):
+/// other chats and the team's wiki.
+pub const MEMORY_TOOLSETS: [&str; 2] = ["history", "wiki"];
+
 /// Names a model may still call a tool by, and the tool each is now: a chat under way keeps the
 /// names its system entry froze until its next one, stored calls keep theirs, and a machine's
 /// messages name its own tools ("use write_file"). Kept for good (`plans/superagent.md`, Phase 2).
@@ -496,6 +500,14 @@ impl ToolSettings {
             .get(tool)
             .copied()
             .unwrap_or_else(|| default_policy(tool))
+    }
+
+    /// These settings with `toolsets` hidden too: the Director's, in a chat that hides its own.
+    pub fn hiding(mut self, toolsets: &[String]) -> Self {
+        self.hidden_toolsets.extend_from_slice(toolsets);
+        self.hidden_toolsets.sort();
+        self.hidden_toolsets.dedup();
+        self
     }
 
     /// The policy of every built-in tool, unset ones as `DEFAULT_POLICY`, and of each MCP tool

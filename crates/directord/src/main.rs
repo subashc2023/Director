@@ -610,7 +610,7 @@ mod tests {
         assert_eq!(signed_up.status(), 201);
         let set_cookie = signed_up.headers()["set-cookie"].to_str().unwrap();
         let cookie = set_cookie.split(';').next().unwrap().to_owned();
-        let new_session = json!({ "text": "go", "hidden_toolsets": [], "tool_policies": {} });
+        let new_session = json!({ "text": "go" });
         let created = post("/api/sessions", new_session)
             .header("cookie", &cookie)
             .send()

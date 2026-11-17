@@ -541,7 +541,9 @@ const POLICIES: { id: Policy; label: string }[] = [
  * Which toolsets the model is offered, and what each tool may do when called: the built-in ones,
  * then the MCP servers' on the chat's machine, as it last reported them. The "All tools" row and
  * each toolset's row set everything below them at once; their policy shows no choice while the
- * tools below differ. A toolset of one tool has its picker on the toolset's row only.
+ * tools below differ. A toolset of one tool has its picker on the toolset's row only. In a chat
+ * with the Director they're the Director's, for every chat; a No memory chat's memory toolsets
+ * stay off.
  */
 function ToolsTab({ view }: { view: ChatView }) {
   const { tools, reloadTools, machines } = useShell();
@@ -560,6 +562,7 @@ function ToolsTab({ view }: { view: ChatView }) {
     }));
   const toolsets = [...tools.data, ...mcp];
   const hidden = new Set(view.hiddenToolsets);
+  const locked = new Set(view.lockedToolsets);
   const setShown = (ids: string[], shown: boolean) => {
     const next = new Set(hidden);
     for (const id of ids) {
@@ -582,6 +585,7 @@ function ToolsTab({ view }: { view: ChatView }) {
           {view.configError}
         </p>
       )}
+      {view.sharedTools && <p className="muted small">For every chat with the Director.</p>}
       <div className="tool-head all">
         <ToolSwitch checked={hidden.size === 0} onChange={(on) => setShown(toolsets.map((t) => t.id), on)}>
           <strong>All tools</strong>
@@ -593,10 +597,18 @@ function ToolsTab({ view }: { view: ChatView }) {
         return (
           <section key={toolset.id} className="toolset">
             <div className="tool-head">
-              <ToolSwitch checked={!hidden.has(toolset.id)} onChange={(on) => setShown([toolset.id], on)}>
+              <ToolSwitch
+                checked={!hidden.has(toolset.id) && !locked.has(toolset.id)}
+                disabled={locked.has(toolset.id)}
+                onChange={(on) => setShown([toolset.id], on)}
+              >
                 <strong>{toolset.label}</strong>
                 {toolset.id.startsWith(MCP_PREFIX) && <span className="tag">MCP</span>}
-                {hidden.has(toolset.id) && <span className="tag">hidden</span>}
+                {locked.has(toolset.id) ? (
+                  <span className="tag">no memory</span>
+                ) : (
+                  hidden.has(toolset.id) && <span className="tag">hidden</span>
+                )}
               </ToolSwitch>
               <PolicyPicker
                 name={`policy-set-${toolset.id}`}
@@ -659,16 +671,24 @@ function PolicyPicker({
 
 function ToolSwitch({
   checked,
+  disabled = false,
   onChange,
   children,
 }: {
   checked: boolean;
+  disabled?: boolean;
   onChange: (on: boolean) => void;
   children: ReactNode;
 }) {
   return (
     <label className="switch">
-      <input type="checkbox" role="switch" checked={checked} onChange={(event) => onChange(event.target.checked)} />
+      <input
+        type="checkbox"
+        role="switch"
+        checked={checked}
+        disabled={disabled}
+        onChange={(event) => onChange(event.target.checked)}
+      />
       <span className="track" aria-hidden="true" />
       <span className="switch-label">{children}</span>
     </label>

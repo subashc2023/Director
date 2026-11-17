@@ -15,6 +15,7 @@ import type { ChatEntry } from "./bindings/ChatEntry";
 import type { CompactRequest } from "./bindings/CompactRequest";
 import type { ContextSnapshot } from "./bindings/ContextSnapshot";
 import type { Decision } from "./bindings/Decision";
+import type { DirectorUpdate } from "./bindings/DirectorUpdate";
 import type { LiveUpdate } from "./bindings/LiveUpdate";
 import type { NewChatMessage } from "./bindings/NewChatMessage";
 import type { NewSession } from "./bindings/NewSession";
@@ -123,7 +124,7 @@ function groupTurns(entries: ChatEntry[]): Turn[] {
  */
 export function Conversation({ initial }: { initial: SessionState | null }) {
   const navigate = useNavigate();
-  const { setView, refreshSessions, defaults, models, sessions, teams } = useShell();
+  const { setView, refreshSessions, defaults, models, sessions, teams, director } = useShell();
   const [session, setSession] = useState<Session | null>(initial?.session ?? null);
   const [entries, setEntries] = useState(initial?.entries ?? []);
   /** Whether the last whole load left older entries out (`SessionState.has_older`). */
@@ -154,6 +155,13 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
   const end = useRef<HTMLDivElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
   const sessionId = session?.id ?? null;
+  /** A draft's No memory switch, off: its chat starts without past chats or the wiki. */
+  const [draftMemory, setDraftMemory] = useState(true);
+  // A chat with the Director (one nobody hired), or a draft of one, has the Director's tool
+  // settings; a hire has its own copy.
+  const sharedTools = session === null || (session.role !== null && session.parent_id === null);
+  const memory = session?.memory ?? draftMemory;
+  const saveDirector = director.save;
 
   // The open chat as the list has it, which is fresher than this page for a turn an agent's
   // message starts, and for a pause made from a chat above it.
@@ -274,15 +282,24 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
   }, [running, refreshSessions]);
 
   const setConfig = useCallback(
-    async (patch: ConfigPatch) => {
+    async (change: ConfigPatch) => {
       setConfigError(null);
+      // The Director's tool settings are saved as the Director's, for every chat with it; a draft
+      // keeps none of its own.
+      const { hiddenToolsets: hidden, toolPolicies: policies, ...rest } = change;
+      const patch: ConfigPatch = sharedTools ? rest : change;
+      if (sharedTools && (hidden !== undefined || policies !== undefined)) {
+        const update: DirectorUpdate = {};
+        if (hidden !== undefined) update.hidden_toolsets = hidden;
+        if (policies !== undefined) update.tool_policies = policies;
+        saveDirector(update);
+      }
       if (sessionId === null) {
         setDraft((current) => ({
           ...current,
           // Another machine's folders mean nothing here, as on the daemon.
           ...(patch.machineId !== undefined && patch.machineId !== (current.machineId ?? null) ? { folders: [] } : {}),
           ...patch,
-          toolPolicies: { ...current.toolPolicies, ...patch.toolPolicies },
         }));
         return;
       }
@@ -300,13 +317,14 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
       if (patch.machineId !== undefined) update.machine_id = patch.machineId;
       if (patch.teamId !== undefined) update.team_id = patch.teamId;
       if (patch.budget !== undefined) update.budget = patch.budget;
+      if (Object.values(update).every((value) => value === null || value === undefined)) return;
       try {
         setSession(await api<Session>(`/sessions/${sessionId}`, json("PATCH", update)));
       } catch (cause) {
         setConfigError(errorText(cause));
       }
     },
-    [sessionId],
+    [sessionId, sharedTools, saveDirector],
   );
   const setConfigQuietly = useCallback((patch: ConfigPatch) => void setConfig(patch), [setConfig]);
   const compact = useCallback(() => {
@@ -329,8 +347,10 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
   const modelMachineId = session !== null ? session.model_machine_id : (draft.modelMachineId ?? null);
   // A session's null is a choice (the model's default), not a gap to fill from the draft.
   const effort = session !== null ? session.effort : (draft.effort ?? null);
-  const hiddenToolsets = session?.hidden_toolsets ?? draft.hiddenToolsets ?? NONE;
-  const toolPolicies = session?.tool_policies ?? draft.toolPolicies ?? NO_POLICIES;
+  const shared = director.settings.status === "ready" ? director.settings.data : null;
+  const hiddenToolsets = sharedTools ? (shared?.hidden_toolsets ?? NONE) : (session?.hidden_toolsets ?? NONE);
+  const toolPolicies = sharedTools ? (shared?.tool_policies ?? NO_POLICIES) : (session?.tool_policies ?? NO_POLICIES);
+  const lockedToolsets = memory ? NONE : MEMORY;
   const folders = session?.folders ?? draft.folders ?? NONE;
   const machineId = session !== null ? session.machine_id : (draft.machineId ?? null);
   // A draft starts in the team of the chat used last (the list is newest first), if the account
@@ -349,6 +369,8 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
       effort,
       hiddenToolsets,
       toolPolicies,
+      sharedTools,
+      lockedToolsets,
       folders,
       machineId,
       teamId,
@@ -366,6 +388,8 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
       effort,
       hiddenToolsets,
       toolPolicies,
+      sharedTools,
+      lockedToolsets,
       folders,
       machineId,
       teamId,
@@ -426,8 +450,7 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
           model_machine_id: draft.modelMachineId ?? null,
           effort: draft.effort ?? null,
           max_output_tokens: draft.maxOutputTokens ?? listed?.max_output_tokens ?? null,
-          hidden_toolsets: draft.hiddenToolsets ?? [],
-          tool_policies: draft.toolPolicies ?? {},
+          memory: draftMemory,
           folders: draft.folders ?? [],
           machine_id: draft.machineId ?? null,
           team_id: teamId,
@@ -624,24 +647,19 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
   );
 
   // A draft has no transcript yet: the composer floats in the middle of the page, with the No
-  // memory switch under it. Every chat is a chat with the Director; No memory is read off the
-  // toolsets, so Config can show and change the same thing.
+  // memory switch under it. Every chat is a chat with the Director; No memory is its own.
   if (session === null) {
-    const hidden = new Set(hiddenToolsets);
-    const noMemory = MEMORY.every((id) => hidden.has(id));
-    // Only the memory toolsets change; others hidden in Config stay.
-    const setNoMemory = (on: boolean) =>
-      setConfigQuietly({
-        hiddenToolsets: on
-          ? [...new Set([...hiddenToolsets, ...MEMORY])].sort()
-          : hiddenToolsets.filter((id) => !MEMORY.includes(id)),
-      });
     return (
       <div className="chat chat-draft">
         {composer}
         <div className="draft-kind">
           <label className="switch" title="Without past chats or the wiki">
-            <input type="checkbox" role="switch" checked={noMemory} onChange={(event) => setNoMemory(event.target.checked)} />
+            <input
+              type="checkbox"
+              role="switch"
+              checked={!draftMemory}
+              onChange={(event) => setDraftMemory(!event.target.checked)}
+            />
             <span className="track" aria-hidden="true" />
             <span className="switch-label">No memory</span>
           </label>

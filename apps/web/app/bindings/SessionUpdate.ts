@@ -8,11 +8,13 @@ import type { UsdNanos } from "./UsdNanos";
  */
 export type SessionUpdate = { model: string | null, 
 /**
- * Replaces the list of hidden toolsets.
+ * Replaces the list of hidden toolsets. A hire's only: 400 for a chat with the Director,
+ * whose are the Director's (`PATCH /api/director`).
  */
 hidden_toolsets: Array<string> | null, 
 /**
- * Merged into the session's policies: tools left out keep theirs.
+ * Merged into the session's policies: tools left out keep theirs. A hire's only, as
+ * `hidden_toolsets`.
  */
 tool_policies: { [key in string]: Policy } | null, provider: string | null, 
 /**

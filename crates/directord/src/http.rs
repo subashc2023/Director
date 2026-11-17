@@ -1762,8 +1762,6 @@ mod tests {
                 // Needs no key, so the folders are what's checked.
                 "provider": "ollama",
                 "model": "llama3.2:3b",
-                "hidden_toolsets": [],
-                "tool_policies": {},
                 "folders": [folder.to_str().unwrap()],
             })),
         )
@@ -3686,7 +3684,7 @@ mod tests {
             [&json!("openrouter"), &json!("anthropic"), &json!("openai")]
         );
         let on_ollama = json!({
-            "text": "hi", "hidden_toolsets": [], "tool_policies": {},
+            "text": "hi",
             "provider": "ollama", "model": "llama3.2:3b",
         });
         let (status, reply) =
@@ -3721,7 +3719,7 @@ mod tests {
             &other,
             Method::POST,
             "/api/sessions",
-            Some(json!({ "text": "hi", "hidden_toolsets": [], "tool_policies": {} })),
+            Some(json!({ "text": "hi" })),
         )
         .await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reply}");
@@ -3757,7 +3755,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         // Even with a key of its own, a chat of its can't use this computer's folders.
         let on_this_computer = json!({
-            "text": "hi", "hidden_toolsets": [], "tool_policies": {},
+            "text": "hi",
             "provider": "openai", "model": "gpt-5.4-nano",
             "folders": [std::env::temp_dir().to_str().unwrap()],
         });
@@ -4491,7 +4489,7 @@ mod tests {
 
         // A chat runs in a team its account may use: the one it names, else its personal team,
         // which has no key here.
-        let chat = |team: Option<i64>| json!({ "text": "hi", "hidden_toolsets": [], "tool_policies": {}, "team_id": team });
+        let chat = |team: Option<i64>| json!({ "text": "hi", "team_id": team });
         let (status, reply) = as_account(
             &app,
             &bob,

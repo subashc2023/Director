@@ -9,6 +9,8 @@ import {
   type ReactNode,
 } from "react";
 import { api, json } from "./api";
+import type { DirectorSettings } from "./bindings/DirectorSettings";
+import type { DirectorUpdate } from "./bindings/DirectorUpdate";
 import type { Effort } from "./bindings/Effort";
 import type { MachineList } from "./bindings/MachineList";
 import type { ModelPin } from "./bindings/ModelPin";
@@ -145,10 +147,17 @@ export interface ChatView {
   modelMachineId: number | null;
   /** The thinking level picked; null: the model's default. */
   effort: Effort | null;
-  /** Toolsets the model isn't offered. */
+  /** Toolsets the model isn't offered; with `sharedTools`, the Director's. */
   hiddenToolsets: string[];
   /** Each tool's policy; a tool that isn't in it is allowed, an MCP tool asks (`policyOf`). */
   toolPolicies: ToolPolicies;
+  /**
+   * The tool settings are the Director's (a chat with it, or a draft): changing them changes every
+   * chat with the Director.
+   */
+  sharedTools: boolean;
+  /** Toolsets it never has, whatever the settings say: a No memory chat's (`MEMORY`). */
+  lockedToolsets: string[];
   /** The folders its file tools work in; on a draft, the ones picked so far. */
   folders: string[];
   /** The machine (`GET /api/machines`) the folders are on; null: this computer. */
@@ -280,6 +289,53 @@ function usePins(): Pins {
           ? { status: "ready", data: loaded.data.pins }
           : loaded;
     return { pins, save, error };
+  }, [saved, loaded, save, error]);
+}
+
+/** The account's Director: what every chat with it shares (`/api/director`). */
+export interface Director {
+  /** The settings in force; saved ones show at once, before the daemon has answered. */
+  settings: Loadable<DirectorSettings>;
+  /** Changes the fields given; policies merge into the current ones. Saves go out in order. */
+  save: (update: DirectorUpdate) => void;
+  /** Why the last save was refused, if it was; the settings are then the daemon's. */
+  error: string | null;
+}
+
+/** As `useVisibility`, for the Director's settings, which a save changes in part. */
+function useDirector(): Director {
+  const [loaded, reload] = useLoad<DirectorSettings>("/director");
+  const [saved, setSaved] = useState<DirectorSettings | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const queue = useRef(Promise.resolve());
+  const current = saved ?? (loaded.status === "ready" ? loaded.data : null);
+  const save = useCallback(
+    (update: DirectorUpdate) => {
+      if (current !== null) {
+        setSaved({
+          allowance: update.allowance ?? current.allowance,
+          hidden_toolsets: update.hidden_toolsets ?? current.hidden_toolsets,
+          tool_policies: { ...current.tool_policies, ...update.tool_policies },
+        });
+      }
+      setError(null);
+      queue.current = queue.current.then(async () => {
+        try {
+          await api<DirectorSettings>("/director", json("PATCH", update));
+          // Saved before the settings had loaded: nothing showed it.
+          if (current === null) reload();
+        } catch (cause) {
+          setError(errorText(cause));
+          setSaved(null);
+          reload();
+        }
+      });
+    },
+    [current, reload],
+  );
+  return useMemo(() => {
+    const settings: Loadable<DirectorSettings> = saved !== null ? { status: "ready", data: saved } : loaded;
+    return { settings, save, error };
   }, [saved, loaded, save, error]);
 }
 
@@ -424,6 +480,8 @@ interface ShellState {
   teams: Loadable<UsableTeam[]>;
   /** Which models the picker lists. */
   visibility: Visibility;
+  /** What every chat with the Director shares: its allowance and tool settings. */
+  director: Director;
   /** The open session's context numbers; loading on a draft. */
   context: Loadable<SessionContext>;
   /** The open settings tab, null while the dialog is closed. */
@@ -467,6 +525,7 @@ export function ShellProvider({ user, children }: { user: User; children: ReactN
   const [teamMachines, reloadTeamMachines] = useLoad<TeamMachine[]>(team === null ? null : `/teams/${team}/machines`);
   const visibility = useVisibility();
   const pins = usePins();
+  const director = useDirector();
 
   const usableMachines = useMemo<Loadable<ModelMachine[]>>(() => {
     if (machines.status !== "ready") return machines;
@@ -491,12 +550,14 @@ export function ShellProvider({ user, children }: { user: User; children: ReactN
 
   // Refetched when the chat changes, when an entry arrives, when a turn starts or ends, when its
   // settings change (a change moves `updated_at`; the model, the reply limit and the tools offered
-  // all count), and when the Config tab, which shows it, is opened.
+  // all count), when the toolsets the Director hides change, and when the Config tab, which shows
+  // it, is opened.
   const sessionId = view?.session?.id ?? null;
   const watching = prefs.rightOpen && prefs.rightTab === "config";
+  const directorHides = director.settings.status === "ready" ? director.settings.data.hidden_toolsets.join() : "";
   const [context] = useLoad<SessionContext>(
     sessionId === null ? null : `/sessions/${sessionId}/context`,
-    `${view?.running ?? false}:${view?.lastEntryId ?? 0}:${view?.session?.updated_at ?? ""}:${watching}`,
+    `${view?.running ?? false}:${view?.lastEntryId ?? 0}:${view?.session?.updated_at ?? ""}:${directorHides}:${watching}`,
   );
 
   const value = useMemo<ShellState>(
@@ -522,6 +583,7 @@ export function ShellProvider({ user, children }: { user: User; children: ReactN
       reloadOrgs,
       teams,
       visibility,
+      director,
       context,
       settings,
       setSettings,
@@ -551,6 +613,7 @@ export function ShellProvider({ user, children }: { user: User; children: ReactN
       reloadOrgs,
       teams,
       visibility,
+      director,
       context,
       settings,
       bottomSlot,

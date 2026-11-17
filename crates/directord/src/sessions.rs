@@ -160,10 +160,15 @@ pub struct Session {
     /// the session's next model call.
     pub model: String,
     /// Ids of the toolsets the model isn't offered in this session. Known toolsets only, sorted,
-    /// unique.
+    /// unique. A chat with the Director has only its own here: `history` and `wiki` when it has
+    /// no `memory`; the Director's (`GET /api/director`) hide more in every chat.
     pub hidden_toolsets: Vec<String>,
-    /// What each tool does when the model calls it: every known tool, unset ones as allow.
+    /// What each tool does when the model calls it: every known tool, unset ones as allow. Empty
+    /// for a chat with the Director, which has the Director's (`GET /api/director`).
     pub tool_policies: BTreeMap<String, Policy>,
+    /// False for a No memory chat, which never sees other chats or the team wiki (`history` and
+    /// `wiki`), whatever the Director's settings say. Chosen when it starts (`NewSession`).
+    pub memory: bool,
     /// The id of the tool call a stopped turn waits on for the user's allow or deny. While it is
     /// set, send `POST /api/sessions/:id/decision`. It is set when the turn ends, so a client
     /// that sees `running: false` also sees it.
@@ -237,10 +242,11 @@ pub struct NewSession {
     pub text: String,
     /// Defaults to the daemon's `DIRECTOR_MODEL` on OpenRouter; required on any other provider.
     pub model: Option<String>,
-    /// Toolsets to hide from the model; known ids only.
-    pub hidden_toolsets: Vec<String>,
-    /// The policies to set; tools left out are allowed. Known tools only.
-    pub tool_policies: BTreeMap<String, Policy>,
+    /// False: a No memory chat (`Session::memory`). Left out: true. Its tools are otherwise the
+    /// Director's (`GET /api/director`).
+    #[serde(default = "with_memory")]
+    #[ts(optional, as = "Option<bool>")]
+    pub memory: bool,
     /// Defaults to `providers::DEFAULT_PROVIDER`.
     pub provider: Option<String>,
     /// Required with provider `machine`, and only then: one of the caller's machines, whose model
@@ -262,6 +268,11 @@ pub struct NewSession {
     /// The team whose keys pay, one the caller may use; `null` or left out: their personal team.
     #[ts(optional = nullable)]
     pub team_id: Option<i64>,
+}
+
+/// `NewSession::memory` left out.
+fn with_memory() -> bool {
+    true
 }
 
 /// What a new session starts with when `NewSession` leaves a field out.
@@ -288,9 +299,11 @@ pub struct NewSessionReply {
 #[serde(deny_unknown_fields)]
 pub struct SessionUpdate {
     pub model: Option<String>,
-    /// Replaces the list of hidden toolsets.
+    /// Replaces the list of hidden toolsets. A hire's only: 400 for a chat with the Director,
+    /// whose are the Director's (`PATCH /api/director`).
     pub hidden_toolsets: Option<Vec<String>>,
-    /// Merged into the session's policies: tools left out keep theirs.
+    /// Merged into the session's policies: tools left out keep theirs. A hire's only, as
+    /// `hidden_toolsets`.
     pub tool_policies: Option<BTreeMap<String, Policy>>,
     pub provider: Option<String>,
     /// Left out: unchanged, and cleared when `provider` moves the session off `machine`. Moving
@@ -433,6 +446,8 @@ pub struct SessionSpend {
 /// What a turn needs to know about its session before each model call.
 pub struct Settings {
     pub model: String,
+    /// The tools its calls are offered and their policies: for a chat with the Director, the
+    /// Director's (`director::tools`) with its own hidden toolsets added.
     pub tools: ToolSettings,
     pub provider: String,
     pub options: CallOptions,
@@ -472,19 +487,28 @@ const COLUMNS: &str = "id, title, role, budget_nanos, parent_id, paused, model, 
 
 fn session_from_row(row: &rusqlite::Row) -> rusqlite::Result<Session> {
     let tools = tool_settings_from_row(row)?;
+    let role = role_from_row(row)?;
+    let parent_id: Option<i64> = row.get("parent_id")?;
+    let directors = role.is_some() && parent_id.is_none();
     Ok(Session {
         id: row.get("id")?,
         title: row.get("title")?,
-        role: role_from_row(row)?,
+        role,
         budget: money_from_row(row, "budget_nanos")?,
-        parent_id: row.get("parent_id")?,
+        parent_id,
         agent_type: row
             .get::<_, Option<String>>("agent_type")?
             .map(|json| parse_json::<HiredAs>("agent_type", &json).map(|hired| hired.name))
             .transpose()?,
         paused: paused_from_row(row)?,
         model: row.get("model")?,
-        tool_policies: tools.all_policies(),
+        tool_policies: match directors {
+            true => BTreeMap::new(),
+            false => tools.all_policies(),
+        },
+        memory: !tools::MEMORY_TOOLSETS
+            .iter()
+            .all(|toolset| tools.is_hidden(toolset)),
         hidden_toolsets: tools.hidden_toolsets,
         awaiting_approval: row.get("awaiting_call_id")?,
         provider: row.get("provider")?,
@@ -584,7 +608,7 @@ fn parse_json<T: DeserializeOwned>(column: &str, json: &str) -> rusqlite::Result
 }
 
 /// A list column's value: the hidden toolsets, or the folders.
-fn list_json(items: &[String]) -> String {
+pub fn list_json(items: &[String]) -> String {
     serde_json::to_string(items).expect("strings always serialize")
 }
 
@@ -601,7 +625,7 @@ fn policies_json(policies: &BTreeMap<String, Policy>) -> String {
 
 /// `policies` as a JSON merge patch (RFC 7396) for the stored object: a tool's default
 /// (`tools::default_policy`) removes its entry.
-fn policies_patch(policies: &BTreeMap<String, Policy>) -> String {
+pub fn policies_patch(policies: &BTreeMap<String, Policy>) -> String {
     let patch: BTreeMap<&String, Option<Policy>> = policies
         .iter()
         .map(|(name, policy)| {
@@ -1037,7 +1061,16 @@ pub fn settings(conn: &Connection, id: i64) -> rusqlite::Result<Settings> {
         Some(machine) => machines::mcp_servers(conn, machine.id)?,
         None => Vec::new(),
     };
+    // A chat with the Director has the Director's tool settings, and hides its own on top: the
+    // memory toolsets of a No memory chat. A hire has its own copy.
+    let tools = match (settings.role, settings.parent, user) {
+        (Some(_), None, Some(user)) => {
+            director::tools(conn, UserId(user))?.hiding(&settings.tools.hidden_toolsets)
+        }
+        _ => settings.tools.clone(),
+    };
     Ok(Settings {
+        tools,
         mcp,
         model_machine,
         team: team(conn, id)?,

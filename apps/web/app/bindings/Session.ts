@@ -41,13 +41,20 @@ paused: Paused | null,
 model: string, 
 /**
  * Ids of the toolsets the model isn't offered in this session. Known toolsets only, sorted,
- * unique.
+ * unique. A chat with the Director has only its own here: `history` and `wiki` when it has
+ * no `memory`; the Director's (`GET /api/director`) hide more in every chat.
  */
 hidden_toolsets: Array<string>, 
 /**
- * What each tool does when the model calls it: every known tool, unset ones as allow.
+ * What each tool does when the model calls it: every known tool, unset ones as allow. Empty
+ * for a chat with the Director, which has the Director's (`GET /api/director`).
  */
 tool_policies: { [key in string]: Policy }, 
+/**
+ * False for a No memory chat, which never sees other chats or the team wiki (`history` and
+ * `wiki`), whatever the Director's settings say. Chosen when it starts (`NewSession`).
+ */
+memory: boolean, 
 /**
  * The id of the tool call a stopped turn waits on for the user's allow or deny. While it is
  * set, send `POST /api/sessions/:id/decision`. It is set when the turn ends, so a client

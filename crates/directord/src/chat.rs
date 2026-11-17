@@ -25,7 +25,7 @@
 //! every slot, and agents can't take the user's last. Ownership is checked here, once per
 //! request: a session that is someone else's is `NotFound`, the same as a missing one.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -61,6 +61,7 @@ use crate::chat_store::{self, ChatEntry, NewCompaction, TurnKind};
 use crate::compaction;
 use crate::context::{self, ChatContext, ContextSnapshot};
 use crate::db::Db;
+use crate::director;
 use crate::http::{ApiError, ApiErrorBody};
 use crate::inference::{Ended, Inference, Route};
 use crate::machines::{self, Machines, ModelAccess, OnMachine};
@@ -1262,12 +1263,15 @@ impl Chat {
                 )));
             }
         };
+        // Its own tool settings are only its No memory choice; the Director's apply on top
+        // (`sessions::settings`).
         let tools = ToolSettings {
-            hidden_toolsets: tools::parse_hidden(&input.hidden_toolsets)
-                .map_err(SessionError::Invalid)?,
-            tool_policies: input.tool_policies,
+            hidden_toolsets: match input.memory {
+                true => Vec::new(),
+                false => tools::MEMORY_TOOLSETS.map(str::to_owned).to_vec(),
+            },
+            tool_policies: BTreeMap::new(),
         };
-        tools::check_policies(&tools.tool_policies).map_err(SessionError::Invalid)?;
         if let Some(tokens) = input.max_output_tokens {
             sessions::check_max_output_tokens(tokens).map_err(SessionError::Invalid)?;
         }
@@ -1292,17 +1296,20 @@ impl Chat {
             Some(raw) => self.check_folders(user, machine.as_ref(), raw).await?,
             None => Vec::new(),
         };
-        let mcp = match &machine {
-            Some(on) => {
-                let id = on.id;
-                self.db
-                    .call(move |conn| machines::mcp_servers(conn, id))
-                    .await?
-            }
-            None => Vec::new(),
-        };
+        let machine_id = machine.as_ref().map(|machine| machine.id);
+        let hidden = tools.hidden_toolsets.clone();
+        let (mcp, shown) = self
+            .db
+            .call(move |conn| {
+                let mcp = match machine_id {
+                    Some(id) => machines::mcp_servers(conn, id)?,
+                    None => Vec::new(),
+                };
+                Ok((mcp, director::tools(conn, user)?.hiding(&hidden)))
+            })
+            .await?;
         let offered = offered(
-            &tools.hidden_toolsets,
+            &shown.hidden_toolsets,
             (!folders.is_empty(), agents::hires(role)),
             machine.as_ref(),
             &mcp,
@@ -1317,7 +1324,6 @@ impl Chat {
                 true,
             )
             .await?;
-        let machine_id = machine.map(|machine| machine.id);
 
         let title = sessions::title_from(&input.text);
         let text = input.text;
@@ -1388,7 +1394,8 @@ impl Chat {
     }
 
     /// Changes the session's provider, model, thinking level, reply limit, folders, team, tool
-    /// settings and/or an agent's budget; applies from its next model call. A new provider or
+    /// settings (a hire's: a chat with the Director has the Director's) and/or an agent's budget;
+    /// applies from its next model call. A new provider or
     /// model is checked against the other as they will be after the change: an OpenRouter session
     /// can't take `claude-haiku-5-5`, nor move to OpenRouter while it keeps that model. A new
     /// provider must be one the session's team may use (`Inference::base_for`).
@@ -1477,6 +1484,15 @@ impl Chat {
                     return Ok(Err(
                         "only an agent has a budget, and this is a plain chat".into()
                     ));
+                }
+                // A chat with the Director has the Director's tool settings (`director`).
+                if (hidden_toolsets.is_some() || tool_policies.is_some())
+                    && current.role.is_some()
+                    && current.parent_id.is_none()
+                {
+                    return Ok(Err("these tool settings are the Director's: change them \
+                                   in its settings"
+                        .into()));
                 }
                 if team_id.is_some() && current.parent_id.is_some() {
                     return Ok(Err("a hired agent runs in its Director's team: move the \
@@ -5954,9 +5970,7 @@ mod tests {
             &app,
             Method::POST,
             "/sessions",
-            Some(
-                json!({ "text": "hi", "model": null, "hidden_toolsets": [], "tool_policies": {} }),
-            ),
+            Some(json!({ "text": "hi", "model": null })),
         )
         .await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
@@ -6701,8 +6715,7 @@ mod tests {
             }
         };
 
-        let body =
-            json!({ "text": "hello", "model": null, "hidden_toolsets": [], "tool_policies": {} });
+        let body = json!({ "text": "hello", "model": null });
         let (status, reply) = call(&app(&h), Method::POST, "/sessions", Some(body)).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
         let new = reply["session"]["id"].as_i64().unwrap();
@@ -6998,17 +7011,14 @@ mod tests {
         let prices = prices_of(&["vendor/model", "other/model"]);
         let h = priced_harness(prices, vec![text_reply("Hello!")]).await;
         let app = app(&h);
+        // The Director hides usage: so does every chat with it.
+        set_director_tools(&h, r#"["usage"]"#, r#"{"files_write":"ask"}"#).await;
         let long = format!("  {}\nsecond line", "é".repeat(100));
         let (status, reply) = call(
             &app,
             Method::POST,
             "/sessions",
-            Some(json!({
-                "text": long,
-                "model": "other/model",
-                "hidden_toolsets": ["usage", "usage"],
-                "tool_policies": { "files_write": "ask", "history_read": "allow" },
-            })),
+            Some(json!({ "text": long, "model": "other/model" })),
         )
         .await;
 
@@ -7017,10 +7027,14 @@ mod tests {
         assert_eq!(session["id"], 2);
         assert_eq!(session["title"], format!("{}…", "é".repeat(80)));
         assert_eq!(session["model"], "other/model");
-        assert_eq!(session["hidden_toolsets"], json!(["usage"]));
+        // Its own: none; the Director's are its.
         assert_eq!(
-            session["tool_policies"],
-            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "agents_delegate": "allow", "agents_overview": "allow" })
+            (
+                &session["hidden_toolsets"],
+                &session["tool_policies"],
+                &session["memory"]
+            ),
+            (&json!([]), &json!({}), &json!(true))
         );
         assert_eq!(session["awaiting_approval"], Value::Null);
         assert_eq!(session["running"], true);
@@ -7053,7 +7067,7 @@ mod tests {
             &app,
             Method::POST,
             "/sessions",
-            Some(json!({ "text": "short", "model": null, "hidden_toolsets": [], "tool_policies": {} })),
+            Some(json!({ "text": "short", "model": null })),
         )
         .await;
         assert_eq!(reply["session"]["model"], "vendor/model");
@@ -7066,32 +7080,22 @@ mod tests {
         let h = harness(vec![]).await;
         let app = app(&h);
         let bad = [
-            json!({ "text": "  ", "model": null, "hidden_toolsets": [], "tool_policies": {} }),
-            json!({ "text": "x".repeat(MAX_USER_CHARS + 1), "model": null, "hidden_toolsets": [], "tool_policies": {} }),
-            json!({ "text": "hi", "model": "not a model", "hidden_toolsets": [], "tool_policies": {} }),
-            json!({ "text": "hi", "model": null, "hidden_toolsets": ["frobnicate"], "tool_policies": {} }),
-            // A tool's name is not a toolset's, and a toolset's is not a tool's.
-            json!({ "text": "hi", "model": null, "hidden_toolsets": ["usage_openrouter_credits"], "tool_policies": {} }),
-            json!({ "text": "hi", "model": null, "hidden_toolsets": [], "tool_policies": { "usage": "deny" } }),
+            json!({ "text": "  ", "model": null }),
+            json!({ "text": "x".repeat(MAX_USER_CHARS + 1), "model": null }),
+            json!({ "text": "hi", "model": "not a model" }),
         ];
         for body in bad {
             let (status, reply) = call(&app, Method::POST, "/sessions", Some(body.clone())).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
             assert!(reply["error"].is_string());
         }
-        let (_, reply) = call(
-            &app,
-            Method::POST,
-            "/sessions",
-            Some(json!({ "text": "hi", "model": null, "hidden_toolsets": [], "tool_policies": { "frobnicate": "deny" } })),
-        )
-        .await;
-        assert!(reply["error"].as_str().unwrap().contains("frobnicate"));
-        // A misspelled field, or a policy that isn't allow, ask or deny, is refused, not
-        // ignored (a typo would leave a tool on).
+        // A misspelled field is refused, not ignored (a typo would leave memory on), as are the
+        // tool settings, which are the Director's now.
         for body in [
-            json!({ "text": "hi", "model": null, "hidden_toolsets": [], "tool_policies": {}, "hiddenToolsets": [] }),
-            json!({ "text": "hi", "model": null, "hidden_toolsets": [], "tool_policies": { "usage_openrouter_credits": "never" } }),
+            json!({ "text": "hi", "model": null, "mem": false }),
+            json!({ "text": "hi", "model": null, "memory": "no" }),
+            json!({ "text": "hi", "model": null, "hidden_toolsets": [] }),
+            json!({ "text": "hi", "model": null, "tool_policies": {} }),
         ] {
             let (status, _) = call(&app, Method::POST, "/sessions", Some(body.clone())).await;
             assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
@@ -7217,7 +7221,7 @@ mod tests {
             assert_eq!(status, StatusCode::BAD_REQUEST, "{folders}");
             let error = reply["error"].as_str().unwrap();
             assert!(error.contains(says), "{folders}: {error}");
-            let body = json!({ "text": "hi", "model": null, "hidden_toolsets": [], "tool_policies": {}, "folders": folders });
+            let body = json!({ "text": "hi", "model": null, "folders": folders });
             let (status, _) = call(&app, Method::POST, "/sessions", Some(body)).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{folders}");
         }
@@ -7234,7 +7238,7 @@ mod tests {
         assert_eq!(body["folders"], json!([]));
 
         // A new session can start with folders.
-        let body = json!({ "text": "hi", "model": null, "hidden_toolsets": [], "tool_policies": {}, "folders": [given("a")] });
+        let body = json!({ "text": "hi", "model": null, "folders": [given("a")] });
         let (status, reply) = call(&app, Method::POST, "/sessions", Some(body)).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
         assert_eq!(reply["session"]["folders"], json!([stored("a")]));
@@ -7436,7 +7440,6 @@ mod tests {
         let new = |max_output_tokens: u32| {
             json!({
                 "text": "hi", "model": null, "max_output_tokens": max_output_tokens,
-                "hidden_toolsets": [], "tool_policies": {},
             })
         };
         let (status, body) = call(&app, Method::POST, "/sessions", Some(new(0))).await;
@@ -7459,7 +7462,6 @@ mod tests {
             "/sessions",
             Some(json!({
                 "text": "hi", "model": null, "effort": "low",
-                "hidden_toolsets": [], "tool_policies": {},
             })),
         )
         .await;
@@ -7487,7 +7489,6 @@ mod tests {
             Some(json!({
                 "text": "hi",
                 "provider": "openrouter",
-                "hidden_toolsets": [], "tool_policies": {},
             })),
         )
         .await;
@@ -7511,7 +7512,7 @@ mod tests {
                 StatusCode::UNPROCESSABLE_ENTITY,
             ),
         ] {
-            let mut body = json!({ "text": "hi", "hidden_toolsets": [], "tool_policies": {} });
+            let mut body = json!({ "text": "hi" });
             body.as_object_mut()
                 .unwrap()
                 .extend(fields.as_object().unwrap().clone());
@@ -7551,7 +7552,7 @@ mod tests {
         let h = harness(vec![]).await;
         let app = app(&h);
         let create = |fields: Value| {
-            let mut body = json!({ "text": "hi", "hidden_toolsets": [], "tool_policies": {} });
+            let mut body = json!({ "text": "hi" });
             body.as_object_mut()
                 .unwrap()
                 .extend(fields.as_object().unwrap().clone());
@@ -7627,10 +7628,7 @@ mod tests {
             &app,
             Method::POST,
             "/sessions",
-            Some(
-                json!({ "text": "hi", "provider": "openai", "model": "gpt-x",
-                         "hidden_toolsets": [], "tool_policies": {} }),
-            ),
+            Some(json!({ "text": "hi", "provider": "openai", "model": "gpt-x" })),
         )
         .await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
@@ -10327,7 +10325,7 @@ mod tests {
             Ok(Answer::Lock(director_machine::lock::LockState::Locked))
         ));
         let new_chat = json!({
-            "text": "hi", "model": null, "hidden_toolsets": [], "tool_policies": {},
+            "text": "hi", "model": null,
             "provider": null, "machine_id": laptop,
         });
         let (status, body) = call(&app(&h), Method::POST, "/sessions", Some(new_chat)).await;
@@ -10576,8 +10574,7 @@ mod tests {
             assert_eq!(status, StatusCode::BAD_REQUEST, "{fields}: {body}");
         }
         let theirs_new = json!({ "text": "hi", "provider": "machine", "model": "qwen3:8b",
-                                 "model_machine_id": theirs, "hidden_toolsets": [],
-                                 "tool_policies": {} });
+                                 "model_machine_id": theirs });
         let (status, body) = call(&app(&h), Method::POST, "/sessions", Some(theirs_new)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         let (status, body) =
@@ -10823,8 +10820,7 @@ mod tests {
             _ => panic!("{:?}", kinds(entries)),
         };
         let new_chat = json!({ "text": "hi", "provider": "machine", "model": "qwen3:8b",
-                               "model_machine_id": gufo, "team_id": engineering,
-                               "hidden_toolsets": [], "tool_policies": {} });
+                               "model_machine_id": gufo, "team_id": engineering });
 
         // Not shared yet: Bob's chat can't name it.
         let (status, body) = call(
@@ -12231,6 +12227,24 @@ mod tests {
         .unwrap();
     }
 
+    /// Sets the tool settings of `h.user`'s Director (`director`), as stored: `hidden` and
+    /// `policies` are JSON.
+    async fn set_director_tools(h: &Harness, hidden: &'static str, policies: &'static str) {
+        let user = h.user;
+        h.db.call(move |conn| {
+            conn.execute(
+                "INSERT INTO director_settings (user_id, hidden_toolsets, tool_policies)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT (user_id) DO UPDATE
+                 SET hidden_toolsets = excluded.hidden_toolsets,
+                     tool_policies = excluded.tool_policies",
+                rusqlite::params![user.0, hidden, policies],
+            )
+        })
+        .await
+        .unwrap();
+    }
+
     /// A reply that calls `history_search` once and reports costing `cost` dollars.
     fn search_costing(cost: f64) -> Reply {
         Reply::json(
@@ -13397,13 +13411,8 @@ mod tests {
         git(&["config", "user.name", "Test"]);
         git(&["config", "user.email", "test@example.test"]);
         std::fs::write(ws.join("notes.md"), "notes\n").unwrap();
-        // The committer gets the foreman's policies: its commit waits for the user.
-        patch_tools(
-            &h,
-            SESSION,
-            json!({ "tool_policies": { "shell_run": "ask" } }),
-        )
-        .await;
+        // The committer gets the Director's policies: its commit waits for the user.
+        set_director_tools(&h, "[]", r#"{"shell_run":"ask"}"#).await;
         h.say("Commit the notes.").await;
         let [committer] = hired_by(&h, SESSION).await[..] else {
             panic!("one agent hired")
@@ -14042,7 +14051,7 @@ mod tests {
         let h = harness(vec![]).await;
         let app = app(&h);
         let new = |fields: Value| {
-            let mut body = json!({ "text": "hi", "hidden_toolsets": [], "tool_policies": {} });
+            let mut body = json!({ "text": "hi" });
             body.as_object_mut()
                 .unwrap()
                 .extend(fields.as_object().unwrap().clone());
@@ -14130,6 +14139,100 @@ mod tests {
         );
     }
 
+    /// The Director's tool settings are every chat's with it, set through `/api/director`: a No
+    /// memory chat hides its memory on top, a hire keeps its own copy, and a chat's own are
+    /// refused.
+    #[tokio::test]
+    async fn the_directors_tool_settings_are_every_chats_and_a_hire_keeps_its_own() {
+        let h = priced_harness(
+            vendor_model_prices(),
+            vec![text_reply("With memory."), text_reply("Without.")],
+        )
+        .await;
+        let app = app(&h);
+        let director = crate::director::routes()
+            .layer(Extension(h.user))
+            .with_state(h.db.clone());
+        let mut chats = Vec::new();
+        for memory in [true, false] {
+            let body = json!({ "text": "hi", "memory": memory });
+            let (status, reply) = call(&app, Method::POST, "/sessions", Some(body)).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+            assert_eq!(reply["session"]["memory"], memory);
+            let id = reply["session"]["id"].as_i64().unwrap();
+            h.chat.wait_for_turn(id).await;
+            chats.push(id);
+        }
+        let [with, without] = chats[..] else {
+            unreachable!()
+        };
+        // The No memory chat's first call was offered neither past chats nor the wiki.
+        assert_eq!(
+            h.request_tools(2).unwrap(),
+            [
+                "usage_openrouter_credits",
+                "agents_delegate",
+                "agents_overview"
+            ]
+        );
+
+        let change =
+            json!({ "hidden_toolsets": ["usage"], "tool_policies": { "shell_run": "ask" } });
+        let (status, _) = call(&director, Method::PATCH, "/director", Some(change)).await;
+        assert_eq!(status, StatusCode::OK);
+        let hired = hire(&h, with, "worker", 1_000_000).await;
+        h.db.call(move |conn| {
+            conn.execute(
+                r#"UPDATE chat_sessions SET hidden_toolsets = '["files"]' WHERE id = ?1"#,
+                [hired],
+            )
+        })
+        .await
+        .unwrap();
+        let tools_of = |session: i64| {
+            h.db.call(move |conn| sessions::settings(conn, session).map(|s| s.tools))
+        };
+        let (with, without, worker) = (
+            tools_of(with).await.unwrap(),
+            tools_of(without).await.unwrap(),
+            tools_of(hired).await.unwrap(),
+        );
+        assert_eq!(with.hidden_toolsets, ["usage"]);
+        assert_eq!(without.hidden_toolsets, ["history", "usage", "wiki"]);
+        assert_eq!(
+            [with.policy("shell_run"), without.policy("shell_run")],
+            [Policy::Ask, Policy::Ask]
+        );
+        assert_eq!(
+            (worker.policy("shell_run"), worker.hidden_toolsets),
+            (Policy::Allow, vec!["files".to_owned()])
+        );
+
+        let patch = |session: i64, fields: Value| {
+            let app = app.clone();
+            async move {
+                let uri = format!("/sessions/{session}");
+                call(&app, Method::PATCH, &uri, Some(fields)).await
+            }
+        };
+        for fields in [
+            json!({ "tool_policies": { "shell_run": "deny" } }),
+            json!({ "hidden_toolsets": [] }),
+        ] {
+            let (status, body) = patch(chats[0], fields.clone()).await;
+            assert_eq!(
+                (status, body["error"].as_str()),
+                (
+                    StatusCode::BAD_REQUEST,
+                    Some("these tool settings are the Director's: change them in its settings")
+                ),
+                "{fields}"
+            );
+        }
+        let (status, _) = patch(hired, json!({ "hidden_toolsets": [] })).await;
+        assert_eq!(status, StatusCode::OK, "a hire's own");
+    }
+
     /// A chat from before every chat was the Director's: its next message writes it a fresh
     /// system prompt that says so, even when no new tool would.
     #[tokio::test]
@@ -14142,9 +14245,9 @@ mod tests {
         .await;
         read_prices_from_the_fake(&mut h);
         h.say("first").await;
-        // What migration 41 does to it; its agents hidden, so no tool is new.
+        // What migration 41 does to it; the Director's agents hidden, so no tool is new.
         make_foreman(&h, SESSION, 100_000_000).await;
-        patch_tools(&h, SESSION, json!({ "hidden_toolsets": ["agents"] })).await;
+        set_director_tools(&h, r#"["agents"]"#, "{}").await;
         h.say("second").await;
 
         let systems: Vec<String> = h

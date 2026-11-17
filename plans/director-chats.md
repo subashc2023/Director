@@ -367,6 +367,16 @@ docs.
     priced one. Prices are kept from the last good read of OpenRouter's catalog, so this happens
     only for a model the catalog lacks, or before its first read works.
   - A request that still sends `role` or `budget` gets 422 (unknown field), not 400.
+- **Step 2** built. Decisions made while building:
+  - A chat's `Session.hidden_toolsets` holds only its own (its No memory choice), and
+    `tool_policies` is empty for a chat with the Director; `memory` says which kind it is. A
+    `RETURNING` can't join the Director's settings, so the web reads them from `/api/director`.
+  - Config → Tools in a chat with the Director (or a draft) edits the Director's settings and says
+    "For every chat with the Director." A No memory chat shows its memory toolsets off and fixed.
+  - Settings → Director doesn't repeat the tools panel: it says they're set in any chat's Config →
+    Tools, which edits the same settings from any chat or a new one. (You asked earlier for no
+    duplicate controls; say if you want the panel there too.)
+  - A request that still sends `hidden_toolsets` or `tool_policies` to start a chat gets 422.
 
 ## Risks, rollback, what you'll see
 

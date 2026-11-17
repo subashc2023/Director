@@ -816,6 +816,18 @@ const MIGRATIONS: &[&str] = &[
         SELECT user_id, hidden_toolsets, tool_policies FROM chat_sessions
         WHERE role = 'foreman' AND user_id IS NOT NULL;
     UPDATE chat_sessions SET role = 'foreman', budget_nanos = 5000000000 WHERE parent_id IS NULL;",
+    // 42: the Director's tools (`plans/director-chats.md`). A chat with the Director uses the
+    // Director's tool settings (migration 41), so it keeps only its own No memory choice: `history`
+    // and `wiki` hidden when it hid both, else nothing; its policies go. A hire keeps its copy.
+    "UPDATE chat_sessions
+        SET hidden_toolsets = CASE
+                WHEN EXISTS (SELECT 1 FROM json_each(hidden_toolsets) WHERE value = 'history')
+                 AND EXISTS (SELECT 1 FROM json_each(hidden_toolsets) WHERE value = 'wiki')
+                THEN '[\"history\",\"wiki\"]'
+                ELSE '[]'
+            END,
+            tool_policies = '{}'
+        WHERE parent_id IS NULL;",
 ];
 
 /// The schema version this build writes: the number of migrations.
@@ -1054,7 +1066,12 @@ mod tests {
     }
 
     fn query<T: rusqlite::types::FromSql>(db: &Db, sql: &str) -> Vec<T> {
-        let conn = db.conn.lock().unwrap();
+        rows(&db.conn.lock().unwrap(), sql)
+    }
+
+    /// `query` on a connection whose migrations a test runs by hand: one whose effect a later
+    /// migration changes is checked as it left things.
+    fn rows<T: rusqlite::types::FromSql>(conn: &Connection, sql: &str) -> Vec<T> {
         conn.prepare(sql)
             .unwrap()
             .query_map([], |row| row.get(0))
@@ -1829,7 +1846,7 @@ mod tests {
             ("none", "[]", "{}"),
             ("projects alone", r#"["projects"]"#, "{}"),
             ("projects and more", r#"["files","projects","usage"]"#, "{}"),
-            // Other tools as later migrations leave them, since opening runs those too.
+            // Other tools, under names no later migration changes.
             ("others only", r#"["usage"]"#, r#"{"history_read":"deny"}"#),
             (
                 "policies",
@@ -1849,13 +1866,12 @@ mod tests {
             )
             .unwrap();
         }
-        drop(conn);
-
-        let db = Db::open(&path).unwrap();
+        // Migration 28 alone: migration 42 clears the tool settings of a chat nobody hired.
+        conn.execute_batch(MIGRATIONS[27]).unwrap();
 
         assert_eq!(
-            query::<String>(
-                &db,
+            rows::<String>(
+                &conn,
                 "SELECT title || '|' || hidden_toolsets || '|' || tool_policies
                  FROM chat_sessions ORDER BY id"
             ),
@@ -1868,7 +1884,7 @@ mod tests {
                 "projects policies alone|[]|{}",
             ]
         );
-        assert_eq!(query::<String>(&db, "SELECT name FROM projects"), ["Kept"]);
+        assert_eq!(rows::<String>(&conn, "SELECT name FROM projects"), ["Kept"]);
     }
 
     #[test]
@@ -1905,13 +1921,12 @@ mod tests {
             )
             .unwrap();
         }
-        drop(conn);
-
-        let db = Db::open(&path).unwrap();
+        // Migration 35 alone: migration 42 clears the tool settings of a chat nobody hired.
+        conn.execute_batch(MIGRATIONS[34]).unwrap();
 
         assert_eq!(
-            query::<String>(
-                &db,
+            rows::<String>(
+                &conn,
                 "SELECT title || '|' || hidden_toolsets || '|' || tool_policies
                  FROM chat_sessions ORDER BY id"
             ),
@@ -1958,13 +1973,12 @@ mod tests {
             )
             .unwrap();
         }
-        drop(conn);
-
-        let db = Db::open(&path).unwrap();
+        // Migration 36 alone: migration 42 clears the tool settings of a chat nobody hired.
+        conn.execute_batch(MIGRATIONS[35]).unwrap();
 
         assert_eq!(
-            query::<String>(
-                &db,
+            rows::<String>(
+                &conn,
                 "SELECT title || '|' || hidden_toolsets || '|' || tool_policies
                  FROM chat_sessions ORDER BY id"
             ),
@@ -2695,6 +2709,45 @@ mod tests {
             )
             .unwrap(),
             "1"
+        );
+    }
+
+    #[test]
+    fn migration_42_leaves_a_directors_chat_only_its_no_memory_choice_and_a_hire_its_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("director.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        for sql in &MIGRATIONS[..41] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 41).unwrap();
+        conn.execute_batch(
+            r#"INSERT INTO chat_sessions (id, title, model, role, budget_nanos, hidden_toolsets,
+                                         tool_policies)
+                 VALUES (1, 'No memory', 'a/b', 'foreman', 1, '["history","usage","wiki"]',
+                         '{"shell_run":"ask"}'),
+                        (2, 'Only history', 'a/b', 'foreman', 1, '["history"]', '{}');
+             INSERT INTO chat_sessions (id, title, model, role, budget_nanos, parent_id,
+                                        hidden_toolsets, tool_policies)
+                 VALUES (3, 'Hire', 'a/b', 'worker', 1, 1, '["usage"]',
+                         '{"files_write":"deny"}');"#,
+        )
+        .unwrap();
+        drop(conn);
+
+        let db = Db::open(&path).unwrap();
+
+        assert_eq!(
+            query::<String>(
+                &db,
+                "SELECT hidden_toolsets || '|' || tool_policies FROM chat_sessions ORDER BY id"
+            ),
+            [
+                r#"["history","wiki"]|{}"#,
+                "[]|{}",
+                r#"["usage"]|{"files_write":"deny"}"#,
+            ]
         );
     }
 
