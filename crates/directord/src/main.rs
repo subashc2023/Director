@@ -12,6 +12,7 @@ mod chat_store;
 mod compaction;
 mod context;
 mod db;
+mod director;
 mod families;
 mod http;
 mod inference;
@@ -516,10 +517,20 @@ mod tests {
         use serde_json::{Value, json};
         use tokio::sync::Notify;
 
-        // A model call that arrives and is never answered.
+        // The price list, which a chat's allowance needs before its first call, then a model call
+        // that arrives and is never answered.
         let arrived = Arc::new(Notify::new());
         let arriving = Arc::clone(&arrived);
+        let prices = json!({ "data": [{
+            "id": "vendor/model",
+            "name": "Vendor Model",
+            "context_length": 200000,
+            "architecture": { "input_modalities": ["text"], "output_modalities": ["text"] },
+            "pricing": { "prompt": "0.000001", "completion": "0.000005" },
+            "supported_parameters": ["tools"],
+        }] });
         let fake = FakeEndpoint::start(vec![
+            Reply::json(200, prices),
             Reply::json(200, json!({}))
                 .on_request(move || arriving.notify_one())
                 .wait_for(Arc::new(Notify::new())),
@@ -530,7 +541,7 @@ mod tests {
             db.clone(),
             &[(openrouter::INFERENCE_KEY_VAR, "sk-test")],
         ));
-        // Prices can't be read: OpenRouter is at an address nothing listens on.
+        // OpenRouter's account calls go to an address nothing listens on; its prices, to the fake.
         let openrouter = Arc::new(
             openrouter::OpenRouter::new(
                 "http://127.0.0.1:9/api/v1".parse().unwrap(),
@@ -538,10 +549,11 @@ mod tests {
             )
             .unwrap(),
         );
+        let price_list = openrouter::OpenRouter::new(fake.base.clone(), Arc::clone(&keys)).unwrap();
         let machines = Arc::new(machines::Machines::new(db.clone(), None));
         let inference = Arc::new(inference::Inference::new(
             Arc::clone(&keys),
-            pricing::PriceBook::new(Arc::clone(&openrouter)),
+            pricing::PriceBook::new(Arc::new(price_list)),
             "vendor/model".to_owned(),
             Arc::clone(&machines),
             |_| Some(fake.base.clone()),

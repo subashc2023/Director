@@ -1920,7 +1920,7 @@ tfoot :is(th, td) {
   font-size: 0.85rem;
 }
 
-/* Under a draft's card: the kind of chat it starts, and a foreman's budget beside it. */
+/* Under a draft's card: the No memory switch. */
 .draft-kind {
   display: flex;
   flex-wrap: wrap;
@@ -1928,20 +1928,6 @@ tfoot :is(th, td) {
   gap: 8px 16px;
   width: min(var(--chat-width), 100%);
   margin-top: 12px;
-}
-
-.draft-kind p {
-  margin: 0;
-}
-
-.foreman-budget {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.foreman-budget input {
-  max-width: 7rem;
 }
 
 .paused-note {

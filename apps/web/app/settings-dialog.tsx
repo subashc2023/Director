@@ -1,4 +1,5 @@
 import {
+  Bot,
   Building2,
   ChartColumn,
   KeyRound,
@@ -26,6 +27,7 @@ import type { ProviderInfo } from "./bindings/ProviderInfo";
 import type { RemovePasskey } from "./bindings/RemovePasskey";
 import type { UpdateProfile } from "./bindings/UpdateProfile";
 import type { User } from "./bindings/User";
+import { DirectorSettings } from "./director-settings";
 import { errorText } from "./load";
 import { MachineSettings } from "./machine-settings";
 import { ModelSettings } from "./model-settings";
@@ -39,6 +41,7 @@ import { useLoad, useShell } from "./shell-state";
 
 export type SettingsTab =
   | "account"
+  | "director"
   | "organizations"
   | "providers"
   | "models"
@@ -49,6 +52,7 @@ export type SettingsTab =
 
 const TABS: { id: SettingsTab; label: string; icon: typeof UserRound }[] = [
   { id: "account", label: "Account", icon: UserRound },
+  { id: "director", label: "Director", icon: Bot },
   { id: "organizations", label: "Organizations", icon: Building2 },
   { id: "providers", label: "Providers", icon: KeyRound },
   { id: "models", label: "Models", icon: ListChecks },
@@ -132,6 +136,7 @@ export function SettingsDialog({
           {/* Keyed, so each tab opens scrolled to its top. */}
           <div className="settings-panel" key={tab}>
             {tab === "account" && <AccountSettings user={user} serverOwner={serverOwner} passkeys={passkeys} />}
+            {tab === "director" && <DirectorSettings />}
             {tab === "organizations" && <OrgSettings user={user} />}
             {tab === "providers" && <ProviderSettings />}
             {tab === "models" && <ModelSettings />}

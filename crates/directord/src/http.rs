@@ -22,6 +22,7 @@ use ts_rs::TS;
 use crate::auth::{self, Auth, Caller, UserId};
 use crate::chat::{self, Chat};
 use crate::db::Db;
+use crate::director;
 use crate::inference::Inference;
 use crate::ledger;
 use crate::load::Requests;
@@ -113,6 +114,7 @@ pub fn router(state: AppState, web_dir: Option<&Path>) -> io::Result<Router> {
         .merge(visibility::routes().with_state(state.db.clone()))
         .merge(pins::routes().with_state(state.db.clone()))
         .merge(tiers::routes().with_state(state.db.clone()))
+        .merge(director::routes().with_state(state.db.clone()))
         .merge(wiki::routes().with_state(state.db.clone()))
         .merge(ledger::routes().with_state(state.db))
         .merge(machines::routes().with_state(state.machines))

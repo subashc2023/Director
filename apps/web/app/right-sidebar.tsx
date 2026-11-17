@@ -160,13 +160,16 @@ const ROLE_NAMES: Record<AgentRole, string> = { foreman: "Director", manager: "M
 
 /**
  * An agent's place and money: its role and who hired it, its budget (editable), what it and its
- * agents spent and what's left, and the agents it hired.
+ * agents spent and what's left, and the agents it hired. Every chat nobody hired is a chat with
+ * the Director, whose budget is an allowance per message from you (budget.rs), and which shows
+ * no role: they all have the same one.
  */
 function AgentSection({ view }: { view: ChatView }) {
   const { sessions, context } = useShell();
   const session = view.session;
   const [budget, setBudget] = useState<string | null>(null);
   if (session === null || session.role === null) return null;
+  const director = session.parent_id === null;
   const all = sessions.status === "ready" ? sessions.data : [];
   const hirer = all.find((s) => s.id === session.parent_id);
   const hired = all.filter((s) => s.parent_id === session.id).sort((a, b) => a.id - b.id);
@@ -175,19 +178,21 @@ function AgentSection({ view }: { view: ChatView }) {
   const nanos = typed === null || !Number.isFinite(typed) ? null : Math.round(typed * 1e9);
   return (
     <>
-      <h2>Agent</h2>
+      <h2>{director ? "Director" : "Agent"}</h2>
       <dl className="facts stacked">
-        <div>
-          <dt>Role</dt>
-          <dd>
-            {ROLE_NAMES[session.role]}
-            {hirer !== undefined && (
-              <>
-                , hired by <Link to={`/chat/${hirer.id}`}>{hirer.title}</Link>
-              </>
-            )}
-          </dd>
-        </div>
+        {!director && (
+          <div>
+            <dt>Role</dt>
+            <dd>
+              {ROLE_NAMES[session.role]}
+              {hirer !== undefined && (
+                <>
+                  , hired by <Link to={`/chat/${hirer.id}`}>{hirer.title}</Link>
+                </>
+              )}
+            </dd>
+          </div>
+        )}
         {session.agent_type !== null && (
           <div>
             <dt>Type</dt>
@@ -195,7 +200,7 @@ function AgentSection({ view }: { view: ChatView }) {
           </div>
         )}
         <div>
-          <dt>Budget, for it and its agents</dt>
+          <dt>{director ? "Per message, for it and its agents" : "Budget, for it and its agents"}</dt>
           <dd>
             <form
               className="budget-form"
@@ -211,7 +216,7 @@ function AgentSection({ view }: { view: ChatView }) {
                 min="0.01"
                 step="0.01"
                 inputMode="decimal"
-                aria-label="Budget in dollars"
+                aria-label={director ? "Allowance per message in dollars" : "Budget in dollars"}
                 value={budget ?? (session.budget === null ? "" : String(session.budget / 1e9))}
                 onChange={(event) => setBudget(event.target.value)}
               />
@@ -225,7 +230,7 @@ function AgentSection({ view }: { view: ChatView }) {
         </div>
         {money !== null && (
           <div>
-            <dt>Spent / left</dt>
+            <dt>{director ? "Spent since your message / left" : "Spent / left"}</dt>
             <dd>
               {formatUsd(money.spent)} / {formatUsd(money.left)}
               {money.capped_by !== null && (

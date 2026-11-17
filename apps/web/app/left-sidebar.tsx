@@ -67,8 +67,8 @@ export function LeftSidebar() {
 }
 
 /**
- * The foreman's tree, depth first with each agent's agents in the order hired, then the plain
- * chats, newest first. Each with how deep it is under the foreman.
+ * Your chats with the Director, newest first as the list comes, each followed by its tree: depth
+ * first, with each agent's agents in the order hired. Each with how deep it is under its chat.
  */
 function listed(sessions: Session[]): { session: Session; depth: number }[] {
   const rows: { session: Session; depth: number }[] = [];
@@ -79,8 +79,7 @@ function listed(sessions: Session[]): { session: Session; depth: number }[] {
       .sort((a, b) => a.id - b.id)
       .forEach((child) => add(child, depth + 1));
   };
-  sessions.filter((s) => s.role === "foreman").forEach((foreman) => add(foreman, 0));
-  sessions.filter((s) => s.role === null).forEach((plain) => rows.push({ session: plain, depth: 0 }));
+  sessions.filter((s) => s.parent_id === null).forEach((chat) => add(chat, 0));
   return rows;
 }
 

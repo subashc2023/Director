@@ -357,7 +357,8 @@ fn newest_context(
 /// Records what the model should know of the chat's context `now` (the date is filled in here;
 /// `now.tool_specs` are the tools offered now), right after the transcript's newest entry, the
 /// user message it goes with: a system entry, the whole prompt with the tools frozen, when the
-/// branch has none yet or a tool is offered that its newest one didn't freeze; else what changed
+/// branch has none yet, a tool is offered that its newest one didn't freeze, or the chat's role
+/// isn't the one it was told (a plain chat that became the Director's); else what changed
 /// since the branch's newest system or context entry, if anything the model is told did, frozen
 /// tools turned off included (`ContextSnapshot::tools_off`). Never between a message and its
 /// parent, so a message's versions stay siblings. `unread`: why the folders' instruction files
@@ -382,10 +383,11 @@ pub fn refresh_context(
     };
     let (kind, text) = match (before, frozen) {
         (Some(before), Some(frozen))
-            if now
-                .tool_specs
-                .iter()
-                .all(|tool| frozen.iter().any(|old| old.name == tool.name)) =>
+            if before.snapshot.role == now.snapshot.role
+                && now
+                    .tool_specs
+                    .iter()
+                    .all(|tool| frozen.iter().any(|old| old.name == tool.name)) =>
         {
             now.snapshot.tools_off = frozen
                 .iter()

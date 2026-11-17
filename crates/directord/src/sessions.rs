@@ -20,6 +20,7 @@ use crate::budget::{self, AgentBudget};
 use crate::chat_completions::{CallOptions, Effort};
 use crate::chat_store::{self, ChatEntry};
 use crate::compaction;
+use crate::director;
 use crate::machines::{self, ModelAccess, OnMachine};
 use crate::money::UsdNanos;
 use crate::providers::NotReady;
@@ -30,9 +31,10 @@ use crate::tools::{self, Policy, ToolSettings};
 /// Longest session title before the ellipsis, in characters.
 const TITLE_MAX_CHARS: usize = 80;
 
-/// An agent's place in its tree (`chat_sessions.role`, `plans/foreman.md`). A plain chat has
-/// none. The Director is the account's agent that takes its work; managers and workers are hired
-/// by agents. The Director's id is `foreman`, in the API and the database
+/// An agent's place in its tree (`chat_sessions.role`, `plans/foreman.md`). The Director is the
+/// account's agent that takes its work, and every chat the user starts is a chat with it
+/// (`plans/director-chats.md`); managers and workers are hired by agents. A plain chat, with no
+/// role, is only a test's now. The Director's id is `foreman`, in the API and the database
 /// (`plans/director-rename.md`); text people and models read calls it the Director (`label`).
 /// `AgentRole` in TypeScript, where `Role` is a member's role in an org.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -140,12 +142,14 @@ pub struct Session {
     pub id: i64,
     /// The first line of the first message, cut to 80 characters (then "…").
     pub title: String,
-    /// `null`: a plain chat.
+    /// `foreman` for every chat the user starts, a chat with their Director; a manager or a
+    /// worker for an agent one of them hired. (`null`, a plain chat, is no longer made.)
     pub role: Option<Role>,
-    /// What an agent and every agent below it may spend, in nanodollars; `null` on a plain chat.
-    /// A model call that could take it, or any budget above it, past this isn't made (`budget`).
+    /// What an agent and every agent below it may spend, in nanodollars: a chat with the
+    /// Director's between the user's messages (its allowance), a hire's in all. A model call that
+    /// could take it, or any budget above it, past this isn't made (`budget`).
     pub budget: Option<UsdNanos>,
-    /// The agent that hired a manager or a worker; `null` for the Director or a plain chat.
+    /// The agent that hired a manager or a worker; `null` for a chat with the Director.
     pub parent_id: Option<i64>,
     /// The name of the type an agent was hired as (`agent_types`); `null` for a plain chat and
     /// an agent hired before types.
@@ -258,13 +262,6 @@ pub struct NewSession {
     /// The team whose keys pay, one the caller may use; `null` or left out: their personal team.
     #[ts(optional = nullable)]
     pub team_id: Option<i64>,
-    /// `foreman` starts the account's Director, which needs `budget`: 409 when the account has
-    /// one. Managers and workers aren't started here. `null` or left out: a plain chat.
-    #[ts(optional = nullable)]
-    pub role: Option<Role>,
-    /// With `role`, and only then: more than 0, in nanodollars.
-    #[ts(optional = nullable)]
-    pub budget: Option<UsdNanos>,
 }
 
 /// What a new session starts with when `NewSession` leaves a field out.
@@ -331,8 +328,8 @@ pub struct SessionUpdate {
     /// agents move with it; a manager or a worker can't move on its own.
     #[ts(optional)]
     pub team_id: Option<i64>,
-    /// Left out: unchanged. An agent's new budget: more than 0, in nanodollars. Refused on a
-    /// plain chat, which has none.
+    /// Left out: unchanged. A chat's new allowance per message, or a hire's new budget: more than
+    /// 0, in nanodollars.
     #[ts(optional)]
     pub budget: Option<UsdNanos>,
 }
@@ -673,27 +670,18 @@ pub fn create(
     )
 }
 
-/// Makes `user`'s session `id`, just created, their foreman with `budget` (which passed
-/// `check_budget`). `Err` with the account's foreman when it has one already: the session is left
-/// as it was.
-pub fn make_foreman(
-    conn: &Connection,
-    user: UserId,
-    id: i64,
-    budget: UsdNanos,
-) -> rusqlite::Result<Result<Session, i64>> {
-    if let Some(foreman) = foreman_of(conn, user)? {
-        return Ok(Err(foreman));
-    }
+/// Makes `user`'s session `id`, just created, a chat with their Director, with their allowance
+/// (`director::DirectorSettings`) as its budget. Call it in the transaction that creates it.
+pub fn make_director(conn: &Connection, user: UserId, id: i64) -> rusqlite::Result<Session> {
+    let allowance = director::load(conn, user)?.allowance;
     conn.query_row(
         &format!(
             "UPDATE chat_sessions SET role = 'foreman', budget_nanos = ?3
              WHERE id = ?1 AND user_id = ?2 RETURNING {COLUMNS}"
         ),
-        params![id, user.0, budget.nanos()],
+        params![id, user.0, allowance.nanos()],
         session_from_row,
     )
-    .map(Ok)
 }
 
 /// Makes session `id`, just created in the account and team of agent `parent`, an agent of
@@ -795,16 +783,6 @@ pub fn count_unattended(conn: &Connection, id: i64) -> rusqlite::Result<bool> {
         params![id, crate::agents::MAX_UNATTENDED_TURNS],
     )?;
     Ok(counted == 1)
-}
-
-/// `user`'s foreman, if they have one.
-fn foreman_of(conn: &Connection, user: UserId) -> rusqlite::Result<Option<i64>> {
-    conn.query_row(
-        "SELECT id FROM chat_sessions WHERE user_id = ?1 AND role = 'foreman'",
-        [user.0],
-        |row| row.get(0),
-    )
-    .optional()
 }
 
 /// Whether `tokens` can be a session's reply limit.

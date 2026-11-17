@@ -53,7 +53,7 @@ machine_id?: number | null,
  */
 team_id?: number, 
 /**
- * Left out: unchanged. An agent's new budget: more than 0, in nanodollars. Refused on a
- * plain chat, which has none.
+ * Left out: unchanged. A chat's new allowance per message, or a hire's new budget: more than
+ * 0, in nanodollars.
  */
 budget?: UsdNanos, };

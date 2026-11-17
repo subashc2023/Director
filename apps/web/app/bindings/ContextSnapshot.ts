@@ -15,7 +15,9 @@ import type { WikiIndex } from "./WikiIndex";
 export type ContextSnapshot = { 
 /**
  * The chat's role, which the prompt describes after the base prompt; `null` for a plain
- * chat. A chat's role never changes. (Left out of entries from before roles.)
+ * chat. A chat's role changed once, when every plain chat became the Director's (migration
+ * 41), which writes it a fresh system prompt (`chat_store::refresh_context`). (Left out of
+ * entries from before roles.)
  */
 role: AgentRole | null, 
 /**

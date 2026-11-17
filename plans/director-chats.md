@@ -205,11 +205,14 @@ still open it, and sending it a message brings it back. So nothing runs where yo
   ```
   No row in `director_settings` means $5. The existing CHECKs hold: a foreman has a budget and
   no parent. No table is rebuilt.
-- **Migration 42, the Director's tools:**
-  - `director_settings` gains `hidden_toolsets` and `tool_policies`, JSON as on `chat_sessions`.
-    They're taken from the account's existing Director chat where there is one, else empty.
-  - Each chat nobody hired keeps only its No memory choice in `hidden_toolsets` (`history` and
-    `wiki` when both were hidden, else none), and its `tool_policies` become `{}`.
+
+  Built with one change: `director_settings` also gets `hidden_toolsets` and `tool_policies`
+  here, JSON as on `chat_sessions`, taken from the account's existing Director chat where there
+  is one. Once the UPDATE makes every chat a foreman, nothing tells which chat was the Director,
+  so migration 42 couldn't find it.
+- **Migration 42, the Director's tools:** each chat nobody hired keeps only its No memory choice
+  in `hidden_toolsets` (`history` and `wiki` when both were hidden, else none), and its
+  `tool_policies` become `{}`.
 - **Migration 43, star, archive and delete:**
   ```sql
   ALTER TABLE chat_sessions ADD COLUMN starred_at TEXT;
@@ -349,6 +352,21 @@ docs.
    Settings → Director (notes).
 5. **Docs:** README, ARCHITECTURE, the manual (roles-and-hiring, tools), and pointers from
    `plans/foreman.md` and `plans/superagent.md`.
+
+### Progress
+
+- **Step 1** built. Decisions made while building:
+  - "Your last message" is your newest message anywhere in the chat's tree, a hire's chat
+    included: a message to a hire paused by the allowance then lets it go on.
+  - A Director chat whose next call can cost more than its whole allowance says to raise it, since
+    a message alone can't help.
+  - A chat whose role changed (a plain chat the migration made the Director's) gets a fresh system
+    prompt at its next message, even when no new tool would write one.
+  - A model with no known price stops a Director chat before each call, as it stopped the old
+    Director. Every chat is now one, so a chat on such a model can't run until it moves to a
+    priced one. Prices are kept from the last good read of OpenRouter's catalog, so this happens
+    only for a model the catalog lacks, or before its first read works.
+  - A request that still sends `role` or `budget` gets 422 (unknown field), not 400.
 
 ## Risks, rollback, what you'll see
 

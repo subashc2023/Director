@@ -3,7 +3,12 @@
 //! the call can cost (`Inference::worst_case`) is checked against what is left of the chat's
 //! budget and of every budget above it, and held (`chat_sessions.reserved_nanos`) until its reply
 //! is stored, whose real cost then takes its place. A plain chat has no budget, and nothing is
-//! checked.
+//! checked; since every chat nobody hired became the Director's (migration 41), only a test
+//! makes one.
+//!
+//! A hire's budget is for its lifetime. A chat with the Director's is an allowance
+//! (`plans/director-chats.md`): it counts what its tree spent since the user's last message in
+//! it, so each message the user sends there starts a fresh one. A report from an agent doesn't.
 //!
 //! Unknown costs count as zero, as they do in the spend: a call cut by Stop, and an attempt that
 //! failed but may still be billed. A review counts once it has run. A budget can be passed by
@@ -119,8 +124,10 @@ pub fn release(conn: &Connection, id: i64) -> rusqlite::Result<()> {
 #[derive(Debug, PartialEq, Serialize, TS)]
 #[ts(export)]
 pub struct AgentBudget {
+    /// A chat with the Director's: its allowance per message from the user.
     pub budget: UsdNanos,
-    /// What its model calls and their reviews have cost, and every agent's below it.
+    /// What its model calls and their reviews have cost, and every agent's below it; a chat with
+    /// the Director's, since the user's last message in its tree.
     pub spent: UsdNanos,
     /// The most the calls in flight in its tree can cost, held until their replies are stored.
     pub reserved: UsdNanos,
@@ -155,7 +162,7 @@ pub fn of(conn: &Connection, id: i64) -> rusqlite::Result<Option<AgentBudget>> {
 /// The budgets that cap session `id`'s calls: its own, then each above it, each with what its
 /// tree has spent and holds. Empty for a plain chat, which has no budget and no agent above it.
 fn chain(conn: &Connection, id: i64) -> rusqlite::Result<Vec<Cap>> {
-    let agents: Vec<(AgentRef, i64)> = conn
+    let agents: Vec<(AgentRef, i64, bool)> = conn
         .prepare_cached(
             "WITH RECURSIVE up(id, depth) AS (
                  SELECT id, 0 FROM chat_sessions WHERE id = ?1 AND budget_nanos IS NOT NULL
@@ -163,29 +170,44 @@ fn chain(conn: &Connection, id: i64) -> rusqlite::Result<Vec<Cap>> {
                  SELECT s.parent_id, up.depth + 1 FROM chat_sessions s JOIN up ON s.id = up.id
                  WHERE s.parent_id IS NOT NULL
              )
-             SELECT s.id, s.title, s.role, s.budget_nanos
+             SELECT s.id, s.title, s.role, s.budget_nanos, s.parent_id IS NULL AS per_message
              FROM up JOIN chat_sessions s ON s.id = up.id ORDER BY up.depth",
         )?
         .query_map([id], |row| {
-            Ok((sessions::agent_from_row(row)?, row.get("budget_nanos")?))
+            Ok((
+                sessions::agent_from_row(row)?,
+                row.get("budget_nanos")?,
+                row.get("per_message")?,
+            ))
         })?
         .collect::<rusqlite::Result<_>>()?;
     agents
         .into_iter()
-        .map(|(agent, budget)| {
+        .map(|(agent, budget, per_message)| {
+            // An allowance counts from the user's newest message in the tree: entries after it
+            // (ids grow with time, in every chat), and reviews made from its time on, on the
+            // server's one clock. A lifetime budget counts from entry 0 and the dawn of time.
             let (spent, reserved): (i64, i64) = conn.query_row(
                 "WITH RECURSIVE tree(id) AS (
                      SELECT ?1
                      UNION ALL
                      SELECT s.id FROM chat_sessions s JOIN tree ON s.parent_id = tree.id
+                 ),
+                 since(id, at) AS (
+                     SELECT id, created_at FROM chat_entries
+                     WHERE ?2 AND session_id IN tree AND kind = 'user'
+                       AND from_session_id IS NULL
+                     UNION ALL SELECT 0, ''
+                     ORDER BY 1 DESC LIMIT 1
                  )
                  SELECT (SELECT COALESCE(SUM(cost_nanos), 0) FROM chat_entries
-                         WHERE session_id IN tree AND kind IN ('assistant', 'compaction'))
+                         WHERE session_id IN tree AND kind IN ('assistant', 'compaction')
+                           AND id > (SELECT id FROM since))
                         + (SELECT COALESCE(SUM(cost_nanos), 0) FROM tool_reviews
-                           WHERE session_id IN tree),
+                           WHERE session_id IN tree AND created_at >= (SELECT at FROM since)),
                         (SELECT COALESCE(SUM(reserved_nanos), 0) FROM chat_sessions
                          WHERE id IN tree)",
-                [agent.id],
+                params![agent.id, per_message],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
             Ok(Cap {
@@ -397,5 +419,78 @@ mod tests {
                 held_up: false,
             })
         );
+    }
+
+    /// A chat with the Director (allowance 10) and the worker it hired (budget 8): the chat's
+    /// allowance counts its tree's calls and reviews since the user's newest message anywhere in
+    /// it, which a report from the worker isn't; the worker's budget counts all of its own.
+    #[tokio::test]
+    async fn an_allowance_counts_from_the_users_newest_message_in_the_tree_and_a_budget_from_the_start()
+     {
+        let db = crate::db::Db::open_in_memory().unwrap();
+        let (before, after_message, after_report, after_message_to_worker) = db
+            .call(|conn| {
+                let spend = |session: i64, cost: i64| {
+                    conn.execute(
+                        "INSERT INTO chat_entries
+                             (session_id, kind, model, provider, tool_calls, cost_nanos)
+                         VALUES (?1, 'assistant', 'm', 'openrouter', '[]', ?2)",
+                        params![session, cost],
+                    )
+                };
+                // Reviews are counted by time, so messages and reviews say when they were made.
+                let message = |session: i64, from: Option<i64>, at: &str| {
+                    conn.execute(
+                        "INSERT INTO chat_entries
+                             (session_id, kind, text, from_session_id, created_at)
+                         VALUES (?1, 'user', 'go', ?2, ?3)",
+                        params![session, from, at],
+                    )
+                };
+                let review = |session: i64, cost: i64, at: &str| {
+                    conn.execute(
+                        "INSERT INTO tool_reviews (session_id, call_id, tool_name, arguments,
+                                                   stage, verdict, reason, cost_nanos, ms,
+                                                   created_at)
+                         VALUES (?1, 'c', 'shell_run', '{}', 'screen', 'allow', 'ok', ?2, 1, ?3)",
+                        params![session, cost, at],
+                    )
+                };
+                let both = |conn: &Connection| {
+                    Ok::<_, rusqlite::Error>((
+                        of(conn, 1)?.unwrap().spent,
+                        of(conn, 2)?.unwrap().spent,
+                    ))
+                };
+                conn.execute_batch(
+                    "INSERT INTO chat_sessions (id, title, model, role, budget_nanos)
+                         VALUES (1, 'Chat', 'm', 'foreman', 10);
+                     INSERT INTO chat_sessions (id, title, model, role, budget_nanos, parent_id)
+                         VALUES (2, 'Worker', 'm', 'worker', 8, 1);",
+                )?;
+                message(1, None, "2026-01-01T00:00:01.000Z")?;
+                spend(1, 1)?;
+                spend(2, 2)?;
+                review(2, 1, "2026-01-01T00:00:00.500Z")?;
+                let before = both(conn)?;
+                message(1, None, "2026-01-01T00:00:02.000Z")?;
+                spend(2, 3)?;
+                review(1, 1, "2026-01-01T00:00:02.500Z")?;
+                let after_message = both(conn)?;
+                message(1, Some(2), "2026-01-01T00:00:03.000Z")?;
+                spend(1, 1)?;
+                let after_report = both(conn)?;
+                message(2, None, "2026-01-01T00:00:04.000Z")?;
+                let after_message_to_worker = both(conn)?;
+                Ok((before, after_message, after_report, after_message_to_worker))
+            })
+            .await
+            .unwrap();
+        // The worker's review came before the user's message, so only its budget counts it.
+        assert_eq!(before, (usd(3), usd(3)));
+        assert_eq!(after_message, (usd(4), usd(6)));
+        assert_eq!(after_report, (usd(5), usd(6)));
+        // The user's word to an agent in the tree is a message in it too.
+        assert_eq!(after_message_to_worker, (usd(0), usd(6)));
     }
 }

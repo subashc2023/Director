@@ -794,6 +794,28 @@ const MIGRATIONS: &[&str] = &[
     // director-machine never does. Only adds.
     "ALTER TABLE machines ADD COLUMN mcp_json TEXT
         CHECK (mcp_json IS NULL OR (json_valid(mcp_json) AND json_type(mcp_json) = 'array'));",
+    // 41: one Director, many chats (`plans/director-chats.md`). Every chat nobody hired is a chat
+    // with the account's Director (`role = 'foreman'`), so an account has as many as it starts.
+    // Its budget is an allowance: what its tree may spend between the user's messages (`budget`),
+    // the account's (`director_settings`, `director::DEFAULT_ALLOWANCE_NANOS` without a row) when
+    // it starts. Every such chat, the existing Director's included, gets the default. The
+    // CHECKs of migrations 29-31 hold: a foreman has a budget and no parent.
+    // `director_settings` also holds the Director's tool settings, as JSON like a chat's, which
+    // every chat with it shares: the existing Director chat's, taken here because once every chat
+    // is a foreman, nothing tells which one it was.
+    "DROP INDEX chat_sessions_one_foreman;
+    CREATE TABLE director_settings (
+        user_id         INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        allowance_nanos INTEGER NOT NULL DEFAULT 5000000000 CHECK (allowance_nanos > 0),
+        hidden_toolsets TEXT NOT NULL DEFAULT '[]'
+            CHECK (json_valid(hidden_toolsets) AND json_type(hidden_toolsets) = 'array'),
+        tool_policies   TEXT NOT NULL DEFAULT '{}'
+            CHECK (json_valid(tool_policies) AND json_type(tool_policies) = 'object')
+    ) STRICT;
+    INSERT INTO director_settings (user_id, hidden_toolsets, tool_policies)
+        SELECT user_id, hidden_toolsets, tool_policies FROM chat_sessions
+        WHERE role = 'foreman' AND user_id IS NOT NULL;
+    UPDATE chat_sessions SET role = 'foreman', budget_nanos = 5000000000 WHERE parent_id IS NULL;",
 ];
 
 /// The schema version this build writes: the number of migrations.
@@ -1974,19 +1996,22 @@ mod tests {
              INSERT INTO chat_sessions (user_id, team_id, title, model) VALUES (1, 1, 'Old', 'a/b');",
         )
         .unwrap();
-        drop(conn);
-
-        let db = Db::open(&path).unwrap();
+        // Through migration 30, which hired agents need; migration 41 makes every chat nobody
+        // hired a foreman, as many per account as it likes.
+        for sql in &MIGRATIONS[28..30] {
+            conn.execute_batch(sql).unwrap();
+        }
 
         assert_eq!(
-            query::<String>(
-                &db,
+            conn.query_row(
                 "SELECT title || '|' || COALESCE(role, '-') || '|' || COALESCE(budget_nanos, '-')
-                        || '|' || reserved_nanos FROM chat_sessions"
-            ),
-            ["Old|-|-|0"]
+                        || '|' || reserved_nanos FROM chat_sessions",
+                [],
+                |row| row.get::<_, String>(0)
+            )
+            .unwrap(),
+            "Old|-|-|0"
         );
-        let conn = db.conn.lock().unwrap();
         let insert = |user: i64, role: &str, budget: &str| {
             conn.execute(
                 &format!(
@@ -2126,19 +2151,18 @@ mod tests {
                  VALUES (2, 'Foreman', 'a/b', 'foreman', 10);",
         )
         .unwrap();
-        drop(conn);
-
-        let db = Db::open(&path).unwrap();
+        // Migration 31 alone: migration 41 makes the plain chat an agent.
+        conn.execute_batch(MIGRATIONS[30]).unwrap();
 
         // Nothing is paused, and nothing has run unattended.
-        assert_eq!(
-            query::<String>(
-                &db,
-                "SELECT ifnull(paused, 'none') || '|' || unattended_turns FROM chat_sessions"
-            ),
-            ["none|0", "none|0"]
-        );
-        let conn = db.conn.lock().unwrap();
+        let rows: Vec<String> = conn
+            .prepare("SELECT ifnull(paused, 'none') || '|' || unattended_turns FROM chat_sessions")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(rows, ["none|0", "none|0"]);
         let set = |sql: &str| conn.execute(sql, []);
         for paused in ["stopped", "unattended", "budget"] {
             set(&format!(
@@ -2576,6 +2600,102 @@ mod tests {
         // Each new entry still became its session's head.
         drop(conn);
         assert_eq!(query::<String>(&db, HEADS), ["1:9", "2:8", "3:-"]);
+    }
+
+    #[test]
+    fn migration_41_makes_every_chat_nobody_hired_a_directors_with_the_default_allowance() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("director.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        for sql in &MIGRATIONS[..40] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 40).unwrap();
+        // Ann has a Director; Bob only a plain chat.
+        conn.execute_batch(
+            r#"INSERT INTO users (id, email, name, password_hash)
+                 VALUES (1, 'a@x', 'Ann', 'x'), (2, 'b@x', 'Bob', 'x');
+             INSERT INTO orgs (id, name, personal_of) VALUES (1, 'Personal', 1), (2, 'Personal', 2);
+             INSERT INTO teams (id, org_id, name) VALUES (1, 1, 'Personal'), (2, 2, 'Personal');
+             INSERT INTO chat_sessions (id, user_id, team_id, title, model, tool_policies)
+                 VALUES (1, 1, 1, 'Plain', 'a/b', '{"shell_run":"allow"}');
+             INSERT INTO chat_sessions
+                     (id, user_id, team_id, title, model, role, budget_nanos, paused,
+                      hidden_toolsets, tool_policies)
+                 VALUES (2, 1, 1, 'Director', 'a/b', 'foreman', 20000000000, 'budget',
+                         '["usage"]', '{"files_write":"ask"}');
+             INSERT INTO chat_sessions
+                     (id, user_id, team_id, title, model, role, budget_nanos, parent_id)
+                 VALUES (3, 1, 1, 'Worker', 'a/b', 'worker', 300000000, 2);
+             INSERT INTO chat_sessions (id, user_id, team_id, title, model)
+                 VALUES (4, 2, 2, 'Bob', 'a/b');"#,
+        )
+        .unwrap();
+        drop(conn);
+
+        let db = Db::open(&path).unwrap();
+
+        // A pause stays: the user's next message lifts it, as before.
+        assert_eq!(
+            query::<String>(
+                &db,
+                "SELECT role || '|' || budget_nanos || '|' || ifnull(paused, '-')
+                 FROM chat_sessions ORDER BY id"
+            ),
+            [
+                format!("foreman|{}|-", crate::director::DEFAULT_ALLOWANCE_NANOS),
+                format!(
+                    "foreman|{}|budget",
+                    crate::director::DEFAULT_ALLOWANCE_NANOS
+                ),
+                "worker|300000000|-".to_owned(),
+                format!("foreman|{}|-", crate::director::DEFAULT_ALLOWANCE_NANOS),
+            ]
+        );
+        // The Director's tool settings are its old chat's; without one, there's no row.
+        assert_eq!(
+            query::<String>(
+                &db,
+                "SELECT user_id || '|' || allowance_nanos || '|' || hidden_toolsets || '|'
+                        || tool_policies FROM director_settings"
+            ),
+            [format!(
+                r#"1|{}|["usage"]|{{"files_write":"ask"}}"#,
+                crate::director::DEFAULT_ALLOWANCE_NANOS
+            )]
+        );
+        let conn = db.conn.lock().unwrap();
+        let insert = |sql: &str| conn.execute(sql, []);
+        // An account may start as many as it likes.
+        insert(
+            "INSERT INTO chat_sessions (user_id, team_id, title, model, role, budget_nanos)
+             VALUES (1, 1, 'Another', 'a/b', 'foreman', 1)",
+        )
+        .unwrap();
+        insert("INSERT INTO director_settings (user_id) VALUES (2)").unwrap();
+        for bad in [
+            "UPDATE director_settings SET allowance_nanos = 0",
+            "INSERT INTO director_settings (user_id) VALUES (1)",
+            "INSERT INTO director_settings (user_id) VALUES (9)",
+            "UPDATE director_settings SET hidden_toolsets = '{}'",
+            "UPDATE director_settings SET tool_policies = '[]'",
+            "UPDATE director_settings SET tool_policies = 'x'",
+        ] {
+            assert!(insert(bad).is_err(), "accepted: {bad}");
+        }
+        // An account's settings go with it.
+        insert("DELETE FROM chat_sessions WHERE user_id = 2").unwrap();
+        insert("DELETE FROM users WHERE id = 2").unwrap();
+        assert_eq!(
+            conn.query_row(
+                "SELECT group_concat(user_id) FROM director_settings",
+                [],
+                |row| row.get::<_, String>(0)
+            )
+            .unwrap(),
+            "1"
+        );
     }
 
     #[test]

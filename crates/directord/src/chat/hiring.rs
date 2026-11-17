@@ -438,13 +438,19 @@ impl Chat {
             .await?;
         let dollars = |usd: UsdNanos| format!("${usd}");
         let budget = own.map(|own| {
-            json!({
+            let mut budget = json!({
                 "budget": dollars(own.budget),
                 "spent": dollars(own.spent),
                 "held_for_calls_in_flight": dollars(own.reserved),
                 "left": dollars(own.left),
                 "capped_by": own.capped_by.map(|agent| agent.to_string()),
-            })
+            });
+            // A chat with the Director's is an allowance (`budget`), spent since the user's last
+            // message.
+            if settings.role == Some(Role::Foreman) {
+                budget["renews"] = json!("with each message from the user");
+            }
+            budget
         });
         let mut listed = Vec::new();
         if this_computer {

@@ -33,6 +33,7 @@ import { Composer } from "./composer";
 import { compactTokens, formatDuration } from "./format";
 import { errorText } from "./load";
 import { MessageRail } from "./message-rail";
+import { formatUsd } from "./money";
 import { useShell, type ChatView, type ConfigPatch, type ToolPolicies } from "./shell-state";
 
 /** How long after a refused events stream a new one opens, while the turn runs. */
@@ -90,24 +91,19 @@ const PAUSED: Record<Paused, string> = {
   budget: "Paused: its budget ran short. Raise it in Config, then send a message.",
 };
 
+/**
+ * `PAUSED`, except that a chat with the Director (one nobody hired) has an allowance, which your
+ * next message renews (budget.rs).
+ */
+function pausedNote(paused: Paused, session: Session | null): string {
+  if (paused !== "budget" || session === null || session.parent_id !== null || session.budget === null) {
+    return PAUSED[paused];
+  }
+  return `Paused at its ${formatUsd(session.budget)} allowance for your message. A message resumes it.`;
+}
+
 /** The toolsets that reach past the chat: other chats and the team's wiki (tools.rs `TOOLSETS`). */
 const MEMORY = ["history", "wiki"];
-
-/** What a draft starts: a plain chat, the account's foreman, or a chat with `MEMORY` hidden. */
-type DraftKind = "chat" | "foreman" | "no-memory";
-
-const KINDS: { id: DraftKind; label: string; title?: string }[] = [
-  { id: "chat", label: "Chat" },
-  { id: "foreman", label: "Director", title: "Hires agents on a budget" },
-  { id: "no-memory", label: "No memory", title: "Without past chats or the wiki" },
-];
-
-/** Dollars typed as a budget, in nanodollars; null unless more than 0. */
-function budgetNanos(dollars: string): number | null {
-  const usd = Number(dollars);
-  const nanos = Math.round(usd * 1e9);
-  return dollars.trim() !== "" && Number.isFinite(usd) && nanos > 0 ? nanos : null;
-}
 
 /** A turn is a user message and everything the Director did in answer to it. */
 function groupTurns(entries: ChatEntry[]): Turn[] {
@@ -158,12 +154,6 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
   const end = useRef<HTMLDivElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
   const sessionId = session?.id ?? null;
-  /** A draft of the account's foreman (picked under the draft's card), which needs a budget. */
-  const [foremanDraft, setForemanDraft] = useState(false);
-  const [budget, setBudget] = useState("");
-  const kindName = useId();
-  // An account has one foreman; the daemon refuses another.
-  const foreman = sessions.status === "ready" ? sessions.data.find((s) => s.role === "foreman") : undefined;
 
   // The open chat as the list has it, which is fresher than this page for a turn an agent's
   // message starts, and for a pause made from a chat above it.
@@ -426,21 +416,10 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
     setError(null);
     try {
       if (session === null) {
-        if (foremanDraft && foreman !== undefined) {
-          setError("You have a Director already.");
-          return;
-        }
-        const foremanBudget = foremanDraft ? budgetNanos(budget) : null;
-        if (foremanDraft && foremanBudget === null) {
-          setError("Give your Director a budget of more than $0.");
-          return;
-        }
         // A model picked on the draft brought its limit; the default model's comes from its
         // provider's list (the open chat's, so loaded by now unless it failed).
         const listed = models.status === "ready" ? models.data.models.find((m) => m.id === model) : undefined;
         const input: NewSession = {
-          role: foremanDraft ? "foreman" : null,
-          budget: foremanBudget,
           text,
           provider: draft.provider ?? null,
           model: draft.model ?? null,
@@ -640,52 +619,32 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
       error={error}
       stopLabel={agents.length > 0 ? "Stop all" : "Stop"}
       agentsWorking={agentsWorking}
-      note={paused === null ? null : PAUSED[paused]}
+      note={paused === null ? null : pausedNote(paused, listedSession ?? session)}
     />
   );
 
-  // A draft has no transcript yet: the composer floats in the middle of the page, with what kind
-  // of chat it starts under it. No memory is read off the toolsets, so Config can show and
-  // change the same thing.
+  // A draft has no transcript yet: the composer floats in the middle of the page, with the No
+  // memory switch under it. Every chat is a chat with the Director; No memory is read off the
+  // toolsets, so Config can show and change the same thing.
   if (session === null) {
     const hidden = new Set(hiddenToolsets);
-    const kind: DraftKind = foremanDraft ? "foreman" : MEMORY.every((id) => hidden.has(id)) ? "no-memory" : "chat";
-    const pick = (next: DraftKind) => {
-      setForemanDraft(next === "foreman");
-      // Only moving into or out of No memory touches the toolsets; others hidden in Config stay.
-      if (next === "no-memory") setConfigQuietly({ hiddenToolsets: [...new Set([...hiddenToolsets, ...MEMORY])].sort() });
-      else if (kind === "no-memory") setConfigQuietly({ hiddenToolsets: hiddenToolsets.filter((id) => !MEMORY.includes(id)) });
-    };
+    const noMemory = MEMORY.every((id) => hidden.has(id));
+    // Only the memory toolsets change; others hidden in Config stay.
+    const setNoMemory = (on: boolean) =>
+      setConfigQuietly({
+        hiddenToolsets: on
+          ? [...new Set([...hiddenToolsets, ...MEMORY])].sort()
+          : hiddenToolsets.filter((id) => !MEMORY.includes(id)),
+      });
     return (
       <div className="chat chat-draft">
         {composer}
         <div className="draft-kind">
-          <div className="segmented" role="radiogroup" aria-label="Kind of chat">
-            {KINDS.map((option) => (
-              <label key={option.id} title={option.title}>
-                <input type="radio" name={kindName} checked={kind === option.id} onChange={() => pick(option.id)} />
-                {option.label}
-              </label>
-            ))}
-          </div>
-          {kind === "foreman" &&
-            (foreman !== undefined ? (
-              <p className="muted">
-                You have one: <Link to={`/chat/${foreman.id}`}>{foreman.title}</Link>
-              </p>
-            ) : (
-              <label className="foreman-budget">
-                <span>Budget ($), for it and its agents</span>
-                <input
-                  type="number"
-                  min="0.01"
-                  step="0.01"
-                  inputMode="decimal"
-                  value={budget}
-                  onChange={(event) => setBudget(event.target.value)}
-                />
-              </label>
-            ))}
+          <label className="switch" title="Without past chats or the wiki">
+            <input type="checkbox" role="switch" checked={noMemory} onChange={(event) => setNoMemory(event.target.checked)} />
+            <span className="track" aria-hidden="true" />
+            <span className="switch-label">No memory</span>
+          </label>
         </div>
       </div>
     );

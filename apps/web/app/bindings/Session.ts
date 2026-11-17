@@ -11,16 +11,18 @@ export type Session = { id: number,
  */
 title: string, 
 /**
- * `null`: a plain chat.
+ * `foreman` for every chat the user starts, a chat with their Director; a manager or a
+ * worker for an agent one of them hired. (`null`, a plain chat, is no longer made.)
  */
 role: AgentRole | null, 
 /**
- * What an agent and every agent below it may spend, in nanodollars; `null` on a plain chat.
- * A model call that could take it, or any budget above it, past this isn't made (`budget`).
+ * What an agent and every agent below it may spend, in nanodollars: a chat with the
+ * Director's between the user's messages (its allowance), a hire's in all. A model call that
+ * could take it, or any budget above it, past this isn't made (`budget`).
  */
 budget: UsdNanos | null, 
 /**
- * The agent that hired a manager or a worker; `null` for the Director or a plain chat.
+ * The agent that hired a manager or a worker; `null` for a chat with the Director.
  */
 parent_id: number | null, 
 /**

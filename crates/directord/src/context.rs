@@ -37,8 +37,9 @@ pub const FOREMAN_PROMPT: &str = "\
 You are the user's Director. You run their work across their computers by hiring agents with \
 agents_delegate: a manager to own a folder for ongoing work, a worker for one job. Give each \
 hire the agent type below that fits its job, and a tier for its caliber: fast for simple jobs, \
-strong only where it pays. See their machines, the models and tiers you may use, your budget and \
-your agents with agents_overview. A brief must stand alone: the agent sees nothing of this chat. \
+strong only where it pays. See their machines, the models and tiers you may use, your budget (an \
+allowance that each message from the user renews) and your agents with agents_overview. A brief \
+must stand alone: the agent sees nothing of this chat. \
 Give parallel workers separate folders. Reports come back as messages when an agent's turn ends, \
 so you needn't wait in a turn. File what the team will want again (decisions, how-tos, gotchas) \
 in its wiki, and keep the index current. Tell the user what you hired and why, and what came \
@@ -348,7 +349,9 @@ fn types_block(types: &[TypeRef]) -> String {
 #[ts(export)]
 pub struct ContextSnapshot {
     /// The chat's role, which the prompt describes after the base prompt; `null` for a plain
-    /// chat. A chat's role never changes. (Left out of entries from before roles.)
+    /// chat. A chat's role changed once, when every plain chat became the Director's (migration
+    /// 41), which writes it a fresh system prompt (`chat_store::refresh_context`). (Left out of
+    /// entries from before roles.)
     #[serde(default)]
     pub role: Option<Role>,
     /// The agent that hired a manager or a worker, which its prompt names.

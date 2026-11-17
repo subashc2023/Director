@@ -726,8 +726,6 @@ pub enum SessionError {
     AwaitingDecision,
     /// The queued message was already stored by its turn, or taken back.
     NotQueued,
-    /// The account has a foreman already: this session.
-    HasForeman(i64),
     /// The session's machine couldn't check its folders: offline, busy, no answer in time, or a
     /// wrong answer. The message says which.
     Machine(String),
@@ -784,10 +782,6 @@ impl SessionError {
                 StatusCode::NOT_FOUND,
                 "that message isn't queued any more: its turn took it, or it was taken back"
                     .to_owned(),
-            ),
-            SessionError::HasForeman(id) => (
-                StatusCode::CONFLICT,
-                format!("you have a Director already: chat {id}"),
             ),
             SessionError::Machine(message) => (StatusCode::SERVICE_UNAVAILABLE, message),
             SessionError::ShuttingDown => (
@@ -1277,28 +1271,8 @@ impl Chat {
         if let Some(tokens) = input.max_output_tokens {
             sessions::check_max_output_tokens(tokens).map_err(SessionError::Invalid)?;
         }
-        let foreman_budget = match (input.role, input.budget) {
-            (None, None) => None,
-            (Some(Role::Foreman), Some(budget)) => {
-                sessions::check_budget(budget).map_err(SessionError::Invalid)?;
-                Some(budget)
-            }
-            (Some(Role::Foreman), None) => {
-                return Err(SessionError::Invalid("a Director needs a budget".into()));
-            }
-            (Some(Role::Manager | Role::Worker), _) => {
-                return Err(SessionError::Invalid(
-                    "only a Director is started here; managers and workers are hired by agents"
-                        .into(),
-                ));
-            }
-            (None, Some(_)) => {
-                return Err(SessionError::Invalid(
-                    "only an agent has a budget: give the role too".into(),
-                ));
-            }
-        };
-        let role = foreman_budget.map(|_| Role::Foreman);
+        // Every chat the user starts is a chat with their Director (`plans/director-chats.md`).
+        let role = Some(Role::Foreman);
         let team = self.team(user, input.team_id).await?;
         let model_machine = self
             .model_machine(user, team.id, provider, input.model_machine_id)
@@ -1380,14 +1354,9 @@ impl Chat {
                     ))));
                 }
                 let owner = sessions::Owner { user, team };
-                let mut session =
+                let created =
                     sessions::create(&tx, owner, &title, &model, &tools, provider.id, options)?;
-                if let Some(budget) = foreman_budget {
-                    match sessions::make_foreman(&tx, user, session.id, budget)? {
-                        Ok(foreman) => session = foreman,
-                        Err(existing) => return Ok(Err(SessionError::HasForeman(existing))),
-                    }
-                }
+                let mut session = sessions::make_director(&tx, user, created.id)?;
                 if !folders.is_empty() || machine_id.is_some() || model_machine_id.is_some() {
                     let changes = sessions::Changes {
                         folders: (!folders.is_empty() || machine_id.is_some()).then_some(
@@ -3200,21 +3169,30 @@ impl Turn<'_> {
             })
             .await?;
         Ok(held.map_err(|short| {
+            // A chat with the Director's is an allowance per message (`budget`), which the
+            // user's next message renews, unless one call can cost more than all of it.
+            let allowance = short.agent.role == Role::Foreman;
+            let (kind, per) = match allowance {
+                true => ("allowance", " per message"),
+                false => ("budget", ""),
+            };
             let whose = if short.agent.id == session {
-                "this chat's budget".to_owned()
+                format!("this chat's {kind}")
             } else {
-                format!("the budget of {}", short.agent)
+                format!("the {kind} of {}", short.agent)
             };
             let what_next = match short.held_up {
-                true => {
-                    "while other calls in flight hold the rest. The next report from an agent \
-                         goes on once they land, as does your next message."
+                true => "while other calls in flight hold the rest. The next report from an \
+                         agent goes on once they land, as does your next message."
+                    .to_owned(),
+                false if allowance && worst <= short.budget => {
+                    "left. Send a message to go on.".to_owned()
                 }
-                false => "left. Raise the budget, then send a message to go on.",
+                false => format!("left. Raise the {kind}, then send a message to go on."),
             };
             format!(
-                "Stopped: the next call could cost up to ${worst}, and {whose} of ${} has ${} \
-                 {what_next}",
+                "Stopped: the next call could cost up to ${worst}, and {whose} of ${}{per} has \
+                 ${} {what_next}",
                 short.budget, short.left
             )
         }))
@@ -6673,7 +6651,7 @@ mod tests {
 
         let sent = h.chat.send(h.user, SESSION, "meanwhile".into(), None).await;
         assert!(matches!(sent, Err(SessionError::Busy)), "{sent:?}");
-        // Only the account's Director is called the Director.
+        // "This chat": every chat is the Director's.
         assert_eq!(
             sent.unwrap_err().status_and_message().unwrap(),
             (
@@ -6711,7 +6689,7 @@ mod tests {
         for i in [1, 2, 4] {
             g.gates[i].notify_one();
         }
-        let h = harness(g.replies).await;
+        let h = priced_harness(vendor_model_prices(), g.replies).await;
         let queued = |id: i64, text: &'static str| {
             let chat = Arc::clone(&h.chat);
             let user = h.user;
@@ -6753,8 +6731,9 @@ mod tests {
         queued(SESSION, "and say so").await;
         g.gates[3].notify_one();
         h.chat.wait_for_turn(SESSION).await;
+        // Request 0 is the price list.
         assert_eq!(
-            h.request_messages(4).last().unwrap(),
+            h.request_messages(5).last().unwrap(),
             &json!({ "role": "user", "content": "and say so" })
         );
     }
@@ -7016,7 +6995,8 @@ mod tests {
 
     #[tokio::test]
     async fn creating_a_session_stores_its_first_message_titles_it_and_starts_its_turn() {
-        let h = harness(vec![text_reply("Hello!")]).await;
+        let prices = prices_of(&["vendor/model", "other/model"]);
+        let h = priced_harness(prices, vec![text_reply("Hello!")]).await;
         let app = app(&h);
         let long = format!("  {}\nsecond line", "é".repeat(100));
         let (status, reply) = call(
@@ -7048,10 +7028,11 @@ mod tests {
         assert_eq!(reply["entry"]["text"], long.as_str());
 
         h.chat.wait_for_turn(2).await;
-        // The turn ran on the session's model with only the shown toolsets on.
-        assert_eq!(h.fake.seen()[0].body["model"], "other/model");
+        // After the price list, the turn ran on the session's model with only the shown toolsets
+        // on: a chat with the Director hires.
+        assert_eq!(h.fake.seen()[1].body["model"], "other/model");
         assert_eq!(
-            h.request_tools(0).unwrap(),
+            h.request_tools(1).unwrap(),
             [
                 "history_search",
                 "history_read",
@@ -7059,7 +7040,9 @@ mod tests {
                 "wiki_read",
                 "wiki_search",
                 "wiki_write",
-                "wiki_edit"
+                "wiki_edit",
+                "agents_delegate",
+                "agents_overview"
             ]
         );
         assert_eq!(kinds(&h.transcript_of(2).await), ["user", "assistant"]);
@@ -7448,7 +7431,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_new_session_can_start_with_a_reply_limit_but_not_zero() {
-        let h = harness(vec![text_reply("a")]).await;
+        let h = priced_harness(vendor_model_prices(), vec![text_reply("a")]).await;
         let app = app(&h);
         let new = |max_output_tokens: u32| {
             json!({
@@ -7462,13 +7445,13 @@ mod tests {
         assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
         assert_eq!(reply["session"]["max_output_tokens"], 16_384);
         h.chat.wait_idle().await;
-        assert_eq!(h.fake.seen().len(), 1);
-        assert_eq!(h.fake.seen()[0].body["max_completion_tokens"], 16_384);
+        assert_eq!(h.fake.seen().len(), 2, "the price list and the call");
+        assert_eq!(h.fake.seen()[1].body["max_completion_tokens"], 16_384);
     }
 
     #[tokio::test]
     async fn a_new_session_can_start_at_a_thinking_level() {
-        let h = harness(vec![text_reply("a")]).await;
+        let h = priced_harness(vendor_model_prices(), vec![text_reply("a")]).await;
         let app = app(&h);
         let (status, reply) = call(
             &app,
@@ -7484,14 +7467,14 @@ mod tests {
         assert_eq!(reply["session"]["effort"], "low");
         h.chat.wait_idle().await;
         assert_eq!(
-            h.fake.seen()[0].body["reasoning"],
+            h.fake.seen()[1].body["reasoning"],
             json!({ "effort": "low" })
         );
     }
 
     #[tokio::test]
     async fn a_new_session_takes_a_provider_and_its_calls_carry_no_routing() {
-        let h = harness(vec![text_reply("a")]).await;
+        let h = priced_harness(vendor_model_prices(), vec![text_reply("a")]).await;
         let app = app(&h);
 
         let (_, defaults) = call(&app, Method::GET, "/sessions/defaults", None).await;
@@ -7513,7 +7496,7 @@ mod tests {
         assert!(reply["session"].get("route").is_none());
         h.chat.wait_idle().await;
         // OpenRouter picks the upstream itself: no `provider` preferences object.
-        assert!(h.fake.seen()[0].body.get("provider").is_none());
+        assert!(h.fake.seen()[1].body.get("provider").is_none());
     }
 
     #[tokio::test]
@@ -12169,17 +12152,35 @@ mod tests {
     /// OpenRouter's price list with the harness's model, `vendor/model`, at $1 per million prompt
     /// tokens and $5 per million reply tokens.
     fn vendor_model_prices() -> Reply {
-        Reply::json(
-            200,
-            json!({ "data": [{
-                "id": "vendor/model",
-                "name": "Vendor Model",
-                "context_length": 200000,
-                "architecture": { "input_modalities": ["text"], "output_modalities": ["text"] },
-                "pricing": { "prompt": "0.000001", "completion": "0.000005" },
-                "supported_parameters": ["tools"],
-            }] }),
-        )
+        prices_of(&["vendor/model"])
+    }
+
+    /// OpenRouter's catalog with `models`, each priced as `vendor/model` is.
+    fn prices_of(models: &[&str]) -> Reply {
+        let data: Vec<Value> = models
+            .iter()
+            .map(|id| {
+                json!({
+                    "id": id,
+                    "name": "Vendor Model",
+                    "context_length": 200000,
+                    "architecture": { "input_modalities": ["text"], "output_modalities": ["text"] },
+                    "pricing": { "prompt": "0.000001", "completion": "0.000005" },
+                    "supported_parameters": ["tools"],
+                })
+            })
+            .collect();
+        Reply::json(200, json!({ "data": data }))
+    }
+
+    /// `harness`, with its price list read from the fake as request 0 (`prices`, then
+    /// `script`): a chat started through the API is a chat with the Director, whose allowance
+    /// needs the price of each call (`read_prices_from_the_fake`).
+    async fn priced_harness(prices: Reply, mut script: Vec<Reply>) -> Harness {
+        script.insert(0, prices);
+        let mut h = harness(script).await;
+        read_prices_from_the_fake(&mut h);
+        h
     }
 
     /// Gives `h` a chat whose price list is read from `h.fake`, as the next reply of its script,
@@ -12214,9 +12215,10 @@ mod tests {
         );
     }
 
-    /// Makes `session` its account's foreman with a budget of `budget` nanodollars, and a reply
-    /// limit of 1000 tokens: a call to `vendor/model` with a prompt under 3000 tokens can then
-    /// cost between $0.005 and $0.008.
+    /// Makes `session` a chat with its account's Director, as every chat the user starts is, with
+    /// an allowance of `budget` nanodollars per message (`budget`), and a reply limit of 1000
+    /// tokens: a call to `vendor/model` with a prompt under 3000 tokens can then cost between
+    /// $0.005 and $0.008.
     async fn make_foreman(h: &Harness, session: i64, budget: i64) {
         h.db.call(move |conn| {
             conn.execute(
@@ -12251,7 +12253,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_foreman_stops_before_a_call_its_budget_cant_hold_and_goes_on_once_it_is_raised() {
+    async fn a_chat_stops_before_a_call_its_allowance_cant_hold_and_your_next_message_renews_it() {
         let mut h = harness(vec![
             vendor_model_prices(),
             search_costing(0.006),
@@ -12274,12 +12276,13 @@ mod tests {
         );
         assert!(
             notice.ends_with(
-                "and this chat's budget of $0.01 has $0.004 left. Raise the budget, then send a \
-                 message to go on."
+                "and this chat's allowance of $0.01 per message has $0.004 left. Send a message \
+                 to go on."
             ),
             "{notice}"
         );
         assert_eq!(h.fake.seen().len(), 2, "the price list and one call");
+        assert_eq!(paused_of(&h, SESSION).await, Some(Paused::Budget));
         assert_eq!(
             agent_budget(&h, SESSION).await,
             Some(AgentBudget {
@@ -12291,6 +12294,17 @@ mod tests {
             })
         );
 
+        // No raise: the message starts a fresh allowance, of which the reply spent $0.0000125.
+        let entries = h.say("go on").await;
+        assert_eq!(kinds(&entries)[4..], ["user", "assistant"]);
+        assert_eq!(h.fake.seen().len(), 3);
+        assert_eq!(paused_of(&h, SESSION).await, None);
+        assert_eq!(
+            agent_budget(&h, SESSION).await.map(|b| (b.spent, b.left)),
+            Some((usd(12_500), usd(10_000_000 - 12_500)))
+        );
+
+        // Config changes this chat's allowance.
         let uri = format!("/sessions/{SESSION}");
         let raise = Some(json!({ "budget": 20_000_000 }));
         let (status, body) = call(&app(&h), Method::PATCH, &uri, raise).await;
@@ -12298,9 +12312,6 @@ mod tests {
             (status, &body["budget"]),
             (StatusCode::OK, &json!(20_000_000))
         );
-        let entries = h.say("go on").await;
-        assert_eq!(kinds(&entries)[4..], ["user", "assistant"]);
-        assert_eq!(h.fake.seen().len(), 3);
     }
 
     #[tokio::test]
@@ -12438,9 +12449,13 @@ mod tests {
             notice.starts_with("Stopped: the next call could cost up to $0.0"),
             "{notice}"
         );
-        // The two replies cost $0.0000125 each.
+        // Each reply cost $0.0000125, and only the one since the user's last message counts. A
+        // message alone can't make room for a call that costs more than the whole allowance.
         assert!(
-            notice.contains("this chat's budget of $0.004 has $0.003975 left."),
+            notice.ends_with(
+                "this chat's allowance of $0.004 per message has $0.0039875 left. Raise the \
+                 allowance, then send a message to go on."
+            ),
             "{notice}"
         );
         assert_eq!(h.fake.seen().len(), 3, "no summary call");
@@ -12494,30 +12509,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_worker_stops_at_its_foremans_budget_when_that_has_less_left_than_its_own() {
+    async fn a_worker_stops_at_its_foremans_allowance_when_that_has_less_left_than_its_budget() {
         let mut h = harness(vec![vendor_model_prices()]).await;
         read_prices_from_the_fake(&mut h);
         make_foreman(&h, SESSION, 10_000_000).await;
         let worker = hire(&h, SESSION, "worker", 50_000_000).await;
-        // The foreman's own calls have spent $0.006 of its $0.01.
+        // Since the user's message, the foreman's own calls have spent $0.006 of its $0.01.
         h.db.call(|conn| {
-            conn.execute(
-                "INSERT INTO chat_entries
+            conn.execute_batch(
+                "INSERT INTO chat_entries (session_id, kind, text) VALUES (1, 'user', 'hire one');
+                 INSERT INTO chat_entries
                      (session_id, kind, model, provider, tool_calls, cost_nanos)
-                 VALUES (1, 'assistant', 'm', 'openrouter', '[]', 6000000)",
-                [],
+                 VALUES (1, 'assistant', 'm', 'openrouter', '[]', 6000000);",
             )
         })
         .await
         .unwrap();
 
-        let entries = h.say_in(worker, "go").await;
+        // A brief, not the user's word: a message from the user would renew the allowance.
+        brief_by_hand(&h, worker, SESSION).await;
+        h.chat.wait_for_turn(worker).await;
+        let entries = h.transcript_of(worker).await;
         assert_eq!(kinds(&entries), ["user", "notice"]);
         let notice = notice_text(&entries[1]);
         assert!(
             notice.ends_with(
-                "and the budget of director #1 (test) of $0.01 has $0.004 left. Raise the budget, \
-                 then send a message to go on."
+                "and the allowance of director #1 (test) of $0.01 per message has $0.004 left. \
+                 Send a message to go on."
             ),
             "{notice}"
         );
@@ -12548,7 +12566,8 @@ mod tests {
         assert_eq!(kinds(&entries), ["user", "notice"]);
         let notice = notice_text(&entries[1]);
         assert!(
-            notice.contains("and the budget of director #1 (test) of $0.01 has $0.00"),
+            notice
+                .contains("and the allowance of director #1 (test) of $0.01 per message has $0.00"),
             "{notice}"
         );
         // Its report wakes the foreman, whose call doesn't fit either while the first holds.
@@ -12932,7 +12951,7 @@ mod tests {
         let entries = h.say("go").await;
         assert!(
             notice_text(entries.last().unwrap())
-                .ends_with("left. Raise the budget, then send a message to go on."),
+                .ends_with("left. Raise the allowance, then send a message to go on."),
             "{entries:?}"
         );
         assert_eq!(paused_of(&h, SESSION).await, Some(Paused::Budget));
@@ -13806,11 +13825,13 @@ mod tests {
 
         let got = results(&h.say("look").await);
         let seen: Value = serde_json::from_str(&got[0].1).unwrap();
-        // The call that asked for it cost $0.0000125.
+        // The call that asked for it cost $0.0000125. A chat with the Director's budget is an
+        // allowance per message.
         assert_eq!(
             seen["your_budget"],
             json!({ "budget": "$0.10", "spent": "$0.0000125", "held_for_calls_in_flight": "$0.00",
-                    "left": "$0.0999875", "capped_by": null })
+                    "left": "$0.0999875", "capped_by": null,
+                    "renews": "with each message from the user" })
         );
         assert_eq!(
             seen["machines"],
@@ -14016,7 +14037,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_foreman_is_started_once_per_account_with_a_budget_and_is_told_its_role() {
+    async fn every_chat_you_start_is_a_chat_with_your_director_with_your_allowance() {
         // Its first turn stops before any call: the harness's prices can't be read.
         let h = harness(vec![]).await;
         let app = app(&h);
@@ -14027,52 +14048,61 @@ mod tests {
                 .extend(fields.as_object().unwrap().clone());
             Some(body)
         };
-        for (fields, why) in [
-            (json!({ "role": "foreman" }), "a Director needs a budget"),
-            (
-                json!({ "role": "foreman", "budget": 0 }),
-                "budget must be more than 0",
-            ),
-            (json!({ "budget": 1 }), "only an agent has a budget"),
-            (
-                json!({ "role": "worker", "budget": 1 }),
-                "only a Director is started here",
-            ),
-        ] {
-            let (status, body) = call(&app, Method::POST, "/sessions", new(fields.clone())).await;
-            assert_eq!(status, StatusCode::BAD_REQUEST, "{fields}");
-            assert!(body["error"].as_str().unwrap().starts_with(why), "{body}");
+        // Neither is the client's to say any more.
+        for fields in [json!({ "role": "foreman" }), json!({ "budget": 1 })] {
+            let (status, _) = call(&app, Method::POST, "/sessions", new(fields.clone())).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{fields}");
         }
 
-        let foreman = json!({ "role": "foreman", "budget": 2_000_000_000 });
-        let (status, body) = call(&app, Method::POST, "/sessions", new(foreman.clone())).await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-        assert_eq!(body["session"]["role"], "foreman");
-        assert_eq!(body["session"]["budget"], 2_000_000_000);
-        let id = body["session"]["id"].as_i64().unwrap();
-        h.chat.wait_for_turn(id).await;
-        let prompt = |session: i64| h.db.call(move |conn| chat_store::frozen(conn, session));
-        let told = prompt(id).await.unwrap().unwrap().system;
-        assert!(
-            told.starts_with(&format!(
-                "{}\n\n{}\n\nEnvironment:",
-                context::BASE_PROMPT,
-                context::FOREMAN_PROMPT
-            )),
-            "{told}"
-        );
-
-        // A second one is refused, and nothing of it is stored.
-        let (status, body) = call(&app, Method::POST, "/sessions", new(foreman)).await;
-        assert_eq!(status, StatusCode::CONFLICT);
-        assert_eq!(
-            body["error"],
-            format!("you have a Director already: chat {id}")
-        );
+        // The first with the default allowance, the second with the one the account set since.
+        let mut chats = Vec::new();
+        for allowance in [crate::director::DEFAULT_ALLOWANCE_NANOS, 2_000_000_000] {
+            let user = h.user;
+            h.db.call(move |conn| {
+                conn.execute(
+                    "INSERT INTO director_settings (user_id, allowance_nanos) VALUES (?1, ?2)
+                     ON CONFLICT (user_id) DO UPDATE SET allowance_nanos = excluded.allowance_nanos",
+                    rusqlite::params![user.0, allowance],
+                )
+            })
+            .await
+            .unwrap();
+            let (status, body) = call(&app, Method::POST, "/sessions", new(json!({}))).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+            assert_eq!(
+                (&body["session"]["role"], &body["session"]["budget"]),
+                (&json!("foreman"), &json!(allowance)),
+            );
+            chats.push(body["session"]["id"].as_i64().unwrap());
+        }
         let (_, listed) = call(&app, Method::GET, "/sessions", None).await;
-        assert_eq!(listed.as_array().unwrap().len(), 2);
+        assert_eq!(listed.as_array().unwrap().len(), 3);
+        // Each is told it's the Director, and offered its agents.
+        for &chat in &chats {
+            h.chat.wait_for_turn(chat).await;
+            let frozen =
+                h.db.call(move |conn| chat_store::frozen(conn, chat))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert!(
+                frozen.system.starts_with(&format!(
+                    "{}\n\n{}\n\nEnvironment:",
+                    context::BASE_PROMPT,
+                    context::FOREMAN_PROMPT
+                )),
+                "{}",
+                frozen.system
+            );
+            let names: Vec<&str> = frozen.tools.iter().map(|tool| tool.name.as_str()).collect();
+            assert!(
+                names.ends_with(&["agents_delegate", "agents_overview"]),
+                "{names:?}"
+            );
+        }
+        let id = chats[0];
 
-        // Its budget changes; a plain chat has none to change.
+        // One chat's allowance changes in its Config.
         let patch = |session: i64, fields: Value| {
             let app = app.clone();
             async move {
@@ -14092,25 +14122,47 @@ mod tests {
         );
         let (status, _) = patch(id, json!({ "budget": 0 })).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        let (status, body) = patch(SESSION, json!({ "budget": 1 })).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(
-            body["error"],
-            "only an agent has a budget, and this is a plain chat"
-        );
         let (_, context) = call(&app, Method::GET, &format!("/sessions/{id}/context"), None).await;
         assert_eq!(
             context["agent"],
             json!({ "budget": 3_000_000_000_i64, "spent": 0, "reserved": 0,
                     "left": 3_000_000_000_i64, "capped_by": null })
         );
-        let (_, context) = call(
-            &app,
-            Method::GET,
-            &format!("/sessions/{SESSION}/context"),
-            None,
-        )
+    }
+
+    /// A chat from before every chat was the Director's: its next message writes it a fresh
+    /// system prompt that says so, even when no new tool would.
+    #[tokio::test]
+    async fn a_plain_chat_made_the_directors_is_told_so_at_its_next_message() {
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            text_reply("Plain."),
+            text_reply("Director."),
+        ])
         .await;
-        assert_eq!(context["agent"], Value::Null);
+        read_prices_from_the_fake(&mut h);
+        h.say("first").await;
+        // What migration 41 does to it; its agents hidden, so no tool is new.
+        make_foreman(&h, SESSION, 100_000_000).await;
+        patch_tools(&h, SESSION, json!({ "hidden_toolsets": ["agents"] })).await;
+        h.say("second").await;
+
+        let systems: Vec<String> = h
+            .full_transcript_of(SESSION)
+            .await
+            .into_iter()
+            .filter_map(|entry| match entry {
+                ChatEntry::System { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(systems.len(), 2, "{systems:?}");
+        assert!(!systems[0].contains(context::FOREMAN_PROMPT));
+        assert!(
+            systems[1].contains(context::FOREMAN_PROMPT),
+            "{}",
+            systems[1]
+        );
+        assert_eq!(h.request_tools(1), h.request_tools(2));
     }
 }

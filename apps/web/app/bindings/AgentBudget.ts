@@ -5,9 +5,14 @@ import type { UsdNanos } from "./UsdNanos";
 /**
  * An agent's budget, as its Config tab shows it.
  */
-export type AgentBudget = { budget: UsdNanos, 
+export type AgentBudget = { 
 /**
- * What its model calls and their reviews have cost, and every agent's below it.
+ * A chat with the Director's: its allowance per message from the user.
+ */
+budget: UsdNanos, 
+/**
+ * What its model calls and their reviews have cost, and every agent's below it; a chat with
+ * the Director's, since the user's last message in its tree.
  */
 spent: UsdNanos, 
 /**
