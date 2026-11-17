@@ -6,4 +6,3 @@ node_modules/
 .env
 apps/web/build/
 apps/web/.react-router/
-apps/desktop/src-tauri/gen/

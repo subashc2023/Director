@@ -3,8 +3,8 @@
 ## Today
 
 ```
- browser (LAN/Tailscale later) ─┐                   ┌─ SQLite (data/director.db)
- desktop app (Tauri) ───────────┼── HTTP /api ── directord ─┼─ OpenRouter: account and catalog API
+ browser, or installed (PWA) ──┐                   ┌─ SQLite (data/director.db)
+                                ├── HTTP /api ── directord ─┼─ OpenRouter: account and catalog API
  later: TUI, Discord, SMS, ... ─┘        │          └─ the Director's model: OpenRouter or Ollama
                                          │             (chat completions), OpenAI (Responses
                                          │             API), or Anthropic (Messages API)
@@ -422,10 +422,10 @@ features:
 ## Decisions
 
 **1. The daemon is the product; every interface is a client.** The back-office box runs
-`directord` as a service with nobody logged in. The web UI, desktop app, a future TUI and chat
-channels all go through the same API, so a conversation can start on a phone and continue at a
-desk. *Rejected:* putting the core inside the Tauri app's Rust process. It would stop when the
-window closes and couldn't serve Discord or a browser.
+`directord` as a service with nobody logged in. The web UI, a future TUI and chat channels all go
+through the same API, so a conversation can start on a phone and continue at a desk. *Rejected:*
+putting the core inside a desktop app's process. It would stop when the window closes and
+couldn't serve Discord or a browser.
 
 **2. One process, one SQLite file.** A single box serving one business runs tens of agents and
 thousands of events a day, which SQLite in WAL mode handles easily. It needs no other server to
@@ -497,7 +497,9 @@ in the daemon, which would mean certificates and their renewal in the daemon too
 - **A bearer token in `localStorage`.** Script can read it, so an XSS bug could steal it.
 - **JWTs.** They can't be revoked before they expire.
 
-**5. The desktop app shows the daemon's own UI.**
+**5. The desktop app shows the daemon's own UI.** *Retired 2026-11-17 with the app itself
+(`plans/polish-run.md`): the web UI installed as an app (PWA) does the same, on phones too. Kept
+as the record of why a client must share the daemon's origin.*
 
 - **How it starts.** The packaged app bundles only a "connecting" page. It polls
   `http://127.0.0.1:7777/api/health`, then navigates the window to the daemon's origin.

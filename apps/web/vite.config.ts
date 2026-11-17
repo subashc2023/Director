@@ -5,7 +5,7 @@ export default defineConfig({
   plugins: [reactRouter()],
   server: {
     // Next to the daemon's 7777, and off Vite's default 5173 so other projects' dev servers
-    // don't collide. Strict because the desktop app's devUrl expects exactly this port.
+    // don't collide. Strict because the README sends you to exactly this port.
     port: 7778,
     strictPort: true,
     proxy: {

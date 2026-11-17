@@ -135,7 +135,7 @@ select:disabled {
 }
 
 /*
- * Where the browser has the customizable select (Chromium, so the desktop app's WebView2 too),
+ * Where the browser has the customizable select (Chromium),
  * the open list is themed like the menus. Elsewhere selects keep the browser's own list.
  */
 @supports (appearance: base-select) {

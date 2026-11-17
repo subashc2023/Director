@@ -38,15 +38,13 @@ product goes.
 | `crates/director-machine`| What touches a computer's disk (file tools, folder checks), the model calls a machine forwards to its model server, and the `director-machine` program that serves both to a daemon elsewhere. |
 | `apps/web`               | The UI (React Router 8 in SPA mode, React 19, TypeScript).                   |
 | `apps/web/app/bindings`  | TypeScript types generated from the daemon's Rust API types. Don't edit.     |
-| `apps/desktop/src-tauri` | The desktop app (Tauri 2): a native window around the same UI.               |
 | `deploy/`                | Running the daemon as a service on a Debian server: units, Caddy, backups, install and upgrade (see Hosting). |
 | `scripts/`               | `release-linux.ps1`: the Linux release that `deploy/upgrade.sh` installs.    |
 | `docs/`                  | Architecture and decisions.                                                  |
 
 ## Prerequisites
 
-Rust 1.90+, Node 22+, pnpm (version pinned in `package.json`), and the
-[Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for the desktop app.
+Rust 1.90+, Node 22+, and pnpm (version pinned in `package.json`).
 
 ```bash
 pnpm install
@@ -65,14 +63,8 @@ Then pick a client:
 - **Web UI with hot reload:** `pnpm web`, then open http://localhost:7778 (Vite proxies `/api`).
 - **Web UI as deployed:** `pnpm --filter @director/web build`, restart the daemon, and open
   http://127.0.0.1:7777. The daemon serves `apps/web/build/client` when it exists, using the
-  compressed copies the build writes beside each file.
-- **Desktop app:** `pnpm desktop` (Tauri dev mode, hot reload, through Vite).
-- **Desktop app, packaged:** `pnpm --filter @director/desktop tauri build`. Installers land in
-  `target/release/bundle/`.
-  - The packaged app bundles only a "connecting" page (`apps/desktop/connecting/`). When the
-    daemon at `http://127.0.0.1:7777` answers, the page opens the UI the daemon serves.
-  - So build the web UI for the daemon, as above.
-  - The login cookie works because the UI and the API share one origin.
+  compressed copies the build writes beside each file. Installed as an app from the browser, it
+  opens in its own window.
 
 The first time you open the UI it asks you to create the owner account, with a password of 15 to
 256 characters. After that, accounts are made with an invite: in Settings → Organizations, make
