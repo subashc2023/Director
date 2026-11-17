@@ -40,7 +40,7 @@ impl ScopedPath {
 
 /// Files that usually hold secrets, by lowercased name. A name may end in `*`, matching any
 /// rest: `.env*` covers `.env.local`; `*` may also start it, as in `*.pem`.
-const PROTECTED_NAMES: &[&str] = &[
+pub(crate) const PROTECTED_NAMES: &[&str] = &[
     ".env*",
     "*.pem",
     "*.key",
@@ -51,7 +51,7 @@ const PROTECTED_NAMES: &[&str] = &[
     ".git-credentials",
 ];
 /// Directories whose every file is protected, by lowercased name.
-const PROTECTED_DIRS: &[&str] = &[".ssh", ".aws", ".gnupg"];
+pub(crate) const PROTECTED_DIRS: &[&str] = &[".ssh", ".aws", ".gnupg"];
 
 /// Where `requested` (absolute, or relative to the first folder) leads, if it exists and is
 /// inside one of the chat's `folders` (as stored, resolved); otherwise why not, as a message for

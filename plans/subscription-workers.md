@@ -677,3 +677,51 @@ balance didn't move):
   harness's version, its problems in red, and its warnings folded.
 - Tried for real on a scratch config (`DIRECTOR_MACHINE_CONFIG`): Codex 0.153.4 with the
   49-rules warning, Claude Code 2.1.316 with "isn't signed in here". Probes cost nothing.
+
+### Steps 3 and 4: the relay, and running a harness (built)
+
+- `Relay::stream` takes `impl Into<Op>` (step 3, a refactor), and begins on `Started` as on
+  `Head` (status 200).
+- The machine's `harness_runs`: `Op::Harness` checks the shell switch, the lock, the folders
+  (all shared, all folders, the first is where it runs), the harness offered and probed, the
+  launch's plain values, and `MAX_RUNNING` (4); then `Started`, whole lines as body frames, and
+  `End` with the exit status and the last 2,000 bytes of its error output.
+- **Interface change:** `Op::HarnessWrite`'s `line` is `Option<String>`: `None` closes the CLI's
+  input, which is how both CLIs are told they're done (a Codex app-server runs until then).
+- Killed whole (job object / process group) on `Abort`, the link's end, the lock, the shell
+  turned off, and a line over 8 MiB. The test that a dropped run leaves nothing running uses a
+  grandchild that writes a marker; it fails when the tree leaks.
+
+### Server design notes for steps 5 to 8 (decided while building; read before continuing)
+
+- **Modules:** `directord/src/harness.rs` (the driver and `Event`), `harness/claude.rs`,
+  `harness/codex.rs` (pure: a line in, events and lines to write out).
+- **Stored calls keep the CLI's own names** (Claude `Bash {command, description}`, `Edit`, …;
+  Codex `shell {command, cwd}`, `apply_patch {changes}`, MCP tools) and ids, so the transcript
+  and the approval card (keyed by call id, `awaiting_approval`) show what the CLI did. Only the
+  decision maps them to Director's tools: a command to `shell_run {command, cwd}` (policy, then
+  the sentinel), an edit to `files_edit`/`files_write` by path (protected names ask), anything
+  else asks.
+- **An ask:** the CLI's call is stored as its reply's call first (Claude sends the `assistant`
+  `tool_use` before `can_use_tool`; Codex sends `item/started` before its approval request),
+  then `sessions::set_awaiting(call id)`, the CLI is answered deny + `interrupt` (Claude) or
+  `cancel` (Codex), and the turn ends. `Start::Approved(call_id)` starts a harness turn whose
+  input is "You may now make that call: …" and allows that same command in the same folder (or
+  that same path) once in that turn, without review. Check what Claude writes as the denied
+  call's `tool_result` (step 1's Claude recording) before relying on `unanswered_calls`.
+- **Tokens:** the turn's usage (Claude `result.usage`; Codex's last
+  `thread/tokenUsage/updated` `total`) goes on the turn's last stored reply (a new
+  `chat_store` update); every reply is stored with `cost_nanos` 0.
+- **Writes** go `Op::HarnessWrite { harness: <the Op::Harness request id> }`, so `Streamed`
+  exposes its id.
+- **Codex's opening:** `initialize` → `initialized` → `thread/start` (`cwd`, `sandbox:
+  "workspace-write"`, `approvalPolicy: "untrusted"`, `approvalsReviewer: "user"`, `model`,
+  `developerInstructions`) or `thread/resume` (`threadId` + the same) → `turn/start` (`input:
+  [{type: "text", text}]`, `effort`, `sandboxPolicy: {type: "workspaceWrite", writableRoots:
+  <folders>, networkAccess: false}`). Approval answers: `{id, result: {decision:
+  "accept"|"decline"|"cancel"}}`. A file change's paths come from its `item/started`.
+- **Claude's input:** a user message is `{"type":"user","message":{"role":"user","content":
+  <text>},"parent_tool_use_id":null,"session_id":""}`; a decision is `{"type":
+  "control_response","response":{"subtype":"success","request_id":…,"response":{"behavior":
+  "allow","updatedInput":…}}}` or `{"behavior":"deny","message":…,"interrupt":true|false}`;
+  Stop sends `{"type":"control_request","request_id":…,"request":{"subtype":"interrupt"}}`.

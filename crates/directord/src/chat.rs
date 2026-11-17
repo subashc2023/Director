@@ -4158,7 +4158,8 @@ async fn run_tool(
                 | Answer::Made(_)
                 | Answer::Challenge(_)
                 | Answer::Lock(_)
-                | Answer::Forgot,
+                | Answer::Forgot
+                | Answer::Written(_),
             ) => (
                 Outcome::error("the machine's answer isn't a tool's result"),
                 None,

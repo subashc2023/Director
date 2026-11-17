@@ -9,7 +9,7 @@
 //! forwards a server's model calls to the model server a machine offers. `lock` keeps a machine
 //! closed until its owner's passkey opens it. `mcp_servers` runs the MCP servers a machine's
 //! owner set up there, and `mcp` talks to each. `harness` offers the coding CLIs (Claude Code,
-//! Codex) its owner signed in to there.
+//! Codex) its owner signed in to there, and `harness_runs` runs them for chats.
 //!
 //! The server, `directord`, calls `serve` in process for its own disk. The `director-machine`
 //! program calls it for requests from a server elsewhere, so both run the same code.
@@ -19,6 +19,7 @@ pub mod file_tools;
 pub mod folders;
 mod fs_scope;
 pub mod harness;
+pub mod harness_runs;
 pub mod jobs;
 pub mod lock;
 pub mod mcp;

@@ -44,6 +44,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use director_machine::folders::{self, Roots, SharedFolder};
 use director_machine::harness::{self, HarnessConfig, HarnessKind, Harnesses};
+use director_machine::harness_runs;
 use director_machine::lock::{self as lock, AccountPasskey, Lock, LockState};
 use director_machine::mcp;
 use director_machine::mcp_servers::{self, McpConfig, Servers};
@@ -1543,6 +1544,8 @@ async fn serve_link(
     let _ = out.send(Sent::Message(snapshot)).await;
     // The model calls running, by request id, for `Abort`.
     let mut calls: HashMap<u64, AbortHandle> = HashMap::new();
+    // The harnesses running, by request id, for `Abort` and the link's end.
+    let mut runs: HashMap<u64, AbortHandle> = HashMap::new();
     let mut check_config = tokio::time::interval_at(
         tokio::time::Instant::now() + CHECK_CONFIG_EVERY,
         CHECK_CONFIG_EVERY,
@@ -1563,6 +1566,7 @@ async fn serve_link(
                 }
             }
             calls.retain(|_, call| !call.is_finished());
+            runs.retain(|_, run| !run.is_finished());
             let next = tokio::select! {
                 next = tokio::time::timeout_at(heard + SILENT_FOR, stream.next()) => next,
                 Ok(()) = catalog.changed() => {
@@ -1673,6 +1677,23 @@ async fn serve_link(
                         let _ = out.send(Sent::Message(reply)).await;
                     });
                 }
+                Read::Request(Request {
+                    id,
+                    op: Op::Harness { folders, launch },
+                }) => {
+                    let (shared, harnesses) = (Arc::clone(shared), Arc::clone(harnesses));
+                    let what = launch.kind().label();
+                    let run = answering.spawn(async move {
+                        let started = Instant::now();
+                        harness_runs::serve_run(&shared, &harnesses, id, folders, *launch, &out)
+                            .await;
+                        eprintln!(
+                            "director-machine: {what} ended ({} s)",
+                            started.elapsed().as_secs()
+                        );
+                    });
+                    runs.insert(id, run);
+                }
                 Read::Request(request) => {
                     let shared = Arc::clone(shared);
                     answering.spawn(async move {
@@ -1688,6 +1709,10 @@ async fn serve_link(
                     if let Some(call) = calls.remove(&id) {
                         call.abort();
                         eprintln!("director-machine: ended a model call the server gave up on");
+                    } else if let Some(run) = runs.remove(&id) {
+                        // Its process tree is killed as its task is dropped.
+                        run.abort();
+                        eprintln!("director-machine: stopped a harness the server ended");
                     }
                 }
                 Read::Refused(reply) => {
@@ -1699,9 +1724,18 @@ async fn serve_link(
             }
         }
     };
-    let lost = tokio::select! {
-        lost = read => lost,
-        ended = &mut write => return ended,
+    let ended = tokio::select! {
+        lost = read => Ok(lost),
+        ended = &mut write => Err(ended),
+    };
+    // A harness doesn't outlive its link, however it ends: nobody could answer what it asks, and
+    // a server that links again starts another.
+    for run in runs.values() {
+        run.abort();
+    }
+    let lost = match ended {
+        Ok(lost) => lost,
+        Err(ended) => return ended,
     };
     if let Some(why) = lost {
         return Ended::Lost(why);
@@ -2053,6 +2087,8 @@ fn describe(op: &Op) -> String {
         Op::Forget { call_ids } => format!("forgot {} ended job(s)", call_ids.len()),
         Op::LoadContext { folders } => format!("read context in {} folder(s)", folders.len()),
         Op::Model { call } => describe_call(call),
+        Op::Harness { launch, .. } => format!("ran {}", launch.kind().label()),
+        Op::HarnessWrite { .. } => "wrote to a harness".to_owned(),
         Op::MakeFolder { .. } => "made a folder".to_owned(),
         Op::UnlockStart => "started an unlock".to_owned(),
         Op::UnlockFinish { .. } => "checked an unlock".to_owned(),

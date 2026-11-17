@@ -17,6 +17,7 @@ use crate::context::{LoadedFile, SkillRef};
 use crate::file_tools::FileTool;
 use crate::folders::{self, FolderListing, Roots, SharedFolder};
 use crate::harness::HarnessReport;
+use crate::harness_runs::{Launch, Runs};
 use crate::jobs::{Job, Jobs, StartCall};
 use crate::lock::{Challenge, Lock, LockState};
 use crate::mcp_servers::Calls;
@@ -105,8 +106,14 @@ pub enum FromMachine {
         event_stream: bool,
         retry_after_secs: Option<u64>,
     },
-    /// Model call `id` is over. `error`: it failed first, because the model server couldn't be
-    /// reached (no `Head` came) or its reply broke off.
+    /// Harness `id` (`Op::Harness`) started: its output follows in body frames, whole lines,
+    /// then `End`.
+    Started {
+        id: u64,
+    },
+    /// Model call or harness `id` is over. `error`: it failed first, because the model server
+    /// couldn't be reached (no `Head` came) or its reply broke off; or the harness exited with an
+    /// error, broke a limit, or was stopped on the machine.
     End {
         id: u64,
         error: Option<String>,
@@ -245,6 +252,16 @@ pub enum Op {
     /// A call to the model server the machine offers (`models`), answered with `Head`, body
     /// frames and `End`, or with `Refused` when it offers none (`serve`'s answer).
     Model { call: ModelCall },
+    /// Starts a harness (`harness_runs`): its CLI runs in `folders` (the first is where), as
+    /// `launch` says, answered with `Started`, body frames and `End`, or a refusal
+    /// (`harness_runs::serve_run`). `ToMachine::Abort` kills it. Boxed: it's the largest op.
+    Harness {
+        folders: Vec<String>,
+        launch: Box<Launch>,
+    },
+    /// Writes `line` to the input of harness `harness` (the id of the `Harness` request that
+    /// started it); `None` closes its input, which tells a CLI it's done. Answered `Written`.
+    HarnessWrite { harness: u64, line: Option<String> },
     /// The folder menu's New folder: makes the folder `name` (one plain part) in `parent`, which
     /// must be served and is resolved as `ListFolder`'s path is. One level only; an existing
     /// folder is refused (`folders::make_folder`). Answered `Made`.
@@ -293,6 +310,9 @@ pub enum Answer {
     Lock(LockState),
     /// To `Forget`.
     Forgot,
+    /// To `HarnessWrite`: whether the line was queued for the harness's input; false when it
+    /// isn't running, has 64 lines queued, or the line holds a line break.
+    Written(bool),
 }
 
 /// What a machine's owner set on it, which no server can change.
@@ -348,6 +368,9 @@ pub struct Shared {
     pub jobs: Arc<Jobs>,
     /// The MCP calls running here, for `Cancel`; only the `director-machine` program runs any.
     pub mcp_calls: Calls,
+    /// The harnesses running here, for `HarnessWrite` and the lock; only the
+    /// `director-machine` program runs any.
+    pub harness_runs: Runs,
 }
 
 impl Shared {
@@ -364,6 +387,7 @@ impl Shared {
             shells: Shells::default(),
             jobs: Arc::default(),
             mcp_calls: Calls::default(),
+            harness_runs: Runs::default(),
         }
     }
 
@@ -397,9 +421,11 @@ impl Shared {
             self.shells.cancel_all();
             self.jobs.cancel_all();
             self.mcp_calls.cancel_all();
+            self.harness_runs.cancel_all();
         }
         if !limits.shell {
             self.jobs.cancel_all();
+            self.harness_runs.cancel_all();
         }
         *serving = Ok(Arc::new(Serving { roots, limits }));
     }
@@ -540,6 +566,10 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
         Op::Forget { .. } => Answer::Forgot,
         // The director-machine program answers these before they get here.
         Op::McpCall { .. } => Answer::Refused(NO_MCP.to_owned()),
+        Op::Harness { .. } => Answer::Refused(NO_HARNESS.to_owned()),
+        Op::HarnessWrite { harness, line } => {
+            Answer::Written(shared.harness_runs.write(harness, line))
+        }
         Op::LoadContext { folders } => Answer::Context(context::load(&folders, data_dir, roots)),
         // A machine that offers a model server answers these before they get here.
         Op::Model { .. } => Answer::Refused(
@@ -570,6 +600,7 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
                 shared.shells.cancel_all();
                 shared.jobs.cancel_all();
                 shared.mcp_calls.cancel_all();
+                shared.harness_runs.cancel_all();
             }
             Answer::Lock(serving.limits.lock_state(now))
         }
@@ -594,15 +625,20 @@ const NO_LOCK: &str = "this machine has no lock; turn it on there with `director
 
 /// Why the server's own disk refuses an MCP call: for the model.
 const NO_MCP: &str = "MCP servers run only on their owner's machines, through director-machine";
+const NO_HARNESS: &str = "harnesses run only on their owner's machines, through director-machine";
 
 /// Whether `op` waits while the machine is locked: everything that reads files, runs a tool or
 /// changes the disk. Listing and checking folders, stopping a shell, forgetting a background
 /// command's end, model calls and the lock's own ops don't.
 fn needs_unlock(op: &Op) -> bool {
     match op {
-        Op::Run { .. } | Op::McpCall { .. } | Op::LoadContext { .. } | Op::MakeFolder { .. } => {
-            true
-        }
+        Op::Run { .. }
+        | Op::McpCall { .. }
+        | Op::LoadContext { .. }
+        | Op::MakeFolder { .. }
+        | Op::Harness { .. } => true,
+        // A running harness is stopped by the lock: a write to one finds none.
+        Op::HarnessWrite { .. } => false,
         Op::ListFolder { .. }
         | Op::CheckFolders { .. }
         | Op::Cancel { .. }
@@ -623,11 +659,14 @@ fn refusal(op: Op, why: String) -> Answer {
         Op::LoadContext { .. } => Answer::Context(Err(why)),
         Op::MakeFolder { .. } => Answer::Made(Err(why)),
         Op::UnlockStart => Answer::Challenge(Err(why)),
+        // A refused write leaves the harness as it was: it isn't served.
+        Op::HarnessWrite { .. } => Answer::Written(false),
         Op::Run { .. }
         | Op::Cancel { .. }
         | Op::Forget { .. }
         | Op::McpCall { .. }
         | Op::Model { .. }
+        | Op::Harness { .. }
         | Op::UnlockFinish { .. }
         | Op::Lock => Answer::Refused(why),
     }

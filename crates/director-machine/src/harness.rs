@@ -221,6 +221,31 @@ impl Harnesses {
         self.publish();
     }
 
+    /// Offering `kind` as `program`, as probed already with nothing found: for tests that run
+    /// a fake CLI.
+    #[cfg(test)]
+    pub(crate) fn offering(kind: HarnessKind, program: PathBuf) -> Arc<Self> {
+        let harnesses = Self::new();
+        let report = HarnessReport {
+            kind,
+            version: String::new(),
+            models: Vec::new(),
+            problems: Vec::new(),
+            warnings: Vec::new(),
+        };
+        harnesses.lock().insert(
+            kind,
+            Probed {
+                config: HarnessConfig { program },
+                probe: Some(Probe {
+                    report,
+                    mcp_servers: Vec::new(),
+                }),
+            },
+        );
+        harnesses
+    }
+
     pub fn reports(&self) -> watch::Receiver<Option<Vec<HarnessReport>>> {
         self.reports.subscribe()
     }

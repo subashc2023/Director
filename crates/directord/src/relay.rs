@@ -332,6 +332,11 @@ impl Relay {
                     retry_after_secs.map(|secs| Duration::from_secs(secs.min(86_400)));
                 return self.begin(machine, id, status, event_stream, retry_after);
             }
+            // A harness that started: its body is its CLI's lines. 200, as a model call that
+            // began well.
+            Sent::Message(FromMachine::Started { id }) => {
+                return self.begin(machine, id, 200, false, None);
+            }
             Sent::Message(FromMachine::End { id, error }) => match self.end(machine, id, &error) {
                 Some(Some(body)) => (body, Piece::End(error)),
                 Some(None) => return true,
@@ -1076,6 +1081,54 @@ mod tests {
         // Ended well, so nothing is aborted.
         let next = tokio::time::timeout(TOOL, link.next()).await;
         assert!(next.is_err(), "nothing to write: {next:?}");
+    }
+
+    /// A harness streams as a model call does, beginning with `Started`: its CLI's lines, then
+    /// its end, which may carry its error.
+    #[tokio::test(start_paused = true)]
+    async fn a_harness_streams_its_lines_from_its_start_to_its_end() {
+        use director_machine::harness_runs::Launch;
+
+        let relay = Relay::default();
+        let link = relay.open(LAPTOP, None);
+        let harness = Op::Harness {
+            folders: vec!["/work".to_owned()],
+            launch: Box::new(Launch::Codex),
+        };
+        let (streamed, ()) = tokio::join!(relay.stream(LAPTOP, harness, MODEL), async {
+            let id = match &link.next().await.unwrap()[..] {
+                [
+                    ToMachine::Request(Request {
+                        id,
+                        op: Op::Harness { .. },
+                    }),
+                ] => *id,
+                other => panic!("{other:?}"),
+            };
+            let started = Sent::Message(FromMachine::Started { id });
+            assert!(
+                !relay
+                    .receive(DESKTOP, Sent::Message(FromMachine::Started { id }))
+                    .await
+            );
+            assert!(relay.receive(LAPTOP, started).await);
+            assert!(relay.receive(LAPTOP, piece(id, "{\"a\":1}\n")).await);
+            assert!(
+                relay
+                    .receive(LAPTOP, end(id, Some("it exited (exit code: 1)")))
+                    .await
+            );
+        });
+        let mut streamed = streamed.unwrap();
+        assert_eq!(
+            streamed.chunk().await.unwrap().unwrap(),
+            &b"{\"a\":1}\n"[..]
+        );
+        let err = streamed.chunk().await.unwrap_err();
+        assert_eq!(
+            err,
+            StreamError::Failed("it exited (exit code: 1)".to_owned())
+        );
     }
 
     #[tokio::test(start_paused = true)]
