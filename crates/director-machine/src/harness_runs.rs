@@ -50,7 +50,6 @@ pub enum Launch {
         session: ClaudeSession,
         /// Appended to Claude Code's own system prompt: the role, who hired it, the report.
         prompt: String,
-        edits: Edits,
     },
     /// `codex app-server`: the thread's settings go over its input.
     Codex,
@@ -62,14 +61,6 @@ pub enum Launch {
 pub enum ClaudeSession {
     New(String),
     Resume(String),
-}
-
-/// Whether edits in the chat's folders run unasked (`acceptEdits`) or each asks (`default`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Edits {
-    Run,
-    Ask,
 }
 
 impl Launch {
@@ -135,7 +126,6 @@ pub fn command_line(runnable: &Runnable, folders: &[PathBuf], launch: &Launch) -
         effort,
         session,
         prompt,
-        edits,
     } = launch
     else {
         return harness::codex_arguments(&runnable.mcp_off);
@@ -156,11 +146,11 @@ pub fn command_line(runnable: &Runnable, folders: &[PathBuf], launch: &Launch) -
         "--strict-mcp-config",
         "--tools",
         CLAUDE_TOOLS,
+        // It asks about every edit and every command but read-only ones, and Director decides.
+        // Not `acceptEdits`: that also runs file commands (`mkdir`, `rm`) unasked, past the
+        // sentinel.
         "--permission-mode",
-        match edits {
-            Edits::Run => "acceptEdits",
-            Edits::Ask => "default",
-        },
+        "default",
         "--settings",
     ]
     .map(str::to_owned)
@@ -517,13 +507,12 @@ mod tests {
 
     const LONG: Duration = Duration::from_secs(30);
 
-    fn claude(edits: Edits, session: ClaudeSession) -> Launch {
+    fn claude(session: ClaudeSession) -> Launch {
         Launch::Claude {
             model: "haiku".to_owned(),
             effort: Some("low".to_owned()),
             session,
             prompt: "You are a worker; report when done.".to_owned(),
-            edits,
         }
     }
 
@@ -539,7 +528,7 @@ mod tests {
         let line = command_line(
             &runnable,
             &folders,
-            &claude(Edits::Run, ClaudeSession::New(UUID.to_owned())),
+            &claude(ClaudeSession::New(UUID.to_owned())),
         );
         let after = |flag: &str| {
             let at = line.iter().position(|arg| arg == flag).unwrap();
@@ -553,7 +542,8 @@ mod tests {
         assert_eq!(after("--permission-prompt-tool"), "stdio");
         assert_eq!(after("--permission-prompts"), "host");
         assert_eq!(after("--tools"), CLAUDE_TOOLS);
-        assert_eq!(after("--permission-mode"), "acceptEdits");
+        // Each edit and command asks, so Director decides it.
+        assert_eq!(after("--permission-mode"), "default");
         assert_eq!(
             after("--add-dir"),
             PathBuf::from("/work/lib").display().to_string()
@@ -582,11 +572,11 @@ mod tests {
         ] {
             assert!(ask.contains(&rule), "{rule}: {ask:?}");
         }
-        // Asking about each edit, and resuming.
+        // Resuming.
         let resumed = command_line(
             &runnable,
             &folders[..1],
-            &claude(Edits::Ask, ClaudeSession::Resume(UUID.to_owned())),
+            &claude(ClaudeSession::Resume(UUID.to_owned())),
         );
         let at = resumed
             .iter()
@@ -619,7 +609,6 @@ mod tests {
                 effort: effort.map(str::to_owned),
                 session: ClaudeSession::New(session.to_owned()),
                 prompt: prompt.to_owned(),
-                edits: Edits::Run,
             };
         assert_eq!(
             with("claude-opus-4-8[1m]", Some("xhigh"), UUID, "p").check(),
