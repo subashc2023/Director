@@ -824,7 +824,7 @@ async fn launch(name: &str, config: &McpConfig, probe_wait: Duration) -> Result<
 }
 
 #[cfg(windows)]
-fn tree_of(child: &tokio::process::Child) -> io::Result<Tree> {
+pub(crate) fn tree_of(child: &tokio::process::Child) -> io::Result<Tree> {
     let process = child
         .raw_handle()
         .ok_or_else(|| io::Error::other("it exited at once"))?;
@@ -832,7 +832,7 @@ fn tree_of(child: &tokio::process::Child) -> io::Result<Tree> {
 }
 
 #[cfg(unix)]
-fn tree_of(child: &tokio::process::Child) -> io::Result<Tree> {
+pub(crate) fn tree_of(child: &tokio::process::Child) -> io::Result<Tree> {
     let pid = child
         .id()
         .ok_or_else(|| io::Error::other("it exited at once"))?;

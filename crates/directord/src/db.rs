@@ -896,6 +896,17 @@ const MIGRATIONS: &[&str] = &[
         SET tool_policies = json_set(tool_policies, '$.shell_start',
                                      json_extract(tool_policies, '$.shell_run'))
         WHERE json_extract(tool_policies, '$.shell_run') IS NOT NULL;",
+    // 47: Claude Code and Codex as workers on their owner's machines
+    // (`plans/subscription-workers.md`). `harnesses_json`: the coding CLIs a machine offers, as its
+    // last report said (`FromMachine::Harnesses`, held to the limits by `harness::checked`; JSON:
+    // an array of reports), NULL until it reports, which an older director-machine never does.
+    // `harness_session`: a harness chat's conversation in its CLI (Claude Code's session uuid,
+    // Codex's thread id), NULL until its first turn starts one. Only adds.
+    "ALTER TABLE machines ADD COLUMN harnesses_json TEXT
+        CHECK (harnesses_json IS NULL
+               OR (json_valid(harnesses_json) AND json_type(harnesses_json) = 'array'));
+    ALTER TABLE chat_sessions ADD COLUMN harness_session TEXT
+        CHECK (harness_session IS NULL OR length(harness_session) BETWEEN 1 AND 100);",
 ];
 
 /// The schema version this build writes: the number of migrations.

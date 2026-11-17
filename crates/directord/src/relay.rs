@@ -340,10 +340,13 @@ impl Relay {
                 Some(body) => (body, Piece::Bytes(bytes.into())),
                 None => return false,
             },
-            // `Machines` takes what a machine's MCP servers offer, and its jobs, before they get
-            // here.
+            // `Machines` takes what a machine's MCP servers and harnesses offer, and its jobs,
+            // before they get here.
             Sent::Message(
-                FromMachine::Hello { .. } | FromMachine::Mcp { .. } | FromMachine::Jobs { .. },
+                FromMachine::Hello { .. }
+                | FromMachine::Mcp { .. }
+                | FromMachine::Harnesses { .. }
+                | FromMachine::Jobs { .. },
             ) => return false,
         };
         // An error means the reader is gone; dropping its response ended the call (`withdraw`).

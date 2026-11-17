@@ -15,6 +15,8 @@
 //!     director-machine lock off
 //!     director-machine mcp add <name> [--env KEY=VALUE]... [--cwd <folder>] -- <command> [<arg>...]
 //!     director-machine mcp remove <name>
+//!     director-machine harness add claude|codex [--program <path>]
+//!     director-machine harness remove claude|codex
 //!     director-machine status
 //!     director-machine run
 //!     director-machine install
@@ -23,13 +25,14 @@
 //! `install` starts `run` at login through the OS's service manager (Linux and macOS). `run`
 //! exits 0 once the server says the machine was removed, so the service isn't started again.
 //! `mcp add` sets up an MCP server that `run` runs here, whose tools the owner's chats on this
-//! machine are offered (`mcp_servers`).
+//! machine are offered (`mcp_servers`). `harness add` offers the owner's chats Claude Code or
+//! Codex, signed in here by the owner (`harness`).
 //!
-//! Its config (the server, the machine's token, the shared folders, the model server and the MCP
-//! servers) is `machine.json` in `%APPDATA%\Director` on Windows and `$XDG_CONFIG_HOME/director`
+//! Its config (the server, the machine's token, the shared folders, the model server, the MCP
+//! servers and the harnesses) is `machine.json` in `%APPDATA%\Director` on Windows and `$XDG_CONFIG_HOME/director`
 //! or `~/.config/director` elsewhere, or the file `DIRECTOR_MACHINE_CONFIG` names. Nothing in
-//! that folder is ever served. A running `run` applies a change to its shares, shell, lock and
-//! MCP servers within 2 seconds (`ConfigWatch`); the server, the token and the model server need
+//! that folder is ever served. A running `run` applies a change to its shares, shell, lock, MCP
+//! servers and harnesses within 2 seconds (`ConfigWatch`); the server, the token and the model server need
 //! a restart.
 
 use std::collections::{BTreeMap, HashMap};
@@ -40,6 +43,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use director_machine::folders::{self, Roots, SharedFolder};
+use director_machine::harness::{self, HarnessConfig, HarnessKind, Harnesses};
 use director_machine::lock::{self as lock, AccountPasskey, Lock, LockState};
 use director_machine::mcp;
 use director_machine::mcp_servers::{self, McpConfig, Servers};
@@ -97,6 +101,8 @@ const USAGE: &str = "usage:
   director-machine lock off
   director-machine mcp add <name> [--env KEY=VALUE]... [--cwd <folder>] -- <command> [<arg>...]
   director-machine mcp remove <name>
+  director-machine harness add claude|codex [--program <path>]
+  director-machine harness remove claude|codex
   director-machine status
   director-machine run
   director-machine install
@@ -126,6 +132,9 @@ struct Config {
     /// `director-machine mcp add`, by name. An older program ignores it, running none.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     mcp: BTreeMap<String, McpConfig>,
+    /// `director-machine harness add`, by kind. An older program ignores it, offering none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    harnesses: BTreeMap<HarnessKind, HarnessConfig>,
 }
 
 /// `director-machine lock on`.
@@ -203,6 +212,9 @@ fn main() -> ExitCode {
         ["models", url, "--window", tokens] => models(url, Some(tokens)),
         ["mcp", "add", ref rest @ ..] => parse_mcp_add(rest).and_then(mcp_add),
         ["mcp", "remove", name] => mcp_remove(name),
+        ["harness", "add", kind] => harness_add(kind, None),
+        ["harness", "add", kind, "--program", program] => harness_add(kind, Some(program)),
+        ["harness", "remove", kind] => harness_remove(kind),
         ["status"] => status(),
         ["run"] => run(),
         ["install"] => install(),
@@ -426,6 +438,7 @@ fn join(args: JoinArgs) -> Result<(), String> {
         shell: true,
         lock: None,
         mcp: BTreeMap::new(),
+        harnesses: BTreeMap::new(),
     };
     // Saved before anything else can fail: the code is used up, and the token is the machine's.
     save(&path, &config)?;
@@ -1024,6 +1037,62 @@ fn mcp_remove(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// `harness add <kind> [--program <path>]`: offers Claude Code or Codex to the owner's chats on
+/// this machine, running the program found on PATH, or `program`. Asks it what it offers first,
+/// and says so, so a CLI that isn't signed in is caught here.
+fn harness_add(kind: &str, program: Option<&str>) -> Result<(), String> {
+    let kind = HarnessKind::parse(kind).ok_or(USAGE)?;
+    let program = mcp_servers::resolve_command(program.unwrap_or(kind.name()))?;
+    let path = config_path()?;
+    let mut config = load(&path)?;
+    let probed = runtime()?.block_on(harness::probe(kind, &program, harness::PROBE_WAIT));
+    let replaced = config
+        .harnesses
+        .insert(
+            kind,
+            HarnessConfig {
+                program: program.clone(),
+            },
+        )
+        .is_some();
+    save(&path, &config)?;
+    println!(
+        "{} {} {} at {}. A running director-machine offers it within 2 seconds. The Director \
+         can hire workers on it; each command it runs goes through your chats' rules first.",
+        if replaced { "Replaced" } else { "Added" },
+        kind.label(),
+        probed.report.version,
+        program.display()
+    );
+    print_notes(&probed.report);
+    Ok(())
+}
+
+/// `harness remove <kind>`.
+fn harness_remove(kind: &str) -> Result<(), String> {
+    let kind = HarnessKind::parse(kind).ok_or(USAGE)?;
+    let path = config_path()?;
+    let mut config = load(&path)?;
+    if config.harnesses.remove(&kind).is_none() {
+        return Err(format!("{} isn't offered here", kind.label()));
+    }
+    save(&path, &config)?;
+    println!(
+        "Removed {}. A running director-machine stops offering it within 2 seconds.",
+        kind.label()
+    );
+    Ok(())
+}
+
+fn print_notes(report: &harness::HarnessReport) {
+    for problem in &report.problems {
+        println!("         Problem: {problem}");
+    }
+    for warning in &report.warnings {
+        println!("         Warning: {warning}");
+    }
+}
+
 /// A server's command line for `status` and `mcp add`: never its `--env` values.
 fn shown_command(server: &McpConfig) -> String {
     let mut shown = server.command.display().to_string();
@@ -1092,6 +1161,22 @@ fn status() -> Result<(), String> {
         }
         println!("{line}");
     }
+    if config.harnesses.is_empty() {
+        println!("Harness: none (director-machine harness add claude|codex)");
+    } else {
+        let runtime = runtime()?;
+        for (kind, harness) in &config.harnesses {
+            let probed =
+                runtime.block_on(harness::probe(*kind, &harness.program, harness::PROBE_WAIT));
+            println!(
+                "Harness: {} {} at {}",
+                kind.label(),
+                probed.report.version,
+                harness.program.display()
+            );
+            print_notes(&probed.report);
+        }
+    }
     Ok(())
 }
 
@@ -1127,7 +1212,9 @@ fn run() -> Result<(), String> {
     runtime()?.block_on(async {
         let servers = Servers::new(mcp::PROBE_WAIT, mcp_servers::RESTART_EVERY);
         servers.apply(&config.mcp);
-        serve_server(config, &link, shared, offer, watch, servers).await
+        let harnesses = Harnesses::new();
+        harnesses.apply(&config.harnesses);
+        serve_server(config, &link, shared, offer, watch, servers, harnesses).await
     })
 }
 
@@ -1168,7 +1255,12 @@ impl ConfigWatch {
     /// returns what is served now, for the server; `None` when nothing changed. While the file
     /// can't be used it is read again each time, since fixing its permissions changes neither
     /// its time nor its size. Reads the filesystem.
-    fn check(&mut self, shared: &Shared, servers: &Arc<Servers>) -> Option<Vec<SharedFolder>> {
+    fn check(
+        &mut self,
+        shared: &Shared,
+        servers: &Arc<Servers>,
+        harnesses: &Arc<Harnesses>,
+    ) -> Option<Vec<SharedFolder>> {
         let stamp = stamp_of(&self.path);
         if stamp == self.stamp && self.broken.is_none() {
             return None;
@@ -1193,6 +1285,7 @@ impl ConfigWatch {
                 }
                 shared.reload(Roots::Under(config.roots.clone()), limits);
                 servers.apply(&config.mcp);
+                harnesses.apply(&config.harnesses);
                 self.shares = config
                     .roots
                     .iter()
@@ -1251,6 +1344,7 @@ async fn serve_server(
     offer: Option<Offer>,
     mut watch: ConfigWatch,
     servers: Arc<Servers>,
+    harnesses: Arc<Harnesses>,
 ) -> Result<(), String> {
     eprintln!(
         "director-machine: serving {} to {} as machine {}",
@@ -1282,6 +1376,7 @@ async fn serve_server(
                     &shared,
                     offer.as_ref(),
                     &servers,
+                    &harnesses,
                     &mut answering,
                     &mut watch,
                 );
@@ -1393,6 +1488,7 @@ async fn serve_link(
     shared: &Arc<Shared>,
     offer: Option<&Offer>,
     servers: &Arc<Servers>,
+    harnesses: &Arc<Harnesses>,
     answering: &mut JoinSet<()>,
     watch: &mut ConfigWatch,
 ) -> Ended {
@@ -1417,7 +1513,7 @@ async fn serve_link(
     };
     tokio::pin!(write);
     // A change made while the link was down: the hello says what is served now.
-    watch.check(shared, servers);
+    watch.check(shared, servers, harnesses);
     let hello = FromMachine::Hello {
         models: offer.map(|offer| offer.offered),
         shares: watch.shares.clone(),
@@ -1429,6 +1525,12 @@ async fn serve_link(
     if let Some(listed) = catalog.borrow_and_update().clone() {
         let _ = out
             .send(Sent::Message(FromMachine::Mcp { servers: listed }))
+            .await;
+    }
+    let mut offered = harnesses.reports();
+    if let Some(reports) = offered.borrow_and_update().clone() {
+        let _ = out
+            .send(Sent::Message(FromMachine::Harnesses { harnesses: reports }))
             .await;
     }
     // Before any request is read, so the server's first look at this link's jobs predates every
@@ -1471,6 +1573,14 @@ async fn serve_link(
                     }
                     continue;
                 }
+                Ok(()) = offered.changed() => {
+                    if let Some(reports) = offered.borrow_and_update().clone() {
+                        // An error means the link dropped: the next one sends it.
+                        let message = FromMachine::Harnesses { harnesses: reports };
+                        let _ = out.send(Sent::Message(message)).await;
+                    }
+                    continue;
+                }
                 Ok(()) = jobs.changed() => {
                     jobs.borrow_and_update();
                     // An error means the link dropped: the next one sends it.
@@ -1479,7 +1589,7 @@ async fn serve_link(
                     continue;
                 }
                 _ = check_config.tick() => {
-                    if let Some(shares) = watch.check(shared, servers) {
+                    if let Some(shares) = watch.check(shared, servers, harnesses) {
                         // An error means the link dropped: the next one's hello says it.
                         let changed = FromMachine::Changed {
                             shares,
@@ -2124,6 +2234,7 @@ mod tests {
                     cwd: None,
                 },
             )]),
+            harnesses: BTreeMap::new(),
         };
         save(&path, &config).unwrap();
         assert!(
@@ -2150,15 +2261,17 @@ mod tests {
             r#"{"server":"http://127.0.0.1:7777","machine_id":3,"token":"t","roots":[]}"#,
         )
         .unwrap();
-        // ... and before there was a shell switch, as the shell on; before MCP, as running none.
+        // ... and before there was a shell switch, as the shell on; before MCP and harnesses, as
+        // running and offering none.
         let old = load(&path).unwrap();
         assert!(old.models.is_none() && old.shell && old.mcp.is_empty());
-        // On, the switch isn't written, nor are no MCP servers, so the file reads the same in an
-        // older program.
+        assert!(old.harnesses.is_empty());
+        // On, the switch isn't written, nor are no MCP servers or harnesses, so the file reads
+        // the same in an older program.
         save(&path, &old).unwrap();
         let saved = std::fs::read_to_string(&path).unwrap();
         assert!(
-            !saved.contains("shell") && !saved.contains("mcp"),
+            !saved.contains("shell") && !saved.contains("mcp") && !saved.contains("harnesses"),
             "{saved}"
         );
         #[cfg(unix)]
@@ -2421,6 +2534,7 @@ mod tests {
             shell: true,
             lock: None,
             mcp: BTreeMap::new(),
+            harnesses: BTreeMap::new(),
         };
         save(&path, &config).unwrap();
         let shared = Shared::new(dir.path().join("data"), Roots::Under(config.roots.clone()));
@@ -2434,19 +2548,19 @@ mod tests {
             )
         };
         // Unchanged: nothing to apply or tell.
-        assert_eq!(watch.check(&shared, &no_mcp()), None);
+        assert_eq!(watch.check(&shared, &no_mcp(), &Harnesses::new()), None);
         assert!(matches!(listed(&b), Answer::Folders(Ok(_))));
 
         // `unshare b`: the next request in it is refused, with no restart.
         config.roots = vec![a.clone()];
         save(&path, &config).unwrap();
         assert_eq!(
-            watch.check(&shared, &no_mcp()),
+            watch.check(&shared, &no_mcp(), &Harnesses::new()),
             Some(vec![SharedFolder::of(&a)])
         );
         assert!(matches!(listed(&b), Answer::Folders(Err(why)) if why.contains("isn't shared")));
         assert!(matches!(listed(&a), Answer::Folders(Ok(_))));
-        assert_eq!(watch.check(&shared, &no_mcp()), None);
+        assert_eq!(watch.check(&shared, &no_mcp(), &Harnesses::new()), None);
 
         // `shell off`: the next shell call is refused, with no restart; `shell on` undoes it.
         let shell = || {
@@ -2463,27 +2577,33 @@ mod tests {
         assert!(matches!(shell(), Answer::Ran(_)));
         config.shell = false;
         save(&path, &config).unwrap();
-        assert!(watch.check(&shared, &no_mcp()).is_some());
+        assert!(watch.check(&shared, &no_mcp(), &Harnesses::new()).is_some());
         assert!(matches!(shell(), Answer::Refused(why) if why == protocol::SHELL_OFF));
         config.shell = true;
         save(&path, &config).unwrap();
-        assert!(watch.check(&shared, &no_mcp()).is_some());
+        assert!(watch.check(&shared, &no_mcp(), &Harnesses::new()).is_some());
         assert!(matches!(shell(), Answer::Ran(_)));
 
         // A hand edit that doesn't parse serves nothing, saying so without the file's path.
         std::fs::write(&path, "{").unwrap();
-        assert_eq!(watch.check(&shared, &no_mcp()), Some(vec![]));
+        assert_eq!(
+            watch.check(&shared, &no_mcp(), &Harnesses::new()),
+            Some(vec![])
+        );
         assert!(matches!(listed(&a), Answer::Folders(Err(why)) if why == CONFIG_BROKEN));
         // Fixed, it serves again.
         save(&path, &config).unwrap();
         assert_eq!(
-            watch.check(&shared, &no_mcp()),
+            watch.check(&shared, &no_mcp(), &Harnesses::new()),
             Some(vec![SharedFolder::of(&a)])
         );
         assert!(matches!(listed(&a), Answer::Folders(Ok(_))));
         // Gone, it serves nothing.
         std::fs::remove_file(&path).unwrap();
-        assert_eq!(watch.check(&shared, &no_mcp()), Some(vec![]));
+        assert_eq!(
+            watch.check(&shared, &no_mcp(), &Harnesses::new()),
+            Some(vec![])
+        );
         assert!(matches!(listed(&a), Answer::Folders(Err(why)) if why == CONFIG_BROKEN));
     }
 
@@ -2537,6 +2657,7 @@ mod tests {
                 pinned_at: 0,
             }),
             mcp: BTreeMap::new(),
+            harnesses: BTreeMap::new(),
         };
         save(&path, &config).unwrap();
         let back = load(&path).unwrap();
@@ -2582,7 +2703,7 @@ mod tests {
         let mut watch = ConfigWatch::new(path.clone(), stamp_of(&path), &back);
         config.lock = None;
         save(&path, &config).unwrap();
-        assert!(watch.check(&shared, &no_mcp()).is_some());
+        assert!(watch.check(&shared, &no_mcp(), &Harnesses::new()).is_some());
         assert!(matches!(write(), Answer::Ran(_)));
         assert_eq!(lock_state(&shared), LockState::Off);
     }
@@ -2611,6 +2732,7 @@ mod tests {
             shell: true,
             lock: None,
             mcp: BTreeMap::new(),
+            harnesses: BTreeMap::new(),
         };
         save(&path, &config).unwrap();
         let shared = Shared::new(dir.path().join("data"), Roots::Under(vec![a.clone()]));
@@ -2627,7 +2749,10 @@ mod tests {
                 .contains("at least one passkey")
         );
         save(&path, &config).unwrap();
-        assert_eq!(watch.check(&shared, &no_mcp()), Some(vec![]));
+        assert_eq!(
+            watch.check(&shared, &no_mcp(), &Harnesses::new()),
+            Some(vec![])
+        );
         let listed = protocol::serve(
             Op::ListFolder {
                 path: Some(text(&a).to_owned()),
@@ -2656,6 +2781,7 @@ mod tests {
             shell: true,
             lock: None,
             mcp: BTreeMap::new(),
+            harnesses: BTreeMap::new(),
         };
         save(&path, &config).unwrap();
         let shared = Shared::new(dir.path().join("data"), Roots::Under(vec![a.clone()]));
@@ -2675,16 +2801,19 @@ mod tests {
                 .unwrap();
         };
         set_time(&path);
-        assert_eq!(watch.check(&shared, &no_mcp()), Some(vec![]));
-        assert_eq!(watch.check(&shared, &no_mcp()), None);
+        assert_eq!(
+            watch.check(&shared, &no_mcp(), &Harnesses::new()),
+            Some(vec![])
+        );
+        assert_eq!(watch.check(&shared, &no_mcp(), &Harnesses::new()), None);
         // Fixed without changing its time or size, as a permission fix would be: served again.
         std::fs::write(&path, &good).unwrap();
         set_time(&path);
         assert_eq!(
-            watch.check(&shared, &no_mcp()),
+            watch.check(&shared, &no_mcp(), &Harnesses::new()),
             Some(vec![SharedFolder::of(&a)])
         );
-        assert_eq!(watch.check(&shared, &no_mcp()), None);
+        assert_eq!(watch.check(&shared, &no_mcp(), &Harnesses::new()), None);
     }
 
     /// An isolated machine's config is root's and the program's user may only read it; a
@@ -2706,6 +2835,7 @@ mod tests {
             shell: true,
             lock: None,
             mcp: BTreeMap::new(),
+            harnesses: BTreeMap::new(),
         };
         save(&path, &config).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();

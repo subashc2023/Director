@@ -21,6 +21,7 @@ use axum::response::Response;
 use axum::routing::{get, patch, post, put};
 use axum::{Extension, Json, Router};
 use director_machine::folders::{FolderListing, Roots, SharedFolder};
+use director_machine::harness::{self, HarnessReport};
 use director_machine::jobs::Job;
 use director_machine::lock::{AccountPasskey, LockState};
 use director_machine::mcp_servers;
@@ -139,6 +140,10 @@ pub struct Machine {
     /// The MCP servers it runs (`director-machine mcp add`), by name, as it last reported them,
     /// online or not; none from a program too old to report them.
     pub mcp: Vec<McpServerInfo>,
+    /// The coding CLIs it offers (`director-machine harness add`), as it last reported them,
+    /// online or not: each one's version, models, problems and warnings. None from a program too
+    /// old to report them.
+    pub harnesses: Vec<HarnessReport>,
     /// When its link last opened or closed. UTC, RFC 3339 with milliseconds.
     pub last_seen_at: String,
     pub created_at: String,
@@ -818,7 +823,8 @@ async fn read_hello(
 }
 
 /// Reads what machine `machine` writes to its link until it closes, fails, or goes silent
-/// (`next_message`): what its MCP servers offer is stored (`store_mcp`), its background commands
+/// (`next_message`): what its MCP servers and harnesses offer is stored (`store_mcp`,
+/// `store_harnesses`), its background commands
 /// are taken (`Machines::take_jobs`), each report before the next message is read, and the rest
 /// goes to the relay: answers, and model calls' responses. A message this build can't read is
 /// logged and skipped, so a newer machine keeps its link.
@@ -831,6 +837,10 @@ async fn read_link(machines: &Arc<Machines>, machine: i64, mut stream: SplitStre
             Message::Text(text) => match serde_json::from_str::<FromMachine>(text.as_str()) {
                 Ok(FromMachine::Mcp { servers }) => {
                     store_mcp(db, machine, servers).await;
+                    continue;
+                }
+                Ok(FromMachine::Harnesses { harnesses }) => {
+                    store_harnesses(db, machine, harnesses).await;
                     continue;
                 }
                 Ok(FromMachine::Jobs { jobs }) => {
@@ -924,6 +934,51 @@ fn read_mcp(machine: i64, json: Option<String>) -> Vec<McpServer> {
             machine_id = machine,
             error = %err,
             "a machine's stored MCP servers can't be read"
+        );
+        Vec::new()
+    })
+}
+
+/// Keeps `reports` as the coding CLIs machine `machine` offers, held to the limits the machine
+/// applies (`harness::checked`): a machine's checks aren't trusted.
+async fn store_harnesses(db: &Db, machine: i64, reports: Vec<HarnessReport>) {
+    let reports = harness::checked(reports);
+    let offered = reports.len();
+    let json = serde_json::to_string(&reports).expect("harness reports always serialize");
+    let stored = db
+        .call(move |conn| {
+            conn.execute(
+                "UPDATE machines SET harnesses_json = ?1 WHERE id = ?2",
+                params![json, machine],
+            )
+        })
+        .await;
+    match stored {
+        Ok(_) => tracing::info!(
+            machine_id = machine,
+            harnesses = offered,
+            "a machine's harnesses reported"
+        ),
+        Err(err) => tracing::error!(
+            machine_id = machine,
+            error = %err,
+            "storing what a machine's harnesses offer failed"
+        ),
+    }
+}
+
+/// The coding CLIs machine `machine` last reported, from its `harnesses_json`: none before its
+/// first report. What doesn't read (which only a bug here could write) is logged and taken as
+/// none.
+fn read_harnesses(machine: i64, json: Option<String>) -> Vec<HarnessReport> {
+    let Some(json) = json else {
+        return Vec::new();
+    };
+    serde_json::from_str(&json).unwrap_or_else(|err| {
+        tracing::error!(
+            machine_id = machine,
+            error = %err,
+            "a machine's stored harnesses can't be read"
         );
         Vec::new()
     })
@@ -1333,7 +1388,8 @@ async fn list(
         .call(move |conn| {
             let mut rows = conn
                 .prepare_cached(
-                    "SELECT id, name, os, last_seen_at, created_at, mcp_json FROM machines
+                    "SELECT id, name, os, last_seen_at, created_at, mcp_json, harnesses_json
+                     FROM machines
                      WHERE user_id = ?1 ORDER BY name COLLATE NOCASE, id",
                 )?
                 .query_map([user.0], |row| {
@@ -1351,6 +1407,7 @@ async fn list(
                             .into_iter()
                             .map(McpServerInfo::from)
                             .collect(),
+                        harnesses: read_harnesses(id, row.get(6)?),
                         last_seen_at: row.get(3)?,
                         created_at: row.get(4)?,
                     })
@@ -1533,7 +1590,7 @@ async fn rename(
             let renamed = conn
                 .query_row(
                     "UPDATE machines SET name = ?3 WHERE id = ?1 AND user_id = ?2
-                     RETURNING id, name, os, last_seen_at, created_at, mcp_json",
+                     RETURNING id, name, os, last_seen_at, created_at, mcp_json, harnesses_json",
                     params![id, user.0, name],
                     |row| {
                         let id = row.get(0)?;
@@ -1550,6 +1607,7 @@ async fn rename(
                                 .into_iter()
                                 .map(McpServerInfo::from)
                                 .collect(),
+                            harnesses: read_harnesses(id, row.get(6)?),
                             last_seen_at: row.get(3)?,
                             created_at: row.get(4)?,
                         })
@@ -2399,10 +2457,11 @@ mod tests {
         reading.abort();
     }
 
-    /// What a machine's MCP servers offer is stored as it reports it, held to the limits, and
-    /// listed for its owner online or not.
+    /// What a machine's MCP servers and harnesses offer is stored as it reports it, held to the
+    /// limits, and listed for its owner online or not.
     #[tokio::test]
-    async fn a_machines_mcp_report_is_stored_checked_and_listed() {
+    async fn a_machines_mcp_and_harness_reports_are_stored_checked_and_listed() {
+        use director_machine::harness::{HarnessKind, HarnessModel};
         use director_machine::protocol::McpTool;
         use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
 
@@ -2433,8 +2492,15 @@ mod tests {
                 .unwrap();
             list.machines.into_iter().next().unwrap().mcp
         };
+        let harnesses_of = || async {
+            let Json(list) = list(State(Arc::clone(&machines)), Extension(user))
+                .await
+                .unwrap();
+            list.machines.into_iter().next().unwrap().harnesses
+        };
         // Never reported: none.
         assert!(mcp_of().await.is_empty());
+        assert!(harnesses_of().await.is_empty());
 
         let mut request = format!("ws://{addr}/machine/link")
             .into_client_request()
@@ -2490,6 +2556,42 @@ mod tests {
             mcp[0].problems,
             ["mcp__slack__post: dropped: its name isn't one of this server's tools"]
         );
+        // A harness report: one per kind, the first; a model with no id dropped.
+        let claude = |version: &str| HarnessReport {
+            kind: HarnessKind::Claude,
+            version: version.to_owned(),
+            models: vec![
+                HarnessModel {
+                    id: "opus".to_owned(),
+                    label: "Opus 5.5".to_owned(),
+                    efforts: vec!["low".to_owned()],
+                },
+                HarnessModel {
+                    id: String::new(),
+                    label: "No id".to_owned(),
+                    efforts: vec![],
+                },
+            ],
+            problems: vec![],
+            warnings: vec!["a warning".to_owned()],
+        };
+        let harnesses = FromMachine::Harnesses {
+            harnesses: vec![claude("2.1.316"), claude("9.9.9")],
+        };
+        socket.send(send(harnesses)).await.unwrap();
+        let stored = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let harnesses = harnesses_of().await;
+                if !harnesses.is_empty() {
+                    break harnesses;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        let listed = stored.await.expect("the harnesses were stored within 10 s");
+        let mut expected = claude("2.1.316");
+        expected.models.pop();
+        assert_eq!(listed, [expected.clone()]);
         // A later report replaces it, and it stays listed once the machine is offline.
         socket
             .send(send(report(vec![tool("mcp__github__list")])))
@@ -2509,6 +2611,7 @@ mod tests {
         });
         offline.await.expect("offline within 10 s");
         assert_eq!(mcp_of().await[0].tools, ["mcp__github__list"]);
+        assert_eq!(harnesses_of().await, [expected]);
     }
 
     /// A machine's reports of its background commands, over its link: the first loses the jobs

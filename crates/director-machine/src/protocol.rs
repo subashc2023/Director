@@ -16,6 +16,7 @@ use crate::context::{self, LoadedContext};
 use crate::context::{LoadedFile, SkillRef};
 use crate::file_tools::FileTool;
 use crate::folders::{self, FolderListing, Roots, SharedFolder};
+use crate::harness::HarnessReport;
 use crate::jobs::{Job, Jobs, StartCall};
 use crate::lock::{Challenge, Lock, LockState};
 use crate::mcp_servers::Calls;
@@ -88,6 +89,12 @@ pub enum FromMachine {
     /// read.
     Jobs {
         jobs: Vec<Job>,
+    },
+    /// The coding CLIs this machine offers (`harness`): sent after `Hello` once each has been
+    /// asked what it offers, and again whenever that changes. An older server skips it, as it
+    /// skips any message it can't read.
+    Harnesses {
+        harnesses: Vec<HarnessReport>,
     },
     Reply(Reply),
     /// Model call `id`'s response began: its HTTP status, whether it is an event stream, and its

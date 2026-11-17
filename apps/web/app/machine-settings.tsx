@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { api, json } from "./api";
 import type { DownloadTarget } from "./bindings/DownloadTarget";
+import type { HarnessKind } from "./bindings/HarnessKind";
 import type { JoinCode } from "./bindings/JoinCode";
 import type { Machine } from "./bindings/Machine";
 import type { MachineUpdate } from "./bindings/MachineUpdate";
@@ -12,6 +13,9 @@ import { formatDateTime } from "./usage";
 
 /** How often the list reloads while the tab is open, so a machine that joins or stops shows. */
 const REFRESH_MS = 5000;
+
+/** What each coding CLI a machine offers is called (`director-machine harness add`). */
+export const HARNESS_LABELS: Record<HarnessKind, string> = { claude: "Claude Code", codex: "Codex" };
 
 /**
  * Settings → Machines: the computers running `director-machine` whose folders chats can work in,
@@ -173,6 +177,32 @@ function MachineRow({ machine, onChange }: { machine: Machine; onChange: () => v
                     <ul>
                       {server.problems.map((problem, i) => (
                         <li key={i}>{problem}</li>
+                      ))}
+                    </ul>
+                  </details>
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
+        {machine.harnesses.length > 0 && (
+          <ul className="share-list small" aria-label={`Harnesses on ${machine.name}`}>
+            {machine.harnesses.map((harness) => (
+              <li key={harness.kind}>
+                <span className="tag">{HARNESS_LABELS[harness.kind]}</span> {harness.version}
+                {harness.problems.map((problem, i) => (
+                  <div key={i} className="error">
+                    {problem}
+                  </div>
+                ))}
+                {harness.warnings.length > 0 && (
+                  <details>
+                    <summary className="muted">
+                      {harness.warnings.length} {harness.warnings.length === 1 ? "warning" : "warnings"}
+                    </summary>
+                    <ul>
+                      {harness.warnings.map((warning, i) => (
+                        <li key={i}>{warning}</li>
                       ))}
                     </ul>
                   </details>
