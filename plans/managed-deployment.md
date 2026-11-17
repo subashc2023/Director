@@ -1,8 +1,9 @@
 # Phase E: managed deployment
 
 Status: **approved 2026-11-15 with the four picks. Steps 1 to 6 are built and pushed (to
-371f81f). Step 7, deploy day, moved to the netcup box, and the kit change that needs waits for
-your approval (Progress, step 7).** Parent plan: `plans/v1-roadmap.md`, phase E.
+371f81f). Step 7, deploy day, moved to the netcup box: items 1-6 done 2026-11-15, item 7's
+off-server copies 2026-11-16 (storing `secret.key` apart is yours); 8-10 wait for your approval
+(Progress, step 7).** Parent plan: `plans/v1-roadmap.md`, phase E.
 Follows phase D (`plans/foreman.md`), which is built, pushed and deployed to TOWER's 7777.
 
 ## Progress
@@ -322,6 +323,48 @@ Follows phase D (`plans/foreman.md`), which is built, pushed and deployed to TOW
          today;
        - `pull-backup.ps1` scheduled on TOWER, and its first copy;
        - `secret.key` copied off once, stored apart.
+
+       **Done 2026-11-16, with your go-ahead, except storing `secret.key` apart, which is yours.**
+       - The timer runs: hourly snapshots in `/var/backups/director`, 640
+         `director:director-backup`.
+       - **The pull account** is `director-pull` (uid 1001), in `director-backup`, its password
+         locked. Its one key is TOWER's `~\.ssh\director_pull_ed25519`, with no passphrase so a task
+         can use it, listed as `from="100.93.241.15",restrict`. So it works only from TOWER's
+         tailnet address, with no terminal and no forwarding; if that address changes, the
+         `from=` must too.
+       - **Checked from TOWER:**
+         - it reads the snapshots;
+         - `/var/lib/director` and `secret.key` are "Permission denied";
+         - a forward through it is "administratively prohibited", where root's gets through;
+         - the same key over the public address is refused.
+       - **On TOWER:** `~\.ssh\config` names it `Host director-pull`. The task "Director backup
+         pull" runs `pull-backup.ps1 -Server director-pull -Destination D:\Backups\Director`
+         with pwsh 7, logging to `D:\Backups\Director\pull-backup.log`.
+         - It runs daily at 04:15 and at logon, starting late if a run was missed, and only while
+           you're logged on.
+         - D: is its own disk, outside OneDrive.
+       - **The first copy,** `director-20261117T010006Z.db`:
+         - its SHA-256 is the server's, its integrity check `ok`, its schema 39;
+         - its counts are the live database's (1 user, 7 chats, 64 entries).
+         - A run through Task Scheduler gave result 0 and logged "already have". A failing run
+           logs its reason and exits 1 (checked with a bad alias).
+       - **`secret.key`:** TOWER's `C:\dev\Director\data\secret.key` is the server's (hashes
+         compared, only the match printed), since it moved from there on 2026-11-15. It sits beside
+         TOWER's old database and the `backup-before-*` copies, so it isn't apart yet: keep a copy
+         of your own somewhere else, such as a password manager.
+       - **Found on the way, and fixed the same night with your go-ahead:** the box's
+         `sshd_config` (edited 2026-09-11) ended with `PasswordAuthentication yes` and
+         `PermitRootLogin yes`.
+         - Port 22 is open to everyone, with no fail2ban, and took 7,095 failed password attempts
+           in 24 hours.
+         - Every login in the journal since that edit had used a key (`deploy` 681, `root` 224).
+         - The two lines are now `PasswordAuthentication no` and `PermitRootLogin
+           prohibit-password`, checked with `sshd -t`, then `systemctl reload ssh`, with a
+           10-minute automatic revert armed until new logins were proven. The old file is
+           `/root/sshd_config.before-keys-only-20261117T013058Z`.
+         - New key sessions work: `root` over the tailnet and over the public address (CI's
+           path), and `director-pull`. Without a key, both addresses now offer `publickey` only,
+           where before they offered `publickey,password`.
     8. **A timed restore drill** (`restore.sh` with an hour-old snapshot).
     9. **The ceiling on the box,** at a quiet hour:
        - a QA daemon on 127.0.0.1:7787 with the fake model, reached from TOWER through an SSH
