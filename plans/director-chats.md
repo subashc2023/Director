@@ -2,7 +2,7 @@
 
 Status: approved 2026-11-17 with every pick (D at $5, the Director's tools, delete keeps spend,
 five notes in the personal wiki). Built the same day, a054f69..a636f34, and checked end to end
-(below). Not pushed or deployed.
+(below). Pushed 2026-11-17 (through 1e7b04a); not deployed.
 
 ## Goal
 
