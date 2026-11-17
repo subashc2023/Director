@@ -753,7 +753,7 @@ impl SessionError {
             SessionError::NotConfigured(why) => (StatusCode::SERVICE_UNAVAILABLE, why.to_string()),
             SessionError::Busy => (
                 StatusCode::CONFLICT,
-                "the Director is still working on the previous message".to_owned(),
+                "this chat is still working on the previous message".to_owned(),
             ),
             SessionError::NotWaiting => (
                 StatusCode::CONFLICT,
@@ -770,7 +770,7 @@ impl SessionError {
             ),
             SessionError::HasForeman(id) => (
                 StatusCode::CONFLICT,
-                format!("you have a foreman already: chat {id}"),
+                format!("you have a Director already: chat {id}"),
             ),
             SessionError::Machine(message) => (StatusCode::SERVICE_UNAVAILABLE, message),
             SessionError::ShuttingDown => (
@@ -1267,11 +1267,11 @@ impl Chat {
                 Some(budget)
             }
             (Some(Role::Foreman), None) => {
-                return Err(SessionError::Invalid("a foreman needs a budget".into()));
+                return Err(SessionError::Invalid("a Director needs a budget".into()));
             }
             (Some(Role::Manager | Role::Worker), _) => {
                 return Err(SessionError::Invalid(
-                    "only a foreman is started here; managers and workers are hired by agents"
+                    "only a Director is started here; managers and workers are hired by agents"
                         .into(),
                 ));
             }
@@ -1483,8 +1483,8 @@ impl Chat {
                     ));
                 }
                 if team_id.is_some() && current.parent_id.is_some() {
-                    return Ok(Err("a hired agent runs in its foreman's team: move the \
-                                   foreman, and its agents move with it"
+                    return Ok(Err("a hired agent runs in its Director's team: move the \
+                                   Director, and its agents move with it"
                         .into()));
                 }
                 if model.is_some() || provider.is_some() {
@@ -6609,6 +6609,14 @@ mod tests {
 
         let sent = h.chat.send(h.user, SESSION, "meanwhile".into(), None).await;
         assert!(matches!(sent, Err(SessionError::Busy)), "{sent:?}");
+        // Only the account's Director is called the Director.
+        assert_eq!(
+            sent.unwrap_err().status_and_message().unwrap(),
+            (
+                StatusCode::CONFLICT,
+                "this chat is still working on the previous message".to_owned()
+            )
+        );
         g.gates[2].notify_one();
         h.chat.wait_for_turn(SESSION).await;
         let state = h.chat.state(h.user, SESSION, None).await.unwrap();
@@ -7647,7 +7655,7 @@ mod tests {
                 seen[2].body["system"]
                     .as_str()
                     .unwrap()
-                    .contains("Director")
+                    .contains("works for the user")
             );
             // Back on OpenRouter, Claude's reply is text again, without its thinking.
             let messages = seen[3].body["messages"].as_array().unwrap();
@@ -12159,7 +12167,7 @@ mod tests {
         let notice = notice_text(&entries[1]);
         assert!(
             notice.ends_with(
-                "and the budget of foreman #1 (test) of $0.01 has $0.004 left. Raise the budget, \
+                "and the budget of director #1 (test) of $0.01 has $0.004 left. Raise the budget, \
                  then send a message to go on."
             ),
             "{notice}"
@@ -12191,7 +12199,7 @@ mod tests {
         assert_eq!(kinds(&entries), ["user", "notice"]);
         let notice = notice_text(&entries[1]);
         assert!(
-            notice.contains("and the budget of foreman #1 (test) of $0.01 has $0.00"),
+            notice.contains("and the budget of director #1 (test) of $0.01 has $0.00"),
             "{notice}"
         );
         // Its report wakes the foreman, whose call doesn't fit either while the first holds.
@@ -12652,7 +12660,7 @@ mod tests {
         assert_eq!(
             (text.as_str(), *from),
             (
-                "Brief from foreman #1 (test):\n\nWrite the notes.\nKeep them short.",
+                "Brief from director #1 (test):\n\nWrite the notes.\nKeep them short.",
                 Some(SESSION)
             )
         );
@@ -13246,7 +13254,7 @@ mod tests {
         assert_eq!(
             (text.as_str(), *from),
             (
-                "Brief from foreman #1 (test):\n\nMore, please.",
+                "Brief from director #1 (test):\n\nMore, please.",
                 Some(SESSION)
             )
         );
@@ -13625,7 +13633,7 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(
             body["error"],
-            "a hired agent runs in its foreman's team: move the foreman, and its agents move \
+            "a hired agent runs in its Director's team: move the Director, and its agents move \
              with it"
         );
         let uri = format!("/sessions/{SESSION}");
@@ -13671,7 +13679,7 @@ mod tests {
             Some(body)
         };
         for (fields, why) in [
-            (json!({ "role": "foreman" }), "a foreman needs a budget"),
+            (json!({ "role": "foreman" }), "a Director needs a budget"),
             (
                 json!({ "role": "foreman", "budget": 0 }),
                 "budget must be more than 0",
@@ -13679,7 +13687,7 @@ mod tests {
             (json!({ "budget": 1 }), "only an agent has a budget"),
             (
                 json!({ "role": "worker", "budget": 1 }),
-                "only a foreman is started here",
+                "only a Director is started here",
             ),
         ] {
             let (status, body) = call(&app, Method::POST, "/sessions", new(fields.clone())).await;
@@ -13710,7 +13718,7 @@ mod tests {
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(
             body["error"],
-            format!("you have a foreman already: chat {id}")
+            format!("you have a Director already: chat {id}")
         );
         let (_, listed) = call(&app, Method::GET, "/sessions", None).await;
         assert_eq!(listed.as_array().unwrap().len(), 2);

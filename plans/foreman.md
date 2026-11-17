@@ -1,5 +1,8 @@
 # Phase D: the foreman
 
+The foreman is now called the Director wherever people and models read about it; `foreman` stays
+its id (`plans/director-rename.md`).
+
 Status: **approved 2026-11-15 with the four picks below; built, pushed, and deployed to TOWER's
 7777 the same day** (its database from schema 23 to 32). Parent plan: `plans/v1-roadmap.md`,
 phase D. Follows phase C (`plans/machines-as-supply.md`).

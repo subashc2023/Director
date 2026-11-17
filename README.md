@@ -18,8 +18,8 @@ end to end. They support three features:
   model has), replies as long as the model allows, tool settings (allow, ask or deny per tool), context and spend. Each one is an agent loop with tools, a persisted transcript, and the
   cost of every call. Replies stream in, thinking first. Any message can be copied (a reply's
   answer, or with its thinking too); editing or retrying a message keeps the earlier versions,
-  with arrows to switch between them. One chat per account can be its foreman ("Start your
-  foreman" in the chat list), which hires managers and workers that report back to it, all within
+  with arrows to switch between them. One chat per account can be its Director (picked under a
+  new chat's message box), which hires managers and workers that report back to it, all within
   the budgets set above them. Stop on an agent stops and pauses everything below it too.
 - **Usage** (Settings → Usage, or Usage in the account menu): what each team you manage spent,
   then the ledger, your chats' model calls over the last 30 days, by the team that paid and where

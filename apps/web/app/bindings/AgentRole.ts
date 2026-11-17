@@ -2,7 +2,9 @@
 
 /**
  * An agent's place in its tree (`chat_sessions.role`, `plans/foreman.md`). A plain chat has
- * none. The foreman is the account's agent that takes its work; managers and workers are hired
- * by agents. `AgentRole` in TypeScript, where `Role` is a member's role in an org.
+ * none. The Director is the account's agent that takes its work; managers and workers are hired
+ * by agents. The Director's id is `foreman`, in the API and the database
+ * (`plans/director-rename.md`); text people and models read calls it the Director (`label`).
+ * `AgentRole` in TypeScript, where `Role` is a member's role in an org.
  */
 export type AgentRole = "foreman" | "manager" | "worker";

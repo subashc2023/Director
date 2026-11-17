@@ -59,7 +59,7 @@ features:
   paying team and where its calls went: a provider's API, a machine's model server (each reply
   records the machine that made it, `chat_entries.model_machine_id`, migration 32), or the
   sentinel's reviews; each row has calls, tokens, cost and unpriced calls. Demand is each agent
-  tree, by its foreman, and each plain chat. Models is each model by where it ran, with cached
+  tree, by its Director, and each plain chat. Models is each model by where it ran, with cached
   tokens too; the sentinel's reviews are one row there, as a review keeps only its deciding model
   and no tokens. All three count the same calls, so their totals match.
   It reads every entry of the account's chats, as there is no index by time. The web app's
@@ -156,8 +156,8 @@ features:
       out of the model's context (below);
     - `files`: `files_list`, `files_read`, `files_search`, `files_write` and `files_edit`, and
       `shell`: `shell_run`, both run by the machine holding the chat's folders;
-    - `agents`: `agents_delegate` and `agents_overview`, offered only to a foreman or a manager
-      (below).
+    - `agents`: `agents_delegate` and `agents_overview`, offered only to the Director or a
+      manager (below).
   - **Old tool names** (before `plans/superagent.md` Phase 2: `read_file`, `shell`, `delegate`,
     `get_budget`…) still reach their tool (`tools::canonical`), for good: chats under way froze
     them, stored calls keep them, and machines' messages use them. Policies are looked up by the
@@ -173,13 +173,15 @@ features:
     - **Ask** ends the turn and stores the waiting call on the session. Nothing waits in memory.
     - The user's decision goes to `POST /api/sessions/:id/decision`. Allow resumes the turn with
       that call. Deny answers it and ends the turn. A new message instead answers it "not run".
-  - **The foreman and budgets** (`budget.rs`, migrations 29 and 30, `plans/foreman.md`). A chat
+  - **The Director and budgets** (`budget.rs`, migrations 29 and 30, `plans/foreman.md`). A chat
     with a role is an agent, and has a budget in nanodollars; a plain chat has neither and is
-    never checked. Each account may start one foreman (`POST /api/sessions` with `role:
+    never checked. Each account may start one Director (`POST /api/sessions` with `role:
     "foreman"` and a `budget`; a second is a 409), whose system prompt says what it is after the
-    base prompt. A manager or a worker names the agent that hired it (`parent_id`, in the same
-    account), so agents form a tree under their foreman, which runs in one team: moving the
-    foreman moves the tree, and a hired agent can't move alone. An agent's budget covers its
+    base prompt; no other chat is told it's the Director. Its id is `foreman` in the API, the
+    database and the code, and text people and models read calls it the Director (`Role::label`,
+    `plans/director-rename.md`). A manager or a worker names the agent that hired it
+    (`parent_id`, in the same account), so agents form a tree under their Director, which runs in
+    one team: moving the Director moves the tree, and a hired agent can't move alone. An agent's budget covers its
     tree: its own calls and reviews and every agent's below it.
     - **Before each model call** of an agent, compaction's included, the most the call can cost
       is worked out (`Inference::worst_case`): the prompt's estimate at the dearer of the prompt
@@ -199,13 +201,13 @@ features:
       agents then share what's left.
     - Unknown costs count as zero, as in the spend, and a review counts once it has run, so a
       budget can be passed by those.
-    - **Hiring** (`chat/hiring.rs` and `agents.rs`, the `agents` toolset, offered only to a
-      foreman or a manager). `agents_delegate` hires a worker or a manager, with the hirer's tool
+    - **Hiring** (`chat/hiring.rs` and `agents.rs`, the `agents` toolset, offered only to the
+      Director or a manager). `agents_delegate` hires a worker or a manager, with the hirer's tool
       settings and, unless the call names others, its machine, folders and model (and on the same
       model its thinking level and reply limit), and a budget no larger than the hirer's own; or
       it briefs one the hirer hired. The hire, its brief (its first message) and the call's result
       are one transaction, and its turn starts after. It returns at once. Each agent's prompt says
-      its role and who hired it. Managers go at most two levels below the foreman, workers three.
+      its role and who hired it. Managers go at most two levels below the Director, workers three.
       `agents_overview` shows the hirer's budget, the account's machines and those shared with its
       team (for models only, named `gufo (Ana)`, which `agents_delegate`'s `on` takes), the models
       it may hire with (its own, the tiers' and the account's pinned ones, each once, with list
@@ -289,9 +291,9 @@ features:
       turn was interrupted…") for its parent. A turn a shutdown stopped has queued its report
       already. Once the server listens, every chat an agent's message waits in is woken.
     - **In the web app,** the chat list comes from the session list stream and shows the
-      foreman's tree first, with a dot for each agent working, asking or paused
-      (`left-sidebar.tsx`). A new chat's draft picks Chat, Foreman (with a budget field, or a
-      link to the account's foreman when it has one) or No memory (the `history` and `wiki`
+      Director's tree first, with a dot for each agent working, asking or paused
+      (`left-sidebar.tsx`). A new chat's draft picks Chat, Director (with a budget field, or a
+      link to the account's Director when it has one) or No memory (the `history` and `wiki`
       toolsets hidden) under its card. Briefs and
       reports show as cards linking to their sender, an `agents_delegate` result links to its
       agent, a paused chat says why above the composer, and Stop on an agent with agents is "Stop all",

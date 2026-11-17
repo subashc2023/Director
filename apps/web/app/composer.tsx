@@ -112,7 +112,7 @@ export function Composer({
               where field-sizing doesn't: app.css sizes the box to its text. The keys are told
               to screen readers only; the bar doesn't show them. */}
           <textarea
-            aria-label="Message to the Director"
+            aria-label="Message"
             aria-describedby={KEYS_ID}
             placeholder={view.running ? "Add to the running turn" : "Send a message"}
             rows={3}

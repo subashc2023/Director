@@ -155,7 +155,7 @@ function ConfigTab({ view }: { view: ChatView }) {
   );
 }
 
-const ROLE_NAMES: Record<AgentRole, string> = { foreman: "Foreman", manager: "Manager", worker: "Worker" };
+const ROLE_NAMES: Record<AgentRole, string> = { foreman: "Director", manager: "Manager", worker: "Worker" };
 
 /**
  * An agent's place and money: its role and who hired it, its budget (editable), what it and its

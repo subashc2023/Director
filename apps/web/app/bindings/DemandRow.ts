@@ -3,11 +3,11 @@ import type { UsdNanos } from "./UsdNanos";
 
 export type DemandRow = { 
 /**
- * The foreman, standing for its whole tree, or the plain chat.
+ * The Director, standing for its whole tree, or the plain chat.
  */
 session_id: number, title: string, 
 /**
- * An agent tree: the foreman's calls and those of every agent below it.
+ * An agent tree: the Director's calls and those of every agent below it.
  */
 tree: boolean, calls: number, 
 /**

@@ -20,7 +20,7 @@ use crate::sessions::Role;
 /// The start of every system prompt. It names no tool: the tools offered are in the request's
 /// own `tools`, and a chat may have none of the file tools.
 pub const BASE_PROMPT: &str = "\
-You are the Director, an agent that works for the user on their computers. You act only through \
+You are an agent that works for the user on their computers. You act only through \
 your tools: you read, write and edit files and run shell commands in the folders this chat holds.
 
 Rules:
@@ -32,9 +32,9 @@ returns an error, say so.
 - When a wrong guess would be costly or hard to undo, ask first; otherwise act.
 - Keep replies short and plain, and show file paths in full.";
 
-/// What a foreman is told of its role, after `BASE_PROMPT`.
+/// What the Director is told of its role, after `BASE_PROMPT`. Only it is told it's the Director.
 pub const FOREMAN_PROMPT: &str = "\
-You are the user's foreman. You run their work across their computers by hiring agents with \
+You are the user's Director. You run their work across their computers by hiring agents with \
 agents_delegate: a manager to own a folder for ongoing work, a worker for one job. Give each \
 hire the agent type below that fits its job, and a tier for its caliber: fast for simple jobs, \
 strong only where it pays. See their machines, the models and tiers you may use, your budget and \
@@ -571,7 +571,11 @@ mod tests {
             )),
             "{prompt}"
         );
-        assert!(!system_text(&context(&["C:\\w"], true)).contains(FOREMAN_PROMPT));
+        assert!(prompt.contains("You are the user's Director."), "{prompt}");
+        // A plain chat isn't told it's the Director, nor is a hired agent, whose prompt opens with
+        // the same `BASE_PROMPT` (below).
+        let plain = system_text(&context(&["C:\\w"], true));
+        assert!(!plain.contains("Director"), "{plain}");
         // A hired agent's says its type's text (one hired before types: the plain role's), then
         // who hired it and the report.
         let mut worker = context(&["C:\\w"], true);

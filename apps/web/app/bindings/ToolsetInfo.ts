@@ -10,6 +10,6 @@ export type ToolsetInfo = { id: string, label: string, tools: Array<ToolInfo>,
  */
 needs_folder: boolean, 
 /**
- * Offered only to a foreman or a manager, the agents that hire.
+ * Offered only to the Director or a manager, the agents that hire.
  */
 hirers_only: boolean, };

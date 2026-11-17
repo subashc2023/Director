@@ -72,10 +72,10 @@ pub enum SupplySource {
 #[derive(Debug, Serialize, TS)]
 #[ts(export)]
 pub struct DemandRow {
-    /// The foreman, standing for its whole tree, or the plain chat.
+    /// The Director, standing for its whole tree, or the plain chat.
     pub session_id: i64,
     pub title: String,
-    /// An agent tree: the foreman's calls and those of every agent below it.
+    /// An agent tree: the Director's calls and those of every agent below it.
     pub tree: bool,
     pub calls: u32,
     /// Those that came with no cost, which `cost` leaves out.

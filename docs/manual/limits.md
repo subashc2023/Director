@@ -16,7 +16,7 @@ when calls in flight only hold the rest, until they land. A plain chat has no bu
 - A model call that fails for a reason that passes (a network failure, a rate limit, a 5xx, an
   overloaded provider) is made again, at most 4 tries, waiting 2, 4, then 8 seconds, or what the
   provider asks, up to 60 seconds. A timeout or a refusal isn't tried again.
-- Agents: at most 3 levels below the foreman, and at most 100 turns started by agents' messages in
+- Agents: at most 3 levels below the Director, and at most 100 turns started by agents' messages in
   a tree since the user last wrote in it.
 - A user message is at most 20,000 characters, and so is a report; a longer report is cut, saying
   how much.

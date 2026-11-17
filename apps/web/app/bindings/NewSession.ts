@@ -51,7 +51,7 @@ machine_id?: number | null,
  */
 team_id?: number | null, 
 /**
- * `foreman` starts the account's foreman, which needs `budget`: 409 when the account has
+ * `foreman` starts the account's Director, which needs `budget`: 409 when the account has
  * one. Managers and workers aren't started here. `null` or left out: a plain chat.
  */
 role?: AgentRole | null, 

@@ -1311,7 +1311,7 @@ mod tests {
             out
         };
         let usize_of = |n: u32| usize::try_from(n).unwrap();
-        let depth = format!("at most {} levels below the foreman", agents::MAX_DEPTH);
+        let depth = format!("at most {} levels below the Director", agents::MAX_DEPTH);
         let unattended = format!("at most {} turns", agents::MAX_UNATTENDED_TURNS);
         let description = format!(
             "the first {} characters are kept",

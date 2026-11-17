@@ -48,7 +48,7 @@ folders?: Array<string>,
 machine_id?: number | null, 
 /**
  * Left out: unchanged. Moves the session to another team the caller may use, whose keys pay
- * from its next model call; what it spent so far stays with the team that paid. A foreman's
+ * from its next model call; what it spent so far stays with the team that paid. The Director's
  * agents move with it; a manager or a worker can't move on its own.
  */
 team_id?: number, 

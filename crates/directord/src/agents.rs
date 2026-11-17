@@ -32,7 +32,7 @@ pub fn hires(role: Option<Role>) -> bool {
 pub fn check_depth(depth: u32, role: Role) -> Result<(), String> {
     if depth > MAX_DEPTH {
         return Err(format!(
-            "agents go at most {MAX_DEPTH} levels below the foreman, and this one would be on \
+            "agents go at most {MAX_DEPTH} levels below the Director, and this one would be on \
              level {depth}: do the job yourself"
         ));
     }

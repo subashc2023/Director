@@ -10,7 +10,7 @@ from a chat, and sets each tool's policy: allow, ask (each call waits for the us
 - files, for a chat with folders: files_list, files_read, files_search, files_write and
   files_edit, on the machine that holds the folders.
 - shell, for a chat with folders: shell_run runs a command, starting in the first folder.
-- agents, for a foreman or a manager: agents_delegate and agents_overview
+- agents, for the Director or a manager: agents_delegate and agents_overview
   (director/roles-and-hiring).
 
 Some calls ask the user whatever their policy: a file tool's on a name the machine protects, such

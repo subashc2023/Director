@@ -861,7 +861,7 @@ pub struct ToolsetInfo {
     pub tools: Vec<ToolInfo>,
     /// Offered only while the session holds a folder.
     pub needs_folder: bool,
-    /// Offered only to a foreman or a manager, the agents that hire.
+    /// Offered only to the Director or a manager, the agents that hire.
     pub hirers_only: bool,
 }
 

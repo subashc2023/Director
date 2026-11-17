@@ -30,8 +30,10 @@ use crate::tools::{self, Policy, ToolSettings};
 const TITLE_MAX_CHARS: usize = 80;
 
 /// An agent's place in its tree (`chat_sessions.role`, `plans/foreman.md`). A plain chat has
-/// none. The foreman is the account's agent that takes its work; managers and workers are hired
-/// by agents. `AgentRole` in TypeScript, where `Role` is a member's role in an org.
+/// none. The Director is the account's agent that takes its work; managers and workers are hired
+/// by agents. The Director's id is `foreman`, in the API and the database
+/// (`plans/director-rename.md`); text people and models read calls it the Director (`label`).
+/// `AgentRole` in TypeScript, where `Role` is a member's role in an org.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export, rename = "AgentRole")]
 #[serde(rename_all = "snake_case")]
@@ -55,6 +57,15 @@ impl Role {
         [Role::Foreman, Role::Manager, Role::Worker]
             .into_iter()
             .find(|role| role.as_str() == name)
+    }
+
+    /// Its name in text people and models read.
+    fn label(self) -> &'static str {
+        match self {
+            Role::Foreman => "director",
+            Role::Manager => "manager",
+            Role::Worker => "worker",
+        }
     }
 }
 
@@ -102,7 +113,7 @@ pub struct AgentRef {
 /// "worker #12 (Fix the login form)".
 impl std::fmt::Display for AgentRef {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} #{} ({})", self.role.as_str(), self.id, self.title)
+        write!(f, "{} #{} ({})", self.role.label(), self.id, self.title)
     }
 }
 
@@ -133,7 +144,7 @@ pub struct Session {
     /// What an agent and every agent below it may spend, in nanodollars; `null` on a plain chat.
     /// A model call that could take it, or any budget above it, past this isn't made (`budget`).
     pub budget: Option<UsdNanos>,
-    /// The agent that hired a manager or a worker; `null` for a foreman or a plain chat.
+    /// The agent that hired a manager or a worker; `null` for the Director or a plain chat.
     pub parent_id: Option<i64>,
     /// The name of the type an agent was hired as (`agent_types`); `null` for a plain chat and
     /// an agent hired before types.
@@ -246,7 +257,7 @@ pub struct NewSession {
     /// The team whose keys pay, one the caller may use; `null` or left out: their personal team.
     #[ts(optional = nullable)]
     pub team_id: Option<i64>,
-    /// `foreman` starts the account's foreman, which needs `budget`: 409 when the account has
+    /// `foreman` starts the account's Director, which needs `budget`: 409 when the account has
     /// one. Managers and workers aren't started here. `null` or left out: a plain chat.
     #[ts(optional = nullable)]
     pub role: Option<Role>,
@@ -315,7 +326,7 @@ pub struct SessionUpdate {
     #[ts(optional, as = "Option<Option<i64>>")]
     pub machine_id: Option<Option<i64>>,
     /// Left out: unchanged. Moves the session to another team the caller may use, whose keys pay
-    /// from its next model call; what it spent so far stays with the team that paid. A foreman's
+    /// from its next model call; what it spent so far stays with the team that paid. The Director's
     /// agents move with it; a manager or a worker can't move on its own.
     #[ts(optional)]
     pub team_id: Option<i64>,

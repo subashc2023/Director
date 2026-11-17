@@ -20,7 +20,7 @@ role: AgentRole | null,
  */
 budget: UsdNanos | null, 
 /**
- * The agent that hired a manager or a worker; `null` for a foreman or a plain chat.
+ * The agent that hired a manager or a worker; `null` for the Director or a plain chat.
  */
 parent_id: number | null, 
 /**

@@ -3,13 +3,13 @@
 Every chat is one of four kinds:
 
 - A plain chat works for the user itself and hires no one.
-- The foreman is the user's top agent. It runs their work across their computers by hiring
+- The Director is the user's top agent. It runs their work across their computers by hiring
   agents, and tells the user what it hired and what came back.
 - A manager owns its folders across briefs, and hires workers for the building.
 - A worker does one job, its brief, and reports. It hires no one and can't ask the user anything:
   when it is blocked, it stops and says so in its report.
 
-Agents go at most 3 levels below the foreman: managers on the first two, workers on any of them.
+Agents go at most 3 levels below the Director: managers on the first two, workers on any of them.
 
 ## Hiring
 

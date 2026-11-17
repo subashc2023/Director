@@ -98,7 +98,7 @@ type DraftKind = "chat" | "foreman" | "no-memory";
 
 const KINDS: { id: DraftKind; label: string; title?: string }[] = [
   { id: "chat", label: "Chat" },
-  { id: "foreman", label: "Foreman", title: "Hires agents on a budget" },
+  { id: "foreman", label: "Director", title: "Hires agents on a budget" },
   { id: "no-memory", label: "No memory", title: "Without past chats or the wiki" },
 ];
 
@@ -427,12 +427,12 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
     try {
       if (session === null) {
         if (foremanDraft && foreman !== undefined) {
-          setError("You have a foreman already.");
+          setError("You have a Director already.");
           return;
         }
         const foremanBudget = foremanDraft ? budgetNanos(budget) : null;
         if (foremanDraft && foremanBudget === null) {
-          setError("Give your foreman a budget of more than $0.");
+          setError("Give your Director a budget of more than $0.");
           return;
         }
         // A model picked on the draft brought its limit; the default model's comes from its
@@ -615,7 +615,7 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
       : { callId: awaiting, review: awaitingReview, deciding, decide: (allow) => void decide(awaiting, allow) };
   // Why a message can't be edited, retried or switched to another version right now. An edit or
   // retry while a call waits for approval answers that call "not run", like a new message does.
-  const busy = running || sending || acting ? "The Director is still answering." : null;
+  const busy = running || sending || acting ? "Still answering." : null;
   // Run anyway starts a turn with a message of its own, so it waits like a new message.
   const rerun: Rerun = { blocked: busy, run: (callId) => void runAnyway(callId) };
   const actions: MessageActions = {
@@ -1535,7 +1535,7 @@ function AgentLink({ output }: { output: string }) {
  * and links to its chat; the rest is what it says. No Edit or Retry: it isn't the user's.
  */
 function AgentMessage({ entry, from }: { entry: UserEntry; from: number }) {
-  // "Brief from foreman #1 (…):\n\n…", "Report from worker #12 (…):\n\n…", or
+  // "Brief from director #1 (…):\n\n…", "Report from worker #12 (…):\n\n…", or
   // "Worker #12 (…) stopped without a final answer: …" (`agents::report`).
   const parts =
     /^([^\n]*?):\n\n([\s\S]*)$/.exec(entry.text) ?? /^(.* stopped without a final answer): ([\s\S]*)$/.exec(entry.text);
