@@ -110,14 +110,7 @@ impl ShellCall {
         }
         let args: ShellArguments = serde_json::from_str(arguments)
             .map_err(|err| format!("invalid arguments for shell: {err}"))?;
-        if args.command.trim().is_empty() {
-            return Err("the command is empty".to_owned());
-        }
-        if args.command.chars().count() > MAX_COMMAND_CHARS {
-            return Err(format!(
-                "the command is longer than {MAX_COMMAND_CHARS} characters"
-            ));
-        }
+        check_command(&args.command)?;
         let seconds = args.timeout_seconds.unwrap_or(DEFAULT_TIMEOUT_SECS);
         if seconds == 0 || seconds > MAX_TIMEOUT_SECS {
             return Err(format!("timeout_seconds must be 1 to {MAX_TIMEOUT_SECS}"));
@@ -128,6 +121,19 @@ impl ShellCall {
             timeout: Duration::from_secs(seconds),
         }))
     }
+}
+
+/// Why `command` can't be run, as a message for the model: it is blank, or too long.
+pub(crate) fn check_command(command: &str) -> Result<(), String> {
+    if command.trim().is_empty() {
+        return Err("the command is empty".to_owned());
+    }
+    if command.chars().count() > MAX_COMMAND_CHARS {
+        return Err(format!(
+            "the command is longer than {MAX_COMMAND_CHARS} characters"
+        ));
+    }
+    Ok(())
 }
 
 /// Most cancels kept for calls that haven't started (see `Shells::cancel`).
@@ -207,7 +213,7 @@ pub(crate) fn run(call: &ShellCall, dir: &Path, shells: &Shells, call_id: &str) 
 }
 
 /// How a command ended.
-enum Ended {
+pub(crate) enum Ended {
     Exited(ExitStatus),
     Stopped,
     TimedOut,
@@ -216,56 +222,12 @@ enum Ended {
 }
 
 fn run_tree(call: &ShellCall, dir: &Path, stopped: &AtomicBool) -> Outcome {
-    let (program, label, args) = shell_for(&call.command);
-    let mut command = Command::new(&program);
-    command
-        .args(args)
-        .current_dir(dir)
-        .env_clear()
-        .envs(allowed_env())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // No console window pops up on the machine.
-        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // Its own process group, which the kill takes whole.
-        command.process_group(0);
-    }
-    let started = Instant::now();
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(err) => return Outcome::error(format!("couldn't start {label}: {err}")),
+    let ran = match spawn(&call.command, dir) {
+        Ok(spawned) => spawned.finish(call.timeout, stopped),
+        Err(why) => return Outcome::error(why),
     };
-    let tree = match Tree::of(&child) {
-        Ok(tree) => tree,
-        Err(err) => {
-            // Without its tree it couldn't be stopped: don't let it run.
-            let _ = child.kill();
-            let _ = child.wait();
-            return Outcome::error(format!("couldn't start {label} stoppably: {err}"));
-        }
-    };
-    let stdout = capture(child.stdout.take());
-    let stderr = capture(child.stderr.take());
-    let ended = wait(&mut child, &tree, call.timeout, stopped);
-    // Whatever it left running in the background goes with it, which also closes the pipes,
-    // unless it escaped the kill (`READ_AFTER_KILL`).
-    tree.kill();
-    let read_until = Instant::now() + READ_AFTER_KILL;
-    while !(stdout.done() && stderr.done()) && Instant::now() < read_until {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let held = !(stdout.done() && stderr.done());
-    let (stdout, stderr) = (stdout.take(), stderr.take());
-    let took = format_seconds(started.elapsed());
-    let (head, is_error) = match ended {
+    let (label, took) = (ran.label, format_seconds(ran.took));
+    let (head, is_error) = match ran.ended {
         Ended::Exited(status) => match status.code() {
             Some(0) => (format!("{label} exited with code 0 after {took}"), false),
             Some(code) => (
@@ -293,23 +255,123 @@ fn run_tree(call: &ShellCall, dir: &Path, stopped: &AtomicBool) -> Outcome {
             true,
         ),
     };
-    let mut output = head;
-    for (name, captured) in [("stdout", stdout), ("stderr", stderr)] {
-        if captured.total > 0 {
-            output.push_str(&format!("\n{name}:\n{}", captured.text()));
-        }
-    }
-    if !output.contains('\n') {
-        output.push_str("\n(no output)");
-    }
-    if held {
-        output.push('\n');
-        output.push_str(HELD);
-    }
+    let output = format!("{head}\n{}", ran.output);
     if is_error {
         Outcome::error(output)
     } else {
         Outcome::ok(output)
+    }
+}
+
+/// A command that has started, in a process tree of its own, its output being read.
+pub(crate) struct Spawned {
+    child: Child,
+    tree: Tree,
+    stdout: Reader,
+    stderr: Reader,
+    /// The shell's name, for messages.
+    label: &'static str,
+    started: Instant,
+}
+
+/// What a command did: how it ended, after how long, and what it wrote.
+pub(crate) struct Ran {
+    pub ended: Ended,
+    pub took: Duration,
+    /// Each stream it wrote to, as `stdout:\n…` and `stderr:\n…` (its start and end when long),
+    /// or `(no output)`; then a note when something it started held its output open.
+    pub output: String,
+    /// The shell it ran in, for messages.
+    pub label: &'static str,
+}
+
+/// Starts `command` in a shell in `dir`, a folder `fs_scope` allowed, with the allowed
+/// environment and no input, in a process tree that can be killed whole. Why not, for the model.
+pub(crate) fn spawn(command_line: &str, dir: &Path) -> Result<Spawned, String> {
+    let (program, label, args) = shell_for(command_line);
+    let mut command = Command::new(&program);
+    command
+        .args(args)
+        .current_dir(dir)
+        .env_clear()
+        .envs(allowed_env())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // No console window pops up on the machine.
+        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Its own process group, which the kill takes whole.
+        command.process_group(0);
+    }
+    let started = Instant::now();
+    let mut child = command
+        .spawn()
+        .map_err(|err| format!("couldn't start {label}: {err}"))?;
+    let tree = match Tree::of(&child) {
+        Ok(tree) => tree,
+        Err(err) => {
+            // Without its tree it couldn't be stopped: don't let it run.
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("couldn't start {label} stoppably: {err}"));
+        }
+    };
+    let stdout = capture(child.stdout.take());
+    let stderr = capture(child.stderr.take());
+    Ok(Spawned {
+        child,
+        tree,
+        stdout,
+        stderr,
+        label,
+        started,
+    })
+}
+
+impl Spawned {
+    /// Waits for the command to end, killing it after `timeout` or once `stopped`, then kills
+    /// whatever it left running and reads the rest of its output. Blocks.
+    pub(crate) fn finish(mut self, timeout: Duration, stopped: &AtomicBool) -> Ran {
+        let ended = wait(&mut self.child, &self.tree, timeout, stopped);
+        // Whatever it left running in the background goes with it, which also closes the pipes,
+        // unless it escaped the kill (`READ_AFTER_KILL`).
+        self.tree.kill();
+        let (stdout, stderr) = (self.stdout, self.stderr);
+        let read_until = Instant::now() + READ_AFTER_KILL;
+        while !(stdout.done() && stderr.done()) && Instant::now() < read_until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let held = !(stdout.done() && stderr.done());
+        let took = self.started.elapsed();
+        let mut output = String::new();
+        for (name, captured) in [("stdout", stdout.take()), ("stderr", stderr.take())] {
+            if captured.total > 0 {
+                if !output.is_empty() {
+                    output.push('\n');
+                }
+                output.push_str(&format!("{name}:\n{}", captured.text()));
+            }
+        }
+        if output.is_empty() {
+            output.push_str("(no output)");
+        }
+        if held {
+            output.push('\n');
+            output.push_str(HELD);
+        }
+        Ran {
+            ended,
+            took,
+            output,
+            label: self.label,
+        }
     }
 }
 
