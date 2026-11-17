@@ -18,6 +18,7 @@ import { formatCost, formatUsd } from "./money";
 import { openRight, setPrefs, usePrefs, type RightTab } from "./prefs";
 import { formatDateTime, formatPrice, formatTokens } from "./usage";
 import { MCP_PREFIX, policyOf, useShell, type ChatView, type Loadable } from "./shell-state";
+import { HARNESS_LABELS, harnessOf } from "./harnesses";
 
 const TABS: { id: RightTab; label: string; icon: typeof Wrench }[] = [
   { id: "config", label: "Config", icon: SlidersHorizontal },
@@ -303,6 +304,15 @@ function ContextSections({ view }: { view: ChatView }) {
       <>
         <h2>Context window</h2>
         <p className="muted">Starts with the first message.</p>
+      </>
+    );
+  }
+  const harness = harnessOf(view.provider);
+  if (harness !== undefined) {
+    return (
+      <>
+        <h2>Context window</h2>
+        <p className="muted">{HARNESS_LABELS[harness]} manages its own.</p>
       </>
     );
   }

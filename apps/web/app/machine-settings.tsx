@@ -1,12 +1,12 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { api, json } from "./api";
 import type { DownloadTarget } from "./bindings/DownloadTarget";
-import type { HarnessKind } from "./bindings/HarnessKind";
 import type { JoinCode } from "./bindings/JoinCode";
 import type { Machine } from "./bindings/Machine";
 import type { MachineUpdate } from "./bindings/MachineUpdate";
 import { downloadPath, guessTarget, joinLines, TARGET_LABELS } from "./machine-downloads";
 import { LockButton, timeLeft } from "./machine-lock";
+import { HARNESS_LABELS } from "./harnesses";
 import { errorText } from "./load";
 import { useShell } from "./shell-state";
 import { formatDateTime } from "./usage";
@@ -14,8 +14,6 @@ import { formatDateTime } from "./usage";
 /** How often the list reloads while the tab is open, so a machine that joins or stops shows. */
 const REFRESH_MS = 5000;
 
-/** What each coding CLI a machine offers is called (`director-machine harness add`). */
-export const HARNESS_LABELS: Record<HarnessKind, string> = { claude: "Claude Code", codex: "Codex" };
 
 /**
  * Settings → Machines: the computers running `director-machine` whose folders chats can work in,

@@ -36,6 +36,7 @@ import { errorText } from "./load";
 import { MessageRail } from "./message-rail";
 import { formatUsd } from "./money";
 import { useShell, type ChatView, type ConfigPatch, type ToolPolicies } from "./shell-state";
+import { HARNESS_LABELS, harnessOf } from "./harnesses";
 
 /** How long after a refused events stream a new one opens, while the turn runs. */
 const RECONNECT_MS = 1000;
@@ -645,11 +646,14 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
   // Why a message can't be edited, retried or switched to another version right now. An edit or
   // retry while a call waits for approval answers that call "not run", like a new message does.
   const busy = running || sending || acting ? "Still answering." : null;
+  // A harness's CLI keeps its own history: nothing here to edit, retry or branch.
+  const harness = harnessOf(session?.provider);
+  const kept = harness === undefined ? null : `${HARNESS_LABELS[harness]} keeps its own history.`;
   // Run anyway starts a turn with a message of its own, so it waits like a new message.
   const rerun: Rerun = { blocked: busy, run: (callId) => void runAnyway(callId) };
   const actions: MessageActions = {
-    resendBlocked: busy,
-    switchBlocked: busy ?? (awaiting === null ? null : "Allow or deny the waiting tool call first."),
+    resendBlocked: kept ?? busy,
+    switchBlocked: kept ?? busy ?? (awaiting === null ? null : "Allow or deny the waiting tool call first."),
     showVersion: (entryId) => void showVersion(entryId),
     sendVersion,
   };

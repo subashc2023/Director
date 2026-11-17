@@ -1,6 +1,7 @@
 import { Building2, Check, ChevronLeft, ChevronRight, ChevronUp, Pin } from "lucide-react";
 import { useEffect, useId, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
 import type { Effort } from "./bindings/Effort";
+import type { HarnessKind } from "./bindings/HarnessKind";
 import type { ModelPin } from "./bindings/ModelPin";
 import type { ProviderInfo } from "./bindings/ProviderInfo";
 import type { ProviderModel } from "./bindings/ProviderModel";
@@ -22,6 +23,7 @@ import {
   type Pick,
 } from "./model-picker";
 import { cuttable } from "./format";
+import { HARNESS_LABELS, harnessOf } from "./harnesses";
 import { pickable } from "./model-visibility";
 import { providerReady, useShell, type ChatView } from "./shell-state";
 
@@ -75,7 +77,59 @@ export function NoKeyNote({ view, className, onAdd }: { view: ChatView; classNam
  * than ARIA menu roles, since a More models row holds a pin button; a row that opens a side menu
  * says so with `aria-expanded`.
  */
+/** The chat's model: a harness's, from its machine (`HarnessMenu`), or any provider's. */
 export function ModelMenu({ view }: { view: ChatView }) {
+  const harness = harnessOf(view.provider);
+  return harness === undefined ? <ProviderMenu view={view} /> : <HarnessMenu view={view} kind={harness} />;
+}
+
+/**
+ * A harness worker's model and effort: what its CLI offers on its machine, as the machine last
+ * reported. It stays on its CLI and its machine.
+ */
+function HarnessMenu({ view, kind }: { view: ChatView; kind: HarnessKind }) {
+  const { models, machines } = useShell();
+  const listed = models.status === "ready" ? models.data.models : [];
+  const current = listed.find((model) => model.id === view.model);
+  const machine =
+    machines.status === "ready" ? machines.data.machines.find((m) => m.id === view.machineId)?.name : undefined;
+  return (
+    <div className="row">
+      <span className="tag">{HARNESS_LABELS[kind]}</span>
+      <select
+        aria-label="Model"
+        value={view.model ?? ""}
+        onChange={(event) => view.setConfig({ model: event.target.value })}
+      >
+        {current === undefined && view.model !== null && <option value={view.model}>{view.model}</option>}
+        {listed.map((model) => (
+          <option key={model.id} value={model.id}>
+            {model.name}
+          </option>
+        ))}
+      </select>
+      {current !== undefined && current.efforts.length > 0 && (
+        <select
+          aria-label="Effort"
+          value={view.effort ?? ""}
+          onChange={(event) =>
+            view.setConfig({ effort: event.target.value === "" ? null : (event.target.value as Effort) })
+          }
+        >
+          <option value="">Default</option>
+          {current.efforts.map((effort) => (
+            <option key={effort} value={effort}>
+              {effort}
+            </option>
+          ))}
+        </select>
+      )}
+      {machine !== undefined && <span className="muted small">on {machine}</span>}
+    </div>
+  );
+}
+
+function ProviderMenu({ view }: { view: ChatView }) {
   const { providers, modelLists, pins, visibility, teams, modelMachines, reloadModelMachines } = useShell();
   const teamChoices = teams.status === "ready" ? teams.data : [];
   // A chat whose team its account may no longer use shows it, so it can move.

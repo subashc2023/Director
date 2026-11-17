@@ -27,6 +27,7 @@ import type { TeamMachine } from "./bindings/TeamMachine";
 import type { ToolsetInfo } from "./bindings/ToolsetInfo";
 import type { User } from "./bindings/User";
 import type { VisibilityRule } from "./bindings/VisibilityRule";
+import { harnessModels, harnessOf } from "./harnesses";
 import { errorText } from "./load";
 import { modelMachines, modelSource, sourceMachine, type ModelMachine } from "./model-picker";
 import { usePrefs } from "./prefs";
@@ -536,14 +537,22 @@ export function ShellProvider({ user, children }: { user: User; children: ReactN
     reloadMachines();
     reloadTeamMachines();
   }, [reloadMachines, reloadTeamMachines]);
-  const source = view?.provider == null ? null : modelSource(view.provider, view.modelMachineId);
+  // A harness chat's models are its machine's report's, not a provider's list.
+  const harness = harnessOf(view?.provider);
+  const source =
+    view?.provider == null || harness !== undefined ? null : modelSource(view.provider, view.modelMachineId);
   const modelLists = useModelLists(
     providers,
     usableMachines.status === "ready" ? usableMachines.data : NO_MACHINES,
     source,
     team,
   );
-  const models = source === null ? LOADING : modelLists.get(source);
+  const models =
+    harness !== undefined
+      ? harnessModels(machines, view?.machineId ?? null, harness)
+      : source === null
+        ? LOADING
+        : modelLists.get(source);
   const reloadModels = useCallback(() => {
     if (source !== null) modelLists.reload(source);
   }, [modelLists, source]);
