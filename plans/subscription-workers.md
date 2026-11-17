@@ -692,10 +692,52 @@ balance didn't move):
   turned off, and a line over 8 MiB. The test that a dropped run leaves nothing running uses a
   grandchild that writes a marker; it fails when the tree leaks.
 
+### Step 6: the driver, Codex first (built)
+
+- `chat/harness_turn.rs` drives a harness chat's turn; `run_turn` sends a chat whose provider
+  is a harness there. `harness/codex.rs` is the Codex translator (tests replay step 1's two
+  recordings). The registry has `claude-code` and `codex`; a Claude Code chat's turn says
+  "isn't supported by this server yet" until its translator lands.
+- **Found while building:** migration 32's `CHECK (model_machine_id IS NULL OR provider =
+  'machine')` can't be relaxed without rebuilding `chat_entries`, so a harness reply stores no
+  machine; the ledger takes it from the chat (`chat_sessions.machine_id`), which a harness
+  worker can't change (`Chat::update` refuses).
+- `Chat::check_ready` for a harness: the chat's machine offers it with no problems
+  (`machines::harness_ready`). Compact, the request view, edit/retry and branch moves are 400s
+  on a harness chat (`on_harness`), as are switching to or from a harness and moving its machine.
+- **Interface change:** no `test-harness` feature: the driver's tests use an in-process fake CLI
+  (`Machines::serve_fake_harness`, `fake_codex` in `chat.rs`'s tests).
+- The driver test covers the ask → Allow → made-again-once path, tokens on the last reply,
+  cost 0, and the 400s; reverting `run_turn`'s branch fails it ("Codex … takes no model calls
+  here"). **Still to test:** the sentinel under Allow (a denial, three in a row), Stop's
+  interrupt then abort, a message queued mid-turn going in the same process, a dropped link.
+
+### Step 6 notes from before it was built
+
+Done, compiling: `harness.rs` (types, `cut`), `harness/codex.rs` with its tests and fixtures
+(not yet declared in `main.rs`), the registry's `claude-code` and `codex` (`Base::Harness`,
+`Wire::Harness`, `Pricing::Subscription`, `NotReady::Harness`, `ProviderPricing::Subscription`,
+`providers::harness_of`), every match site's arm (a harness takes no model call; priced as
+free), and `Chat::update`'s 400s (no switching to or from a harness, no moving a harness
+worker's machine). Harness providers drop out of `GET /api/providers` by themselves (`base_for`
+fails), and `GET /api/providers/codex/models` should 404 as `machine` does.
+
+Left for step 6: `Chat::check_ready` for a harness (the chat's machine offers it with no
+problems; `machines::harnesses` reader again), `Machines::stream` taking an op and `Streamed`'s
+id, the `test-harness` feature and `Machines::serve_fake_harness`, `chat/harness_turn.rs` and
+`run_turn`'s branch, `harness_session` reads/writes in `sessions`, the 400s for compact, the
+request view, edit/retry and branch moves on a harness chat, then the driver tests.
+
 ### Server design notes for steps 5 to 8 (decided while building; read before continuing)
 
-- **Modules:** `directord/src/harness.rs` (the driver and `Event`), `harness/claude.rs`,
-  `harness/codex.rs` (pure: a line in, events and lines to write out).
+- **Modules:** `directord/src/harness.rs` (`Event`, `Cli`, `Opening`, `cut`), `harness/claude.rs`,
+  `harness/codex.rs` (pure: a line in, events and lines to write out; fixtures in
+  `harness/fixtures/`, made by the scratchpad's `make-fixtures.mjs`, scrubbed). The driver is
+  `chat/harness_turn.rs`, beside `chat/hiring.rs`, since it needs `chat.rs`'s private turn
+  machinery (`Live`, `Start`, `TurnStats`, slots, `StopReason`).
+- **Order changed:** Codex first (its recording exists), then Claude Code once this PC's CLI is
+  signed in (`claude auth login`) and recorded. The translator lands with the driver in one
+  commit: alone, the binary's dead-code check fails.
 - **Stored calls keep the CLI's own names** (Claude `Bash {command, description}`, `Edit`, …;
   Codex `shell {command, cwd}`, `apply_patch {changes}`, MCP tools) and ids, so the transcript
   and the approval card (keyed by call id, `awaiting_approval`) show what the CLI did. Only the
@@ -720,6 +762,21 @@ balance didn't move):
   [{type: "text", text}]`, `effort`, `sandboxPolicy: {type: "workspaceWrite", writableRoots:
   <folders>, networkAccess: false}`). Approval answers: `{id, result: {decision:
   "accept"|"decline"|"cancel"}}`. A file change's paths come from its `item/started`.
+- **The asked call stays unanswered in Director's transcript:** the driver doesn't store the
+  CLI's own result for a call it asked the user about (Codex's `declined` item, Claude's
+  `tool_result` for the interrupted call), so `Chat::decide` and `chat_store::repair` answer it
+  as for any chat ("Denied by the user.", "not run: the user sent a message …").
+- **What the CLI hasn't seen** = the entries after its last stored reply (`kind = 'assistant'`,
+  its provider): user messages, and tool results Director wrote, which are exactly those whose
+  text is `DENIED_BY_USER` or starts with "not run" (so results stored from a CLI never start
+  that way: Codex's are "declined", "applied", "exited with code N"; a sentinel denial tells the
+  CLI "Director's sentinel denied this: …"). Input text: each such result as "Your call
+  <name> wasn't made: <text>", then the messages, blank lines between.
+- **The stand-in for driver tests** is in-process (a fake CLI written in Rust behind
+  `Machines::serve_fake_harness`, cfg(test)); the real pipe is tested in the machine crate.
+  `Harnesses::offering` is behind the machine crate's `test-harness` feature.
+- **The live view:** a new `Live { call: NEXT_CALL.fetch_add(..) }` per reply, deltas appended,
+  `entry` set once the reply is stored, as `drive_turn` does.
 - **Claude's input:** a user message is `{"type":"user","message":{"role":"user","content":
   <text>},"parent_tool_use_id":null,"session_id":""}`; a decision is `{"type":
   "control_response","response":{"subtype":"success","request_id":…,"response":{"behavior":

@@ -21,12 +21,12 @@ use axum::response::Response;
 use axum::routing::{get, patch, post, put};
 use axum::{Extension, Json, Router};
 use director_machine::folders::{FolderListing, Roots, SharedFolder};
-use director_machine::harness::{self, HarnessReport};
+use director_machine::harness::{self, HarnessKind, HarnessReport};
 use director_machine::jobs::Job;
 use director_machine::lock::{AccountPasskey, LockState};
 use director_machine::mcp_servers;
 use director_machine::protocol::{
-    self, Answer, FromMachine, Join, Joined, McpServer, ModelCall, Offered, Op, Sent, Shared,
+    self, Answer, FromMachine, Join, Joined, McpServer, Offered, Op, Sent, Shared,
 };
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
@@ -42,6 +42,7 @@ use crate::db::Db;
 use crate::http::ApiError;
 use crate::jobs;
 use crate::passkeys;
+use crate::providers::NotReady;
 use crate::relay::{Link, Relay, RelayError, StreamError, Streamed};
 use crate::teams;
 
@@ -98,6 +99,20 @@ pub struct Machines {
     woken: mpsc::UnboundedSender<i64>,
     woken_rx: Mutex<Option<mpsc::UnboundedReceiver<i64>>>,
 }
+
+/// A test's CLI behind `Op::Harness` (`Machines::serve_fake_harness`): from its launch, the lines
+/// written to its input (`None`: closed), and where its own lines go, the run, which ends when it
+/// does.
+#[cfg(test)]
+pub type FakeCli = Arc<
+    dyn Fn(
+            director_machine::harness_runs::Launch,
+            tokio::sync::mpsc::UnboundedReceiver<Option<String>>,
+            tokio::sync::mpsc::UnboundedSender<String>,
+        ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
 
 /// A test's answers for `Machines::serve_in_process`: an op's answer, or the op back for `serve`.
 #[cfg(test)]
@@ -530,15 +545,94 @@ impl Machines {
         self.relay.offered(id)
     }
 
-    /// Model call `call` through the model server machine `id` offers, within `timeout`: its
-    /// response once it begins (`Relay::stream`).
+    /// `op` on machine `id`, whose answer streams (a model call through its model server, or a
+    /// harness), within `timeout`: its response once it begins (`Relay::stream`).
     pub async fn stream(
         &self,
         id: i64,
-        call: ModelCall,
+        op: impl Into<Op>,
         timeout: Duration,
     ) -> Result<Streamed<'_>, StreamError> {
-        self.relay.stream(id, call, timeout).await
+        self.relay.stream(id, op, timeout).await
+    }
+
+    /// Stands in for `director-machine` on machine `id` for a harness: each `Op::Harness` runs
+    /// `cli` in process, as `harness_runs::serve_run` runs a CLI (`Started`, its lines, `End`),
+    /// `HarnessWrite` reaches its input, and `Abort` drops it. Anything else is refused. Until
+    /// the task is dropped.
+    #[cfg(test)]
+    pub async fn serve_fake_harness(&self, id: i64, cli: FakeCli) {
+        use protocol::{Reply, Request, ToMachine};
+        use tokio::sync::mpsc;
+
+        let link = self.relay.open(id, None);
+        // Large enough that answering a request never waits on the loop that drains it.
+        let (out, mut sent) = mpsc::channel(1024);
+        let mut inputs = std::collections::HashMap::new();
+        let mut runs = std::collections::HashMap::new();
+        let mut tasks = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                taken = link.next() => {
+                    let Some(taken) = taken else { break };
+                    for written in taken {
+                        let reply = |call: u64, answer: Answer| {
+                            Sent::Message(FromMachine::Reply(Reply { id: call, answer }))
+                        };
+                        match written {
+                            ToMachine::Abort { id: call } => {
+                                if let Some(run) = runs.remove(&call) {
+                                    tokio::task::AbortHandle::abort(&run);
+                                }
+                            }
+                            ToMachine::Request(Request {
+                                id: call,
+                                op: Op::Harness { launch, .. },
+                            }) => {
+                                let (input, lines_in) = mpsc::unbounded_channel();
+                                inputs.insert(call, input);
+                                let (lines, mut lines_out) = mpsc::unbounded_channel::<String>();
+                                let run = cli(*launch, lines_in, lines);
+                                let out = out.clone();
+                                let task = tasks.spawn(async move {
+                                    let started = FromMachine::Started { id: call };
+                                    let _ = out.send(Sent::Message(started)).await;
+                                    // Its lines end when it does, dropping their sender.
+                                    let forward = async {
+                                        while let Some(line) = lines_out.recv().await {
+                                            let bytes = format!("{line}\n").into_bytes();
+                                            let _ = out.send(Sent::Body { id: call, bytes }).await;
+                                        }
+                                    };
+                                    tokio::join!(run, forward);
+                                    let end = FromMachine::End { id: call, error: None };
+                                    let _ = out.send(Sent::Message(end)).await;
+                                });
+                                runs.insert(call, task);
+                            }
+                            ToMachine::Request(Request {
+                                id: call,
+                                op: Op::HarnessWrite { harness, line },
+                            }) => {
+                                let written = inputs
+                                    .get(&harness)
+                                    .is_some_and(|input: &mpsc::UnboundedSender<_>| {
+                                        input.send(line).is_ok()
+                                    });
+                                let _ = out.send(reply(call, Answer::Written(written))).await;
+                            }
+                            ToMachine::Request(Request { id: call, .. }) => {
+                                let refused = Answer::Refused("a harness stand-in".to_owned());
+                                let _ = out.send(reply(call, refused)).await;
+                            }
+                        }
+                    }
+                }
+                Some(sent) = sent.recv() => {
+                    self.relay.receive(id, sent).await;
+                }
+            }
+        }
     }
 
     /// Stands in for `director-machine` on machine `id`: holds its link open, answers its
@@ -939,6 +1033,37 @@ fn read_mcp(machine: i64, json: Option<String>) -> Vec<McpServer> {
     })
 }
 
+/// Whether a chat on machine `id` may run its turns in `kind` there: its last report offers it,
+/// with no problems. Whether it's online is the turn's to find out.
+pub fn harness_ready(
+    conn: &Connection,
+    id: i64,
+    kind: HarnessKind,
+) -> rusqlite::Result<Result<(), NotReady>> {
+    let (label, name) = (kind.label(), kind.name());
+    Ok(
+        match harnesses(conn, id)?
+            .iter()
+            .find(|report| report.kind == kind)
+        {
+            None => Err(NotReady::NoHarness { label, name }),
+            Some(report) if !report.problems.is_empty() => Err(NotReady::HarnessProblem { label }),
+            Some(_) => Ok(()),
+        },
+    )
+}
+
+/// The coding CLIs machine `id` last reported (`read_harnesses`); none for a machine that is
+/// gone.
+pub fn harnesses(conn: &Connection, id: i64) -> rusqlite::Result<Vec<HarnessReport>> {
+    let json = conn
+        .prepare_cached("SELECT harnesses_json FROM machines WHERE id = ?1")?
+        .query_row([id], |row| row.get(0))
+        .optional()?
+        .flatten();
+    Ok(read_harnesses(id, json))
+}
+
 /// Keeps `reports` as the coding CLIs machine `machine` offers, held to the limits the machine
 /// applies (`harness::checked`): a machine's checks aren't trusted.
 async fn store_harnesses(db: &Db, machine: i64, reports: Vec<HarnessReport>) {
@@ -1130,6 +1255,27 @@ pub fn unavailable(machine: &str, err: &RelayError) -> String {
         }
         RelayError::Busy => format!("{machine} has too many requests waiting; try again shortly"),
         RelayError::NoAnswer => format!("{machine} didn't answer in time"),
+    }
+}
+
+/// Why a harness didn't start on `machine`: it's offline or busy, or the machine refused it (the
+/// harness isn't offered there, the shell is off, it's locked, 4 run already).
+pub fn unavailable_harness(machine: &str, err: &StreamError) -> String {
+    match err {
+        StreamError::Relay(err) => unavailable(machine, err),
+        StreamError::Refused(why) | StreamError::Failed(why) => format!("{machine} said: {why}"),
+        StreamError::Timeout => format!("{machine} didn't start it in time"),
+    }
+}
+
+/// Why a harness that started ended before its CLI exited.
+pub fn harness_failed(err: &StreamError) -> String {
+    match err {
+        StreamError::Relay(_) => {
+            "its machine's link closed, so its running call's outcome is unknown".to_owned()
+        }
+        StreamError::Refused(why) | StreamError::Failed(why) => why.clone(),
+        StreamError::Timeout => "the turn's time ran out".to_owned(),
     }
 }
 
@@ -1866,6 +2012,7 @@ mod tests {
 
     use axum::body::Body;
     use axum::http::Request;
+    use director_machine::protocol::ModelCall;
     use http_body_util::BodyExt;
     use reqwest::Url;
     use serde_json::Value;

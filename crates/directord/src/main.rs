@@ -14,6 +14,7 @@ mod context;
 mod db;
 mod director;
 mod families;
+mod harness;
 mod http;
 mod inference;
 mod jobs;
@@ -413,8 +414,8 @@ fn base_url(
     read: impl FnOnce(&str) -> Result<String, BoxError>,
 ) -> Result<Option<Url>, BoxError> {
     let (raw, source) = match provider.base {
-        // Its calls go to each session's machine.
-        providers::Base::Machine => return Ok(None),
+        // Its calls go to each session's machine; a harness's turns run on the chat's.
+        providers::Base::Machine | providers::Base::Harness(_) => return Ok(None),
         providers::Base::Fixed(url) => (url.to_owned(), provider.id),
         providers::Base::Variable(var) => {
             let raw = read(var)?;

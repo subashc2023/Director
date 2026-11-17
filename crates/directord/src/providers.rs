@@ -14,6 +14,8 @@ use axum::{Extension, Json, Router};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use director_machine::harness::HarnessKind;
+
 use crate::anthropic;
 use crate::auth::UserId;
 use crate::chat_completions::ChatError;
@@ -67,6 +69,9 @@ pub enum Base {
     /// The model server one of the caller's machines offers (`director-machine models`), reached
     /// through that machine's link; this server never learns its address. Keyless too.
     Machine,
+    /// A coding CLI on the chat's own machine (`director-machine harness add`), signed in there
+    /// by its owner: the chat's turns run in it (`chat::harness_turn`), not through a model API.
+    Harness(HarnessKind),
 }
 
 /// Why a team can't make a provider's calls now. `Display` says what would fix it.
@@ -87,6 +92,16 @@ pub enum NotReady {
     NotShared,
     /// The machine is linked but offers no model server.
     NoModels,
+    /// A harness provider, which takes no model call: its turns run in the CLI on the chat's
+    /// machine (`chat::harness_turn`).
+    Harness { label: &'static str },
+    /// The chat's machine doesn't offer this harness (`director-machine harness add <name>`).
+    NoHarness {
+        label: &'static str,
+        name: &'static str,
+    },
+    /// The chat's machine offers it, with problems: not signed in, the sandbox isn't set up.
+    HarnessProblem { label: &'static str },
 }
 
 impl fmt::Display for NotReady {
@@ -108,6 +123,19 @@ impl fmt::Display for NotReady {
             NotReady::NoModels => f.write_str(
                 "the machine offers no models; run `director-machine models <url>` on it",
             ),
+            NotReady::Harness { label } => write!(
+                f,
+                "{label} runs on a machine for a hired worker; it takes no model calls here"
+            ),
+            NotReady::NoHarness { label, name } => write!(
+                f,
+                "{label} isn't offered on this chat's machine: run `director-machine harness \
+                 add {name}` there"
+            ),
+            NotReady::HarnessProblem { label } => write!(
+                f,
+                "{label} can't run on this chat's machine now: Settings → Machines says why"
+            ),
         }
     }
 }
@@ -121,6 +149,8 @@ pub enum Wire {
     OpenAiResponses,
     /// Anthropic's Messages API (`anthropic`).
     AnthropicMessages,
+    /// A CLI's own protocol, over its machine's link (`harness`): no request this server builds.
+    Harness,
 }
 
 /// Where OpenAI-compatible endpoints differ.
@@ -147,6 +177,9 @@ pub enum Pricing {
     /// Calls cost nothing here: a model server the server's owner runs, or one the caller's own
     /// machine offers.
     Free,
+    /// Paid by the owner's own subscription to the CLI, signed in on their machine: nothing here,
+    /// and no budget or allowance is spent.
+    Subscription,
 }
 
 const REGISTRY: &[ProviderDef] = &[
@@ -232,7 +265,37 @@ const REGISTRY: &[ProviderDef] = &[
         wire: Wire::ChatCompletions(Dialect::Ollama),
         pricing: Pricing::Free,
     },
+    ProviderDef {
+        id: CLAUDE_CODE_PROVIDER,
+        label: "Claude Code",
+        base: Base::Harness(HarnessKind::Claude),
+        keys: &[],
+        inference_key: None,
+        wire: Wire::Harness,
+        pricing: Pricing::Subscription,
+    },
+    ProviderDef {
+        id: CODEX_PROVIDER,
+        label: "Codex",
+        base: Base::Harness(HarnessKind::Codex),
+        keys: &[],
+        inference_key: None,
+        wire: Wire::Harness,
+        pricing: Pricing::Subscription,
+    },
 ];
+
+/// The providers whose "model" is a coding CLI on the chat's machine (`Base::Harness`).
+pub const CLAUDE_CODE_PROVIDER: &str = "claude-code";
+pub const CODEX_PROVIDER: &str = "codex";
+
+/// The harness provider `id` names, if it names one.
+pub fn harness_of(id: &str) -> Option<HarnessKind> {
+    match find(id)?.base {
+        Base::Harness(kind) => Some(kind),
+        _ => None,
+    }
+}
 
 const OPENAI_KEY_VAR: &str = "OPENAI_API_KEY";
 /// The provider whose models run on one of the caller's machines (`Base::Machine`).
@@ -297,6 +360,8 @@ pub enum ProviderPricing {
     Reported,
     Estimated,
     Free,
+    /// Paid by the account's own subscription to a coding CLI: nothing here.
+    Subscription,
 }
 
 impl Pricing {
@@ -305,6 +370,7 @@ impl Pricing {
             Pricing::Reported => ProviderPricing::Reported,
             Pricing::Catalog { .. } => ProviderPricing::Estimated,
             Pricing::Free => ProviderPricing::Free,
+            Pricing::Subscription => ProviderPricing::Subscription,
         }
     }
 }
@@ -450,7 +516,7 @@ async fn list(State(inference): State<Arc<Inference>>, team: Team) -> Json<Vec<P
 }
 
 /// Every model the provider lists, with prices where known. 404 for an unknown provider, and for
-/// `machine`, whose models are listed per machine; 503 without the key the list needs, 504 when
+/// `machine` and the harnesses, whose models are listed per machine; 503 without the key the list needs, 504 when
 /// the provider doesn't answer in time, 502 for any other failure.
 async fn models(
     State(inference): State<Arc<Inference>>,
@@ -458,7 +524,7 @@ async fn models(
     Path(id): Path<String>,
 ) -> Result<Json<ProviderModels>, ApiError> {
     let provider = find(&id)
-        .filter(|provider| !matches!(provider.base, Base::Machine))
+        .filter(|provider| !matches!(provider.base, Base::Machine | Base::Harness(_)))
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such provider"))?;
     let listed = inference.models(team, provider).await;
     Ok(Json(
@@ -581,6 +647,15 @@ mod tests {
                     "{}",
                     provider.id
                 ),
+                // A CLI on a machine, signed in there: no key here, and no request this server
+                // builds.
+                Base::Harness(_) => assert!(
+                    keyless
+                        && provider.wire == Wire::Harness
+                        && matches!(provider.pricing, Pricing::Subscription),
+                    "{}",
+                    provider.id
+                ),
             }
         }
         let slots: Vec<&str> = all()
@@ -630,7 +705,7 @@ mod tests {
                 move |provider| match provider.base {
                     Base::Fixed(_) => Some(nowhere.clone()),
                     Base::Variable(_) => ollama.clone(),
-                    Base::Machine => None,
+                    Base::Machine | Base::Harness(_) => None,
                 },
             );
             async move {

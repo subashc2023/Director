@@ -1105,6 +1105,24 @@ pub fn set_awaiting(conn: &Connection, id: i64, call_id: &str) -> rusqlite::Resu
     Ok(())
 }
 
+/// The CLI's own conversation for a harness chat (Claude Code's session uuid, Codex's thread
+/// id), once its first turn started one.
+pub fn harness_session(conn: &Connection, id: i64) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT harness_session FROM chat_sessions WHERE id = ?1",
+        [id],
+        |row| row.get(0),
+    )
+}
+
+pub fn set_harness_session(conn: &Connection, id: i64, session: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE chat_sessions SET harness_session = ?2 WHERE id = ?1",
+        params![id, session],
+    )?;
+    Ok(())
+}
+
 /// Records the tool call the session's turn is about to run whose effect is outside the
 /// database (`Some`), or that it has stored that call's result (`None`, in the same
 /// transaction). `chat_store::repair` reads it after a crash.

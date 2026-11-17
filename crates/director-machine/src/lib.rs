@@ -28,6 +28,10 @@ pub mod models;
 pub mod protocol;
 pub mod shell;
 
+/// Whether `path` names a file that usually holds secrets, or is inside a directory of them:
+/// what Director's own file tools ask before touching, for a harness's file changes too.
+pub use fs_scope::is_protected as is_protected_path;
+
 use serde::{Deserialize, Serialize};
 
 /// Longest tool output kept, in characters; the rest is cut with a note.

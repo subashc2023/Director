@@ -82,6 +82,7 @@ use crate::tools::{self, Delegation, Hire, NewAgent, Policy, Tool, ToolSettings,
 use crate::wiki::{self, Library};
 
 mod background;
+mod harness_turn;
 mod hiring;
 
 /// How far one turn may go before it stops and says so, and how long it waits to retry a failed
@@ -119,6 +120,9 @@ const PAUSED_MEANWHILE: &str = "not run: you were paused while this call ran";
 /// Why a session can't be on provider `machine` as asked.
 const NEEDS_MODEL_MACHINE: &str = "a session on provider machine needs model_machine_id: one of \
                                    your machines, whose model server runs its model";
+/// Why a harness worker can't run: its folders aren't on one of its account's machines.
+const NO_HARNESS_MACHINE: &str = "a harness worker runs in its folders on one of your machines, and this chat's folders aren't \
+     on one";
 /// Why a hire can't be starred, archived or deleted by itself.
 const HIRES_GO_WITH: &str = "a hired agent goes with the chat that hired it";
 /// How long `Chat::delete` waits for the turns of a chat's tree to end once it stops them.
@@ -920,6 +924,16 @@ impl Chat {
         let team = settings
             .team
             .ok_or_else(|| SessionError::Invalid(NOT_IN_TEAM.to_owned()))?;
+        if let Some(kind) = providers::harness_of(provider) {
+            let Some(machine) = settings.machine.map(|machine| machine.id) else {
+                return Err(SessionError::Invalid(NO_HARNESS_MACHINE.to_owned()));
+            };
+            return self
+                .db
+                .call(move |conn| machines::harness_ready(conn, machine, kind))
+                .await?
+                .map_err(SessionError::NotConfigured);
+        }
         match providers::find(provider) {
             Some(provider) => {
                 let route = Route {
@@ -1541,6 +1555,25 @@ impl Chat {
                                    Director, and its agents move with it"
                         .into()));
                 }
+                // A harness worker's turns run in its CLI on its machine: its model and effort
+                // may change, not the CLI, nor the machine; nor may another chat become one.
+                let harness = providers::harness_of(&current.provider);
+                if provider
+                    .as_deref()
+                    .is_some_and(|provider| providers::harness_of(provider) != harness)
+                {
+                    return Ok(Err(match harness {
+                        Some(_) => "a harness worker stays on its harness: hire another worker \
+                                    for another provider"
+                            .into(),
+                        None => "only a hire runs on a harness (agents_delegate)".into(),
+                    }));
+                }
+                if harness.is_some() && update.machine_id.is_some_and(|m| m != current.machine_id) {
+                    return Ok(Err("a harness worker runs on its machine: hire another \
+                                   worker for another one"
+                        .into()));
+                }
                 if model.is_some() || provider.is_some() {
                     let pair =
                         providers::check_provider(provider.as_deref().unwrap_or(&current.provider))
@@ -1693,6 +1726,9 @@ impl Chat {
     ) -> Result<SendReply, SessionError> {
         let session = self.owned(user, id).await?;
         check_text(&text)?;
+        if version_of.is_some() {
+            on_harness(&session.provider, "editing or retrying an earlier message")?;
+        }
         let text = match version_of {
             // Only while this process runs a turn there: a session still marked as running one
             // after a crash, or after its end couldn't be stored, starts a turn as usual.
@@ -1758,7 +1794,8 @@ impl Chat {
     /// (`read_request`, `Inference::request_body`), before any compaction that call finds it
     /// needs. `NotConfigured` when the team can't make the call, as for a message.
     pub async fn next_request(&self, user: UserId, id: i64) -> Result<NextRequest, SessionError> {
-        self.owned(user, id).await?;
+        let session = self.owned(user, id).await?;
+        on_harness(&session.provider, "a request view")?;
         let (system, specs, history, settings) =
             self.db.call(move |conn| read_request(conn, id)).await?;
         if let Err(why) = &settings.model_machine {
@@ -2042,6 +2079,7 @@ impl Chat {
         focus: Option<String>,
     ) -> Result<(), SessionError> {
         let session = self.owned(user, id).await?;
+        on_harness(&session.provider, "compacting by hand: it compacts itself")?;
         let focus = focus.filter(|focus| !focus.trim().is_empty());
         if focus
             .as_ref()
@@ -2081,7 +2119,8 @@ impl Chat {
         id: i64,
         entry: i64,
     ) -> Result<SessionState, SessionError> {
-        self.owned(user, id).await?;
+        let session = self.owned(user, id).await?;
+        on_harness(&session.provider, "another branch")?;
         let held = self.reserve(id)?;
         let shown = self
             .db
@@ -2897,7 +2936,15 @@ async fn run_turn(
     };
     // A compaction asked for by hand isn't work an agent reports on.
     let reports = !matches!(start, Start::Compact(_));
-    let driven = drive_turn(&chat, &stop, &live, start, &mut stats).await;
+    // A harness chat's turns run in its CLI, on its machine.
+    let provider = db
+        .call(move |conn| sessions::settings(conn, session).map(|settings| settings.provider))
+        .await;
+    let driven = match provider.map(|provider| providers::harness_of(&provider)) {
+        Ok(Some(_)) => harness_turn::drive_turn(&chat, &stop, &live, start, &mut stats).await,
+        Ok(None) => drive_turn(&chat, &stop, &live, start, &mut stats).await,
+        Err(err) => Err(err),
+    };
     // However it ended; what is still queued waits for the next message. Left marked, the
     // session's next message still starts a turn (`Chat::send`).
     if let Err(err) = db
@@ -4239,6 +4286,18 @@ async fn store_result(
     db.call(move |conn| chat_store::insert_tool_result(conn, session, &call, &outcome, ran_for))
         .await
         .map(drop)
+}
+
+/// `Invalid` for `what` in a chat on a harness, whose CLI keeps its own history on its machine:
+/// there's no request here to show, and nothing here to compact, edit or branch.
+fn on_harness(provider: &str, what: &str) -> Result<(), SessionError> {
+    match providers::find(provider).filter(|_| providers::harness_of(provider).is_some()) {
+        Some(provider) => Err(SessionError::Invalid(format!(
+            "{} keeps its own history on its machine: {what} doesn't apply",
+            provider.label
+        ))),
+        None => Ok(()),
+    }
 }
 
 async fn notice(db: &Db, session: i64, text: impl Into<String>) -> rusqlite::Result<()> {
@@ -6842,6 +6901,238 @@ mod tests {
     }
 
     /// Sends `text` to `SESSION` while its turn runs, expecting it queued.
+    /// A fake Codex behind `Machines::serve_fake_harness`: it answers the handshake, and in each
+    /// turn asks to run `command`, then runs it if accepted, skips it if declined, and stops if
+    /// cancelled. What it was sent goes in `heard`.
+    fn fake_codex(command: &'static str, heard: Arc<Mutex<Vec<Value>>>) -> machines::FakeCli {
+        Arc::new(move |_launch, mut input, output| {
+            let heard = Arc::clone(&heard);
+            Box::pin(async move {
+                let send = |value: Value| {
+                    let _ = output.send(value.to_string());
+                };
+                let item =
+                    |method: &str, item: Value| json!({"method": method, "params": {"item": item}});
+                let mut runs = 0;
+                while let Some(Some(line)) = input.recv().await {
+                    let message: Value = serde_json::from_str(&line).unwrap();
+                    heard.lock().unwrap().push(message.clone());
+                    let id = message["id"].clone();
+                    match message["method"].as_str() {
+                        Some("initialize") => {
+                            send(json!({"id": id, "result": {"userAgent": "director/0.153.4"}}));
+                        }
+                        Some("thread/start" | "thread/resume") => {
+                            send(json!({"id": id, "result": {"thread": {"id": "thread-1"}}}));
+                        }
+                        Some("turn/start") => {
+                            runs += 1;
+                            let exec = format!("exec-{runs}");
+                            send(
+                                json!({"id": id, "result": {"turn": {"id": format!("turn-{runs}")}}}),
+                            );
+                            let started = json!({"type": "commandExecution", "id": exec,
+                                "command": command, "cwd": "C:\\work", "status": "inProgress"});
+                            send(item("item/started", started.clone()));
+                            send(
+                                json!({"id": 100 + runs, "method": "item/commandExecution/requestApproval",
+                                "params": {"itemId": exec, "command": command, "cwd": "C:\\work"}}),
+                            );
+                            let Some(Some(answer)) = input.recv().await else {
+                                return;
+                            };
+                            let answer: Value = serde_json::from_str(&answer).unwrap();
+                            heard.lock().unwrap().push(answer.clone());
+                            let decision =
+                                answer["result"]["decision"].as_str().unwrap().to_owned();
+                            let mut done = started;
+                            let status = if decision == "accept" {
+                                "completed"
+                            } else {
+                                "declined"
+                            };
+                            done["status"] = json!(status);
+                            done["exitCode"] = json!(0);
+                            done["aggregatedOutput"] = json!("ran\n");
+                            send(item("item/completed", done));
+                            if decision != "cancel" {
+                                let said = json!({"type": "agentMessage", "id": format!("msg-{runs}"),
+                                    "text": format!("{decision}ed")});
+                                send(item("item/completed", said));
+                            }
+                            send(
+                                json!({"method": "thread/tokenUsage/updated", "params": {"tokenUsage": {
+                                "total": {"inputTokens": 1000 * runs, "outputTokens": 10 * runs,
+                                          "cachedInputTokens": 500 * runs}}}}),
+                            );
+                            let status = if decision == "cancel" {
+                                "interrupted"
+                            } else {
+                                "completed"
+                            };
+                            send(
+                                json!({"method": "turn/completed", "params": {"turn": {"status": status}}}),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            })
+        })
+    }
+
+    /// A worker on Codex: its message starts the CLI on its machine; a command its policy asks
+    /// about waits for the user with the CLI told no, and nothing of it stored as run; allowing
+    /// it starts a turn that makes it again, once, without review; every reply costs nothing and
+    /// the turn's tokens go on its last.
+    #[tokio::test]
+    async fn a_codex_worker_asks_through_director_and_runs_what_the_user_allows() {
+        let h = harness(vec![]).await;
+        let user = h.user;
+        let session = h
+            .db
+            .call(move |conn| {
+                let report = r#"[{"kind":"codex","version":"0.153.4","models":[],"problems":[],"warnings":[]}]"#;
+                let machine: i64 = conn.query_row(
+                    "INSERT INTO machines (user_id, name, os, token_hash, harnesses_json)
+                     VALUES (?1, 'TOWER', 'windows', 'hash', ?2) RETURNING id",
+                    rusqlite::params![user.0, report],
+                    |row| row.get(0),
+                )?;
+                let session = sessions::create(
+                    conn,
+                    owner(conn, user),
+                    "worker",
+                    "gpt-5.6-luna",
+                    &Default::default(),
+                    "codex",
+                    CallOptions::default(),
+                )?;
+                conn.execute(
+                    r#"UPDATE chat_sessions SET machine_id = ?2, folders = '["C:\\work"]',
+                           tool_policies = '{"shell_run":"ask"}' WHERE id = ?1"#,
+                    rusqlite::params![session.id, machine],
+                )?;
+                Ok((session.id, machine))
+            })
+            .await
+            .unwrap();
+        let (session, machine) = session;
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let machines = Arc::clone(&h.chat.env.machines);
+        let cli = fake_codex("npm test", Arc::clone(&heard));
+        let _machine = tokio::spawn(async move { machines.serve_fake_harness(machine, cli).await });
+
+        let entries = h.say_in(session, "Run the tests.").await;
+        assert_eq!(kinds(&entries), ["user", "assistant"], "{entries:?}");
+        let ChatEntry::Assistant { tool_calls, .. } = &entries[1] else {
+            panic!()
+        };
+        assert_eq!(tool_calls[0].name, "shell");
+        assert_eq!(tool_calls[0].id, "exec-1");
+        let awaiting = h.chat.owned(user, session).await.unwrap().awaiting_approval;
+        assert_eq!(awaiting.as_deref(), Some("exec-1"));
+        let sent = heard.lock().unwrap().clone();
+        let turn = sent
+            .iter()
+            .find(|line| line["method"] == "turn/start")
+            .unwrap();
+        assert_eq!(turn["params"]["input"][0]["text"], "Run the tests.");
+        assert_eq!(sent.last().unwrap()["result"]["decision"], "cancel");
+
+        h.chat
+            .decide(
+                user,
+                session,
+                Decision {
+                    call_id: "exec-1".to_owned(),
+                    allow: true,
+                },
+            )
+            .await
+            .unwrap();
+        h.chat.wait_for_turn(session).await;
+        let entries = h.transcript_of(session).await;
+        assert_eq!(
+            kinds(&entries),
+            [
+                "user",
+                "assistant",
+                "tool_result",
+                "assistant",
+                "tool_result",
+                "assistant"
+            ]
+        );
+        assert_valid(&entries);
+        let sent = heard.lock().unwrap().clone();
+        let again = sent
+            .iter()
+            .filter(|line| line["method"] == "turn/start")
+            .nth(1)
+            .unwrap();
+        let text = again["params"]["input"][0]["text"].as_str().unwrap();
+        assert!(text.contains("`npm test` in C:\\work"), "{text}");
+        // Made again once, with no review: the one call the user allowed.
+        assert_eq!(sent.last().unwrap()["result"]["decision"], "accept");
+        let ChatEntry::ToolResult {
+            output, is_error, ..
+        } = &entries[4]
+        else {
+            panic!()
+        };
+        assert_eq!((output.as_str(), *is_error), ("ran\n", false));
+        let ChatEntry::Assistant {
+            text,
+            cost,
+            prompt_tokens,
+            ..
+        } = &entries[5]
+        else {
+            panic!()
+        };
+        assert_eq!(text.as_deref(), Some("accepted"));
+        assert_eq!(*cost, Some(UsdNanos::ZERO));
+        // The second process's own count: its turn's tokens.
+        assert_eq!(*prompt_tokens, Some(1000));
+        let (provider, on): (String, Option<i64>) =
+            h.db.call(move |conn| {
+                conn.query_row(
+                    "SELECT provider, model_machine_id FROM chat_entries
+                     WHERE session_id = ?1 AND kind = 'assistant' ORDER BY id DESC LIMIT 1",
+                    [session],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+            })
+            .await
+            .unwrap();
+        // Its machine is its chat's, which the ledger reads: the column is the `machine`
+        // provider's alone.
+        assert_eq!((provider.as_str(), on), ("codex", None));
+
+        // Its history is the CLI's: nothing here to compact, show, edit or branch, and it stays
+        // on its harness.
+        let invalid = |result: Result<(), SessionError>| match result {
+            Err(SessionError::Invalid(why)) => why,
+            other => panic!("{other:?}"),
+        };
+        let why = invalid(h.chat.compact(user, session, None).await);
+        assert!(why.starts_with("Codex keeps its own history"), "{why}");
+        invalid(h.chat.next_request(user, session).await.map(|_| ()));
+        invalid(
+            h.chat
+                .send(user, session, "again".into(), Some(1))
+                .await
+                .map(|_| ()),
+        );
+        invalid(h.chat.show_branch(user, session, 1).await.map(|_| ()));
+        let elsewhere: SessionUpdate =
+            serde_json::from_value(json!({"provider": "openrouter", "model": "vendor/model"}))
+                .unwrap();
+        let why = invalid(h.chat.update(user, session, elsewhere).await.map(|_| ()));
+        assert!(why.contains("stays on its harness"), "{why}");
+    }
+
     async fn queue(h: &Harness, text: &str) -> QueuedMessage {
         match h.chat.send(h.user, SESSION, text.into(), None).await {
             Ok(SendReply::Queued { message }) => message,

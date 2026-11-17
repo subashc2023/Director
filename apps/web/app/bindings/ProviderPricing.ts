@@ -5,4 +5,4 @@
  * `estimated` from OpenRouter's public price list (Anthropic, OpenAI), or `free` (a model server
  * the server's owner runs).
  */
-export type ProviderPricing = "reported" | "estimated" | "free";
+export type ProviderPricing = "reported" | "estimated" | "free" | "subscription";

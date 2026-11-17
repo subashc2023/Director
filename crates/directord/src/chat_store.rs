@@ -467,7 +467,8 @@ pub fn insert_notice(conn: &Connection, session: i64, text: &str) -> rusqlite::R
 
 /// Stores a reply from `provider` (a `providers` id), paid for by team `team` (its spend counts
 /// there; a turn always has one), and returns its entry's id. `machine`: for provider `machine`,
-/// the machine whose model server made the call. Its native content goes in
+/// the machine whose model server made the call. (A harness's replies name none: the ledger takes
+/// its machine from its chat, which a harness worker can't move.) Its native content goes in
 /// `reasoning_details`, a name from when OpenRouter's was the only kind; `history` reads it back
 /// as the provider's kind.
 pub fn insert_assistant(
@@ -512,6 +513,23 @@ pub fn insert_assistant(
         ],
     )?;
     Ok(conn.last_insert_rowid())
+}
+
+/// Puts a harness turn's tokens (`harness::Usage`) on reply `entry`, its last: a CLI counts a
+/// turn's tokens at its end, across all its model calls.
+pub fn set_usage(
+    conn: &Connection,
+    entry: i64,
+    prompt: u32,
+    completion: u32,
+    cached: u32,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE chat_entries SET prompt_tokens = ?2, completion_tokens = ?3, cached_tokens = ?4
+         WHERE id = ?1 AND kind = 'assistant'",
+        params![entry, prompt, completion, cached],
+    )?;
+    Ok(())
 }
 
 /// The names of the tool calls in a stored `chat_entries.tool_calls` value, in order.
@@ -1352,7 +1370,7 @@ fn native(provider: &str, values: Vec<Value>) -> Option<Native> {
         Wire::ChatCompletions(Dialect::OpenRouter) => Some(Native::OpenRouter(values)),
         Wire::OpenAiResponses => Some(Native::OpenAi(values)),
         Wire::AnthropicMessages => Some(Native::Anthropic(values)),
-        Wire::ChatCompletions(Dialect::Ollama) => None,
+        Wire::ChatCompletions(Dialect::Ollama) | Wire::Harness => None,
     }
 }
 

@@ -193,6 +193,9 @@ impl Inference {
             .expect("every registered provider has an entry");
         match (base, provider.base) {
             (_, Base::Machine) => Err(NotReady::NoMachine),
+            (_, Base::Harness(_)) => Err(NotReady::Harness {
+                label: provider.label,
+            }),
             (None, Base::Variable(var)) => Err(NotReady::Off {
                 label: provider.label,
                 var,
@@ -317,6 +320,7 @@ impl Inference {
                         .adaptive_thinking;
                     anthropic::complete(&self.http, &endpoint, call, adaptive).await
                 }
+                Wire::Harness => Err(harness_refused(provider)),
             };
             reply.map_err(|err| endpoint.redact(err))
         };
@@ -328,7 +332,7 @@ impl Inference {
             reply = reply => reply?,
             () = stop => {
                 let cost = match provider.pricing {
-                    Pricing::Free => Some(UsdNanos::ZERO),
+                    Pricing::Free | Pricing::Subscription => Some(UsdNanos::ZERO),
                     Pricing::Reported | Pricing::Catalog { .. } => None,
                 };
                 return Ok(Ended::Stopped { cost });
@@ -342,7 +346,7 @@ impl Inference {
                 // Logged by the price book; the call still counts, unpriced.
                 Err(_) => None,
             },
-            Pricing::Free => Some(UsdNanos::ZERO),
+            Pricing::Free | Pricing::Subscription => Some(UsdNanos::ZERO),
         };
         Ok(Ended::Replied(completion))
     }
@@ -396,6 +400,7 @@ impl Inference {
                     .adaptive_thinking;
                 anthropic::request_body(call, adaptive, true).0
             }
+            Wire::Harness => return Err(harness_refused(provider)),
         })
     }
 
@@ -409,6 +414,8 @@ impl Inference {
         provider: &ProviderDef,
     ) -> Result<ProviderModels, ChatError> {
         let listed: Vec<anthropic::ListedModel> = match provider.wire {
+            // A harness's models are its machine's report (`GET /api/machines`).
+            Wire::Harness => return Err(harness_refused(provider)),
             Wire::ChatCompletions(Dialect::OpenRouter) => {
                 let catalog = self.prices.catalog().await?;
                 return Ok(ProviderModels {
@@ -445,7 +452,7 @@ impl Inference {
                 Ok(catalog) => (Some(catalog), None),
                 Err(err) => (None, Some(list_failure("OpenRouter's price list", &err))),
             },
-            Pricing::Reported | Pricing::Free => (None, None),
+            Pricing::Reported | Pricing::Free | Pricing::Subscription => (None, None),
         };
         let models = listed
             .into_iter()
@@ -472,8 +479,8 @@ impl Inference {
                         )
                     }),
                     // Ollama's metadata names no levels: gpt-oss takes low to high, other
-                    // thinking models only on or off. OpenRouter returned above.
-                    Wire::ChatCompletions(_) => (Vec::new(), None),
+                    // thinking models only on or off. OpenRouter and harnesses returned above.
+                    Wire::ChatCompletions(_) | Wire::Harness => (Vec::new(), None),
                 };
                 ProviderModel {
                     efforts,
@@ -600,7 +607,7 @@ impl Inference {
         read: impl FnOnce(&PricedModel) -> Option<T>,
     ) -> Result<T, Unpriced> {
         let priced_as = match route.provider.pricing {
-            Pricing::Free => return Ok(free),
+            Pricing::Free | Pricing::Subscription => return Ok(free),
             Pricing::Reported => None,
             Pricing::Catalog { author, slug } => Some((author, slug)),
         };
@@ -674,13 +681,20 @@ fn catalog_model(model: &PricedModel) -> ProviderModel {
 fn machine_dialect(provider: &ProviderDef) -> Dialect {
     match provider.wire {
         Wire::ChatCompletions(dialect) => dialect,
-        Wire::OpenAiResponses | Wire::AnthropicMessages => {
+        Wire::OpenAiResponses | Wire::AnthropicMessages | Wire::Harness => {
             panic!(
                 "{}: a machine's model server speaks chat completions",
                 provider.id
             )
         }
     }
+}
+
+/// Why a harness provider's model call isn't made: its turns run in the CLI on its machine.
+fn harness_refused(provider: &ProviderDef) -> ChatError {
+    ChatError::NotConfigured(NotReady::Harness {
+        label: provider.label,
+    })
 }
 
 /// A local server's prices.
@@ -1443,7 +1457,7 @@ mod tests {
                 move |provider| match provider.base {
                     Base::Fixed(_) => Some(base.clone()),
                     Base::Variable(_) => ollama.clone(),
-                    Base::Machine => None,
+                    Base::Machine | Base::Harness(_) => None,
                 },
             )
         };

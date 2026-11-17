@@ -604,6 +604,11 @@ impl Drop for Link<'_> {
 }
 
 impl Streamed<'_> {
+    /// Its request's id: what a write to a harness names (`Op::HarnessWrite`).
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
     /// The body's next piece; `None` once it has all arrived.
     pub async fn chunk(&mut self) -> Result<Option<Bytes>, StreamError> {
         if self.over {
