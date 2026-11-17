@@ -86,18 +86,12 @@ function listed(sessions: Session[]): { session: Session; depth: number }[] {
 
 function ChatList() {
   const { sessions, refreshSessions } = useShell();
-  const hasForeman = sessions.status === "ready" && sessions.data.some((s) => s.role === "foreman");
   return (
     <>
       <Link to="/chat" className="button new-chat">
         <Plus size={16} aria-hidden="true" />
         New chat
       </Link>
-      {sessions.status === "ready" && !hasForeman && (
-        <Link to="/chat?foreman" className="muted start-foreman">
-          Start your foreman
-        </Link>
-      )}
       {sessions.status === "loading" && <p className="muted">Loading…</p>}
       {sessions.status === "error" && (
         <div>

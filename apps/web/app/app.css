@@ -831,13 +831,6 @@ main[data-fill] {
   animation: none;
 }
 
-.start-foreman {
-  display: block;
-  margin-top: 6px;
-  font-size: 0.85rem;
-  text-align: center;
-}
-
 @keyframes pulse {
   50% {
     opacity: 0.3;
@@ -1923,16 +1916,28 @@ tfoot :is(th, td) {
   font-size: 0.85rem;
 }
 
+/* Under a draft's card: the kind of chat it starts, and a foreman's budget beside it. */
+.draft-kind {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  width: min(var(--chat-width), 100%);
+  margin-top: 12px;
+}
+
+.draft-kind p {
+  margin: 0;
+}
+
 .foreman-budget {
   display: flex;
-  flex-direction: column;
-  gap: 6px;
-  width: min(var(--chat-width), 100%);
-  margin-bottom: 12px;
+  align-items: center;
+  gap: 8px;
 }
 
 .foreman-budget input {
-  max-width: 10rem;
+  max-width: 7rem;
 }
 
 .paused-note {

@@ -290,7 +290,9 @@ features:
       already. Once the server listens, every chat an agent's message waits in is woken.
     - **In the web app,** the chat list comes from the session list stream and shows the
       foreman's tree first, with a dot for each agent working, asking or paused
-      (`left-sidebar.tsx`); "Start your foreman" opens a draft with a budget field. Briefs and
+      (`left-sidebar.tsx`). A new chat's draft picks Chat, Foreman (with a budget field, or a
+      link to the account's foreman when it has one) or No memory (the `history` and `wiki`
+      toolsets hidden) under its card. Briefs and
       reports show as cards linking to their sender, an `agents_delegate` result links to its
       agent, a paused chat says why above the composer, and Stop on an agent with agents is "Stop all",
       shown beside Send while only its agents work (`conversation.tsx`, `composer.tsx`). The
