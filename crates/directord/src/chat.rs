@@ -6905,13 +6905,21 @@ mod tests {
     /// turn asks to run `command`, then runs it if accepted, skips it if declined, and stops if
     /// cancelled. What it was sent goes in `heard`.
     fn fake_codex(command: &'static str, heard: Arc<Mutex<Vec<Value>>>) -> machines::FakeCli {
-        fake_codex_holding(command, heard, None)
+        fake_codex_holding(FakeCall::Command(command), heard, None)
     }
 
-    /// `fake_codex`, whose turns, once their command is decided, wait for `hold` before they
-    /// end, or end interrupted on a `turn/interrupt`.
+    /// What a fake Codex asks to do in each turn.
+    #[derive(Clone, Copy)]
+    enum FakeCall {
+        Command(&'static str),
+        /// A file change that adds this path.
+        Change(&'static str),
+    }
+
+    /// `fake_codex`, asking for `call`, whose turns, once it is decided, wait for `hold` before
+    /// they end, or end interrupted on a `turn/interrupt`.
     fn fake_codex_holding(
-        command: &'static str,
+        call: FakeCall,
         heard: Arc<Mutex<Vec<Value>>>,
         hold: Option<Arc<tokio::sync::Notify>>,
     ) -> machines::FakeCli {
@@ -6941,13 +6949,23 @@ mod tests {
                             send(
                                 json!({"id": id, "result": {"turn": {"id": format!("turn-{runs}")}}}),
                             );
-                            let started = json!({"type": "commandExecution", "id": exec,
-                                "command": command, "cwd": "C:\\work", "status": "inProgress"});
+                            let (started, asked) = match call {
+                                FakeCall::Command(command) => (
+                                    json!({"type": "commandExecution", "id": exec,
+                                        "command": command, "cwd": "C:\\work", "status": "inProgress"}),
+                                    json!({"id": 100 + runs,
+                                        "method": "item/commandExecution/requestApproval",
+                                        "params": {"itemId": exec, "command": command, "cwd": "C:\\work"}}),
+                                ),
+                                FakeCall::Change(path) => (
+                                    json!({"type": "fileChange", "id": exec, "status": "inProgress",
+                                        "changes": [{"path": path, "kind": {"type": "add"}}]}),
+                                    json!({"id": 100 + runs, "method": "item/fileChange/requestApproval",
+                                        "params": {"itemId": exec}}),
+                                ),
+                            };
                             send(item("item/started", started.clone()));
-                            send(
-                                json!({"id": 100 + runs, "method": "item/commandExecution/requestApproval",
-                                "params": {"itemId": exec, "command": command, "cwd": "C:\\work"}}),
-                            );
+                            send(asked);
                             let Some(Some(answer)) = input.recv().await else {
                                 return;
                             };
@@ -7090,6 +7108,37 @@ mod tests {
         assert_eq!(awaiting, None);
     }
 
+    /// Where its policy lets a worker change files, a change inside its folders runs; one outside
+    /// them, or to a protected name, waits for the user. TOWER runs Windows, so its paths read
+    /// by Windows rules on any server.
+    #[tokio::test]
+    async fn a_codex_change_outside_its_folders_or_to_a_protected_name_waits_for_the_user() {
+        for (path, asks) in [
+            (r"C:\work\notes.md", false),
+            (r"C:\elsewhere\notes.md", true),
+            (r"C:\work\.env", true),
+        ] {
+            let h = harness(vec![]).await;
+            let (session, machine) = codex_worker(&h, "allow").await;
+            let heard = Arc::new(Mutex::new(Vec::new()));
+            let machines = Arc::clone(&h.chat.env.machines);
+            let cli = fake_codex_holding(FakeCall::Change(path), Arc::clone(&heard), None);
+            let _machine =
+                tokio::spawn(async move { machines.serve_fake_harness(machine, cli).await });
+
+            h.say_in(session, "Write the notes.").await;
+            let decision = heard.lock().unwrap().last().unwrap()["result"]["decision"].clone();
+            assert_eq!(decision, if asks { "cancel" } else { "accept" }, "{path}");
+            let awaiting = h
+                .chat
+                .owned(h.user, session)
+                .await
+                .unwrap()
+                .awaiting_approval;
+            assert_eq!(awaiting.is_some(), asks, "{path}");
+        }
+    }
+
     /// A message sent while Codex works goes in after its turn, in the same process; Stop then
     /// interrupts the next turn, which ends saying so.
     #[tokio::test]
@@ -7100,7 +7149,11 @@ mod tests {
         let heard = Arc::new(Mutex::new(Vec::new()));
         let hold = Arc::new(tokio::sync::Notify::new());
         let machines = Arc::clone(&h.chat.env.machines);
-        let cli = fake_codex_holding("npm test", Arc::clone(&heard), Some(Arc::clone(&hold)));
+        let cli = fake_codex_holding(
+            FakeCall::Command("npm test"),
+            Arc::clone(&heard),
+            Some(Arc::clone(&hold)),
+        );
         let _machine = tokio::spawn(async move { machines.serve_fake_harness(machine, cli).await });
 
         h.chat

@@ -5,6 +5,8 @@
 
 pub mod codex;
 
+use std::path::PathBuf;
+
 use serde_json::Value;
 
 use crate::chat_completions::ToolCall;
@@ -165,6 +167,49 @@ pub fn cut(text: &str) -> String {
     )
 }
 
+/// Whether a CLI's call on `path`, on a machine running `os`, needs the user even where the
+/// chat's policy allows it: the path is outside the chat's `folders` (a relative one is in the
+/// first), has a protected name (`fs_scope`'s: `.env`, keys, `.ssh`, …), or is inside `.git`.
+/// Read by the machine's rules, not this server's: a Windows machine's `C:\work\.env` reaches a
+/// Linux server, whose own paths would take it for one name. Checked by name, not on the disk: a
+/// link inside the folders that leads out of them isn't seen.
+pub fn outside_or_protected(os: &str, folders: &[String], path: &str) -> bool {
+    let windows = os == "windows";
+    let absolute = match windows {
+        true => path.starts_with(['\\', '/']) || path.get(1..2) == Some(":"),
+        false => path.starts_with('/'),
+    };
+    let base = match (absolute, folders.first()) {
+        (false, Some(first)) => machine_path(windows, Vec::new(), first),
+        _ => Vec::new(),
+    };
+    let path = machine_path(windows, base, path);
+    let inside = folders.iter().any(|folder| {
+        let folder = machine_path(windows, Vec::new(), folder);
+        !folder.is_empty() && path.starts_with(&folder)
+    });
+    let protected = director_machine::is_protected_path(&path.iter().collect::<PathBuf>())
+        || path.iter().any(|part| part == ".git");
+    !inside || protected
+}
+
+/// `path`'s names after `base`'s, as a machine reads them: `.` and `..` resolved by name; on
+/// Windows, either separator and any case.
+fn machine_path(windows: bool, mut names: Vec<String>, path: &str) -> Vec<String> {
+    let separators: &[char] = if windows { &['\\', '/'] } else { &['/'] };
+    for name in path.split(separators) {
+        match name {
+            "" | "." => {}
+            ".." => {
+                names.pop();
+            }
+            name if windows => names.push(name.to_lowercase()),
+            name => names.push(name.to_owned()),
+        }
+    }
+    names
+}
+
 /// A Unix time in seconds as UTC, to the minute ("2026-12-17 21:21 UTC"): Howard Hinnant's
 /// days-to-civil-date algorithm.
 pub fn unix_time(seconds: i64) -> String {
@@ -209,6 +254,37 @@ mod tests {
         assert!(kept.starts_with(&"a".repeat(MAX_STORED_CHARS / 2)));
         assert!(kept.ends_with(&format!("{}{}", "m".repeat(5), "z".repeat(10))));
         assert!(kept.contains("[… 15 characters cut …]"), "{kept}");
+    }
+
+    #[test]
+    fn a_path_outside_the_folders_or_with_a_protected_name_needs_the_user() {
+        let folders = [r"C:\Work".to_owned(), r"D:\other".to_owned()];
+        let asks = |path: &str| outside_or_protected("windows", &folders, path);
+        assert!(!asks(r"C:\work\src\main.rs"));
+        // A Windows machine's paths: either separator, any case, relative to the first folder.
+        assert!(!asks("c:/WORK/notes.md"));
+        assert!(!asks(r"sub\hello.txt"));
+        assert!(!asks(r"D:\other\x"));
+        assert!(!asks(r"C:\work\sub\..\x"));
+        // Read by Windows rules whatever this server runs on.
+        assert!(asks(r"C:\work\.env"));
+        assert!(asks(r"C:\work\sub\.ENV.local"));
+        assert!(asks(r"C:\work\.ssh\known_hosts"));
+        assert!(asks(r"C:\work\.git\hooks\pre-commit"));
+        // Outside: elsewhere, a sibling whose name starts the same, or climbed out of.
+        assert!(asks(r"C:\elsewhere\x"));
+        assert!(asks(r"C:\workshop\x"));
+        assert!(asks(r"C:\work\..\elsewhere\x"));
+        assert!(asks(r"..\x"));
+        assert!(asks(r"\x"));
+        // A Linux machine's: one separator, case counts.
+        let linux = ["/srv/work".to_owned()];
+        assert!(!outside_or_protected("linux", &linux, "/srv/work/a.txt"));
+        assert!(!outside_or_protected("linux", &linux, "a.txt"));
+        assert!(outside_or_protected("linux", &linux, "/srv/Work/a.txt"));
+        assert!(outside_or_protected("linux", &linux, "/srv/work/.env"));
+        // No folders: nothing is inside.
+        assert!(outside_or_protected("linux", &[], "/srv/work/a.txt"));
     }
 
     #[test]

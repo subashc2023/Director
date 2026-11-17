@@ -9,10 +9,10 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use director_machine::Outcome;
 use director_machine::harness::HarnessKind;
 use director_machine::harness_runs::Launch;
 use director_machine::protocol::{Answer, Op};
-use director_machine::{Outcome, is_protected_path};
 use serde_json::json;
 use tokio::sync::watch;
 
@@ -518,13 +518,15 @@ impl Turn<'_> {
                         interrupt: false,
                     });
                 }
-                let protected = paths.is_empty()
-                    || paths.iter().any(|path| {
-                        let path = std::path::Path::new(path);
-                        is_protected_path(path)
-                            || path.components().any(|part| part.as_os_str() == ".git")
-                    });
-                Ok(match (policy, protected) {
+                let os = settings
+                    .machine
+                    .as_ref()
+                    .map_or("", |machine| machine.os.as_str());
+                let asks = paths.is_empty()
+                    || paths
+                        .iter()
+                        .any(|path| harness::outside_or_protected(os, &settings.folders, path));
+                Ok(match (policy, asks) {
                     (Policy::Allow, false) => Decision::Allow,
                     _ => ask_user(),
                 })
