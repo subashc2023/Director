@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Run by release-linux.ps1 inside the Rust image, with the checkout at /src (read-only), the
-# build at /target and the output at /out: builds the release and packs it as
+# build at /target, the output at /out and the Windows build of director-machine at /windows
+# (read-only; release-linux.ps1 builds it): builds the release and packs it as
 #   <name>/{directord,web/,deploy/,downloads/}
 # into /out/<name>-linux-x86_64.tar.gz, with its sum beside it. downloads/ holds the
 # director-machine builds directord hands out (`DownloadTarget::file` in
@@ -35,6 +36,7 @@ release=$stage/$name
 mkdir "$release" "$release/downloads"
 cp /target/release/directord "$release/"
 cp "$machine" "$release/downloads/director-machine-linux-x86_64"
+cp /windows/director-machine.exe "$release/downloads/director-machine-windows-x86_64.exe"
 cp -r /src/apps/web/build/client "$release/web"
 cp -r /src/deploy "$release/deploy"
 # Scripts with Windows line endings fail on the server with a confusing error: refuse them here.
