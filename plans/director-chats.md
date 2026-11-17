@@ -2,7 +2,8 @@
 
 Status: approved 2026-11-17 with every pick (D at $5, the Director's tools, delete keeps spend,
 five notes in the personal wiki). Built the same day, a054f69..a636f34, and checked end to end
-(below). Pushed 2026-11-17 (through 1e7b04a); not deployed.
+(below). Pushed 2026-11-17 (through 1e7b04a) and deployed the same day as
+`director-0.1.0-944a025c7f` (below).
 
 ## Goal
 
@@ -423,6 +424,34 @@ docs.
 - **Not verified:** running out of an allowance end to end (a QA daemon can only fake free
   providers; the integration tests cover it with a priced catalog), Delete through the browser's
   confirm dialog (the API run covers delete), and the optional paid check.
+
+**Deploy, 2026-11-17 18:33 UTC, with your go-ahead:** `944a025` to director.subash.us as
+`director-0.1.0-944a025c7f` (19.9 MB), by `release-linux.ps1` (51 s) and `upgrade.sh`, as for
+`c6089ab`. `deploy/` and `scripts/` hadn't changed since `c6089ab`, and no new environment variable
+is read, so `upgrade.sh` alone did it.
+- **Before:** the box was quiet: no turns, one events stream, load 0.3, and one machine linked
+  (3, "fedora").
+- **The run:**
+  - The sum checked on the box. `upgrade.sh` took `pre-upgrade-20261117T183349Z.db`.
+  - The old daemon stopped at 18:33:49.826 and the new one listened at .952. Fedora relinked at
+    51.508.
+  - The script pruned the oldest release (`eb9edaaa01`) and the older pre-upgrade snapshot.
+- **After:**
+  - The schema is 44, `quick_check` is ok and no foreign key is broken on the live database; the
+    snapshot is at 40 and ok.
+  - All 8 top-level chats are Director chats at $5. There's one `director_settings` row ($5,
+    nothing hidden, no policies), no deleted spend, and nothing starred or archived.
+  - 0 restarts, and 0 warnings or errors.
+  - From TOWER, all 120 tries of the public `/api/health` (18:33:44 to 18:36:37) answered 200
+    across the restart.
+  - The live page's 9 scripts are all in this build. Its chunk with Settings → Director
+    (`shell-main-CgccXPqR.js`) answers 200.
+  - The other sites answered 200, 307, 404, 200 and 307 at their roots (subash.us, app, api,
+    docs, pandecta), as at the last deploy.
+- **Rollback:** stop `directord`, put `pre-upgrade-20261117T183349Z.db` back as the database,
+  point `current` back at `director-0.1.0-c6089ab8f4` and start it, as `upgrade.sh`'s own rollback
+  does. The older build refuses schema 44, so it needs the snapshot, and anything written since
+  18:33:49 UTC would be lost.
 
 ## Risks, rollback, what you'll see
 
