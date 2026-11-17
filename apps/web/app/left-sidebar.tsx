@@ -1,18 +1,24 @@
 import {
+  Archive,
   BookOpen,
   ChartColumn,
   ChevronUp,
+  Ellipsis,
   LogOut,
   MessagesSquare,
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
   Settings,
+  Star,
+  StarOff,
+  Trash,
 } from "lucide-react";
-import { useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { Link, NavLink, useLocation, useNavigate } from "react-router";
 import { api, json } from "./api";
 import type { Session } from "./bindings/Session";
+import type { SessionUpdate } from "./bindings/SessionUpdate";
 import type { User } from "./bindings/User";
 import { timeAgo } from "./format";
 import { errorText } from "./load";
@@ -66,12 +72,12 @@ export function LeftSidebar() {
   );
 }
 
-/**
- * Your chats with the Director, newest first as the list comes, each followed by its tree: depth
- * first, with each agent's agents in the order hired. Each with how deep it is under its chat.
- */
-function listed(sessions: Session[]): { session: Session; depth: number }[] {
-  const rows: { session: Session; depth: number }[] = [];
+/** A chat in the list, and how deep it is under the chat nobody hired at its tree's top. */
+type Row = { session: Session; depth: number };
+
+/** `chat` and its tree: depth first, with each agent's agents in the order hired. */
+function tree(sessions: Session[], chat: Session): Row[] {
+  const rows: Row[] = [];
   const add = (session: Session, depth: number) => {
     rows.push({ session, depth });
     sessions
@@ -79,12 +85,55 @@ function listed(sessions: Session[]): { session: Session; depth: number }[] {
       .sort((a, b) => a.id - b.id)
       .forEach((child) => add(child, depth + 1));
   };
-  sessions.filter((s) => s.parent_id === null).forEach((chat) => add(chat, 0));
+  add(chat, 0);
   return rows;
 }
 
+/**
+ * Your chats with the Director, as the daemon orders them (newest first), each followed by its
+ * tree: starred ones, then the rest, then archived ones, folded.
+ */
 function ChatList() {
   const { sessions, refreshSessions } = useShell();
+  const list = (all: Session[], chats: Session[]) => (
+    <ul className="nav-list">
+      {chats
+        .flatMap((chat) => tree(all, chat))
+        .map((row) => (
+          <ChatRow key={row.session.id} row={row} all={all} />
+        ))}
+    </ul>
+  );
+  let shown = null;
+  if (sessions.status === "ready") {
+    const all = sessions.data;
+    const chats = all.filter((s) => s.parent_id === null);
+    const starred = chats.filter((s) => s.starred && !s.archived);
+    const archived = chats.filter((s) => s.archived);
+    shown =
+      chats.length === 0 ? (
+        <p className="muted">No chats yet.</p>
+      ) : (
+        <>
+          {starred.length > 0 && (
+            <>
+              <h3 className="nav-group">Starred</h3>
+              {list(all, starred)}
+            </>
+          )}
+          {list(
+            all,
+            chats.filter((s) => !s.starred && !s.archived),
+          )}
+          {archived.length > 0 && (
+            <details className="nav-archived">
+              <summary>Archived</summary>
+              {list(all, archived)}
+            </details>
+          )}
+        </>
+      );
+  }
   return (
     <>
       <Link to="/chat" className="button new-chat">
@@ -102,24 +151,100 @@ function ChatList() {
           </button>
         </div>
       )}
-      {sessions.status === "ready" &&
-        (sessions.data.length === 0 ? (
-          <p className="muted">No chats yet.</p>
-        ) : (
-          <ul className="nav-list">
-            {listed(sessions.data).map(({ session, depth }) => (
-              <li key={session.id} style={{ paddingInlineStart: `${depth * 14}px` }}>
-                <NavLink to={`/chat/${session.id}`}>
-                  <span className="nav-title">{session.title}</span>
-                  <span className="nav-meta muted">
-                    <StatusDot session={session} />
-                    <time dateTime={session.updated_at}>{timeAgo(session.updated_at)}</time>
-                  </span>
-                </NavLink>
-              </li>
-            ))}
-          </ul>
-        ))}
+      {shown}
+    </>
+  );
+}
+
+/** One chat in the list; a chat nobody hired has its menu beside it. */
+function ChatRow({ row: { session, depth }, all }: { row: Row; all: Session[] }) {
+  return (
+    <li className="nav-row" style={{ paddingInlineStart: `${depth * 14}px` }}>
+      <NavLink to={`/chat/${session.id}`}>
+        <span className="nav-title">{session.title}</span>
+        <span className="nav-meta muted">
+          <StatusDot session={session} />
+          <time dateTime={session.updated_at}>{timeAgo(session.updated_at)}</time>
+        </span>
+      </NavLink>
+      {session.parent_id === null && <ChatMenu chat={session} all={all} />}
+    </li>
+  );
+}
+
+/** Star, archive or delete a chat nobody hired; its hires go with it. */
+function ChatMenu({ chat, all }: { chat: Session; all: Session[] }) {
+  const { refreshSessions } = useShell();
+  const navigate = useNavigate();
+  const { pathname } = useLocation();
+  const id = useId();
+  const button = useRef<HTMLButtonElement>(null);
+  const menu = useRef<HTMLDivElement>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  // The menu opens in the top layer, so it is placed under its button when it opens.
+  useEffect(() => {
+    const element = menu.current;
+    if (element === null) return;
+    const place = (event: Event) => {
+      if ((event as ToggleEvent).newState !== "open" || button.current === null) return;
+      const box = button.current.getBoundingClientRect();
+      element.style.top = `${box.bottom + 4}px`;
+      element.style.left = `${box.left}px`;
+    };
+    element.addEventListener("beforetoggle", place);
+    return () => element.removeEventListener("beforetoggle", place);
+  }, []);
+
+  async function act(change: () => Promise<unknown>) {
+    setError(null);
+    try {
+      await change();
+      menu.current?.hidePopover();
+      refreshSessions();
+    } catch (cause) {
+      setError(errorText(cause));
+    }
+  }
+  const mark = (fields: Pick<SessionUpdate, "starred" | "archived">) => {
+    const update: SessionUpdate = { model: null, hidden_toolsets: null, tool_policies: null, provider: null, ...fields };
+    return act(() => api<Session>(`/sessions/${chat.id}`, json("PATCH", update)));
+  };
+  const remove = () => {
+    const hires = tree(all, chat).length - 1;
+    const also = hires === 0 ? "" : hires === 1 ? " and the agent it hired" : ` and the ${hires} agents it hired`;
+    if (!window.confirm(`Delete "${chat.title}"${also}? This can't be undone.`)) return;
+    void act(async () => {
+      await api<void>(`/sessions/${chat.id}`, { method: "DELETE" });
+      // The open chat went with it: show a new one instead.
+      if (tree(all, chat).some(({ session }) => pathname === `/chat/${session.id}`)) void navigate("/chat");
+    });
+  };
+
+  return (
+    <>
+      <button type="button" ref={button} className="nav-more" popoverTarget={id} aria-label={`${chat.title}: menu`}>
+        <Ellipsis size={16} aria-hidden="true" />
+      </button>
+      <div id={id} popover="auto" ref={menu} className="menu anchored" aria-label="Chat menu">
+        <button type="button" onClick={() => void mark({ starred: !chat.starred })}>
+          {chat.starred ? <StarOff size={16} aria-hidden="true" /> : <Star size={16} aria-hidden="true" />}
+          {chat.starred ? "Unstar" : "Star"}
+        </button>
+        <button type="button" onClick={() => void mark({ archived: !chat.archived })}>
+          <Archive size={16} aria-hidden="true" />
+          {chat.archived ? "Unarchive" : "Archive"}
+        </button>
+        <button type="button" onClick={remove}>
+          <Trash size={16} aria-hidden="true" />
+          Delete
+        </button>
+        {error && (
+          <p role="alert" className="error">
+            {error}
+          </p>
+        )}
+      </div>
     </>
   );
 }

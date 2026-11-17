@@ -807,6 +807,58 @@ main[data-fill] {
   white-space: nowrap;
 }
 
+/* A chat and its menu's button, which shows while the row is pointed at, focused or open. */
+.nav-row {
+  display: flex;
+  align-items: center;
+}
+
+.nav-row > a {
+  flex: 1;
+  min-width: 0;
+}
+
+.nav-more {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 1.75rem;
+  height: 1.75rem;
+  padding: 0;
+  color: var(--fg-muted);
+  background: none;
+  border: 0;
+  opacity: 0;
+}
+
+.nav-row:is(:hover, :focus-within, :has(:popover-open)) .nav-more {
+  opacity: 1;
+}
+
+.nav-more:hover {
+  color: var(--fg);
+  background: var(--surface-2);
+}
+
+@media (hover: none) {
+  .nav-more {
+    opacity: 1;
+  }
+}
+
+/* Starred, and the folded Archived. */
+.nav-group,
+.nav-archived > summary {
+  margin: 12px 8px 0;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--fg-muted);
+}
+
+.nav-archived > summary {
+  cursor: pointer;
+}
+
 .nav-meta {
   display: flex;
   flex: none;

@@ -4549,53 +4549,55 @@ mod tests {
         // Bob's chat in Everyone made calls now, just before midnight, and long ago, one of them
         // unpriced; then it moved to Backend, which paid for one more and for two sentinel
         // reviews, one of which failed unpriced. A user message costs nothing.
-        db.call(move |conn| {
-            let session: i64 = conn.query_row(
-                "INSERT INTO chat_sessions (user_id, team_id, title, model)
+        let session = db
+            .call(move |conn| {
+                let session: i64 = conn.query_row(
+                    "INSERT INTO chat_sessions (user_id, team_id, title, model)
                  VALUES (?1, ?2, 't', 'a/b') RETURNING id",
-                rusqlite::params![bob_id, everyone],
-                |r| r.get(0),
-            )?;
-            for (team, cost, at) in [
-                (everyone, Some(1), "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')"),
-                (
-                    everyone,
-                    Some(10),
-                    "strftime('%Y-%m-%dT%H:%M:%fZ', date('now'), '-1 second')",
-                ),
-                (everyone, Some(100), "'2000-01-01T00:00:00.000Z'"),
-                (everyone, None, "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')"),
-                (backend, Some(1000), "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')"),
-            ] {
-                conn.execute(
-                    &format!(
-                        "INSERT INTO chat_entries (session_id, kind, model, tool_calls,
+                    rusqlite::params![bob_id, everyone],
+                    |r| r.get(0),
+                )?;
+                for (team, cost, at) in [
+                    (everyone, Some(1), "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')"),
+                    (
+                        everyone,
+                        Some(10),
+                        "strftime('%Y-%m-%dT%H:%M:%fZ', date('now'), '-1 second')",
+                    ),
+                    (everyone, Some(100), "'2000-01-01T00:00:00.000Z'"),
+                    (everyone, None, "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')"),
+                    (backend, Some(1000), "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')"),
+                ] {
+                    conn.execute(
+                        &format!(
+                            "INSERT INTO chat_entries (session_id, kind, model, tool_calls,
                                                    cost_nanos, team_id, created_at)
                          VALUES (?1, 'assistant', 'a/b', '[]', ?2, ?3, {at})"
-                    ),
-                    rusqlite::params![session, cost, team],
-                )?;
-            }
-            for (cost, unpriced) in [(10_000, 0), (0, 1)] {
-                conn.execute(
+                        ),
+                        rusqlite::params![session, cost, team],
+                    )?;
+                }
+                for (cost, unpriced) in [(10_000, 0), (0, 1)] {
+                    conn.execute(
                     "INSERT INTO tool_reviews (session_id, call_id, tool_name, arguments, team_id,
                                                stage, verdict, reason, cost_nanos, model_calls,
                                                unpriced_calls, ms)
                      VALUES (?1, 'c', 'shell', '{}', ?2, 'review', 'allow', 'r', ?3, 1, ?4, 5)",
                     rusqlite::params![session, backend, cost, unpriced],
                 )?;
-            }
-            conn.execute(
-                "INSERT INTO chat_entries (session_id, kind, text) VALUES (?1, 'user', 'hi')",
-                [session],
-            )?;
-            conn.execute(
-                "UPDATE chat_sessions SET team_id = ?2 WHERE id = ?1",
-                rusqlite::params![session, backend],
-            )
-        })
-        .await
-        .unwrap();
+                }
+                conn.execute(
+                    "INSERT INTO chat_entries (session_id, kind, text) VALUES (?1, 'user', 'hi')",
+                    [session],
+                )?;
+                conn.execute(
+                    "UPDATE chat_sessions SET team_id = ?2 WHERE id = ?1",
+                    rusqlite::params![session, backend],
+                )?;
+                Ok(session)
+            })
+            .await
+            .unwrap();
 
         let spend = |team: i64| format!("/api/teams/{team}/spend");
         let (status, reply) = as_account(&app, &ada, Method::GET, &spend(everyone), None).await;
@@ -4613,6 +4615,7 @@ mod tests {
             (&reply["model_calls"], &reply["unpriced_calls"]),
             (&json!(4), &json!(1))
         );
+        let everyones = reply;
         let (_, reply) = as_account(&app, &ada, Method::GET, &spend(backend), None).await;
         assert_eq!(
             (
@@ -4621,6 +4624,24 @@ mod tests {
                 &reply["unpriced_calls"]
             ),
             (&json!(11_000), &json!(3), &json!(1))
+        );
+        // Bob deletes his chat: each team still spent what it paid for, in every period.
+        let chat = format!("/api/sessions/{session}");
+        let (status, _) = as_account(&app, &bob, Method::DELETE, &chat, None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = as_account(&app, &bob, Method::GET, &chat, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            as_account(&app, &ada, Method::GET, &spend(everyone), None)
+                .await
+                .1,
+            everyones
+        );
+        assert_eq!(
+            as_account(&app, &ada, Method::GET, &spend(backend), None)
+                .await
+                .1,
+            reply
         );
         // A member doesn't see it, and an account outside the org can't tell the team exists;
         // everyone sees their personal team's.

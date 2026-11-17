@@ -925,9 +925,10 @@ const TODAY: &str = "date('now')";
 const THIS_WEEK: &str = "date('now', '-6 days', 'weekday 1')";
 const THIS_MONTH: &str = "date('now', 'start of month')";
 
-/// What team `team` paid for: its assistant and compaction entries (`chat_entries.team_id`) and
-/// the sentinel's reviews (`tool_reviews.team_id`, each its own count of calls), summed by when
-/// the calls were made, in UTC as the stored timestamps are.
+/// What team `team` paid for: its assistant and compaction entries (`chat_entries.team_id`), the
+/// sentinel's reviews (`tool_reviews.team_id`, each its own count of calls), and what deleted
+/// chats had of both (`deleted_spend`, by day), summed by when the calls were made, in UTC as the
+/// stored timestamps are.
 fn spend_of(conn: &Connection, team: i64) -> rusqlite::Result<TeamSpend> {
     let (today, week, month, ever, calls, unpriced): (i64, i64, i64, i64, i64, i64) = conn
         .query_row(
@@ -944,7 +945,10 @@ fn spend_of(conn: &Connection, team: i64) -> rusqlite::Result<TeamSpend> {
                        WHERE team_id = ?1 AND kind IN ('assistant', 'compaction')
                        UNION ALL
                        SELECT created_at, cost_nanos, model_calls, unpriced_calls
-                       FROM tool_reviews WHERE team_id = ?1)"
+                       FROM tool_reviews WHERE team_id = ?1
+                       UNION ALL
+                       SELECT day, cost_nanos, calls, unpriced_calls
+                       FROM deleted_spend WHERE team_id = ?1)"
             ),
             [team],
             |row| {

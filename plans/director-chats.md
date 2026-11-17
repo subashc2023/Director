@@ -377,6 +377,18 @@ docs.
     Tools, which edits the same settings from any chat or a new one. (You asked earlier for no
     duplicate controls; say if you want the panel there too.)
   - A request that still sends `hidden_toolsets` or `tool_policies` to start a chat gets 422.
+- **Step 3** built. Decisions made while building:
+  - `deleted_spend` keeps what the ledger groups by: team, account, day, a call's or a review's,
+    provider, machine, model, with calls, unpriced calls, cost and token sums. Team, account and
+    machine go to NULL with them, as an entry's do, so nothing it summed leaves a total. A review
+    is `review = 1` rather than the plan's `source` text.
+  - The ledger's demand rows give `session_id: null` for the one "Deleted chats" row.
+  - Starring or archiving doesn't move a chat's `updated_at`, so it keeps its place in time.
+  - Any word of yours in the tree brings an archived chat back (a message, a decision, run
+    anyway), where its unattended count resets.
+  - Delete claims each chat in the tree as its turn ends, so nothing starts in it before it's
+    gone. A following events stream ends at its next read (as for any chat it can't read) rather
+    than with a deleted event; the deleting tab moves to a new chat itself.
 
 ## Risks, rollback, what you'll see
 

@@ -99,6 +99,15 @@ machine_id: number | null,
  */
 team_id: number, 
 /**
+ * Starred, a chat nobody hired: `GET /api/sessions` lists it first.
+ */
+starred: boolean, 
+/**
+ * Archived, a chat nobody hired: its tree was stopped, and it's listed last. The user's next
+ * word in its tree brings it back.
+ */
+archived: boolean, 
+/**
  * Whether a turn is running in this session.
  */
 running: boolean, 

@@ -1,9 +1,10 @@
 //! The ledger (`GET /api/ledger`, `plans/foreman.md`): where the model calls of an account's
 //! chats went over the last 30 days, and which chats made them. Supply is each team that paid and
 //! where its calls went: a provider's API, a machine's model server, or the sentinel's reviews.
-//! Demand is each agent tree, by its foreman, and each plain chat. Models is each model, by where
-//! it ran. All three sum the same calls, so their totals match. A deleted chat's calls go with
-//! it, as from a team's spend (`orgs`).
+//! Demand is each agent tree, by its foreman, and each plain chat, and one row for every deleted
+//! chat's. Models is each model, by where it ran. All three sum the same calls, so their totals
+//! match. A deleted chat's calls stay, summed by day (`deleted_spend`), as in a team's spend
+//! (`orgs`).
 
 use axum::extract::State;
 use axum::routing::get;
@@ -72,8 +73,9 @@ pub enum SupplySource {
 #[derive(Debug, Serialize, TS)]
 #[ts(export)]
 pub struct DemandRow {
-    /// The Director, standing for its whole tree, or the plain chat.
-    pub session_id: i64,
+    /// The Director, standing for its whole tree, or the plain chat; `null` for the row of every
+    /// deleted chat, titled `DELETED_CHATS`.
+    pub session_id: Option<i64>,
     pub title: String,
     /// An agent tree: the Director's calls and those of every agent below it.
     pub tree: bool,
@@ -117,10 +119,14 @@ async fn show(
     Ok(Json(db.call(move |conn| ledger(conn, user)).await?))
 }
 
+/// The demand row of every deleted chat's calls.
+pub const DELETED_CHATS: &str = "Deleted chats";
+
 /// Every model call made in account ?1's chats since day ?2, as table `calls`: one row per
 /// assistant or compaction entry, and one per review that made any (each its own count of
 /// them), with the chat's tree root (`root`), the team that paid, and where the call went
-/// (`provider`, `machine_id` and `model`; all null for a review).
+/// (`provider`, `machine_id` and `model`; all null for a review); then deleted chats' calls, a
+/// row per group `sessions::delete` kept, with no root.
 ///
 /// It reads every entry of the account's chats through `chat_entries_by_session`: there is no
 /// index by time. Fine to about a million entries an account; past that, index `created_at`.
@@ -142,6 +148,10 @@ const CALLS: &str = "WITH RECURSIVE
                r.cost_nanos, NULL, NULL, NULL
         FROM mine JOIN tool_reviews r ON r.session_id = mine.id
         WHERE r.model_calls > 0 AND r.created_at >= ?2
+        UNION ALL
+        SELECT NULL, team_id, review, provider, machine_id, model, calls, unpriced_calls,
+               cost_nanos, prompt_tokens, cached_tokens, completion_tokens
+        FROM deleted_spend WHERE user_id = ?1 AND day >= ?2
     )";
 
 /// `user`'s ledger as of now.
@@ -166,20 +176,25 @@ pub fn ledger(conn: &Connection, user: UserId) -> rusqlite::Result<Ledger> {
         ))?
         .query_map(rusqlite::params![user.0, since], supply_row)?
         .collect::<Result<_, _>>()?;
+    // Deleted chats' calls have no root, so they group together.
     let demand = conn
         .prepare(&format!(
             "{CALLS}
-             SELECT s.id, s.title, s.role IS NOT NULL, SUM(c.calls), SUM(c.unpriced),
+             SELECT c.root, s.title, s.role IS NOT NULL, SUM(c.calls), SUM(c.unpriced),
                     COALESCE(SUM(c.cost), 0)
-             FROM calls c JOIN chat_sessions s ON s.id = c.root
+             FROM calls c LEFT JOIN chat_sessions s ON s.id = c.root
              GROUP BY c.root
-             ORDER BY 6 DESC, 4 DESC, s.id DESC"
+             ORDER BY 6 DESC, 4 DESC, c.root DESC"
         ))?
         .query_map(rusqlite::params![user.0, since], |row| {
+            let session_id: Option<i64> = row.get(0)?;
             Ok(DemandRow {
-                session_id: row.get(0)?,
-                title: row.get(1)?,
-                tree: row.get(2)?,
+                session_id,
+                title: match session_id {
+                    Some(_) => row.get(1)?,
+                    None => DELETED_CHATS.to_owned(),
+                },
+                tree: row.get::<_, Option<bool>>(2)?.unwrap_or(false),
                 calls: count(row.get(3)?),
                 unpriced_calls: count(row.get(4)?),
                 cost: usd(row.get(5)?)?,
@@ -463,5 +478,26 @@ mod tests {
             (&json!(1000), 1)
         );
         assert_eq!(theirs["demand"][0]["title"], "Bob's");
+
+        // Deleting Notes and the Boss's tree changes no total: their calls are one row now.
+        db.call(move |conn| {
+            for chat in [3, 1] {
+                assert!(crate::sessions::delete(conn, ada, chat)?);
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let after = get_ledger(&db, ada).await;
+        assert_eq!(
+            (&after["supply"], &after["models"]),
+            (&ledger["supply"], &ledger["models"])
+        );
+        assert_eq!(
+            after["demand"],
+            json!([{ "session_id": null, "title": DELETED_CHATS, "tree": false, "calls": 9,
+                     "unpriced_calls": 2, "cost": 360 }])
+        );
+        assert_eq!(get_ledger(&db, bob).await, theirs);
     }
 }

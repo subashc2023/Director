@@ -828,6 +828,35 @@ const MIGRATIONS: &[&str] = &[
             END,
             tool_policies = '{}'
         WHERE parent_id IS NULL;",
+    // 43: star, archive and delete (`plans/director-chats.md`). A chat nobody hired may be
+    // starred or archived, when; its hires go with it. A deleted chat's tree leaves its model
+    // calls as `deleted_spend`, summed by what a team's spend and the ledger group them by
+    // (`sessions::delete`): the team that paid, the account, the UTC day, a review's or a call's,
+    // where it ran and the model. A team's spend and the ledger add them, so a delete lowers
+    // neither. Their team, account and machine go to NULL with those, as an entry's do.
+    "ALTER TABLE chat_sessions ADD COLUMN starred_at TEXT
+        CHECK (starred_at IS NULL OR parent_id IS NULL);
+    ALTER TABLE chat_sessions ADD COLUMN archived_at TEXT
+        CHECK (archived_at IS NULL OR parent_id IS NULL);
+    CREATE TABLE deleted_spend (
+        team_id           INTEGER REFERENCES teams(id) ON DELETE SET NULL,
+        user_id           INTEGER REFERENCES users(id) ON DELETE SET NULL,
+        day               TEXT NOT NULL CHECK (date(day) IS day),
+        review            INTEGER NOT NULL CHECK (review IN (0, 1)),
+        provider          TEXT,
+        machine_id        INTEGER REFERENCES machines(id) ON DELETE SET NULL
+            CHECK (machine_id IS NULL OR provider = 'machine'),
+        model             TEXT,
+        calls             INTEGER NOT NULL CHECK (calls > 0),
+        unpriced_calls    INTEGER NOT NULL CHECK (unpriced_calls BETWEEN 0 AND calls),
+        cost_nanos        INTEGER NOT NULL CHECK (cost_nanos >= 0),
+        prompt_tokens     INTEGER CHECK (prompt_tokens >= 0),
+        cached_tokens     INTEGER CHECK (cached_tokens >= 0),
+        completion_tokens INTEGER CHECK (completion_tokens >= 0),
+        CHECK (review = 0 OR (provider IS NULL AND model IS NULL AND prompt_tokens IS NULL))
+    ) STRICT;
+    CREATE INDEX deleted_spend_by_team ON deleted_spend (team_id);
+    CREATE INDEX deleted_spend_by_user ON deleted_spend (user_id, day);",
 ];
 
 /// The schema version this build writes: the number of migrations.
@@ -2749,6 +2778,50 @@ mod tests {
                 r#"["usage"]|{"files_write":"deny"}"#,
             ]
         );
+    }
+
+    #[test]
+    fn migration_43_marks_only_chats_nobody_hired_and_keeps_deleted_spend_whole() {
+        let db = Db::open_in_memory().unwrap();
+        let conn = db.conn.lock().unwrap();
+        conn.execute_batch(
+            "INSERT INTO chat_sessions (id, title, model, role, budget_nanos)
+                 VALUES (1, 'Chat', 'a/b', 'foreman', 1);
+             INSERT INTO chat_sessions (id, title, model, role, budget_nanos, parent_id)
+                 VALUES (2, 'Hire', 'a/b', 'worker', 1, 1);
+             UPDATE chat_sessions SET starred_at = 'x', archived_at = 'y' WHERE id = 1;",
+        )
+        .unwrap();
+        let run = |sql: &str| conn.execute_batch(sql);
+        let spend = |columns: &str, values: &str| {
+            format!(
+                "INSERT INTO deleted_spend (day, review, calls, unpriced_calls, cost_nanos{columns})
+                 VALUES ({values})"
+            )
+        };
+        run(&spend(
+            ", provider, model",
+            "'2026-11-17', 0, 2, 1, 5, 'openrouter', 'm'",
+        ))
+        .unwrap();
+        run(&spend("", "'2026-11-17', 1, 1, 0, 0")).unwrap();
+        for bad in [
+            "UPDATE chat_sessions SET starred_at = 'x' WHERE id = 2".to_owned(),
+            "UPDATE chat_sessions SET archived_at = 'x' WHERE id = 2".to_owned(),
+            spend("", "'2026-11-17T00:00:00.000Z', 0, 1, 0, 0"),
+            spend("", "'2026-13-01', 0, 1, 0, 0"),
+            spend("", "'2026-11-17', 2, 1, 0, 0"),
+            spend("", "'2026-11-17', 0, 0, 0, 0"),
+            spend("", "'2026-11-17', 0, 1, 2, 0"),
+            spend("", "'2026-11-17', 0, 1, 0, -1"),
+            spend(", provider", "'2026-11-17', 1, 1, 0, 0, 'openrouter'"),
+            spend(
+                ", provider, machine_id",
+                "'2026-11-17', 0, 1, 0, 0, 'openrouter', 1",
+            ),
+        ] {
+            assert!(run(&bad).is_err(), "accepted: {bad}");
+        }
     }
 
     #[test]

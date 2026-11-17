@@ -196,6 +196,11 @@ pub struct Session {
     /// The team (`GET /api/orgs`) whose keys pay for its model calls. A chat whose account may no
     /// longer use it makes none until it moves to another team.
     pub team_id: i64,
+    /// Starred, a chat nobody hired: `GET /api/sessions` lists it first.
+    pub starred: bool,
+    /// Archived, a chat nobody hired: its tree was stopped, and it's listed last. The user's next
+    /// word in its tree brings it back.
+    pub archived: bool,
     /// Whether a turn is running in this session.
     pub running: bool,
     /// UTC, RFC 3339 with milliseconds, like every timestamp in the API.
@@ -345,6 +350,14 @@ pub struct SessionUpdate {
     /// 0, in nanodollars.
     #[ts(optional)]
     pub budget: Option<UsdNanos>,
+    /// Left out: unchanged. Stars or unstars a chat nobody hired; 400 for a hire, which goes with
+    /// the chat that hired it.
+    #[ts(optional)]
+    pub starred: Option<bool>,
+    /// Left out: unchanged. Archives a chat nobody hired, stopping its tree as `stop` does, or
+    /// brings it back; 400 for a hire.
+    #[ts(optional)]
+    pub archived: Option<bool>,
 }
 
 /// A field whose `null` isn't the same as leaving it out: `Some(None)` for `null`, `None` (by
@@ -483,7 +496,7 @@ pub struct Settings {
 const COLUMNS: &str = "id, title, role, budget_nanos, parent_id, paused, model, hidden_toolsets, \
                        tool_policies, awaiting_call_id, provider, model_machine_id, effort, \
                        max_output_tokens, folders, machine_id, team_id, created_at, updated_at, \
-                       agent_type";
+                       agent_type, starred_at, archived_at";
 
 fn session_from_row(row: &rusqlite::Row) -> rusqlite::Result<Session> {
     let tools = tool_settings_from_row(row)?;
@@ -518,6 +531,8 @@ fn session_from_row(row: &rusqlite::Row) -> rusqlite::Result<Session> {
         folders: folders_from_row(row)?,
         machine_id: row.get("machine_id")?,
         team_id: row.get("team_id")?,
+        starred: row.get::<_, Option<String>>("starred_at")?.is_some(),
+        archived: row.get::<_, Option<String>>("archived_at")?.is_some(),
         running: false,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
@@ -761,21 +776,25 @@ pub fn pause(conn: &Connection, id: i64, why: Paused) -> rusqlite::Result<()> {
 /// (`Paused::Stopped`). Every session in its tree from it down, whose turns are to stop: just
 /// `id` for a plain chat.
 pub fn stop_tree(conn: &Connection, id: i64) -> rusqlite::Result<Vec<i64>> {
-    let tree: Vec<i64> = conn
-        .prepare(
-            "WITH RECURSIVE down(id) AS (
-                 SELECT ?1
-                 UNION ALL
-                 SELECT s.id FROM chat_sessions s JOIN down ON s.parent_id = down.id
-             )
-             SELECT id FROM down",
-        )?
-        .query_map([id], |row| row.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
+    let tree = tree(conn, id)?;
     for &session in &tree {
         pause(conn, session, Paused::Stopped)?;
     }
     Ok(tree)
+}
+
+/// Session `id` and every agent below it.
+pub fn tree(conn: &Connection, id: i64) -> rusqlite::Result<Vec<i64>> {
+    conn.prepare(
+        "WITH RECURSIVE down(id) AS (
+             SELECT ?1
+             UNION ALL
+             SELECT s.id FROM chat_sessions s JOIN down ON s.parent_id = down.id
+         )
+         SELECT id FROM down",
+    )?
+    .query_map([id], |row| row.get(0))?
+    .collect()
 }
 
 /// A brief from the agent that hired session `id` resumes it.
@@ -785,11 +804,13 @@ pub fn unpause(conn: &Connection, id: i64) -> rusqlite::Result<()> {
 }
 
 /// The user acted in session `id` (a message, a decision, run anyway): it is no longer paused,
-/// and its tree has run no turn unattended (`count_unattended`).
+/// its tree has run no turn unattended (`count_unattended`), and its chat isn't archived.
 pub fn attended(conn: &Connection, id: i64) -> rusqlite::Result<()> {
     unpause(conn, id)?;
     conn.execute(
-        &format!("UPDATE chat_sessions SET unattended_turns = 0 WHERE id = {ROOT}"),
+        &format!(
+            "UPDATE chat_sessions SET unattended_turns = 0, archived_at = NULL WHERE id = {ROOT}"
+        ),
         [id],
     )?;
     Ok(())
@@ -835,18 +856,82 @@ pub fn get(conn: &Connection, user: UserId, id: i64) -> rusqlite::Result<Option<
     .optional()
 }
 
-/// All of `user`'s sessions, most recently updated first. Unpaginated, like projects: one
-/// person's conversations, not a feed.
+/// All of `user`'s sessions: starred ones first, then the rest, archived ones last, each most
+/// recently updated first. Unpaginated, like projects: one person's conversations, not a feed.
 pub fn list(conn: &Connection, user: UserId) -> rusqlite::Result<Vec<Session>> {
     conn.prepare_cached(&format!(
-        "SELECT {COLUMNS} FROM chat_sessions WHERE user_id = ?1 ORDER BY updated_at DESC, id DESC"
+        "SELECT {COLUMNS} FROM chat_sessions WHERE user_id = ?1
+         ORDER BY archived_at IS NOT NULL, starred_at IS NULL, updated_at DESC, id DESC"
     ))?
     .query_map([user.0], session_from_row)?
     .collect()
 }
 
+/// Stars or unstars, archives or brings back `user`'s session `id`, as each `Some` says; neither
+/// moves `updated_at`. The table's CHECK refuses either on a hire.
+pub fn mark(
+    conn: &Connection,
+    user: UserId,
+    id: i64,
+    starred: Option<bool>,
+    archived: Option<bool>,
+) -> rusqlite::Result<()> {
+    const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
+    conn.execute(
+        &format!(
+            "UPDATE chat_sessions
+             SET starred_at = CASE WHEN ?3 IS NULL THEN starred_at
+                                   WHEN ?3 THEN COALESCE(starred_at, {NOW})
+                              END,
+                 archived_at = CASE WHEN ?4 IS NULL THEN archived_at
+                                    WHEN ?4 THEN COALESCE(archived_at, {NOW})
+                               END
+             WHERE id = ?1 AND user_id = ?2"
+        ),
+        params![id, user.0, starred, archived],
+    )?;
+    Ok(())
+}
+
+/// Deletes `user`'s session `id` and every agent below it, keeping what their model calls and
+/// reviews cost as `deleted_spend` (migration 43), so a team's spend and the ledger stay as they
+/// were. Their entries, queued messages and reviews go with them (`ON DELETE CASCADE`); wiki
+/// revisions they made stay, made by no one. False, changing nothing, when it isn't theirs. Call
+/// it in a transaction, once their turns have ended (`Chat::delete`).
+pub fn delete(conn: &Connection, user: UserId, id: i64) -> rusqlite::Result<bool> {
+    if get(conn, user, id)?.is_none() {
+        return Ok(false);
+    }
+    conn.execute(
+        "WITH RECURSIVE tree(id) AS (
+             SELECT ?1
+             UNION ALL
+             SELECT s.id FROM chat_sessions s JOIN tree ON s.parent_id = tree.id
+         )
+         INSERT INTO deleted_spend (team_id, user_id, day, review, provider, machine_id, model,
+                                    calls, unpriced_calls, cost_nanos, prompt_tokens,
+                                    cached_tokens, completion_tokens)
+         SELECT team_id, ?2, date(created_at), 0, provider, model_machine_id, model, COUNT(*),
+                SUM(cost_nanos IS NULL), COALESCE(SUM(cost_nanos), 0), SUM(prompt_tokens),
+                SUM(cached_tokens), SUM(completion_tokens)
+         FROM chat_entries WHERE session_id IN tree AND kind IN ('assistant', 'compaction')
+         GROUP BY team_id, date(created_at), provider, model_machine_id, model
+         UNION ALL
+         SELECT team_id, ?2, date(created_at), 1, NULL, NULL, NULL, SUM(model_calls),
+                SUM(unpriced_calls), SUM(cost_nanos), NULL, NULL, NULL
+         FROM tool_reviews WHERE session_id IN tree AND model_calls > 0
+         GROUP BY team_id, date(created_at)",
+        params![id, user.0],
+    )?;
+    conn.execute(
+        "DELETE FROM chat_sessions WHERE id = ?1 AND user_id = ?2",
+        params![id, user.0],
+    )?;
+    Ok(true)
+}
+
 /// What `update` changes; a field left `None` keeps its stored value.
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 pub struct Changes<'a> {
     pub model: Option<&'a str>,
     /// Replaces the stored list. From `tools::parse_hidden`.
@@ -873,7 +958,7 @@ pub struct Changes<'a> {
 
 /// A session's folders and the machine they are on, stored together: the machine checked them
 /// (`Op::CheckFolders`), and its tools resolve paths against them.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Folders<'a> {
     /// One of the session's account's machines; `None`: this computer.
     pub machine_id: Option<i64>,

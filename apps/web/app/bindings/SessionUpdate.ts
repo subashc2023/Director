@@ -58,4 +58,14 @@ team_id?: number,
  * Left out: unchanged. A chat's new allowance per message, or a hire's new budget: more than
  * 0, in nanodollars.
  */
-budget?: UsdNanos, };
+budget?: UsdNanos, 
+/**
+ * Left out: unchanged. Stars or unstars a chat nobody hired; 400 for a hire, which goes with
+ * the chat that hired it.
+ */
+starred?: boolean, 
+/**
+ * Left out: unchanged. Archives a chat nobody hired, stopping its tree as `stop` does, or
+ * brings it back; 400 for a hire.
+ */
+archived?: boolean, };

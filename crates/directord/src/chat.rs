@@ -116,6 +116,10 @@ const PAUSED_MEANWHILE: &str = "not run: you were paused while this call ran";
 /// Why a session can't be on provider `machine` as asked.
 const NEEDS_MODEL_MACHINE: &str = "a session on provider machine needs model_machine_id: one of \
                                    your machines, whose model server runs its model";
+/// Why a hire can't be starred, archived or deleted by itself.
+const HIRES_GO_WITH: &str = "a hired agent goes with the chat that hired it";
+/// How long `Chat::delete` waits for the turns of a chat's tree to end once it stops them.
+const DELETE_WAIT: Duration = Duration::from_secs(10);
 /// Tool calls run from one model reply; the rest get a "not run" result.
 const MAX_TOOL_CALLS_PER_REPLY: usize = 64;
 /// The result of a call the user denied.
@@ -727,6 +731,8 @@ pub enum SessionError {
     AwaitingDecision,
     /// The queued message was already stored by its turn, or taken back.
     NotQueued,
+    /// A delete stopped the chat's tree, and a turn in it hadn't ended within `DELETE_WAIT`.
+    StillStopping,
     /// The session's machine couldn't check its folders: offline, busy, no answer in time, or a
     /// wrong answer. The message says which.
     Machine(String),
@@ -783,6 +789,10 @@ impl SessionError {
                 StatusCode::NOT_FOUND,
                 "that message isn't queued any more: its turn took it, or it was taken back"
                     .to_owned(),
+            ),
+            SessionError::StillStopping => (
+                StatusCode::CONFLICT,
+                "it's still stopping; delete it again in a moment".to_owned(),
             ),
             SessionError::Machine(message) => (StatusCode::SERVICE_UNAVAILABLE, message),
             SessionError::ShuttingDown => (
@@ -1421,6 +1431,7 @@ impl Chat {
         let max_output_tokens = update.max_output_tokens;
         let team_id = update.team_id;
         let budget = update.budget;
+        let (starred, archived) = (update.starred, update.archived);
         if let Some(budget) = budget {
             sessions::check_budget(budget).map_err(SessionError::Invalid)?;
         }
@@ -1603,7 +1614,17 @@ impl Chat {
                     team_id,
                     budget,
                 };
-                let session = sessions::update(&tx, user, id, &changes)?;
+                if starred.is_some() || archived.is_some() {
+                    if current.parent_id.is_some() {
+                        return Ok(Err(HIRES_GO_WITH.into()));
+                    }
+                    sessions::mark(&tx, user, id, starred, archived)?;
+                }
+                // Starring or archiving alone leaves `updated_at`, and the chat's place.
+                let session = match changes == sessions::Changes::default() {
+                    true => sessions::get(&tx, user, id)?,
+                    false => sessions::update(&tx, user, id, &changes)?,
+                };
                 if let Some(team) = team_id {
                     sessions::move_agents(&tx, id, team)?;
                 }
@@ -1614,6 +1635,12 @@ impl Chat {
         let mut session = updated
             .map_err(SessionError::Invalid)?
             .ok_or(SessionError::NotFound)?;
+        // An archived chat is stopped, with its agents, as Stop does.
+        if archived == Some(true) {
+            self.stop(user, id).await?;
+        } else if starred.is_some() || archived.is_some() {
+            self.list_changed();
+        }
         session.running = self.lock().is_busy(id);
         Ok(session)
     }
@@ -2075,6 +2102,56 @@ impl Chat {
         }
         self.list_changed();
         Ok(())
+    }
+
+    /// Deletes `user`'s chat `id`, one nobody hired, with the agents it hired (`sessions::delete`,
+    /// which keeps what they spent). Stops its tree as `stop` does, then claims each chat in it as
+    /// its turn ends, at most `DELETE_WAIT`, so none starts again before it's gone; nothing is
+    /// deleted when one is still running by then (`StillStopping`). A following events stream
+    /// ends at its next read, as for any chat it can't read.
+    pub async fn delete(self: &Arc<Self>, user: UserId, id: i64) -> Result<(), SessionError> {
+        if self.owned(user, id).await?.parent_id.is_some() {
+            return Err(SessionError::Invalid(HIRES_GO_WITH.into()));
+        }
+        self.stop(user, id).await?;
+        let tree = self.db.call(move |conn| sessions::tree(conn, id)).await?;
+        let deadline = Instant::now() + DELETE_WAIT;
+        let mut held = Vec::with_capacity(tree.len());
+        for session in tree {
+            loop {
+                match self.reserve(session) {
+                    Ok(reservation) => break held.push(reservation),
+                    Err(SessionError::Busy) if Instant::now() < deadline => {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    Err(SessionError::Busy) => return Err(SessionError::StillStopping),
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+        let deleted = self
+            .db
+            .call(move |conn| {
+                let tx = conn.transaction()?;
+                let deleted = sessions::delete(&tx, user, id)?;
+                tx.commit()?;
+                Ok(deleted)
+            })
+            .await?;
+        // Its chats are gone: a wake that came for one meanwhile has nothing left to wake.
+        {
+            let mut turns = self.lock();
+            for mut reservation in held {
+                if let Some(id) = reservation.held.take() {
+                    turns.sessions.remove(&id);
+                }
+            }
+        }
+        self.list_changed();
+        match deleted {
+            true => Ok(()),
+            false => Err(SessionError::NotFound),
+        }
     }
 
     fn stop_turn(&self, id: i64) {
@@ -3970,7 +4047,10 @@ pub fn routes() -> Router<Arc<Chat>> {
         .route("/sessions", get(list).post(create))
         .route("/sessions/events", get(sessions_events))
         .route("/sessions/defaults", get(defaults))
-        .route("/sessions/{id}", get(show).patch(update))
+        .route(
+            "/sessions/{id}",
+            get(show).patch(update).delete(delete_session),
+        )
         .route("/sessions/{id}/messages", post(send))
         .route("/sessions/{id}/branch", post(branch))
         .route("/sessions/{id}/decision", post(decide))
@@ -4106,6 +4186,17 @@ async fn update(
     Json(input): Json<SessionUpdate>,
 ) -> Result<Json<Session>, SessionError> {
     Ok(Json(chat.update(user, id, input).await?))
+}
+
+/// 204 once the chat and its hires are gone (`Chat::delete`); 400 for a hire, 409 while its tree
+/// is still stopping.
+async fn delete_session(
+    State(chat): State<Arc<Chat>>,
+    Extension(user): Extension<UserId>,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, SessionError> {
+    chat.delete(user, id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// 202 with the stored user entry and the turn running on, or, while a turn runs, with the
@@ -14231,6 +14322,176 @@ mod tests {
         }
         let (status, _) = patch(hired, json!({ "hidden_toolsets": [] })).await;
         assert_eq!(status, StatusCode::OK, "a hire's own");
+    }
+
+    /// Starring lists a chat first and archiving last, neither moving it in time; a hire goes
+    /// with the chat that hired it.
+    #[tokio::test]
+    async fn starring_and_archiving_order_the_list_and_a_hire_goes_with_its_chat() {
+        let h = harness(vec![]).await;
+        let app = app(&h);
+        let (older, newest) = (
+            h.new_session("vendor/model").await,
+            h.new_session("vendor/model").await,
+        );
+        make_foreman(&h, SESSION, 1).await;
+        let worker = hire(&h, SESSION, "worker", 1).await;
+        // Day `id` of January: the newest is the hire, then `newest`.
+        h.db.call(|conn| {
+            conn.execute(
+                "UPDATE chat_sessions SET updated_at = printf('2026-01-%02dT00:00:00.000Z', id)",
+                [],
+            )
+        })
+        .await
+        .unwrap();
+        let listed = || async {
+            let (_, list) = call(&app, Method::GET, "/sessions", None).await;
+            list.as_array()
+                .unwrap()
+                .iter()
+                .map(|s| {
+                    let id = s["id"].as_i64().unwrap();
+                    (id, s["starred"] == true, s["archived"] == true)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            listed().await,
+            [
+                (worker, false, false),
+                (newest, false, false),
+                (older, false, false),
+                (SESSION, false, false)
+            ]
+        );
+
+        let patch = |id: i64, fields: Value| {
+            let app = app.clone();
+            async move {
+                call(
+                    &app,
+                    Method::PATCH,
+                    &format!("/sessions/{id}"),
+                    Some(fields),
+                )
+                .await
+            }
+        };
+        let (status, body) = patch(SESSION, json!({ "starred": true })).await;
+        assert_eq!(
+            (status, &body["starred"], &body["updated_at"]),
+            (
+                StatusCode::OK,
+                &json!(true),
+                &json!("2026-01-01T00:00:00.000Z")
+            )
+        );
+        let (status, body) = patch(newest, json!({ "archived": true })).await;
+        assert_eq!((status, &body["archived"]), (StatusCode::OK, &json!(true)));
+        assert_eq!(
+            listed().await,
+            [
+                (SESSION, true, false),
+                (worker, false, false),
+                (older, false, false),
+                (newest, false, true)
+            ]
+        );
+        for fields in [json!({ "starred": true }), json!({ "archived": true })] {
+            let (status, body) = patch(worker, fields.clone()).await;
+            assert_eq!(
+                (status, body["error"].as_str()),
+                (StatusCode::BAD_REQUEST, Some(HIRES_GO_WITH)),
+                "{fields}"
+            );
+        }
+        let (_, body) = patch(SESSION, json!({ "starred": false })).await;
+        assert_eq!(body["starred"], false);
+    }
+
+    /// Archiving stops a chat's tree as Stop does, mid-call; the user's next message there brings
+    /// it back.
+    #[tokio::test]
+    async fn archiving_stops_the_chats_tree_and_your_next_message_brings_it_back() {
+        let g = gated(vec![text_reply("Held."), text_reply("Back.")]);
+        g.gates[1].notify_one();
+        let mut script = vec![vendor_model_prices()];
+        script.extend(g.replies);
+        let mut h = harness(script).await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        h.chat
+            .send(h.user, SESSION, "go".into(), None)
+            .await
+            .unwrap();
+        g.arrived.wait(0).await;
+
+        let uri = format!("/sessions/{SESSION}");
+        let (status, body) = call(
+            &app(&h),
+            Method::PATCH,
+            &uri,
+            Some(json!({ "archived": true })),
+        )
+        .await;
+        assert_eq!((status, &body["archived"]), (StatusCode::OK, &json!(true)));
+        h.ended(SESSION).await;
+        assert_eq!(paused_of(&h, SESSION).await, Some(Paused::Stopped));
+
+        let entries = h.say("go on").await;
+        assert_eq!(texts(&entries).last().unwrap(), "Back.");
+        let (_, state) = call(&app(&h), Method::GET, &uri, None).await;
+        assert_eq!(state["session"]["archived"], false);
+    }
+
+    /// Deleting a chat stops its tree, a call in flight included, and takes its hires with it; a
+    /// hire isn't deleted on its own, nor another account's chat.
+    #[tokio::test]
+    async fn deleting_a_chat_stops_its_tree_and_takes_its_hires() {
+        let g = gated(vec![text_reply("Held.")]);
+        let mut script = vec![vendor_model_prices()];
+        script.extend(g.replies);
+        let mut h = harness(script).await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let worker = hire(&h, SESSION, "worker", 1_000_000).await;
+        brief_by_hand(&h, worker, SESSION).await;
+        g.arrived.wait(0).await;
+
+        let uri = |id: i64| format!("/sessions/{id}");
+        let (status, body) = call(&app(&h), Method::DELETE, &uri(worker), None).await;
+        assert_eq!(
+            (status, body["error"].as_str()),
+            (StatusCode::BAD_REQUEST, Some(HIRES_GO_WITH))
+        );
+        let bob =
+            h.db.call(|conn| Ok(insert_user(conn, "bob@example.com")))
+                .await
+                .unwrap();
+        let (status, _) = call(&app_as(&h, bob), Method::DELETE, &uri(SESSION), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(h.chat.running_turns(), 1, "the worker's call is still held");
+
+        let (status, _) = call(&app(&h), Method::DELETE, &uri(SESSION), None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(h.chat.running_turns(), 0);
+        for id in [SESSION, worker] {
+            let (status, _) = call(&app(&h), Method::GET, &uri(id), None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{id}");
+        }
+        let left: i64 =
+            h.db.call(|conn| {
+                conn.query_row(
+                    "SELECT (SELECT count(*) FROM chat_sessions)
+                            + (SELECT count(*) FROM chat_entries)",
+                    [],
+                    |row| row.get(0),
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(left, 0);
     }
 
     /// A chat from before every chat was the Director's: its next message writes it a fresh

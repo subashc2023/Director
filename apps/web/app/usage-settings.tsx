@@ -264,11 +264,16 @@ function Demand({ rows }: { rows: DemandRow[] }) {
         </thead>
         <tbody>
           {rows.map((row) => (
-            <tr key={row.session_id}>
+            <tr key={row.session_id ?? "deleted"}>
               <td>
-                <Link to={`/chat/${row.session_id}`} onClick={() => setSettings(null)}>
-                  {row.title}
-                </Link>
+                {/* Deleted chats are one row, with nothing to open. */}
+                {row.session_id === null ? (
+                  row.title
+                ) : (
+                  <Link to={`/chat/${row.session_id}`} onClick={() => setSettings(null)}>
+                    {row.title}
+                  </Link>
+                )}
                 {row.tree && <small className="muted"> and its agents</small>}
               </td>
               <td className="num">{row.calls.toLocaleString()}</td>
