@@ -1,7 +1,8 @@
 # Wake timers and background commands
 
 Status: approved 2026-11-17 with every pick; built and checked end to end the same day
-(`b1d928c..a783d8e`, see Progress at the end). Not pushed or deployed. It is item 2 of "What
+(`b1d928c..a783d8e`, see Progress at the end). Pushed and deployed the same day as
+`director-0.1.0-13d2422409` (schema 44 → 46). It is item 2 of "What
 else" in `plans/superagent.md`. Item 1, MCP on machines, shipped as `c6089ab`.
 
 ## Goal
@@ -550,3 +551,35 @@ Each step leaves `pnpm check` and the tests green.
     whole. Left as it is.
   - Final checks: `cargo fmt --check`, clippy with warnings denied, every test (directord 756,
     director-machine 101 + 17), and the web app's typecheck, checks and build.
+
+**Deploy, 2026-11-17 20:30 UTC, with your go-ahead:** pushed `21512ba..13d2422`, then deployed
+`13d2422` to director.subash.us as `director-0.1.0-13d2422409` (20.1 MB), by `release-linux.ps1`
+(71 s) and `upgrade.sh`, as for `944a025`. `deploy/` and `scripts/` hadn't changed since `944a025`,
+and no new environment variable is read, so `upgrade.sh` alone did it.
+- **Before:** the box was quiet: schema 44, no turns, no events stream, load 0.2, and one machine
+  linked (3, "fedora").
+- **The run:**
+  - The sum checked on the box. `upgrade.sh` took `pre-upgrade-20261117T203027Z.db`.
+  - The old daemon stopped at 20:30:27.945 and the new one listened at 28.084. Fedora relinked at
+    29.500.
+  - The script pruned the oldest release (`4159b97a44`) and the older pre-upgrade snapshot.
+- **After:**
+  - The schema is 46, `quick_check` is ok and no foreign key is broken on the live database; the
+    snapshot is at 44 and ok. `chat_timers` and `shell_jobs` are empty.
+  - Migration 46 had nothing to copy: no `shell_run` policy is stored, for the Director or any chat.
+  - The new daemon offers both `director-machine` builds from its `downloads` folder.
+  - 0 restarts, and 0 warnings or errors.
+  - From TOWER, all 120 tries of the public `/api/health` (20:30:14 to 20:34:08) answered 200
+    across the restart.
+  - The live page's 10 scripts and styles are all in this build. Its chunk with the timer line
+    (`conversation-MR25f74Y.js`) answers 200.
+  - The other sites answered 200, 307, 404, 200 and 307 at their roots (subash.us, app, api,
+    docs, pandecta), as at the last deploy.
+- **Machines:** fedora still runs its older `director-machine`, so `shell_start` there answers
+  "not started on fedora: … update director-machine" until it's updated from the Machines page.
+  TOWER (machine 2) wasn't running; its `target\release\director-machine.exe` was rebuilt from
+  `13d2422`.
+- **Rollback:** stop `directord`, put `pre-upgrade-20261117T203027Z.db` back as the database,
+  point `current` back at `director-0.1.0-944a025c7f` and start it, as `upgrade.sh`'s own rollback
+  does. The older build refuses schema 46, so it needs the snapshot, and anything written since
+  20:30:27 UTC would be lost.
