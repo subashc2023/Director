@@ -429,6 +429,9 @@ interface ShellState {
   /** The bottom bar's middle, where a docked composer puts its config line. */
   bottomSlot: HTMLElement | null;
   setBottomSlot: (element: HTMLElement | null) => void;
+  /** Counts the wiki pages saved or deleted here, so the page list (`WikiList`) reloads after each. */
+  wikiChanged: number;
+  wikiSaved: () => void;
 }
 
 const ShellContext = createContext<ShellState | null>(null);
@@ -445,6 +448,8 @@ export function ShellProvider({ user, children }: { user: User; children: ReactN
   const [view, setView] = useState<ChatView | null>(null);
   const [bottomSlot, setBottomSlot] = useState<HTMLElement | null>(null);
   const [settings, setSettings] = useState<SettingsTab | null>(null);
+  const [wikiChanged, setWikiChanged] = useState(0);
+  const wikiSaved = useCallback(() => setWikiChanged((count) => count + 1), []);
   const [sessions, refreshSessions] = useSessions();
   const [defaults] = useLoad<SessionDefaults>("/sessions/defaults");
   const [tools, reloadTools] = useLoad<ToolsetInfo[]>("/tools");
@@ -519,6 +524,8 @@ export function ShellProvider({ user, children }: { user: User; children: ReactN
       setSettings,
       bottomSlot,
       setBottomSlot,
+      wikiChanged,
+      wikiSaved,
     }),
     [
       view,
@@ -544,6 +551,8 @@ export function ShellProvider({ user, children }: { user: User; children: ReactN
       context,
       settings,
       bottomSlot,
+      wikiChanged,
+      wikiSaved,
     ],
   );
   return <ShellContext value={value}>{children}</ShellContext>;

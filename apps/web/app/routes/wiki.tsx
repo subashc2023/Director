@@ -2,40 +2,34 @@ import { useState } from "react";
 import { Link, useNavigate } from "react-router";
 import { api, json } from "../api";
 import type { WikiPage } from "../bindings/WikiPage";
-import type { WikiPages } from "../bindings/WikiPages";
 import type { WikiRevisions } from "../bindings/WikiRevisions";
 import { formatDateTime } from "../usage";
 import { errorText } from "../load";
+import { openLeft, usePrefs } from "../prefs";
 import { useLoad, useShell } from "../shell-state";
-import type { Route } from "./+types/wiki";
+import { useWikiPlace, wikiHref } from "../wiki-list";
 
 /**
  * The team wiki (`/api/teams/:id/wiki`), `?team=<id>` or the personal team, and `&page=<path>`:
- * its pages, one as plain text with an editor, and that page's history, an agent's change
- * linking to its chat. Markdown isn't rendered: model text is shown as plain text on purpose.
+ * one page as plain text with an editor, and that page's history, an agent's change linking to
+ * its chat. The pages are listed in the left sidebar (`WikiList`). Markdown isn't rendered: model
+ * text is shown as plain text on purpose.
  */
 export const handle = { title: "Wiki" };
 
-export function clientLoader({ request }: Route.ClientLoaderArgs) {
-  const params = new URL(request.url).searchParams;
-  const team = params.get("team");
-  return { team: team === null ? null : Number(team), page: params.get("page") };
-}
-
-export default function Wiki({ loaderData }: Route.ComponentProps) {
+export default function Wiki() {
   const { teams } = useShell();
+  const { leftOpen } = usePrefs();
   const navigate = useNavigate();
+  const { team, page } = useWikiPlace();
   const usable = teams.status === "ready" ? teams.data : [];
-  const team = loaderData.team ?? usable[0]?.id ?? null;
-  const at = (page: string | null, chosen = team) =>
-    `/wiki?team=${chosen}${page === null ? "" : `&page=${encodeURIComponent(page)}`}`;
   if (team === null) return <p className="muted">Loading…</p>;
   return (
     <div className="wide">
       {usable.length > 1 && (
         <label className="team-select">
           Team
-          <select value={team} onChange={(event) => void navigate(at(null, Number(event.target.value)))}>
+          <select value={team} onChange={(event) => void navigate(wikiHref(Number(event.target.value), null))}>
             {usable.map((choice) => (
               <option key={choice.id} value={choice.id}>
                 {choice.label}
@@ -44,64 +38,32 @@ export default function Wiki({ loaderData }: Route.ComponentProps) {
           </select>
         </label>
       )}
-      <div className="wiki">
-        <PageList team={team} open={loaderData.page} at={at} />
-        {loaderData.page === null ? (
-          <p className="muted">Pick a page, or make one.</p>
-        ) : (
-          <PageView key={`${team}:${loaderData.page}`} team={team} path={loaderData.page} at={at} />
-        )}
-      </div>
+      {page === null ? (
+        <p className="muted">
+          {leftOpen ? (
+            "Pick a page, or make one."
+          ) : (
+            <>
+              <button type="button" className="link" onClick={openLeft}>
+                Show the pages
+              </button>{" "}
+              to pick one or make one.
+            </>
+          )}
+        </p>
+      ) : (
+        <PageView key={`${team}:${page}`} team={team} path={page} />
+      )}
     </div>
   );
 }
 
-function PageList({ team, open, at }: { team: number; open: string | null; at: (page: string | null) => string }) {
-  const [list] = useLoad<WikiPages>(`/teams/${team}/wiki`, open ?? "");
-  const [filter, setFilter] = useState("");
-  const navigate = useNavigate();
-  const [path, setPath] = useState("");
-  return (
-    <nav aria-label="Pages" className="wiki-pages">
-      <input type="search" placeholder="Filter" value={filter} onChange={(event) => setFilter(event.target.value)} />
-      {list.status === "loading" && <p className="muted">Loading…</p>}
-      {list.status === "error" && (
-        <p role="alert" className="error">
-          {list.message}
-        </p>
-      )}
-      {list.status === "ready" && (
-        <ul>
-          {list.data.pages
-            .filter((page) => page.path.includes(filter))
-            .map((page) => (
-              <li key={page.path}>
-                <Link to={at(page.path)} aria-current={page.path === open ? "page" : undefined}>
-                  {page.path}
-                </Link>
-              </li>
-            ))}
-        </ul>
-      )}
-      <form
-        className="row"
-        onSubmit={(event) => {
-          event.preventDefault();
-          if (path.trim() !== "") void navigate(at(path.trim()));
-        }}
-      >
-        <input aria-label="New page's path" placeholder="how/release" value={path} onChange={(event) => setPath(event.target.value)} />
-        <button type="submit">New page</button>
-      </form>
-    </nav>
-  );
-}
-
 /** One page: its text, an editor, and its history. A page that doesn't exist yet opens in the editor. */
-function PageView({ team, path, at }: { team: number; path: string; at: (page: string | null) => string }) {
+function PageView({ team, path }: { team: number; path: string }) {
   const base = `/teams/${team}/wiki`;
   const query = `path=${encodeURIComponent(path)}`;
   const [page, reload] = useLoad<WikiPage>(`${base}/page?${query}`);
+  const { wikiSaved } = useShell();
   const [draft, setDraft] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [history, setHistory] = useState(false);
@@ -123,6 +85,7 @@ function PageView({ team, path, at }: { team: number; path: string; at: (page: s
       await api<WikiPage>(`${base}/page?${query}`, json("PUT", { text, revision: current?.revision ?? null }));
       setDraft(null);
       reload();
+      wikiSaved();
     } catch (cause) {
       setError(errorText(cause));
     }
@@ -131,7 +94,8 @@ function PageView({ team, path, at }: { team: number; path: string; at: (page: s
     if (current === null || !window.confirm(`Delete ${path}? Its history stays.`)) return;
     try {
       await api(`${base}/page?${query}&revision=${current.revision}`, { method: "DELETE" });
-      void navigate(at(null));
+      wikiSaved();
+      void navigate(wikiHref(team, null));
     } catch (cause) {
       setError(errorText(cause));
     }

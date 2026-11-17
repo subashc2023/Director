@@ -241,6 +241,11 @@ export function openRight(tab: RightTab) {
   setPrefs({ rightOpen: true, rightTab: tab, ...(isNarrow() ? { leftOpen: false } : {}) });
 }
 
+/** Expands the left sidebar, closing the right one under 720px as `openRight` does the left. */
+export function openLeft() {
+  setPrefs({ leftOpen: true, ...(isNarrow() ? { rightOpen: false } : {}) });
+}
+
 function subscribe(listener: () => void) {
   listeners.add(listener);
   return () => listeners.delete(listener);

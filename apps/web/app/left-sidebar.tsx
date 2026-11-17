@@ -10,14 +10,15 @@ import {
   Settings,
 } from "lucide-react";
 import { useRef, useState } from "react";
-import { Link, NavLink, useNavigate } from "react-router";
+import { Link, NavLink, useLocation, useNavigate } from "react-router";
 import { api, json } from "./api";
 import type { Session } from "./bindings/Session";
 import type { User } from "./bindings/User";
 import { timeAgo } from "./format";
 import { errorText } from "./load";
-import { isNarrow, setPrefs, usePrefs } from "./prefs";
+import { openLeft, setPrefs, usePrefs } from "./prefs";
 import type { SettingsTab } from "./settings-dialog";
+import { WikiList } from "./wiki-list";
 import { useShell } from "./shell-state";
 
 /**
@@ -35,7 +36,7 @@ export function LeftToggle() {
       title={leftOpen ? "Collapse" : "Expand"}
       aria-expanded={leftOpen}
       aria-controls="left-sidebar"
-      onClick={() => setPrefs({ leftOpen: !leftOpen, ...(isNarrow() && !leftOpen ? { rightOpen: false } : {}) })}
+      onClick={() => (leftOpen ? setPrefs({ leftOpen: false }) : openLeft())}
     >
       {leftOpen ? <PanelLeftClose size={22} aria-hidden="true" /> : <PanelLeftOpen size={22} aria-hidden="true" />}
     </button>
@@ -44,10 +45,12 @@ export function LeftToggle() {
 
 /**
  * The left sidebar: a strip of square tabs, a column when collapsed and a row under the top bar
- * when expanded. Expanded, the chat list fills the rest.
+ * when expanded. Expanded, the open section's list fills the rest: the wiki's pages on the wiki,
+ * the chats everywhere else.
  */
 export function LeftSidebar() {
   const { leftOpen } = usePrefs();
+  const onWiki = useLocation().pathname.startsWith("/wiki");
   return (
     <>
       <nav className="strip" aria-label="Sections">
@@ -58,11 +61,7 @@ export function LeftSidebar() {
           <BookOpen size={22} aria-hidden="true" />
         </NavLink>
       </nav>
-      {leftOpen && (
-        <div className="panel">
-          <ChatList />
-        </div>
-      )}
+      {leftOpen && <div className="panel">{onWiki ? <WikiList /> : <ChatList />}</div>}
     </>
   );
 }

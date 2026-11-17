@@ -239,8 +239,8 @@ function JoinCommand() {
   return (
     <div className="stack">
       <p className="muted small">
-        Install <code>director-machine</code> on the computer (see the README), run the join command there, then{" "}
-        <code>director-machine run</code>. Run it alone to list its other commands.
+        Get <code>director-machine</code> from whoever runs this server. On the computer, run the join command,
+        then <code>director-machine run</code>. Run it alone to list its other commands.
       </p>
       {command !== null && code !== null && (
         <>

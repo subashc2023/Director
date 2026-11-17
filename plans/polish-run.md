@@ -68,6 +68,18 @@ invite, which waits for you.
       left one's footer, and its toggle back in the top bar when closed.
   - Not covered: below 360 px the docked row's minimum (about 316 px plus the bar's padding)
     no longer fits, so it scrolls sideways.
+- Step 6: the Wiki's list and the Machines text.
+  - `wiki-list.tsx` holds the list (moved from the route), `useWikiPlace` and `wikiHref`, which
+    the route uses too; its `clientLoader` went.
+  - Under `/wiki` the left sidebar lists the pages, with a new page's path on top as New chat
+    is, then the filter.
+  - The shell's `wikiChanged` counts saves and deletes, and the list reloads on each. With the
+    count's bump after a save removed, a saved page wasn't listed (4e). With it, the page shows
+    at once, and a deleted one goes.
+  - With the sidebar closed and no page open, the page says "Show the pages to pick one or
+    make one", and the link opens the sidebar (`openLeft`, which the toggle uses now too).
+  - Machines says "Get director-machine from whoever runs this server" instead of pointing to
+    the README.
 
 ## Goal
 
