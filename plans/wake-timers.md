@@ -1,7 +1,8 @@
 # Wake timers and background commands
 
-Status: approved 2026-11-17 with every pick; being built (see Progress at the end). It is item 2
-of "What else" in `plans/superagent.md`. Item 1, MCP on machines, shipped as `c6089ab`.
+Status: approved 2026-11-17 with every pick; built and checked end to end the same day
+(`b1d928c..a783d8e`, see Progress at the end). Not pushed or deployed. It is item 2 of "What
+else" in `plans/superagent.md`. Item 1, MCP on machines, shipped as `c6089ab`.
 
 ## Goal
 
@@ -524,3 +525,28 @@ Each step leaves `pnpm check` and the tests green.
   which its check needs) and `director/limits` (the wake's allowance, the unattended turns, the
   timer's and the jobs' limits), whose check now states the timer's and the jobs' numbers from
   their constants.
+- **Step 7, the end-to-end check: passed.** Free, on this PC: a QA directord on 7787 (fresh data
+  dir, no API keys, so the sentinel left each `shell_start` to an allow), a scripted fake model
+  as Ollama (scratchpad `fake-wake.mjs`), and a `director-machine` "qa-wake" joined to it with
+  its own config (scratchpad `e2e-wake.mjs`): 29 checks, all PASS.
+  1. `wake_after` for 1 minute: the list showed the timer and no turn; 60 s later (to the
+     millisecond in the log) a turn started by itself on the message "Timer set at 20:13 UTC:"
+     then "Check the build.", from the chat itself, and the timer was gone.
+  2. `shell_start` of a 5-second command on the machine: the list showed the job; its end woke
+     the chat with "exited with 0 after 5 s" and `stdout: built`, and the job left the list.
+  3. Stop while a job ran: its end ("was stopped after …") was queued from the chat, its process
+     was gone by PID, the paused chat ran no turn, and the job left the list.
+  4. The daemon killed with a 1-minute timer pending and a 60-second job running on the machine,
+     and started again 130 s after the timer was set: the timer fired at the start saying "1 min
+     late", and the job's end, which came while the server was down, arrived once the machine
+     relinked (its first report named it ended), and was forgotten.
+  5. Browser (a fresh QA daemon; a throwaway account made on its setup page): the timer line
+     ("Wakes at 02:47 PM", the note, ×) and the job line ("Running", the command, "qa-browser ·
+     since 02:17 PM", Stop); a "waiting" dot on each chat; × removed the timer and its dot; Stop
+     ended the job (its process gone by PID), whose end came as a card with a plain-text heading,
+     and the chat answered it.
+  - Found: at 1024 px with both sidebars open, the job line leaves its command only a few
+    characters (its full text is in the tooltip and the tool row above); at 1400 px it reads
+    whole. Left as it is.
+  - Final checks: `cargo fmt --check`, clippy with warnings denied, every test (directord 756,
+    director-machine 101 + 17), and the web app's typecheck, checks and build.
