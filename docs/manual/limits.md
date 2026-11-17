@@ -11,6 +11,9 @@ chat's budget and of every budget above it. A call that doesn't fit isn't made: 
 until the user writes again (and raises the budget, if it's a hire's, or one call costs more than
 the whole allowance), or, when calls in flight only hold the rest, until they land.
 
+A wake, the message a timer (wake_after) or a background command's end (shell_start) brings,
+isn't the user's word: the turn it starts spends from the same allowance, and doesn't renew it.
+
 ## Limits
 
 - A turn: at most 200 model calls that got a reply, and 2 hours, checked before each call; then it
@@ -18,8 +21,12 @@ the whole allowance), or, when calls in flight only hold the rest, until they la
 - A model call that fails for a reason that passes (a network failure, a rate limit, a 5xx, an
   overloaded provider) is made again, at most 4 tries, waiting 2, 4, then 8 seconds, or what the
   provider asks, up to 60 seconds. A timeout or a refusal isn't tried again.
-- Agents: at most 3 levels below the Director, and at most 100 turns started by agents' messages in
-  a tree since the user last wrote in it.
+- Agents: at most 3 levels below the Director, and at most 100 turns started by agents' messages,
+  timers and background commands' ends in a tree since the user last wrote in it.
+- Timers: one per chat, 1 minute to 24 hours ahead, with a note of at most 2,000 characters.
+- Background commands: at most 4 running at once on a machine, besides shell_run's 4. Each runs up
+  to 24 hours (60 minutes by default), and its message keeps the start and end of each output
+  stream, 4,500 bytes of each.
 - A user message is at most 20,000 characters, and so is a report; a longer report is cut, saying
   how much.
 - Instruction files (`AGENTS.md` or `CLAUDE.md` in a chat's folders and their parents): at most

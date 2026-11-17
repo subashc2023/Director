@@ -518,3 +518,9 @@ Each step leaves `pnpm check` and the tests green.
     has to tick to keep it true.
   - Checks: 1 new test (the state and the list, the route's 404s and 204, the end's wake);
     3 mutants (scratchpad `mutants-jobs5.ps1`) each fail it. The browser pass is in step 7.
+- **Step 6, docs: done.** ARCHITECTURE.md: decision 8 now says what starts a turn unasked and how
+  it is bounded, the toolsets list `shell_start`, `shell_stop` and `wake`, and the agents section
+  has "Waking later" and the new UI. The built-in manual: `director/tools` (with step 1 and 4,
+  which its check needs) and `director/limits` (the wake's allowance, the unattended turns, the
+  timer's and the jobs' limits), whose check now states the timer's and the jobs' numbers from
+  their constants.

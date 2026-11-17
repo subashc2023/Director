@@ -156,9 +156,11 @@ features:
     - `history`: `history_search` and `history_read`, which find and read what a compaction took
       out of the model's context (below);
     - `files`: `files_list`, `files_read`, `files_search`, `files_write` and `files_edit`, and
-      `shell`: `shell_run`, both run by the machine holding the chat's folders;
+      `shell`: `shell_run`, `shell_start` and `shell_stop`, both run by the machine holding the
+      chat's folders (`shell_start` in the background: waking later, below);
     - `agents`: `agents_delegate` and `agents_overview`, offered only to the Director or a
       manager (below);
+    - `wake`: `wake_after`, a timer that wakes the chat (waking later, below);
     - `notes`: `notes_read`, `notes_write` and `notes_edit`, offered only to a chat with the
       Director (the Director's notes, below);
     - `mcp__<server>`: the tools of an MCP server on the chat's machine
@@ -335,17 +337,36 @@ features:
       tree's root (`unattended_turns`), which the user's word anywhere in the tree sets back to
       0: past 100, the woken chat pauses with a notice (`unattended`), so free models can't loop
       unwatched.
+    - **Waking later** (`plans/wake-timers.md`). `wake_after` sets a chat's one timer
+      (`chat_timers`, migration 45), and `shell_start` runs a command in the background on the
+      chat's machine (`shell_jobs`, migration 46). When the timer is due (`Chat::run_timers`), or
+      the command ends, its message is queued from the chat itself (`from_session_id` its own id)
+      and wakes it as a report does, so it is never the user's word: it renews no allowance, the
+      sentinel never hears it as the user, and it counts as an unattended turn. A machine reports
+      its jobs in a snapshot (`FromMachine::Jobs`) after `Hello` and on every change, and keeps
+      each end until told to forget it (`Op::Forget`), so no end is lost to a dropped link or a
+      restart; `jobs::reconcile` takes each once, and a new link's first report loses the jobs
+      the machine had said started that it no longer names. A hire that waits on a timer or a
+      job doesn't report, and its hirer counts it as working, until the turn its wake starts ends
+      with nothing to wait for. Stop, archive and delete cancel the tree's timers and stop its
+      jobs; this computer's jobs end with the server, and startup reports them lost. A session
+      lists its timer and running jobs (`Session::timer`, `Session::jobs`); `DELETE
+      /api/sessions/:id/timer` and `POST /api/sessions/:id/jobs/:job/stop` cancel one.
     - **Restarts.** Startup repairs the turns the last run left running, as for any chat, and a
       hired agent among them queues its report ("…stopped without a final answer: The previous
       turn was interrupted…") for its parent. A turn a shutdown stopped has queued its report
-      already. Once the server listens, every chat an agent's message waits in is woken.
+      already. Once the server listens, every chat an agent's message waits in is woken, and a
+      timer that came due meanwhile fires, saying how late it is.
     - **In the web app,** the chat list comes from the session list stream: starred chats, then
       the rest, then Archived, folded, each with its tree below it and a dot for each agent
-      working, asking or paused, and a menu to star, archive or delete it (`left-sidebar.tsx`). A
+      working, asking, paused or waiting (a timer or a background command), and a menu to star,
+      archive or delete it (`left-sidebar.tsx`). A
       new chat's draft has a No memory switch under its card. Briefs and
       reports show as cards linking to their sender, an `agents_delegate` result links to its
-      agent, a paused chat says why above the composer, and Stop on an agent with agents is "Stop all",
-      shown beside Send while only its agents work (`conversation.tsx`, `composer.tsx`). The
+      agent, a paused chat says why above the composer, as a chat's timer (with ×) and running
+      background commands (each with Stop) show there, a wake's card heading isn't a link, and
+      Stop on an agent with agents is "Stop all", shown beside Send while only its agents work
+      (`conversation.tsx`, `composer.tsx`). The
       Config tab shows a chat's allowance per message (editable) and what's spent since your
       message, or a hire's role, hirer and budget, and the agents it hired; its Tools are the
       Director's in a chat with it, for every chat (`right-sidebar.tsx`). Settings → Director
@@ -591,8 +612,12 @@ dependency plus a string type in the UI.
   clears the mark with its result. The repair at the next startup (and before each new turn)
   answers a call still marked running "outcome unknown", and every other unfinished call "not
   run".
-- **No automatic resume.** That would spend money with nobody watching. A turn stopped to ask
-  about a tool call resumes only on the user's allow.
+- **No automatic resume, except what an agent's own tools ask for.** Resuming on its own would
+  spend money with nobody watching. A turn stopped to ask about a tool call resumes only on the
+  user's allow. What does start a turn unasked is bounded twice: an agent's report, a timer an
+  agent set (`wake_after`) and a background command's end (`shell_start`) each spend from the
+  allowance since the user's last message, which they never renew, and past 100 such turns in a
+  tree since the user's last word the chat pauses.
 - **Stop cuts the model call in flight.** It drops the request, which closes the connection, the
   provider's cue to stop generating. What had streamed is stored as the reply: its text and
   thinking, never tool calls or native content. The cost is unknown, so the spend counts the call

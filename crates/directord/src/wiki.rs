@@ -1371,6 +1371,22 @@ mod tests {
             (
                 "director/limits",
                 format!(
+                    "1 minute to {} hours ahead, with a note of at most {} characters",
+                    crate::timers::MAX_MINUTES / 60,
+                    thousands(crate::timers::MAX_NOTE_CHARS)
+                ),
+            ),
+            (
+                "director/limits",
+                format!(
+                    "Each runs up to {} hours ({} minutes by default)",
+                    director_machine::jobs::MAX_TIMEOUT_MINUTES / 60,
+                    director_machine::jobs::DEFAULT_TIMEOUT_MINUTES
+                ),
+            ),
+            (
+                "director/limits",
+                format!(
                     "A user message is at most {} characters, and so is a report",
                     thousands(chat::MAX_USER_CHARS)
                 ),
