@@ -586,6 +586,14 @@ pub fn entries(
     }
 }
 
+/// Whether the transcript (the branch on screen) has an entry older than `entry`.
+pub fn has_before(conn: &Connection, session: i64, entry: i64) -> rusqlite::Result<bool> {
+    conn.prepare_cached(&format!(
+        "{PATH} SELECT EXISTS (SELECT 1 FROM chat_entries WHERE id IN path AND id < ?2)"
+    ))?
+    .query_row(params![session, entry], |row| row.get(0))
+}
+
 /// Every entry of the session, on every branch, oldest first, each with the entry it follows:
 /// what an export holds.
 pub fn all_entries(

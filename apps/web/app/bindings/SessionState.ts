@@ -10,6 +10,11 @@ export type SessionState = { session: Session,
  */
 entries: Array<ChatEntry>, 
 /**
+ * Without an `after`: whether the transcript has older entries than these, which a chat
+ * past `chat_store::PAGE_LIMIT` entries leaves out. With one, false: the caller has them.
+ */
+has_older: boolean, 
+/**
  * The sentinel's review of the call in `awaiting_approval`, when its review is what left it
  * to the user.
  */

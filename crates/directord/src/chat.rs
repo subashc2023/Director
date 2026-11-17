@@ -1193,7 +1193,7 @@ impl Chat {
         let mut session = self.owned(user, id).await?;
         session.running = running;
         let awaiting = session.awaiting_approval.clone();
-        let (entries, awaiting_review, queued) = self
+        let (entries, has_older, awaiting_review, queued) = self
             .db
             .call(move |conn| {
                 let review = match &awaiting {
@@ -1201,12 +1201,20 @@ impl Chat {
                     None => None,
                 };
                 let entries = chat_store::entries(conn, id, after)?;
-                Ok((entries, review, chat_store::queued(conn, id)?))
+                // A full page may have left older entries out; a shorter one has them all.
+                let has_older = match entries.first() {
+                    Some(first) if after.is_none() && entries.len() == chat_store::PAGE_LIMIT => {
+                        chat_store::has_before(conn, id, first.id())?
+                    }
+                    _ => false,
+                };
+                Ok((entries, has_older, review, chat_store::queued(conn, id)?))
             })
             .await?;
         Ok(SessionState {
             session,
             entries,
+            has_older,
             awaiting_review,
             queued,
         })
@@ -9868,6 +9876,56 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
+    /// The manual's limits page (`director/limits`) states the turn limits and the retries as
+    /// they are, so a model can tell the user why a turn stopped or waited.
+    #[test]
+    fn the_manual_states_the_turn_limits_and_the_retries() {
+        let page = include_str!("../../../docs/manual/limits.md");
+        let first = TURN_LIMITS.first_retry_wait.as_secs();
+        for says in [
+            format!("at most {} model calls", TURN_LIMITS.model_calls),
+            format!("and {} hours", TURN_LIMITS.time.as_secs() / 3600),
+            format!("at most {MODEL_ATTEMPTS} tries"),
+            format!("waiting {first}, {}, then {} seconds", first * 2, first * 4),
+            format!("up to {} seconds", MAX_RETRY_WAIT.as_secs()),
+        ] {
+            assert!(page.contains(&says), "director/limits doesn't say {says:?}");
+        }
+        // Three waits: one before each retry.
+        assert_eq!(MODEL_ATTEMPTS, 4);
+    }
+
+    #[tokio::test]
+    async fn a_chat_past_a_page_says_it_has_older_entries() {
+        let h = harness(vec![]).await;
+        let session = h.new_session("vendor/model").await;
+        let add = move |count: usize| {
+            move |conn: &mut rusqlite::Connection| {
+                for i in 0..count {
+                    chat_store::insert_notice(conn, session, &format!("n{i}"))?;
+                }
+                Ok(())
+            }
+        };
+        // A page's worth: all of it is shown.
+        h.db.call(add(chat_store::PAGE_LIMIT)).await.unwrap();
+        let state = h.chat.state(h.user, session, None).await.unwrap();
+        assert_eq!(
+            (state.entries.len(), state.has_older),
+            (chat_store::PAGE_LIMIT, false)
+        );
+        // One more: the oldest is left out, and the state says so. A read after an id has
+        // what came before it, so it never does.
+        h.db.call(add(1)).await.unwrap();
+        let state = h.chat.state(h.user, session, None).await.unwrap();
+        assert_eq!(
+            (state.entries.len(), state.has_older),
+            (chat_store::PAGE_LIMIT, true)
+        );
+        let after = h.chat.state(h.user, session, Some(0)).await.unwrap();
+        assert!(!after.has_older);
+    }
+
     #[tokio::test]
     async fn a_key_the_reviewer_echoes_in_its_error_is_redacted_in_the_review() {
         let hello = shell_args("Write-Output hi", "echo hi");
@@ -12920,6 +12978,9 @@ mod tests {
             prompt.contains("Test what you're given.\n\nYou were hired by agent #1 as a tester"),
             "{prompt}"
         );
+        // The session says which type, for the Config tab.
+        let shown = h.chat.state(h.user, tester, None).await.unwrap().session;
+        assert_eq!(shown.agent_type.as_deref(), Some("tester"));
     }
 
     /// End to end (`plans/superagent.md`, Phase 3): the foreman hires a committer into its git

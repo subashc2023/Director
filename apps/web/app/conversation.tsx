@@ -118,6 +118,8 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
   const { setView, refreshSessions, defaults, models, sessions, teams } = useShell();
   const [session, setSession] = useState<Session | null>(initial?.session ?? null);
   const [entries, setEntries] = useState(initial?.entries ?? []);
+  /** Whether the last whole load left older entries out (`SessionState.has_older`). */
+  const [hasOlder, setHasOlder] = useState(initial?.has_older ?? false);
   const [running, setRunning] = useState(initial?.session.running ?? false);
   /** The sentinel's review of the call waiting for approval, when its review left it to the user. */
   const [awaitingReview, setAwaitingReview] = useState(initial?.awaiting_review ?? null);
@@ -482,6 +484,7 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
       const input: ShowBranch = { entry_id: entryId };
       const state = await api<SessionState>(`/sessions/${session.id}/branch`, json("POST", input));
       setEntries(state.entries);
+      setHasOlder(state.has_older);
       setSession(state.session);
       setAwaitingReview(state.awaiting_review);
       setQueued(state.queued);
@@ -507,6 +510,7 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
       // The transcript now ends on another branch, so it is loaded whole, not appended to.
       const state = await api<SessionState>(`/sessions/${session.id}`);
       setEntries(state.entries);
+      setHasOlder(state.has_older);
       setSession(state.session);
       setAwaitingReview(state.awaiting_review);
       setQueued(state.queued);
@@ -536,6 +540,7 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
       // Loaded whole: the denial's row now shows Run anyway as chosen.
       const state = await api<SessionState>(`/sessions/${session.id}`);
       setEntries(state.entries);
+      setHasOlder(state.has_older);
       setSession(state.session);
       setAwaitingReview(state.awaiting_review);
       setQueued(state.queued);
@@ -648,6 +653,7 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
         <MessageRail messages={userMessages} scroller={scroller} />
         <div ref={scroller} className="chat-scroll">
           <div className="chat-column transcript" role="log" aria-live="polite" aria-label="Conversation">
+            {hasOlder && <p className="muted small">Older entries aren't shown: this chat has more than 500.</p>}
             {turns.map((turn, index) => {
               const answering = running && index === turns.length - 1;
               const first = turn[0];

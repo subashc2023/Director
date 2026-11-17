@@ -24,6 +24,11 @@ budget: UsdNanos | null,
  */
 parent_id: number | null, 
 /**
+ * The name of the type an agent was hired as (`agent_types`); `null` for a plain chat and
+ * an agent hired before types.
+ */
+agent_type: string | null, 
+/**
  * Why an agent starts no turn on its own; `null` when it isn't paused, and on a plain chat.
  */
 paused: Paused | null, 

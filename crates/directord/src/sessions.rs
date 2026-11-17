@@ -135,6 +135,9 @@ pub struct Session {
     pub budget: Option<UsdNanos>,
     /// The agent that hired a manager or a worker; `null` for a foreman or a plain chat.
     pub parent_id: Option<i64>,
+    /// The name of the type an agent was hired as (`agent_types`); `null` for a plain chat and
+    /// an agent hired before types.
+    pub agent_type: Option<String>,
     /// Why an agent starts no turn on its own; `null` when it isn't paused, and on a plain chat.
     pub paused: Option<Paused>,
     /// A model id of the session's provider (`providers::check_model`). A change applies from
@@ -186,6 +189,9 @@ pub struct SessionState {
     pub session: Session,
     /// Entries after the requested id, oldest first (see `GET /api/sessions/:id`).
     pub entries: Vec<ChatEntry>,
+    /// Without an `after`: whether the transcript has older entries than these, which a chat
+    /// past `chat_store::PAGE_LIMIT` entries leaves out. With one, false: the caller has them.
+    pub has_older: bool,
     /// The sentinel's review of the call in `awaiting_approval`, when its review is what left it
     /// to the user.
     pub awaiting_review: Option<ToolReview>,
@@ -449,7 +455,8 @@ pub struct Settings {
 
 const COLUMNS: &str = "id, title, role, budget_nanos, parent_id, paused, model, hidden_toolsets, \
                        tool_policies, awaiting_call_id, provider, model_machine_id, effort, \
-                       max_output_tokens, folders, machine_id, team_id, created_at, updated_at";
+                       max_output_tokens, folders, machine_id, team_id, created_at, updated_at, \
+                       agent_type";
 
 fn session_from_row(row: &rusqlite::Row) -> rusqlite::Result<Session> {
     let tools = tool_settings_from_row(row)?;
@@ -459,6 +466,10 @@ fn session_from_row(row: &rusqlite::Row) -> rusqlite::Result<Session> {
         role: role_from_row(row)?,
         budget: money_from_row(row, "budget_nanos")?,
         parent_id: row.get("parent_id")?,
+        agent_type: row
+            .get::<_, Option<String>>("agent_type")?
+            .map(|json| parse_json::<HiredAs>("agent_type", &json).map(|hired| hired.name))
+            .transpose()?,
         paused: paused_from_row(row)?,
         model: row.get("model")?,
         tool_policies: tools.all_policies(),

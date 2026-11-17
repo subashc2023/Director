@@ -187,6 +187,12 @@ function AgentSection({ view }: { view: ChatView }) {
             )}
           </dd>
         </div>
+        {session.agent_type !== null && (
+          <div>
+            <dt>Type</dt>
+            <dd>{session.agent_type}</dd>
+          </div>
+        )}
         <div>
           <dt>Budget, for it and its agents</dt>
           <dd>

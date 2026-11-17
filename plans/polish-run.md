@@ -80,6 +80,19 @@ invite, which waits for you.
     make one", and the link opens the sidebar (`openLeft`, which the toggle uses now too).
   - Machines says "Get director-machine from whoever runs this server" instead of pointing to
     the README.
+- Step 7: the 500-entry notice, the agent type, the manual's limits.
+  - L3: `SessionState.has_older` is computed only for a load without `after` that came back
+    full. `chat_store::has_before` asks whether the branch has an older entry. The web keeps it
+    from the first load and from each whole reload (branch switch, edit, Run anyway), and shows
+    "Older entries aren't shown: this chat has more than 500." Test: 500 entries give false, 501
+    true, and a read after an id false. It failed with the flag forced off.
+  - L6: `Session.agent_type` is the hired type's name, and the Config tab's Agent section shows
+    it as "Type". The hiring test asserts "tester", and failed with the name broken.
+  - L5: `director/limits` now states the turn limits (200 calls, 2 hours) and the retries (4
+    tries; waits of 2, 4 and 8 s, or what the provider asks, up to 60 s; no retry for a timeout
+    or a refusal). `the_manual_states_the_turn_limits_and_the_retries` pins the numbers to the
+    constants; it failed with the page saying 199.
+  - Not seen in the browser yet: the notice and the Type row (left for the walk).
 
 ## Goal
 
