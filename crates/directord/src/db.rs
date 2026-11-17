@@ -788,6 +788,12 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (page_id, revision),
         CHECK (user_id IS NULL OR session_id IS NULL)
     ) STRICT;",
+    // 40: what a machine's MCP servers offer (`plans/mcp-on-machines.md`), as its last report
+    // said (`FromMachine::Mcp`, held to the limits by `mcp_servers::checked`; JSON: an array of
+    // servers, each with its tools and problems). NULL until it reports, which an older
+    // director-machine never does. Only adds.
+    "ALTER TABLE machines ADD COLUMN mcp_json TEXT
+        CHECK (mcp_json IS NULL OR (json_valid(mcp_json) AND json_type(mcp_json) = 'array'));",
 ];
 
 /// The schema version this build writes: the number of migrations.

@@ -37,6 +37,13 @@ const MAX_SCHEMA_BYTES: usize = 16 << 10;
 const MAX_DESCRIPTION_CHARS: usize = 2_000;
 /// Longest name offered: OpenAI's limit on a tool's name.
 const MAX_NAME_CHARS: usize = 64;
+/// Most bytes of a machine's tools together, serialized. With its problems (`MAX_PROBLEMS` of
+/// `MAX_PROBLEM_CHARS` a server), a report stays under the 2 MB a Director server reads in one
+/// message.
+const MAX_TOOLS_BYTES: usize = 1_500_000;
+/// Most problems reported for one server, and the longest, in characters.
+const MAX_PROBLEMS: usize = 10;
+const MAX_PROBLEM_CHARS: usize = 300;
 /// Most calls to one server at once; more wait their turn.
 const MAX_CALLS_PER_SERVER: usize = 4;
 /// A server that stopped is started again on the next call, unless it started this recently: one
@@ -206,6 +213,7 @@ fn catalog<'a>(
 ) -> (Vec<McpServer>, Offered) {
     let mut servers = Vec::new();
     let mut offered = Offered::new();
+    let mut admitted = Admitted::default();
     for (name, listing) in listings {
         let mut report = McpServer {
             name: name.to_owned(),
@@ -218,16 +226,7 @@ fn catalog<'a>(
                 report.problems.extend(listed.problems.iter().cloned());
                 for tool in &listed.tools {
                     let checked = offer(name, tool).and_then(|offered_tool| {
-                        if offered.len() == MAX_TOOLS {
-                            Err(format!("this machine offers {MAX_TOOLS} MCP tools at most"))
-                        } else if offered.contains_key(&offered_tool.name) {
-                            Err(format!(
-                                "it is offered as {}, the name of a tool before it",
-                                offered_tool.name
-                            ))
-                        } else {
-                            Ok(offered_tool)
-                        }
+                        admitted.admit(&offered_tool).map(|()| offered_tool)
                     });
                     match checked {
                         Ok(offered_tool) => {
@@ -242,9 +241,86 @@ fn catalog<'a>(
                 }
             }
         }
+        cap_problems(&mut report.problems);
         servers.push(report);
     }
     (servers, offered)
+}
+
+/// A report as received (`FromMachine::Mcp`), held to the limits `catalog` applies, since a
+/// receiver doesn't trust the sender's checks. A server whose name can't be one, one past the
+/// first 16, or a second of a name is dropped. A tool is dropped, with a problem saying so, when
+/// its name isn't one of its server's (`mcp__<server>__` and allowed characters, within 64), its
+/// schema isn't one providers take, or it is past the limits on a machine's tools together.
+/// Descriptions and problems are cut.
+pub fn checked(servers: Vec<McpServer>) -> Vec<McpServer> {
+    let mut kept: Vec<McpServer> = Vec::new();
+    let mut admitted = Admitted::default();
+    for mut server in servers {
+        let repeated = kept.iter().any(|other| other.name == server.name);
+        if check_name(&server.name).is_err() || kept.len() == MAX_SERVERS || repeated {
+            continue;
+        }
+        let prefix = format!("mcp__{}__", server.name);
+        for mut tool in std::mem::take(&mut server.tools) {
+            cut_description(&mut tool.description);
+            let named = tool.name.len() > prefix.len()
+                && tool.name.len() <= MAX_NAME_CHARS
+                && tool.name.starts_with(&prefix)
+                && tool
+                    .name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-');
+            let fits = if named {
+                check_schema(&tool.input_schema).and_then(|()| admitted.admit(&tool))
+            } else {
+                Err("its name isn't one of this server's tools".to_owned())
+            };
+            match fits {
+                Ok(()) => server.tools.push(tool),
+                Err(why) => server
+                    .problems
+                    .push(format!("{}: dropped: {why}", tool.name)),
+            }
+        }
+        cap_problems(&mut server.problems);
+        kept.push(server);
+    }
+    kept
+}
+
+/// The tools a report holds so far, for the limits on a machine's tools together.
+#[derive(Default)]
+struct Admitted {
+    names: std::collections::HashSet<String>,
+    bytes: usize,
+}
+
+impl Admitted {
+    /// Takes `tool` if the report has room for it and no tool of its name.
+    fn admit(&mut self, tool: &McpTool) -> Result<(), String> {
+        if self.names.len() == MAX_TOOLS {
+            return Err(format!("this machine offers {MAX_TOOLS} MCP tools at most"));
+        }
+        if self.names.contains(&tool.name) {
+            return Err(format!(
+                "it is offered as {}, the name of a tool before it",
+                tool.name
+            ));
+        }
+        let size = serde_json::to_string(tool)
+            .expect("a tool always serializes")
+            .len();
+        if self.bytes + size > MAX_TOOLS_BYTES {
+            return Err(format!(
+                "this machine's MCP tools would be over {} MB together",
+                MAX_TOOLS_BYTES as f64 / 1e6
+            ));
+        }
+        self.bytes += size;
+        self.names.insert(tool.name.clone());
+        Ok(())
+    }
 }
 
 /// `tool` of server `server` as offered: `mcp__<server>__<tool>`, its name's characters outside
@@ -271,10 +347,22 @@ fn offer(server: &str, tool: &ListedTool) -> Result<McpTool, String> {
             "offered as {name}, its name would be over {MAX_NAME_CHARS} characters"
         ));
     }
-    if tool.input_schema.get("type").and_then(Value::as_str) != Some("object") {
+    check_schema(&tool.input_schema)?;
+    let mut description = tool.description.clone().unwrap_or_default();
+    cut_description(&mut description);
+    Ok(McpTool {
+        name,
+        description,
+        input_schema: tool.input_schema.clone(),
+    })
+}
+
+/// Why `schema` isn't one providers take as a tool's input: not of type object, or too large.
+fn check_schema(schema: &Value) -> Result<(), String> {
+    if schema.get("type").and_then(Value::as_str) != Some("object") {
         return Err("its input schema isn't of type object, which models' APIs require".to_owned());
     }
-    let size = tool.input_schema.to_string().len();
+    let size = schema.to_string().len();
     if size > MAX_SCHEMA_BYTES {
         return Err(format!(
             "its input schema is {} KB, over {} KB",
@@ -282,16 +370,31 @@ fn offer(server: &str, tool: &ListedTool) -> Result<McpTool, String> {
             MAX_SCHEMA_BYTES >> 10
         ));
     }
-    let mut description = tool.description.clone().unwrap_or_default();
+    Ok(())
+}
+
+/// Cuts `description` to `MAX_DESCRIPTION_CHARS`, saying so.
+fn cut_description(description: &mut String) {
     if let Some((end, _)) = description.char_indices().nth(MAX_DESCRIPTION_CHARS) {
         description.truncate(end);
         description.push_str(" [cut]");
     }
-    Ok(McpTool {
-        name,
-        description,
-        input_schema: tool.input_schema.clone(),
-    })
+}
+
+/// Keeps the first `MAX_PROBLEMS` of `problems`, the last saying how many more there were, each
+/// cut to `MAX_PROBLEM_CHARS`.
+fn cap_problems(problems: &mut Vec<String>) {
+    if problems.len() > MAX_PROBLEMS {
+        let more = problems.len() - (MAX_PROBLEMS - 1);
+        problems.truncate(MAX_PROBLEMS - 1);
+        problems.push(format!("and {more} more"));
+    }
+    for problem in problems {
+        if let Some((end, _)) = problem.char_indices().nth(MAX_PROBLEM_CHARS) {
+            problem.truncate(end);
+            problem.push_str(" [cut]");
+        }
+    }
 }
 
 /// The MCP servers running here, and the tools they offer.
@@ -1192,6 +1295,89 @@ mod tests {
         );
         assert_eq!(servers[2].problems, ["it didn't start: no such file"]);
         assert_eq!(offered.len(), MAX_TOOLS);
+    }
+
+    /// What a Director server receives is held to the limits again, whatever the machine sent.
+    #[test]
+    fn a_received_report_is_held_to_the_same_limits() {
+        let object = json!({ "type": "object" });
+        let tool = |name: &str, schema: &Value| McpTool {
+            name: name.to_owned(),
+            description: "d".repeat(MAX_DESCRIPTION_CHARS + 50),
+            input_schema: schema.clone(),
+        };
+        let server = |name: &str, tools: Vec<McpTool>, problems: usize| McpServer {
+            name: name.to_owned(),
+            tools,
+            problems: vec!["p".repeat(MAX_PROBLEM_CHARS + 100); problems],
+        };
+        let gh = vec![
+            tool("mcp__gh__search", &object),
+            tool("mcp__other__x", &object),
+            tool("mcp__gh__a.b", &object),
+            tool("mcp__gh__", &object),
+            tool("mcp__gh__search", &object),
+            tool("mcp__gh__list", &json!({ "type": "array" })),
+        ];
+        let mut received = vec![
+            server("gh", gh, 0),
+            server("Bad Name", vec![tool("mcp__Bad Name__x", &object)], 0),
+            server("gh", Vec::new(), 0),
+            server("noisy", Vec::new(), MAX_PROBLEMS + 2),
+        ];
+        received.extend((0..20).map(|i| server(&format!("s{i}"), Vec::new(), 0)));
+        let kept = checked(received);
+        assert_eq!(kept.len(), MAX_SERVERS);
+        assert_eq!(
+            (kept[0].name.as_str(), kept[1].name.as_str()),
+            ("gh", "noisy")
+        );
+        let gh = &kept[0];
+        assert_eq!(gh.tools.len(), 1);
+        assert_eq!(gh.tools[0].name, "mcp__gh__search");
+        assert_eq!(
+            gh.tools[0].description.chars().count(),
+            MAX_DESCRIPTION_CHARS + 6
+        );
+        let reasons: Vec<&str> = gh.problems.iter().map(String::as_str).collect();
+        assert_eq!(
+            reasons,
+            [
+                "mcp__other__x: dropped: its name isn't one of this server's tools",
+                "mcp__gh__a.b: dropped: its name isn't one of this server's tools",
+                "mcp__gh__: dropped: its name isn't one of this server's tools",
+                "mcp__gh__search: dropped: it is offered as mcp__gh__search, the name of a tool \
+                 before it",
+                "mcp__gh__list: dropped: its input schema isn't of type object, which models' \
+                 APIs require",
+            ]
+        );
+        let noisy = &kept[1].problems;
+        assert_eq!(noisy.len(), MAX_PROBLEMS);
+        assert_eq!(noisy[MAX_PROBLEMS - 1], "and 3 more");
+        assert_eq!(noisy[0].chars().count(), MAX_PROBLEM_CHARS + 6);
+        // Many large tools: past the bytes a report may hold, the rest are dropped.
+        let schema = json!({ "type": "object", "description": "x".repeat(MAX_SCHEMA_BYTES - 64) });
+        let large: Vec<McpTool> = (0..MAX_TOOLS)
+            .map(|i| McpTool {
+                // Control characters are 6 bytes each, escaped.
+                description: char::from(1u8).to_string().repeat(MAX_DESCRIPTION_CHARS),
+                ..tool(&format!("mcp__big__t{i}"), &schema)
+            })
+            .collect();
+        let big = &checked(vec![server("big", large, 0)])[0];
+        assert!(
+            big.tools.len() < MAX_TOOLS && big.tools.len() > MAX_TOOLS / 2,
+            "{}",
+            big.tools.len()
+        );
+        assert!(
+            big.problems[0].contains("over 1.5 MB together"),
+            "{}",
+            big.problems[0]
+        );
+        let bytes = serde_json::to_string(&big.tools).unwrap().len();
+        assert!(bytes <= MAX_TOOLS_BYTES + MAX_TOOLS, "{bytes}");
     }
 
     #[test]

@@ -340,7 +340,7 @@ impl Relay {
                 Some(body) => (body, Piece::Bytes(bytes.into())),
                 None => return false,
             },
-            // This server doesn't use a machine's MCP servers yet.
+            // `Machines` stores what a machine's MCP servers offer before it gets here.
             Sent::Message(FromMachine::Hello { .. } | FromMachine::Mcp { .. }) => return false,
         };
         // An error means the reader is gone; dropping its response ended the call (`withdraw`).

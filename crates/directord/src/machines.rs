@@ -22,8 +22,9 @@ use axum::routing::{get, patch, post, put};
 use axum::{Extension, Json, Router};
 use director_machine::folders::{FolderListing, Roots, SharedFolder};
 use director_machine::lock::{AccountPasskey, LockState};
+use director_machine::mcp_servers;
 use director_machine::protocol::{
-    self, Answer, FromMachine, Join, Joined, ModelCall, Offered, Op, Sent, Shared,
+    self, Answer, FromMachine, Join, Joined, McpServer, ModelCall, Offered, Op, Sent, Shared,
 };
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
@@ -117,9 +118,34 @@ pub struct Machine {
     /// (`PUT /api/machines/:id/model-teams/:team`): their members' chats in that team may run
     /// their models on it, while its owner may still use the team. Only its owner gets `Machine`.
     pub model_teams: Vec<i64>,
+    /// The MCP servers it runs (`director-machine mcp add`), by name, as it last reported them,
+    /// online or not; none from a program too old to report them.
+    pub mcp: Vec<McpServerInfo>,
     /// When its link last opened or closed. UTC, RFC 3339 with milliseconds.
     pub last_seen_at: String,
     pub created_at: String,
+}
+
+/// An MCP server a machine runs, for its owner to see.
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct McpServerInfo {
+    /// 1 to 20 lowercase letters, digits and `-`.
+    pub name: String,
+    /// Its tools as chats are offered them (`mcp__<server>__<tool>`), in its order.
+    pub tools: Vec<String>,
+    /// Why it offers nothing, or skipped some of its tools.
+    pub problems: Vec<String>,
+}
+
+impl From<McpServer> for McpServerInfo {
+    fn from(server: McpServer) -> Self {
+        Self {
+            name: server.name,
+            tools: server.tools.into_iter().map(|tool| tool.name).collect(),
+            problems: server.problems,
+        }
+    }
 }
 
 /// `GET /api/machines`: where the caller's chats can have folders.
@@ -488,7 +514,7 @@ impl Machines {
         self.relay.set_lock(machine, lock);
         tokio::select! {
             () = write_link(&link, sink, self.ping_every) => {}
-            () = read_link(&self.relay, machine, stream, self.silent_for) => {}
+            () = read_link(&self.relay, &self.db, machine, stream, self.silent_for) => {}
         }
         drop(link);
         let seen = self
@@ -662,10 +688,12 @@ async fn read_hello(
 }
 
 /// Reads what machine `machine` writes to its link until it closes, fails, or goes silent
-/// (`next_message`), and hands it to the relay: answers, and model calls' responses. A message
-/// this build can't read is logged and skipped, so a newer machine keeps its link.
+/// (`next_message`): what its MCP servers offer is stored (`store_mcp`), and the rest goes to the
+/// relay: answers, and model calls' responses. A message this build can't read is logged and
+/// skipped, so a newer machine keeps its link.
 async fn read_link(
     relay: &Relay,
+    db: &Db,
     machine: i64,
     mut stream: SplitStream<WebSocket>,
     silent_for: Duration,
@@ -673,6 +701,10 @@ async fn read_link(
     while let Some(message) = next_message(&mut stream, machine, silent_for).await {
         let sent = match message {
             Message::Text(text) => match serde_json::from_str::<FromMachine>(text.as_str()) {
+                Ok(FromMachine::Mcp { servers }) => {
+                    store_mcp(db, machine, servers).await;
+                    continue;
+                }
                 Ok(message) => Sent::Message(message),
                 Err(err) => {
                     tracing::warn!(
@@ -706,6 +738,51 @@ async fn read_link(
             );
         }
     }
+}
+
+/// Keeps `servers` as what machine `machine`'s MCP servers offer, held to the limits the machine
+/// applies (`mcp_servers::checked`): a machine's checks aren't trusted.
+async fn store_mcp(db: &Db, machine: i64, servers: Vec<McpServer>) {
+    let servers = mcp_servers::checked(servers);
+    let tools: usize = servers.iter().map(|server| server.tools.len()).sum();
+    let json = serde_json::to_string(&servers).expect("MCP servers always serialize");
+    let stored = db
+        .call(move |conn| {
+            conn.execute(
+                "UPDATE machines SET mcp_json = ?1 WHERE id = ?2",
+                params![json, machine],
+            )
+        })
+        .await;
+    match stored {
+        Ok(_) => tracing::info!(
+            machine_id = machine,
+            servers = servers.len(),
+            tools,
+            "a machine's MCP servers reported"
+        ),
+        Err(err) => tracing::error!(
+            machine_id = machine,
+            error = %err,
+            "storing what a machine's MCP servers offer failed"
+        ),
+    }
+}
+
+/// The MCP servers machine `machine` last reported, from its `mcp_json`: none before its first
+/// report. What doesn't read (which only a bug here could write) is logged and taken as none.
+fn read_mcp(machine: i64, json: Option<String>) -> Vec<McpServer> {
+    let Some(json) = json else {
+        return Vec::new();
+    };
+    serde_json::from_str(&json).unwrap_or_else(|err| {
+        tracing::error!(
+            machine_id = machine,
+            error = %err,
+            "a machine's stored MCP servers can't be read"
+        );
+        Vec::new()
+    })
 }
 
 fn unauthorized() -> ApiError {
@@ -1112,12 +1189,13 @@ async fn list(
         .call(move |conn| {
             let mut rows = conn
                 .prepare_cached(
-                    "SELECT id, name, os, last_seen_at, created_at FROM machines
+                    "SELECT id, name, os, last_seen_at, created_at, mcp_json FROM machines
                      WHERE user_id = ?1 ORDER BY name COLLATE NOCASE, id",
                 )?
                 .query_map([user.0], |row| {
+                    let id = row.get(0)?;
                     Ok(Machine {
-                        id: row.get(0)?,
+                        id,
                         name: row.get(1)?,
                         os: row.get(2)?,
                         online: false,
@@ -1125,6 +1203,10 @@ async fn list(
                         shares: Vec::new(),
                         lock: LockState::Off,
                         model_teams: Vec::new(),
+                        mcp: read_mcp(id, row.get(5)?)
+                            .into_iter()
+                            .map(McpServerInfo::from)
+                            .collect(),
                         last_seen_at: row.get(3)?,
                         created_at: row.get(4)?,
                     })
@@ -1307,11 +1389,12 @@ async fn rename(
             let renamed = conn
                 .query_row(
                     "UPDATE machines SET name = ?3 WHERE id = ?1 AND user_id = ?2
-                     RETURNING id, name, os, last_seen_at, created_at",
+                     RETURNING id, name, os, last_seen_at, created_at, mcp_json",
                     params![id, user.0, name],
                     |row| {
+                        let id = row.get(0)?;
                         Ok(Machine {
-                            id: row.get(0)?,
+                            id,
                             name: row.get(1)?,
                             os: row.get(2)?,
                             online: false,
@@ -1319,6 +1402,10 @@ async fn rename(
                             shares: Vec::new(),
                             lock: LockState::Off,
                             model_teams: Vec::new(),
+                            mcp: read_mcp(id, row.get(5)?)
+                                .into_iter()
+                                .map(McpServerInfo::from)
+                                .collect(),
                             last_seen_at: row.get(3)?,
                             created_at: row.get(4)?,
                         })
@@ -2159,6 +2246,118 @@ mod tests {
         let _ = sink.send(tungstenite::Message::text(big)).await;
         until(false).await;
         reading.abort();
+    }
+
+    /// What a machine's MCP servers offer is stored as it reports it, held to the limits, and
+    /// listed for its owner online or not.
+    #[tokio::test]
+    async fn a_machines_mcp_report_is_stored_checked_and_listed() {
+        use director_machine::protocol::McpTool;
+        use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
+
+        let db = Db::open_in_memory().unwrap();
+        let token = "ab".repeat(32);
+        let token_hash = auth::hash_token(&token);
+        let (user, id) = db
+            .call(move |conn| {
+                let user = insert_user(conn, "ann@example.com");
+                let id = conn.query_row(
+                    "INSERT INTO machines (user_id, name, os, token_hash)
+                     VALUES (?1, 'Laptop', 'linux', ?2) RETURNING id",
+                    params![user.0, token_hash],
+                    |row| row.get::<_, i64>(0),
+                )?;
+                Ok((user, id))
+            })
+            .await
+            .unwrap();
+        let machines = Arc::new(Machines::new(db, None));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = routes().with_state(Arc::clone(&machines));
+        tokio::spawn(axum::serve(listener, app).into_future());
+        let mcp_of = || async {
+            let Json(list) = list(State(Arc::clone(&machines)), Extension(user))
+                .await
+                .unwrap();
+            list.machines.into_iter().next().unwrap().mcp
+        };
+        // Never reported: none.
+        assert!(mcp_of().await.is_empty());
+
+        let mut request = format!("ws://{addr}/machine/link")
+            .into_client_request()
+            .unwrap();
+        let bearer = format!("Bearer {token}").parse().unwrap();
+        request.headers_mut().insert(header::AUTHORIZATION, bearer);
+        let mut socket = tokio_tungstenite::connect_async(request).await.unwrap().0;
+        let send = |message: FromMachine| {
+            tungstenite::Message::text(serde_json::to_string(&message).unwrap())
+        };
+        let hello = FromMachine::Hello {
+            models: None,
+            shares: vec![],
+            lock: LockState::Off,
+        };
+        socket.send(send(hello)).await.unwrap();
+        let tool = |name: &str| McpTool {
+            name: name.to_owned(),
+            description: "Searches.".to_owned(),
+            input_schema: serde_json::json!({ "type": "object" }),
+        };
+        let report = |tools: Vec<McpTool>| FromMachine::Mcp {
+            servers: vec![
+                McpServer {
+                    name: "github".to_owned(),
+                    tools,
+                    problems: vec![],
+                },
+                // Not a name a server can have: dropped.
+                McpServer {
+                    name: "Git Hub".to_owned(),
+                    tools: vec![tool("mcp__Git Hub__x")],
+                    problems: vec![],
+                },
+            ],
+        };
+        let reported = report(vec![tool("mcp__github__search"), tool("mcp__slack__post")]);
+        socket.send(send(reported)).await.unwrap();
+        let stored = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let mcp = mcp_of().await;
+                if !mcp.is_empty() {
+                    break mcp;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        let mcp = stored.await.expect("the report was stored within 10 s");
+        assert_eq!(mcp.len(), 1);
+        assert_eq!(mcp[0].name, "github");
+        assert_eq!(mcp[0].tools, ["mcp__github__search"]);
+        assert_eq!(
+            mcp[0].problems,
+            ["mcp__slack__post: dropped: its name isn't one of this server's tools"]
+        );
+        // A later report replaces it, and it stays listed once the machine is offline.
+        socket
+            .send(send(report(vec![tool("mcp__github__list")])))
+            .await
+            .unwrap();
+        let replaced = tokio::time::timeout(Duration::from_secs(10), async {
+            while mcp_of().await[0].tools != ["mcp__github__list"] {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        replaced.await.expect("the report was replaced within 10 s");
+        drop(socket);
+        let offline = tokio::time::timeout(Duration::from_secs(10), async {
+            while machines.is_online(id) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        offline.await.expect("offline within 10 s");
+        assert_eq!(mcp_of().await[0].tools, ["mcp__github__list"]);
     }
 
     /// A machine's model calls reach the model server it offers and come back as they arrive:
