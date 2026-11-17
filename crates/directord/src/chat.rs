@@ -7253,8 +7253,12 @@ mod tests {
             .filter(|line| line["type"] == "user")
             .nth(1)
             .unwrap();
-        let text = again["message"]["content"].as_str().unwrap();
-        assert!(text.contains("`npm test` in C:\\work"), "{text}");
+        // Not naming the folder it runs in anyway: told it, Claude Code changes into it first, and
+        // the command no longer matches the one allowed.
+        assert_eq!(
+            again["message"]["content"],
+            "The user allowed your call. Make it again now, exactly as it was: `npm test`."
+        );
         // Made again once, with no review: the one call the user allowed.
         assert_eq!(
             sent.last().unwrap()["response"]["response"]["behavior"],
@@ -7568,8 +7572,10 @@ mod tests {
             .filter(|line| line["method"] == "turn/start")
             .nth(1)
             .unwrap();
-        let text = again["params"]["input"][0]["text"].as_str().unwrap();
-        assert!(text.contains("`npm test` in C:\\work"), "{text}");
+        assert_eq!(
+            again["params"]["input"][0]["text"],
+            "The user allowed your call. Make it again now, exactly as it was: `npm test`."
+        );
         // Made again once, with no review: the one call the user allowed.
         assert_eq!(sent.last().unwrap()["result"]["decision"], "accept");
         let ChatEntry::ToolResult {

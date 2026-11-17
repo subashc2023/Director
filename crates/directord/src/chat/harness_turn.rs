@@ -100,8 +100,8 @@ pub(super) async fn drive_turn(
             let cwd = settings.folders.first().map_or("", String::as_str);
             let asked = harness::asked_of(&call, cwd);
             let input = format!(
-                "The user allowed your call. You may now make it: {}.",
-                said(&call, asked.as_ref())
+                "The user allowed your call. Make it again now, exactly as it was: {}.",
+                said(&call, asked.as_ref(), cwd)
             );
             // The call it allowed is made again, as a new call: this one is answered so.
             let outcome = Outcome::ok(format!("Allowed by the user: {label} makes it again."));
@@ -606,10 +606,14 @@ fn instructions(settings: &Settings) -> String {
     )
 }
 
-/// How the input names `call`, as `asked`.
-fn said(call: &ToolCall, asked: Option<&Asked>) -> String {
+/// How the input names `call`, as `asked`. A command's folder is named only when it isn't
+/// `working`, the chat's first folder, where the CLI runs: told the folder, Claude Code changes
+/// into it first (`cd … && npm test`), and the call no longer matches the one allowed.
+fn said(call: &ToolCall, asked: Option<&Asked>, working: &str) -> String {
     match asked {
-        Some(Asked::Command { command, cwd }) if !cwd.is_empty() => format!("`{command}` in {cwd}"),
+        Some(Asked::Command { command, cwd }) if !cwd.is_empty() && cwd != working => {
+            format!("`{command}` in {cwd}")
+        }
         Some(Asked::Command { command, .. }) => format!("`{command}`"),
         Some(Asked::Files { paths }) => format!("the change to {}", paths.join(", ")),
         Some(Asked::Read { paths }) => format!("the read of {}", paths.join(", ")),
