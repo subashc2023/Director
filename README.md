@@ -454,6 +454,39 @@ Its config, holding the machine's token, is `machine.json`:
   it can read whatever that user can, this file included, unless the program runs as a user of
   its own.
 
+### MCP servers on a machine
+
+A machine can run MCP servers for your chats on it. `director-machine` starts each one there,
+and a chat on that machine is offered its tools as `mcp__<server>__<tool>`.
+
+```bash
+director-machine mcp add <name> [--env KEY=VALUE]... [--cwd <folder>] -- <command> [<arg>...]
+director-machine mcp remove <name>
+```
+
+- **Which servers:** local ones that talk over their standard streams, of MCP's current version
+  (2026-07-28) or an older one. A name is 1 to 20 lowercase letters, digits and `-`; a machine
+  runs 16 at most. The command is found on `PATH` when added (`npx` is `npx.cmd` on Windows).
+- **Each call asks you first** until you allow the tool, or its whole server, in a chat's Config
+  → Tools; agents hired from that chat inherit it. An MCP tool can do anything its server can,
+  and the sentinel doesn't review it.
+- **Running:** `director-machine run` starts them, and applies `mcp add` and `mcp remove` within
+  2 seconds. A server gets the shell's minimal environment plus its `--env`, runs in your home
+  folder unless `--cwd`, and its error output goes to the program's log. One that stops is
+  started again on the next call, at most every 30 s.
+- **Stop and the lock** reach it: Stop cancels a call, and a locked machine runs none.
+- **Limits:** a call has 5 minutes; a machine offers 64 tools; a tool whose input schema isn't
+  an object of at most 16 KB is skipped. Settings → Machines lists each server with its tool
+  count and why it skipped any.
+- **Its text is untrusted:** descriptions and results reach the model as the server wrote them,
+  results cut to 20,000 characters, with images and audio named, not shown.
+- **Secrets** given with `--env` stay in `machine.json`; `status` shows only their names.
+- **Cache:** a server's tools reach a chat with its next message, which misses the provider's
+  cache once. Every tool is sent with every call in that chat; hide a server's toolset in a chat
+  that doesn't need it.
+- **Not yet:** remote (HTTP) servers, resources and prompts, and a tool asking for input
+  mid-call.
+
 ### The lock
 
 On a server where your account has a passkey, `join` turns the machine's lock on. Chats then
@@ -462,7 +495,7 @@ The machine checks the passkey itself, against public keys it pinned when the lo
 at the computer, so a stolen login or a compromised server can't open it.
 
 - **While locked,** it still lists and checks folders, stops shells and answers model calls. It
-  runs no tool, reads no instructions and makes no folder.
+  runs no tool, MCP tools included, reads no instructions and makes no folder.
 - **Unlock** is in Settings → Machines (beside Lock now), in a chat's message box in place of
   Send, and in the folder menu. Your authenticator signs the machine's challenge (Windows Hello,
   Face ID, your phone), and the machine checks it.

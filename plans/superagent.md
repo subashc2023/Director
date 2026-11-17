@@ -572,7 +572,8 @@ Data, not code, on the server. Code only on the user's own machines, with the ow
 ## What else, from pi and elsewhere (not in this plan, in my order)
 
 1. **MCP on machines** (above). pi now has MCP built in, with `mcp__server__tool` names and
-   direct, deferred or code-mode exposure. It is the ecosystem's plugin interface.
+   direct, deferred or code-mode exposure. It is the ecosystem's plugin interface. Built
+   2026-11-17: `plans/mcp-on-machines.md` (stdio servers, tools only, asking by default).
 2. **Wake timers.** A turn may end with "wake me in N minutes", or when a command on a machine
    exits. A CI agent then waits for free instead of holding a 10-minute `shell` call. Scheduled
    agents follow, such as a nightly wiki lint, as in Karpathy's pattern.

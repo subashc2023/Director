@@ -157,7 +157,18 @@ features:
     - `files`: `files_list`, `files_read`, `files_search`, `files_write` and `files_edit`, and
       `shell`: `shell_run`, both run by the machine holding the chat's folders;
     - `agents`: `agents_delegate` and `agents_overview`, offered only to the Director or a
-      manager (below).
+      manager (below);
+    - `mcp__<server>`: the tools of an MCP server on the chat's machine
+      (`plans/mcp-on-machines.md`). The owner sets servers up there (`director-machine mcp add`),
+      and `director-machine` runs each over stdio (`mcp_servers.rs`, with a client for both the
+      2026-07-28 spec and older, handshake-based servers in `mcp.rs`). The machine reports what
+      they offer (`FromMachine::Mcp`, held to its limits again on receipt by
+      `mcp_servers::checked`), which the daemon keeps (`machines.mcp_json`, migration 40), so a
+      machine offline keeps its tools offered. A chat on that machine is offered them after the
+      built-in tools (`tools::mcp_specs`), names and toolsets taken by their syntax, since what a
+      machine offers changes; a call goes as `Op::McpCall` through the machine-tool path in
+      `run_tool`: marked running, cut by Stop, refused while locked. The daemon's own disk runs
+      none.
   - **Old tool names** (before `plans/superagent.md` Phase 2: `read_file`, `shell`, `delegate`,
     `get_budget`…) still reach their tool (`tools::canonical`), for good: chats under way froze
     them, stored calls keep them, and machines' messages use them. Policies are looked up by the
@@ -168,8 +179,10 @@ features:
     - A hidden toolset's tools aren't offered to a new chat or branch, and are refused if called
       anyway. A chat already under way keeps sending them until its next system entry (below),
       and its next message tells the model which are off.
-    - Each tool is allow (the default), ask or deny. Deny keeps the tool offered and answers each
-      call with an error.
+    - Each tool is allow (the default), ask or deny; an MCP tool asks by default, since the
+      sentinel doesn't review it (`tools::default_policy`), and a policy is stored only where it
+      differs from its tool's default. Deny keeps the tool offered and answers each call with an
+      error.
     - **Ask** ends the turn and stores the waiting call on the session. Nothing waits in memory.
     - The user's decision goes to `POST /api/sessions/:id/decision`. Allow resumes the turn with
       that call. Deny answers it and ends the turn. A new message instead answers it "not run".
@@ -231,8 +244,8 @@ features:
       (`chat_sessions.agent_type`), and the agent's prompt says the type's text in place of the
       plain role's, then Director's own lines: who hired it and the report. A type's tools only
       take away from the hirer's: a toolset with none of them is hidden, and the rest of a shown
-      one are denied. Its model comes after the call's `model` or `tier`, and a tier left unset
-      is the hirer's model.
+      one are denied, an MCP server on the hire's machine counting as a toolset. Its model comes
+      after the call's `model` or `tier`, and a tier left unset is the hirer's model.
     - **The team wiki** (`wiki.rs`, migration 39). Pages a team's people and agents share, in
       the database so every member reaches them whatever machine they use: a path (lowercase
       segments of `a-z0-9._-` joined by `/`, at most 200 characters) and its text (at most 64,000
@@ -627,5 +640,6 @@ it), with its tables in `db.rs` migrations and its types in `bindings/`.
   opens itself, so it needs no inbound port; the daemon pings it every 30 s and closes it after
   75 s of silence) and runs chats' file tools and shell in the folders shared on it
   (`plans/organizations-and-machines.md`). Phase C (`plans/machines-as-supply.md`) has it offer a
-  model server it reaches as supply; later, its harnesses.
+  model server it reaches as supply, and it runs its owner's MCP servers
+  (`plans/mcp-on-machines.md`); later, its harnesses.
 - **TUI.** Another HTTP client, in its own crate.

@@ -1,6 +1,7 @@
 # MCP servers on machines
 
-Status: approved 2026-11-17 with the four picks; being built (progress at the end). It is item 1 of "What else" in
+Status: approved 2026-11-17 with the four picks, and built the same day (see Built, at the end);
+not pushed or deployed. It is item 1 of "What else" in
 `plans/superagent.md`, which also set the shape: MCP servers run on a machine, never on the
 server, and only the machine's owner can switch one on.
 
@@ -370,3 +371,61 @@ and every machine needs the new `director-machine` to offer MCP.
 2. **Start.** *Pick:* every server at `run`. *Else:* on first call.
 3. **Client.** *Pick:* hand-written, no dependency. *Else:* `rmcp`.
 4. **Scope.** *Pick:* stdio tools only. *Else:* also remote servers now.
+
+All four picks approved 2026-11-17.
+
+## Built (2026-11-17)
+
+Commits, each green on its own: the plan (9d7ad58), the client (73b4d14), a refactor exposing
+the shell's process tree (c1ea3a6), the machine (c515b81), the server storing reports (b7e33eb),
+offering and running the tools (0f8b2f7), the web (a155d1f), the not-started wording (37a275b),
+and these docs.
+
+**Where it differs from the plan above:**
+- **-32022 doesn't retry.** This client speaks one modern version, so a server that refuses it
+  has nothing to retry with: the error names the server's versions, and there's no fallback.
+- **A slow modern server still counts as modern.** One that answers the probe after its 5 s
+  (an `npx` download) and then refuses `initialize` is taken as modern by that late answer.
+- **Results are cut at 20,000 characters,** the cap every tool's `Outcome` already has, not
+  40,000.
+- **A report fits one message.** On top of 64 tools, a machine's tools together stay within
+  1.5 MB serialized, and each server reports at most 10 problems of 300 characters, so a report
+  stays under the 2 MB a server reads in one message. The server applies the same limits on
+  receipt (`mcp_servers::checked`).
+- **A legacy server's `list_changed`** is read after each call to it, which then lists its tools
+  again, rather than watched all the time.
+- **Policies are stored against each tool's own default** (`tools::default_policy`): stored
+  policies left out entries equal to Allow, which would have turned an MCP tool's Allow back
+  into Ask.
+- **A chat waits 390 s** for an MCP call: its 5 minutes, and 90 s to start its server again.
+- **A hand-edited config's** bad server names, or servers past 16, are logged and not started;
+  `mcp add` refuses both.
+- **Tests** stand in for a machine's MCP servers on the server side with a test-only hook on
+  `Machines::serve_in_process`; the machine's tests start `examples/fake_mcp.rs`.
+
+**Checks:**
+- director-machine: 94 + 17 tests; directord: 706 (`run-tests.ps1`); `cargo fmt --check`,
+  clippy `-D warnings` on the workspace, the web typecheck, its six check scripts and the build.
+- Each behavior was mutated away and its test failed: the client 7 of 7, the machine 12 of 12,
+  the server 9 of 9 plus both policy-storage paths, the not-started wording.
+- End to end, free (`e2e-mcp.mjs` on QA 7787, `fake-mcp-model.mjs` as Ollama, a joined
+  `director-machine` running `fake_mcp` as `echo`): ALL PASS, 21 checks. `mcp add`, a bad name
+  refused, `status` showing the env name only; Machines listing `echo` with its 6 tools (a dotted
+  name mapped); the request offering `mcp__echo__echo` "From the MCP server echo on qa-mcp: ...";
+  the call waiting, running once approved; allowed, running without asking; Stop cancelling a
+  60 s call in 114 ms; `mcp remove` emptying Machines, and the next request telling the model the
+  tools are off.
+- Browser, on the same QA daemon: Config → Tools lists `echo` tagged MCP after the built-in
+  toolsets, its unset tools reading Ask and the allowed ones Allow; Settings → Machines shows
+  "MCP echo · 6 tools", and a command that isn't a server under "1 problem".
+
+**Not verified:**
+- The Unix code paths (`Tree::led_by`, `process_group`) weren't compiled here: the Linux build
+  needs Docker, which is broken on this PC.
+- A real MCP server (`@modelcontextprotocol/server-everything` through `npx`) and a paid call
+  with a real schema: both optional, each needing your OK.
+- A legacy (handshake) server as a process: the fallback is tested over in-memory streams only.
+- The lock end to end: the QA account has no passkey; the machine's tests cover it with the soft
+  passkey.
+
+**Deploy:** waits on Docker, and each machine needs the new `director-machine` to offer MCP.
