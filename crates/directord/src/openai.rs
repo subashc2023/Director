@@ -67,7 +67,7 @@ pub async fn complete(
         && refuses_summaries(status, bytes)
     {
         tracing::warn!(
-            refusal = %error_message(bytes),
+            refusal = %endpoint.redact_text(error_message(bytes)),
             "OpenAI refused reasoning summaries; sending the call without them"
         );
         assembly = Assembly::default();

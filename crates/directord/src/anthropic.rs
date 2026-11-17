@@ -68,7 +68,10 @@ pub async fn complete(
     let (first, sent_thinking) = body(true);
     match post_message(http, endpoint, &first, call).await {
         Err(err) if sent_thinking && is_stale_thinking(&err) => {
-            tracing::warn!(%err, "Claude refused a thinking block; sending the turn without them");
+            tracing::warn!(
+                err = %endpoint.redact(err),
+                "Claude refused a thinking block; sending the turn without them"
+            );
             post_message(http, endpoint, &body(false).0, call).await
         }
         result => result,

@@ -388,6 +388,33 @@ impl fmt::Display for ChatError {
 
 impl std::error::Error for ChatError {}
 
+impl ChatError {
+    /// This error with `f` applied to the text in it that came from the endpoint.
+    fn map_message(self, f: impl Fn(String) -> String) -> ChatError {
+        match self {
+            ChatError::Rejected { key, message } => ChatError::Rejected {
+                key,
+                message: f(message),
+            },
+            ChatError::PaymentRequired(message) => ChatError::PaymentRequired(f(message)),
+            ChatError::Unavailable(message) => ChatError::Unavailable(f(message)),
+            ChatError::RateLimited {
+                message,
+                retry_after,
+            } => ChatError::RateLimited {
+                message: f(message),
+                retry_after,
+            },
+            ChatError::Refused { status, message } => ChatError::Refused {
+                status,
+                message: f(message),
+            },
+            ChatError::BadResponse(message) => ChatError::BadResponse(f(message)),
+            other @ (ChatError::NotConfigured(_) | ChatError::Timeout(_)) => other,
+        }
+    }
+}
+
 /// The `tools` array of a request: what the model is told it may call. Also what the context
 /// estimate measures, so the estimate counts what is really sent.
 pub fn tools_json(tools: &[ToolSpec]) -> Vec<Value> {
@@ -477,6 +504,48 @@ impl Endpoint<'_> {
             ),
             None => request,
         })
+    }
+
+    /// `err` with every secret this endpoint sends (its key and its header slots' values)
+    /// replaced by `[redacted]`. A provider may echo what it was sent in its error text, and that
+    /// text reaches the transcript, the log, and people who use a team's key without being shown
+    /// it. Whoever holds an endpoint passes its errors through this.
+    pub(crate) fn redact(&self, err: ChatError) -> ChatError {
+        err.map_message(|message| self.redact_text(message))
+    }
+
+    /// `text` with this endpoint's secrets replaced by `[redacted]`, as `redact`.
+    pub(crate) fn redact_text(&self, text: String) -> String {
+        self.key
+            .iter()
+            .chain(self.headers.iter().map(|(_, key)| key))
+            .fold(text, |text, key| redact_secret(text, key.secret.expose()))
+    }
+}
+
+const REDACTED: &str = "[redacted]";
+
+/// The shortest start of a secret, cut off by `truncate_chars`, that `redact_secret` still
+/// blanks. Shorter, it is at most the public prefix every key of a provider starts with (`sk-`).
+const MIN_CUT_SECRET: usize = 4;
+
+/// `text` with each whole `secret` replaced by `[redacted]`, and its start too where
+/// `truncate_chars` cut the text inside it (the text then ends with the secret's start and "…").
+fn redact_secret(text: String, secret: &str) -> String {
+    if secret.is_empty() {
+        return text;
+    }
+    let text = text.replace(secret, REDACTED);
+    let Some(kept) = text.strip_suffix('…') else {
+        return text;
+    };
+    let cut = (MIN_CUT_SECRET..secret.len())
+        .rev()
+        .filter(|&end| secret.is_char_boundary(end))
+        .find(|&end| kept.ends_with(&secret[..end]));
+    match cut {
+        Some(end) => format!("{}{REDACTED}…", &kept[..kept.len() - end]),
+        None => text,
     }
 }
 

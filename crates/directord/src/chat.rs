@@ -9867,6 +9867,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_key_the_reviewer_echoes_in_its_error_is_redacted_in_the_review() {
+        let hello = shell_args("Write-Output hi", "echo hi");
+        let h = harness(vec![
+            calls_reply(&[("u1", "shell_run", &hello)]),
+            flagged(),
+            Reply::json(
+                500,
+                json!({ "error": { "message": "upstream is down for sk-test" } }),
+            ),
+        ])
+        .await;
+        give_folder(&h).await;
+
+        h.say("say hi").await;
+        assert_eq!(awaiting(&h).await.as_deref(), Some("u1"));
+        let review = h
+            .chat
+            .state(h.user, SESSION, None)
+            .await
+            .unwrap()
+            .awaiting_review
+            .expect("the review shows while the call waits");
+        assert_eq!(
+            review.reason,
+            "it couldn't be reviewed: the model is unavailable: upstream is down for [redacted]"
+        );
+    }
+
+    #[tokio::test]
     async fn a_call_the_reviewer_cant_judge_or_judges_critical_waits_for_the_user() {
         let hello = shell_args(
             "Write-Output hello-from-the-shell",

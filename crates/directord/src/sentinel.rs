@@ -838,7 +838,10 @@ impl Sentinel {
         // The cheap stage, unless the rules send the call straight to the reviewer.
         let (mut screen, mut screen_p) = (Spent::default(), None);
         if ruled == Rule::Pass {
-            match screen_with_jev(&self.http, &endpoint, &input).await {
+            match screen_with_jev(&self.http, &endpoint, &input)
+                .await
+                .map_err(|err| endpoint.redact(err))
+            {
                 Ok(screened) if screened.p_risky < SCREEN_THRESHOLD => {
                     return Ok(NewReview {
                         stage: Stage::Screen,
@@ -871,7 +874,10 @@ impl Sentinel {
                 }
             }
         }
-        let reply = match ask_reviewer(&self.http, &endpoint, REVIEW_MODEL, &input).await {
+        let reply = match ask_reviewer(&self.http, &endpoint, REVIEW_MODEL, &input)
+            .await
+            .map_err(|err| endpoint.redact(err))
+        {
             Ok(reply) => reply,
             Err(err) => {
                 let mut review = NewReview::decided(

@@ -305,7 +305,7 @@ impl Inference {
                 return self.complete_on_machine(route, call).await;
             }
             let endpoint = self.endpoint(route.team, provider)?;
-            match provider.wire {
+            let reply = match provider.wire {
                 Wire::ChatCompletions(dialect) => {
                     chat_completions::complete(&self.http, &endpoint, dialect, call).await
                 }
@@ -317,7 +317,8 @@ impl Inference {
                         .adaptive_thinking;
                     anthropic::complete(&self.http, &endpoint, call, adaptive).await
                 }
-            }
+            };
+            reply.map_err(|err| endpoint.redact(err))
         };
         // Biased toward the reply, so one that is complete when `stop` finishes is kept. Pricing
         // is outside the race: an OpenRouter catalog read can take seconds, and losing a reply
@@ -417,8 +418,10 @@ impl Inference {
             }
             // OpenAI's and Ollama's lists have the same shape.
             Wire::ChatCompletions(Dialect::Ollama) | Wire::OpenAiResponses => {
-                chat_completions::list_models(&self.http, &self.endpoint(team, provider)?)
-                    .await?
+                let endpoint = self.endpoint(team, provider)?;
+                chat_completions::list_models(&self.http, &endpoint)
+                    .await
+                    .map_err(|err| endpoint.redact(err))?
                     .into_iter()
                     .map(|id| anthropic::ListedModel {
                         id,
@@ -431,7 +434,10 @@ impl Inference {
                     .collect()
             }
             Wire::AnthropicMessages => {
-                anthropic::list_models(&self.http, &self.endpoint(team, provider)?).await?
+                let endpoint = self.endpoint(team, provider)?;
+                anthropic::list_models(&self.http, &endpoint)
+                    .await
+                    .map_err(|err| endpoint.redact(err))?
             }
         };
         let (catalog, prices_error) = match provider.pricing {
@@ -630,7 +636,7 @@ impl Inference {
             }
             Err(err) => {
                 tracing::warn!(
-                    error = %err,
+                    error = %endpoint.redact(err),
                     model,
                     "reading Anthropic's model list failed; the call doesn't ask for thinking"
                 );
@@ -1372,6 +1378,50 @@ mod tests {
         let message = ChatError::NotConfigured(NotReady::NoKey(anthropic::KEY_VAR)).to_string();
         assert!(message.contains("Settings → Providers"), "{message}");
         assert!(message.contains("ANTHROPIC_API_KEY"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_key_the_provider_echoes_in_an_error_is_redacted() {
+        const KEY: &str = "sk-oai-0123456789abcdef";
+        // With the key after it, past the 300-character cut, which falls inside the key.
+        let filler = "x".repeat(290);
+        let fake = FakeEndpoint::start(vec![
+            Reply::json(
+                401,
+                json!({ "error": { "message": format!("Incorrect API key provided: {KEY}.") } }),
+            ),
+            Reply::json(
+                500,
+                json!({ "error": { "message": format!("{filler}{KEY}") } }),
+            ),
+            Reply::json(
+                401,
+                json!({ "error": { "message": format!("bad key {KEY}") } }),
+            ),
+        ])
+        .await;
+        let inference = inference(&fake, Keys::detached(&[(OPENAI_KEY, KEY)]));
+        let openai = provider("openai");
+        let rejected = |message: &str| ChatError::Rejected {
+            key: Some(OPENAI_KEY),
+            message: message.into(),
+        };
+        assert_eq!(
+            call(&inference, openai, "gpt-x", CallOptions::default())
+                .await
+                .unwrap_err(),
+            rejected("Incorrect API key provided: [redacted].")
+        );
+        assert_eq!(
+            call(&inference, openai, "gpt-x", CallOptions::default())
+                .await
+                .unwrap_err(),
+            ChatError::Unavailable(format!("{filler}[redacted]…"))
+        );
+        assert_eq!(
+            inference.models(Team::FIRST, openai).await.err(),
+            Some(rejected("bad key [redacted]"))
+        );
     }
 
     #[tokio::test]
