@@ -818,22 +818,27 @@ mod tests {
         // A kept-open connection is answered while the turns stop, and ended by the first answer
         // after the stop work.
         let health = format!("{base}/api/health");
-        loop {
-            let answer = client
-                .get(&health)
-                .send()
-                .await
-                .expect("answered until an answer ends the connection");
-            assert_eq!(answer.status(), 200);
-            if answer
-                .headers()
-                .get("connection")
-                .is_some_and(|value| value == "close")
-            {
-                break;
+        let ended = async {
+            loop {
+                let answer = client
+                    .get(&health)
+                    .send()
+                    .await
+                    .expect("answered until an answer ends the connection");
+                assert_eq!(answer.status(), 200);
+                if answer
+                    .headers()
+                    .get("connection")
+                    .is_some_and(|value| value == "close")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        };
+        tokio::time::timeout(chat::SHUTDOWN_GRACE + Duration::from_secs(2), ended)
+            .await
+            .expect("an answer ends the connection within the turns' grace and 2 s more");
         tokio::time::timeout(chat::SHUTDOWN_GRACE + Duration::from_secs(2), server)
             .await
             .expect("the server returns within the turns' grace and 2 s more")
