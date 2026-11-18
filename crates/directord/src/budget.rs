@@ -183,41 +183,51 @@ fn chain(conn: &Connection, id: i64) -> rusqlite::Result<Vec<Cap>> {
         .collect::<rusqlite::Result<_>>()?;
     agents
         .into_iter()
-        .map(|(agent, budget, per_message)| {
-            // An allowance counts from the user's newest message in the tree: entries after it
-            // (ids grow with time, in every chat), and reviews made from its time on, on the
-            // server's one clock. A lifetime budget counts from entry 0 and the dawn of time.
-            let (spent, reserved): (i64, i64) = conn.query_row(
-                "WITH RECURSIVE tree(id) AS (
-                     SELECT ?1
-                     UNION ALL
-                     SELECT s.id FROM chat_sessions s JOIN tree ON s.parent_id = tree.id
-                 ),
-                 since(id, at) AS (
-                     SELECT id, created_at FROM chat_entries
-                     WHERE ?2 AND session_id IN tree AND kind = 'user'
-                       AND from_session_id IS NULL
-                     UNION ALL SELECT 0, ''
-                     ORDER BY 1 DESC LIMIT 1
-                 )
-                 SELECT (SELECT COALESCE(SUM(cost_nanos), 0) FROM chat_entries
-                         WHERE session_id IN tree AND kind IN ('assistant', 'compaction')
-                           AND id > (SELECT id FROM since))
-                        + (SELECT COALESCE(SUM(cost_nanos), 0) FROM tool_reviews
-                           WHERE session_id IN tree AND created_at >= (SELECT at FROM since)),
-                        (SELECT COALESCE(SUM(reserved_nanos), 0) FROM chat_sessions
-                         WHERE id IN tree)",
-                params![agent.id, per_message],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?;
-            Ok(Cap {
-                agent,
-                budget: sessions::money_from_nanos(budget)?,
-                spent: sessions::money_from_nanos(spent)?,
-                reserved: sessions::money_from_nanos(reserved)?,
-            })
-        })
+        .map(|(agent, budget, per_message)| cap(conn, agent, budget, per_message))
         .collect()
+}
+
+/// `agent`'s budget of `budget` nanodollars, with what its tree has spent and holds against it:
+/// since the user's newest message in the tree when it is an allowance (`per_message`), else in
+/// all.
+fn cap(
+    conn: &Connection,
+    agent: AgentRef,
+    budget: i64,
+    per_message: bool,
+) -> rusqlite::Result<Cap> {
+    // An allowance counts from the user's newest message in the tree: entries after it (ids grow
+    // with time, in every chat), and reviews made from its time on, on the server's one clock. A
+    // lifetime budget counts from entry 0 and the dawn of time.
+    let (spent, reserved): (i64, i64) = conn.query_row(
+        "WITH RECURSIVE tree(id) AS (
+             SELECT ?1
+             UNION ALL
+             SELECT s.id FROM chat_sessions s JOIN tree ON s.parent_id = tree.id
+         ),
+         since(id, at) AS (
+             SELECT id, created_at FROM chat_entries
+             WHERE ?2 AND session_id IN tree AND kind = 'user'
+               AND from_session_id IS NULL
+             UNION ALL SELECT 0, ''
+             ORDER BY 1 DESC LIMIT 1
+         )
+         SELECT (SELECT COALESCE(SUM(cost_nanos), 0) FROM chat_entries
+                 WHERE session_id IN tree AND kind IN ('assistant', 'compaction')
+                   AND id > (SELECT id FROM since))
+                + (SELECT COALESCE(SUM(cost_nanos), 0) FROM tool_reviews
+                   WHERE session_id IN tree AND created_at >= (SELECT at FROM since)),
+                (SELECT COALESCE(SUM(reserved_nanos), 0) FROM chat_sessions
+                 WHERE id IN tree)",
+        params![agent.id, per_message],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    Ok(Cap {
+        agent,
+        budget: sessions::money_from_nanos(budget)?,
+        spent: sessions::money_from_nanos(spent)?,
+        reserved: sessions::money_from_nanos(reserved)?,
+    })
 }
 
 #[cfg(test)]
