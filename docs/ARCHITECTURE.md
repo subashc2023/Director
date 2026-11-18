@@ -237,7 +237,7 @@ features:
       model its thinking level and reply limit), and a budget no larger than the hirer's own; or
       it briefs one the hirer hired. The hire, its brief (its first message) and the call's result
       are one transaction, and its turn starts after. It returns at once. Each agent's prompt says
-      its role and who hired it. Managers go at most two levels below the Director, workers three.
+      its role and who hired it. Managers go at most five levels below the Director, workers six.
       `agents_overview` shows the hirer's budget, the account's machines and those shared with its
       team (for models only, named `gufo (Ana)`, which `agents_delegate`'s `on` takes), the models
       it may hire with (its own, the tiers' and the account's pinned ones, each once, with list

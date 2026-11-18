@@ -10,7 +10,8 @@ Every chat is one of three kinds:
 - A worker does one job, its brief, and reports. It hires no one and can't ask the user anything:
   when it is blocked, it stops and says so in its report.
 
-Agents go at most 3 levels below the Director: managers on the first two, workers on any of them.
+Agents go at most 6 levels below the Director: managers on the first five, workers on any of them.
+So a manager may hire managers, which may hire managers in turn, and any of them may hire workers.
 
 ## Hiring
 

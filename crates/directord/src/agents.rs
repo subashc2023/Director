@@ -14,8 +14,9 @@ use crate::machines::{self, OnMachine, SharedMachine};
 use crate::money::UsdNanos;
 use crate::sessions::{AgentRef, Paused, Role};
 
-/// Most levels of agents below a foreman: managers on the first two, workers on any of the three.
-pub const MAX_DEPTH: u32 = 3;
+/// Most levels of agents below a foreman: managers on the first five, workers on any of the six.
+/// Budgets roll up the tree and are checked before every call, so depth doesn't widen spend.
+pub const MAX_DEPTH: u32 = 6;
 /// Most levels a manager may be on: its workers need one more.
 pub const MAX_MANAGER_DEPTH: u32 = MAX_DEPTH - 1;
 /// Longest report, in characters; the rest is cut, saying how much.
@@ -653,13 +654,13 @@ mod tests {
     use crate::chat_store;
 
     #[test]
-    fn managers_go_two_levels_below_the_foreman_and_workers_three() {
+    fn managers_go_five_levels_below_the_foreman_and_workers_six() {
         for (depth, role, allowed) in [
             (1, Role::Manager, true),
-            (2, Role::Manager, true),
-            (3, Role::Manager, false),
-            (3, Role::Worker, true),
-            (4, Role::Worker, false),
+            (5, Role::Manager, true),
+            (6, Role::Manager, false),
+            (6, Role::Worker, true),
+            (7, Role::Worker, false),
         ] {
             assert_eq!(
                 check_depth(depth, role).is_ok(),

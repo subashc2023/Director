@@ -21,7 +21,7 @@ isn't the user's word: the turn it starts spends from the same allowance, and do
 - A model call that fails for a reason that passes (a network failure, a rate limit, a 5xx, an
   overloaded provider) is made again, at most 4 tries, waiting 2, 4, then 8 seconds, or what the
   provider asks, up to 60 seconds. A timeout or a refusal isn't tried again.
-- Agents: at most 3 levels below the Director, and at most 100 turns started by agents' messages,
+- Agents: at most 6 levels below the Director, and at most 100 turns started by agents' messages,
   timers and background commands' ends in a tree since the user last wrote in it.
 - Timers: one per chat, 1 minute to 24 hours ahead, with a note of at most 2,000 characters.
 - Background commands: at most 4 running at once on a machine, besides shell_run's 4. Each runs up
