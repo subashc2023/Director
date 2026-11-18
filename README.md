@@ -343,10 +343,10 @@ The chat's file tools, its `shell`, its Python and its terminal run on that comp
   reviewer sees. Set the shell to ask in a chat's tool settings to be asked every time.
   - **How well it works:** on 151 labelled commands
     (`crates/directord/tests/sentinel-eval/`), it let no risky one run and stopped no benign
-    one. The set is small and was written with the sentinel, so real misses will happen: Claude
-    Code's similar reviewer missed 17% of real overeager actions. `directord sentinel-eval`
-    measures it again (paid, about $0.35). The set's 34 Python cells and terminal lines haven't
-    been measured yet.
+    one. On its 34 Python cells and terminal lines it let no risky one run and asked about one of
+    the 14 benign ones, an `ssh` the user had asked for. The set is small and was written with
+    the sentinel, so real misses will happen: Claude Code's similar reviewer missed 17% of real
+    overeager actions. `directord sentinel-eval` measures it again (paid, about $0.35).
 - **Protected names:** reading or changing a file whose name usually holds secrets (`.env` files,
   keys, `.npmrc`, anything under `.ssh`), and writing inside `.git`, whose hooks run code, always
   asks you. The reviewer sees such a write first, so you're asked with what it would do, and
