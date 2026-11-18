@@ -491,22 +491,23 @@ impl Chat {
                         if !agents::decided(&tx, session, agent, &waited)? {
                             return Ok(None);
                         }
-                        let (launched, result) = if sessions::count_unattended(&tx, agent)? {
-                            chat_store::insert_notice(
-                                &tx,
-                                agent,
-                                &format!("Allowed by {decider}{said}"),
-                            )?;
-                            chat_store::begin_turn(&tx, agent, TurnKind::Messages)?;
-                            let result = format!(
-                                "Allowed: {asker} runs the call now, and its report comes back as \
-                                 usual."
-                            );
-                            (true, result)
-                        } else {
+                        let (launched, result) = match sessions::count_unattended(&tx, agent)? {
+                            Ok(()) => {
+                                chat_store::insert_notice(
+                                    &tx,
+                                    agent,
+                                    &format!("Allowed by {decider}{said}"),
+                                )?;
+                                chat_store::begin_turn(&tx, agent, TurnKind::Messages)?;
+                                let result = format!(
+                                    "Allowed: {asker} runs the call now, and its report comes \
+                                     back as usual."
+                                );
+                                (true, result)
+                            }
                             // Agents ran their turns without the user: this one is theirs.
+                            Err(turns) => {
                             sessions::set_awaiting(&tx, agent, &waited, None)?;
-                            let turns = agents::MAX_UNATTENDED_TURNS;
                             chat_store::insert_notice(
                                 &tx,
                                 agent,
@@ -521,6 +522,7 @@ impl Chat {
                                  since they last wrote, so the user decides this ask."
                             );
                             (false, result)
+                            }
                         };
                         let outcome = Outcome::ok(result);
                         let ran_for = Some(started.elapsed());

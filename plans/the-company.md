@@ -32,6 +32,11 @@ Progress.
   - Checked by revert: dropping the skip of a hirer with `agents_decide` denied, and dropping the
     compare in `agents::decided`, each fail
     `an_ask_goes_to_the_first_hirer_that_may_decide_and_only_its_holder_answers`.
+- Step 7: Settings → Director, "Asks go to" and "Turns without you". `agents::MAX_UNATTENDED_TURNS`
+  is gone; `sessions::count_unattended` reads the account's number and returns it when the tree is
+  at it, so both notices name it. The API is PATCH (as it already was), not PUT. Checked by
+  revert: the limit fixed at the default fails `the_turns_without_you_are_the_account_s_setting`.
+  Not yet seen in a browser (with step 8's QA).
 
 ## Goal
 

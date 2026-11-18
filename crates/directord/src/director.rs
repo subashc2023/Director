@@ -4,6 +4,7 @@
 //! uses (`sessions::settings`). A hire takes a copy of its hirer's at the hire, as before.
 
 use std::collections::BTreeMap;
+use std::ops::RangeInclusive;
 
 use axum::extract::State;
 use axum::routing::get;
@@ -23,6 +24,11 @@ use crate::tools::{self, Policy, ToolSettings};
 /// The allowance of an account that hasn't set one: $5, in nanodollars. Migration 41 gave every
 /// chat it made a Director's the same.
 pub const DEFAULT_ALLOWANCE_NANOS: i64 = 5_000_000_000;
+/// The turns agents' messages may start in a tree since the user last wrote in it, for an
+/// account that hasn't set them; the next pauses the chat (`sessions::count_unattended`).
+pub const DEFAULT_UNATTENDED_TURNS: u32 = 100;
+/// What an account may set them to; migration 48's check on the column says the same.
+pub const UNATTENDED_TURNS: RangeInclusive<u32> = 10..=10_000;
 
 /// Who answers a hired agent's ask first (`agents::wait`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -69,6 +75,18 @@ pub fn asks_go_to(conn: &Connection, user: UserId) -> rusqlite::Result<AsksGoTo>
     })
 }
 
+/// The turns agents' messages may start in one of `user`'s trees since they last wrote in it.
+pub fn unattended_turns(conn: &Connection, user: UserId) -> rusqlite::Result<u32> {
+    let stored = conn
+        .query_row(
+            "SELECT unattended_turns FROM director_settings WHERE user_id = ?1",
+            [user.0],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(stored.unwrap_or(DEFAULT_UNATTENDED_TURNS))
+}
+
 #[derive(Debug, PartialEq, Serialize, TS)]
 #[ts(export)]
 pub struct DirectorSettings {
@@ -83,6 +101,12 @@ pub struct DirectorSettings {
     /// What each tool does when a chat with the Director calls it: every built-in tool, unset ones
     /// as their default, and each MCP tool given one; an MCP tool not listed asks.
     pub tool_policies: BTreeMap<String, Policy>,
+    /// Who answers a hired agent's ask first. Some asks go to the user either way
+    /// (`agents::Ask::Protected`).
+    pub asks_go_to: AsksGoTo,
+    /// The turns agents' messages may start in a tree since the user last wrote in it; the next
+    /// pauses the chat it would start in.
+    pub unattended_turns: u32,
 }
 
 /// Fields left out stay as they are. Each change applies to every chat with the Director from its
@@ -101,6 +125,13 @@ pub struct DirectorUpdate {
     /// names only.
     #[ts(optional)]
     pub tool_policies: Option<BTreeMap<String, Policy>>,
+    /// Applies to asks made from now on; one already waiting stays with whoever holds it.
+    #[ts(optional)]
+    pub asks_go_to: Option<AsksGoTo>,
+    /// 10 to 10,000. Applies from the next turn an agent's message would start, against the
+    /// turns each tree has run already.
+    #[ts(optional)]
+    pub unattended_turns: Option<u32>,
 }
 
 pub fn routes() -> Router<Db> {
@@ -116,7 +147,8 @@ async fn show(
 }
 
 /// Changes the settings it names and answers with all of them. 400 for an allowance of $0 or
-/// less, or a toolset or tool that doesn't exist; nothing is changed then.
+/// less, turns outside `UNATTENDED_TURNS`, or a toolset or tool that doesn't exist; nothing is
+/// changed then.
 async fn update(
     State(db): State<Db>,
     Extension(user): Extension<UserId>,
@@ -125,6 +157,15 @@ async fn update(
     if let Some(allowance) = input.allowance {
         sessions::check_budget(allowance)
             .map_err(|_| ApiError::bad_request("allowance must be more than 0"))?;
+    }
+    if let Some(turns) = input.unattended_turns
+        && !UNATTENDED_TURNS.contains(&turns)
+    {
+        return Err(ApiError::bad_request(format!(
+            "unattended_turns must be {} to {}",
+            UNATTENDED_TURNS.start(),
+            UNATTENDED_TURNS.end()
+        )));
     }
     let hidden = input
         .hidden_toolsets
@@ -136,6 +177,8 @@ async fn update(
     }
     let policies = input.tool_policies;
     let allowance = input.allowance;
+    let asks_go_to = input.asks_go_to.map(AsksGoTo::as_str);
+    let turns = input.unattended_turns;
     Ok(Json(
         db.call(move |conn| {
             let tx = conn.transaction()?;
@@ -148,13 +191,17 @@ async fn update(
                  SET allowance_nanos = COALESCE(?2, allowance_nanos),
                      hidden_toolsets = COALESCE(?3, hidden_toolsets),
                      tool_policies = CASE WHEN ?4 IS NULL THEN tool_policies
-                                          ELSE json_patch(tool_policies, ?4) END
+                                          ELSE json_patch(tool_policies, ?4) END,
+                     asks_go_to = COALESCE(?5, asks_go_to),
+                     unattended_turns = COALESCE(?6, unattended_turns)
                  WHERE user_id = ?1",
                 params![
                     user.0,
                     allowance.map(UsdNanos::nanos),
                     hidden.as_deref().map(sessions::list_json),
-                    policies.as_ref().map(sessions::policies_patch)
+                    policies.as_ref().map(sessions::policies_patch),
+                    asks_go_to,
+                    turns
                 ],
             )?;
             let settings = load(&tx, user)?;
@@ -172,6 +219,8 @@ pub fn load(conn: &Connection, user: UserId) -> rusqlite::Result<DirectorSetting
         allowance: sessions::money_from_nanos(allowance)?,
         tool_policies: tools.all_policies(),
         hidden_toolsets: tools.hidden_toolsets,
+        asks_go_to: asks_go_to(conn, user)?,
+        unattended_turns: unattended_turns(conn, user)?,
     })
 }
 
@@ -359,6 +408,56 @@ mod tests {
             let (status, _) = send(&app, Method::PATCH, Some(bad.clone())).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
         }
+        let (_, after) = send(&app, Method::GET, None).await;
+        assert_eq!(after, body);
+    }
+
+    /// Who answers asks and the turns without the user start at the hirer and 100; turns outside
+    /// 10 to 10,000, or an unknown answerer, change nothing.
+    #[tokio::test]
+    async fn an_account_sets_who_answers_asks_and_its_turns_without_it() {
+        let db = Db::open_in_memory().unwrap();
+        let ada = db
+            .call(|conn| Ok(insert_user(conn, "ada@example.com")))
+            .await
+            .unwrap();
+        let app = routes().layer(Extension(ada)).with_state(db.clone());
+        let (_, start) = send(&app, Method::GET, None).await;
+        assert_eq!(
+            (&start["asks_go_to"], &start["unattended_turns"]),
+            (&json!("hirer"), &json!(100))
+        );
+
+        let set = json!({ "asks_go_to": "user", "unattended_turns": 10 });
+        let (status, body) = send(&app, Method::PATCH, Some(set)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            (&body["asks_go_to"], &body["unattended_turns"]),
+            (&json!("user"), &json!(10))
+        );
+        let stored = db
+            .call(move |conn| Ok((asks_go_to(conn, ada)?, unattended_turns(conn, ada)?)))
+            .await
+            .unwrap();
+        assert_eq!(stored, (AsksGoTo::User, 10));
+
+        for turns in [9, 10_001] {
+            let (status, reply) = send(
+                &app,
+                Method::PATCH,
+                Some(json!({ "asks_go_to": "hirer", "unattended_turns": turns })),
+            )
+            .await;
+            assert_eq!(
+                (status, reply["error"].as_str()),
+                (
+                    StatusCode::BAD_REQUEST,
+                    Some("unattended_turns must be 10 to 10000")
+                )
+            );
+        }
+        let (status, _) = send(&app, Method::PATCH, Some(json!({ "asks_go_to": "anyone" }))).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         let (_, after) = send(&app, Method::GET, None).await;
         assert_eq!(after, body);
     }

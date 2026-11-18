@@ -317,6 +317,8 @@ function useDirector(): Director {
           allowance: update.allowance ?? current.allowance,
           hidden_toolsets: update.hidden_toolsets ?? current.hidden_toolsets,
           tool_policies: { ...current.tool_policies, ...update.tool_policies },
+          asks_go_to: update.asks_go_to ?? current.asks_go_to,
+          unattended_turns: update.unattended_turns ?? current.unattended_turns,
         });
       }
       setError(null);

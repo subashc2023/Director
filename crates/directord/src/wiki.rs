@@ -1283,7 +1283,7 @@ mod tests {
         use director_machine::context as machine;
 
         use crate::tools::{self, Tool};
-        use crate::{agent_types, agents, chat, compaction, context};
+        use crate::{agent_types, agents, chat, compaction, context, director};
 
         for (path, text) in MANUAL_PAGES {
             // Every fenced block is an example, its info string naming what reads it.
@@ -1351,7 +1351,10 @@ mod tests {
         };
         let usize_of = |n: u32| usize::try_from(n).unwrap();
         let depth = format!("at most {} levels below the Director", agents::MAX_DEPTH);
-        let unattended = format!("at most {} turns", agents::MAX_UNATTENDED_TURNS);
+        let unattended = format!(
+            "at most {} turns by default",
+            director::DEFAULT_UNATTENDED_TURNS
+        );
         let description = format!(
             "the first {} characters are kept",
             thousands(machine::MAX_DESCRIPTION_CHARS)

@@ -83,7 +83,8 @@ impl Role {
 pub enum Paused {
     /// The user stopped it, or an agent above it.
     Stopped,
-    /// Its tree ran `agents::MAX_UNATTENDED_TURNS` turns since the user's last word in it.
+    /// Its tree ran the turns its account allows since the user's last word in it
+    /// (`director::unattended_turns`).
     Unattended,
     /// Its next call didn't fit its budget, or one above it, or had no known price.
     Budget,
@@ -890,18 +891,24 @@ pub fn attended(conn: &Connection, id: i64) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Counts a turn an agent's message starts in session `id` against its tree, on the root. False,
-/// counting nothing, once the tree has run `agents::MAX_UNATTENDED_TURNS` since the user's last
-/// word in it (`attended`).
-pub fn count_unattended(conn: &Connection, id: i64) -> rusqlite::Result<bool> {
+/// Counts a turn an agent's message starts in session `id` against its tree, on the root.
+/// `Err(turns)`, counting nothing, once the tree has run the `turns` its account allows
+/// (`director::unattended_turns`) since the user's last word in it (`attended`).
+pub fn count_unattended(conn: &Connection, id: i64) -> rusqlite::Result<Result<(), u32>> {
+    let user = conn.query_row(
+        "SELECT user_id FROM chat_sessions WHERE id = ?1",
+        [id],
+        |row| row.get(0),
+    )?;
+    let turns = crate::director::unattended_turns(conn, UserId(user))?;
     let counted = conn.execute(
         &format!(
             "UPDATE chat_sessions SET unattended_turns = unattended_turns + 1
              WHERE id = {ROOT} AND unattended_turns < ?2"
         ),
-        params![id, crate::agents::MAX_UNATTENDED_TURNS],
+        params![id, turns],
     )?;
-    Ok(counted == 1)
+    Ok(if counted == 1 { Ok(()) } else { Err(turns) })
 }
 
 /// Whether `tokens` can be a session's reply limit.

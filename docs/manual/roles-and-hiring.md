@@ -82,8 +82,9 @@ report. In a chat with the Director, that is every agent of the user's, under ea
 any. Agents idle for 7 days with nothing newer below them are counted rather than listed, and so is
 every agent past the first 200.
 
-Agents' messages may start at most 100 turns in a tree of agents since the user last wrote in it;
-the next pauses the chat until the user writes again, so nothing loops unwatched.
+Agents' messages may start at most 100 turns by default in a tree of agents since the user last
+wrote in it (the user sets 10 to 10,000 in Settings, Director); the next pauses the chat until the
+user writes again, so nothing loops unwatched.
 
 ## Asks
 

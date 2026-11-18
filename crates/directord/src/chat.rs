@@ -2460,12 +2460,11 @@ impl Chat {
             .call(move |conn| {
                 let tx = conn.transaction()?;
                 chat_store::repair(&tx, id)?;
-                if !sessions::count_unattended(&tx, id)? {
+                if let Err(turns) = sessions::count_unattended(&tx, id)? {
                     sessions::pause(&tx, id, Paused::Unattended)?;
                     let why = format!(
-                        "Paused: agents in this chat's tree have run {} turns on their own since \
-                         your last message there. Send a message to go on.",
-                        agents::MAX_UNATTENDED_TURNS
+                        "Paused: agents in this chat's tree have run {turns} turns on their own \
+                         since your last message there. Send a message to go on."
                     );
                     chat_store::insert_notice(&tx, id, &why)?;
                     tx.commit()?;
@@ -14530,7 +14529,7 @@ mod tests {
         );
     }
 
-    /// Past `MAX_UNATTENDED_TURNS` in a tree since your last word in it, an agent's message
+    /// Past the turns an account allows (100 by default) in a tree since your last word in it, an agent's message
     /// pauses its chat with a notice, and no call. Your message there resumes it and starts the
     /// count again.
     #[tokio::test]
@@ -14547,7 +14546,7 @@ mod tests {
         h.db.call(|conn| {
             conn.execute(
                 "UPDATE chat_sessions SET unattended_turns = ?2 WHERE id = ?1",
-                rusqlite::params![SESSION, agents::MAX_UNATTENDED_TURNS],
+                rusqlite::params![SESSION, director::DEFAULT_UNATTENDED_TURNS],
             )
         })
         .await
@@ -14572,6 +14571,38 @@ mod tests {
         h.chat.wait_idle().await;
         assert_eq!(paused_of(&h, worker).await, None);
         assert_eq!(unattended_of(&h, SESSION).await, 1);
+    }
+
+    /// The turns without you are the account's setting: a tree at 10 of 10 pauses on the next
+    /// agent's message, and the notice names them.
+    #[tokio::test]
+    async fn the_turns_without_you_are_the_account_s_setting() {
+        let mut h = harness(vec![vendor_model_prices()]).await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let worker = hire(&h, SESSION, "worker", 10_000_000).await;
+        let user = h.user;
+        h.db.call(move |conn| {
+            conn.execute(
+                "INSERT INTO director_settings (user_id, unattended_turns) VALUES (?1, 10)",
+                [user.0],
+            )?;
+            conn.execute(
+                "UPDATE chat_sessions SET unattended_turns = 10 WHERE id = ?1",
+                [SESSION],
+            )
+        })
+        .await
+        .unwrap();
+
+        brief_by_hand(&h, worker, SESSION).await;
+        assert_eq!(paused_of(&h, worker).await, Some(Paused::Unattended));
+        let entries = h.transcript_of(worker).await;
+        assert_eq!(
+            notice_text(&entries[0]),
+            "Paused: agents in this chat's tree have run 10 turns on their own since your last \
+             message there. Send a message to go on."
+        );
     }
 
     /// A call past what the budget can ever hold pauses the chat; one short only for what
@@ -16552,7 +16583,7 @@ mod tests {
         h.db.call(|conn| {
             conn.execute(
                 "UPDATE chat_sessions SET unattended_turns = ?2 WHERE id = ?1",
-                rusqlite::params![SESSION, agents::MAX_UNATTENDED_TURNS],
+                rusqlite::params![SESSION, director::DEFAULT_UNATTENDED_TURNS],
             )?;
             timers::set(conn, SESSION, 5, "Check CI.")
         })
