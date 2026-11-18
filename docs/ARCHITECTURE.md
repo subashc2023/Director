@@ -704,7 +704,8 @@ dependency plus a string type in the UI.
 - **Stopping the daemon** (Ctrl+C, or SIGTERM on Unix) refuses new turns with a 503 and stops
   the running ones, giving them up to 5 s. It then ends the event streams and machines' links.
   Only after that does it wait for open connections, which those streams would otherwise hold
-  open for good.
+  open for good. Before closing any, it stops accepting and gives the open ones 100 ms to end
+  after their next answer (`Connection: close`), so no request is cut (`plans/restart-gap.md`).
 - **A failed model call is tried again, visibly.** A network failure, rate limit, 5xx or
   overloaded provider gets up to three retries, after 2, 4 and 8 s, or the provider's
   `Retry-After` (at most 60 s). Each retry writes a notice, and Stop cuts the wait. The wire

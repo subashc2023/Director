@@ -55,8 +55,14 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
+use axum::extract::{Request, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::Response;
 use reqwest::Url;
+use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
 
 type BoxError = Box<dyn Error + Send + Sync>;
@@ -69,6 +75,13 @@ const DEFAULT_DATA_DIR: &str = "data";
 const DEFAULT_WEB_DIR: &str = "apps/web/build/client";
 /// The model new OpenRouter chats start with unless `DIRECTOR_MODEL` names another.
 const DEFAULT_MODEL: &str = "anthropic/claude-haiku-5.5";
+/// After the stop work, how long open connections get before what's left is closed: long enough
+/// for a connection accepted just before to have its request read, and for a kept-open one to
+/// get its next request answered with `Connection: close`. Requests that arrive meanwhile wait,
+/// so it adds to a restart's wait. Ceiling: a connection idle for all of it is closed as before,
+/// and a request written to it in that same instant is lost. Go clients, Caddy among them,
+/// resend it unless it's a POST.
+const SETTLE: Duration = Duration::from_millis(100);
 
 /// The daemon takes no arguments. Its commands, run by hand: `sentinel-eval`, a paid
 /// measurement (`sentinel_eval`), and `passkeys-off <email>`, the way back in for an account
@@ -375,11 +388,56 @@ fn on_address(
         .map_err(|err| format!("taking the passed socket: {err}"))?)
 }
 
+/// Hands out `inner`'s connections until `stopped` is true, then none. What arrives after that
+/// waits in the socket's queue: for the next daemon when systemd holds the socket. A socket the
+/// daemon bound itself closes at exit, and what waited is reset, as when nothing listens.
+struct Draining {
+    inner: tokio::net::TcpListener,
+    stopped: watch::Receiver<bool>,
+}
+
+impl axum::serve::Listener for Draining {
+    type Io = tokio::net::TcpStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        let Self { inner, stopped } = self;
+        // Ok: stopped. Err: the sender is gone, and `serve` with it. Either way, no more.
+        let stop = async { stopped.wait_for(|stopped| *stopped).await.map(|_| ()) };
+        tokio::select! {
+            biased;
+            _ = stop => std::future::pending().await,
+            // axum's own accept, which logs and retries what fails.
+            conn = axum::serve::Listener::accept(inner) => conn,
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.inner.local_addr()
+    }
+}
+
+/// Once `stopped`, every answer carries `Connection: close`, so hyper ends its connection after
+/// it. An upgrade's 101 keeps its `Connection: upgrade`; the machine's link it starts ends at
+/// once, since the relay is closed by then (`Relay::close`).
+async fn close_once_stopped(
+    State(stopped): State<watch::Receiver<bool>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let mut res = next.run(req).await;
+    if *stopped.borrow() && res.status() != StatusCode::SWITCHING_PROTOCOLS {
+        res.headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
+    res
+}
+
 /// Serves `app` on `listener` until `signal`, then shuts down: stops the chat's turns and ends
-/// its event streams (`Chat::shutdown`), closes machines' links, stops this computer's
-/// background commands, and only then waits for the connections, which have all ended or are
-/// about to. Until the chat is shut down, requests are
-/// still served, and new turns are refused.
+/// its event streams (`Chat::shutdown`), closes machines' links and stops this computer's
+/// background commands. Until then, requests are still served, and new turns are refused. Then
+/// it stops taking connections (`Draining`), gives the open ones `SETTLE` to end after their
+/// next answer, and only then closes what's left, which is idle, and waits for what's busy.
 async fn serve(
     listener: tokio::net::TcpListener,
     app: axum::Router,
@@ -387,6 +445,15 @@ async fn serve(
     machines: Arc<machines::Machines>,
     signal: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
+    let (stop, stopped) = watch::channel(false);
+    let app = app.layer(middleware::from_fn_with_state(
+        stopped.clone(),
+        close_once_stopped,
+    ));
+    let listener = Draining {
+        inner: listener,
+        stopped,
+    };
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             signal.await;
@@ -395,6 +462,8 @@ async fn serve(
             // Machines' links stay open until closed; close them, and fail the calls waiting.
             machines.close();
             machines.stop_jobs_here().await;
+            stop.send_replace(true);
+            tokio::time::sleep(SETTLE).await;
         })
         .await
 }
@@ -746,6 +815,25 @@ mod tests {
         assert_eq!(watched.turns_now(), (1, 0));
 
         stop.send(()).unwrap();
+        // A kept-open connection is answered while the turns stop, and ended by the first answer
+        // after the stop work.
+        let health = format!("{base}/api/health");
+        loop {
+            let answer = client
+                .get(&health)
+                .send()
+                .await
+                .expect("answered until an answer ends the connection");
+            assert_eq!(answer.status(), 200);
+            if answer
+                .headers()
+                .get("connection")
+                .is_some_and(|value| value == "close")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         tokio::time::timeout(chat::SHUTDOWN_GRACE + Duration::from_secs(2), server)
             .await
             .expect("the server returns within the turns' grace and 2 s more")
@@ -824,6 +912,35 @@ mod tests {
                 "{refused}"
             );
         }
+    }
+
+    /// After the stop, a connection waits in the socket's queue for whoever accepts next.
+    #[tokio::test]
+    async fn draining_hands_out_connections_until_the_stop_then_leaves_them_queued() {
+        use axum::serve::Listener;
+
+        let inner = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = inner.local_addr().unwrap();
+        let (stop, stopped) = watch::channel(false);
+        let mut draining = Draining { inner, stopped };
+        let limit = Duration::from_secs(2);
+        let _first = tokio::net::TcpStream::connect(at).await.unwrap();
+        tokio::time::timeout(limit, draining.accept())
+            .await
+            .expect("before the stop, a connection is handed out");
+
+        stop.send_replace(true);
+        let _second = tokio::net::TcpStream::connect(at).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), draining.accept())
+                .await
+                .is_err(),
+            "after the stop, nothing is handed out"
+        );
+        tokio::time::timeout(limit, draining.inner.accept())
+            .await
+            .expect("the connection waited in the queue")
+            .unwrap();
     }
 
     #[test]
