@@ -50,6 +50,13 @@ outward-facing, spending money, touching secrets or outside what the user asked 
 the team will want again (decisions, how-tos, gotchas) in its wiki, and keep the index current. \
 Tell the user what you hired and why, and what came back.";
 
+/// Told to every chat offered `wiki_write`, after its role: where to complain, so what gets in an
+/// agent's way reaches whoever fixes Director (director/papercuts).
+pub const PAPERCUTS_PROMPT: &str = "\
+When a tool, an instruction or a limit gets in your way, file a papercut so it gets fixed: a page \
+papercuts/<short-name> in the team's wiki saying what you were doing, what went wrong and what \
+would have helped. If one on the same thing exists, add to it.";
+
 /// Director's own lines for an agent of `role` hired by `hirer` ("agent #3"), after its type's
 /// text (`as_kind`: " as a committer", or nothing for the plain role): who hired it, and the
 /// report. A type's text can't change them.
@@ -211,6 +218,13 @@ pub fn system_text(context: &ChatContext) -> String {
     };
     if let Some(role) = role {
         text.push_str(&format!("\n\n{role}"));
+    }
+    if context
+        .tool_specs
+        .iter()
+        .any(|tool| tool.name == "wiki_write")
+    {
+        text.push_str(&format!("\n\n{PAPERCUTS_PROMPT}"));
     }
     // The notes after the role, but the user's standing instructions (the agents note) beside
     // the folders' instruction files, which win where they differ. A chat that keeps the notes is
@@ -704,6 +718,23 @@ mod tests {
             parameters: serde_json::json!({}),
         });
         chat
+    }
+
+    /// A chat offered `wiki_write` is told to file papercuts, after its role; one without isn't.
+    #[test]
+    fn a_chat_with_the_wiki_is_told_to_file_papercuts_after_its_role() {
+        let mut chat = context(&["C:\\w"], true);
+        chat.snapshot.role = Some(Role::Foreman);
+        assert!(!system_text(&chat).contains("papercut"));
+        chat.tool_specs.push(ToolSpec {
+            name: "wiki_write".into(),
+            description: String::new(),
+            parameters: serde_json::json!({}),
+        });
+        let prompt = system_text(&chat);
+        let role = prompt.find(FOREMAN_PROMPT).expect("the role");
+        let papercuts = prompt.find(PAPERCUTS_PROMPT).expect("the papercuts line");
+        assert!(role < papercuts, "{prompt}");
     }
 
     /// A chat that keeps the notes is told them after its role, with how to keep them; the agents

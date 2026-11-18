@@ -61,6 +61,16 @@ Progress.
   new ask onto it with no reload (seven `/api/agents` reads followed the stream); Deny gave the
   call "Denied by the user."; at 375 px nothing scrolls sideways; Settings → Director saved
   "Their hirer" and 50 turns, and left Save disabled at 5. No console errors.
+- Step 9: papercuts. `context::PAPERCUTS_PROMPT`, after the role, for every chat offered
+  `wiki_write` (the wiki index paragraph would have missed teams with no index page); the manual
+  page director/papercuts with a checked `wiki_write` example, and a line on the wiki page; the
+  Agents page counts `papercuts/` pages per team the account uses, linking to the first.
+  "Open" is a page that exists: fixing one means deleting it (its history keeps it). The test
+  that pins the Director's prompt order now has the line between the role and the notes (the
+  agreed change). Checked by revert: without the line,
+  `a_chat_with_the_wiki_is_told_to_file_papercuts_after_its_role` fails. On the QA daemon, all
+  three chats' stored system prompts carry the line; the Agents page read "None", then "1 open"
+  after a page was filed, and its link opened the page.
 - End-to-end script (`e2e-company.mjs` + `fake-company.mjs`, scratchpad): 16 checks pass. The
   ask is on the worker's `files_write`, not `shell_run` as planned: the shell needs a joined
   director-machine, and the route is the same for any tool the policy stops.

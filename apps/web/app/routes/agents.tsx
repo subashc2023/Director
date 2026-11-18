@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "react-router";
 import { api, json } from "../api";
 import type { AgentsPage } from "../bindings/AgentsPage";
@@ -7,12 +7,15 @@ import type { BoardState } from "../bindings/BoardState";
 import type { Decision } from "../bindings/Decision";
 import type { HeldAsk } from "../bindings/HeldAsk";
 import type { Paused } from "../bindings/Paused";
+import type { WikiPages } from "../bindings/WikiPages";
 import { reviewLabel } from "../conversation";
 import { timeAgo } from "../format";
 import { errorText } from "../load";
 import { formatUsd } from "../money";
 import { ROLE_NAMES } from "../right-sidebar";
 import { useLoad, useShell } from "../shell-state";
+import type { UsableTeam } from "../teams";
+import { wikiHref } from "../wiki-list";
 
 /**
  * The swarm view (`GET /api/agents`): what needs you, the asks you hold with Allow and Deny and
@@ -25,8 +28,11 @@ export const handle = { title: "Agents" };
 const PAUSED: Record<Paused, string> = { stopped: "Stopped", unattended: "Out of turns", budget: "Out of budget" };
 
 export default function Agents() {
-  const { sessions } = useShell();
-  const [page, reload] = useLoad<AgentsPage>("/agents");
+  const { sessions, teams } = useShell();
+  /** Bumped by each list the stream sends after the first, and by an answer: the page reads again. */
+  const [tick, setTick] = useState(0);
+  const reload = useCallback(() => setTick((n) => n + 1), []);
+  const [page] = useLoad<AgentsPage>("/agents", String(tick));
   // The first list is the one the page loaded with.
   const first = useRef(true);
   useEffect(() => {
@@ -36,6 +42,7 @@ export default function Agents() {
     }
     reload();
   }, [sessions, reload]);
+  const usable = teams.status === "ready" ? teams.data : [];
 
   if (page.status === "loading") return <p className="muted">Loading…</p>;
   if (page.status === "error") {
@@ -83,7 +90,44 @@ export default function Agents() {
         {board.idle_left_out > 0 && <p className="muted small">{board.idle_left_out} idle for a week, not listed.</p>}
         {board.past_the_cap > 0 && <p className="muted small">{board.past_the_cap} more past the first 200.</p>}
       </section>
+      <section>
+        <h2>Papercuts</h2>
+        <ul className="paused-list">
+          {usable.map((team) => (
+            <TeamPapercuts key={team.id} team={team} named={usable.length > 1} tick={tick} />
+          ))}
+        </ul>
+      </section>
     </div>
+  );
+}
+
+/**
+ * How many papercuts a team's wiki holds (pages under `papercuts/`, director/papercuts), linking
+ * to the first; the wiki's page list shows the rest.
+ */
+function TeamPapercuts({ team, named, tick }: { team: UsableTeam; named: boolean; tick: number }) {
+  const [pages] = useLoad<WikiPages>(`/teams/${team.id}/wiki?prefix=papercuts/`, String(tick));
+  const where = named ? ` in ${team.label}` : "";
+  if (pages.status === "loading") return null;
+  if (pages.status === "error") {
+    return (
+      <li role="alert" className="error">
+        Couldn't count the papercuts{where}: {pages.message}
+      </li>
+    );
+  }
+  const [first] = pages.data.pages;
+  return (
+    <li>
+      {first === undefined ? (
+        `None${where}`
+      ) : (
+        <Link to={wikiHref(team.id, first.path)}>
+          {pages.data.pages.length} open{where}
+        </Link>
+      )}
+    </li>
   );
 }
 

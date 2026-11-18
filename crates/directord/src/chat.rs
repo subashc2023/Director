@@ -15967,12 +15967,13 @@ mod tests {
                     .await
                     .unwrap()
                     .unwrap();
-            // Then its notes, empty so far, and how to keep them.
+            // Then where to file papercuts, then its notes, empty so far, and how to keep them.
             assert!(
                 frozen.system.starts_with(&format!(
-                    "{}\n\n{}\n\nYour notes, which every chat with you is told at its start.",
+                    "{}\n\n{}\n\n{}\n\nYour notes, which every chat with you is told at its start.",
                     context::BASE_PROMPT,
-                    context::FOREMAN_PROMPT
+                    context::FOREMAN_PROMPT,
+                    context::PAPERCUTS_PROMPT
                 )),
                 "{}",
                 frozen.system

@@ -47,7 +47,7 @@ const MAX_LIBRARY: usize = 50;
 /// which every team's wiki has, so agents read how Director works as they read the rest.
 pub const MANUAL: &str = "director/";
 /// The manual's pages, by path.
-const MANUAL_PAGES: [(&str, &str); 7] = [
+const MANUAL_PAGES: [(&str, &str); 8] = [
     (
         "director/agent-types",
         include_str!("../../../docs/manual/agent-types.md"),
@@ -59,6 +59,10 @@ const MANUAL_PAGES: [(&str, &str); 7] = [
     (
         "director/limits",
         include_str!("../../../docs/manual/limits.md"),
+    ),
+    (
+        "director/papercuts",
+        include_str!("../../../docs/manual/papercuts.md"),
     ),
     (
         "director/roles-and-hiring",

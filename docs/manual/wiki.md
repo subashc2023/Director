@@ -17,6 +17,7 @@ will want again: decisions and their reasons, how-tos, gotchas, and where things
   each with a line on what it holds.
 - `agents/<name>`: the team's agent types (director/agent-types).
 - `skills/<name>`: the team's skills (director/skills).
+- `papercuts/<name>`: what got in an agent's way, for whoever fixes Director (director/papercuts).
 - `director/`: this manual, built into Director. It can't be changed.
 
 A model's change to `index`, `agents/` or `skills/` asks the user first, whatever the tool's
