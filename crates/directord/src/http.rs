@@ -2,9 +2,13 @@
 
 use std::io;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{self, AtomicBool};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use axum::body::{Body, BodyDataStream, Bytes, HttpBody as _};
 use axum::extract::{MatchedPath, Query, Request, State};
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
@@ -13,6 +17,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use futures_util::Stream;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -162,7 +167,53 @@ pub fn router(state: AppState, web_dir: Option<&Path>) -> io::Result<Router> {
             require_known_host,
         ))
         .layer(middleware::from_fn_with_state(csp, security_headers))
-        .layer(middleware::from_fn_with_state(state.requests, log_request)))
+        .layer(middleware::from_fn_with_state(state.requests, log_request))
+        .layer(middleware::from_fn(close_unless_body_read)))
+}
+
+/// Says `Connection: close` on an answer given before its request's body was read to the end:
+/// `limit_public`'s 429 and `authenticate`'s 401, which answer before reading on purpose, a route
+/// that takes no body, or a body refused partway (413). hyper can't find the next request
+/// without reading past this body, so it reads on only if the rest has already arrived, and
+/// otherwise drops the connection after the answer. It decides that once the answer's head is
+/// out, though, so the client isn't told, and the next request it sends on the connection fails:
+/// a broken pipe, or a 502 from a proxy that reused it.
+async fn close_unless_body_read(req: Request, next: Next) -> Response {
+    if req.body().is_end_stream() {
+        return next.run(req).await;
+    }
+    let read = Arc::new(AtomicBool::new(false));
+    let req = req.map(|body| {
+        Body::from_stream(ReadToEnd {
+            data: body.into_data_stream(),
+            read: Arc::clone(&read),
+        })
+    });
+    let mut res = next.run(req).await;
+    if !read.load(atomic::Ordering::Relaxed) {
+        res.headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
+    res
+}
+
+/// A request body's data, noting in `read` when it has all been read. Rebuilt from a stream, the
+/// body loses its size hint and trailers, which nothing reading a request here uses.
+struct ReadToEnd {
+    data: BodyDataStream,
+    read: Arc<AtomicBool>,
+}
+
+impl Stream for ReadToEnd {
+    type Item = Result<Bytes, axum::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let next = Pin::new(&mut self.data).poll_next(cx);
+        if let Poll::Ready(None) = next {
+            self.read.store(true, atomic::Ordering::Relaxed);
+        }
+        next
+    }
 }
 
 /// Logs each request at `info` once its response's head is ready, and counts it for the `load`
@@ -1523,6 +1574,72 @@ mod tests {
         }
         let (status, _) = post_unreadable(&app, HOST, "192.0.2.1", "/api/auth/signin").await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    /// An answer given before its request's body was read to the end says `Connection: close`:
+    /// `authenticate`'s 401, a route that takes no body, a body refused partway (413), the
+    /// limit's 429. One whose body was read, even to refuse it, or that had none, doesn't.
+    #[tokio::test]
+    async fn an_answer_before_the_body_is_read_says_the_connection_closes() {
+        let app = api_only();
+        let connection = |headers: &axum::http::HeaderMap| headers.get(header::CONNECTION).cloned();
+        let close = Some(HeaderValue::from_static("close"));
+
+        let (status, headers, _) = send_with(
+            &app,
+            Method::POST,
+            "/api/sessions",
+            HOST,
+            &[],
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(
+            (status, connection(&headers)),
+            (StatusCode::UNAUTHORIZED, close.clone())
+        );
+        let signout = "/api/auth/signout";
+        let (status, headers, _) =
+            send_with(&app, Method::POST, signout, HOST, &[], Some(json!({}))).await;
+        assert_eq!(
+            (status, connection(&headers)),
+            (StatusCode::NO_CONTENT, close.clone())
+        );
+
+        // Past axum's 2 MB for a JSON body: read partway. It counts toward sign-in's limit.
+        let big = Some(json!({ "email": "x".repeat(3 << 20), "password": "x" }));
+        let (status, headers, _) =
+            send_with(&app, Method::POST, "/api/auth/signin", HOST, &[], big).await;
+        assert_eq!(
+            (status, connection(&headers)),
+            (StatusCode::PAYLOAD_TOO_LARGE, close.clone())
+        );
+
+        let unreadable = || {
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/auth/signin")
+                .header(header::HOST, HOST)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{"))
+                .unwrap()
+        };
+        for _ in 1..crate::public_limit::PER_MINUTE {
+            let res = app.clone().oneshot(unreadable()).await.unwrap();
+            assert_eq!(
+                (res.status(), connection(res.headers())),
+                (StatusCode::BAD_REQUEST, None)
+            );
+        }
+        let res = app.clone().oneshot(unreadable()).await.unwrap();
+        assert_eq!(
+            (res.status(), connection(res.headers())),
+            (StatusCode::TOO_MANY_REQUESTS, close)
+        );
+
+        let (status, headers, _) =
+            send_with(&app, Method::GET, "/api/health", HOST, &[], None).await;
+        assert_eq!((status, connection(&headers)), (StatusCode::OK, None));
     }
 
     /// Downloads of `director-machine` count toward the same limit, per client address: each
