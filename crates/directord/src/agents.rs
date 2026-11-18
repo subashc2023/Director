@@ -9,6 +9,7 @@ use serde::Serialize;
 use ts_rs::TS;
 
 use crate::auth::UserId;
+use crate::chat_completions::ToolCall;
 use crate::chat_store::{self, PATH};
 use crate::machines::{self, OnMachine, SharedMachine};
 use crate::money::UsdNanos;
@@ -152,6 +153,284 @@ pub fn hired_by(conn: &Connection, id: i64) -> rusqlite::Result<Vec<AgentRef>> {
     .collect()
 }
 
+/// Why a tool call waits for a decision (`chat::CallStep::Waiting`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ask {
+    /// Its tool's policy is ask.
+    Policy,
+    /// The sentinel's review left it to the user.
+    SentinelReferral,
+    /// It touches what only the user may allow: a name the machine protects (a file tool's ask
+    /// may be for that or for its policy, and doesn't say, so it counts here), a path outside a
+    /// harness worker's folders, the wiki pages that shape every agent, or the user's own notes.
+    Protected,
+}
+
+impl Ask {
+    /// Whether an ask for this reason goes to the asker's hirer first, as `asks_go_to` says.
+    pub fn goes_up(self, asks_go_to: crate::director::AsksGoTo) -> bool {
+        self != Ask::Protected && asks_go_to == crate::director::AsksGoTo::Hirer
+    }
+}
+
+/// Who holds the decision on a waiting call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Holder {
+    User,
+    Agent(i64),
+}
+
+impl Holder {
+    /// As `chat_sessions.awaiting_with` stores it.
+    pub fn agent(self) -> Option<i64> {
+        match self {
+            Holder::User => None,
+            Holder::Agent(id) => Some(id),
+        }
+    }
+}
+
+/// How an ask sent up starts, in the chat of the agent that holds it.
+pub const ASK: &str = "Ask from ";
+/// How the notice of a pass starts, in the asker's chat.
+pub const PASSED: &str = "Passed up by ";
+/// Longest a call's arguments are shown in an ask, in characters.
+const ASK_ARGUMENTS_CHARS: usize = 2_000;
+
+/// Session `asker`'s turn stops on `call` for `ask`: records who holds the decision, and when that
+/// is an agent, queues the ask in its chat (`ask_text`), which the caller wakes once the turn ends
+/// (`Chat::report`). The ask goes to the asker's hirer, or the first above it that may decide
+/// (`decider_from`), unless it is the user's alone or the account sends asks to the user
+/// (`Ask::goes_up`). Call it in a transaction.
+pub fn wait(conn: &Connection, asker: i64, call: &ToolCall, ask: Ask) -> rusqlite::Result<Holder> {
+    let (user, hirer): (i64, Option<i64>) = conn.query_row(
+        "SELECT user_id, parent_id FROM chat_sessions WHERE id = ?1",
+        [asker],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let holder = if ask.goes_up(crate::director::asks_go_to(conn, UserId(user))?) {
+        decider_from(conn, hirer)?
+    } else {
+        Holder::User
+    };
+    crate::sessions::set_awaiting(conn, asker, &call.id, holder.agent())?;
+    if let Holder::Agent(holder) = holder {
+        chat_store::queue_from(conn, holder, asker, &ask_text(conn, asker, call)?)?;
+    }
+    Ok(holder)
+}
+
+/// The first agent from `start` up that may decide an ask: one that hires, offered
+/// `agents_decide` and not denied it; the user above them all.
+pub fn decider_from(conn: &Connection, start: Option<i64>) -> rusqlite::Result<Holder> {
+    let mut next = start;
+    while let Some(id) = next {
+        let settings = crate::sessions::settings(conn, id)?;
+        if hires(settings.role)
+            && !settings.tools.is_hidden("agents")
+            && settings.tools.policy("agents_decide") != crate::tools::Policy::Deny
+        {
+            return Ok(Holder::Agent(id));
+        }
+        next = settings.parent;
+    }
+    Ok(Holder::User)
+}
+
+/// The ask that agent `asker`'s waiting `call` sends up: who asks, the call and where it runs, why
+/// it asks, who passed it up so far, and how to answer.
+pub fn ask_text(conn: &Connection, asker: i64, call: &ToolCall) -> rusqlite::Result<String> {
+    let settings = crate::sessions::settings(conn, asker)?;
+    let named = |id: i64| -> rusqlite::Result<String> {
+        Ok(agent(conn, id)?.map_or_else(|| format!("chat #{id}"), |(agent, _)| agent.to_string()))
+    };
+    let who = match settings.parent {
+        Some(hirer) => format!("{}, hired by {}", named(asker)?, named(hirer)?),
+        None => named(asker)?,
+    };
+    let machine = settings
+        .machine
+        .as_ref()
+        .map_or_else(|| THIS_COMPUTER.to_owned(), |machine| machine.name.clone());
+    let place = match settings.folders.first() {
+        Some(folder) => format!(" on {machine} in {folder}"),
+        None => String::new(),
+    };
+    let why = match crate::sentinel::review_of(conn, asker, &call.id)? {
+        Some(review) if review.verdict == crate::sentinel::Verdict::AskUser => {
+            format!("the sentinel left it to the user: {}", review.reason)
+        }
+        _ => format!("its tool settings ask before each {}", call.name),
+    };
+    let mut text = format!(
+        "{ASK}{who}: it waits for a decision on {} {}{place}.\nWhy it asks: {why}.",
+        call.name,
+        cut(&call.arguments, ASK_ARGUMENTS_CHARS)
+    );
+    for pass in passes(conn, asker)? {
+        text.push('\n');
+        text.push_str(&pass);
+    }
+    text.push_str(&format!(
+        "\nDecide with agents_decide {{\"agent\": {asker}, \"call\": {}, \"decision\": \"allow\", \
+         \"deny\" or \"pass\", \"note\": \"why\"}}: allow what its brief needs and you would do \
+         yourself; deny what it shouldn't do, saying why; pass anything irreversible, \
+         outward-facing, spending money, touching secrets or outside the brief.",
+        serde_json::Value::from(call.id.as_str())
+    ));
+    Ok(text)
+}
+
+/// What happened to the ask session `id` waits on so far: the notices since its newest reply
+/// (the one with the waiting call), oldest first, such as who passed it up and why. Notices aren't
+/// sent to the model.
+pub fn ask_notes(conn: &Connection, id: i64) -> rusqlite::Result<Vec<String>> {
+    conn.prepare_cached(
+        "SELECT text FROM chat_entries
+         WHERE session_id = ?1 AND kind = 'notice'
+           AND id > (SELECT COALESCE(MAX(id), 0) FROM chat_entries
+                     WHERE session_id = ?1 AND kind = 'assistant')
+         ORDER BY id",
+    )?
+    .query_map([id], |row| row.get::<_, Option<String>>(0))?
+    .filter_map(Result::transpose)
+    .collect()
+}
+
+/// The passes in `ask_notes`.
+fn passes(conn: &Connection, id: i64) -> rusqlite::Result<Vec<String>> {
+    Ok(ask_notes(conn, id)?
+        .into_iter()
+        .filter(|note| note.starts_with(PASSED))
+        .collect())
+}
+
+/// Whether `holder` holds agent `agent`'s ask on `call_id` now. The change checks again
+/// (`decided`, `passed`), so a stale answer never counts.
+pub fn holds(conn: &Connection, holder: i64, agent: i64, call_id: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM chat_sessions
+                        WHERE id = ?1 AND awaiting_call_id = ?2 AND awaiting_with = ?3)",
+        params![agent, call_id, holder],
+        |row| row.get(0),
+    )
+}
+
+/// Ends agent `agent`'s wait on `call_id` if `holder` still holds it, in the caller's transaction;
+/// whether it did. The compare and the change are one statement, so of two answers only one
+/// counts, the user's included.
+pub fn decided(
+    conn: &Connection,
+    holder: i64,
+    agent: i64,
+    call_id: &str,
+) -> rusqlite::Result<bool> {
+    Ok(conn.execute(
+        "UPDATE chat_sessions SET awaiting_call_id = NULL, awaiting_with = NULL
+         WHERE id = ?1 AND awaiting_call_id = ?2 AND awaiting_with = ?3",
+        params![agent, call_id, holder],
+    )? == 1)
+}
+
+/// Moves agent `agent`'s ask on `call_id` from `holder` to `to` if `holder` still holds it, in the
+/// caller's transaction; whether it did.
+pub fn passed(
+    conn: &Connection,
+    holder: i64,
+    agent: i64,
+    call_id: &str,
+    to: Holder,
+) -> rusqlite::Result<bool> {
+    Ok(conn.execute(
+        "UPDATE chat_sessions SET awaiting_with = ?4
+         WHERE id = ?1 AND awaiting_call_id = ?2 AND awaiting_with = ?3",
+        params![agent, call_id, holder, to.agent()],
+    )? == 1)
+}
+
+/// The agent that holds session `id`'s ask, while it waits on one an agent holds.
+pub fn ask_holder(conn: &Connection, id: i64) -> rusqlite::Result<Option<i64>> {
+    conn.query_row(
+        "SELECT awaiting_with FROM chat_sessions WHERE id = ?1 AND awaiting_call_id IS NOT NULL",
+        [id],
+        |row| row.get(0),
+    )
+    .optional()
+    .map(Option::flatten)
+}
+
+/// Whether session `id` waits on an ask held above `hirer`, its hirer: by the user, or an agent
+/// higher up. Its hirer then has nothing to report until that ask is decided.
+pub fn waits_above(conn: &Connection, id: i64, hirer: i64) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM chat_sessions
+                        WHERE id = ?1 AND awaiting_call_id IS NOT NULL
+                          AND (awaiting_with IS NULL OR awaiting_with <> ?2))",
+        params![id, hirer],
+        |row| row.get(0),
+    )
+}
+
+/// An ask the user holds, for the Agents page (`GET /api/agents`).
+#[derive(Debug, PartialEq, Serialize, TS)]
+#[ts(export)]
+pub struct HeldAsk {
+    /// The chat whose call waits: an agent, or a chat with the Director.
+    pub session: i64,
+    pub title: String,
+    pub role: Option<Role>,
+    pub call_id: String,
+    pub tool: String,
+    /// The call's arguments as the model wrote them, cut at 2,000 characters.
+    pub arguments: String,
+    /// The sentinel's review, when it is what left the call to the user.
+    pub review: Option<crate::sentinel::ToolReview>,
+    /// What happened to the ask so far, oldest first: who passed it up, and why.
+    pub notes: Vec<String>,
+}
+
+/// The asks `user` holds, in any of their chats, oldest first.
+pub fn held_asks(conn: &Connection, user: UserId) -> rusqlite::Result<Vec<HeldAsk>> {
+    let waiting: Vec<(i64, String, String)> = conn
+        .prepare_cached(
+            "SELECT id, title, awaiting_call_id FROM chat_sessions
+             WHERE user_id = ?1 AND awaiting_call_id IS NOT NULL AND awaiting_with IS NULL
+             ORDER BY id",
+        )?
+        .query_map([user.0], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut asks = Vec::new();
+    for (session, title, call_id) in waiting {
+        let call = chat_store::unanswered_calls(conn, session)?
+            .into_iter()
+            .map(|(_, call)| call)
+            .find(|call| call.id == call_id);
+        let Some(call) = call else { continue };
+        let review = crate::sentinel::review_of(conn, session, &call_id)?
+            .filter(|review| review.verdict == crate::sentinel::Verdict::AskUser);
+        asks.push(HeldAsk {
+            session,
+            title,
+            role: agent(conn, session)?.map(|(agent, _)| agent.role),
+            call_id,
+            tool: call.name,
+            arguments: cut(&call.arguments, ASK_ARGUMENTS_CHARS),
+            review,
+            notes: ask_notes(conn, session)?,
+        });
+    }
+    Ok(asks)
+}
+
+/// What the Agents page shows (`GET /api/agents`): the account's board, and the asks the user
+/// holds.
+#[derive(Debug, PartialEq, Serialize, TS)]
+#[ts(export)]
+pub struct AgentsPage {
+    pub board: Board,
+    pub asks: Vec<HeldAsk>,
+}
+
 /// Most agents `board` lists; it counts the rest.
 pub const BOARD_ROWS: usize = 200;
 /// An idle agent with no entry for this many days, and nothing newer below it, is counted on the
@@ -246,7 +525,8 @@ struct Found {
 /// turns know. Reads at most `BOARD_ROWS` agents' budgets and reports.
 pub fn board(conn: &Connection, scope: Scope, busy: &HashSet<i64>) -> rusqlite::Result<Board> {
     const SELECT: &str = "SELECT s.id, s.parent_id, s.role, s.title, s.agent_type, s.provider,
-               s.model, m.name AS machine, s.paused, s.awaiting_call_id, s.created_at,
+               s.model, m.name AS machine, s.paused, s.awaiting_call_id, s.awaiting_with,
+               s.created_at,
                (SELECT created_at FROM chat_entries WHERE session_id = s.id
                 ORDER BY id DESC LIMIT 1) AS newest,
                EXISTS (SELECT 1 FROM chat_timers WHERE session_id = s.id)
@@ -288,9 +568,11 @@ pub fn board(conn: &Connection, scope: Scope, busy: &HashSet<i64>) -> rusqlite::
             let created: String = row.get("created_at")?;
             let newest: Option<String> = row.get("newest")?;
             let paused = crate::sessions::paused_from_row(row)?;
+            let awaiting: Option<String> = row.get("awaiting_call_id")?;
+            let with: Option<i64> = row.get("awaiting_with")?;
             let state = board_state(
                 busy.contains(&id),
-                row.get("awaiting_call_id")?,
+                awaiting.map(|call_id| (call_id, with)),
                 paused,
                 row.get("waiting")?,
             );
@@ -339,16 +621,13 @@ pub fn board(conn: &Connection, scope: Scope, busy: &HashSet<i64>) -> rusqlite::
 /// background command, else nothing.
 fn board_state(
     busy: bool,
-    awaiting: Option<String>,
+    awaiting: Option<(String, Option<i64>)>,
     paused: Option<Paused>,
     waiting: bool,
 ) -> BoardState {
     match (busy, awaiting, paused) {
         (true, ..) => BoardState::Working,
-        (false, Some(call_id), _) => BoardState::Asking {
-            call_id,
-            held_by: None,
-        },
+        (false, Some((call_id, held_by)), _) => BoardState::Asking { call_id, held_by },
         (false, None, Some(why)) => BoardState::Paused { why },
         (false, None, None) if waiting => BoardState::Waiting,
         (false, None, None) => BoardState::Idle,
@@ -477,12 +756,13 @@ fn newest_report(conn: &Connection, id: i64, hirer: i64) -> rusqlite::Result<Opt
         .query_row(
             "SELECT text FROM (
                  SELECT id, text, 1 AS queued FROM chat_queue
-                 WHERE session_id = ?2 AND from_session_id = ?1
+                 WHERE session_id = ?2 AND from_session_id = ?1 AND text NOT LIKE ?3 || '%'
                  UNION ALL
                  SELECT id, text, 0 FROM chat_entries
                  WHERE session_id = ?2 AND from_session_id = ?1 AND kind = 'user'
+                   AND text NOT LIKE ?3 || '%'
              ) ORDER BY queued DESC, id DESC LIMIT 1",
-            params![id, hirer],
+            params![id, hirer, ASK],
             |row| row.get(0),
         )
         .optional()?
@@ -616,10 +896,11 @@ pub fn track_record(conn: &Connection, user: UserId) -> rusqlite::Result<Vec<Tra
          reports AS (
              SELECT e.from_session_id AS agent, e.text FROM chat_entries e
              JOIN hired h ON h.id = e.from_session_id AND e.session_id = h.parent_id
-             WHERE e.kind = 'user'
+             WHERE e.kind = 'user' AND e.text NOT LIKE ?4 || '%'
              UNION ALL
              SELECT q.from_session_id, q.text FROM chat_queue q
-             JOIN hired h ON h.id = q.from_session_id AND q.session_id = h.parent_id)
+             JOIN hired h ON h.id = q.from_session_id AND q.session_id = h.parent_id
+             WHERE q.text NOT LIKE ?4 || '%')
          SELECT kind, provider, model, COUNT(*) AS hired,
                 SUM((SELECT COUNT(*) FROM reports r WHERE r.agent = h.id)) AS reports,
                 SUM((SELECT COUNT(*) FROM reports r
@@ -633,7 +914,7 @@ pub fn track_record(conn: &Connection, user: UserId) -> rusqlite::Result<Vec<Tra
          ORDER BY hired DESC, kind, provider, model",
     )?
     .query_map(
-        params![user.0, format!("-{TRACK_DAYS} days"), REPORT],
+        params![user.0, format!("-{TRACK_DAYS} days"), REPORT, ASK],
         |row| {
             let spent: i64 = row.get("spent")?;
             Ok(TrackRecord {
@@ -825,7 +1106,7 @@ mod tests {
                 insert_agent(conn, 7, ann, None, "foreman", "+0 days");
                 insert_agent(conn, 9, bob, None, "foreman", "+0 days");
                 insert_agent(conn, 10, bob, Some(9), "worker", "+0 days");
-                crate::sessions::set_awaiting(conn, 3, "call-1")?;
+                crate::sessions::set_awaiting(conn, 3, "call-1", None)?;
                 crate::sessions::pause(conn, 4, Paused::Budget)?;
                 chat_store::queue_from(
                     conn,
@@ -975,6 +1256,87 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(seen, [true, true, false, false, true, false, false, false]);
+    }
+
+    /// An ask goes to the asker's hirer, with the ask queued in its chat; a protected one, or any
+    /// when the account sends asks to the user, goes to the user; past a hirer that may not
+    /// decide, to the one above. Only the holder's answer counts, and not after the user's.
+    #[tokio::test]
+    async fn an_ask_goes_to_the_first_hirer_that_may_decide_and_only_its_holder_answers() {
+        let db = crate::db::Db::open_in_memory().unwrap();
+        let (routes, queued, answers) = db
+            .call(|conn| {
+                let ann = crate::sessions::tests::insert_user(conn, "ann@example.com");
+                insert_agent(conn, 1, ann, None, "foreman", "+0 days");
+                insert_agent(conn, 2, ann, Some(1), "manager", "+0 days");
+                insert_agent(conn, 3, ann, Some(2), "worker", "+0 days");
+                let call = ToolCall {
+                    id: "a".into(),
+                    name: "shell_run".into(),
+                    arguments: r#"{"command":"ls"}"#.into(),
+                };
+                let policy = wait(conn, 3, &call, Ask::Policy)?;
+                let queued = chat_store::queued(conn, 2)?;
+                let protected = wait(conn, 3, &call, Ask::Protected)?;
+                conn.execute(
+                    r#"UPDATE chat_sessions SET tool_policies = '{"agents_decide":"deny"}'
+                       WHERE id = 2"#,
+                    [],
+                )?;
+                let past_the_manager = wait(conn, 3, &call, Ask::SentinelReferral)?;
+                conn.execute(
+                    "INSERT INTO director_settings (user_id, asks_go_to) VALUES (?1, 'user')",
+                    [ann.0],
+                )?;
+                let all_to_the_user = wait(conn, 3, &call, Ask::Policy)?;
+
+                crate::sessions::set_awaiting(conn, 3, "a", Some(2))?;
+                let not_the_holder = decided(conn, 1, 3, "a")?;
+                let another_call = decided(conn, 2, 3, "b")?;
+                // The user's answer comes first.
+                crate::sessions::clear_awaiting(conn, 3, "a")?;
+                let after_the_user =
+                    decided(conn, 2, 3, "a")? || passed(conn, 2, 3, "a", Holder::Agent(1))?;
+                crate::sessions::set_awaiting(conn, 3, "a", Some(2))?;
+                let moved = passed(conn, 2, 3, "a", Holder::Agent(1))?;
+                let now = ask_holder(conn, 3)?;
+                let decides = decided(conn, 1, 3, "a")?;
+                Ok((
+                    [policy, protected, past_the_manager, all_to_the_user],
+                    queued,
+                    (
+                        not_the_holder,
+                        another_call,
+                        after_the_user,
+                        moved,
+                        now,
+                        decides,
+                    ),
+                ))
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            routes,
+            [
+                Holder::Agent(2),
+                Holder::User,
+                Holder::Agent(1),
+                Holder::User
+            ]
+        );
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].from, Some(3));
+        assert!(
+            queued[0].text.starts_with(
+                "Ask from worker #3 (Agent 3), hired by manager #2 (Agent 2): it waits for a \
+                 decision on shell_run {\"command\":\"ls\"}.\nWhy it asks: its tool settings ask \
+                 before each shell_run.\nDecide with agents_decide"
+            ),
+            "{}",
+            queued[0].text
+        );
+        assert_eq!(answers, (false, false, false, true, Some(1), true));
     }
 
     fn reply(text: Option<&str>, calls: Vec<ToolCall>) -> Completion {

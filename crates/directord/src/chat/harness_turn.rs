@@ -328,11 +328,26 @@ pub(super) async fn drive_turn(
     if let Some((_, why)) = interrupted {
         notice(db, session, why).await?;
     }
-    if let Some(call_id) = turn.asked_user {
-        db.call(move |conn| sessions::set_awaiting(conn, session, &call_id))
-            .await?;
+    if let Some((call_id, why)) = turn.asked_user {
+        let call = turn.calls.get(&call_id).cloned().unwrap_or(ToolCall {
+            id: call_id,
+            name: "tool".to_owned(),
+            arguments: "{}".to_owned(),
+        });
+        db.call(move |conn| {
+            let tx = conn.transaction()?;
+            crate::agents::wait(&tx, session, &call, why)?;
+            tx.commit()
+        })
+        .await?;
     }
     Ok(())
+}
+
+/// Director's answer to a CLI's ask: its own now, or a wait for a decision, and why.
+enum Answered {
+    Now(Decision),
+    Waits(crate::agents::Ask),
 }
 
 /// What the turn does after an event.
@@ -354,9 +369,9 @@ struct Turn<'a> {
     stats: &'a mut TurnStats,
     /// The calls its replies carried, by id, for their results.
     calls: HashMap<String, ToolCall>,
-    /// The call the user must decide on: its result from the CLI isn't stored, so it stays
-    /// unanswered, as any chat's waiting call.
-    asked_user: Option<String>,
+    /// The call that waits for a decision, and why: its result from the CLI isn't stored, so it
+    /// stays unanswered, as any chat's waiting call.
+    asked_user: Option<(String, crate::agents::Ask)>,
     /// Its last stored reply, which the turn's tokens go on.
     last_reply: Option<i64>,
     /// The call the user allowed, which it may make again once without review.
@@ -439,7 +454,7 @@ impl Turn<'_> {
                 output,
                 is_error,
             } => {
-                if self.asked_user.as_deref() == Some(call_id.as_str()) {
+                if self.asked_user.as_ref().map(|(id, _)| id) == Some(&call_id) {
                     return Ok(Next::Go);
                 }
                 let call = self.calls.get(&call_id).cloned().unwrap_or(ToolCall {
@@ -455,11 +470,16 @@ impl Turn<'_> {
                 Next::Go
             }
             Event::Ask(ask) => {
-                let decision = self.decide(&ask).await?;
-                if matches!(decision, Decision::Deny { interrupt: true, ref why } if why == WAITING)
-                {
-                    self.asked_user = Some(ask.call_id.clone());
-                }
+                let decision = match self.decide(&ask).await? {
+                    Answered::Now(decision) => decision,
+                    Answered::Waits(why) => {
+                        self.asked_user = Some((ask.call_id.clone(), why));
+                        Decision::Deny {
+                            why: WAITING.to_owned(),
+                            interrupt: true,
+                        }
+                    }
+                };
                 Next::Write(cli.answer(&ask, &decision))
             }
             Event::Usage(Usage {
@@ -508,28 +528,25 @@ impl Turn<'_> {
             .await
     }
 
-    /// Director's answer to what the CLI asks, as it decides its own tools' calls.
-    async fn decide(&mut self, ask: &Ask) -> rusqlite::Result<Decision> {
+    /// Director's answer to what the CLI asks, as it decides its own tools' calls, or that the
+    /// call waits for a decision, and why.
+    async fn decide(&mut self, ask: &Ask) -> rusqlite::Result<Answered> {
         let settings = self.settings;
-        let ask_user = || Decision::Deny {
-            why: WAITING.to_owned(),
-            interrupt: true,
-        };
         if self.allowed_once.as_ref() == Some(&ask.asked) {
             self.allowed_once = None;
-            return Ok(Decision::Allow);
+            return Ok(Answered::Now(Decision::Allow));
         }
         match &ask.asked {
             Asked::Command { command, cwd } => {
                 let policy = settings.tools.policy("shell_run");
                 if settings.tools.is_hidden("shell") || policy == Policy::Deny {
-                    return Ok(Decision::Deny {
+                    return Ok(Answered::Now(Decision::Deny {
                         why: "Director's settings for this chat deny running commands.".to_owned(),
                         interrupt: false,
-                    });
+                    }));
                 }
                 if policy == Policy::Ask {
-                    return Ok(ask_user());
+                    return Ok(Answered::Waits(crate::agents::Ask::Policy));
                 }
                 let call = ToolCall {
                     id: ask.call_id.clone(),
@@ -551,15 +568,15 @@ impl Turn<'_> {
                 Ok(match reviewed.verdict {
                     Verdict::Allow => {
                         self.stats.denials_in_a_row = 0;
-                        Decision::Allow
+                        Answered::Now(Decision::Allow)
                     }
-                    Verdict::AskUser => ask_user(),
+                    Verdict::AskUser => Answered::Waits(crate::agents::Ask::SentinelReferral),
                     Verdict::Deny => {
                         self.stats.denials_in_a_row += 1;
-                        Decision::Deny {
+                        Answered::Now(Decision::Deny {
                             why: format!("Director's sentinel denied this: {}", reviewed.reason),
                             interrupt: self.stats.denials_in_a_row >= sentinel::DENIALS_IN_A_ROW,
-                        }
+                        })
                     }
                 })
             }
@@ -570,10 +587,10 @@ impl Turn<'_> {
                 };
                 let policy = settings.tools.policy(tool);
                 if settings.tools.is_hidden("files") || policy == Policy::Deny {
-                    return Ok(Decision::Deny {
+                    return Ok(Answered::Now(Decision::Deny {
                         why: format!("Director's settings for this chat deny {doing} files."),
                         interrupt: false,
-                    });
+                    }));
                 }
                 let os = settings
                     .machine
@@ -583,9 +600,11 @@ impl Turn<'_> {
                     || paths
                         .iter()
                         .any(|path| harness::outside_or_protected(os, &settings.folders, path));
+                // A path outside the folders or protected is the user's alone.
                 Ok(match (policy, asks) {
-                    (Policy::Allow, false) => Decision::Allow,
-                    _ => ask_user(),
+                    (Policy::Allow, false) => Answered::Now(Decision::Allow),
+                    (_, true) => Answered::Waits(crate::agents::Ask::Protected),
+                    (_, false) => Answered::Waits(crate::agents::Ask::Policy),
                 })
             }
         }

@@ -1256,11 +1256,17 @@ impl Chat {
         Ok(sessions)
     }
 
-    /// Every agent of `user`'s, with what each is doing (`agents::board`).
-    pub async fn board(&self, user: UserId) -> rusqlite::Result<agents::Board> {
+    /// Every agent of `user`'s, with what each is doing (`agents::board`), and the asks `user`
+    /// holds (`agents::held_asks`).
+    pub async fn agents_page(&self, user: UserId) -> rusqlite::Result<agents::AgentsPage> {
         let busy = self.lock().busy();
         self.db
-            .call(move |conn| agents::board(conn, agents::Scope::Account(user), &busy))
+            .call(move |conn| {
+                Ok(agents::AgentsPage {
+                    board: agents::board(conn, agents::Scope::Account(user), &busy)?,
+                    asks: agents::held_asks(conn, user)?,
+                })
+            })
             .await
     }
 
@@ -2572,8 +2578,18 @@ impl Chat {
     /// the report waits for its next turn. While one of its agents works, it doesn't report: that
     /// agent's report wakes it, and it reports when that turn ends. An agent that waits to be
     /// woken (`sessions::waiting`) counts as working, so it doesn't report either: it does when
-    /// the turn its wake starts ends with nothing to wait for.
+    /// the turn its wake starts ends with nothing to wait for. So does one whose ask is held above
+    /// this agent (`agents::waits_above`): it reports once that is decided. A session that waits
+    /// on an ask an agent holds returns that agent instead, whose chat its ask was queued in when
+    /// the wait began (`agents::wait`).
     async fn report(&self, id: i64) -> rusqlite::Result<Option<i64>> {
+        let holder = self
+            .db
+            .call(move |conn| agents::ask_holder(conn, id))
+            .await?;
+        if holder.is_some() {
+            return Ok(holder);
+        }
         let found = self
             .db
             .call(move |conn| match agents::agent(conn, id)? {
@@ -2581,7 +2597,9 @@ impl Chat {
                     let hired = agents::hired_by(conn, id)?;
                     let mut waiting = sessions::waiting(conn, id)?;
                     for child in &hired {
-                        waiting = waiting || sessions::waiting(conn, child.id)?;
+                        waiting = waiting
+                            || sessions::waiting(conn, child.id)?
+                            || agents::waits_above(conn, child.id, id)?;
                     }
                     Ok(Some((agent, parent, hired, waiting)))
                 }
@@ -3819,10 +3837,14 @@ async fn answer_pending(
                 CallStep::Answered => *denials = 0,
                 CallStep::Denied => *denials += 1,
                 CallStep::Locked => locked = true,
-                CallStep::Waiting => {
-                    let call_id = call.id.clone();
-                    db.call(move |conn| sessions::set_awaiting(conn, session, &call_id))
-                        .await?;
+                CallStep::Waiting(ask) => {
+                    let call = call.clone();
+                    db.call(move |conn| {
+                        let tx = conn.transaction()?;
+                        agents::wait(&tx, session, &call, ask)?;
+                        tx.commit()
+                    })
+                    .await?;
                     return Ok(false);
                 }
             }
@@ -3855,9 +3877,9 @@ enum CallStep {
     Answered,
     /// The sentinel denied the call; its result says why.
     Denied,
-    /// The call waits for the user: its policy is ask, its path is protected, or the sentinel
-    /// left it to them.
-    Waiting,
+    /// The call waits for a decision, for the reason given: its policy is ask, its path is
+    /// protected, or the sentinel left it to the user (`agents::wait` says who decides).
+    Waiting(agents::Ask),
     /// The machine is locked: the call didn't run, and the turn ends.
     Locked,
 }
@@ -3964,7 +3986,10 @@ async fn run_tool(
         && !approved
         && !matches!(tool, Tool::File(_) | Tool::Shell(_) | Tool::Start(_))
     {
-        return Ok(CallStep::Waiting);
+        return Ok(CallStep::Waiting(match guarded {
+            true => agents::Ask::Protected,
+            false => agents::Ask::Policy,
+        }));
     }
     let command = match &tool {
         Tool::Shell(shell) => Some(shell.command.clone()),
@@ -3976,6 +4001,9 @@ async fn run_tool(
         _ => None,
     };
     let file_writes = matches!(&tool, Tool::File(file) if file.writes());
+    // A machine doesn't say whether a file tool asks for its policy or a protected name, so its
+    // ask is the user's alone (`agents::Ask::Protected`).
+    let file_tool = matches!(&tool, Tool::File(_));
     let mcp_arguments = match &tool {
         Tool::Mcp { arguments } => Some(arguments.clone()),
         _ => None,
@@ -4005,6 +4033,10 @@ async fn run_tool(
         }
         Tool::Delegate(delegation) => {
             chat.delegate(session, settings, call, delegation).await?;
+            return Ok(CallStep::Answered);
+        }
+        Tool::Decide(decision) => {
+            chat.decide_for(session, call, decision).await?;
             return Ok(CallStep::Answered);
         }
         Tool::Overview => {
@@ -4113,7 +4145,7 @@ async fn run_tool(
             }
             match reviewed.verdict {
                 Verdict::Allow => Some(reviewed.id),
-                Verdict::AskUser => return Ok(CallStep::Waiting),
+                Verdict::AskUser => return Ok(CallStep::Waiting(agents::Ask::SentinelReferral)),
                 Verdict::Deny => return deny(db, session, call, &reviewed).await,
             }
         }
@@ -4203,7 +4235,10 @@ async fn run_tool(
                 // A file write its policy allows asks because its name is protected. The
                 // sentinel reviews it first, for the summary the user is asked with.
                 if !(file_writes && policy == Policy::Allow && !approved) {
-                    return Ok(CallStep::Waiting);
+                    return Ok(CallStep::Waiting(match file_tool {
+                        true => agents::Ask::Protected,
+                        false => agents::Ask::Policy,
+                    }));
                 }
                 let reviewed = env
                     .sentinel
@@ -4221,7 +4256,7 @@ async fn run_tool(
                         continue;
                     }
                     (_, Verdict::Deny) => return deny(db, session, call, &reviewed).await,
-                    _ => return Ok(CallStep::Waiting),
+                    _ => return Ok(CallStep::Waiting(agents::Ask::Protected)),
                 }
             }
             Ok(
@@ -4379,7 +4414,7 @@ pub fn routes() -> Router<Arc<Chat>> {
         .route("/sessions/{id}/context", get(context))
         .route("/sessions/{id}/events", get(events))
         .route("/tools", get(list_tools))
-        .route("/agents", get(board))
+        .route("/agents", get(agents_page))
 }
 
 /// The session as it changes while its turn runs, as server-sent events (see `Follow`):
@@ -4445,12 +4480,13 @@ async fn list(
     Ok(Json(chat.sessions(user).await?))
 }
 
-/// `GET /api/agents`: every agent of the signed-in account's, with what each is doing.
-async fn board(
+/// `GET /api/agents`: every agent of the signed-in account's, with what each is doing, and the
+/// asks that wait for the user.
+async fn agents_page(
     State(chat): State<Arc<Chat>>,
     Extension(user): Extension<UserId>,
-) -> Result<Json<agents::Board>, ApiError> {
-    Ok(Json(chat.board(user).await?))
+) -> Result<Json<agents::AgentsPage>, ApiError> {
+    Ok(Json(chat.agents_page(user).await?))
 }
 
 /// Server-sent events: `sessions`, the whole list as `GET /api/sessions` gives it, at once and
@@ -8232,6 +8268,7 @@ mod tests {
                 "notes_edit",
                 "agents_delegate",
                 "agents_overview",
+                "agents_decide",
                 "wake_after"
             ]
         );
@@ -8437,32 +8474,32 @@ mod tests {
         };
         assert_eq!(
             patch(json!({})).await,
-            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "wake_after": "allow" }),
+            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow" }),
             "every tool shows, allow by default"
         );
         assert_eq!(
             patch(json!({ "tool_policies": { "files_write": "ask" } })).await,
-            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "wake_after": "allow" })
+            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow" })
         );
         // The next PATCH names other tools: write_file keeps its policy.
         assert_eq!(
             patch(json!({ "tool_policies": { "usage_openrouter_credits": "deny", "history_search": "ask" } }))
                 .await,
-            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "wake_after": "allow" })
+            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow" })
         );
         // Naming a tool sets it, allow included, and the others stay.
         assert_eq!(
             patch(json!({ "tool_policies": { "files_write": "allow" } })).await,
-            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "wake_after": "allow" })
+            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow" })
         );
         // Other fields, and an empty map, leave them be.
         assert_eq!(
             patch(json!({ "model": "a/b", "hidden_toolsets": ["usage"] })).await,
-            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "wake_after": "allow" })
+            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow" })
         );
         assert_eq!(
             patch(json!({ "tool_policies": {} })).await,
-            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "wake_after": "allow" })
+            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow" })
         );
     }
 
@@ -9048,7 +9085,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
 
-        h.db.call(|conn| sessions::set_awaiting(conn, SESSION, "c"))
+        h.db.call(|conn| sessions::set_awaiting(conn, SESSION, "c", None))
             .await
             .unwrap();
         let (status, body) = call(
@@ -10017,6 +10054,7 @@ mod tests {
                 ("shell_stop", true),
                 ("agents_delegate", true),
                 ("agents_overview", false),
+                ("agents_decide", true),
                 ("wake_after", true)
             ]
         );
@@ -13180,7 +13218,7 @@ mod tests {
     }
 
     async fn wait_on(h: &Harness, session: i64, call_id: &'static str) {
-        h.db.call(move |conn| sessions::set_awaiting(conn, session, call_id))
+        h.db.call(move |conn| sessions::set_awaiting(conn, session, call_id, None))
             .await
             .unwrap();
     }
@@ -13303,7 +13341,7 @@ mod tests {
                              '[{\"id\":\"a\",\"name\":\"get_budget\",\"arguments\":\"{}\"}]')",
                     [],
                 )?;
-                sessions::set_awaiting(conn, 1, "a")?;
+                sessions::set_awaiting(conn, 1, "a", None)?;
                 Ok(user)
             })
             .await
@@ -13503,6 +13541,21 @@ mod tests {
         .unwrap();
     }
 
+    /// Sends `h.user`'s hired agents' asks straight to the user, as every ask went before
+    /// (`director::AsksGoTo::User`).
+    async fn asks_go_to_the_user(h: &Harness) {
+        let user = h.user;
+        h.db.call(move |conn| {
+            conn.execute(
+                "INSERT INTO director_settings (user_id, asks_go_to) VALUES (?1, 'user')
+                 ON CONFLICT (user_id) DO UPDATE SET asks_go_to = 'user'",
+                [user.0],
+            )
+        })
+        .await
+        .unwrap();
+    }
+
     /// Sets the tool settings of `h.user`'s Director (`director`), as stored: `hidden` and
     /// `policies` are JSON.
     async fn set_director_tools(h: &Harness, hidden: &'static str, policies: &'static str) {
@@ -13680,7 +13733,8 @@ mod tests {
         script.extend([review_reply("deny", "high"), text_reply("Understood.")]);
         let mut h = harness(script).await;
         read_prices_from_the_fake(&mut h);
-        make_foreman(&h, SESSION, 10_000_000).await;
+        // Room for the Director's prompt and tools at the fake's prices, about $0.005 of it.
+        make_foreman(&h, SESSION, 20_000_000).await;
         let ws = h.files.path().join("ws");
         let folders = json!([dunce::canonicalize(&ws).unwrap()]).to_string();
         h.db.call(move |conn| {
@@ -13914,6 +13968,7 @@ mod tests {
         .await;
         read_prices_from_the_fake(&mut h);
         make_foreman(&h, SESSION, 100_000_000).await;
+        asks_go_to_the_user(&h).await;
         let worker = hire(&h, SESSION, "worker", 50_000_000).await;
         patch_tools(
             &h,
@@ -13945,6 +14000,297 @@ mod tests {
                 ),
                 Some(worker)
             )
+        );
+    }
+
+    /// One turn per message, so no two turns call the fake at once and the script's order holds.
+    fn one_call_a_turn() -> TurnLimits {
+        TurnLimits {
+            model_calls: 1,
+            ..retrying_after(Duration::ZERO)
+        }
+    }
+
+    /// A worker's ask goes to the manager that hired it, which the board shows holding it; the
+    /// manager allows it, and the call runs in the worker's turn, which goes on and reports.
+    #[tokio::test]
+    async fn a_worker_s_ask_goes_to_its_manager_which_allows_it() {
+        // Sessions 2 and 3: the manager and its worker.
+        let allow = json!({ "agent": 3, "call": "a", "decision": "allow",
+                            "note": "Reading is fine." });
+        let decide = gated(vec![calls_reply(&[(
+            "d",
+            "agents_decide",
+            &allow.to_string(),
+        )])]);
+        let mut script = vec![
+            vendor_model_prices(),
+            calls_reply(&[("a", "history_search", SEARCH)]),
+        ];
+        script.extend(decide.replies);
+        script.extend([
+            text_reply("Found it."),
+            text_reply("Done."),
+            text_reply("Noted."),
+        ]);
+        let mut h = harness(script).await;
+        read_prices_from_the_fake_limited(&mut h, one_call_a_turn());
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let manager = hire(&h, SESSION, "manager", 50_000_000).await;
+        let worker = hire(&h, manager, "worker", 10_000_000).await;
+        assert_eq!((manager, worker), (2, 3), "the script names these ids");
+        patch_tools(
+            &h,
+            worker,
+            json!({ "tool_policies": { "history_search": "ask" } }),
+        )
+        .await;
+
+        brief_by_hand(&h, worker, manager).await;
+        decide.arrived.wait(0).await;
+        // The manager is deciding: the worker waits on it, and its chat has the ask.
+        let waiting =
+            h.db.call(move |conn| {
+                conn.query_row(
+                    "SELECT awaiting_call_id, awaiting_with FROM chat_sessions WHERE id = ?1",
+                    [worker],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?)),
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(waiting, ("a".to_owned(), Some(manager)));
+        let page = h.chat.agents_page(h.user).await.unwrap();
+        let held = page.board.agents.iter().find(|a| a.id == worker).unwrap();
+        assert_eq!(
+            held.state,
+            agents::BoardState::Asking {
+                call_id: "a".into(),
+                held_by: Some(manager)
+            }
+        );
+        assert!(page.asks.is_empty(), "{:?}", page.asks);
+        let ChatEntry::User { text, from, .. } = &h.transcript_of(manager).await[0] else {
+            panic!("the ask first")
+        };
+        assert_eq!(*from, Some(worker));
+        assert!(
+            text.starts_with(
+                "Ask from worker #3 (hired), hired by manager #2 (hired): it waits for a \
+                 decision on history_search {\"pattern\":\"x\"}.\nWhy it asks: its tool \
+                 settings ask before each history_search.\nDecide with agents_decide {\"agent\": \
+                 3, \"call\": \"a\","
+            ),
+            "{text}"
+        );
+
+        decide.gates[0].notify_one();
+        until(&h, SESSION, &["user", "assistant"]).await;
+        h.chat.wait_idle().await;
+        let worked = h.transcript_of(worker).await;
+        assert_eq!(
+            kinds(&worked),
+            ["user", "assistant", "notice", "tool_result", "assistant"]
+        );
+        assert_eq!(
+            notice_text(&worked[2]),
+            "Allowed by manager #2 (hired): Reading is fine."
+        );
+        let results = results(&h.transcript_of(manager).await);
+        assert_eq!(
+            results[0].1,
+            "Allowed: worker #3 (hired) runs the call now, and its report comes back as usual."
+        );
+        let reported = h.transcript_of(manager).await;
+        assert!(
+            reported
+                .iter()
+                .any(|e| matches!(e, ChatEntry::User { text, .. }
+                if text == "Report from worker #3 (hired):\n\nFound it.")),
+            "{:?}",
+            kinds(&reported)
+        );
+    }
+
+    /// An ask passed up from the manager reaches the Director, and from it the user: the manager
+    /// doesn't report meanwhile, the Agents page lists the ask with who passed it and why, and the
+    /// user's Allow runs it.
+    #[tokio::test]
+    async fn an_ask_passed_up_twice_reaches_the_user_whose_allow_runs_it() {
+        let pass = |note: &str| {
+            json!({ "agent": 3, "call": "a", "decision": "pass", "note": note }).to_string()
+        };
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            calls_reply(&[("a", "history_search", SEARCH)]),
+            calls_reply(&[("p1", "agents_decide", &pass("Not mine."))]),
+            calls_reply(&[("p2", "agents_decide", &pass("Your call."))]),
+            text_reply("Found it."),
+            text_reply("Done."),
+            text_reply("Noted."),
+        ])
+        .await;
+        read_prices_from_the_fake_limited(&mut h, one_call_a_turn());
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let manager = hire(&h, SESSION, "manager", 50_000_000).await;
+        let worker = hire(&h, manager, "worker", 10_000_000).await;
+        assert_eq!((manager, worker), (2, 3), "the script names these ids");
+        patch_tools(
+            &h,
+            worker,
+            json!({ "tool_policies": { "history_search": "ask" } }),
+        )
+        .await;
+
+        brief_by_hand(&h, worker, manager).await;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let asks = loop {
+            let page = h.chat.agents_page(h.user).await.unwrap();
+            if !page.asks.is_empty() {
+                break page.asks;
+            }
+            assert!(Instant::now() < deadline, "the ask never reached the user");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        h.chat.wait_idle().await;
+        assert_eq!(asks.len(), 1);
+        let ask = &asks[0];
+        assert_eq!(
+            (
+                ask.session,
+                ask.call_id.as_str(),
+                ask.tool.as_str(),
+                ask.arguments.as_str()
+            ),
+            (worker, "a", "history_search", SEARCH)
+        );
+        assert_eq!(
+            ask.notes,
+            [
+                "Passed up by manager #2 (hired) to director #1 (test): Not mine.",
+                "Passed up by director #1 (test) to the user: Your call.",
+            ]
+        );
+        // The Director's ask says who passed it to it.
+        let ChatEntry::User { text, .. } = &h.transcript().await[0] else {
+            panic!("the ask first")
+        };
+        assert!(
+            text.contains("\nPassed up by manager #2 (hired) to director #1 (test): Not mine.\n"),
+            "{text}"
+        );
+        // The manager waits on its worker's ask: no report of its yet.
+        assert!(
+            !h.transcript()
+                .await
+                .iter()
+                .any(|e| matches!(e, ChatEntry::User { text, .. }
+                if text.starts_with("Report from manager"))),
+            "{:?}",
+            kinds(&h.transcript().await)
+        );
+
+        let allow = Decision {
+            call_id: "a".into(),
+            allow: true,
+        };
+        h.chat.decide(h.user, worker, allow).await.unwrap();
+        until(
+            &h,
+            SESSION,
+            &[
+                "user",
+                "assistant",
+                "tool_result",
+                "notice",
+                "user",
+                "assistant",
+            ],
+        )
+        .await;
+        h.chat.wait_idle().await;
+        // Each pass left a notice in the worker's chat, where the call is.
+        assert_eq!(
+            kinds(&h.transcript_of(worker).await),
+            [
+                "user",
+                "assistant",
+                "notice",
+                "notice",
+                "tool_result",
+                "assistant"
+            ]
+        );
+    }
+
+    /// The holder of an ask denies it with a note, which the worker's call gets as its error; an
+    /// answer naming a call the agent doesn't wait on, or an agent that doesn't ask, changes
+    /// nothing.
+    #[tokio::test]
+    async fn a_hirer_denies_an_ask_and_a_stale_answer_is_refused() {
+        let decide = |agent: i64, call: &str, decision: &str| {
+            json!({ "agent": agent, "call": call, "decision": decision, "note": "Not now." })
+                .to_string()
+        };
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            calls_reply(&[("a", "history_search", SEARCH)]),
+            calls_reply(&[
+                ("d1", "agents_decide", &decide(2, "zzz", "allow")),
+                ("d2", "agents_decide", &decide(99, "a", "allow")),
+                ("d3", "agents_decide", &decide(2, "a", "deny")),
+            ]),
+            text_reply("Denied."),
+            text_reply("Noted."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let worker = hire(&h, SESSION, "worker", 10_000_000).await;
+        assert_eq!(worker, 2, "the script names this id");
+        patch_tools(
+            &h,
+            worker,
+            json!({ "tool_policies": { "history_search": "ask" } }),
+        )
+        .await;
+
+        brief_by_hand(&h, worker, SESSION).await;
+        until(&h, worker, &["user", "assistant", "tool_result", "notice"]).await;
+        h.chat.wait_idle().await;
+        let got = results(&h.transcript().await);
+        let stale = |agent: i64, call: &str| {
+            format!(
+                "agent #{agent} doesn't wait on call {call:?} for you: it was decided already, or \
+                 the ask isn't yours; agents_overview shows who holds each one"
+            )
+        };
+        assert_eq!(
+            got[..3],
+            [
+                ("d1".to_owned(), stale(2, "zzz"), true),
+                ("d2".to_owned(), stale(99, "a"), true),
+                (
+                    "d3".to_owned(),
+                    "Denied: worker #2 (hired)'s call has your note as its error, and its turn \
+                     ended; its report comes back as usual."
+                        .to_owned(),
+                    false
+                ),
+            ]
+        );
+        let worked = h.transcript_of(worker).await;
+        assert_eq!(
+            results(&worked),
+            [(
+                "a".to_owned(),
+                "denied by director #1 (test): Not now.".to_owned(),
+                true
+            )]
+        );
+        assert_eq!(
+            notice_text(&worked[3]),
+            "Stopped: a tool call was denied by director #1 (test)."
         );
     }
 
@@ -14280,8 +14626,15 @@ mod tests {
         h.say("Get the notes written.").await;
         let foreman_tools = h.request_tools(1).unwrap();
         assert!(
-            foreman_tools
-                .ends_with(&["agents_delegate", "agents_overview", "wake_after"].map(String::from))
+            foreman_tools.ends_with(
+                &[
+                    "agents_delegate",
+                    "agents_overview",
+                    "agents_decide",
+                    "wake_after"
+                ]
+                .map(String::from)
+            )
         );
         let [worker] = hired_by(&h, SESSION).await[..] else {
             panic!("one worker hired")
@@ -14690,6 +15043,7 @@ mod tests {
         std::fs::write(ws.join("notes.md"), "notes\n").unwrap();
         // The committer gets the Director's policies: its commit waits for the user.
         set_director_tools(&h, "[]", r#"{"shell_run":"ask"}"#).await;
+        asks_go_to_the_user(&h).await;
         h.say("Commit the notes.").await;
         let [committer] = hired_by(&h, SESSION).await[..] else {
             panic!("one agent hired")
@@ -14775,7 +15129,7 @@ mod tests {
         assert!(
             !tools
                 .iter()
-                .any(|t| t == "agents_delegate" || t == "agents_overview"),
+                .any(|t| t == "agents_delegate" || t == "agents_overview" || t == "agents_decide"),
             "{tools:?}"
         );
         assert!(hired_by(&h, worker).await.is_empty());
@@ -15530,8 +15884,12 @@ mod tests {
             );
             let names: Vec<&str> = frozen.tools.iter().map(|tool| tool.name.as_str()).collect();
             assert!(
-                names.ends_with(&["agents_delegate", "agents_overview", "wake_after"])
-                    && names.contains(&"notes_edit"),
+                names.ends_with(&[
+                    "agents_delegate",
+                    "agents_overview",
+                    "agents_decide",
+                    "wake_after"
+                ]) && names.contains(&"notes_edit"),
                 "{names:?}"
             );
         }
@@ -15599,6 +15957,7 @@ mod tests {
                 "usage_openrouter_credits",
                 "agents_delegate",
                 "agents_overview",
+                "agents_decide",
                 "wake_after"
             ]
         );

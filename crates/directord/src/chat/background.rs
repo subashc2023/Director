@@ -77,7 +77,7 @@ impl Chat {
                 Some(Outcome::error(format!("not started on {name}: {why}"))),
                 CallStep::Answered,
             ),
-            Ok(Answer::NeedsApproval) => (None, CallStep::Waiting),
+            Ok(Answer::NeedsApproval) => (None, CallStep::Waiting(agents::Ask::Policy)),
             Ok(Answer::NeedsUnlock) => (
                 Some(Outcome::error(machines::NOT_RUN_LOCKED)),
                 CallStep::Locked,

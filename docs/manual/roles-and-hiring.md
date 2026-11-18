@@ -8,7 +8,8 @@ Every chat is one of three kinds:
   settings and the team wiki; nothing else carries from one to another.
 - A manager owns its folders across briefs, and hires workers for the building.
 - A worker does one job, its brief, and reports. It hires no one and can't ask the user anything:
-  when it is blocked, it stops and says so in its report.
+  when it is blocked, it stops and says so in its report. A tool call of its that needs a decision
+  waits for the agent that hired it (Asks, below).
 
 Agents go at most 6 levels below the Director: managers on the first five, workers on any of them.
 So a manager may hire managers, which may hire managers in turn, and any of them may hire workers.
@@ -83,3 +84,27 @@ every agent past the first 200.
 
 Agents' messages may start at most 100 turns in a tree of agents since the user last wrote in it;
 the next pauses the chat until the user writes again, so nothing loops unwatched.
+
+## Asks
+
+When a hired agent's tool call needs a decision (its policy is ask, or the sentinel leaves it to
+the user), the agent's turn stops, and the ask comes to the agent that hired it: a message that
+names the agent, the call and why it asks. Answer it with agents_decide:
+
+- allow: the call runs, and the agent's turn goes on;
+- deny: the call gets your note as its error, and the agent's turn ends, so it reports;
+- pass: the ask goes to the agent that hired you, or, from a chat with the Director, to the user.
+
+Allow only what the agent's brief needs and you would do yourself. Pass anything irreversible,
+outward-facing, spending money, touching secrets or outside the brief.
+
+```agents_decide
+{"agent": 12, "call": "call_9f2", "decision": "pass", "note": "It pushes to the shared remote."}
+```
+
+Some asks go straight to the user: a file tool's (its machine doesn't say whether the name is
+protected), a harness worker's file outside its folders, a change to the wiki's index, agents/ or
+skills/ pages, and a change to the agents or soul note. So does every ask when the user sends them
+all to themselves (Settings, Director). The user may answer any ask first; agents_decide then says
+it was decided. A turn you allow is an agent's turn: it counts against the turns agents may run
+without the user, and past them the ask goes to the user.

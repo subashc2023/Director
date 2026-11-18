@@ -175,6 +175,10 @@ pub struct Session {
     /// set, send `POST /api/sessions/:id/decision`. It is set when the turn ends, so a client
     /// that sees `running: false` also sees it.
     pub awaiting_approval: Option<String>,
+    /// The agent that holds the decision on `awaiting_approval` now: one above, which may allow,
+    /// deny or pass it on (`agents_decide`); `null` while it is the user's. The user may decide
+    /// either way.
+    pub awaiting_with: Option<i64>,
     /// A `providers` id: where the session's model calls go and whose key pays. A change
     /// applies from the session's next model call.
     pub provider: String,
@@ -505,7 +509,7 @@ pub struct Settings {
 /// without one), and its running jobs (`jobs`) as `jobs_json`, a JSON array. Also a `RETURNING`
 /// clause's, so the timer's and the jobs' are subqueries rather than joins.
 const COLUMNS: &str = "id, title, role, budget_nanos, parent_id, paused, model, hidden_toolsets, \
-                       tool_policies, awaiting_call_id, provider, model_machine_id, effort, \
+                       tool_policies, awaiting_call_id, awaiting_with, provider, model_machine_id, effort, \
                        max_output_tokens, folders, machine_id, team_id, created_at, updated_at, \
                        agent_type, starred_at, archived_at, \
                        (SELECT due_at FROM chat_timers WHERE session_id = chat_sessions.id) \
@@ -546,6 +550,7 @@ fn session_from_row(row: &rusqlite::Row) -> rusqlite::Result<Session> {
             .all(|toolset| tools.is_hidden(toolset)),
         hidden_toolsets: tools.hidden_toolsets,
         awaiting_approval: row.get("awaiting_call_id")?,
+        awaiting_with: row.get("awaiting_with")?,
         provider: row.get("provider")?,
         model_machine_id: row.get("model_machine_id")?,
         effort: effort_from_row(row)?,
@@ -1101,11 +1106,17 @@ pub fn move_agents(conn: &Connection, id: i64, team: i64) -> rusqlite::Result<()
     Ok(())
 }
 
-/// Records that the session's stopped turn waits for the user to decide on call `call_id`.
-pub fn set_awaiting(conn: &Connection, id: i64, call_id: &str) -> rusqlite::Result<()> {
+/// Records that the session's stopped turn waits for a decision on call `call_id`: the user's, or
+/// agent `with`'s, which may pass it on (`agents::wait`).
+pub fn set_awaiting(
+    conn: &Connection,
+    id: i64,
+    call_id: &str,
+    with: Option<i64>,
+) -> rusqlite::Result<()> {
     conn.execute(
-        "UPDATE chat_sessions SET awaiting_call_id = ?2 WHERE id = ?1",
-        params![id, call_id],
+        "UPDATE chat_sessions SET awaiting_call_id = ?2, awaiting_with = ?3 WHERE id = ?1",
+        params![id, call_id, with],
     )?;
     Ok(())
 }
@@ -1142,7 +1153,7 @@ pub fn set_running(conn: &Connection, id: i64, call_id: Option<&str>) -> rusqlit
 /// Clears the wait if the session is waiting on `call_id`; whether it was.
 pub fn clear_awaiting(conn: &Connection, id: i64, call_id: &str) -> rusqlite::Result<bool> {
     let changed = conn.execute(
-        "UPDATE chat_sessions SET awaiting_call_id = NULL
+        "UPDATE chat_sessions SET awaiting_call_id = NULL, awaiting_with = NULL
          WHERE id = ?1 AND awaiting_call_id = ?2",
         params![id, call_id],
     )?;
@@ -1554,6 +1565,7 @@ pub mod tests {
                     ("shell_stop", Policy::Allow),
                     ("agents_delegate", Policy::Allow),
                     ("agents_overview", Policy::Allow),
+                    ("agents_decide", Policy::Allow),
                     ("wake_after", Policy::Allow),
                 ])
             );
@@ -1623,7 +1635,7 @@ pub mod tests {
                 CallOptions::default(),
             )?
             .id;
-            set_awaiting(conn, id, "call-1")?;
+            set_awaiting(conn, id, "call-1", None)?;
             assert_eq!(
                 get(conn, ann, id)?.unwrap().awaiting_approval.as_deref(),
                 Some("call-1")

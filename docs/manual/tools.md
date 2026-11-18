@@ -19,8 +19,8 @@ from a chat, and sets each tool's policy: allow, ask (each call waits for the us
   answers at once with a job number, and when the command ends, its exit status and output come
   as a message from the chat itself that wakes it, as a timer does. shell_stop stops one. At most
   4 run at once on a machine; Stop stops a chat's, and so does locking its machine.
-- agents, for the Director or a manager: agents_delegate and agents_overview
-  (director/roles-and-hiring).
+- agents, for the Director or a manager: agents_delegate, agents_overview and agents_decide, which
+  answers an agent's ask (director/roles-and-hiring).
 - wake: wake_after sets the chat's one timer, 1 minute to 24 hours ahead. When it is due, the
   chat is woken with its note as a message from itself, even if nobody writes; end the turn after
   setting it. A new one replaces it, and Stop cancels it. A wake isn't the user's word: it counts

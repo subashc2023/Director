@@ -24,6 +24,51 @@ use crate::tools::{self, Policy, ToolSettings};
 /// chat it made a Director's the same.
 pub const DEFAULT_ALLOWANCE_NANOS: i64 = 5_000_000_000;
 
+/// Who answers a hired agent's ask first (`agents::wait`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum AsksGoTo {
+    /// The agent that hired it, which may allow, deny or pass it up, to the user at the top.
+    #[default]
+    Hirer,
+    /// The user, as every ask did before.
+    User,
+}
+
+impl AsksGoTo {
+    /// The name stored in `director_settings.asks_go_to`.
+    fn as_str(self) -> &'static str {
+        match self {
+            AsksGoTo::Hirer => "hirer",
+            AsksGoTo::User => "user",
+        }
+    }
+}
+
+/// Who answers `user`'s hired agents' asks first; the hirer until they change it.
+pub fn asks_go_to(conn: &Connection, user: UserId) -> rusqlite::Result<AsksGoTo> {
+    let stored: Option<String> = conn
+        .query_row(
+            "SELECT asks_go_to FROM director_settings WHERE user_id = ?1",
+            [user.0],
+            |row| row.get(0),
+        )
+        .optional()?;
+    stored.map_or(Ok(AsksGoTo::default()), |name| {
+        [AsksGoTo::Hirer, AsksGoTo::User]
+            .into_iter()
+            .find(|to| to.as_str() == name)
+            .ok_or_else(|| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Text,
+                    format!("director_settings.asks_go_to: {name:?}").into(),
+                )
+            })
+    })
+}
+
 #[derive(Debug, PartialEq, Serialize, TS)]
 #[ts(export)]
 pub struct DirectorSettings {

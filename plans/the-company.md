@@ -7,6 +7,31 @@ Progress.
 
 - 2026-11-17: approved. Baseline on `the-company` at `93998ae`: `pnpm check` passed (exit 0,
   2 min 8 s; 117 + 17 + 781 tests).
+- Step 1 `7c9a68c` (the overview lists from `agents::board`, tests unchanged); `d6d88bc` pulls one
+  budget cap's sums into `budget::cap` so the board can show spent of budget (`budget::own`).
+- Step 2 `7145da6`: the board and `GET /api/agents`. **Changed from the plan:** idle agents past
+  7 days are one total (`idle_left_out`), not a count per hirer; the overview test's expected
+  output changed with the new rows (the agreed change).
+- Step 3 `a720b0d`: depth 6. Step 4 `0b5b22d`: history by `agent`. **Decided while building:** a
+  Director chat reads any agent the account hired, but not another Director chat (those are the
+  user's own conversations, not hires).
+- Step 6 (with step 5 folded in): asks go up. **Changed from the plan:**
+  - Steps 5 and 6 are one commit: naming why a call waits leaves the reason unread until step 6
+    routes on it, and an unread field fails `clippy -D warnings`.
+  - `first_holder` and `next_holder` became `agents::wait` (records the holder and queues the ask
+    in its chat) and `agents::decider_from` (walks up from a hirer and skips one that may not
+    decide: its agents toolset hidden or `agents_decide` denied). `Ask::goes_up` holds the rule.
+  - The floor is wider: every ask from a machine's file tool goes to the user, since the
+    machine's approval request doesn't say whether the name is protected; so does a harness
+    worker's file outside its folders.
+  - An agent's allow counts as one of the tree's turns without the user; past the limit, the ask
+    passes to the user instead of running.
+  - Existing tests: the committer and the user-deny tests now send asks to the user, as every ask
+    went before (default is the hirer now); `a_stored_reply`'s allowance went from $0.01 to $0.02
+    because the longer system prompt put the worst case at $0.010056.
+  - Checked by revert: dropping the skip of a hirer with `agents_decide` denied, and dropping the
+    compare in `agents::decided`, each fail
+    `an_ask_goes_to_the_first_hirer_that_may_decide_and_only_its_holder_answers`.
 
 ## Goal
 

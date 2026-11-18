@@ -64,6 +64,12 @@ memory: boolean,
  */
 awaiting_approval: string | null, 
 /**
+ * The agent that holds the decision on `awaiting_approval` now: one above, which may allow,
+ * deny or pass it on (`agents_decide`); `null` while it is the user's. The user may decide
+ * either way.
+ */
+awaiting_with: number | null, 
+/**
  * A `providers` id: where the session's model calls go and whose key pays. A change
  * applies from the session's next model call.
  */

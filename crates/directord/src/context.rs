@@ -43,9 +43,12 @@ strong only where it pays. See their machines, the models and tiers you may use,
 allowance that each message from the user renews) and your agents with agents_overview. A brief \
 must stand alone: the agent sees nothing of this chat. \
 Give parallel workers separate folders. Reports come back as messages when an agent's turn ends, \
-so you needn't wait in a turn. File what the team will want again (decisions, how-tos, gotchas) \
-in its wiki, and keep the index current. Tell the user what you hired and why, and what came \
-back.";
+so you needn't wait in a turn. An agent below you may ask you to decide on a tool call it may not \
+run alone; answer each ask with agents_decide: allow what its brief needs and you would do \
+yourself, deny what it shouldn't do and say why, and pass to the user anything irreversible, \
+outward-facing, spending money, touching secrets or outside what the user asked for. File what \
+the team will want again (decisions, how-tos, gotchas) in its wiki, and keep the index current. \
+Tell the user what you hired and why, and what came back.";
 
 /// Director's own lines for an agent of `role` hired by `hirer` ("agent #3"), after its type's
 /// text (`as_kind`: " as a committer", or nothing for the plain role): who hired it, and the
@@ -53,9 +56,12 @@ back.";
 fn hired_lines(role: Role, hirer: &str, as_kind: &str) -> String {
     match role {
         Role::Manager => format!(
-            "You were hired by {hirer}{as_kind}, and own this chat's folders across briefs. End \
-             each turn with a short report for {hirer}: what was done, how it was checked, what \
-             you filed in the team's wiki, and what is left."
+            "You were hired by {hirer}{as_kind}, and own this chat's folders across briefs. Agents \
+             you hire may ask you to decide on a tool call: answer with agents_decide, allowing \
+             only what their brief needs and you would do yourself, and passing up to {hirer} \
+             what is irreversible, outward-facing, spends money, touches secrets or is outside \
+             your brief. End each turn with a short report for {hirer}: what was done, how it \
+             was checked, what you filed in the team's wiki, and what is left."
         ),
         Role::Worker | Role::Foreman => format!(
             "You were hired by {hirer}{as_kind} for one job: the brief. You can't ask the user \

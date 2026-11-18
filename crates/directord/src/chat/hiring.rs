@@ -409,6 +409,241 @@ impl Chat {
         Ok(Ok(()))
     }
 
+    /// Runs `call`, an `agents_decide` of agent `session`: answers the ask of agent
+    /// `decision.agent`, which `session` must hold (`agents::holds`).
+    /// - Allow resumes the asker's turn at the call, as the user's Allow does, but as an agent's
+    ///   turn: it counts against the tree's turns without the user (`count_unattended`), and past
+    ///   them the ask goes to the user instead. A paused asker is the user's to resume.
+    /// - Deny gives the call an error result naming `session` and ends the asker's turn, which
+    ///   reports to its hirer.
+    /// - Pass moves the ask up (`agents::decider_from`): queued in the next holder's chat, which it
+    ///   wakes, or left to the user.
+    ///
+    /// Each change is one transaction with the call's result and a notice in the asker's chat, and
+    /// counts only while `session` still holds the ask (`agents::decided`, `agents::passed`), so
+    /// the user's answer, or anyone's before, wins over a stale one. None is the user's word.
+    pub(super) async fn decide_for(
+        self: &Arc<Self>,
+        session: i64,
+        call: &ToolCall,
+        decision: tools::AskDecision,
+    ) -> rusqlite::Result<()> {
+        let started = Instant::now();
+        let tools::AskDecision {
+            agent,
+            call_id,
+            ruling,
+            note,
+        } = decision;
+        let found = {
+            let call_id = call_id.clone();
+            self.db
+                .call(move |conn| {
+                    if !agents::holds(conn, session, agent, &call_id)? {
+                        return Ok(None);
+                    }
+                    let (Some((asker, _)), Some((decider, above))) =
+                        (agents::agent(conn, agent)?, agents::agent(conn, session)?)
+                    else {
+                        return Ok(None);
+                    };
+                    Ok(Some((
+                        asker,
+                        decider,
+                        above,
+                        sessions::paused(conn, agent)?,
+                    )))
+                })
+                .await?
+        };
+        let stale = || {
+            format!(
+                "agent #{agent} doesn't wait on call {call_id:?} for you: it was decided already, \
+                 or the ask isn't yours; agents_overview shows who holds each one"
+            )
+        };
+        let Some((asker, decider, above, paused)) = found else {
+            return store_result(&self.db, session, call, Outcome::error(stale()), None).await;
+        };
+        let said = note
+            .as_deref()
+            .map_or(String::new(), |note| format!(": {note}"));
+        let call = call.clone();
+        match ruling {
+            tools::Ruling::Allow => {
+                if paused.is_some() {
+                    let why = format!(
+                        "{asker} is paused, and only the user can resume it: pass the ask to leave \
+                         it to them"
+                    );
+                    return store_result(&self.db, session, &call, Outcome::error(why), None).await;
+                }
+                let Ok(reservation) = self.reserve(agent) else {
+                    let why = format!("{asker} is busy; decide once its turn ends");
+                    return store_result(&self.db, session, &call, Outcome::error(why), None).await;
+                };
+                let waited = call_id.clone();
+                let stored = call.clone();
+                let launched = self
+                    .db
+                    .call(move |conn| {
+                        let tx = conn.transaction()?;
+                        if !agents::decided(&tx, session, agent, &waited)? {
+                            return Ok(None);
+                        }
+                        let (launched, result) = if sessions::count_unattended(&tx, agent)? {
+                            chat_store::insert_notice(
+                                &tx,
+                                agent,
+                                &format!("Allowed by {decider}{said}"),
+                            )?;
+                            chat_store::begin_turn(&tx, agent, TurnKind::Messages)?;
+                            let result = format!(
+                                "Allowed: {asker} runs the call now, and its report comes back as \
+                                 usual."
+                            );
+                            (true, result)
+                        } else {
+                            // Agents ran their turns without the user: this one is theirs.
+                            sessions::set_awaiting(&tx, agent, &waited, None)?;
+                            let turns = agents::MAX_UNATTENDED_TURNS;
+                            chat_store::insert_notice(
+                                &tx,
+                                agent,
+                                &format!(
+                                    "{PASSED}{decider} to the user: agents in this tree have run \
+                                     {turns} turns since the user last wrote.",
+                                    PASSED = agents::PASSED
+                                ),
+                            )?;
+                            let result = format!(
+                                "Not run: agents below the user's chat have run {turns} turns \
+                                 since they last wrote, so the user decides this ask."
+                            );
+                            (false, result)
+                        };
+                        let outcome = Outcome::ok(result);
+                        let ran_for = Some(started.elapsed());
+                        chat_store::insert_tool_result(&tx, session, &stored, &outcome, ran_for)?;
+                        tx.commit()?;
+                        Ok(Some(launched))
+                    })
+                    .await?;
+                match launched {
+                    Some(true) => self.launch(reservation, agent, Start::Approved(call_id)),
+                    Some(false) => {
+                        drop(reservation);
+                        self.list_changed();
+                    }
+                    None => {
+                        drop(reservation);
+                        let why = stale();
+                        store_result(&self.db, session, &call, Outcome::error(why), None).await?;
+                    }
+                }
+                Ok(())
+            }
+            tools::Ruling::Deny => {
+                let waited = call_id.clone();
+                let stored = call.clone();
+                let denied = self
+                    .db
+                    .call(move |conn| {
+                        let tx = conn.transaction()?;
+                        if !agents::decided(&tx, session, agent, &waited)? {
+                            return Ok(false);
+                        }
+                        for (_, pending) in chat_store::unanswered_calls(&tx, agent)? {
+                            let why = match pending.id == waited {
+                                true => format!("denied by {decider}{said}"),
+                                false => "not run: an earlier call was denied".to_owned(),
+                            };
+                            let outcome = Outcome::error(why);
+                            chat_store::insert_tool_result(&tx, agent, &pending, &outcome, None)?;
+                        }
+                        chat_store::insert_notice(
+                            &tx,
+                            agent,
+                            &format!("Stopped: a tool call was denied by {decider}."),
+                        )?;
+                        sessions::touch(&tx, agent)?;
+                        let result = format!(
+                            "Denied: {asker}'s call has your note as its error, and its turn \
+                             ended; its report comes back as usual."
+                        );
+                        let outcome = Outcome::ok(result);
+                        let ran_for = Some(started.elapsed());
+                        chat_store::insert_tool_result(&tx, session, &stored, &outcome, ran_for)?;
+                        tx.commit()?;
+                        Ok(true)
+                    })
+                    .await?;
+                if !denied {
+                    return store_result(&self.db, session, &call, Outcome::error(stale()), None)
+                        .await;
+                }
+                // A denial runs no turn, and an agent reports when a turn of its ends: this is
+                // where its turn ended.
+                if let Some(hirer) = self.report(agent).await? {
+                    self.wake(hirer).await?;
+                }
+                Ok(())
+            }
+            tools::Ruling::Pass => {
+                let waited = call_id.clone();
+                let stored = call.clone();
+                let passed = self
+                    .db
+                    .call(move |conn| {
+                        let tx = conn.transaction()?;
+                        let to = agents::decider_from(&tx, above)?;
+                        if !agents::passed(&tx, session, agent, &waited, to)? {
+                            return Ok(None);
+                        }
+                        let whom = match to {
+                            agents::Holder::User => "the user".to_owned(),
+                            agents::Holder::Agent(next) => agents::agent(&tx, next)?
+                                .map_or_else(|| format!("chat #{next}"), |(a, _)| a.to_string()),
+                        };
+                        chat_store::insert_notice(
+                            &tx,
+                            agent,
+                            &format!("{}{decider} to {whom}{said}", agents::PASSED),
+                        )?;
+                        if let agents::Holder::Agent(next) = to {
+                            let pending = chat_store::unanswered_calls(&tx, agent)?
+                                .into_iter()
+                                .map(|(_, pending)| pending)
+                                .find(|pending| pending.id == waited);
+                            if let Some(pending) = pending {
+                                let text = agents::ask_text(&tx, agent, &pending)?;
+                                chat_store::queue_from(&tx, next, agent, &text)?;
+                            }
+                        }
+                        let outcome = Outcome::ok(format!("Passed to {whom}."));
+                        let ran_for = Some(started.elapsed());
+                        chat_store::insert_tool_result(&tx, session, &stored, &outcome, ran_for)?;
+                        tx.commit()?;
+                        Ok(Some(to))
+                    })
+                    .await?;
+                match passed {
+                    None => {
+                        store_result(&self.db, session, &call, Outcome::error(stale()), None).await
+                    }
+                    Some(agents::Holder::Agent(next)) => {
+                        self.wake(next).await?;
+                        Ok(())
+                    }
+                    Some(agents::Holder::User) => {
+                        self.list_changed();
+                        Ok(())
+                    }
+                }
+            }
+        }
+    }
+
     /// `user`'s machine called `name`.
     async fn machine_named(&self, user: UserId, name: &str) -> rusqlite::Result<Option<OnMachine>> {
         let name = name.to_owned();

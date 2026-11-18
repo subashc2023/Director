@@ -907,6 +907,17 @@ const MIGRATIONS: &[&str] = &[
                OR (json_valid(harnesses_json) AND json_type(harnesses_json) = 'array'));
     ALTER TABLE chat_sessions ADD COLUMN harness_session TEXT
         CHECK (harness_session IS NULL OR length(harness_session) BETWEEN 1 AND 100);",
+    // 48: asks go up the tree (`plans/the-company.md`). `awaiting_with`: who answers the call in
+    // `awaiting_call_id`, an agent it was sent up to; NULL is the user, as every ask was before.
+    // Cleared with `awaiting_call_id`. `asks_go_to`: whether a hire's asks go to its hirer first or
+    // straight to the user. `unattended_turns`: the turns a tree may run since the user last wrote
+    // in it, which `agents::MAX_UNATTENDED_TURNS` fixed at 100 before. Only adds.
+    "ALTER TABLE chat_sessions ADD COLUMN awaiting_with INTEGER
+        REFERENCES chat_sessions(id) ON DELETE SET NULL;
+    ALTER TABLE director_settings ADD COLUMN asks_go_to TEXT NOT NULL DEFAULT 'hirer'
+        CHECK (asks_go_to IN ('hirer', 'user'));
+    ALTER TABLE director_settings ADD COLUMN unattended_turns INTEGER NOT NULL DEFAULT 100
+        CHECK (unattended_turns BETWEEN 10 AND 10000);",
 ];
 
 /// The schema version this build writes: the number of migrations.

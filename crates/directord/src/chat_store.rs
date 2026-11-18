@@ -679,7 +679,7 @@ pub fn unanswered_calls(
 /// records the interruption.
 pub fn repair(conn: &Connection, session: i64) -> rusqlite::Result<()> {
     let was_waiting = conn.execute(
-        "UPDATE chat_sessions SET awaiting_call_id = NULL
+        "UPDATE chat_sessions SET awaiting_call_id = NULL, awaiting_with = NULL
              WHERE id = ?1 AND awaiting_call_id IS NOT NULL",
         [session],
     )? > 0;

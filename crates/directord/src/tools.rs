@@ -55,6 +55,8 @@ pub enum Tool {
     Delegate(Delegation),
     /// Shows the caller's machines, models, budget and agents (`chat::Chat::overview`).
     Overview,
+    /// Answers the ask of an agent below that the caller holds (`chat::Chat::decide_for`).
+    Decide(AskDecision),
     /// Searches what compaction took out of the chat's own conversation, or the whole
     /// conversation of `agent`, one below it (`history_search`). Reads only.
     HistorySearch {
@@ -92,6 +94,63 @@ const DEFAULT_HISTORY_READ: usize = 20;
 
 /// Longest brief, in characters, as long as a user's message.
 const MAX_BRIEF_CHARS: usize = 20_000;
+
+/// An `agents_decide` call: the answer to agent `agent`'s ask on its call `call_id`.
+#[derive(Debug, PartialEq)]
+pub struct AskDecision {
+    pub agent: i64,
+    pub call_id: String,
+    pub ruling: Ruling,
+    /// Why, for the agent and the user: at most 2,000 characters; `None` when blank.
+    pub note: Option<String>,
+}
+
+/// What `agents_decide` does with an ask.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Ruling {
+    /// The call runs, and the agent's turn goes on.
+    Allow,
+    /// The call gets an error result naming the decider, and the agent's turn ends.
+    Deny,
+    /// The ask goes to the decider's own hirer, or to the user above a chat with the Director.
+    Pass,
+}
+
+/// Longest `agents_decide` note, in characters.
+const MAX_DECIDE_NOTE_CHARS: usize = 2_000;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DecideArguments {
+    agent: i64,
+    call: String,
+    decision: Ruling,
+    note: Option<String>,
+}
+
+impl DecideArguments {
+    fn check(self) -> Result<AskDecision, String> {
+        if self.call.is_empty() || self.call.chars().count() > 200 {
+            return Err("call must be 1 to 200 characters: the id the ask gives".into());
+        }
+        let note = self.note.filter(|note| !note.trim().is_empty());
+        if note
+            .as_ref()
+            .is_some_and(|note| note.chars().count() > MAX_DECIDE_NOTE_CHARS)
+        {
+            return Err(format!(
+                "note must be at most {MAX_DECIDE_NOTE_CHARS} characters"
+            ));
+        }
+        Ok(AskDecision {
+            agent: self.agent,
+            call_id: self.call,
+            ruling: self.decision,
+            note,
+        })
+    }
+}
 
 /// An `agents_delegate` call.
 #[derive(Debug, PartialEq)]
@@ -464,7 +523,7 @@ const TOOLSETS: &[Toolset] = &[
     Toolset {
         id: "agents",
         label: "Agents",
-        tools: &["agents_delegate", "agents_overview"],
+        tools: &["agents_delegate", "agents_overview", "agents_decide"],
         needs_folder: false,
         hirers_only: true,
         directors_only: false,
@@ -1027,6 +1086,33 @@ pub fn specs() -> Vec<ToolSpec> {
             parameters: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
         },
         ToolSpec {
+            name: "agents_decide".into(),
+            description: "Answer an ask: an agent below you waits for a decision on a tool call it may not run alone, and the ask came to you as a message naming the agent and the call. allow runs the call and its turn goes on; deny gives the call an error result with your note, and its turn ends; pass sends the ask up to the agent that hired you, or to the user if nobody did. Pass anything irreversible, outward-facing, spending money, touching secrets or outside the brief. The user may decide first: then this says so.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "agent": {
+                        "type": "integer",
+                        "description": "The agent that asks, as the ask names it."
+                    },
+                    "call": {
+                        "type": "string",
+                        "description": "The call's id, as the ask gives it."
+                    },
+                    "decision": {
+                        "type": "string",
+                        "enum": ["allow", "deny", "pass"]
+                    },
+                    "note": {
+                        "type": "string",
+                        "description": "Why, for the agent and the user: at most 2,000 characters."
+                    }
+                },
+                "required": ["agent", "call", "decision"],
+                "additionalProperties": false,
+            }),
+        },
+        ToolSpec {
             name: "wake_after".into(),
             description: "Be woken in this chat after `minutes` (1 to 1440), with `note` as a message from yourself. End your turn after setting it: you'll be woken even if nobody writes. One timer per chat; a new one replaces it. A wake counts against the turns agents may run unattended, and spends from the same allowance.".into(),
             parameters: json!({
@@ -1051,7 +1137,7 @@ pub fn specs() -> Vec<ToolSpec> {
 }
 
 /// The tools that change state when they run. Every other tool only reads.
-const WRITING_TOOLS: [&str; 11] = [
+const WRITING_TOOLS: [&str; 12] = [
     "wiki_write",
     "wiki_edit",
     "notes_write",
@@ -1062,12 +1148,13 @@ const WRITING_TOOLS: [&str; 11] = [
     "shell_start",
     "shell_stop",
     "agents_delegate",
+    "agents_decide",
     "wake_after",
 ];
 
 /// The few words a client shows for each tool. The model reads the tool's `description`
 /// instead, which also carries the rules for calling it.
-const SUMMARIES: [(&str, &str); 22] = [
+const SUMMARIES: [(&str, &str); 23] = [
     ("usage_openrouter_credits", "Check credit balance and spend"),
     ("history_search", "Search what was compacted"),
     ("history_read", "Read earlier messages"),
@@ -1089,6 +1176,7 @@ const SUMMARIES: [(&str, &str); 22] = [
     ("shell_stop", "Stop a background command"),
     ("agents_delegate", "Hire or brief an agent"),
     ("agents_overview", "See machines, models and agents"),
+    ("agents_decide", "Answer an agent's ask"),
     ("wake_after", "Set a timer to be woken"),
 ];
 
@@ -1290,6 +1378,10 @@ impl Tool {
             "agents_overview" => {
                 serde_json::from_str::<NoArguments>(arguments).map_err(invalid)?;
                 Ok(Tool::Overview)
+            }
+            "agents_decide" => {
+                let args: DecideArguments = serde_json::from_str(arguments).map_err(invalid)?;
+                Ok(Tool::Decide(args.check()?))
             }
             "history_search" => {
                 let args: HistorySearchArguments =
@@ -1867,6 +1959,7 @@ mod tests {
                 "shell_stop",
                 "agents_delegate",
                 "agents_overview",
+                "agents_decide",
                 "wake_after"
             ]
         );
@@ -1875,7 +1968,7 @@ mod tests {
             writes,
             [
                 false, false, false, false, false, false, true, true, false, true, true, false,
-                false, false, true, true, true, true, true, true, false, true
+                false, false, true, true, true, true, true, true, false, true, true
             ]
         );
         assert!(specs().iter().all(|s| !s.description.is_empty()));
@@ -1948,7 +2041,7 @@ mod tests {
         let others = ["usage", "history", "wake", "wiki"];
         assert_eq!(
             offered(&others, true),
-            ["agents_delegate", "agents_overview"]
+            ["agents_delegate", "agents_overview", "agents_decide"]
         );
         assert!(offered(&others, false).is_empty());
         assert!(offered(&[&others[..], &["agents"]].concat(), true).is_empty());
@@ -2212,6 +2305,7 @@ mod tests {
                 ("shell_stop".to_owned(), Policy::Allow),
                 ("agents_delegate".to_owned(), Policy::Allow),
                 ("agents_overview".to_owned(), Policy::Allow),
+                ("agents_decide".to_owned(), Policy::Allow),
                 ("wake_after".to_owned(), Policy::Allow),
             ])
         );
@@ -2303,6 +2397,7 @@ mod tests {
                 "files_edit" => r#"{"path":"a","old_text":"x","new_text":"y"}"#,
                 "shell_run" => r#"{"command":"git status"}"#,
                 "agents_delegate" => r#"{"brief":"x","budget_usd":1}"#,
+                "agents_decide" => r#"{"agent":2,"call":"c","decision":"pass"}"#,
                 "wake_after" => r#"{"minutes":5,"note":"x"}"#,
                 "shell_start" => r#"{"command":"cargo build"}"#,
                 "shell_stop" => r#"{"job":1}"#,
