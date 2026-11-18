@@ -1,7 +1,8 @@
 # Robust tools: a terminal, a Python session, the web, cheap fan-out, compacting on demand
 
 Status: **approved 2026-11-17 with every pick; built 2026-11-18, steps 1 to 14; the paid eval
-passed.** The real Tavily search and each deploy wait for approval. Progress is at the end.
+passed; pushed and deployed 2026-11-18.** The real Tavily search waits for approval, and machines
+need the new `director-machine` for Python and the terminal. Progress is at the end.
 
 ## Goal
 
@@ -786,3 +787,36 @@ need no new `director-machine`, so they can deploy first.
   - Migrations on a copy of the 2026-11-17 10:00 UTC snapshot (schema 39 → 49): integrity and
     foreign keys check out, every existing table keeps its rows, and `tool_spend` exists with
     both indexes.
+- **Push and deploy, 2026-11-18, each with your go-ahead.** You chose to deploy all five parts at
+  once, since the eval had passed.
+  - **Push:** `ac45e11..007b799` to `origin/direct-providers`, a fast-forward.
+  - **Deploy:** `007b799` went to director.subash.us at 14:54:01 UTC as
+    `director-0.1.0-007b799b4d` (21.8 MB), by `release-linux.ps1` and `upgrade.sh`. Since the last
+    deploy, `deploy/` gained only the commented `TAVILY_API_KEY` line in `env.example`, so the box
+    needed no environment change.
+  - **Docker:** Docker Desktop crashed on start the same way as on 2026-11-17, on the
+    `dockerInference` socket it couldn't remove. Renaming `%LOCALAPPDATA%\Docker\run` and
+    `docker-secrets-engine` aside (`.stale-20261118`) let it start.
+  - **Before:** the box was quiet: no turns or streams, one machine linked, load 0.45, schema 48
+    with `quick_check` ok.
+  - **After, the database:**
+    - Schema 48 → 49, with `quick_check` ok on the live database and on the snapshot
+      `pre-upgrade-20261118T145401Z.db` (at 48), and no broken foreign key.
+    - `tool_spend` exists with both indexes and no rows; the 8 chat sessions are all there.
+  - **After, the service:**
+    - 0 restarts and no warnings or errors.
+    - Machine 3 (fedora) relinked a second after the start. It can't have this build's
+      `director-machine` yet, since that build didn't exist before today.
+    - Both new `director-machine` builds are offered for download.
+  - **After, the public side:**
+    - All 120 tries of the public `/api/health` (14:53:58 to 14:57:52) answered 200.
+    - The page and its 10 scripts and styles answer 200, as do `/chats`, `/agents` and
+      `/settings`. The served UI calls `/providers/services` (the Tavily slot), which the old one
+      didn't.
+    - The other sites answered 200, 307, 404, 200 and 307 at their roots (subash.us, app, api,
+      docs, pandecta), as at the last deploy.
+  - **Rollback:** stop `directord`, put the snapshot back, point `current` at
+    `director-0.1.0-33b36ccca8` and start it (that build refuses schema 49).
+  - **Not done:** the Tavily search, and the new `director-machine` on fedora and TOWER. Until
+    they're updated, Python, the terminal and `llm_map`'s files are refused there with a request
+    to update.
