@@ -69,10 +69,16 @@ provider and model in `model`, and its `machine` and `folders` when they aren't 
 ## Seeing what you have
 
 agents_overview shows the user's machines and those their team shares for models, the models you
-may use with their prices and windows, the tiers, your budget, your agents with what each is doing,
-and the user's track record over the last 30 days: for each type on each model, the agents hired,
-their reports, those that ended without a final answer, and what each spent on average. Prefer
-what has worked.
+may use with their prices and windows, the tiers, your budget, and the user's track record over the
+last 30 days: for each type on each model, the agents hired, their reports, those that ended
+without a final answer, and what each spent on average. Prefer what has worked.
+
+It also lists every agent below you, each right after the one that hired it, with its level, type,
+model, machine, what it is doing (working, waiting on a decision and who holds it, paused, waiting
+for a timer, idle), its budget and spend, when it was last active, and the first line of its last
+report. In a chat with the Director, that is every agent of the user's, under each chat that hired
+any. Agents idle for 7 days with nothing newer below them are counted rather than listed, and so is
+every agent past the first 200.
 
 Agents' messages may start at most 100 turns in a tree of agents since the user last wrote in it;
 the next pauses the chat until the user writes again, so nothing loops unwatched.

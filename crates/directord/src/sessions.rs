@@ -65,7 +65,7 @@ impl Role {
     }
 
     /// Its name in text people and models read.
-    fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Role::Foreman => "director",
             Role::Manager => "manager",
@@ -533,7 +533,7 @@ fn session_from_row(row: &rusqlite::Row) -> rusqlite::Result<Session> {
         parent_id,
         agent_type: row
             .get::<_, Option<String>>("agent_type")?
-            .map(|json| parse_json::<HiredAs>("agent_type", &json).map(|hired| hired.name))
+            .map(|json| hired_as_name(&json))
             .transpose()?,
         paused: paused_from_row(row)?,
         model: row.get("model")?,
@@ -581,8 +581,13 @@ fn role_from_row(row: &rusqlite::Row) -> rusqlite::Result<Option<Role>> {
     .transpose()
 }
 
+/// The name of the type a hired agent's `agent_type` column (JSON) holds.
+pub(crate) fn hired_as_name(json: &str) -> rusqlite::Result<String> {
+    parse_json::<HiredAs>("agent_type", json).map(|hired| hired.name)
+}
+
 /// The column's CHECK keeps it to `Paused`'s names.
-fn paused_from_row(row: &rusqlite::Row) -> rusqlite::Result<Option<Paused>> {
+pub(crate) fn paused_from_row(row: &rusqlite::Row) -> rusqlite::Result<Option<Paused>> {
     let name: Option<String> = row.get("paused")?;
     name.map(|name| {
         Paused::parse(&name).ok_or_else(|| {

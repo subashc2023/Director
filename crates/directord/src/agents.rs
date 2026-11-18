@@ -2,13 +2,17 @@
 //! the agents it hired, and the report a hired agent's turn sends the agent that hired it. The
 //! turns, and the briefs and reports that start them, are `chat`'s.
 
+use std::collections::{HashMap, HashSet};
+
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::Serialize;
+use ts_rs::TS;
 
 use crate::auth::UserId;
 use crate::chat_store::{self, PATH};
 use crate::machines::{self, OnMachine, SharedMachine};
 use crate::money::UsdNanos;
-use crate::sessions::{AgentRef, Role};
+use crate::sessions::{AgentRef, Paused, Role};
 
 /// Most levels of agents below a foreman: managers on the first two, workers on any of the three.
 pub const MAX_DEPTH: u32 = 3;
@@ -147,35 +151,324 @@ pub fn hired_by(conn: &Connection, id: i64) -> rusqlite::Result<Vec<AgentRef>> {
     .collect()
 }
 
-/// An agent as `board` lists it: what it is, and what it waits on.
-#[derive(Debug)]
-pub struct BoardRow {
-    pub agent: AgentRef,
-    /// It waits for the user's decision on a tool call (`awaiting_call_id`).
-    pub awaiting: bool,
-    /// It waits for its timer or a background command (`sessions::waiting`).
-    pub waiting: bool,
-    pub budget: Option<crate::budget::AgentBudget>,
+/// Most agents `board` lists; it counts the rest.
+pub const BOARD_ROWS: usize = 200;
+/// An idle agent with no entry for this many days, and nothing newer below it, is counted on the
+/// board rather than listed.
+pub const BOARD_IDLE_DAYS: u32 = 7;
+/// Longest `BoardAgent::last_report`, in characters.
+const LAST_REPORT_CHARS: usize = 200;
+
+/// Whose agents `board` lists.
+#[derive(Clone, Copy, Debug)]
+pub enum Scope {
+    /// Every tree of the account's: each chat with the Director that hired anyone, and every
+    /// agent below it.
+    Account(UserId),
+    /// Every agent below session `id`, not it.
+    Below(i64),
 }
 
-/// The agents session `id` hired, oldest first, for `agents_overview`. Whether each is working
-/// now is the caller's to add: it is known only to the running turns.
-pub fn board(conn: &Connection, id: i64) -> rusqlite::Result<Vec<BoardRow>> {
-    let mut rows = Vec::new();
-    for agent in hired_by(conn, id)? {
-        let awaiting: Option<String> = conn.query_row(
-            "SELECT awaiting_call_id FROM chat_sessions WHERE id = ?1",
-            [agent.id],
-            |row| row.get(0),
-        )?;
-        rows.push(BoardRow {
-            awaiting: awaiting.is_some(),
-            waiting: crate::sessions::waiting(conn, agent.id)?,
-            budget: crate::budget::of(conn, agent.id)?,
-            agent,
+/// What an agent on the board is doing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
+#[ts(export)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BoardState {
+    /// A turn of its runs.
+    Working,
+    /// It waits for a decision on tool call `call_id`, held by agent `held_by`, or by the user
+    /// when `null`.
+    Asking {
+        call_id: String,
+        held_by: Option<i64>,
+    },
+    Paused {
+        why: Paused,
+    },
+    /// It waits for its timer or a background command (`sessions::waiting`).
+    Waiting,
+    Idle,
+}
+
+/// An agent as the board lists it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
+#[ts(export)]
+pub struct BoardAgent {
+    pub id: i64,
+    /// The agent that hired it; `null` for a chat with the Director, a tree's top.
+    pub hired_by: Option<i64>,
+    /// How many agents are above it: 0 for a chat with the Director.
+    pub level: u32,
+    pub role: Role,
+    /// The type it was hired as; `null` for a chat with the Director and an agent hired before
+    /// types.
+    pub agent_type: Option<String>,
+    pub title: String,
+    pub provider: String,
+    pub model: String,
+    /// The machine its folders are on, by name; `null`: this computer, or no folders.
+    pub machine: Option<String>,
+    pub state: BoardState,
+    /// Its budget, a chat with the Director's allowance per message; `null` without one.
+    pub budget: Option<UsdNanos>,
+    /// What it and every agent below it spent against `budget`.
+    pub spent: Option<UsdNanos>,
+    /// When its newest entry was stored, else when it was made. UTC, RFC 3339.
+    pub last_active: String,
+    /// The first line of the answer in its newest report to its hirer, or how it stopped, cut at
+    /// 200 characters.
+    pub last_report: Option<String>,
+}
+
+/// Every agent in a `Scope`, with what each is doing: `agents_overview` and `GET /api/agents`.
+#[derive(Debug, Default, PartialEq, Eq, Serialize, TS)]
+#[ts(export)]
+pub struct Board {
+    /// Each tree depth first: its top, then each agent followed by the agents it hired, oldest
+    /// hire first. The account's trees go most recently active first.
+    pub agents: Vec<BoardAgent>,
+    /// Agents left out as idle for `BOARD_IDLE_DAYS` days with nothing newer below them, those
+    /// below them included.
+    pub idle_left_out: u32,
+    /// Agents left out past the first `BOARD_ROWS`.
+    pub past_the_cap: u32,
+}
+
+/// A row of the board's query, before the tree is laid out.
+struct Found {
+    agent: BoardAgent,
+    /// Its newest entry, or its making, is `BOARD_IDLE_DAYS` old.
+    old: bool,
+}
+
+/// The board of `scope`. `busy` are the sessions a turn runs in now, which only the running
+/// turns know. Reads at most `BOARD_ROWS` agents' budgets and reports.
+pub fn board(conn: &Connection, scope: Scope, busy: &HashSet<i64>) -> rusqlite::Result<Board> {
+    const SELECT: &str = "SELECT s.id, s.parent_id, s.role, s.title, s.agent_type, s.provider,
+               s.model, m.name AS machine, s.paused, s.awaiting_call_id, s.created_at,
+               (SELECT created_at FROM chat_entries WHERE session_id = s.id
+                ORDER BY id DESC LIMIT 1) AS newest,
+               EXISTS (SELECT 1 FROM chat_timers WHERE session_id = s.id)
+               OR EXISTS (SELECT 1 FROM shell_jobs WHERE session_id = s.id AND ended_at IS NULL)
+                   AS waiting
+        FROM chat_sessions s LEFT JOIN machines m ON m.id = s.machine_id";
+    // Timestamps are all RFC 3339 UTC with milliseconds, so they compare as text.
+    const OLD: &str = "SELECT *, COALESCE(newest, created_at)
+                              < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?2) AS old FROM";
+    let (sql, key, top_level) = match scope {
+        // A chat with the Director that hired no one is just a chat.
+        Scope::Account(user) => (
+            format!(
+                "{OLD} ({SELECT} WHERE s.user_id = ?1 AND s.role IS NOT NULL
+                   AND (s.parent_id IS NOT NULL
+                        OR EXISTS (SELECT 1 FROM chat_sessions c WHERE c.parent_id = s.id)))"
+            ),
+            user.0,
+            0,
+        ),
+        Scope::Below(id) => (
+            format!(
+                "WITH RECURSIVE down(id) AS (
+                     SELECT id FROM chat_sessions WHERE parent_id = ?1
+                     UNION ALL
+                     SELECT c.id FROM chat_sessions c JOIN down ON c.parent_id = down.id
+                 )
+                 {OLD} ({SELECT} WHERE s.id IN down)"
+            ),
+            id,
+            depth(conn, id)? + 1,
+        ),
+    };
+    let cutoff = format!("-{BOARD_IDLE_DAYS} days");
+    let found: Vec<Found> = conn
+        .prepare(&sql)?
+        .query_map(params![key, cutoff], |row| {
+            let id: i64 = row.get("id")?;
+            let created: String = row.get("created_at")?;
+            let newest: Option<String> = row.get("newest")?;
+            let paused = crate::sessions::paused_from_row(row)?;
+            let state = board_state(
+                busy.contains(&id),
+                row.get("awaiting_call_id")?,
+                paused,
+                row.get("waiting")?,
+            );
+            Ok(Found {
+                agent: BoardAgent {
+                    id,
+                    hired_by: row.get("parent_id")?,
+                    level: 0,
+                    role: crate::sessions::agent_from_row(row)?.role,
+                    agent_type: row
+                        .get::<_, Option<String>>("agent_type")?
+                        .map(|json| crate::sessions::hired_as_name(&json))
+                        .transpose()?,
+                    title: row.get("title")?,
+                    provider: row.get("provider")?,
+                    model: row.get("model")?,
+                    machine: row.get("machine")?,
+                    state,
+                    budget: None,
+                    spent: None,
+                    last_active: newest.unwrap_or(created),
+                    last_report: None,
+                },
+                old: row.get("old")?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let top = match scope {
+        Scope::Account(_) => None,
+        Scope::Below(id) => Some(id),
+    };
+    let mut board = lay_out(found, top, top_level);
+    for agent in &mut board.agents {
+        if let Some((budget, spent)) = crate::budget::own(conn, agent.id)? {
+            agent.budget = Some(budget);
+            agent.spent = Some(spent);
+        }
+        if let Some(hirer) = agent.hired_by {
+            agent.last_report = newest_report(conn, agent.id, hirer)?;
+        }
+    }
+    Ok(board)
+}
+
+/// What an agent is doing, by precedence: a running turn, an ask waiting, a pause, a timer or
+/// background command, else nothing.
+fn board_state(
+    busy: bool,
+    awaiting: Option<String>,
+    paused: Option<Paused>,
+    waiting: bool,
+) -> BoardState {
+    match (busy, awaiting, paused) {
+        (true, ..) => BoardState::Working,
+        (false, Some(call_id), _) => BoardState::Asking {
+            call_id,
+            held_by: None,
+        },
+        (false, None, Some(why)) => BoardState::Paused { why },
+        (false, None, None) if waiting => BoardState::Waiting,
+        (false, None, None) => BoardState::Idle,
+    }
+}
+
+/// The board of `found`, the rows of one scope: the trees whose tops are the rows hired by `top`
+/// (by nobody, for an account), on level `top_level`. A stale agent (idle, old, and everything
+/// below it stale) is counted with its tree rather than listed, and so is every agent past the
+/// first `BOARD_ROWS`.
+fn lay_out(found: Vec<Found>, top: Option<i64>, top_level: u32) -> Board {
+    let mut hires: HashMap<Option<i64>, Vec<usize>> = HashMap::new();
+    for (index, row) in found.iter().enumerate() {
+        hires.entry(row.agent.hired_by).or_default().push(index);
+    }
+    for list in hires.values_mut() {
+        list.sort_by_key(|&index| found[index].agent.id);
+    }
+    // Memoised over the tree: whether a row and everything below it is stale, how many rows the
+    // subtree holds, and its newest activity.
+    fn walk(
+        index: usize,
+        found: &[Found],
+        hires: &HashMap<Option<i64>, Vec<usize>>,
+        facts: &mut Vec<Option<(bool, u32, String)>>,
+    ) -> (bool, u32, String) {
+        if let Some(known) = &facts[index] {
+            return known.clone();
+        }
+        let row = &found[index];
+        let mut stale = row.old && row.agent.state == BoardState::Idle;
+        let mut size = 1;
+        let mut newest = row.agent.last_active.clone();
+        for &child in hires.get(&Some(row.agent.id)).into_iter().flatten() {
+            let (child_stale, child_size, child_newest) = walk(child, found, hires, facts);
+            stale &= child_stale;
+            size += child_size;
+            newest = newest.max(child_newest);
+        }
+        facts[index] = Some((stale, size, newest.clone()));
+        (stale, size, newest)
+    }
+    let mut facts = vec![None; found.len()];
+    let mut tops = hires.get(&top).cloned().unwrap_or_default();
+    for &index in &tops {
+        walk(index, &found, &hires, &mut facts);
+    }
+    if top.is_none() {
+        // The account's trees: most recently active first, then the newest.
+        tops.sort_by(|&a, &b| {
+            let newest = |index: usize| facts[index].as_ref().map(|fact| fact.2.clone());
+            newest(b)
+                .cmp(&newest(a))
+                .then(found[b].agent.id.cmp(&found[a].agent.id))
         });
     }
-    Ok(rows)
+    let mut board = Board::default();
+    let mut order = Vec::new();
+    let mut stack: Vec<(usize, u32)> = tops.iter().rev().map(|&i| (i, top_level)).collect();
+    while let Some((index, level)) = stack.pop() {
+        let (stale, size, _) = walk(index, &found, &hires, &mut facts);
+        if stale {
+            board.idle_left_out += size;
+            continue;
+        }
+        order.push((index, level));
+        for &child in hires
+            .get(&Some(found[index].agent.id))
+            .into_iter()
+            .flatten()
+            .rev()
+        {
+            stack.push((child, level + 1));
+        }
+    }
+    let listed = order.len().min(BOARD_ROWS);
+    board.past_the_cap = u32::try_from(order.len() - listed).unwrap_or(u32::MAX);
+    let mut rows: Vec<Option<Found>> = found.into_iter().map(Some).collect();
+    board.agents = order
+        .into_iter()
+        .take(listed)
+        .filter_map(|(index, level)| {
+            rows[index]
+                .take()
+                .map(|row| BoardAgent { level, ..row.agent })
+        })
+        .collect();
+    board
+}
+
+/// The first line of the answer in agent `id`'s newest report to `hirer`, else the report's own
+/// first line ("… stopped without a final answer: …"), cut at `LAST_REPORT_CHARS`.
+fn newest_report(conn: &Connection, id: i64, hirer: i64) -> rusqlite::Result<Option<String>> {
+    let text: Option<String> = conn
+        .query_row(
+            "SELECT text FROM (
+                 SELECT id, text, 1 AS queued FROM chat_queue
+                 WHERE session_id = ?2 AND from_session_id = ?1
+                 UNION ALL
+                 SELECT id, text, 0 FROM chat_entries
+                 WHERE session_id = ?2 AND from_session_id = ?1 AND kind = 'user'
+             ) ORDER BY queued DESC, id DESC LIMIT 1",
+            params![id, hirer],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(text.map(|text| cut(&report_line(&text), LAST_REPORT_CHARS)))
+}
+
+/// A report's first line worth showing: the answer's, past the "Report from …:" line it starts
+/// with, else its own first line.
+fn report_line(text: &str) -> String {
+    let mut lines = text.lines();
+    let first = lines.next().unwrap_or_default();
+    if first.starts_with(REPORT)
+        && let Some(answer) = lines.find(|line| !line.trim().is_empty())
+    {
+        return answer.trim().to_owned();
+    }
+    first.trim().to_owned()
 }
 
 /// At startup, before anything is served: repairs every turn the last process left running
@@ -449,6 +742,167 @@ mod tests {
                 ("worker", "m", 1, 0, 0, 0),
             ]
         );
+    }
+
+    /// Inserts session `id` of `user`'s, hired by `parent` (a chat with the Director when
+    /// `None`), made `age` ago ("-8 days").
+    fn insert_agent(
+        conn: &Connection,
+        id: i64,
+        user: UserId,
+        parent: Option<i64>,
+        role: &str,
+        age: &str,
+    ) {
+        let team = crate::sessions::tests::owner(conn, user).team.id;
+        conn.execute(
+            "INSERT INTO chat_sessions (id, user_id, team_id, title, model, role, budget_nanos,
+                                        parent_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, 'm', ?5, 1000, ?6, strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?7))",
+            params![id, user.0, team, format!("Agent {id}"), role, parent, age],
+        )
+        .unwrap();
+    }
+
+    fn ids_and_levels(board: &Board) -> Vec<(i64, u32)> {
+        board
+            .agents
+            .iter()
+            .map(|agent| (agent.id, agent.level))
+            .collect()
+    }
+
+    /// An account's board is every tree whose top hired anyone, depth first with hires oldest
+    /// first; another account's agents never show. Below an agent, it is that agent's subtree.
+    /// Each agent says what it does and the gist of its newest report.
+    #[tokio::test]
+    async fn the_board_lists_the_account_s_trees_and_a_manager_s_subtree() {
+        let db = crate::db::Db::open_in_memory().unwrap();
+        let (account, below_manager, below_director) = db
+            .call(|conn| {
+                use crate::sessions::tests::insert_user;
+                let (ann, bob) = (
+                    insert_user(conn, "ann@example.com"),
+                    insert_user(conn, "bob@example.com"),
+                );
+                insert_agent(conn, 1, ann, None, "foreman", "+0 days");
+                insert_agent(conn, 2, ann, Some(1), "manager", "+0 days");
+                insert_agent(conn, 3, ann, Some(2), "worker", "+0 days");
+                insert_agent(conn, 4, ann, Some(1), "worker", "+0 days");
+                // A chat that hired no one, and Bob's tree.
+                insert_agent(conn, 7, ann, None, "foreman", "+0 days");
+                insert_agent(conn, 9, bob, None, "foreman", "+0 days");
+                insert_agent(conn, 10, bob, Some(9), "worker", "+0 days");
+                crate::sessions::set_awaiting(conn, 3, "call-1")?;
+                crate::sessions::pause(conn, 4, Paused::Budget)?;
+                chat_store::queue_from(
+                    conn,
+                    2,
+                    3,
+                    "Report from worker #3 (t):\n\n  All tests pass.\nMore.",
+                )?;
+                chat_store::deliver_queued(conn, 2)?;
+                chat_store::queue_from(
+                    conn,
+                    1,
+                    4,
+                    "Worker #4 (t) stopped without a final answer: out of budget\nx",
+                )?;
+                let busy = HashSet::from([2]);
+                Ok((
+                    board(conn, Scope::Account(ann), &busy)?,
+                    board(conn, Scope::Below(2), &busy)?,
+                    board(conn, Scope::Below(1), &busy)?,
+                ))
+            })
+            .await
+            .unwrap();
+        assert_eq!(ids_and_levels(&account), [(1, 0), (2, 1), (3, 2), (4, 1)]);
+        assert_eq!(ids_and_levels(&below_manager), [(3, 2)]);
+        assert_eq!(ids_and_levels(&below_director), [(2, 1), (3, 2), (4, 1)]);
+        let states: Vec<&BoardState> = account.agents.iter().map(|agent| &agent.state).collect();
+        assert_eq!(
+            states,
+            [
+                &BoardState::Idle,
+                &BoardState::Working,
+                &BoardState::Asking {
+                    call_id: "call-1".into(),
+                    held_by: None
+                },
+                &BoardState::Paused {
+                    why: Paused::Budget
+                },
+            ]
+        );
+        let reports: Vec<Option<&str>> = account
+            .agents
+            .iter()
+            .map(|agent| agent.last_report.as_deref())
+            .collect();
+        assert_eq!(
+            reports,
+            [
+                None,
+                None,
+                Some("All tests pass."),
+                Some("Worker #4 (t) stopped without a final answer: out of budget"),
+            ]
+        );
+        let worker = &account.agents[2];
+        assert_eq!(
+            (
+                worker.hired_by,
+                worker.role,
+                worker.budget.map(UsdNanos::nanos)
+            ),
+            (Some(2), Role::Worker, Some(1000))
+        );
+        assert_eq!((account.idle_left_out, account.past_the_cap), (0, 0));
+    }
+
+    /// An idle agent with nothing for a week, and nothing newer below it, is counted with its
+    /// tree; one that waits on a timer isn't idle. The account's most recently active tree goes
+    /// first. Past the first 200, agents are counted.
+    #[tokio::test]
+    async fn idle_week_old_agents_are_counted_and_so_are_agents_past_the_cap() {
+        let db = crate::db::Db::open_in_memory().unwrap();
+        let (aged, capped) = db
+            .call(|conn| {
+                use crate::sessions::tests::insert_user;
+                let (ann, cy) = (
+                    insert_user(conn, "ann@example.com"),
+                    insert_user(conn, "cy@example.com"),
+                );
+                insert_agent(conn, 1, ann, None, "foreman", "-8 days");
+                insert_agent(conn, 2, ann, Some(1), "manager", "-8 days");
+                insert_agent(conn, 3, ann, Some(2), "worker", "-8 days");
+                insert_agent(conn, 4, ann, Some(1), "worker", "-8 days");
+                crate::timers::set(conn, 4, 5, "Check CI.")?;
+                // A whole tree a week old, and a newer one.
+                insert_agent(conn, 5, ann, None, "foreman", "-9 days");
+                insert_agent(conn, 6, ann, Some(5), "worker", "-9 days");
+                insert_agent(conn, 11, ann, None, "foreman", "-1 days");
+                insert_agent(conn, 12, ann, Some(11), "worker", "+0 days");
+                insert_agent(conn, 100, cy, None, "foreman", "+0 days");
+                for id in 101..=305 {
+                    insert_agent(conn, id, cy, Some(100), "worker", "+0 days");
+                }
+                let busy = HashSet::new();
+                Ok((
+                    board(conn, Scope::Account(ann), &busy)?,
+                    board(conn, Scope::Account(cy), &busy)?,
+                ))
+            })
+            .await
+            .unwrap();
+        assert_eq!(ids_and_levels(&aged), [(11, 0), (12, 1), (1, 0), (4, 1)]);
+        assert_eq!(aged.agents[3].state, BoardState::Waiting);
+        // 2 and 3 below it; 5 and 6.
+        assert_eq!((aged.idle_left_out, aged.past_the_cap), (4, 0));
+        assert_eq!(capped.agents.len(), BOARD_ROWS);
+        assert_eq!((capped.agents[0].id, capped.agents[199].id), (100, 299));
+        assert_eq!((capped.idle_left_out, capped.past_the_cap), (0, 6));
     }
 
     fn reply(text: Option<&str>, calls: Vec<ToolCall>) -> Completion {

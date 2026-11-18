@@ -14,7 +14,7 @@
 //! failed but may still be billed. A review counts once it has run. A budget can be passed by
 //! those amounts.
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use ts_rs::TS;
 
@@ -157,6 +157,30 @@ pub fn of(conn: &Connection, id: i64) -> rusqlite::Result<Option<AgentBudget>> {
         left: tightest.unwrap_or(own).left(),
         capped_by: tightest.map(|cap| cap.agent.clone()),
     }))
+}
+
+/// Session `id`'s own budget and what its tree spent against it, as `of` counts them, without the
+/// budgets above it, which `of` also sums: what the board shows (`agents::board`). `None` without
+/// a budget.
+pub fn own(conn: &Connection, id: i64) -> rusqlite::Result<Option<(UsdNanos, UsdNanos)>> {
+    let row: Option<(AgentRef, i64, bool)> = conn
+        .query_row(
+            "SELECT id, title, role, budget_nanos, parent_id IS NULL AS per_message
+             FROM chat_sessions WHERE id = ?1 AND budget_nanos IS NOT NULL AND role IS NOT NULL",
+            [id],
+            |row| {
+                Ok((
+                    sessions::agent_from_row(row)?,
+                    row.get("budget_nanos")?,
+                    row.get("per_message")?,
+                ))
+            },
+        )
+        .optional()?;
+    row.map(|(agent, budget, per_message)| {
+        cap(conn, agent, budget, per_message).map(|cap| (cap.budget, cap.spent))
+    })
+    .transpose()
 }
 
 /// The budgets that cap session `id`'s calls: its own, then each above it, each with what its

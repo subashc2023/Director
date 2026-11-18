@@ -25,7 +25,7 @@
 //! every slot, and agents can't take the user's last. Ownership is checked here, once per
 //! request: a session that is someone else's is `NotFound`, the same as a missing one.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -720,6 +720,15 @@ impl Turns {
         self.sessions.get(&session).is_some_and(TurnState::is_busy)
     }
 
+    /// The sessions whose turn is starting or running now.
+    fn busy(&self) -> HashSet<i64> {
+        self.sessions
+            .iter()
+            .filter(|(_, turn)| turn.is_busy())
+            .map(|(&id, _)| id)
+            .collect()
+    }
+
     #[cfg(test)]
     fn running(&self) -> usize {
         self.sessions.values().filter(|turn| turn.is_busy()).count()
@@ -1245,6 +1254,14 @@ impl Chat {
             session.running = turns.is_busy(session.id);
         }
         Ok(sessions)
+    }
+
+    /// Every agent of `user`'s, with what each is doing (`agents::board`).
+    pub async fn board(&self, user: UserId) -> rusqlite::Result<agents::Board> {
+        let busy = self.lock().busy();
+        self.db
+            .call(move |conn| agents::board(conn, agents::Scope::Account(user), &busy))
+            .await
     }
 
     /// The session and its entries after `after` (see `chat_store::entries`).
@@ -4330,6 +4347,7 @@ pub fn routes() -> Router<Arc<Chat>> {
         .route("/sessions/{id}/context", get(context))
         .route("/sessions/{id}/events", get(events))
         .route("/tools", get(list_tools))
+        .route("/agents", get(board))
 }
 
 /// The session as it changes while its turn runs, as server-sent events (see `Follow`):
@@ -4393,6 +4411,14 @@ async fn list(
     Extension(user): Extension<UserId>,
 ) -> Result<Json<Vec<Session>>, ApiError> {
     Ok(Json(chat.sessions(user).await?))
+}
+
+/// `GET /api/agents`: every agent of the signed-in account's, with what each is doing.
+async fn board(
+    State(chat): State<Arc<Chat>>,
+    Extension(user): Extension<UserId>,
+) -> Result<Json<agents::Board>, ApiError> {
+    Ok(Json(chat.board(user).await?))
 }
 
 /// Server-sent events: `sessions`, the whole list as `GET /api/sessions` gives it, at once and
@@ -15111,14 +15137,33 @@ mod tests {
                      "usd_per_million_prompt_tokens": null,
                      "usd_per_million_reply_tokens": null, "window_tokens": null }])
         );
+        // The chat itself tops its tree, and its turn runs. Each was active just now.
+        let mut agents = seen["agents"].clone();
+        for agent in agents.as_array_mut().unwrap() {
+            let active = agent
+                .as_object_mut()
+                .unwrap()
+                .remove("last_active")
+                .unwrap();
+            assert!(active.as_str().unwrap().starts_with("20"), "{active}");
+        }
         assert_eq!(
-            seen["your_agents"],
-            json!([{ "id": worker, "role": "worker", "title": "hired", "doing": "idle",
-                     "budget": "$0.01", "spent": "$0.00" },
-                   { "id": waiting, "role": "worker", "title": "hired",
+            agents,
+            json!([{ "id": SESSION, "hired_by": null, "level": 0, "role": "director",
+                     "type": null, "title": "test", "provider": "openrouter",
+                     "model": "vendor/model", "machine": null, "doing": "working",
+                     "budget": "$0.10", "spent": "$0.0000125", "last_report": null },
+                   { "id": worker, "hired_by": SESSION, "level": 1, "role": "worker",
+                     "type": null, "title": "hired", "provider": "openrouter",
+                     "model": "vendor/model", "machine": null, "doing": "idle",
+                     "budget": "$0.01", "spent": "$0.00", "last_report": null },
+                   { "id": waiting, "hired_by": SESSION, "level": 1, "role": "worker",
+                     "type": null, "title": "hired", "provider": "openrouter",
+                     "model": "vendor/model", "machine": null,
                      "doing": "waiting for its timer or a background command", "budget": "$0.01",
-                     "spent": "$0.00" }])
+                     "spent": "$0.00", "last_report": null }])
         );
+        assert_eq!(seen["agents_not_listed"], Value::Null);
     }
 
     /// Agents' turns take at most 3 of a team's 4 slots: with 3 running, your own turn starts at

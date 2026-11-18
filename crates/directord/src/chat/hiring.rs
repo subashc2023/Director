@@ -435,7 +435,13 @@ impl Chat {
             .this_computer_refusal(user)
             .await?
             .is_none();
-        let (own, machines, shared, (pins, tiers, record), hired) = self
+        // A chat with the Director sees every agent of the account's; a manager, those below it.
+        let scope = match settings.role {
+            Some(Role::Foreman) => agents::Scope::Account(user),
+            _ => agents::Scope::Below(session),
+        };
+        let busy = self.lock().busy();
+        let (own, machines, shared, (pins, tiers, record), board) = self
             .db
             .call(move |conn| {
                 let machines: Vec<(i64, String, String)> = conn
@@ -447,7 +453,7 @@ impl Chat {
                     .map(|(id, name, os)| Ok((id, name, os, machines::harnesses(conn, id)?)))
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 let shared = agents::shared_machines(conn, user, team.id)?;
-                let hired = agents::board(conn, session)?;
+                let board = agents::board(conn, scope, &busy)?;
                 Ok((
                     budget::of(conn, session)?,
                     machines,
@@ -457,7 +463,7 @@ impl Chat {
                         tiers::load(conn, user)?,
                         agents::track_record(conn, user)?,
                     ),
-                    hired,
+                    board,
                 ))
             })
             .await?;
@@ -615,31 +621,28 @@ impl Chat {
                 "window_tokens": self.inference.context_window(&route, &model).await,
             }));
         }
-        let agents: Vec<Value> = {
-            let turns = self.lock();
-            hired
-                .into_iter()
-                .map(|row| {
-                    let doing = if turns.is_busy(row.agent.id) {
-                        "working"
-                    } else if row.awaiting {
-                        "waiting for the user to decide on a tool call"
-                    } else if row.waiting {
-                        "waiting for its timer or a background command"
-                    } else {
-                        "idle"
-                    };
-                    json!({
-                        "id": row.agent.id,
-                        "role": row.agent.role,
-                        "title": row.agent.title,
-                        "doing": doing,
-                        "budget": row.budget.as_ref().map(|b| dollars(b.budget)),
-                        "spent": row.budget.as_ref().map(|b| dollars(b.spent)),
-                    })
+        let agents: Vec<Value> = board
+            .agents
+            .iter()
+            .map(|agent| {
+                json!({
+                    "id": agent.id,
+                    "hired_by": agent.hired_by,
+                    "level": agent.level,
+                    "role": agent.role.label(),
+                    "type": agent.agent_type,
+                    "title": agent.title,
+                    "provider": agent.provider,
+                    "model": agent.model,
+                    "machine": agent.machine,
+                    "doing": doing(&agent.state),
+                    "budget": agent.budget.map(dollars),
+                    "spent": agent.spent.map(dollars),
+                    "last_active": agent.last_active,
+                    "last_report": agent.last_report,
                 })
-                .collect()
-        };
+            })
+            .collect();
         // How each type did on each model lately, for choosing the next hire's.
         let record: Vec<Value> = record
             .iter()
@@ -658,15 +661,54 @@ impl Chat {
                 })
             })
             .collect();
-        let overview = json!({
+        let mut overview = json!({
             "your_budget": budget,
             "machines": listed,
             "models": models,
             "tiers": listed_tiers,
-            "your_agents": agents,
+            "agents": agents,
             format!("track_record_last_{}_days", agents::TRACK_DAYS): record,
         });
+        let mut left_out = Vec::new();
+        if board.idle_left_out > 0 {
+            left_out.push(format!(
+                "{} idle for {} days",
+                board.idle_left_out,
+                agents::BOARD_IDLE_DAYS
+            ));
+        }
+        if board.past_the_cap > 0 {
+            left_out.push(format!(
+                "{} past the first {}",
+                board.past_the_cap,
+                agents::BOARD_ROWS
+            ));
+        }
+        if !left_out.is_empty() {
+            overview["agents_not_listed"] = json!(left_out.join(", "));
+        }
         Ok(Outcome::ok(overview.to_string()))
+    }
+}
+
+/// What an agent on the board is doing, for the model.
+fn doing(state: &agents::BoardState) -> String {
+    match state {
+        agents::BoardState::Working => "working".into(),
+        agents::BoardState::Asking { held_by: None, .. } => {
+            "waiting for the user to decide on a tool call".into()
+        }
+        agents::BoardState::Asking {
+            held_by: Some(agent),
+            ..
+        } => format!("waiting for agent #{agent} to decide on a tool call"),
+        agents::BoardState::Paused { why } => match why {
+            Paused::Stopped => "paused: stopped".into(),
+            Paused::Unattended => "paused: ran its turns without the user".into(),
+            Paused::Budget => "paused: out of budget".into(),
+        },
+        agents::BoardState::Waiting => "waiting for its timer or a background command".into(),
+        agents::BoardState::Idle => "idle".into(),
     }
 }
 

@@ -1330,6 +1330,7 @@ mod tests {
             (Method::GET, "/api/sessions"),
             (Method::POST, "/api/sessions"),
             (Method::GET, "/api/sessions/events"),
+            (Method::GET, "/api/agents"),
             (Method::GET, "/api/ledger"),
             (Method::GET, "/api/me"),
             (Method::GET, "/api/me/logins"),
