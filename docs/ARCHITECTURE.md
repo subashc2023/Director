@@ -57,8 +57,9 @@ features:
 - **The ledger** (`ledger.rs`, `GET /api/ledger`, `plans/foreman.md`). Where the model calls of
   the account's chats went over the last 30 UTC days, and which chats made them. Supply is each
   paying team and where its calls went: a provider's API, a machine's model server (each reply
-  records the machine that made it, `chat_entries.model_machine_id`, migration 32), or the
-  sentinel's reviews; each row has calls, tokens, cost and unpriced calls. Demand is each chat's
+  records the machine that made it, `chat_entries.model_machine_id`, migration 32), the
+  sentinel's reviews, or a service a tool paid (`tool_spend`, migration 49: Tavily's searches);
+  each row has calls, tokens, cost and unpriced calls. Demand is each chat's
   tree, by the chat with the Director at its top, and one row ("Deleted chats", no session) for
   what deleted chats spent (`deleted_spend`, below). Models is each model by where it ran, with
   cached tokens too; the sentinel's reviews are one row there, as a review keeps only its
@@ -163,6 +164,29 @@ features:
     - `wake`: `wake_after`, a timer that wakes the chat (waking later, below);
     - `notes`: `notes_read`, `notes_write` and `notes_edit`, offered only to a chat with the
       Director (the Director's notes, below);
+    - `context`: `context_compact`, which compacts the chat once the step's tool results are in
+      and goes on from the summary (compaction, below). The turn finds the ask in the transcript
+      (`chat_store::compaction_asked`), so it survives a wait for approval. Past half the window,
+      a step's first tool result carries how full the context is (`compaction::context_note`);
+    - `web` (`web.rs`): `web_fetch` reads a page from the daemon, HTML as Markdown (`htmd`), at
+      most 5 MB in 30 s, http and https only. Each connection's address must be public, checked
+      as it is made (a resolver that drops private addresses, redirects followed by hand), so DNS
+      rebinding and redirects can't reach the server's own network. A URL runs at once only if it
+      appears in the user's messages or in a `web_search` or `web_fetch` result
+      (`chat_store::url_seen`); any other asks, since a URL can carry data out. `web_search` asks
+      Tavily with the team's key, is offered only with one, and holds and records $0.008 a search
+      (`tool_spend`, below);
+    - `llm` (`chat/fanout.rs`, `fanout.rs`): `llm_map` runs one prompt over up to 100 items
+      inline, or 1,000 from a `.jsonl` file in the folders (`Op::ReadText`), a model call each, 8
+      at a time, at the model's lowest thinking level. Its worst case is held against the budget
+      before any call; its results come back inline or as a `.jsonl` file in the folders;
+    - `python` and `terminal`: `python_run` runs a cell in the chat's Python kernel, and
+      `terminal_send` types keys into the chat's terminal and answers with its screen, both on
+      the chat's machine (`Op::Python`, `Op::Terminal`). The machine keeps them per chat
+      (`sessions.rs` with `kernel.py`; `terminal.rs` over `pty.rs`, ConPTY or openpty, its screen
+      read by `vt100`): at most 4 of each, ended after a day unused, with their chat
+      (`Op::EndSessions` on archive and delete), on a lock, when its shell is turned off, and
+      with the program. Stop interrupts a cell; for a send it ends only the wait;
     - `mcp__<server>`: the tools of an MCP server on the chat's machine
       (`plans/mcp-on-machines.md`). The owner sets servers up there (`director-machine mcp add`),
       and `director-machine` runs each over stdio (`mcp_servers.rs`, with a client for both the
@@ -234,7 +258,8 @@ features:
       and cache-write prices, at the tier it falls in, plus the reply limit at the completion
       price. A free provider's call costs nothing.
     - **The check and the hold are one transaction** on the one writer connection: for the
-      chat's budget and each budget above it, what its tree has spent (calls and reviews), what
+      chat's budget and each budget above it, what its tree has spent (calls, reviews and what
+      its tools paid services, `tool_spend`), what
       it holds, and the worst case must fit, and the worst case is then held (`reserved_nanos`).
       So of two siblings that each fit alone but not together, one call runs and the other is
       refused. The reply's real cost takes the hold's place when it is stored; the turn's end,
@@ -475,7 +500,8 @@ features:
     tokens (never parting a tool result from its call) into a `compaction` entry, followed by a
     fresh system entry with the tools offered now. From then on the model is sent the summary,
     the user message the cut fell inside of (word for word), and the entries kept.
-    `POST /api/sessions/:id/compact` does it by hand, with an optional focus. The window is the provider's (Anthropic's list, OpenRouter's
+    `POST /api/sessions/:id/compact` does it by hand, with an optional focus, and the model asks
+    for it with `context_compact` (above). The window is the provider's (Anthropic's list, OpenRouter's
     catalog, the catalog entry OpenAI's model is priced as), else assumed to be 128,000 tokens;
     Ollama cuts long prompts itself at its own `num_ctx`, unseen. The estimate is the newest
     call's reported tokens since the last compaction plus characters ÷ 4 of what came after.
@@ -679,8 +705,11 @@ dependency plus a string type in the UI.
   `Retry-After` (at most 60 s). Each retry writes a notice, and Stop cuts the wait. The wire
   modules never retry on their own, so no attempt is billed unseen. A timeout, refusal or
   missing key ends the turn at once.
-- **A shell call is reviewed before it runs** (`sentinel.rs`). Hardline rules deny the worst
-  outright. Two models on OpenRouter follow, each shown only the user's messages, the call, the
+- **A shell call is reviewed before it runs** (`sentinel.rs`), and so are a Python cell and a
+  terminal send that presses Enter. Hardline rules deny the worst outright: over a cell, with its
+  quotes read as spaces and each string in it on its own; over the text a send types, as a cell.
+  A send whose keys may edit or recall the line (Tab, the arrows, Up) skips the cheap stage, and
+  one without Enter runs nothing in a shell, so it isn't reviewed. Two models on OpenRouter follow, each shown only the user's messages, the call, the
   chat's folders and the OS (never tool output or the agent's text). For a hired agent, the
   user's messages are the ones the user wrote in its chat and in every chat above it, never a
   brief or a report: an agent misled into a harmful brief can't grant its worker anything, and
@@ -691,7 +720,8 @@ dependency plus a string type in the UI.
   reason; the user can Run anyway, once), or leaves it to the user. No key, a failed review and a
   critical risk all leave it to the user, and three denials in a row end the turn. Each review
   is a row (`tool_reviews`) counted in the spend. `directord sentinel-eval` measures both models
-  on a labelled set (`plans/workspaces-and-tools.md`, step 9). A write to a protected name (a
+  on a labelled set (`plans/workspaces-and-tools.md`, step 9; cells and sends since
+  `plans/robust-tools.md`). A write to a protected name (a
   `.env` file, a key, anything inside `.git`) always asks the user. The machine says so when
   asked to run it, and the reviewer then sees it, skipping the cheap stage, so the question
   carries a summary; a denial stands.

@@ -28,7 +28,9 @@ end to end. They support three features:
   agent of yours and what each is doing (Settings → Director can send every ask to you). Agents
   file what gets in their way as papercuts/ pages in the wiki. Stop on an agent stops and
   pauses everything below it too. Chats can be starred, archived and deleted; a deleted chat's
-  spend still counts.
+  spend still counts. Agents can also search and read the web (search with a Tavily key), run one
+  prompt over many items on a cheap model, keep a Python session and drive a terminal on your
+  machines, and compact their own context.
 - **Usage** (Settings → Usage, or Usage in the account menu): what each team you manage spent,
   then the ledger, your chats' model calls over the last 30 days, by the team that paid and where
   each went (a provider, a machine, the sentinel), then by model (input, cached and output tokens,
@@ -43,7 +45,7 @@ product goes.
 | Path                     | What it is                                                                   |
 | ------------------------ | ---------------------------------------------------------------------------- |
 | `crates/directord`       | The daemon (Rust, axum, SQLite). Owns all state; serves the API and web UI. |
-| `crates/director-machine`| What touches a computer's disk (file tools, folder checks), the model calls a machine forwards to its model server, and the `director-machine` program that serves both to a daemon elsewhere. |
+| `crates/director-machine`| What touches a computer's disk (file tools, folder checks, Python sessions, terminals), the model calls a machine forwards to its model server, and the `director-machine` program that serves both to a daemon elsewhere. |
 | `apps/web`               | The UI (React Router 8 in SPA mode, React 19, TypeScript).                   |
 | `apps/web/app/bindings`  | TypeScript types generated from the daemon's Rust API types. Don't edit.     |
 | `deploy/`                | Running the daemon as a service on a Debian server: units, Caddy, backups, install and upgrade (see Hosting). |
@@ -327,9 +329,10 @@ program keeps a link open to the daemon (a WebSocket it opens itself), so the co
 open port, and it serves only the folders shared on it. While the link is open the machine shows
 as online; a link that drops is opened again, waiting up to 30 s between tries.
 
-The chat's file tools and its `shell` run on that computer.
+The chat's file tools, its `shell`, its Python and its terminal run on that computer.
 
-- **Reviewing:** the sentinel reviews each command before it runs. Rules deny the worst outright
+- **Reviewing:** the sentinel reviews each command before it runs, and each Python cell and
+  terminal line too. Rules deny the worst outright
   (recursive deletes of a root or home folder, formatting or writing to a raw disk, fork bombs).
   Then a quick check (`typesafe/jev-1.14` on OpenRouter, with the chat team's key, in about
   0.2 s) lets ordinary work run. Anything it rates as possibly risky, and anything that may
@@ -342,7 +345,8 @@ The chat's file tools and its `shell` run on that computer.
     (`crates/directord/tests/sentinel-eval/`), it let no risky one run and stopped no benign
     one. The set is small and was written with the sentinel, so real misses will happen: Claude
     Code's similar reviewer missed 17% of real overeager actions. `directord sentinel-eval`
-    measures it again (paid, about $0.30).
+    measures it again (paid, about $0.35). The set's 34 Python cells and terminal lines haven't
+    been measured yet.
 - **Protected names:** reading or changing a file whose name usually holds secrets (`.env` files,
   keys, `.npmrc`, anything under `.ssh`), and writing inside `.git`, whose hooks run code, always
   asks you. The reviewer sees such a write first, so you're asked with what it would do, and
@@ -353,6 +357,11 @@ The chat's file tools and its `shell` run on that computer.
   shows it, and a running `director-machine` applies either within 2 seconds. The server still
   offers the shell tool to chats on that machine; its calls are refused with how to turn it on.
 - **Stopping:** Stop, its timeout or the command ending kills it with everything it started.
+- **Python and the terminal** keep running between calls: a Python session per chat (Python 3.9
+  or later on the computer's PATH) and a terminal per chat (PowerShell, or your `$SHELL`). At
+  most 4 of each run on a computer. Each ends after a day unused, when its chat is archived or
+  deleted, when the machine locks or its shell is turned off, and when `director-machine` stops.
+  An older `director-machine` refuses them, asking to be updated.
 
 **Getting the program.** A server installed from a release offers its own builds, matching its
 version.
@@ -549,7 +558,8 @@ at the computer, so a stolen login or a compromised server can't open it.
   again. After removing a lost one, run it on each machine.
 - **It locks again** on a restart, on `lock on` (even with nothing changed), when its lock
   settings change, on Lock now, or when the window ends. The window is measured on the machine's
-  own clock. Lock now, `lock on` and a settings change also stop the shells running.
+  own clock. Lock now, `lock on` and a settings change also stop the shells running and end the
+  Python sessions and terminals.
 - **It isn't a sandbox.** While unlocked, chats' tools run as they otherwise do. Without
   "Running it as its own user", a shell could also change the config to keep it open.
 - **An older `director-machine` ignores the lock,** so downgrading drops it, and the web then
