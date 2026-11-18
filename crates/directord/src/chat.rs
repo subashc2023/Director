@@ -4000,9 +4000,6 @@ async fn run_tool(
         _ => None,
     };
     let file_writes = matches!(&tool, Tool::File(file) if file.writes());
-    // A machine doesn't say whether a file tool asks for its policy or a protected name, so its
-    // ask is the user's alone (`agents::Ask::Protected`).
-    let file_tool = matches!(&tool, Tool::File(_));
     let mcp_arguments = match &tool {
         Tool::Mcp { arguments } => Some(arguments.clone()),
         _ => None,
@@ -4191,6 +4188,7 @@ async fn run_tool(
                 arguments: call.arguments.clone(),
                 ask: policy == Policy::Ask,
                 approved,
+                policy_asks_apart: true,
             },
         };
         let started = Instant::now();
@@ -4226,6 +4224,14 @@ async fn run_tool(
                 skip(db, session, call, machines::NOT_RUN_LOCKED).await?;
                 return Ok(CallStep::Locked);
             }
+            // Only its policy stops the call: its hirer may decide it.
+            Ok(Answer::PolicyAsks) => {
+                if writes {
+                    db.call(move |conn| sessions::set_running(conn, session, None))
+                        .await?;
+                }
+                return Ok(CallStep::Waiting(agents::Ask::Policy));
+            }
             Ok(Answer::NeedsApproval) => {
                 if writes {
                     db.call(move |conn| sessions::set_running(conn, session, None))
@@ -4234,9 +4240,12 @@ async fn run_tool(
                 // A file write its policy allows asks because its name is protected. The
                 // sentinel reviews it first, for the summary the user is asked with.
                 if !(file_writes && policy == Policy::Allow && !approved) {
-                    return Ok(CallStep::Waiting(match file_tool {
-                        true => agents::Ask::Protected,
-                        false => agents::Ask::Policy,
+                    // To a `Run`, which tells a policy ask apart (`PolicyAsks`), the path is
+                    // protected, or an older machine didn't say: the user's. An MCP tool has no
+                    // protected paths.
+                    return Ok(CallStep::Waiting(match mcp_arguments.is_some() {
+                        true => agents::Ask::Policy,
+                        false => agents::Ask::Protected,
                     }));
                 }
                 let reviewed = env
@@ -14220,6 +14229,68 @@ mod tests {
                 "assistant"
             ]
         );
+    }
+
+    /// A worker's file write that only its policy stops goes to its hirer, as any ask does; one
+    /// to a protected name goes to the user, whatever the setting.
+    #[tokio::test]
+    async fn a_worker_s_file_ask_goes_to_its_hirer_and_a_protected_name_to_the_user() {
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            calls_reply(&[("a", "files_write", r#"{"path":"notes.txt","content":"x"}"#)]),
+            text_reply("Later."),
+            calls_reply(&[("b", "files_write", r#"{"path":".env","content":"x"}"#)]),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let plain = hire(&h, SESSION, "worker", 10_000_000).await;
+        let secret = hire(&h, SESSION, "worker", 10_000_000).await;
+        let ws = h.files.path().join("ws");
+        let folders = json!([dunce::canonicalize(&ws).unwrap()]).to_string();
+        h.db.call(move |conn| {
+            conn.execute(
+                "UPDATE chat_sessions SET folders = ?1 WHERE id IN (?2, ?3)",
+                rusqlite::params![folders, plain, secret],
+            )
+        })
+        .await
+        .unwrap();
+        for worker in [plain, secret] {
+            patch_tools(
+                &h,
+                worker,
+                json!({ "tool_policies": { "files_write": "ask" } }),
+            )
+            .await;
+        }
+
+        brief_by_hand(&h, plain, SESSION).await;
+        until(&h, SESSION, &["user", "assistant"]).await;
+        h.chat.wait_idle().await;
+        brief_by_hand(&h, secret, SESSION).await;
+        h.chat.wait_idle().await;
+        let held =
+            h.db.call(move |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT awaiting_call_id, awaiting_with FROM chat_sessions
+                     WHERE id IN (?1, ?2) ORDER BY id",
+                )?;
+                stmt.query_map([plain, secret], |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, Option<i64>>(1)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            held,
+            [(Some("a".into()), Some(SESSION)), (Some("b".into()), None)]
+        );
+        assert!(!ws.join("notes.txt").exists() && !ws.join(".env").exists());
     }
 
     /// The holder of an ask denies it with a note, which the worker's call gets as its error; an

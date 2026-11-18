@@ -21,9 +21,11 @@ Progress.
   - `first_holder` and `next_holder` became `agents::wait` (records the holder and queues the ask
     in its chat) and `agents::decider_from` (walks up from a hirer and skips one that may not
     decide: its agents toolset hidden or `agents_decide` denied). `Ask::goes_up` holds the rule.
-  - The floor is wider: every ask from a machine's file tool goes to the user, since the
-    machine's approval request doesn't say whether the name is protected; so does a harness
-    worker's file outside its folders.
+  - The floor was wider here: every ask from a machine's file tool went to the user, since the
+    machine's answer didn't say whether the name was protected. The end-to-end check (step 10's
+    script, run during step 8) showed what that costs: a worker's ordinary file write never
+    went up. Fixed after step 7 (see below). A harness worker's file outside its folders goes
+    to the user.
   - An agent's allow counts as one of the tree's turns without the user; past the limit, the ask
     passes to the user instead of running.
   - Existing tests: the committer and the user-deny tests now send asks to the user, as every ask
@@ -37,6 +39,17 @@ Progress.
   at it, so both notices name it. The API is PATCH (as it already was), not PUT. Checked by
   revert: the limit fixed at the default fails `the_turns_without_you_are_the_account_s_setting`.
   Not yet seen in a browser (with step 8's QA).
+- **Machine protocol, added (an interface change, backward compatible):** `Op::Run` gains
+  `policy_asks_apart` (serde default false) and `Answer` gains `PolicyAsks`. The server sets the
+  flag; a machine that knows it answers `PolicyAsks` when only the policy stops the call, and
+  `NeedsApproval` only for a protected path, so a file or shell ask goes to the hirer and a
+  protected one to the user. An older machine ignores the field and answers `NeedsApproval` for
+  both, which the server then gives the user, as every machine ask went before. An older server
+  never sets the flag, so it never sees `PolicyAsks`. Machines need the new director-machine for
+  their file and shell asks to go up (TOWER and fedora need it anyway). Checked by revert: the
+  server not setting the flag fails
+  `a_worker_s_file_ask_goes_to_its_hirer_and_a_protected_name_to_the_user`, and the machine
+  ignoring it fails `a_policy_ask_is_told_apart_from_a_protected_path_when_the_server_asks`.
 
 ## Goal
 

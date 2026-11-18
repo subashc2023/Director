@@ -103,9 +103,11 @@ outward-facing, spending money, touching secrets or outside the brief.
 {"agent": 12, "call": "call_9f2", "decision": "pass", "note": "It pushes to the shared remote."}
 ```
 
-Some asks go straight to the user: a file tool's (its machine doesn't say whether the name is
-protected), a harness worker's file outside its folders, a change to the wiki's index, agents/ or
-skills/ pages, and a change to the agents or soul note. So does every ask when the user sends them
+Some asks go straight to the user: a file tool's on a protected name (one that usually holds
+secrets, or inside .git), a shell's in a protected folder, a harness worker's file outside its
+folders, a change to the wiki's index, agents/ or skills/ pages, and a change to the agents or soul
+note. A machine running an older director-machine doesn't tell a protected name from a policy ask,
+so every file tool and shell ask on it goes to the user. So does every ask when the user sends them
 all to themselves (Settings, Director). The user may answer any ask first; agents_decide then says
 it was decided. A turn you allow is an agent's turn: it counts against the turns agents may run
 without the user, and past them the ask goes to the user.

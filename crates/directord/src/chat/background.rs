@@ -47,6 +47,7 @@ impl Chat {
             arguments: call.arguments.clone(),
             ask,
             approved,
+            policy_asks_apart: true,
         };
         let started = Instant::now();
         let answer = env
@@ -77,7 +78,9 @@ impl Chat {
                 Some(Outcome::error(format!("not started on {name}: {why}"))),
                 CallStep::Answered,
             ),
-            Ok(Answer::NeedsApproval) => (None, CallStep::Waiting(agents::Ask::Policy)),
+            Ok(Answer::PolicyAsks) => (None, CallStep::Waiting(agents::Ask::Policy)),
+            // Its folder is protected, or an older machine didn't tell a policy ask apart.
+            Ok(Answer::NeedsApproval) => (None, CallStep::Waiting(agents::Ask::Protected)),
             Ok(Answer::NeedsUnlock) => (
                 Some(Outcome::error(machines::NOT_RUN_LOCKED)),
                 CallStep::Locked,
