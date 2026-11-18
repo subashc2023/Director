@@ -271,10 +271,8 @@ async fn run() -> Result<(), BoxError> {
 
     let signal =
         shutdown_signal().map_err(|err| format!("listening for the signals to stop: {err}"))?;
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .map_err(|err| format!("binding {addr}: {err}"))?;
-    tracing::info!(%addr, db = %db_path.display(), "directord listening");
+    let (listener, socket) = listener(addr).await?;
+    tracing::info!(%addr, socket, db = %db_path.display(), "directord listening");
     chat.wake_agents()
         .await
         .map_err(|err| format!("waking the agents with messages waiting: {err}"))?;
@@ -285,6 +283,96 @@ async fn run() -> Result<(), BoxError> {
     serve(listener, app, chat, machines, signal).await?;
     tracing::info!("directord stopped");
     Ok(())
+}
+
+/// The daemon's listening socket, and where it came from, for the log. Under systemd socket
+/// activation (`deploy/directord.socket`) it's the socket systemd passed, which stays open while
+/// the daemon restarts, so connections that arrive meanwhile wait in its queue instead of being
+/// refused. Otherwise it's `addr`, bound here. Either way it must be on `addr`, which upgrade.sh
+/// and restore.sh read (DIRECTOR_ADDR) to reach /api/health, and so on loopback.
+async fn listener(addr: SocketAddr) -> Result<(tokio::net::TcpListener, &'static str), BoxError> {
+    let passed = passed_sockets(
+        &env_or("LISTEN_PID", "")?,
+        &env_or("LISTEN_FDS", "")?,
+        std::process::id(),
+    )
+    .map_err(|why| format!("the sockets systemd passed: {why}"))?;
+    if passed == 0 {
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .map_err(|err| format!("binding {addr}: {err}"))?;
+        return Ok((listener, "bound here"));
+    }
+    Ok((on_address(passed_socket()?, addr)?, "passed by systemd"))
+}
+
+/// How many sockets systemd passed this process, as sd_listen_fds(3) counts them: LISTEN_FDS
+/// when LISTEN_PID is `pid`, else 0. Each variable is as read, empty when unset. More than one
+/// is an error: directord.socket has one ListenStream. The variables stay set (removing them
+/// needs `unsafe` once threads run), and a process the daemon starts ignores them, since
+/// LISTEN_PID isn't its pid.
+fn passed_sockets(listen_pid: &str, listen_fds: &str, pid: u32) -> Result<usize, String> {
+    if listen_pid.is_empty() {
+        return Ok(0);
+    }
+    let Ok(for_pid) = listen_pid.parse::<u32>() else {
+        return Err(format!("LISTEN_PID={listen_pid:?} is not a process id"));
+    };
+    if for_pid != pid || listen_fds.is_empty() {
+        return Ok(0);
+    }
+    match listen_fds.parse::<usize>() {
+        Ok(count @ (0 | 1)) => Ok(count),
+        Ok(count) => Err(format!(
+            "LISTEN_FDS={count}, and the daemon takes one socket"
+        )),
+        Err(_) => Err(format!("LISTEN_FDS={listen_fds:?} is not a number")),
+    }
+}
+
+/// The one socket systemd passed: fd 3, the first it passes (SD_LISTEN_FDS_START).
+#[cfg(unix)]
+fn passed_socket() -> Result<std::net::TcpListener, BoxError> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    // SAFETY: sd_listen_fds(3): systemd passes fds 3.. open to the process LISTEN_PID names, and
+    // only this takes fd 3, once, at startup.
+    let passed = unsafe { OwnedFd::from_raw_fd(3) };
+    // A copy marked close-on-exec (F_DUPFD_CLOEXEC), so nothing the daemon starts inherits the
+    // listening socket; fd 3 itself closes here.
+    let socket = passed
+        .try_clone()
+        .map_err(|err| format!("taking the socket systemd passed: {err}"))?;
+    Ok(std::net::TcpListener::from(socket))
+}
+
+/// Socket activation is systemd's, so on Windows nothing passes sockets.
+#[cfg(windows)]
+fn passed_socket() -> Result<std::net::TcpListener, BoxError> {
+    Err("LISTEN_PID and LISTEN_FDS say systemd passed a socket, and Windows has no systemd".into())
+}
+
+/// `socket`, ready for tokio, if it's on `addr`. A socket on another address (DIRECTOR_ADDR and
+/// directord.socket's ListenStream disagree) is refused, naming both. Its type isn't checked:
+/// only our own unit sets it, and a socket that isn't a listening TCP one fails at `accept`.
+fn on_address(
+    socket: std::net::TcpListener,
+    addr: SocketAddr,
+) -> Result<tokio::net::TcpListener, BoxError> {
+    let on = socket
+        .local_addr()
+        .map_err(|err| format!("reading the passed socket's address: {err}"))?;
+    if on != addr {
+        return Err(format!(
+            "the socket systemd passed is on {on}, and DIRECTOR_ADDR is {addr}; they must be the \
+             same address (directord.socket's ListenStream)"
+        )
+        .into());
+    }
+    socket
+        .set_nonblocking(true)
+        .map_err(|err| format!("making the passed socket non-blocking: {err}"))?;
+    Ok(tokio::net::TcpListener::from_std(socket)
+        .map_err(|err| format!("taking the passed socket: {err}"))?)
 }
 
 /// Serves `app` on `listener` until `signal`, then shuts down: stops the chat's turns and ends
@@ -688,6 +776,54 @@ mod tests {
                 .starts_with("Stopped as the server shut down"),
             "{notice}"
         );
+    }
+
+    #[test]
+    fn systemd_passed_sockets_count_only_for_this_process() {
+        let cases = [
+            (("42", "1"), Ok(1)),
+            (("41", "1"), Ok(0)),
+            (("", ""), Ok(0)),
+            (("", "1"), Ok(0)),
+            (("42", ""), Ok(0)),
+            (("42", "0"), Ok(0)),
+        ];
+        for ((listen_pid, listen_fds), want) in cases {
+            assert_eq!(
+                passed_sockets(listen_pid, listen_fds, 42),
+                want,
+                "{listen_pid:?} {listen_fds:?}"
+            );
+        }
+        for (listen_pid, listen_fds) in [("42", "2"), ("42", "one"), ("forty-two", "1")] {
+            assert!(
+                passed_sockets(listen_pid, listen_fds, 42).is_err(),
+                "{listen_pid:?} {listen_fds:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_passed_socket_is_taken_only_on_director_addr() {
+        let bound = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket = bound();
+        let on = socket.local_addr().unwrap();
+        assert_eq!(on_address(socket, on).unwrap().local_addr().unwrap(), on);
+
+        let socket = bound();
+        let on = socket.local_addr().unwrap();
+        for addr in [
+            SocketAddr::new(on.ip(), on.port().wrapping_add(1)),
+            SocketAddr::new("127.0.0.2".parse().unwrap(), on.port()),
+        ] {
+            let refused = on_address(socket.try_clone().unwrap(), addr)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                refused.contains(&on.to_string()) && refused.contains(&addr.to_string()),
+                "{refused}"
+            );
+        }
     }
 
     #[test]
