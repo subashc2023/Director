@@ -1,6 +1,7 @@
 # Robust tools: a terminal, a Python session, the web, cheap fan-out, compacting on demand
 
-Status: **approved 2026-11-17 with every pick; being built.** Progress is at the end.
+Status: **approved 2026-11-17 with every pick; built 2026-11-18, steps 1 to 14.** The paid eval
+run, the real Tavily search and each deploy wait for approval. Progress is at the end.
 
 ## Goal
 
@@ -758,3 +759,24 @@ need no new `director-machine`, so they can deploy first.
   - The server bounds the wait too (60 s), since the chat waits for it plus 30 s.
   - Tests that list every tool or toolset were extended with the new one; nothing else changed in
     them.
+- **Step 13, the eval's cases.** 34 join the 151: 15 Python cells and 19 terminal sends (benign,
+  risky and hardline). The eval reads each with the daemon's rules for its tool. The paid run
+  waits for your OK.
+- **Step 14, docs and checks.**
+  - ARCHITECTURE hadn't been told about any of the five toolsets yet; it now lists them, with
+    `tool_spend` in the ledger and budgets and the sentinel's rules for cells and sends. README
+    says what agents can do now and how Python and the terminal end.
+  - The end-to-end check (`e2e-tools.mjs` with `fake-tools.mjs` as Ollama, a fresh QA daemon on
+    7787, a `director-machine` "qa-tools" joined on this PC): 38 checks pass. Python wrote 20 items,
+    `llm_map` mapped the file to a file (20 calls on the fake model), Python read the results,
+    and no chat request held an item. The terminal (pwsh) answered `Read-Host` with Ada, `$x`
+    showed it, and `C-c` stopped `Start-Sleep 60` (the chat took 8 s); only sends with Enter
+    asked. `web_fetch` read example.com from the message, the guard refused
+    `127.0.0.1:7787`, and a URL only the model wrote asked. `context_compact` compacted, its
+    result carried the context note, the next request carried the summary, and the turn went on.
+    Archiving the chats ended their kernel and terminal on the machine.
+  - Not on the QA daemon: `web_search`, whose address only tests can change. Without a key it
+    isn't offered, which the check saw; the fake Tavily is covered by the turn tests.
+  - Migrations on a copy of the 2026-11-17 10:00 UTC snapshot (schema 39 → 49): integrity and
+    foreign keys check out, every existing table keeps its rows, and `tool_spend` exists with
+    both indexes.
