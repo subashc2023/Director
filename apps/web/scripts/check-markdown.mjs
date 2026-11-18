@@ -1,7 +1,7 @@
 // Tests for what parseMarkdown makes of markdown (app/markdown.ts), above all of untrusted
 // markdown: every construct, unsafe links and raw HTML kept as text, and random input.
 import assert from "node:assert/strict";
-import { parseMarkdown, safeUrl } from "../app/markdown.ts";
+import { parseMarkdown, safeUrl, sameBlock } from "../app/markdown.ts";
 
 const text = (value) => ({ kind: "text", text: value });
 const paragraph = (...children) => ({ kind: "paragraph", children });
@@ -244,6 +244,33 @@ const tests = {
     for (const source of ["AT&T a < b > c", "snake_case_name", "ünïcødé — 日本語 🙂", "&amp; &lt;"]) {
       assert.deepEqual(parseMarkdown(source), [paragraph(text(source))], source);
     }
+  },
+
+  "sameBlock: the same for the same text, and different for any change to a block"() {
+    const pairs = [
+      ["a", "b"],
+      ["# a", "## a"],
+      ["**a**", "*a*"],
+      ["a\nb", "a b"],
+      ["[l](https://x.test/a)", "[l](https://x.test/b)"],
+      ["```js\nx\n```", "```ts\nx\n```"],
+      ["3. a", "4. a"],
+      ["- a\n- b", "- a\n\n- b"],
+      ["- [x] a", "- [ ] a"],
+      ["- a\n  - b", "- a\n  - c"],
+      ["| a |\n|:-:|\n| 1 |", "| a |\n|--:|\n| 1 |"],
+      ["| a |\n|---|\n| 1 |", "| a |\n|---|\n| 1 |\n| 2 |"],
+    ];
+    for (const [one, other] of pairs) {
+      const [a] = parseMarkdown(one);
+      const [b] = parseMarkdown(other);
+      assert.ok(sameBlock(a, parseMarkdown(one)[0]), one);
+      assert.ok(!sameBlock(a, b), `${one} vs ${other}`);
+    }
+    // The finished blocks of a streaming reply stay the same as the tail grows.
+    const before = parseMarkdown(SAMPLE.slice(0, 400));
+    const after = parseMarkdown(SAMPLE.slice(0, 401));
+    assert.ok(before.slice(0, -1).every((block, index) => sameBlock(block, after[index])));
   },
 
   "random input and every prefix of a streamed reply: blocks only, links only to safe URLs"() {

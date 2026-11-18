@@ -1,6 +1,6 @@
 import { memo, type ReactNode } from "react";
 import { CopyButton } from "./copy";
-import { parseMarkdown, type Align, type Block, type Inline, type ListItem } from "./markdown";
+import { parseMarkdown, sameBlock, type Align, type Block, type Inline, type ListItem } from "./markdown";
 
 /**
  * `text` rendered as markdown (`parseMarkdown`): never as HTML. Memoized on `text`, so a stored
@@ -9,8 +9,21 @@ import { parseMarkdown, type Align, type Block, type Inline, type ListItem } fro
  * app.css spaces the blocks in.
  */
 export const Markdown = memo(function Markdown({ text }: { text: string }): ReactNode {
-  return renderBlocks(parseMarkdown(text));
+  return parseMarkdown(text).map((block, index) => <TopBlock key={index} block={block} />);
 });
+
+/**
+ * A top-level block, rendered again only when its tree changed. A streaming reply is parsed whole
+ * at each batch (whole-text rules, like a link whose definition comes later, stay right), but only
+ * its last blocks change, so only they render. plans/markdown-rendering.md (Progress) has the
+ * times per batch with and without this.
+ */
+const TopBlock = memo(
+  function TopBlock({ block }: { block: Block }): ReactNode {
+    return renderBlock(block, 0);
+  },
+  (before, after) => sameBlock(before.block, after.block),
+);
 
 /** A `#` is an <h3>, so the page's own headings (the wiki's page title is an <h2>) stay above it. */
 const HEADING_TAGS = { 1: "h3", 2: "h4", 3: "h5", 4: "h6", 5: "h6", 6: "h6" } as const;

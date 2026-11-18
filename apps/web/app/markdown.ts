@@ -50,6 +50,29 @@ export function parseMarkdown(text: string): Block[] {
   return blocks(lexer(text, { gfm: true, breaks: true }));
 }
 
+/**
+ * Whether two blocks from parseMarkdown are the same. While a reply streams, every block but the
+ * last comes out the same each time, and the view skips rendering those.
+ */
+export function sameBlock(a: Block, b: Block): boolean {
+  return same(a, b);
+}
+
+/** The trees are plain data (strings, numbers, booleans, null, arrays, plain objects), so a walk decides it. */
+function same(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((item, index) => same(item, b[index]));
+  }
+  if (!isRecord(a) || !isRecord(b)) return false;
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length && keys.every((key) => Object.hasOwn(b, key) && same(a[key], b[key]));
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
 const SAFE_PROTOCOLS = new Set(["https:", "http:", "mailto:"]);
 
 /**
