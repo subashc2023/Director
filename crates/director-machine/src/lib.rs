@@ -26,6 +26,7 @@ pub mod mcp;
 pub mod mcp_servers;
 pub mod models;
 pub mod protocol;
+pub mod sessions;
 pub mod shell;
 
 /// Whether `path` names a file that usually holds secrets, or is inside a directory of them:

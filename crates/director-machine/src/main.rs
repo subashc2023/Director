@@ -2094,6 +2094,8 @@ fn describe(op: &Op) -> String {
         Op::UnlockFinish { .. } => "checked an unlock".to_owned(),
         Op::Lock => "locked".to_owned(),
         Op::ReadText { .. } => "read a file as input".to_owned(),
+        Op::Python { .. } => "ran a Python cell".to_owned(),
+        Op::EndSessions { .. } => "ended a chat's sessions".to_owned(),
     }
 }
 

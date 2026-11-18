@@ -556,11 +556,15 @@ pub(crate) struct Tree {
 // SAFETY: a job's handle is a kernel object's, usable from any thread, and only `Tree` holds it.
 #[cfg(windows)]
 unsafe impl Send for Tree {}
+// SAFETY: as above; `kill` (TerminateJobObject) may run on several threads at once, and closing
+// the handle needs `&mut` (`drop`).
+#[cfg(windows)]
+unsafe impl Sync for Tree {}
 
 #[cfg(windows)]
 impl Tree {
     /// A Job Object holding `child`. Closing it kills whatever is still in it.
-    fn of(child: &Child) -> io::Result<Tree> {
+    pub(crate) fn of(child: &Child) -> io::Result<Tree> {
         use std::os::windows::io::AsRawHandle;
         Self::holding(child.as_raw_handle())
     }
@@ -623,7 +627,7 @@ pub(crate) struct Tree {
 #[cfg(unix)]
 impl Tree {
     /// `child`'s process group, which it leads (`process_group(0)`).
-    fn of(child: &Child) -> io::Result<Tree> {
+    pub(crate) fn of(child: &Child) -> io::Result<Tree> {
         Self::led_by(child.id())
     }
 

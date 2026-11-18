@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -21,6 +21,7 @@ use crate::harness_runs::{Launch, Runs};
 use crate::jobs::{Job, Jobs, StartCall};
 use crate::lock::{Challenge, Lock, LockState};
 use crate::mcp_servers::Calls;
+use crate::sessions::{self, Sessions};
 use crate::shell::{self, ShellCall, Shells};
 use crate::{Outcome, fs_scope};
 
@@ -290,6 +291,24 @@ pub enum Op {
     /// over `MAX_READ_TEXT_BYTES`, binary, or not UTF-8 (`read_text`). An older machine refuses it
     /// as a request it can't read.
     ReadText { folders: Vec<String>, path: String },
+    /// A `python_run` cell: `code`, in chat `owner`'s kernel (`sessions`), which starts on first
+    /// use in the first of `folders` (stored resolved), for at most `timeout_secs`. `ask`,
+    /// `approved` and `policy_asks_apart` as for `Run`. Answered `Ran`, `NeedsApproval` or
+    /// `PolicyAsks`, `NeedsUnlock`, or `Refused`: the shell is off, a folder isn't shared, or the
+    /// code or timeout is out of bounds. `Cancel { call_id }` interrupts it. An older machine
+    /// refuses it as a request it can't read.
+    Python {
+        call_id: String,
+        owner: String,
+        folders: Vec<String>,
+        code: String,
+        timeout_secs: u64,
+        ask: bool,
+        approved: bool,
+        policy_asks_apart: bool,
+    },
+    /// Ends chat `owner`'s kernel, because the chat was archived or deleted. Answered `Forgot`.
+    EndSessions { owner: String },
 }
 
 /// Most bytes `ReadText` reads.
@@ -394,6 +413,8 @@ pub struct Shared {
     /// The harnesses running here, for `HarnessWrite` and the lock; only the
     /// `director-machine` program runs any.
     pub harness_runs: Runs,
+    /// The chats' Python kernels, which outlive a call.
+    pub sessions: Sessions,
 }
 
 impl Shared {
@@ -411,6 +432,7 @@ impl Shared {
             jobs: Arc::default(),
             mcp_calls: Calls::default(),
             harness_runs: Runs::default(),
+            sessions: Sessions::default(),
         }
     }
 
@@ -445,10 +467,12 @@ impl Shared {
             self.jobs.cancel_all();
             self.mcp_calls.cancel_all();
             self.harness_runs.cancel_all();
+            self.sessions.end_all();
         }
         if !limits.shell {
             self.jobs.cancel_all();
             self.harness_runs.cancel_all();
+            self.sessions.end_all();
         }
         *serving = Ok(Arc::new(Serving { roots, limits }));
     }
@@ -505,12 +529,16 @@ fn parse_call(tool: &str, arguments: &str) -> Result<Call, String> {
 /// still be shared: a server can't widen what this machine serves. Blocks: call it on a
 /// blocking thread.
 pub fn serve(op: Op, shared: &Shared) -> Answer {
-    // Stopping a shell, a background command or an MCP call is always allowed, and so is
-    // forgetting how a background command ended.
+    // Stopping a shell, a background command, an MCP call or a cell is always allowed, and so
+    // are forgetting how a background command ended and ending a chat's kernel.
     match &op {
         Op::Cancel { call_id } => return Answer::Cancelled(cancel(shared, call_id)),
         Op::Forget { call_ids } => {
             shared.jobs.forget(call_ids);
+            return Answer::Forgot;
+        }
+        Op::EndSessions { owner } => {
+            shared.sessions.end(owner);
             return Answer::Forgot;
         }
         _ => {}
@@ -523,6 +551,8 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
     let roots = &serving.roots;
     let data_dir = shared.data_dir.as_path();
     let now = Instant::now();
+    // Any request is a moment to end the kernels unused for a day.
+    shared.sessions.reap(now);
     if needs_unlock(&op)
         && serving
             .limits
@@ -601,6 +631,59 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
             Answer::Written(shared.harness_runs.write(harness, line))
         }
         Op::LoadContext { folders } => Answer::Context(context::load(&folders, data_dir, roots)),
+        Op::Python {
+            call_id,
+            owner,
+            folders,
+            code,
+            timeout_secs,
+            ask,
+            approved,
+            policy_asks_apart,
+        } => {
+            if !serving.limits.shell {
+                return Answer::Refused(SHELL_OFF.to_owned());
+            }
+            if let Some(folder) = folders
+                .iter()
+                .find(|folder| !roots.allows(Path::new(folder)))
+            {
+                return Answer::Refused(folders::not_shared(folder));
+            }
+            if code.trim().is_empty() || code.chars().count() > sessions::MAX_CODE_CHARS {
+                return Answer::Refused(format!(
+                    "code must be 1 to {} characters",
+                    sessions::MAX_CODE_CHARS
+                ));
+            }
+            if !(1..=sessions::MAX_TIMEOUT_SECS).contains(&timeout_secs) {
+                return Answer::Refused(format!(
+                    "timeout_seconds must be 1 to {}",
+                    sessions::MAX_TIMEOUT_SECS
+                ));
+            }
+            let dir = match fs_scope::resolve(&folders, data_dir, ".") {
+                Ok(dir) if dir.path().is_dir() => dir,
+                Ok(dir) => {
+                    return Answer::Refused(format!("{} is not a folder", dir.path().display()));
+                }
+                Err(why) => return Answer::Refused(why),
+            };
+            if ask && !approved {
+                return match policy_asks_apart {
+                    true => Answer::PolicyAsks,
+                    false => Answer::NeedsApproval,
+                };
+            }
+            let timeout = Duration::from_secs(timeout_secs);
+            Answer::Ran(
+                shared
+                    .sessions
+                    .python((&owner, &call_id), dir.path(), &code, timeout, now),
+            )
+        }
+        // Answered above.
+        Op::EndSessions { .. } => Answer::Forgot,
         Op::ReadText { folders, path } => {
             if let Some(folder) = folders
                 .iter()
@@ -643,6 +726,7 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
                 shared.jobs.cancel_all();
                 shared.mcp_calls.cancel_all();
                 shared.harness_runs.cancel_all();
+                shared.sessions.end_all();
             }
             Answer::Lock(serving.limits.lock_state(now))
         }
@@ -692,7 +776,8 @@ fn cancel(shared: &Shared, call_id: &str) -> bool {
     }
     let shell = shared.shells.cancel(call_id);
     let mcp = shared.mcp_calls.cancel(call_id);
-    shell || mcp
+    let cell = shared.sessions.cancel(call_id);
+    shell || mcp || cell
 }
 
 /// Why a machine without a lock refuses to unlock: for the client.
@@ -712,6 +797,7 @@ fn needs_unlock(op: &Op) -> bool {
         | Op::LoadContext { .. }
         | Op::MakeFolder { .. }
         | Op::ReadText { .. }
+        | Op::Python { .. }
         | Op::Harness { .. } => true,
         // A running harness is stopped by the lock: a write to one finds none.
         Op::HarnessWrite { .. } => false,
@@ -719,6 +805,7 @@ fn needs_unlock(op: &Op) -> bool {
         | Op::CheckFolders { .. }
         | Op::Cancel { .. }
         | Op::Forget { .. }
+        | Op::EndSessions { .. }
         | Op::Model { .. }
         | Op::UnlockStart
         | Op::UnlockFinish { .. }
@@ -737,6 +824,8 @@ fn refusal(op: Op, why: String) -> Answer {
         Op::UnlockStart => Answer::Challenge(Err(why)),
         // A refused write leaves the harness as it was: it isn't served.
         Op::HarnessWrite { .. } => Answer::Written(false),
+        // Answered before serving is looked at.
+        Op::EndSessions { .. } => Answer::Forgot,
         Op::Run { .. }
         | Op::Cancel { .. }
         | Op::Forget { .. }
@@ -745,6 +834,7 @@ fn refusal(op: Op, why: String) -> Answer {
         | Op::Harness { .. }
         | Op::UnlockFinish { .. }
         | Op::ReadText { .. }
+        | Op::Python { .. }
         | Op::Lock => Answer::Refused(why),
     }
 }
@@ -767,6 +857,87 @@ pub(crate) mod tests {
             Roots::All,
         );
         (root, ws, data)
+    }
+
+    /// A `python_run` cell in chat 1's kernel, its policy asking or not, in folder `ws`.
+    fn python(ws: &Path, code: &str, ask: bool) -> Op {
+        Op::Python {
+            call_id: "py".to_owned(),
+            owner: "chat-1".to_owned(),
+            folders: vec![ws.to_str().unwrap().to_owned()],
+            code: code.to_owned(),
+            timeout_secs: 30,
+            ask,
+            approved: false,
+            policy_asks_apart: true,
+        }
+    }
+
+    /// A cell runs in its chat's kernel in its first folder, asks as a `Run` asks, is refused
+    /// with the shell off, and its kernel ends with its chat, with a lock, and with the shell.
+    #[test]
+    fn python_runs_in_the_chats_kernel_asks_as_run_does_and_ends_with_its_chat() {
+        let (_root, ws, data) = tree();
+        fs::write(ws.join("data.txt"), "from the folder").unwrap();
+        let ran = |op| match serve(op, &data) {
+            Answer::Ran(outcome) => outcome,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            ran(python(&ws, "x = open('data.txt').read()\nx", false)),
+            Outcome::ok("'from the folder'".into())
+        );
+        assert_eq!(
+            ran(python(&ws, "x[:4]", false)),
+            Outcome::ok("'from'".into())
+        );
+        assert!(matches!(
+            serve(python(&ws, "x", true), &data),
+            Answer::PolicyAsks
+        ));
+        let mut too_long = python(&ws, "1", false);
+        if let Op::Python { timeout_secs, .. } = &mut too_long {
+            *timeout_secs = 601;
+        }
+        assert!(matches!(serve(too_long, &data), Answer::Refused(_)));
+
+        assert!(matches!(
+            serve(
+                Op::EndSessions {
+                    owner: "chat-1".to_owned()
+                },
+                &data
+            ),
+            Answer::Forgot
+        ));
+        assert!(data.sessions.owners().is_empty());
+        ran(python(&ws, "y = 1", false));
+        let (lock, _, _) = locked(12);
+        let locking = Limits {
+            shell: true,
+            lock: Some(lock),
+        };
+        data.reload(Roots::All, locking);
+        assert!(
+            data.sessions.owners().is_empty(),
+            "a new lock, locked, ends it"
+        );
+
+        data.reload(Roots::All, Limits::default());
+        ran(python(&ws, "y = 1", false));
+        let off = Limits {
+            shell: false,
+            lock: None,
+        };
+        data.reload(Roots::All, off);
+        assert!(
+            data.sessions.owners().is_empty(),
+            "the shell turned off ends it"
+        );
+        match serve(python(&ws, "1", false), &data) {
+            Answer::Refused(why) => assert!(why.contains("director-machine shell on"), "{why}"),
+            other => panic!("{other:?}"),
+        }
     }
 
     fn write(ws: &Path, path: &str, ask: bool, approved: bool) -> Op {
@@ -978,6 +1149,19 @@ pub(crate) mod tests {
             Op::ReadText {
                 folders: vec!["/w".to_owned()],
                 path: "items.jsonl".to_owned(),
+            },
+            Op::Python {
+                call_id: "c3".to_owned(),
+                owner: "chat-1".to_owned(),
+                folders: vec!["/w".to_owned()],
+                code: "1 + 1".to_owned(),
+                timeout_secs: 120,
+                ask: false,
+                approved: false,
+                policy_asks_apart: true,
+            },
+            Op::EndSessions {
+                owner: "chat-1".to_owned(),
             },
             Op::UnlockStart,
             Op::Lock,
@@ -1291,6 +1475,7 @@ pub(crate) mod tests {
                     folders: vec![ws_str.clone()],
                     path: "a.txt".to_owned(),
                 },
+                python(&ws, "1", false),
             ]
         };
         // Locked: approved or not, nothing runs, loads or is made.
@@ -1675,6 +1860,7 @@ pub(crate) mod tests {
                     folders: vec![ws_str.clone()],
                     path: "a.txt".to_owned(),
                 },
+                python(&ws, "1", false),
             ]
         };
         for op in ops() {
