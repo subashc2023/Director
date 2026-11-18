@@ -1,5 +1,5 @@
-//! The web, for the tools that reach it: `web_fetch` reads a page. This is the only module that
-//! fetches pages.
+//! The web, for the tools that reach it: `web_fetch` reads a page, and `web_search` asks Tavily.
+//! This is the only module that fetches pages or calls Tavily.
 //!
 //! A fetch runs on the server, which shares its network with other services and reaches the
 //! account's machines over Tailscale, so it is guarded against request forgery
@@ -19,6 +19,10 @@ use std::time::Duration;
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::{Client, Response, Url, header, redirect};
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::secret::Secret;
 
 /// Most redirects a fetch follows.
 pub const MAX_REDIRECTS: usize = 5;
@@ -37,6 +41,46 @@ const USER_AGENT: &str = concat!(
 /// What a fetch asks for: the kinds it returns, HTML first.
 const ACCEPT: &str = "text/html, application/xhtml+xml, text/markdown, text/plain, \
                       application/json, application/xml;q=0.9, */*;q=0.1";
+
+/// Tavily's search API (`web_search`).
+pub const TAVILY_BASE: &str = "https://api.tavily.com";
+/// What one basic search costs at Tavily's pay-as-you-go price: one credit, $0.008. The first
+/// 1,000 credits a month are free, which nothing here can see, so every search is priced.
+pub const SEARCH_COST_NANOS: i64 = 8_000_000;
+/// Most results a search returns, and its default.
+pub const MAX_RESULTS: u32 = 10;
+pub const DEFAULT_RESULTS: u32 = 5;
+/// Longest snippet of a result shown, in characters.
+const SNIPPET_CHARS: usize = 500;
+
+/// A `web_search` call's query, checked (`tools::SearchArguments`).
+#[derive(Debug, PartialEq, Eq)]
+pub struct Query {
+    pub query: String,
+    /// 1 to `MAX_RESULTS`.
+    pub max_results: u32,
+    /// `day`, `week`, `month` or `year`: only results that recent.
+    pub recent: Option<String>,
+    /// Only results from these domains.
+    pub domains: Vec<String>,
+}
+
+/// One search result.
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+pub struct Hit {
+    pub title: String,
+    pub url: String,
+    /// Tavily's snippet of the page.
+    pub content: String,
+    /// When the page was published, when Tavily knows.
+    #[serde(default)]
+    pub published_date: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Found {
+    results: Vec<Hit>,
+}
 
 /// Whether `ip` is on the public internet: not loopback, private, link-local (which holds cloud
 /// metadata services), CGNAT (`100.64.0.0/10`, which Tailscale uses), unique-local, multicast,
@@ -142,6 +186,11 @@ pub struct Page {
 /// Fetches pages, behind the guard.
 pub struct Web {
     fetcher: Client,
+    /// For Tavily, which needs no guard: its address is fixed. Redirects aren't followed, so the
+    /// key goes nowhere else.
+    searcher: Client,
+    /// `TAVILY_BASE`, except in tests.
+    tavily: Url,
     /// Loopback addresses pass the guard, for a test's local server; never outside tests.
     allow_loopback: bool,
     /// `FETCH_TIMEOUT`, except in tests.
@@ -159,6 +208,13 @@ impl Web {
     #[cfg(test)]
     pub fn allowing_loopback(timeout: Duration) -> Self {
         Self::build(true, timeout)
+    }
+
+    /// The same, searching with the Tavily at `base`: a test's fake.
+    #[cfg(test)]
+    pub fn with_tavily(mut self, base: Url) -> Self {
+        self.tavily = base;
+        self
     }
 
     fn build(allow_loopback: bool, timeout: Duration) -> Self {
@@ -180,8 +236,17 @@ impl Web {
             .user_agent(USER_AGENT)
             .build()
             .expect("the HTTP client's TLS stack failed to initialize");
+        let searcher = Client::builder()
+            .no_proxy()
+            .timeout(timeout)
+            .redirect(redirect::Policy::none())
+            .user_agent(USER_AGENT)
+            .build()
+            .expect("the HTTP client's TLS stack failed to initialize");
         Self {
             fetcher,
+            searcher,
+            tavily: Url::parse(TAVILY_BASE).expect("Tavily's address parses"),
             allow_loopback,
             timeout,
         }
@@ -237,6 +302,82 @@ impl Web {
         };
         Ok(Page { url, text, cut })
     }
+}
+
+impl Web {
+    /// Searches with Tavily, with `key`: a basic search, which costs one credit.
+    pub async fn search(&self, key: &Secret, query: &Query) -> Result<Vec<Hit>, WebError> {
+        let mut body = json!({
+            "query": query.query,
+            "max_results": query.max_results,
+            "search_depth": "basic",
+        });
+        if let Some(recent) = &query.recent {
+            body["time_range"] = json!(recent);
+        }
+        if !query.domains.is_empty() {
+            body["include_domains"] = json!(query.domains);
+        }
+        let mut bearer = header::HeaderValue::from_str(&format!("Bearer {}", key.expose()))
+            .map_err(|_| {
+                WebError::Failed("the Tavily key holds characters a header can't".into())
+            })?;
+        bearer.set_sensitive(true);
+        let url = self.tavily.join("search").expect("a path joins");
+        let mut response = self
+            .searcher
+            .post(url)
+            .header(header::AUTHORIZATION, bearer)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body.to_string())
+            .send()
+            .await
+            .map_err(|err| failure(err.without_url(), self.timeout))?;
+        let status = response.status();
+        let (bytes, _) = read_capped(&mut response)
+            .await
+            .map_err(|err| failure(err.without_url(), self.timeout))?;
+        if !status.is_success() {
+            // Tavily's errors say why as `{"detail": {"error": "…"}}`.
+            let detail = serde_json::from_slice::<serde_json::Value>(&bytes)
+                .ok()
+                .and_then(|body| Some(body["detail"]["error"].as_str()?.to_owned()))
+                .unwrap_or_default();
+            return Err(WebError::Failed(format!(
+                "Tavily answered {status}{}{detail}",
+                if detail.is_empty() { "" } else { ": " }
+            )));
+        }
+        let found: Found = serde_json::from_slice(&bytes)
+            .map_err(|err| WebError::Failed(format!("Tavily's answer couldn't be read: {err}")))?;
+        Ok(found.results)
+    }
+}
+
+/// What `web_search` answers for `hits`: each one's title, URL, date when known, and snippet.
+pub fn search_result(query: &Query, hits: &[Hit]) -> String {
+    if hits.is_empty() {
+        return format!("No results for {:?}.", query.query);
+    }
+    let mut result = String::new();
+    for (i, hit) in hits.iter().enumerate() {
+        if i > 0 {
+            result.push_str("\n\n");
+        }
+        let snippet: String = hit.content.chars().take(SNIPPET_CHARS).collect();
+        let more = if hit.content.chars().count() > SNIPPET_CHARS {
+            "…"
+        } else {
+            ""
+        };
+        result.push_str(&format!("{}. {}\n{}", i + 1, hit.title.trim(), hit.url));
+        if let Some(date) = &hit.published_date {
+            result.push_str(&format!(" ({date})"));
+        }
+        result.push_str(&format!("\n{}{more}", snippet.trim()));
+    }
+    result.push_str("\n\nRead a result in full with web_fetch.");
+    result
 }
 
 /// `html` as Markdown, without what a page runs or draws rather than says.
@@ -463,6 +604,41 @@ pub(crate) mod tests {
         .await
     }
 
+    /// A fake Tavily: a search with key `tvly-test` finds two pages, echoing the query in the
+    /// first's title; any other key is refused as Tavily refuses one.
+    pub(crate) async fn tavily() -> Url {
+        let search = |headers: axum::http::HeaderMap, body: String| async move {
+            let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+            if headers
+                .get(headers::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                != Some("Bearer tvly-test")
+            {
+                let detail = serde_json::json!({ "detail": { "error": "Unauthorized: missing or invalid API key." } });
+                return (StatusCode::UNAUTHORIZED, detail.to_string()).into_response();
+            }
+            assert_eq!(body["search_depth"], "basic");
+            let found = serde_json::json!({
+                "query": body["query"],
+                "results": [
+                    { "title": format!("About {}", body["query"].as_str().unwrap()),
+                      "url": "https://example.com/a", "content": "The first page.",
+                      "score": 0.9, "published_date": "2026-10-19" },
+                    { "title": "Another", "url": "https://example.org/b",
+                      "content": "x".repeat(600), "score": 0.5 }
+                ],
+                "response_time": 0.5
+            });
+            (
+                [(headers::CONTENT_TYPE, "application/json")],
+                found.to_string(),
+            )
+                .into_response()
+        };
+        let address = serve(Router::new().route("/search", axum::routing::post(search))).await;
+        Url::parse(&format!("http://{address}/")).unwrap()
+    }
+
     fn url(address: SocketAddr, path: &str) -> Url {
         Url::parse(&format!("http://{address}{path}")).unwrap()
     }
@@ -560,6 +736,37 @@ pub(crate) mod tests {
         assert_eq!(
             page_result(&page, 10, 4).unwrap_err(),
             "offset 10 is past the page's end: it is 10 characters"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_search_lists_each_result_and_a_refused_key_says_why() {
+        let web = Web::new().with_tavily(tavily().await);
+        let query = Query {
+            query: "vt100".into(),
+            max_results: 5,
+            recent: Some("month".into()),
+            domains: vec!["crates.io".into()],
+        };
+        let hits = web
+            .search(&Secret::for_test("tvly-test"), &query)
+            .await
+            .unwrap();
+        let result = search_result(&query, &hits);
+        assert!(
+            result.starts_with(
+                "1. About vt100\nhttps://example.com/a (2026-10-19)\nThe first page.\n\n\
+                 2. Another\nhttps://example.org/b\nxxx"
+            ),
+            "{result}"
+        );
+        assert!(result.ends_with("x…\n\nRead a result in full with web_fetch."));
+        assert_eq!(
+            web.search(&Secret::for_test("tvly-wrong"), &query).await,
+            Err(WebError::Failed(
+                "Tavily answered 401 Unauthorized: Unauthorized: missing or invalid API key."
+                    .into()
+            ))
         );
     }
 

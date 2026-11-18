@@ -93,6 +93,60 @@ pub enum Tool {
     /// Reads a web page on the server (`web`), once its URL passes the rule that it must already
     /// be in the conversation (`chat_store::url_seen`), or the user allows it.
     WebFetch(Fetch),
+    /// Searches the web with Tavily, with the team's key, once its price fits the budget.
+    WebSearch(web::Query),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SearchArguments {
+    query: String,
+    max_results: Option<u32>,
+    recent: Option<String>,
+    domains: Option<Vec<String>>,
+}
+
+/// Longest search query, in characters; Tavily's own limit is about this.
+const MAX_QUERY_CHARS: usize = 400;
+/// Most domains a search may be limited to.
+const MAX_DOMAINS: usize = 20;
+
+impl SearchArguments {
+    fn check(self) -> Result<Tool, String> {
+        let query = self.query.trim().to_owned();
+        if query.is_empty() || query.chars().count() > MAX_QUERY_CHARS {
+            return Err(format!("query must be 1 to {MAX_QUERY_CHARS} characters"));
+        }
+        let max_results = match self.max_results {
+            None => web::DEFAULT_RESULTS,
+            Some(n) if (1..=web::MAX_RESULTS).contains(&n) => n,
+            Some(_) => return Err(format!("max_results must be 1 to {}", web::MAX_RESULTS)),
+        };
+        if let Some(recent) = &self.recent
+            && !["day", "week", "month", "year"].contains(&recent.as_str())
+        {
+            return Err("recent must be day, week, month or year".into());
+        }
+        let domains = self.domains.unwrap_or_default();
+        let plain = |domain: &String| {
+            !domain.is_empty()
+                && domain.len() <= 253
+                && domain
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        };
+        if domains.len() > MAX_DOMAINS || !domains.iter().all(plain) {
+            return Err(format!(
+                "domains must be at most {MAX_DOMAINS} names like example.com"
+            ));
+        }
+        Ok(Tool::WebSearch(web::Query {
+            query,
+            max_results,
+            recent: self.recent,
+            domains,
+        }))
+    }
 }
 
 /// A `web_fetch` call.
@@ -620,7 +674,7 @@ const TOOLSETS: &[Toolset] = &[
     Toolset {
         id: "web",
         label: "Web",
-        tools: &["web_fetch"],
+        tools: &["web_search", "web_fetch"],
         needs_folder: false,
         hirers_only: false,
         directors_only: false,
@@ -1237,8 +1291,39 @@ pub fn specs() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
+            name: "web_search".into(),
+            description: "Search the web. Returns each result's title, URL, date when known, and a snippet; read one in full with web_fetch. Each search costs about a cent, from your budget.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "What to search for, as you'd type it into a search engine. 1 to 400 characters."
+                    },
+                    "max_results": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": web::MAX_RESULTS,
+                        "description": "Most results, 1 to 10. Default 5."
+                    },
+                    "recent": {
+                        "type": "string",
+                        "enum": ["day", "week", "month", "year"],
+                        "description": "Only results from the past day, week, month or year."
+                    },
+                    "domains": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Only results from these sites, e.g. [\"docs.rs\"]."
+                    }
+                },
+                "required": ["query"],
+                "additionalProperties": false,
+            }),
+        },
+        ToolSpec {
             name: "web_fetch".into(),
-            description: "Read a web page: HTML comes back as Markdown, and text, Markdown and data as they are, at most 20,000 characters a call; a longer page says which offset to read on from. Only http and https, and only public addresses. A URL from the user's messages, or from web_fetch's own results, runs at once; any other waits for the user to allow it, so don't build URLs of your own.".into(),
+            description: "Read a web page: HTML comes back as Markdown, and text, Markdown and data as they are, at most 20,000 characters a call; a longer page says which offset to read on from. Only http and https, and only public addresses. A URL from the user's messages, or from web_search and web_fetch results, runs at once; any other waits for the user to allow it, so don't build URLs of your own.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -1283,7 +1368,7 @@ const WRITING_TOOLS: [&str; 12] = [
 
 /// The few words a client shows for each tool. The model reads the tool's `description`
 /// instead, which also carries the rules for calling it.
-const SUMMARIES: [(&str, &str); 25] = [
+const SUMMARIES: [(&str, &str); 26] = [
     ("usage_openrouter_credits", "Check credit balance and spend"),
     ("history_search", "Search what was compacted"),
     ("history_read", "Read earlier messages"),
@@ -1308,6 +1393,7 @@ const SUMMARIES: [(&str, &str); 25] = [
     ("agents_decide", "Answer an agent's ask"),
     ("wake_after", "Set a timer to be woken"),
     ("context_compact", "Compact the conversation"),
+    ("web_search", "Search the web"),
     ("web_fetch", "Read a web page"),
 ];
 
@@ -1399,12 +1485,14 @@ pub fn directors_only(id: &str) -> bool {
 }
 
 /// The tools offered to a session that has hidden the toolsets `hidden`, does or doesn't hold a
-/// folder (`has_folders`), is or isn't an agent that hires (`hires`), and is or isn't a chat with
-/// the Director (`directs`).
+/// folder (`has_folders`), is or isn't an agent that hires (`hires`), is or isn't a chat with
+/// the Director (`directs`), and whose team does or doesn't have a key to search with
+/// (`searches`: `web_search` needs one).
 pub fn offered_specs(
     hidden: &[String],
     has_folders: bool,
     (hires, directs): (bool, bool),
+    searches: bool,
 ) -> Vec<ToolSpec> {
     specs()
         .into_iter()
@@ -1414,7 +1502,7 @@ pub fn offered_specs(
                     && (has_folders || !needs_folder(id))
                     && (hires || !hirers_only(id))
                     && (directs || !directors_only(id))
-            })
+            }) && (searches || spec.name != "web_search")
         })
         .collect()
 }
@@ -1553,6 +1641,10 @@ impl Tool {
             }
             "web_fetch" => {
                 let args: FetchArguments = serde_json::from_str(arguments).map_err(invalid)?;
+                args.check()
+            }
+            "web_search" => {
+                let args: SearchArguments = serde_json::from_str(arguments).map_err(invalid)?;
                 args.check()
             }
             _ if mcp_toolset(name).is_some() => {
@@ -2101,6 +2193,7 @@ mod tests {
                 "agents_decide",
                 "wake_after",
                 "context_compact",
+                "web_search",
                 "web_fetch"
             ]
         );
@@ -2109,7 +2202,8 @@ mod tests {
             writes,
             [
                 false, false, false, false, false, false, true, true, false, true, true, false,
-                false, false, true, true, true, true, true, true, false, true, true, false, false
+                false, false, true, true, true, true, true, true, false, true, true, false, false,
+                false
             ]
         );
         assert!(specs().iter().all(|s| !s.description.is_empty()));
@@ -2136,7 +2230,7 @@ mod tests {
     #[test]
     fn hidden_toolsets_are_left_out_of_the_offer() {
         let offered = |hidden: &[&str]| -> Vec<String> {
-            offered_specs(&names(hidden), false, (false, false))
+            offered_specs(&names(hidden), false, (false, false), false)
                 .into_iter()
                 .map(|s| s.name)
                 .collect()
@@ -2179,7 +2273,7 @@ mod tests {
     #[test]
     fn the_agents_tools_are_offered_only_to_an_agent_that_hires() {
         let offered = |hidden: &[&str], hires: bool| -> Vec<String> {
-            offered_specs(&names(hidden), false, (hires, false))
+            offered_specs(&names(hidden), false, (hires, false), false)
                 .into_iter()
                 .map(|s| s.name)
                 .collect()
@@ -2312,7 +2406,7 @@ mod tests {
     #[test]
     fn the_file_tools_are_offered_only_with_a_folder() {
         let offered = |hidden: &[&str], has_folders: bool| -> Vec<String> {
-            offered_specs(&names(hidden), has_folders, (false, false))
+            offered_specs(&names(hidden), has_folders, (false, false), false)
                 .into_iter()
                 .map(|s| s.name)
                 .collect()
@@ -2462,6 +2556,7 @@ mod tests {
                 ("agents_decide".to_owned(), Policy::Allow),
                 ("wake_after".to_owned(), Policy::Allow),
                 ("context_compact".to_owned(), Policy::Allow),
+                ("web_search".to_owned(), Policy::Allow),
                 ("web_fetch".to_owned(), Policy::Allow),
             ])
         );
@@ -2558,6 +2653,7 @@ mod tests {
                 "shell_start" => r#"{"command":"cargo build"}"#,
                 "shell_stop" => r#"{"job":1}"#,
                 "web_fetch" => r#"{"url":"https://example.com/"}"#,
+                "web_search" => r#"{"query":"x"}"#,
                 _ => "{}",
             };
             assert!(Tool::parse(&spec.name, args).is_ok(), "{}", spec.name);

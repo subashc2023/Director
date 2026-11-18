@@ -64,6 +64,7 @@ use crate::db::Db;
 use crate::director;
 use crate::http::{ApiError, ApiErrorBody};
 use crate::inference::{Ended, Inference, Route};
+use crate::keys::Keys;
 use crate::machines::{self, Machines, ModelAccess, OnMachine};
 use crate::money::UsdNanos;
 use crate::notes;
@@ -339,40 +340,51 @@ fn chat_context(
 fn fallback_prompt(
     conn: &rusqlite::Connection,
     settings: &sessions::Settings,
+    keys: &Keys,
 ) -> rusqlite::Result<String> {
     let mut context = chat_context(
         (settings.role, settings.parent, settings.agent_type.clone()),
         settings.machine.as_ref(),
         &settings.folders,
-        offered_tools(settings),
+        offered_tools(settings, keys),
     );
     context.snapshot.date = chat_store::today(conn)?;
     Ok(context::system_text(&context))
 }
 
-/// The tools a session with these settings is offered now. A branch's calls send the ones its
-/// system entry froze (`request_head`); these decide when it freezes them again, and what runs.
-fn offered_tools(settings: &sessions::Settings) -> Vec<ToolSpec> {
+/// The tools a session with these settings is offered now, its team's keys in `keys`. A branch's
+/// calls send the ones its system entry froze (`request_head`); these decide when it freezes them
+/// again, and what runs.
+fn offered_tools(settings: &sessions::Settings, keys: &Keys) -> Vec<ToolSpec> {
     offered(
         &settings.tools.hidden_toolsets,
         (!settings.folders.is_empty(), settings.role),
         settings.machine.as_ref(),
         &settings.mcp,
+        searches(keys, settings.team),
     )
+}
+
+/// Whether `team` has a key to search the web with (`web_search`).
+fn searches(keys: &Keys, team: Option<Team>) -> bool {
+    team.is_some_and(|team| keys.get(team, providers::TAVILY_KEY_VAR).is_some())
 }
 
 /// The tools offered to a session that hides the toolsets `hidden`, does or doesn't hold a
 /// folder, and has `role`, which says whether it hires and is a chat with the Director
-/// (`tools::offered_specs`), on `machine` (`None`: this computer), whose MCP servers are `mcp`:
-/// the built-in tools, then the MCP servers' (`tools::mcp_specs`).
+/// (`tools::offered_specs`), on `machine` (`None`: this computer), whose MCP servers are `mcp`,
+/// and whose team can or can't search (`searches`): the built-in tools, then the MCP servers'
+/// (`tools::mcp_specs`).
 fn offered(
     hidden: &[String],
     (has_folders, role): (bool, Option<Role>),
     machine: Option<&OnMachine>,
     mcp: &[McpServer],
+    searches: bool,
 ) -> Vec<ToolSpec> {
     let directs = role == Some(Role::Foreman);
-    let mut offered = tools::offered_specs(hidden, has_folders, (agents::hires(role), directs));
+    let hires = agents::hires(role);
+    let mut offered = tools::offered_specs(hidden, has_folders, (hires, directs), searches);
     if let Some(machine) = machine {
         offered.extend(tools::mcp_specs(&machine.name, mcp, hidden));
     }
@@ -386,13 +398,14 @@ fn request_head(
     conn: &rusqlite::Connection,
     settings: &sessions::Settings,
     frozen: Option<chat_store::Frozen>,
+    keys: &Keys,
 ) -> rusqlite::Result<(String, Vec<ToolSpec>)> {
     let (system, tools) = match frozen {
         Some(frozen) => (frozen.system, frozen.tools),
-        None => (fallback_prompt(conn, settings)?, Vec::new()),
+        None => (fallback_prompt(conn, settings, keys)?, Vec::new()),
     };
     let tools = if tools.is_empty() {
-        offered_tools(settings)
+        offered_tools(settings, keys)
     } else {
         tools
     };
@@ -1233,7 +1246,7 @@ impl Chat {
             (who, settings.team.map(|team| team.id), settings.user),
             settings.machine.as_ref(),
             &settings.folders,
-            offered_tools(&settings),
+            offered_tools(&settings, self.inference.keys()),
             settings.this_computer,
         )
         .await
@@ -1402,6 +1415,7 @@ impl Chat {
             (!folders.is_empty(), role),
             machine.as_ref(),
             &mcp,
+            searches(self.inference.keys(), Some(team)),
         );
         // Folders on this computer passed its check above, so the account may use it.
         let (context, unread) = self
@@ -1830,8 +1844,11 @@ impl Chat {
     pub async fn next_request(&self, user: UserId, id: i64) -> Result<NextRequest, SessionError> {
         let session = self.owned(user, id).await?;
         on_harness(&session.provider, "a request view")?;
-        let (system, specs, history, settings) =
-            self.db.call(move |conn| read_request(conn, id)).await?;
+        let inference = Arc::clone(&self.inference);
+        let (system, specs, history, settings) = self
+            .db
+            .call(move |conn| read_request(conn, id, inference.keys()))
+            .await?;
         if let Err(why) = &settings.model_machine {
             return Err(SessionError::NotConfigured(*why));
         }
@@ -2348,10 +2365,12 @@ impl Chat {
             Ok(route) => self.inference.context_window(&route, &settings.model).await,
             Err(_) => None,
         };
+        let inference = Arc::clone(&self.inference);
         let context = self
             .db
             .call(move |conn| {
-                let (prompt, specs) = request_head(conn, &settings, chat_store::frozen(conn, id)?)?;
+                let frozen = chat_store::frozen(conn, id)?;
+                let (prompt, specs) = request_head(conn, &settings, frozen, inference.keys())?;
                 sessions::context(
                     conn,
                     id,
@@ -3208,8 +3227,10 @@ async fn drive_turn(
         // system prompt and tools are the branch's own, as its system entry froze them; the
         // model learns of a change with the next user message.
         let (system, history, settings, route, specs, window, (estimate, limit)) = loop {
-            let (system, specs, history, settings) =
-                db.call(move |conn| read_request(conn, session)).await?;
+            let reading = Arc::clone(inference);
+            let (system, specs, history, settings) = db
+                .call(move |conn| read_request(conn, session, reading.keys()))
+                .await?;
             let route = match callable(&settings) {
                 Ok(route) => route,
                 Err(why) => return notice(db, session, why).await,
@@ -3400,10 +3421,11 @@ async fn drive_turn(
 fn read_request(
     conn: &rusqlite::Connection,
     session: i64,
+    keys: &Keys,
 ) -> rusqlite::Result<(String, Vec<ToolSpec>, Vec<Message>, sessions::Settings)> {
     let history = chat_store::history(conn, session)?;
     let settings = sessions::settings(conn, session)?;
-    let (system, tools) = request_head(conn, &settings, history.frozen)?;
+    let (system, tools) = request_head(conn, &settings, history.frozen, keys)?;
     Ok((system, tools, history.messages, settings))
 }
 
@@ -3427,7 +3449,7 @@ fn call_options(session: i64, settings: &sessions::Settings) -> CallOptions {
 /// stop.
 struct Turn<'a> {
     db: &'a Db,
-    inference: &'a Inference,
+    inference: &'a Arc<Inference>,
     session: i64,
     stop: &'a watch::Receiver<Option<StopReason>>,
     live: &'a watch::Sender<Live>,
@@ -3588,11 +3610,12 @@ impl Turn<'_> {
     /// for a compaction's `tokens_before`.
     async fn estimate(&self) -> rusqlite::Result<u32> {
         let session = self.session;
+        let inference = Arc::clone(self.inference);
         self.db
             .call(move |conn| {
                 let settings = sessions::settings(conn, session)?;
-                let (system, specs) =
-                    request_head(conn, &settings, chat_store::frozen(conn, session)?)?;
+                let frozen = chat_store::frozen(conn, session)?;
+                let (system, specs) = request_head(conn, &settings, frozen, inference.keys())?;
                 let fixed = compaction::tokens(system.chars().count())
                     .saturating_add(compaction::tokens(tool_chars(&specs)));
                 chat_store::context_estimate(conn, session, fixed)
@@ -3713,7 +3736,7 @@ impl Turn<'_> {
         if reply.finish_reason == FinishReason::Length {
             text.push_str("\n\n(The summary was cut off at the reply's token limit.)");
         }
-        let tools = offered_tools(settings);
+        let tools = offered_tools(settings, self.inference.keys());
         if tools.iter().any(|tool| tool.name == "history_search") {
             text.push_str(compaction::RECALL_NOTE);
         }
@@ -4248,6 +4271,10 @@ async fn run_tool(
             store_result(db, session, call, outcome, Some(ran_for)).await?;
             return Ok(CallStep::Answered);
         }
+        Tool::WebSearch(query) => {
+            search(chat, session, settings, call, &query).await?;
+            return Ok(CallStep::Answered);
+        }
         // The turn compacts once the step's results are in, finding the ask in its result
         // (`chat_store::compaction_asked`).
         Tool::Compact { .. } => {
@@ -4449,6 +4476,76 @@ async fn run_tool(
     })
     .await?;
     Ok(CallStep::Answered)
+}
+
+/// Runs `web_search` `call` for session `session` with its team's Tavily key: its price is held
+/// against the chat's budget first, as a model call's worst case is (`budget::reserve`), and a
+/// search that doesn't fit doesn't run. A search that runs is recorded as the team's spend
+/// (`budget::record_tool_spend`) with its result, which lets go of the hold. One that fails costs
+/// nothing.
+async fn search(
+    chat: &Arc<Chat>,
+    session: i64,
+    settings: &sessions::Settings,
+    call: &ToolCall,
+    query: &web::Query,
+) -> rusqlite::Result<()> {
+    let Chat {
+        db, env, inference, ..
+    } = &**chat;
+    let Some(team) = settings.team else {
+        return skip(db, session, call, &format!("not run: {NOT_IN_TEAM}")).await;
+    };
+    let Some(key) = inference.keys().get(team, providers::TAVILY_KEY_VAR) else {
+        let why = providers::missing_key_message(providers::TAVILY_KEY_VAR);
+        return skip(db, session, call, &format!("not run: {why}")).await;
+    };
+    let price = UsdNanos::from_nanos(web::SEARCH_COST_NANOS).expect("a search's price is valid");
+    let held = db
+        .call(move |conn| {
+            let tx = conn.transaction()?;
+            let held = budget::reserve(&tx, session, price)?;
+            tx.commit()?;
+            Ok(held)
+        })
+        .await?;
+    if let Err(short) = held {
+        let why = format!(
+            "not run: a search costs ${price}, and the budget of {} has ${} left",
+            short.agent, short.left
+        );
+        return skip(db, session, call, &why).await;
+    }
+    let started = Instant::now();
+    let found = env.web.search(&key, query).await;
+    let ran_for = started.elapsed();
+    let outcome = match &found {
+        Ok(hits) => Outcome::ok(web::search_result(query, hits)),
+        Err(err) => Outcome::error(err.to_string()),
+    };
+    let call = call.clone();
+    db.call(move |conn| {
+        let tx = conn.transaction()?;
+        chat_store::insert_tool_result(&tx, session, &call, &outcome, Some(ran_for))?;
+        if found.is_ok() {
+            let spend = budget::ToolSpend {
+                call_id: &call.id,
+                team: Some(team.id),
+                provider: providers::TAVILY,
+                model: None,
+                machine: None,
+                calls: 1,
+                unpriced_calls: 0,
+                cost: price,
+                prompt_tokens: None,
+                completion_tokens: None,
+            };
+            budget::record_tool_spend(&tx, session, &spend)?;
+        }
+        budget::release(&tx, session)?;
+        tx.commit()
+    })
+    .await
 }
 
 /// Why session `session` (whose `settings` these are) may not read `agent`'s conversation with the
@@ -4895,7 +4992,6 @@ mod tests {
     use super::*;
     use crate::budget::AgentBudget;
     use crate::chat_completions::fake::{FakeEndpoint, Reply};
-    use crate::keys::Keys;
     use crate::openrouter::INFERENCE_KEY_VAR;
     use crate::pricing::PriceBook;
     use crate::sessions::tests::{insert_user, owner};
@@ -8631,32 +8727,32 @@ mod tests {
         };
         assert_eq!(
             patch(json!({})).await,
-            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_fetch": "allow" }),
+            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow" }),
             "every tool shows, allow by default"
         );
         assert_eq!(
             patch(json!({ "tool_policies": { "files_write": "ask" } })).await,
-            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_fetch": "allow" })
+            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow" })
         );
         // The next PATCH names other tools: write_file keeps its policy.
         assert_eq!(
             patch(json!({ "tool_policies": { "usage_openrouter_credits": "deny", "history_search": "ask" } }))
                 .await,
-            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_fetch": "allow" })
+            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow" })
         );
         // Naming a tool sets it, allow included, and the others stay.
         assert_eq!(
             patch(json!({ "tool_policies": { "files_write": "allow" } })).await,
-            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_fetch": "allow" })
+            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow" })
         );
         // Other fields, and an empty map, leave them be.
         assert_eq!(
             patch(json!({ "model": "a/b", "hidden_toolsets": ["usage"] })).await,
-            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_fetch": "allow" })
+            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow" })
         );
         assert_eq!(
             patch(json!({ "tool_policies": {} })).await,
-            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_fetch": "allow" })
+            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow" })
         );
     }
 
@@ -10194,11 +10290,7 @@ mod tests {
         .await;
         let got = results(&h.say(&format!("Summarize {page}, please.")).await);
         assert!(
-            got[0].1.starts_with(&format!(
-                "{page}
-
-"
-            )) && got[0].1.contains("# Hello"),
+            got[0].1.starts_with(&format!("{page}\n\n")) && got[0].1.contains("# Hello"),
             "{got:?}"
         );
         assert!(!got[0].2);
@@ -10211,14 +10303,7 @@ mod tests {
         );
         decide_call(&h, "c2", true).await;
         let got = results(&h.transcript().await);
-        assert_eq!(
-            got[1].1,
-            format!(
-                "{made_up}
-
-plain text"
-            )
-        );
+        assert_eq!(got[1].1, format!("{made_up}\n\nplain text"));
     }
 
     #[tokio::test]
@@ -10370,6 +10455,7 @@ plain text"
                 ("agents_decide", true),
                 ("wake_after", true),
                 ("context_compact", false),
+                ("web_search", false),
                 ("web_fetch", false)
             ]
         );
@@ -13842,6 +13928,104 @@ plain text"
             )
             .with_limits(limits),
         );
+    }
+
+    /// `read_prices_from_the_fake`, with a Tavily key in the deployment's keys and searches going
+    /// to `tavily`, a fake one (`web::tests::tavily`).
+    fn searching_with_prices(h: &mut Harness, tavily: reqwest::Url) {
+        let keys = Keys::detached(&[
+            (INFERENCE_KEY_VAR, "sk-test"),
+            (providers::TAVILY_KEY_VAR, "tvly-test"),
+        ]);
+        let price_list = OpenRouter::new(h.fake.base.clone(), Arc::clone(&keys)).unwrap();
+        let base = h.fake.base.clone();
+        let machines = Arc::clone(&h.chat.env.machines);
+        let inference = Inference::new(
+            keys,
+            PriceBook::new(Arc::new(price_list)),
+            "vendor/model".into(),
+            Arc::clone(&machines),
+            move |_| Some(base.clone()),
+        );
+        let web = Web::allowing_loopback(web::FETCH_TIMEOUT).with_tavily(tavily);
+        h.chat = Arc::new(
+            Chat::new(
+                h.db.clone(),
+                Arc::new(inference),
+                keyless_openrouter(),
+                machines,
+                DEFAULT_MAX_TURNS,
+            )
+            .with_limits(retrying_after(Duration::ZERO))
+            .with_web(web),
+        );
+    }
+
+    #[tokio::test]
+    async fn web_search_runs_on_the_teams_key_spends_its_price_and_stops_at_the_allowance() {
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            calls_reply(&[("c1", "web_search", r#"{"query":"vt100"}"#)]),
+            text_reply("Found."),
+            calls_reply(&[("c2", "web_search", r#"{"query":"again"}"#)]),
+            text_reply("Out of allowance."),
+        ])
+        .await;
+        searching_with_prices(&mut h, crate::web::tests::tavily().await);
+        // $0.02 a message, and short replies, so a call holds about $0.003 at most.
+        make_foreman(&h, SESSION, 20_000_000).await;
+        h.db.call(|conn| {
+            conn.execute(
+                "UPDATE chat_sessions SET max_output_tokens = 100 WHERE id = ?1",
+                [SESSION],
+            )
+        })
+        .await
+        .unwrap();
+
+        let got = results(&h.say("Search for vt100.").await);
+        assert!(got[0].1.starts_with("1. About vt100\n"), "{got:?}");
+        assert!(
+            h.request_tools(1)
+                .unwrap()
+                .contains(&"web_search".to_owned())
+        );
+        let spent =
+            h.db.call(|conn| {
+                conn.query_row(
+                    "SELECT provider, calls, cost_nanos FROM tool_spend",
+                    [],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, i64>(2)?,
+                        ))
+                    },
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(spent, ("tavily".to_owned(), 1, web::SEARCH_COST_NANOS));
+
+        // A message's allowance of $0.005 holds the model's calls but not a search.
+        make_foreman(&h, SESSION, 5_000_000).await;
+        h.db.call(|conn| {
+            conn.execute(
+                "UPDATE chat_sessions SET max_output_tokens = 100 WHERE id = ?1",
+                [SESSION],
+            )
+        })
+        .await
+        .unwrap();
+        let got = results(&h.say("Again?").await);
+        assert!(
+            got[1]
+                .1
+                .starts_with("not run: a search costs $0.008, and the budget of "),
+            "{got:?}"
+        );
+        assert_eq!(h.fake.seen().len(), 5, "the turn went on after the refusal");
     }
 
     /// Makes `session` a chat with its account's Director, as every chat the user starts is, with

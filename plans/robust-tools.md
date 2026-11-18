@@ -677,3 +677,14 @@ need no new `director-machine`, so they can deploy first.
   - A page with no media type is read as text; a NUL in its first kilobyte refuses it as binary.
   - One test's bound moved: the foreman's worst-case hold grows with each tool's spec, so
     `a_call_in_flight_holds_its_worst_case…` now bounds it by the budget, not 90% of it.
+- **Step 5, `web_search`.**
+  - Each search is priced at Tavily's pay-as-you-go rate, $0.008, though the first 1,000 a month
+    are free: nothing here can see which are. Only a search that ran is recorded; one Tavily
+    refused costs nothing.
+  - The offer reads the team's key through `Keys` wherever tools are offered (`offered_tools`),
+    so the database closures that build a request now carry the `Inference`.
+  - A search that doesn't fit the budget gets a "not run" result and the turn goes on; the next
+    model call's own hold decides whether the turn stops.
+  - Two assertions in step 4's test held their expected text as literal line breaks (a shell
+    quirk ate the escapes); rewritten with `
+`, same values.

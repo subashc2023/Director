@@ -110,6 +110,50 @@ pub fn reserve(conn: &Connection, id: i64, worst: UsdNanos) -> rusqlite::Result<
     Ok(Ok(()))
 }
 
+/// Paid work a tool did for a call, beside the chat's own model calls (`tool_spend`, migration
+/// 49): a web search, or llm_map's calls.
+pub struct ToolSpend<'a> {
+    pub call_id: &'a str,
+    /// The team that paid.
+    pub team: Option<i64>,
+    /// A service (`providers::services`) or the provider the calls went to.
+    pub provider: &'a str,
+    pub model: Option<&'a str>,
+    /// For provider `machine`, the machine its model ran on.
+    pub machine: Option<i64>,
+    pub calls: u32,
+    /// Of `calls`, those that came with no cost, which `cost` leaves out.
+    pub unpriced_calls: u32,
+    pub cost: UsdNanos,
+    pub prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+}
+
+/// Records `spend` in session `id`, where every sum of spend counts it. Call it in the
+/// transaction that stores the call's result, which lets go of the hold too (`release`).
+pub fn record_tool_spend(conn: &Connection, id: i64, spend: &ToolSpend) -> rusqlite::Result<()> {
+    let tokens = |n: Option<u64>| n.map(|n| i64::try_from(n).unwrap_or(i64::MAX));
+    conn.execute(
+        "INSERT INTO tool_spend (session_id, call_id, team_id, provider, model, machine_id, calls,
+                                 unpriced_calls, cost_nanos, prompt_tokens, completion_tokens)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            id,
+            spend.call_id,
+            spend.team,
+            spend.provider,
+            spend.model,
+            spend.machine,
+            spend.calls,
+            spend.unpriced_calls,
+            spend.cost.nanos(),
+            tokens(spend.prompt_tokens),
+            tokens(spend.completion_tokens),
+        ],
+    )?;
+    Ok(())
+}
+
 /// Lets go of what session `id` holds: its call's reply is stored, or its turn is over. Call it in
 /// the transaction that stores the reply, so the reply's cost takes the hold's place at once.
 pub fn release(conn: &Connection, id: i64) -> rusqlite::Result<()> {
