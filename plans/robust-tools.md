@@ -662,3 +662,18 @@ need no new `director-machine`, so they can deploy first.
   - A typed hire whose type names its tools doesn't get `context_compact` unless the type names
     it, as for any tool. None of the built-in types needs it.
   - Tests that list every tool were extended with the new one; nothing else changed in them.
+- **Step 2, the Tavily slot.** Services have their own route, `GET /api/providers/services`,
+  rather than joining `/api/providers`: the model menu lists models for every provider there.
+- **Step 3, migration 49.** As planned. The ledger names a service's rows by its label
+  (`providers::label_of`).
+- **Step 4, `web_fetch`.**
+  - `htmd` brings 22 crates, not the 12 the plan guessed (`parking_lot`, `xml5ever` and `phf`'s
+    among them), all in `directord` only.
+  - htmd writes `<script>` and `<style>` out as text by default; they are skipped, with
+    `noscript`, `template` and `svg`. Conversion runs on a blocking thread.
+  - The URL rule also accepts the URL without its scheme or a trailing slash (`web::url_forms`),
+    so "example.com/docs" in a message lets the model fetch `https://example.com/docs`. None of
+    those forms adds anything to what was written.
+  - A page with no media type is read as text; a NUL in its first kilobyte refuses it as binary.
+  - One test's bound moved: the foreman's worst-case hold grows with each tool's spec, so
+    `a_call_in_flight_holds_its_worst_case…` now bounds it by the budget, not 90% of it.

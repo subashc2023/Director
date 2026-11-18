@@ -605,6 +605,7 @@ mod tests {
                 "shell",
                 "usage",
                 "wake",
+                "web",
                 "wiki"
             ]
         );

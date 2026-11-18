@@ -79,6 +79,7 @@ use crate::teams::{self, Team};
 use crate::tiers::{self, Tier};
 use crate::timers;
 use crate::tools::{self, Delegation, Hire, NewAgent, Policy, Tool, ToolSettings, ToolsetInfo};
+use crate::web::{self, Web};
 use crate::wiki::{self, Library};
 
 mod background;
@@ -505,6 +506,8 @@ struct ToolEnv {
     limits: TurnLimits,
     /// What a turn holds while it runs.
     slots: Slots,
+    /// Reads web pages, for `web_fetch`.
+    web: Web,
 }
 
 /// Turn slots: at most `MAX_TEAM_TURNS` turns of one team run at once, at most `MAX_AGENT_TURNS`
@@ -879,6 +882,7 @@ impl Chat {
                 sentinel: Sentinel::new(Arc::clone(&inference)),
                 limits: TURN_LIMITS,
                 slots: Slots::new(max_turns),
+                web: Web::new(),
             },
             inference,
             turns: Mutex::new(Turns::default()),
@@ -908,6 +912,13 @@ impl Chat {
     #[cfg(test)]
     fn with_limits(mut self, limits: TurnLimits) -> Self {
         self.env.limits = limits;
+        self
+    }
+
+    /// The same, fetching pages with `web`: a test's reaches its local server.
+    #[cfg(test)]
+    fn with_web(mut self, web: Web) -> Self {
+        self.env.web = web;
         self
     }
 
@@ -4213,6 +4224,30 @@ async fn run_tool(
             chat.timer_set.notify_one();
             return Ok(CallStep::Answered);
         }
+        // A URL the conversation doesn't hold may carry what the model put in it: only the user
+        // may allow it (`Ask::Protected`).
+        Tool::WebFetch(fetch) => {
+            if !approved {
+                let forms = web::url_forms(&fetch.written, &fetch.url);
+                let seen = db
+                    .call(move |conn| chat_store::url_seen(conn, session, &forms))
+                    .await?;
+                if !seen {
+                    return Ok(CallStep::Waiting(agents::Ask::Protected));
+                }
+            }
+            let started = Instant::now();
+            let outcome = match env.web.fetch(&fetch.url).await {
+                Ok(page) => match web::page_result(&page, fetch.offset, fetch.max_chars) {
+                    Ok(text) => Outcome::ok(text),
+                    Err(why) => Outcome::error(why),
+                },
+                Err(err) => Outcome::error(err.to_string()),
+            };
+            let ran_for = started.elapsed();
+            store_result(db, session, call, outcome, Some(ran_for)).await?;
+            return Ok(CallStep::Answered);
+        }
         // The turn compacts once the step's results are in, finding the ask in its result
         // (`chat_store::compaction_asked`).
         Tool::Compact { .. } => {
@@ -4919,7 +4954,8 @@ mod tests {
                 machines,
                 max_turns,
             )
-            .with_limits(limits),
+            .with_limits(limits)
+            .with_web(Web::allowing_loopback(web::FETCH_TIMEOUT)),
         );
         let user = db
             .call(|conn| {
@@ -5350,7 +5386,8 @@ mod tests {
                 "wiki_write",
                 "wiki_edit",
                 "wake_after",
-                "context_compact"
+                "context_compact",
+                "web_fetch"
             ]
         );
     }
@@ -8388,7 +8425,8 @@ mod tests {
                 "agents_overview",
                 "agents_decide",
                 "wake_after",
-                "context_compact"
+                "context_compact",
+                "web_fetch"
             ]
         );
         assert_eq!(kinds(&h.transcript_of(2).await), ["user", "assistant"]);
@@ -8593,32 +8631,32 @@ mod tests {
         };
         assert_eq!(
             patch(json!({})).await,
-            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow" }),
+            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_fetch": "allow" }),
             "every tool shows, allow by default"
         );
         assert_eq!(
             patch(json!({ "tool_policies": { "files_write": "ask" } })).await,
-            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow" })
+            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_fetch": "allow" })
         );
         // The next PATCH names other tools: write_file keeps its policy.
         assert_eq!(
             patch(json!({ "tool_policies": { "usage_openrouter_credits": "deny", "history_search": "ask" } }))
                 .await,
-            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow" })
+            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_fetch": "allow" })
         );
         // Naming a tool sets it, allow included, and the others stay.
         assert_eq!(
             patch(json!({ "tool_policies": { "files_write": "allow" } })).await,
-            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow" })
+            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_fetch": "allow" })
         );
         // Other fields, and an empty map, leave them be.
         assert_eq!(
             patch(json!({ "model": "a/b", "hidden_toolsets": ["usage"] })).await,
-            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow" })
+            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_fetch": "allow" })
         );
         assert_eq!(
             patch(json!({ "tool_policies": {} })).await,
-            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow" })
+            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_fetch": "allow" })
         );
     }
 
@@ -9307,7 +9345,8 @@ mod tests {
                 "wiki_write",
                 "wiki_edit",
                 "wake_after",
-                "context_compact"
+                "context_compact",
+                "web_fetch"
             ]
         );
         let prompt = h.request_messages(0)[0]["content"]
@@ -9347,7 +9386,7 @@ mod tests {
         )
         .await;
         h.say("one").await;
-        assert_eq!(h.request_tools(0).unwrap().len(), 10);
+        assert_eq!(h.request_tools(0).unwrap().len(), 11);
         h.say_in(other, "two").await;
         assert_eq!(
             h.request_tools(1).unwrap(),
@@ -9360,7 +9399,8 @@ mod tests {
                 "wiki_write",
                 "wiki_edit",
                 "wake_after",
-                "context_compact"
+                "context_compact",
+                "web_fetch"
             ]
         );
     }
@@ -9372,7 +9412,7 @@ mod tests {
             &app(&h),
             Method::PATCH,
             &format!("/sessions/{SESSION}"),
-            Some(json!({ "hidden_toolsets": ["usage", "history", "wake", "wiki", "context"] })),
+            Some(json!({ "hidden_toolsets": ["usage", "history", "wake", "wiki", "context", "web"] })),
         )
         .await;
         h.say("hi").await;
@@ -9439,6 +9479,7 @@ mod tests {
             "wiki_edit",
             "wake_after",
             "context_compact",
+            "web_fetch",
         ];
         assert_eq!(h.request_tools(0).unwrap(), history);
         assert_eq!(
@@ -9520,6 +9561,7 @@ mod tests {
             "wiki_edit",
             "wake_after",
             "context_compact",
+            "web_fetch",
         ];
         assert_eq!(names, offered);
 
@@ -9634,7 +9676,8 @@ mod tests {
                 "shell_start",
                 "shell_stop",
                 "wake_after",
-                "context_compact"
+                "context_compact",
+                "web_fetch"
             ]
         );
         assert_eq!(
@@ -10137,6 +10180,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn web_fetch_reads_a_url_the_user_gave_and_asks_before_one_only_the_model_wrote() {
+        let site = crate::web::tests::site().await;
+        let page = format!("http://{site}/page");
+        let made_up = format!("http://{site}/text?note=secret");
+        let fetch = |url: &str| json!({ "url": url }).to_string();
+        let h = harness(vec![
+            calls_reply(&[("c1", "web_fetch", &fetch(&format!("{page}#intro")))]),
+            text_reply("Read."),
+            calls_reply(&[("c2", "web_fetch", &fetch(&made_up))]),
+            text_reply("Done."),
+        ])
+        .await;
+        let got = results(&h.say(&format!("Summarize {page}, please.")).await);
+        assert!(
+            got[0].1.starts_with(&format!(
+                "{page}
+
+"
+            )) && got[0].1.contains("# Hello"),
+            "{got:?}"
+        );
+        assert!(!got[0].2);
+
+        h.say("And the other page?").await;
+        assert_eq!(
+            awaiting(&h).await.as_deref(),
+            Some("c2"),
+            "only the user may allow it"
+        );
+        decide_call(&h, "c2", true).await;
+        let got = results(&h.transcript().await);
+        assert_eq!(
+            got[1].1,
+            format!(
+                "{made_up}
+
+plain text"
+            )
+        );
+    }
+
+    #[tokio::test]
     async fn compacting_a_short_chat_says_there_is_nothing_to_compact() {
         let h = harness(vec![text_reply("hi")]).await;
         h.say("hello").await;
@@ -10217,7 +10302,8 @@ mod tests {
                 ("shell", "Shell"),
                 ("agents", "Agents"),
                 ("wake", "Wake"),
-                ("context", "Context")
+                ("context", "Context"),
+                ("web", "Web")
             ]
         );
         let needs: Vec<(bool, bool, bool)> = body
@@ -10242,6 +10328,7 @@ mod tests {
                 (true, false, false),
                 (true, false, false),
                 (false, true, false),
+                (false, false, false),
                 (false, false, false),
                 (false, false, false)
             ]
@@ -10282,7 +10369,8 @@ mod tests {
                 ("agents_overview", false),
                 ("agents_decide", true),
                 ("wake_after", true),
-                ("context_compact", false)
+                ("context_compact", false),
+                ("web_fetch", false)
             ]
         );
         assert_eq!(body[4]["tools"].as_array().unwrap().len(), 5);
@@ -10631,7 +10719,8 @@ mod tests {
             "shell_start".to_owned(),
             "shell_stop".to_owned(),
             "wake_after".to_owned(),
-            "context_compact".to_owned()
+            "context_compact".to_owned(),
+            "web_fetch".to_owned()
         ]));
         let got = results(&entries);
         assert_eq!(got.len(), 5, "c1 to c5 answered, c6 waiting: {got:?}");
@@ -13039,7 +13128,8 @@ mod tests {
                 "wiki_write",
                 "wiki_edit",
                 "wake_after",
-                "context_compact"
+                "context_compact",
+                "web_fetch"
             ]
         );
         assert_valid(&entries);
@@ -13925,8 +14015,9 @@ mod tests {
             .unwrap();
         g.arrived.wait(0).await;
         let held = agent_budget(&h, SESSION).await.unwrap();
+        // The prompt's price, with its tools, and the reply limit's: most of the budget.
         assert!(
-            (usd(5_000_000)..=usd(9_000_000)).contains(&held.reserved),
+            (usd(5_000_000)..usd(10_000_000)).contains(&held.reserved),
             "{held:?}"
         );
         assert_eq!(
@@ -14955,7 +15046,8 @@ mod tests {
                     "agents_overview",
                     "agents_decide",
                     "wake_after",
-                    "context_compact"
+                    "context_compact",
+                    "web_fetch"
                 ]
                 .map(String::from)
             )
@@ -15175,7 +15267,7 @@ mod tests {
         assert_eq!(
             session["hidden_toolsets"],
             json!([
-                "agents", "context", "history", "notes", "usage", "wake", "wiki"
+                "agents", "context", "history", "notes", "usage", "wake", "web", "wiki"
             ])
         );
         assert_eq!(
@@ -16216,7 +16308,8 @@ mod tests {
                     "agents_overview",
                     "agents_decide",
                     "wake_after",
-                    "context_compact"
+                    "context_compact",
+                    "web_fetch"
                 ]) && names.contains(&"notes_edit"),
                 "{names:?}"
             );
@@ -16287,7 +16380,8 @@ mod tests {
                 "agents_overview",
                 "agents_decide",
                 "wake_after",
-                "context_compact"
+                "context_compact",
+                "web_fetch"
             ]
         );
 

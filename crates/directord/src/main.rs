@@ -43,6 +43,7 @@ mod tiers;
 mod timers;
 mod tools;
 mod visibility;
+mod web;
 mod wiki;
 
 use std::collections::HashMap;

@@ -28,6 +28,7 @@ use crate::sessions::Role;
 use crate::teams::Team;
 use crate::tiers::Tier;
 use crate::timers;
+use crate::web;
 use crate::wiki::{self, WikiCall};
 
 /// Longest unknown tool name echoed back to the model, in characters.
@@ -89,6 +90,49 @@ pub enum Tool {
     /// answers at once; the turn finds the request in the transcript
     /// (`chat_store::compaction_asked`).
     Compact { focus: Option<String> },
+    /// Reads a web page on the server (`web`), once its URL passes the rule that it must already
+    /// be in the conversation (`chat_store::url_seen`), or the user allows it.
+    WebFetch(Fetch),
+}
+
+/// A `web_fetch` call.
+#[derive(Debug, PartialEq)]
+pub struct Fetch {
+    /// Parsed, without its fragment: what is fetched.
+    pub url: reqwest::Url,
+    /// As the model wrote it, for the URL rule (`web::url_forms`).
+    pub written: String,
+    /// The first character of the page to show.
+    pub offset: usize,
+    /// Most characters to show, 1 to `web::MAX_FETCH_CHARS`.
+    pub max_chars: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FetchArguments {
+    url: String,
+    offset: Option<usize>,
+    max_chars: Option<usize>,
+}
+
+impl FetchArguments {
+    fn check(self) -> Result<Tool, String> {
+        let written = self.url.trim().to_owned();
+        let mut url = reqwest::Url::parse(&written)
+            .map_err(|err| format!("url must be an absolute http or https URL: {err}"))?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(format!("url must be http or https, not {}", url.scheme()));
+        }
+        url.set_fragment(None);
+        Ok(Tool::WebFetch(Fetch {
+            url,
+            written,
+            offset: self.offset.unwrap_or(0),
+            max_chars: limit_of(self.max_chars, web::MAX_FETCH_CHARS, web::MAX_FETCH_CHARS)
+                .map_err(|_| format!("max_chars must be 1 to {}", web::MAX_FETCH_CHARS))?,
+        }))
+    }
 }
 
 /// Most entries `history_search` lists, and its default.
@@ -569,6 +613,14 @@ const TOOLSETS: &[Toolset] = &[
         id: "context",
         label: "Context",
         tools: &["context_compact"],
+        needs_folder: false,
+        hirers_only: false,
+        directors_only: false,
+    },
+    Toolset {
+        id: "web",
+        label: "Web",
+        tools: &["web_fetch"],
         needs_folder: false,
         hirers_only: false,
         directors_only: false,
@@ -1184,6 +1236,32 @@ pub fn specs() -> Vec<ToolSpec> {
                 "additionalProperties": false,
             }),
         },
+        ToolSpec {
+            name: "web_fetch".into(),
+            description: "Read a web page: HTML comes back as Markdown, and text, Markdown and data as they are, at most 20,000 characters a call; a longer page says which offset to read on from. Only http and https, and only public addresses. A URL from the user's messages, or from web_fetch's own results, runs at once; any other waits for the user to allow it, so don't build URLs of your own.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "url": {
+                        "type": "string",
+                        "description": "The page's absolute URL, as it appears in the conversation."
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "The first character to show, from 0. Default 0."
+                    },
+                    "max_chars": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": web::MAX_FETCH_CHARS,
+                        "description": "Most characters to show, 1 to 20,000. Default 20,000."
+                    }
+                },
+                "required": ["url"],
+                "additionalProperties": false,
+            }),
+        },
     ]
 }
 
@@ -1205,7 +1283,7 @@ const WRITING_TOOLS: [&str; 12] = [
 
 /// The few words a client shows for each tool. The model reads the tool's `description`
 /// instead, which also carries the rules for calling it.
-const SUMMARIES: [(&str, &str); 24] = [
+const SUMMARIES: [(&str, &str); 25] = [
     ("usage_openrouter_credits", "Check credit balance and spend"),
     ("history_search", "Search what was compacted"),
     ("history_read", "Read earlier messages"),
@@ -1230,6 +1308,7 @@ const SUMMARIES: [(&str, &str); 24] = [
     ("agents_decide", "Answer an agent's ask"),
     ("wake_after", "Set a timer to be woken"),
     ("context_compact", "Compact the conversation"),
+    ("web_fetch", "Read a web page"),
 ];
 
 /// What a client shows about a tool, in the order the model is offered them.
@@ -1470,6 +1549,10 @@ impl Tool {
             }
             "context_compact" => {
                 let args: CompactArguments = serde_json::from_str(arguments).map_err(invalid)?;
+                args.check()
+            }
+            "web_fetch" => {
+                let args: FetchArguments = serde_json::from_str(arguments).map_err(invalid)?;
                 args.check()
             }
             _ if mcp_toolset(name).is_some() => {
@@ -2017,7 +2100,8 @@ mod tests {
                 "agents_overview",
                 "agents_decide",
                 "wake_after",
-                "context_compact"
+                "context_compact",
+                "web_fetch"
             ]
         );
         let writes: Vec<bool> = infos.iter().map(|i| i.writes).collect();
@@ -2025,7 +2109,7 @@ mod tests {
             writes,
             [
                 false, false, false, false, false, false, true, true, false, true, true, false,
-                false, false, true, true, true, true, true, true, false, true, true, false
+                false, false, true, true, true, true, true, true, false, true, true, false, false
             ]
         );
         assert!(specs().iter().all(|s| !s.description.is_empty()));
@@ -2069,24 +2153,27 @@ mod tests {
             [
                 &["usage_openrouter_credits", "history_search", "history_read"][..],
                 &wiki,
-                &["wake_after", "context_compact"]
+                &["wake_after", "context_compact", "web_fetch"]
             ]
             .concat()
         );
         assert_eq!(
-            offered(&["usage", "wake", "context", "wiki"]),
+            offered(&["usage", "wake", "context", "web", "wiki"]),
             ["history_search", "history_read"]
         );
         assert_eq!(
-            offered(&["history", "wake", "context", "wiki"]),
+            offered(&["history", "wake", "context", "web", "wiki"]),
             ["usage_openrouter_credits"]
         );
-        assert_eq!(offered(&["usage", "history", "wake", "context"]), wiki);
+        assert_eq!(
+            offered(&["usage", "history", "wake", "context", "web"]),
+            wiki
+        );
         assert_eq!(
             offered(&["usage", "history", "wiki"]),
-            ["wake_after", "context_compact"]
+            ["wake_after", "context_compact", "web_fetch"]
         );
-        assert!(offered(&["usage", "history", "wake", "context", "wiki"]).is_empty());
+        assert!(offered(&["usage", "history", "wake", "context", "web", "wiki"]).is_empty());
     }
 
     #[test]
@@ -2098,7 +2185,7 @@ mod tests {
                 .collect()
         };
         // The tools every chat has, which these tests leave out to show the agents' alone.
-        let others = ["usage", "history", "wake", "context", "wiki"];
+        let others = ["usage", "history", "wake", "context", "web", "wiki"];
         assert_eq!(
             offered(&others, true),
             ["agents_delegate", "agents_overview", "agents_decide"]
@@ -2230,7 +2317,7 @@ mod tests {
                 .map(|s| s.name)
                 .collect()
         };
-        let all = ["usage", "history", "wake", "context", "wiki"];
+        let all = ["usage", "history", "wake", "context", "web", "wiki"];
         assert!(offered(&all, false).is_empty());
         assert_eq!(
             offered(&all, true),
@@ -2247,13 +2334,15 @@ mod tests {
         );
         assert_eq!(
             offered(
-                &["usage", "history", "wake", "context", "wiki", "files"],
+                &[
+                    "usage", "history", "wake", "context", "web", "wiki", "files"
+                ],
                 true
             ),
             ["shell_run", "shell_start", "shell_stop"]
         );
         let hidden = [
-            "usage", "history", "wake", "context", "wiki", "files", "shell",
+            "usage", "history", "wake", "context", "web", "wiki", "files", "shell",
         ];
         assert!(offered(&hidden, true).is_empty());
         assert!(needs_folder("files") && !needs_folder("usage"));
@@ -2373,6 +2462,7 @@ mod tests {
                 ("agents_decide".to_owned(), Policy::Allow),
                 ("wake_after".to_owned(), Policy::Allow),
                 ("context_compact".to_owned(), Policy::Allow),
+                ("web_fetch".to_owned(), Policy::Allow),
             ])
         );
     }
@@ -2467,6 +2557,7 @@ mod tests {
                 "wake_after" => r#"{"minutes":5,"note":"x"}"#,
                 "shell_start" => r#"{"command":"cargo build"}"#,
                 "shell_stop" => r#"{"job":1}"#,
+                "web_fetch" => r#"{"url":"https://example.com/"}"#,
                 _ => "{}",
             };
             assert!(Tool::parse(&spec.name, args).is_ok(), "{}", spec.name);

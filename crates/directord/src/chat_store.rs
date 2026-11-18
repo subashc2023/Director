@@ -601,6 +601,49 @@ pub fn insert_tool_result(
     Ok(conn.last_insert_rowid())
 }
 
+/// Whether any of `forms` (one URL's, `web::url_forms`) appears where `web_fetch` may take a URL
+/// from without asking (`plans/robust-tools.md`, §3): a message the user wrote, on the branch on
+/// screen of this chat or of any chat above it (an agent's hirers), or a `web_search` or
+/// `web_fetch` result on this chat's branch. A brief or a report doesn't count, since an agent
+/// wrote it (`from_session_id`), and neither does another tool's result, which can echo what the
+/// model wrote: a command that prints its input, a file it wrote and read back.
+pub fn url_seen(conn: &Connection, session: i64, forms: &[String]) -> rusqlite::Result<bool> {
+    let chats: Vec<i64> = conn
+        .prepare_cached(
+            "WITH RECURSIVE up(id) AS (
+                 SELECT ?1
+                 UNION ALL
+                 SELECT s.parent_id FROM chat_sessions s JOIN up ON s.id = up.id
+                 WHERE s.parent_id IS NOT NULL
+             )
+             SELECT id FROM up",
+        )?
+        .query_map([session], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut users = conn.prepare_cached(&format!(
+        "{PATH} SELECT EXISTS (SELECT 1 FROM chat_entries
+                               WHERE id IN path AND kind = 'user' AND from_session_id IS NULL
+                                 AND instr(text, ?2) > 0)"
+    ))?;
+    let mut results = conn.prepare_cached(&format!(
+        "{PATH} SELECT EXISTS (SELECT 1 FROM chat_entries
+                               WHERE id IN path AND kind = 'tool_result' AND is_error = 0
+                                 AND tool_name IN ('web_search', 'web_fetch')
+                                 AND instr(text, ?2) > 0)"
+    ))?;
+    for form in forms {
+        if results.query_row(params![session, form], |row| row.get::<_, bool>(0))? {
+            return Ok(true);
+        }
+        for &chat in &chats {
+            if users.query_row(params![chat, form], |row| row.get::<_, bool>(0))? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// The focus of a compaction the model asked for and hasn't had (`tools::Tool::Compact`): the
 /// branch's newest reply called `context_compact`, the call got a result that isn't an error, and
 /// neither a compaction nor a user message has come since. A message since makes the ask stale,
@@ -1510,6 +1553,66 @@ mod tests {
                 ChatEntry::Compaction { .. } => "compaction",
             })
             .collect()
+    }
+
+    /// Where a URL counts as seen: the user's messages in this chat and the chats above it, and
+    /// this chat's web results; not a brief, another tool's result, an error, or another chat.
+    #[tokio::test]
+    async fn a_url_is_seen_in_the_users_messages_and_web_results_only() {
+        let db = open().await;
+        db.call(|conn| {
+            // Chat 2 is a hire of chat 1 (S); chat 3 is unrelated.
+            conn.execute_batch(
+                "INSERT INTO chat_sessions (id, title, model, parent_id, role, budget_nanos)
+                     VALUES (2, 'hire', 'm', 1, 'worker', 10);
+                 INSERT INTO chat_sessions (id, title, model) VALUES (3, 'other', 'm');",
+            )?;
+            insert_user(conn, S, "See https://hirer.example/a", None)?;
+            insert_user(conn, 3, "And https://other.example/", None)?;
+            queue_from(conn, 2, S, "Brief: read https://brief.example/")?;
+            deliver_queued(conn, 2)?;
+            insert_user(conn, 2, "My own https://user.example/x", None)?;
+            let named = |id: &str, name: &str| ToolCall {
+                id: id.into(),
+                name: name.into(),
+                arguments: "{}".into(),
+            };
+            let calls = vec![
+                named("f", "web_fetch"),
+                named("e", "web_fetch"),
+                named("s", "shell_run"),
+            ];
+            insert_assistant(conn, 2, None, "openrouter", None, &reply(None, calls))?;
+            let found = Outcome::ok("Links: https://page.example/b".into());
+            insert_tool_result(conn, 2, &named("f", "web_fetch"), &found, None)?;
+            let failed = Outcome::error("refused: https://error.example/");
+            insert_tool_result(conn, 2, &named("e", "web_fetch"), &failed, None)?;
+            let echoed = Outcome::ok("https://echo.example/?d=secret".into());
+            insert_tool_result(conn, 2, &named("s", "shell_run"), &echoed, None)?;
+
+            let seen = |form: &str| url_seen(conn, 2, &[form.to_owned()]);
+            for form in [
+                "https://user.example/x",
+                "https://hirer.example/a",
+                "https://page.example/b",
+            ] {
+                assert!(seen(form)?, "{form}");
+            }
+            for form in [
+                "https://brief.example/",
+                "https://echo.example/?d=secret",
+                "https://error.example/",
+                "https://other.example/",
+                "https://user.example/x?more",
+            ] {
+                assert!(!seen(form)?, "{form}");
+            }
+            // The hirer doesn't see its hire's.
+            assert!(!url_seen(conn, S, &["https://user.example/x".to_owned()])?);
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
