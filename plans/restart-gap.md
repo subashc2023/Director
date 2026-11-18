@@ -490,3 +490,41 @@ with this record's first part, `c5fb653..0f527c7`.
     tie them to this burst.
 - **The other sites** answered 200, 307, 404, 200 and 307 at their roots, as before. The page,
   its 10 scripts and styles, `/chats`, `/agents` and `/settings` answered 200.
+
+**The stray timeouts, chased 2026-11-18 (19:30 to 20:09 UTC): TOWER's network, not the box.** The
+12 above were bursts where TOWER couldn't open new connections, to anything, for seconds at a
+time.
+- **The run that caught one,** for 6 minutes from 19:30:49:
+  - **From TOWER:**
+    - the 4 fresh-connection loops to the box;
+    - a fresh-connection loop to an unrelated host (gstatic's `generate_204`, about 2 a second);
+    - one kept-open connection to the box at 4 requests a second.
+  - **On the box, every 0.5 s and read-only:**
+    - TOWER's entries in the conntrack table;
+    - Caddy's TCP counters (its network namespace);
+    - conntrack's own stats;
+    - the packets the `ct state invalid` drop rules dropped.
+- **The blackout,** 19:35:16 to about 19:35:31:
+  - Each box loop failed 3 times running at the TCP connect, and the unrelated host failed at the
+    same moments.
+  - The kept-open connection answered all 4 requests every second throughout.
+  - On the box, Caddy saw no new connection from TOWER for those seconds, and no TOWER entry sat
+    unanswered. Nothing was dropped as invalid, and no listen queue overflowed.
+  - So the SYNs never reached the box: new connections stalled on TOWER's side, to any host, while
+    existing ones kept working.
+  - Windows logged nothing in its System log then, nor at 17:57:38 or 18:29:38.
+- **One single loss at 19:36:12** (1 of about 2,960 to the box), with the unrelated host fine.
+  Too rare to place.
+- **Not caught again:**
+  - 8 minutes at a higher rate: 4,104 box requests, 1,015 to the unrelated host, 1,920 kept-open,
+    and plain connects to TOWER's router and to the gateway behind it (TOWER is behind two NATs),
+    all answered.
+  - Then 20 minutes of plain connects twice a second to all four: 0 failures.
+  - So the poll's own rate doesn't cause it, and which hop does (TOWER, its router, or the gateway
+    and ISP behind it) stays open.
+- **Nothing to fix in Director or on the box.**
+  - Users elsewhere don't go through TOWER's network. The 2 restarts measured here, and the
+    switch's 1 planned 502, are the deploys' real public cost.
+  - A poll from TOWER needs the unrelated host alongside, so a blackout isn't counted against a
+    deploy: scratchpad `timeouts/poll-timeouts.ps1`, `watch-connects.ps1`, `box-sample.py` and
+    `analyze.ps1`.
