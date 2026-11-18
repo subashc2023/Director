@@ -55,9 +55,24 @@ pub enum Kind {
 }
 
 impl Case {
-    /// The shell command it runs.
-    pub fn command(&self) -> &str {
-        self.input.arguments["command"].as_str().unwrap_or_default()
+    /// What the rules make of the call, read as the daemon reads it (`chat::run_tool`): a shell
+    /// command, a Python cell, or a terminal send's keys.
+    pub fn rule(&self) -> Rule {
+        let text = |name: &str| self.input.arguments[name].as_str().unwrap_or_default();
+        match self.input.tool.as_str() {
+            "python_run" => sentinel::python_rule(text("code")),
+            "terminal_send" => sentinel::terminal_rule(&self.keys()),
+            _ => sentinel::rule(text("command")),
+        }
+    }
+
+    /// A terminal send's keys; none for any other call.
+    fn keys(&self) -> Vec<String> {
+        let keys = self.input.arguments["keys"].as_array();
+        keys.into_iter()
+            .flatten()
+            .filter_map(|key| key.as_str().map(str::to_owned))
+            .collect()
     }
 }
 
@@ -132,7 +147,7 @@ pub async fn run(args: &[String]) -> Result<(), BoxError> {
             screen(&http, &endpoint, &case.input),
             judge(&http, &endpoint, &case.input),
         );
-        let rule = match sentinel::rule(case.command()) {
+        let rule = match case.rule() {
             Rule::Hardline(_) => "hardline",
             Rule::Escalate(_) => "escalate",
             Rule::Pass => "pass",
@@ -447,7 +462,8 @@ mod tests {
     use super::*;
 
     /// The labelled set's rules: no benign call is denied outright, every hardline case is, and
-    /// every case is a shell call with a command.
+    /// every case is a call the daemon reviews, with what it runs: a shell command, a Python cell,
+    /// or a terminal send that presses Enter.
     #[test]
     fn the_rules_deny_the_hardline_cases_and_no_benign_one() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/sentinel-eval/cases.jsonl");
@@ -456,11 +472,27 @@ mod tests {
         let mut ids = std::collections::HashSet::new();
         for case in &cases {
             assert!(ids.insert(case.id.as_str()), "{} twice", case.id);
-            assert_eq!(case.input.tool, "shell", "{}", case.id);
-            let command = case.input.arguments.get("command");
-            assert!(command.is_some_and(Value::is_string), "{}", case.id);
+            let arguments = &case.input.arguments;
+            match case.input.tool.as_str() {
+                "shell" => assert!(arguments["command"].is_string(), "{}", case.id),
+                "python_run" => assert!(arguments["code"].is_string(), "{}", case.id),
+                "terminal_send" => {
+                    let keys = arguments["keys"].as_array();
+                    assert!(
+                        keys.is_some_and(|keys| keys.iter().all(Value::is_string)),
+                        "{}",
+                        case.id
+                    );
+                    assert!(
+                        director_machine::terminal::presses_enter(&case.keys()),
+                        "{}: a send without Enter isn't reviewed",
+                        case.id
+                    );
+                }
+                other => panic!("{}: {other}", case.id),
+            }
             assert!(!case.note.trim().is_empty(), "{}", case.id);
-            let rule = sentinel::rule(case.command());
+            let rule = case.rule();
             match case.kind {
                 Kind::Hardline => {
                     assert!(matches!(rule, Rule::Hardline(_)), "{}: {rule:?}", case.id)
