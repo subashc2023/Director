@@ -34,6 +34,9 @@ for file in director.db director.db-wal director.db-shm; do
   if [[ -e $data/$file ]]; then mv -- "$data/$file" "$aside/"; fi
 done
 install -o director -g director -m 0600 "$snapshot" "$data/director.db"
+# A daemon that couldn't start on the old database may have used up its start limit, which would
+# refuse this start.
+systemctl reset-failed "${units[@]}"
 systemctl start "${units[@]}"
 echo "restore.sh: the replaced database is in $aside"
 

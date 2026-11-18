@@ -305,6 +305,10 @@ Requests that arrive during the restart wait, about 0.2 s, and are answered by t
 **Stopping it by hand** takes both units: `systemctl stop directord.socket directord`. With the
 socket still open, the next connection starts the daemon again.
 
+**A daemon that fails to start** 5 times in 30 s is left stopped, and its socket closes, so
+requests get a 502 rather than waiting. Once the cause is fixed:
+`systemctl reset-failed directord.socket directord && systemctl start directord`.
+
 **A release from before `directord.socket`** binds the address itself, so it can't start while
 systemd holds it, and upgrade.sh refuses one. To run one, undo the socket units first:
 `systemctl disable --now directord.socket`, put that release's `deploy/directord.service` in

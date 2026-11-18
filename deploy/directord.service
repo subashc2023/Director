@@ -9,6 +9,13 @@ Wants=network-online.target
 # runs timers and machines' links with no request to start it.
 Requires=directord.socket
 After=directord.socket
+# A daemon that fails to start 5 times in 30 s (about 10 s at RestartSec=2) is left stopped, and
+# systemd closes directord.socket, so requests are refused (a 502 from Caddy) rather than waiting
+# in its queue for a daemon that isn't coming. systemd's default, 5 in 10 s, never trips at
+# RestartSec=2. Once the cause is fixed: systemctl reset-failed directord.socket directord, then
+# systemctl start directord.
+StartLimitIntervalSec=30
+StartLimitBurst=5
 
 [Service]
 Type=exec

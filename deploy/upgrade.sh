@@ -106,6 +106,8 @@ for file in director.db director.db-wal director.db-shm; do
 done
 install -o director -g director -m 0600 "$snapshot" "$data/director.db"
 switch_to "$previous"
+# The failed build may have used up the daemon's start limit, which would refuse this start.
+systemctl reset-failed "${units[@]}"
 systemctl start "${units[@]}"
 healthy || die "the previous release didn't answer either; see journalctl -u directord"
 die "rolled back to $(basename -- "$previous"); $name stays in $releases, and the database it ran on is in $aside"
