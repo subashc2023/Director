@@ -1,7 +1,7 @@
 # Upgrades without a public 502
 
-Status: **proposed 2026-11-18, waiting for approval.** Nothing is built, and nothing on the box
-has changed.
+Status: **approved 2026-11-18 as written; steps 1-4 built and checked end to end** (Progress,
+at the end). Step 5, on the box, waits for an OK per item. Nothing on the box has changed.
 
 ## Goal
 
@@ -197,6 +197,8 @@ own unit file sets the type.
   systemd, and can't start. This only matters for the first release after the cutover.
   - The rollback's target is the release that was just running, so after the cutover it can
     always take the socket.
+- **A start limit on `directord.service`** (5 starts in 30 s), added after end-to-end check 6
+  (Progress): without it a daemon that can't start leaves requests waiting in the socket's queue.
 - **`README.md`:** the install, upgrade and restore steps.
 
 ## Tests
@@ -279,8 +281,8 @@ Each leaves `pnpm check` green.
 - **A daemon down for good:**
   - Requests during a failed upgrade wait for the 30 s health check and the rollback, instead of
     getting 502s.
-  - If it can't start at all, systemd's start limit should fail the socket, so requests are
-    refused again. End-to-end check 6 confirms it.
+  - If it can't start at all, the unit's start limit (5 in 30 s) fails the socket after about
+    10 s, so requests are refused again (end-to-end check 6). Until then they wait.
 - **Stopping only the service doesn't keep it stopped:** under the socket, `systemctl stop
   directord` alone lets the next request start it again, and systemd warns about it. The scripts
   stop both, and the README says so.
@@ -290,6 +292,8 @@ Each leaves `pnpm check` green.
   the units is enough to leave socket activation.
 - **Observable changes:**
   - a new unit `directord.socket`, and `Requires=` on `directord.service`;
+  - a start limit on `directord.service`: a crash loop stops after 5 starts in 30 s instead of
+    being retried every 2 s for good, and more than 5 restarts by hand in 30 s trip it too;
   - `install.sh` enables one more unit;
   - `upgrade.sh` can refuse a release, with a message;
   - answers during a shutdown's settle carry `Connection: close`;
@@ -325,5 +329,101 @@ Each leaves `pnpm check` green.
   - `somaxconn` (4,096).
 - **Run:** the container measurements and the stand-in probe above. No daemon code was changed,
   and no unit on the box was touched.
-- **Not run:** anything with the change itself. Every "after" number is the stand-in's, not
-  `directord`'s.
+- **Not run when this was planned:** anything with the change itself; the "after" numbers above
+  are the stand-in's. `directord`'s own are in Progress.
+
+## Progress
+
+All on `direct-providers`, local, not pushed.
+
+**Built 2026-11-18:**
+- `34f81e6`, step 1: the daemon takes the socket systemd passes.
+- `8b42c93`, step 2: it stops accepting before closing anything.
+- `96bfc7b`, step 3: the deploy kit.
+- `fdadde5`: the start limit, which end-to-end check 6 showed was missing.
+- `a5e821d`: the shutdown test's new wait got a time limit, as every test wait here has.
+
+**Where it differs from the design above:**
+- **`listener` also returns where the socket came from,** "passed by systemd" or "bound here",
+  for the "listening" line. `passed_sockets` takes each variable as read, empty when unset,
+  rather than an `Option<&str>`.
+- **An upgrade's answer (101) gets no `Connection: close`:** it would replace
+  `Connection: upgrade` and break the handshake. A machine's link that starts during the settle
+  ends at once, since the relay is closed by then.
+- **A start limit on `directord.service`, 5 starts in 30 s.** It wasn't in the design.
+  - **What check 6 showed:** systemd's default, 5 in 10 s, never trips at `RestartSec=2`. So a
+    daemon that can't start was retried every 2 s for good, with the socket open, and every
+    request waited in its queue. Through Caddy, which has no response timeout, that's a page that
+    hangs instead of a 502.
+  - **With the limit,** systemd gives up after about 10 s and fails the socket
+    (`service-start-limit-hit`), and requests are refused.
+  - **The trade:** a crash loop is no longer retried for good. More than 5 restarts by hand in
+    30 s trip it too.
+  - **The scripts:** `upgrade.sh`'s rollback and `restore.sh` run `reset-failed` before they
+    start the daemon. The README says how to bring it back.
+
+**Tests:**
+- **New in `main.rs`:**
+  - the `passed_sockets` table;
+  - the address check;
+  - `Draining`;
+  - in the shutdown test, a kept-open connection answered until an answer carries
+    `Connection: close`.
+- **Mutations, each watched failing for its own reason, then restored:**
+
+  | Mutation | Failure |
+  |---|---|
+  | `passed_sockets` ignores LISTEN_PID | `"41" "1"`: `Ok(1)`, not `Ok(0)` |
+  | `Draining` ignores the stop | "after the stop, nothing is handed out" |
+  | No `Connection: close` | the kept-open connection fails with hyper's `IncompleteMessage`, the cut this fixes (again after `a5e821d`) |
+  | No address check | `unwrap_err()` on an `Ok` |
+
+- **Runs:**
+  - `pnpm check` passed on step 2: 990 Rust tests, and the web checks and build.
+  - Steps 3 and 4 change only `deploy/`, the README and ARCHITECTURE.md.
+  - After `a5e821d`: fmt and clippy on `directord` are clean, and 699 of its tests pass (the
+    `tests::` filter).
+
+**End-to-end in the scratch container** (Debian trixie, systemd 257.13), on
+`director-0.1.0-fdadde5658`. Checks 1-6 first ran on `director-0.1.0-96bfc7b480`, before the
+start limit. There check 1 restarted every 2 s, and every request was answered too: 73,247,
+128,582 and 7,003. The release was installed with its own `install.sh --behind-proxy
+127.0.0.1:7778` and `upgrade.sh`.
+
+| Check | Result |
+|---|---|
+| 1. 20 restarts, 7 s apart, under three pollers | Every request answered: 251,780 fresh GETs, 441,474 kept-open GETs and 26,506 kept-open POSTs. 0 bridge refusals. All 20 daemons took the passed socket. Each restart's wait, "shutting down" to "listening": 191-216 ms. |
+| A real `upgrade.sh`, under the same pollers | All answered: 25,627 and 46,011 GETs, 2,465 POSTs. It waited 197 ms. |
+| 2. An event stream across a restart | Ended cleanly at the stop (curl exit 0). Opened again: 200, with its first event from the new daemon. |
+| 3. `restore.sh` | It stops the daemon, closes the socket, moves the database, reopens the socket and starts the daemon, with no start in between. In that ~36 ms, 78 connections were refused: a restore is a planned outage. |
+| 4. A failed upgrade, with a `directord` that exits at once | Rolled back to the release that was running, exit 1 with its message. Requests waited ~10 s, then were refused once systemd gave up, until the rollback ~20 s later. Before the start limit, they waited the whole 30 s and were reset at the rollback. |
+| 5. `upgrade.sh` with `director-0.1.0-d1063a41fc` | Refused with its message before any snapshot or switch. No release folder or unpacking folder was left. |
+| 6. A daemon that can't start (DIRECTOR_ADDR 127.0.0.1:7779) | Before the start limit: retried every 2 s for good, with the socket open, and every request timed out at 10 s. With it: after 5 starts the socket failed, and the next 25,539 connections were refused. `reset-failed` and a start brought it back. The daemon's message names both addresses. |
+| 7. Windows | With no LISTEN_* variables it logged `socket="bound here"` and answered `/api/health`. The shutdown test passes here. |
+| Step 5, rehearsed from `d1063a41fc` on its own units | **Upgrade:** `upgrade.sh` to `fdadde5658` under the old units, which bound the address itself (`bound here`). 122 requests were refused: the gap, one last time. **Unit switch,** as in step 5.3: 232 refused in about 0.2 s, once, then `passed by systemd`. **After:** a stream and 3 restarts with no failure. |
+
+**The harness, changed from the plan's:**
+- **A POST poller:** a signed-in POST `/api/sessions` that the daemon reads and rejects with
+  422, creating nothing.
+  - The first try used sign-in, and it failed with no restart at all: 1,853 broken pipes in 10 s.
+  - Its rate limit answers 429 without reading the body, and hyper then drops the kept-open
+    connection without `Connection: close`.
+  - That predates this change, and it's a follow-up.
+- **journald's rate limit lifted in the container:** at these request rates it dropped most of
+  the daemon's lines, so the first run counted 7 of 20 restarts.
+- **Restarts 7 s apart instead of 2,** to stay under the start limit.
+- **Scripts:** scratchpad `restart-gap/`: `install-sa.sh`, `measure2.sh`, `check-*.sh`,
+  `rehearse-*.sh`, and `poll.py` with its `post` mode.
+
+**Open questions, as built:**
+1. `SETTLE` stays at 100 ms: no request was cut in any run above.
+2. The unit switch fits right after the deploy, as rehearsed.
+3. Still yours: one extra production restart under a fast poll after the switch, or wait for
+   the next deploy.
+
+**Left, step 5 on the box, each item with its own OK:**
+1. Push.
+2. Deploy a release built from the branch's head. Its name is that commit's. The daemon is
+   `fdadde5658`'s, since the later commits change only a test and this file.
+3. The unit switch.
+4. The check.
