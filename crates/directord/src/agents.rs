@@ -875,7 +875,8 @@ pub struct TrackRecord {
     pub reports: u32,
     /// Of those, the ones without a final answer.
     pub without_an_answer: u32,
-    /// What they spent themselves, calls and reviews; their own agents' isn't counted.
+    /// What they spent themselves, calls, reviews and their tools' paid work; their own agents'
+    /// isn't counted.
     pub spent: UsdNanos,
 }
 
@@ -905,6 +906,8 @@ pub fn track_record(conn: &Connection, user: UserId) -> rusqlite::Result<Vec<Tra
                 SUM((SELECT COALESCE(SUM(cost_nanos), 0) FROM chat_entries
                      WHERE session_id = h.id)
                     + (SELECT COALESCE(SUM(cost_nanos), 0) FROM tool_reviews
+                       WHERE session_id = h.id)
+                    + (SELECT COALESCE(SUM(cost_nanos), 0) FROM tool_spend
                        WHERE session_id = h.id)) AS spent
          FROM hired h
          GROUP BY kind, provider, model

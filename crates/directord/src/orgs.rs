@@ -926,9 +926,9 @@ const THIS_WEEK: &str = "date('now', '-6 days', 'weekday 1')";
 const THIS_MONTH: &str = "date('now', 'start of month')";
 
 /// What team `team` paid for: its assistant and compaction entries (`chat_entries.team_id`), the
-/// sentinel's reviews (`tool_reviews.team_id`, each its own count of calls), and what deleted
-/// chats had of both (`deleted_spend`, by day), summed by when the calls were made, in UTC as the
-/// stored timestamps are.
+/// sentinel's reviews (`tool_reviews.team_id`, each its own count of calls), the paid work of its
+/// tools (`tool_spend`, likewise), and what deleted chats had of all three (`deleted_spend`, by
+/// day), summed by when the calls were made, in UTC as the stored timestamps are.
 fn spend_of(conn: &Connection, team: i64) -> rusqlite::Result<TeamSpend> {
     let (today, week, month, ever, calls, unpriced): (i64, i64, i64, i64, i64, i64) = conn
         .query_row(
@@ -946,6 +946,9 @@ fn spend_of(conn: &Connection, team: i64) -> rusqlite::Result<TeamSpend> {
                        UNION ALL
                        SELECT created_at, cost_nanos, model_calls, unpriced_calls
                        FROM tool_reviews WHERE team_id = ?1
+                       UNION ALL
+                       SELECT created_at, cost_nanos, calls, unpriced_calls
+                       FROM tool_spend WHERE team_id = ?1
                        UNION ALL
                        SELECT day, cost_nanos, calls, unpriced_calls
                        FROM deleted_spend WHERE team_id = ?1)"
@@ -1051,6 +1054,45 @@ pub fn join(conn: &Connection, user: UserId, token: &str) -> Result<Org, ApiErro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A tool's paid work counts in the team that paid for it, before and after its chat goes.
+    #[tokio::test]
+    async fn a_teams_spend_counts_its_tools_paid_work() {
+        let db = crate::db::Db::open_in_memory().unwrap();
+        db.call(|conn| {
+            let ada = crate::sessions::tests::insert_user(conn, "ada@example.com");
+            let team = teams::personal(conn, ada)?.unwrap().id;
+            conn.execute(
+                "INSERT INTO chat_sessions (id, user_id, team_id, title, model)
+                     VALUES (1, ?1, ?2, 't', 'a/b')",
+                rusqlite::params![ada.0, team],
+            )?;
+            conn.execute(
+                "INSERT INTO tool_spend (session_id, call_id, team_id, provider, calls,
+                                         unpriced_calls, cost_nanos)
+                     VALUES (1, 'c', ?1, 'tavily', 3, 1, 16000000)",
+                [team],
+            )?;
+            let counted = |conn: &Connection| -> rusqlite::Result<(u64, u32, u32)> {
+                let spend = spend_of(conn, team)?;
+                Ok((
+                    spend.spend.all_time.nanos().try_into().unwrap(),
+                    spend.model_calls,
+                    spend.unpriced_calls,
+                ))
+            };
+            assert_eq!(counted(conn)?, (16_000_000, 3, 1));
+            crate::sessions::delete(conn, ada, 1)?;
+            assert_eq!(
+                counted(conn)?,
+                (16_000_000, 3, 1),
+                "folded into deleted_spend"
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
 
     /// The period starts, with `'now'` replaced by fixed days: a Sunday, a Monday, a Saturday, a
     /// Sunday whose week began the month before, and a leap day.

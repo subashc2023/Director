@@ -240,6 +240,8 @@ fn cap(
                  WHERE session_id IN tree AND kind IN ('assistant', 'compaction')
                    AND id > (SELECT id FROM since))
                 + (SELECT COALESCE(SUM(cost_nanos), 0) FROM tool_reviews
+                   WHERE session_id IN tree AND created_at >= (SELECT at FROM since))
+                + (SELECT COALESCE(SUM(cost_nanos), 0) FROM tool_spend
                    WHERE session_id IN tree AND created_at >= (SELECT at FROM since)),
                 (SELECT COALESCE(SUM(reserved_nanos), 0) FROM chat_sessions
                  WHERE id IN tree)",

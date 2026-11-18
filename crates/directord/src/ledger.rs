@@ -132,10 +132,11 @@ async fn show(
 pub const DELETED_CHATS: &str = "Deleted chats";
 
 /// Every model call made in account ?1's chats since day ?2, as table `calls`: one row per
-/// assistant or compaction entry, and one per review that made any (each its own count of
-/// them), with the chat's tree root (`root`), the team that paid, and where the call went
-/// (`provider`, `machine_id` and `model`; all null for a review); then deleted chats' calls, a
-/// row per group `sessions::delete` kept, with no root. A harness's replies name no machine
+/// assistant or compaction entry, one per review that made any (each its own count of them), and
+/// one per tool's paid work (`tool_spend`: a search's provider is its service), with the chat's
+/// tree root (`root`), the team that paid, and where the call went (`provider`, `machine_id` and
+/// `model`; all null for a review); then deleted chats' calls, a row per group `sessions::delete`
+/// kept, with no root. A harness's replies name no machine
 /// (`chat_store::insert_assistant`): theirs is their chat's, which a harness worker can't move.
 ///
 /// It reads every entry of the account's chats through `chat_entries_by_session`: there is no
@@ -161,6 +162,11 @@ const CALLS: &str = "WITH RECURSIVE
                r.cost_nanos, NULL, NULL, NULL
         FROM mine JOIN tool_reviews r ON r.session_id = mine.id
         WHERE r.model_calls > 0 AND r.created_at >= ?2
+        UNION ALL
+        SELECT mine.root, t.team_id, 0, t.provider, t.machine_id, t.model, t.calls,
+               t.unpriced_calls, t.cost_nanos, t.prompt_tokens, NULL, t.completion_tokens
+        FROM mine JOIN tool_spend t ON t.session_id = mine.id
+        WHERE t.created_at >= ?2
         UNION ALL
         SELECT NULL, team_id, review, provider, machine_id, model, calls, unpriced_calls,
                cost_nanos, prompt_tokens, cached_tokens, completion_tokens
@@ -377,6 +383,77 @@ mod tests {
         assert_eq!(
             (&supply["calls"], &supply["cost"], &supply["prompt_tokens"]),
             (&json!(2), &json!(0), &json!(30))
+        );
+    }
+
+    /// A tool's paid work (`tool_spend`): a search, a service's own supply, and a fan-out's calls
+    /// to a provider. Both count in the ledger, the chat's spend, its budget and its hirer's
+    /// track record, and stay in the ledger once the chat is deleted.
+    #[tokio::test]
+    async fn a_tools_paid_work_counts_wherever_spend_is_added_up_and_outlives_its_chat() {
+        let db = Db::open_in_memory().unwrap();
+        let ada = db
+            .call(|conn| {
+                let ada = insert_user(conn, "ada@example.com");
+                let mine = teams::personal(conn, ada)?.unwrap().id;
+                conn.execute_batch(&format!(
+                    "INSERT INTO chat_sessions (id, user_id, team_id, title, model, role,
+                                                budget_nanos, parent_id, provider)
+                         VALUES (1, {ada}, {mine}, 'Boss', 'm', 'foreman', 20000000, NULL,
+                                 'openrouter'),
+                                (2, {ada}, {mine}, 'Finder', 'x/y', 'worker', 17000000, 1,
+                                 'openrouter');
+                     INSERT INTO tool_spend (session_id, call_id, team_id, provider, model, calls,
+                                             unpriced_calls, cost_nanos, prompt_tokens,
+                                             completion_tokens)
+                         VALUES (2, 'c1', {mine}, 'tavily', NULL, 2, 0, 16000000, NULL, NULL),
+                                (2, 'c2', {mine}, 'openrouter', 'x/y', 3, 1, 300, 30, 6);",
+                    ada = ada.0,
+                ))?;
+                Ok(ada)
+            })
+            .await
+            .unwrap();
+
+        let tavily = json!({ "kind": "provider", "id": "tavily", "label": "Tavily" });
+        let openrouter = json!({ "kind": "provider", "id": "openrouter", "label": "OpenRouter" });
+        let supply = json!([
+            { "team": "Personal", "source": tavily, "calls": 2, "unpriced_calls": 0,
+              "cost": 16_000_000, "prompt_tokens": null, "completion_tokens": null },
+            { "team": "Personal", "source": openrouter, "calls": 3, "unpriced_calls": 1,
+              "cost": 300, "prompt_tokens": 30, "completion_tokens": 6 },
+        ]);
+        let ledger = get_ledger(&db, ada).await;
+        assert_eq!(ledger["supply"], supply);
+        assert_eq!(
+            (&ledger["models"][0]["model"], &ledger["models"][1]["model"]),
+            (&Value::Null, &json!("x/y"))
+        );
+        assert_eq!(
+            (&ledger["demand"][0]["calls"], &ledger["demand"][0]["cost"]),
+            (&json!(5), &json!(16_000_300))
+        );
+        db.call(move |conn| {
+            let spend = crate::sessions::context(conn, 2, "x/y".into(), 0, 0, 0, None)?.spend;
+            assert_eq!(
+                (spend.total.nanos(), spend.model_calls, spend.unpriced_calls),
+                (16_000_300, 5, 1)
+            );
+            assert_eq!((spend.prompt_tokens, spend.completion_tokens), (30, 6));
+            // 16,000,300 of the worker's 17,000,000, and of the foreman's 20,000,000 above it.
+            let worst = UsdNanos::from_nanos(1_000_000).unwrap();
+            assert!(crate::budget::reserve(conn, 2, worst)?.is_err());
+            let record = crate::agents::track_record(conn, ada)?;
+            assert_eq!(record[0].spent.nanos(), 16_000_300);
+            crate::sessions::delete(conn, ada, 1).map(drop)
+        })
+        .await
+        .unwrap();
+        let ledger = get_ledger(&db, ada).await;
+        assert_eq!(ledger["supply"], supply, "as before the delete");
+        assert_eq!(
+            (&ledger["demand"][0]["title"], &ledger["demand"][0]["cost"]),
+            (&json!(DELETED_CHATS), &json!(16_000_300))
         );
     }
 

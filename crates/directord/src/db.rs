@@ -918,6 +918,29 @@ const MIGRATIONS: &[&str] = &[
         CHECK (asks_go_to IN ('hirer', 'user'));
     ALTER TABLE director_settings ADD COLUMN unattended_turns INTEGER NOT NULL DEFAULT 100
         CHECK (unattended_turns BETWEEN 10 AND 10000);",
+    // 49: paid work a tool does besides the chat's own model calls (`plans/robust-tools.md`): web
+    // searches and llm_map's calls, a row per tool call. Counted with the chat's entries and
+    // reviews wherever spend is added up; a deleted chat's folds into `deleted_spend` as review 0.
+    // `provider`: a service (`providers::services`, e.g. 'tavily') or the provider llm_map's calls
+    // went to; `model`: llm_map's, NULL for a search. Only adds.
+    "CREATE TABLE tool_spend (
+        id                INTEGER PRIMARY KEY,
+        session_id        INTEGER NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE,
+        call_id           TEXT NOT NULL,
+        team_id           INTEGER REFERENCES teams(id) ON DELETE SET NULL,
+        provider          TEXT NOT NULL,
+        model             TEXT,
+        machine_id        INTEGER REFERENCES machines(id) ON DELETE SET NULL
+            CHECK (machine_id IS NULL OR provider = 'machine'),
+        calls             INTEGER NOT NULL CHECK (calls > 0),
+        unpriced_calls    INTEGER NOT NULL DEFAULT 0 CHECK (unpriced_calls BETWEEN 0 AND calls),
+        cost_nanos        INTEGER NOT NULL CHECK (cost_nanos >= 0),
+        prompt_tokens     INTEGER CHECK (prompt_tokens >= 0),
+        completion_tokens INTEGER CHECK (completion_tokens >= 0),
+        created_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    ) STRICT;
+    CREATE INDEX tool_spend_by_session ON tool_spend (session_id);
+    CREATE INDEX tool_spend_by_team ON tool_spend (team_id);",
 ];
 
 /// The schema version this build writes: the number of migrations.

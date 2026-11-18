@@ -974,9 +974,9 @@ pub fn mark(
     Ok(())
 }
 
-/// Deletes `user`'s session `id` and every agent below it, keeping what their model calls and
-/// reviews cost as `deleted_spend` (migration 43), so a team's spend and the ledger stay as they
-/// were. Their entries, queued messages and reviews go with them (`ON DELETE CASCADE`); wiki
+/// Deletes `user`'s session `id` and every agent below it, keeping what their model calls,
+/// reviews and tools' paid work (`tool_spend`) cost as `deleted_spend` (migration 43), so a
+/// team's spend and the ledger stay as they were. Their entries, queued messages and reviews go with them (`ON DELETE CASCADE`); wiki
 /// revisions they made stay, made by no one. False, changing nothing, when it isn't theirs. Call
 /// it in a transaction, once their turns have ended (`Chat::delete`).
 pub fn delete(conn: &Connection, user: UserId, id: i64) -> rusqlite::Result<bool> {
@@ -1001,7 +1001,13 @@ pub fn delete(conn: &Connection, user: UserId, id: i64) -> rusqlite::Result<bool
          SELECT team_id, ?2, date(created_at), 1, NULL, NULL, NULL, SUM(model_calls),
                 SUM(unpriced_calls), SUM(cost_nanos), NULL, NULL, NULL
          FROM tool_reviews WHERE session_id IN tree AND model_calls > 0
-         GROUP BY team_id, date(created_at)",
+         GROUP BY team_id, date(created_at)
+         UNION ALL
+         SELECT team_id, ?2, date(created_at), 0, provider, machine_id, model, SUM(calls),
+                SUM(unpriced_calls), SUM(cost_nanos), SUM(prompt_tokens), NULL,
+                SUM(completion_tokens)
+         FROM tool_spend WHERE session_id IN tree
+         GROUP BY team_id, date(created_at), provider, machine_id, model",
         params![id, user.0],
     )?;
     conn.execute(
@@ -1383,12 +1389,13 @@ fn last_call(conn: &Connection, id: i64) -> rusqlite::Result<Option<CallTokens>>
 }
 
 /// What the session's model calls reported: each assistant or compaction entry is one call, and
-/// each review (`tool_reviews`) its own count of them.
+/// each review (`tool_reviews`) and tool's paid work (`tool_spend`) its own count of them.
 fn spend(conn: &Connection, id: i64) -> rusqlite::Result<SessionSpend> {
     let (total, calls, unpriced, prompt, completion, cached): (i64, i64, i64, i64, i64, i64) = conn
         .query_row(
-            "SELECT c.total + r.total, c.calls + r.calls, c.unpriced + r.unpriced,
-                    c.prompt, c.completion, c.cached
+            "SELECT c.total + r.total + t.total, c.calls + r.calls + t.calls,
+                    c.unpriced + r.unpriced + t.unpriced, c.prompt + t.prompt,
+                    c.completion + t.completion, c.cached
              FROM (SELECT COALESCE(SUM(cost_nanos), 0) AS total, COUNT(*) AS calls,
                           COALESCE(SUM(cost_nanos IS NULL), 0) AS unpriced,
                           COALESCE(SUM(prompt_tokens), 0) AS prompt,
@@ -1399,7 +1406,13 @@ fn spend(conn: &Connection, id: i64) -> rusqlite::Result<SessionSpend> {
                   (SELECT COALESCE(SUM(cost_nanos), 0) AS total,
                           COALESCE(SUM(model_calls), 0) AS calls,
                           COALESCE(SUM(unpriced_calls), 0) AS unpriced
-                   FROM tool_reviews WHERE session_id = ?1) r",
+                   FROM tool_reviews WHERE session_id = ?1) r,
+                  (SELECT COALESCE(SUM(cost_nanos), 0) AS total,
+                          COALESCE(SUM(calls), 0) AS calls,
+                          COALESCE(SUM(unpriced_calls), 0) AS unpriced,
+                          COALESCE(SUM(prompt_tokens), 0) AS prompt,
+                          COALESCE(SUM(completion_tokens), 0) AS completion
+                   FROM tool_spend WHERE session_id = ?1) t",
             [id],
             |row| {
                 Ok((
