@@ -31,7 +31,9 @@ import type { ShowBranch } from "./bindings/ShowBranch";
 import type { ToolReview } from "./bindings/ToolReview";
 import type { Verdict } from "./bindings/Verdict";
 import { Composer } from "./composer";
+import { COPY_LABEL, CopyButton, CopyFace, useCopy } from "./copy";
 import { compactTokens, formatDuration } from "./format";
+import { Icon } from "./icon";
 import { errorText } from "./load";
 import { MessageRail } from "./message-rail";
 import { formatUsd } from "./money";
@@ -49,8 +51,6 @@ type UserEntry = Extract<ChatEntry, { kind: "user" }>;
 type Reply = Extract<ChatEntry, { kind: "assistant" }>;
 /** Never empty; its first entry is the user message (except in a page that starts mid-turn). */
 type Turn = [ChatEntry, ...ChatEntry[]];
-/** How long "Copied" shows after a copy. */
-const COPIED_MS = 1500;
 /** A screen with no mouse. The same query hides the buttons under messages in app.css. */
 const TOUCH_SCREEN = "(hover: none) and (pointer: coarse)";
 /** How long a touch stays on a message, without moving, to open its actions. */
@@ -981,28 +981,6 @@ function ReplyActions({ turn, sheet, onSheetClose }: { turn: Turn; sheet: boolea
   );
 }
 
-/** Copies to the clipboard and says how it went, for a moment. `copy` resolves to whether it worked. */
-function useCopy(): ["idle" | "copied" | "failed", (text: string) => Promise<boolean>] {
-  const [state, setState] = useState<"idle" | "copied" | "failed">("idle");
-  useEffect(() => {
-    if (state === "idle") return;
-    const timer = setTimeout(() => setState("idle"), COPIED_MS);
-    return () => clearTimeout(timer);
-  }, [state]);
-  const copy = (text: string) =>
-    navigator.clipboard.writeText(text).then(
-      () => {
-        setState("copied");
-        return true;
-      },
-      () => {
-        setState("failed");
-        return false;
-      },
-    );
-  return [state, copy];
-}
-
 /**
  * Pointer handlers that call `onHold` once a touch has stayed on the element, still, for HOLD_MS.
  * Only on a touch screen: with a mouse, the buttons under a message do the same. app.css turns the
@@ -1100,90 +1078,6 @@ function SheetCopy({ text, onCopied, children }: { text: string | null; onCopied
       <Icon name="copy" />
       {state === "failed" ? "Copy failed" : children}
     </button>
-  );
-}
-
-const COPY_LABEL = { idle: "Copy", copied: "Copied", failed: "Copy failed" } as const;
-
-/** The copy icon, a check once copied, and a word when it failed. */
-function CopyFace({ state }: { state: "idle" | "copied" | "failed" }) {
-  return (
-    <>
-      <Icon name={state === "copied" ? "check" : "copy"} />
-      {state === "failed" && <span>Failed</span>}
-    </>
-  );
-}
-
-function CopyButton({ text }: { text: string }) {
-  const [state, copy] = useCopy();
-  return (
-    <button
-      type="button"
-      className="icon-button"
-      aria-label={COPY_LABEL[state]}
-      title={COPY_LABEL[state]}
-      onClick={() => copy(text)}
-    >
-      <CopyFace state={state} />
-    </button>
-  );
-}
-
-/**
- * Lines drawn in the text colour, 16px: two squares, a pen, a circling arrow, a check, a chevron,
- * a wrench (a tool call) and an arrow turning right (its result).
- */
-const ICON_PATHS = {
-  copy: (
-    <>
-      <rect x="9" y="9" width="11" height="11" rx="2" />
-      <path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1" />
-    </>
-  ),
-  edit: (
-    <>
-      <path d="M12 20h9" />
-      <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z" />
-    </>
-  ),
-  retry: (
-    <>
-      <path d="M21 12a9 9 0 1 1-2.64-6.36L21 8" />
-      <path d="M21 3v5h-5" />
-    </>
-  ),
-  check: <path d="M20 6 9 17l-5-5" />,
-  chevron: <path d="m6 9 6 6 6-6" />,
-  shield: <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />,
-  tool: (
-    <path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z" />
-  ),
-  result: (
-    <>
-      <path d="m15 10 5 5-5 5" />
-      <path d="M4 4v7a4 4 0 0 0 4 4h12" />
-    </>
-  ),
-} as const;
-
-function Icon({ name }: { name: keyof typeof ICON_PATHS }) {
-  return (
-    <svg
-      className="icon"
-      viewBox="0 0 24 24"
-      width="16"
-      height="16"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-      focusable="false"
-    >
-      {ICON_PATHS[name]}
-    </svg>
   );
 }
 
