@@ -1,6 +1,12 @@
 # The company: asks go up, the Director sees everything, the swarm view
 
-Status: **draft, waiting for your approval** (2026-11-17). Nothing is built.
+Status: **approved 2026-11-17 with every pick below.** Built on branch `the-company`; see
+Progress.
+
+## Progress
+
+- 2026-11-17: approved. Baseline on `the-company` at `93998ae`: `pnpm check` passed (exit 0,
+  2 min 8 s; 117 + 17 + 781 tests).
 
 ## Goal
 
