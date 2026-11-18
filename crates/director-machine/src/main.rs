@@ -2093,6 +2093,7 @@ fn describe(op: &Op) -> String {
         Op::UnlockStart => "started an unlock".to_owned(),
         Op::UnlockFinish { .. } => "checked an unlock".to_owned(),
         Op::Lock => "locked".to_owned(),
+        Op::ReadText { .. } => "read a file as input".to_owned(),
     }
 }
 

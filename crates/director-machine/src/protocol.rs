@@ -285,7 +285,15 @@ pub enum Op {
     },
     /// Locks the machine now, stopping the shells it is running. Answered `Lock`.
     Lock,
+    /// A text file in the chat's `folders` (stored resolved), whole: `llm_map`'s input. Answered
+    /// `Ran` with its text, or `Refused`: outside the folders, a name that usually holds secrets,
+    /// over `MAX_READ_TEXT_BYTES`, binary, or not UTF-8 (`read_text`). An older machine refuses it
+    /// as a request it can't read.
+    ReadText { folders: Vec<String>, path: String },
 }
+
+/// Most bytes `ReadText` reads.
+pub const MAX_READ_TEXT_BYTES: u64 = 4 << 20;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "answer", content = "value", rename_all = "snake_case")]
@@ -590,6 +598,18 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
             Answer::Written(shared.harness_runs.write(harness, line))
         }
         Op::LoadContext { folders } => Answer::Context(context::load(&folders, data_dir, roots)),
+        Op::ReadText { folders, path } => {
+            if let Some(folder) = folders
+                .iter()
+                .find(|folder| !roots.allows(Path::new(folder)))
+            {
+                return Answer::Refused(folders::not_shared(folder));
+            }
+            match read_text(&folders, data_dir, &path) {
+                Ok(text) => Answer::Ran(Outcome::ok(text)),
+                Err(why) => Answer::Refused(why),
+            }
+        }
         // A machine that offers a model server answers these before they get here.
         Op::Model { .. } => Answer::Refused(
             "this machine offers no models; run `director-machine models <url>` there".to_owned(),
@@ -626,6 +646,32 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
     }
 }
 
+/// The text of the file at `path` in `folders`, for `ReadText`; otherwise why not, for the model.
+/// A protected name is refused outright: no one is asked, since it would be read in full.
+fn read_text(folders: &[String], data_dir: &Path, path: &str) -> Result<String, String> {
+    let scoped = fs_scope::resolve(folders, data_dir, path)?;
+    let shown = scoped.path().display().to_string();
+    if scoped.is_protected() {
+        return Err(format!(
+            "{shown} has a name that usually holds secrets; it isn't read as input"
+        ));
+    }
+    let size = std::fs::metadata(scoped.path())
+        .map_err(|err| format!("{shown}: {err}"))?
+        .len();
+    if size > MAX_READ_TEXT_BYTES {
+        return Err(format!(
+            "{shown} is {size} bytes, over the {} MB an input may be",
+            MAX_READ_TEXT_BYTES >> 20
+        ));
+    }
+    let bytes = std::fs::read(scoped.path()).map_err(|err| format!("{shown}: {err}"))?;
+    if bytes.contains(&0) {
+        return Err(format!("{shown} looks binary (it has NUL bytes)"));
+    }
+    String::from_utf8(bytes).map_err(|_| format!("{shown} isn't UTF-8 text"))
+}
+
 /// Stops the background command, shell or MCP call running for tool call `call_id`; whether one
 /// was. A background command running for it is all there is; otherwise the shells and MCP calls
 /// are both told, so whichever starts later doesn't (`Shells::cancel`), a background command
@@ -655,6 +701,7 @@ fn needs_unlock(op: &Op) -> bool {
         | Op::McpCall { .. }
         | Op::LoadContext { .. }
         | Op::MakeFolder { .. }
+        | Op::ReadText { .. }
         | Op::Harness { .. } => true,
         // A running harness is stopped by the lock: a write to one finds none.
         Op::HarnessWrite { .. } => false,
@@ -687,6 +734,7 @@ fn refusal(op: Op, why: String) -> Answer {
         | Op::Model { .. }
         | Op::Harness { .. }
         | Op::UnlockFinish { .. }
+        | Op::ReadText { .. }
         | Op::Lock => Answer::Refused(why),
     }
 }
@@ -720,6 +768,42 @@ pub(crate) mod tests {
             ask,
             approved,
             policy_asks_apart: false,
+        }
+    }
+
+    /// `ReadText` reads a text file in the folders whole, and refuses what it mustn't read: a
+    /// protected name (asking no one), a binary file, one past 4 MB, or one outside the folders.
+    #[test]
+    fn read_text_reads_a_text_file_whole_and_refuses_secrets_binaries_and_big_files() {
+        let (root, ws, data) = tree();
+        let read = |path: &str| {
+            serve(
+                Op::ReadText {
+                    folders: vec![ws.to_str().unwrap().to_owned()],
+                    path: path.to_owned(),
+                },
+                &data,
+            )
+        };
+        fs::write(ws.join("items.jsonl"), "\"a\"\n\"b\"\n").unwrap();
+        assert!(
+            matches!(read("items.jsonl"), Answer::Ran(Outcome { output, is_error: false }) if output == "\"a\"\n\"b\"\n")
+        );
+        fs::write(ws.join(".env"), "KEY=1").unwrap();
+        fs::write(ws.join("b.bin"), b"PNG\x00").unwrap();
+        let big = fs::File::create(ws.join("big.txt")).unwrap();
+        big.set_len(MAX_READ_TEXT_BYTES + 1).unwrap();
+        fs::write(root.path().join("outside.txt"), "x").unwrap();
+        for (path, said) in [
+            (".env", "usually holds secrets"),
+            ("b.bin", "looks binary"),
+            ("big.txt", "over the 4 MB"),
+            ("../outside.txt", "outside"),
+        ] {
+            match read(path) {
+                Answer::Refused(why) => assert!(why.contains(said), "{path}: {why}"),
+                other => panic!("{path}: {other:?}"),
+            }
         }
     }
 
@@ -877,6 +961,10 @@ pub(crate) mod tests {
             Op::MakeFolder {
                 parent: "/w".to_owned(),
                 name: "repo".to_owned(),
+            },
+            Op::ReadText {
+                folders: vec!["/w".to_owned()],
+                path: "items.jsonl".to_owned(),
             },
             Op::UnlockStart,
             Op::Lock,
@@ -1185,6 +1273,10 @@ pub(crate) mod tests {
                 Op::MakeFolder {
                     parent: ws_str.clone(),
                     name: "repo".to_owned(),
+                },
+                Op::ReadText {
+                    folders: vec![ws_str.clone()],
+                    path: "a.txt".to_owned(),
                 },
             ]
         };
@@ -1565,6 +1657,10 @@ pub(crate) mod tests {
                 Op::MakeFolder {
                     parent: ws_str.clone(),
                     name: "repo".to_owned(),
+                },
+                Op::ReadText {
+                    folders: vec![ws_str.clone()],
+                    path: "a.txt".to_owned(),
                 },
             ]
         };
