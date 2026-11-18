@@ -1,7 +1,7 @@
 # The company: asks go up, the Director sees everything, the swarm view
 
-Status: **approved 2026-11-17 with every pick below.** Built on branch `the-company`; see
-Progress.
+Status: **approved 2026-11-17 with every pick below.** Built on branch `the-company`, merged into
+`direct-providers`, pushed and deployed 2026-11-18; see Progress.
 
 ## Progress
 
@@ -77,6 +77,21 @@ Progress.
 - End-to-end script (`e2e-company.mjs` + `fake-company.mjs`, scratchpad): 16 checks pass. The
   ask is on the worker's `files_write`, not `shell_run` as planned: the shell needs a joined
   director-machine, and the route is the same for any tool the policy stops.
+- **Merge, push and deploy, 2026-11-18 02:32 UTC, with your go-ahead:** `the-company`
+  fast-forwarded into `direct-providers` and pushed (`3f1f03c..33b36cc`), then `33b36cc` deployed
+  to director.subash.us as `director-0.1.0-33b36ccca8` (20.9 MB) by `release-linux.ps1` and
+  `upgrade.sh` (`deploy/` and `scripts/` unchanged, no new environment variable).
+  - **Before:** quiet: no turns or streams, one machine linked (fedora), load 0.85, schema 47.
+  - **After:** schema 47 → 48, `quick_check` ok on the live database and on the snapshot
+    `pre-upgrade-20261118T023244Z.db` (at 47), no broken foreign key; the account's row reads
+    `hirer` and 100, and no session holds an ask. 0 restarts, no warnings or errors; fedora
+    relinked a second after the start (on its old director-machine, so its asks still go to the
+    user). All 120 tries of the public `/api/health` (02:32:38 to 02:36:34) answered 200. `/agents`
+    answers 200, the page's 10 scripts and styles all answer 200, and the Agents chunk
+    (`agents-CM54AUvZ.js`) has "Needs you". The other sites answered 200, 307, 404, 200 and 307 at
+    their roots (subash.us, app, api, docs, pandecta), as at the last deploy.
+  - **Rollback:** stop `directord`, put the snapshot back, point `current` at
+    `director-0.1.0-44fbcc0b01` and start it (that build refuses schema 48).
 
 ## Goal
 
