@@ -6,7 +6,9 @@
 # release and restarts the daemon. If /api/health doesn't answer 200 within 30 s, it rolls back:
 # the snapshot goes back in (the new build may have migrated the schema, which older builds
 # refuse), and current points at the previous release again. The first install has nothing to
-# snapshot or roll back to. The last three releases are kept.
+# snapshot or roll back to. The last three releases are kept. With directord.socket installed,
+# requests during the restart wait for the new daemon, and a release that can't take the socket is
+# refused before anything switches.
 set -euo pipefail
 
 releases=/opt/director/releases
@@ -30,6 +32,12 @@ release=$releases/$name
 
 addr=$(sed -n 's/^DIRECTOR_ADDR=//p' /etc/director/env | tail -n 1)
 health="http://${addr:-127.0.0.1:7777}/api/health"
+# With directord.socket installed, systemd holds the daemon's address, and a connection starts the
+# daemon. So stopping it for the rollback stops the socket too, or a request could start it on a
+# database half moved.
+socket=/etc/systemd/system/directord.socket
+units=(directord.service)
+if [[ -e $socket ]]; then units=(directord.socket directord.service); fi
 healthy() {
   local until=$((SECONDS + 30))
   while ((SECONDS < until)); do
@@ -43,6 +51,12 @@ healthy() {
 unpacking=$(mktemp -d "$releases/.unpacking.XXXXXX")
 tar -xzf "$tarball" -C "$unpacking" --no-same-owner
 [[ -x $unpacking/$name/directord ]] || die "the tarball has no $name/directord"
+# A build from before socket activation binds the address itself, finds it taken by systemd and
+# can't start. Its release has no deploy/directord.socket.
+if [[ -e $socket && ! -e $unpacking/$name/deploy/directord.socket ]]; then
+  rm -rf -- "$unpacking"
+  die "$name can't take the socket systemd holds (it has no deploy/directord.socket); to run it, undo the socket units first (README, On a Linux server)"
+fi
 mv -- "$unpacking/$name" "$release"
 rmdir -- "$unpacking"
 # Its time becomes the install's (tar left the build's), which the pruning below goes by.
@@ -84,7 +98,7 @@ fi
 echo "upgrade.sh: $name didn't answer $health within 30 s" >&2
 [[ -n $previous ]] || die "nothing to roll back to; see journalctl -u directord"
 echo "upgrade.sh: rolling back to $(basename -- "$previous") with $snapshot" >&2
-systemctl stop directord
+systemctl stop "${units[@]}"
 aside="$data/replaced-$(date -u +%Y%m%dT%H%M%SZ)"
 install -d -o director -g director -m 0700 "$aside"
 for file in director.db director.db-wal director.db-shm; do
@@ -92,6 +106,6 @@ for file in director.db director.db-wal director.db-shm; do
 done
 install -o director -g director -m 0600 "$snapshot" "$data/director.db"
 switch_to "$previous"
-systemctl start directord
+systemctl start "${units[@]}"
 healthy || die "the previous release didn't answer either; see journalctl -u directord"
 die "rolled back to $(basename -- "$previous"); $name stays in $releases, and the database it ran on is in $aside"

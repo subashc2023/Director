@@ -1,0 +1,15 @@
+# The daemon's listening socket, held by systemd and passed to the daemon (socket activation).
+# It stays open while the daemon restarts, so connections that arrive meanwhile wait in its queue
+# for the new daemon instead of being refused. install.sh copies this to /etc/systemd/system/.
+#
+# Stopping directord.service alone doesn't keep the daemon stopped: the next connection starts it
+# again. Stop this too (restore.sh and upgrade.sh's rollback do), and connections are refused.
+[Unit]
+Description=Director daemon's listening socket
+
+[Socket]
+# DIRECTOR_ADDR in /etc/director/env must be this address: the daemon refuses a socket on another.
+ListenStream=127.0.0.1:7777
+
+[Install]
+WantedBy=sockets.target

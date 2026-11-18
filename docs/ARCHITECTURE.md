@@ -706,6 +706,8 @@ dependency plus a string type in the UI.
   Only after that does it wait for open connections, which those streams would otherwise hold
   open for good. Before closing any, it stops accepting and gives the open ones 100 ms to end
   after their next answer (`Connection: close`), so no request is cut (`plans/restart-gap.md`).
+  On a server, systemd holds the listening socket (`deploy/directord.socket`) and passes it in,
+  so what arrives during a restart waits for the next daemon instead of being refused.
 - **A failed model call is tried again, visibly.** A network failure, rate limit, 5xx or
   overloaded provider gets up to three retries, after 2, 4 and 8 s, or the provider's
   `Retry-After` (at most 60 s). Each retry writes a notice, and Stop cuts the wait. The wire

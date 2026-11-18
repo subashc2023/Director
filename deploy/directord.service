@@ -4,6 +4,11 @@
 Description=Director daemon
 After=network-online.target
 Wants=network-online.target
+# The listening socket systemd holds for the daemon (directord.socket). Starting the daemon starts
+# it first, and stopping it stops the daemon. The daemon stays enabled on its own too, since it
+# runs timers and machines' links with no request to start it.
+Requires=directord.socket
+After=directord.socket
 
 [Service]
 Type=exec
@@ -22,7 +27,8 @@ EnvironmentFile=/etc/director/env
 Environment=DIRECTOR_DATA_DIR=/var/lib/director
 Environment=DIRECTOR_WEB_DIR=/opt/director/current/web
 
-# Stopping sends SIGTERM: turns stop (up to 5 s), streams and links close, then it exits 0.
+# Stopping sends SIGTERM: turns stop (up to 5 s), streams and links close, then it exits 0. On a
+# restart, connections that arrive meanwhile wait for the new daemon in directord.socket's queue.
 TimeoutStopSec=15
 Restart=on-failure
 RestartSec=2

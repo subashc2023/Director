@@ -263,7 +263,9 @@ key comes from").
    - installs sqlite3, curl and Caddy;
    - makes the `director` user and the `director-backup` group;
    - writes `/etc/director/env` (root:director, 0640) with `DIRECTOR_PUBLIC_URL`, and Caddy's site;
-   - enables the units.
+   - enables the units, among them `directord.socket`: systemd holds the daemon's address and
+     passes it to the daemon, so connections that arrive during a restart wait for it instead of
+     being refused.
 
    It writes no keys: add them to `/etc/director/env`, or save them in Settings later.
 
@@ -298,6 +300,16 @@ Every later release goes in with step 4, which does the following:
    newer build may have migrated the database, and the previous release starts again.
 
 It keeps the last three releases. Stopping sends SIGTERM: turns stop, then the daemon exits.
+Requests that arrive during the restart wait, about 0.2 s, and are answered by the new daemon.
+
+**Stopping it by hand** takes both units: `systemctl stop directord.socket directord`. With the
+socket still open, the next connection starts the daemon again.
+
+**A release from before `directord.socket`** binds the address itself, so it can't start while
+systemd holds it, and upgrade.sh refuses one. To run one, undo the socket units first:
+`systemctl disable --now directord.socket`, put that release's `deploy/directord.service` in
+`/etc/systemd/system/`, then `systemctl daemon-reload`, and point `/opt/director/current` at it
+and `systemctl restart directord`.
 
 **Backups.**
 - A timer takes a snapshot every hour (`deploy/backup.sh`), while the daemon runs, into
@@ -310,7 +322,7 @@ It keeps the last three releases. Stopping sends SIGTERM: turns stop, then the d
 - Copy `secret.key` off the server once, yourself, and keep it apart from the snapshots. It never
   changes, and a snapshot's saved keys open only with it.
 - `sudo bash /opt/director/current/deploy/restore.sh <snapshot>` puts a snapshot back. It moves
-  the current database aside rather than deleting it.
+  the current database aside rather than deleting it. Connections are refused while it does.
 
 **Lost passkeys.** As root, from a folder the `director` user can read (it looks for a `.env`
 there):

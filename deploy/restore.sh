@@ -22,15 +22,19 @@ fi
 # The address the daemon listens on, as the environment file sets it.
 addr=$(sed -n 's/^DIRECTOR_ADDR=//p' /etc/director/env | tail -n 1)
 health="http://${addr:-127.0.0.1:7777}/api/health"
+# With directord.socket installed, a connection starts the daemon, so the socket stops too, or a
+# request could start it on a database half moved. Connections are refused until it's back.
+units=(directord.service)
+if [[ -e /etc/systemd/system/directord.socket ]]; then units=(directord.socket directord.service); fi
 
-systemctl stop directord
+systemctl stop "${units[@]}"
 aside="$data/replaced-$(date -u +%Y%m%dT%H%M%SZ)"
 install -d -o director -g director -m 0700 "$aside"
 for file in director.db director.db-wal director.db-shm; do
   if [[ -e $data/$file ]]; then mv -- "$data/$file" "$aside/"; fi
 done
 install -o director -g director -m 0600 "$snapshot" "$data/director.db"
-systemctl start directord
+systemctl start "${units[@]}"
 echo "restore.sh: the replaced database is in $aside"
 
 until=$((SECONDS + 30))

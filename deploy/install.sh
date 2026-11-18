@@ -3,8 +3,9 @@
 #   bash deploy/install.sh director.example.com
 #   bash deploy/install.sh director.example.com --behind-proxy 172.19.0.1:7777
 # It installs sqlite3 and curl; makes the director user, the director-backup group and the folders;
-# writes /etc/director/env (with DIRECTOR_PUBLIC_URL) unless it exists; and enables the units. It
-# never writes keys and doesn't start the daemon: upgrade.sh installs the release and starts it.
+# writes /etc/director/env (with DIRECTOR_PUBLIC_URL) unless it exists; and enables the units,
+# the daemon's listening socket among them. It never writes keys and doesn't start the daemon:
+# upgrade.sh installs the release and starts it.
 # Running it again changes nothing that exists.
 #
 # Without --behind-proxy it also installs Caddy, writes Caddy's site for the address unless it's
@@ -67,8 +68,8 @@ if [[ ! -e /etc/director/env ]]; then
   echo "install.sh: wrote /etc/director/env; put the deployment's keys in it, if any"
 fi
 
-install -m 0644 "$here/directord.service" "$here/director-backup.service" \
-  "$here/director-backup.timer" /etc/systemd/system/
+install -m 0644 "$here/directord.socket" "$here/directord.service" \
+  "$here/director-backup.service" "$here/director-backup.timer" /etc/systemd/system/
 if [[ -z $behind ]]; then
   site=/etc/caddy/Caddyfile
   if ! grep -q "reverse_proxy 127.0.0.1:7777" "$site" 2> /dev/null; then
@@ -84,7 +85,8 @@ else
     "$here/Caddyfile" > /etc/director/director.caddy
 fi
 systemctl daemon-reload
-systemctl enable directord.service director-backup.timer
+# Enabled, not started: upgrade.sh's first start starts the socket with the daemon.
+systemctl enable directord.socket directord.service director-backup.timer
 if [[ -z $behind ]]; then
   systemctl reload-or-restart caddy
   echo "install.sh: done. Next: upgrade.sh <release tarball> installs and starts the daemon."
