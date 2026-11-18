@@ -2,8 +2,8 @@
 
 Status: approved 2026-11-17 with all six picks, including the real turns (open question 6).
 Built the same day, Codex then Claude Code, both checked end to end with the real CLIs; see
-Progress. The Codex half is deployed (`director-0.1.0-f135d466ca`); the Claude Code half
-(`59cb8c1..281eb56`) is local. It is item 3 of "What else" in `plans/superagent.md`. Items 1
+Progress. Both halves are deployed (`director-0.1.0-44fbcc0b01`); machines need the new
+`director-machine` to offer Claude Code. It is item 3 of "What else" in `plans/superagent.md`. Items 1
 (MCP on machines) and 2 (wake timers) are built and deployed.
 
 ## Goal
@@ -821,9 +821,21 @@ brief now copies the file); the second found the `cd` above.
 **Real Claude Code turns spent:** 9, all on Haiku: 4 recording (one cut short by my recorder's
 own crash), 5 in the three end-to-end runs.
 
-**Left:** pushing and deploying `59cb8c1..` (each needs your go-ahead); updating
-`director-machine` on each machine that should offer a harness (it must be this build or later
-for Claude Code: older ones still take `edits`).
+**Deploy, 2026-11-17 23:55 UTC, with your go-ahead:** pushed `f135d46..44fbcc0`, then deployed
+`44fbcc0` to director.subash.us as `director-0.1.0-44fbcc0b01` (20.7 MB) by `release-linux.ps1`
+and `upgrade.sh`. No migration; `deploy/`, `scripts/` and the web app unchanged.
+- **Before:** quiet: no turns, one stream, one machine linked (fedora), load 0.26.
+- **After:** schema 47 on the live database and on the snapshot
+  `pre-upgrade-20261117T235534Z.db`, `quick_check` ok on both, no broken foreign key. 0 restarts,
+  no warnings or errors; fedora relinked a second after the start. All 120 tries of the public
+  `/api/health` (23:55:27 to 23:59:23) answered 200, as did the page's 10 scripts and styles. The
+  other sites answered 200, 307, 404, 200 and 307 at their roots, as before.
+- **Rollback:** stop `directord`, point `current` at `director-0.1.0-f135d466ca` and start it.
+  Both builds are at schema 47, so the database stays as it is.
+
+**Left:** updating `director-machine` on each machine that should offer a harness (fedora and
+TOWER are older): it must be `be3f3ae` or later for Claude Code, since older ones still take
+`edits`. The box's downloads now carry it.
 
 **Noticed, not changed:**
 - A harness chat stores and shows Director's own system prompt ("System prompt · 1 folder"),
