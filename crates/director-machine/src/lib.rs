@@ -29,6 +29,7 @@ pub mod protocol;
 pub mod pty;
 pub mod sessions;
 pub mod shell;
+pub mod terminal;
 
 /// Whether `path` names a file that usually holds secrets, or is inside a directory of them:
 /// what Director's own file tools ask before touching, for a harness's file changes too.

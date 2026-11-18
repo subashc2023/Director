@@ -176,7 +176,7 @@ mod sys {
         CloseHandle, HANDLE, INVALID_HANDLE_VALUE, STILL_ACTIVE, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::System::Console::{
-        COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON,
+        COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, SetConsoleCtrlHandler,
     };
     use windows_sys::Win32::System::Pipes::CreatePipe;
     use windows_sys::Win32::System::Threading::{
@@ -306,6 +306,11 @@ mod sys {
             let console = Console(Some(console));
             // The console holds its own copies of these.
             drop((console_in, console_out));
+            // A process passes "ignore Ctrl+C" on to the processes it starts, and this one may
+            // have been started with it (in a new process group): then the terminal's C-c would
+            // stop nothing. Normal processing, for the child to inherit; this program handles
+            // its own Ctrl+C with a handler, which this doesn't touch.
+            SetConsoleCtrlHandler(None, 0);
 
             let mut size = 0usize;
             InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size);
@@ -550,8 +555,10 @@ mod tests {
         }
 
         let mut pty = start(dir.path());
-        let sleeper =
-            "python -c \"import os, time; print('pid', os.getpid(), 'up'); time.sleep(60)\"\r";
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        let sleeper = format!(
+            "{python} -c \"import os, time; print('pid', os.getpid(), 'up'); time.sleep(60)\"\r"
+        );
         pty.write(sleeper.as_bytes()).unwrap();
         let seen = read_until(&pty, " up");
         let pid: u32 = seen

@@ -645,6 +645,8 @@ need no new `director-machine`, so they can deploy first.
 - **Scrollback in `terminal_send`.**
 - **The self-fix loop:** a papercut, then a worker in its own worktree, then checks, then a branch,
   then your go-ahead.
+- **`the_lock_stops_a_running_harness` failed once on Linux** (step 11's note): a timing flake to
+  find, in code this plan doesn't touch.
 
 ## Progress
 
@@ -686,8 +688,7 @@ need no new `director-machine`, so they can deploy first.
   - A search that doesn't fit the budget gets a "not run" result and the turn goes on; the next
     model call's own hold decides whether the turn stops.
   - Two assertions in step 4's test held their expected text as literal line breaks (a shell
-    quirk ate the escapes); rewritten with `
-`, same values.
+    quirk ate the escapes); rewritten with `\n`, same values.
 - **Step 6, `Op::ReadText`.** As planned, and then a fix: the server took at most 2 MB in one
   message from a machine, and a message over that closes the link, so a 4 MB input couldn't
   have arrived. The server now takes 8 MB, and the machine refuses a file whose text, written as
@@ -725,3 +726,17 @@ need no new `director-machine`, so they can deploy first.
     environment, reach the network or run hidden text, which go straight to the reviewer.
   - Archive and delete end the kernels of the chat and every agent below it, in the background; a
     machine that is offline then ends them after a day unused.
+- **Step 10, the pseudo-terminal.** Through `windows-sys` (two more features of the version
+  already in the build) and `libc`, not `portable-pty` and its 11 crates.
+- **Step 11, terminals on the machine.**
+  - Its tests found that a `director-machine` started with Ctrl+C ignored (in a new process group,
+    as a test harness or a service starts it) passed that on to the terminal's shell, so `C-c`
+    stopped nothing under ConPTY. `pty.rs` now restores normal Ctrl+C handling for the child
+    before starting it.
+  - Windows' console drops input typed ahead after a Ctrl+C, so the test sends `C-c` on its own
+    and the next line in the next send, as a model would.
+  - On Linux the tests ran in the release build's container: the terminal's, the kernel's and the
+    pseudo-terminal's, three times each. One run of
+    `harness_runs::the_lock_stops_a_running_harness` failed there before that (it got "started",
+    expected "reply"); it passed on the commit before this plan and in every run since, and its
+    file isn't touched here, so it's left as a flaky test to look at (Follow-ups).

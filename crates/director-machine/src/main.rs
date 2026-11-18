@@ -2096,6 +2096,7 @@ fn describe(op: &Op) -> String {
         Op::ReadText { .. } => "read a file as input".to_owned(),
         Op::Python { .. } => "ran a Python cell".to_owned(),
         Op::EndSessions { .. } => "ended a chat's sessions".to_owned(),
+        Op::Terminal { .. } => "typed into a terminal".to_owned(),
     }
 }
 

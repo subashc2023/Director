@@ -31,6 +31,9 @@ tokio = { version = "1.54.1", features = ["io-util", "macros", "process", "rt-mu
 # server's end, with rustls and the OS's root certificates.
 tokio-tungstenite = { version = "=0.29.0", default-features = false, features = ["connect", "rustls-tls-native-roots"] }
 ts-rs = "12.0.1"
+# The terminal's screen, from what its program writes (terminal.rs): a terminal emulator isn't a
+# few lines, and nothing in the build parses escape sequences (`plans/robust-tools.md`).
+vt100 = "=0.18.1"
 # The machine's lock, opened by its owner's passkey (plans/machine-trust.md, piece 2): the same
 # library and version directord's sign-in uses. Used only through lock.rs.
 webauthn-rs = "=0.6.2"

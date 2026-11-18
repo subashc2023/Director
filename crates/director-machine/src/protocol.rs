@@ -23,6 +23,7 @@ use crate::lock::{Challenge, Lock, LockState};
 use crate::mcp_servers::Calls;
 use crate::sessions::{self, Sessions};
 use crate::shell::{self, ShellCall, Shells};
+use crate::terminal::{self, Terminals};
 use crate::{Outcome, fs_scope};
 
 /// `POST /api/machines/join`: a machine joins its owner's account with a code from the web app's
@@ -307,8 +308,26 @@ pub enum Op {
         approved: bool,
         policy_asks_apart: bool,
     },
-    /// Ends chat `owner`'s kernel, because the chat was archived or deleted. Answered `Forgot`.
+    /// Ends chat `owner`'s kernel and terminal, because the chat was archived or deleted.
+    /// Answered `Forgot`.
     EndSessions { owner: String },
+    /// A `terminal_send`: `keys` typed into chat `owner`'s terminal (`terminal`), which opens on
+    /// first use in the first of `folders`, then its screen once it has settled or `wait_ms` is
+    /// up. `ask`, `approved` and `policy_asks_apart` as for `Run`. Answered `Ran`,
+    /// `NeedsApproval` or `PolicyAsks`, `NeedsUnlock`, or `Refused`: the shell is off, a folder
+    /// isn't shared, the keys are out of bounds, or an Enter would submit a line typed in an
+    /// earlier call (`terminal::typed`). `Cancel { call_id }` ends the wait; the terminal keeps
+    /// running. An older machine refuses it as a request it can't read.
+    Terminal {
+        call_id: String,
+        owner: String,
+        folders: Vec<String>,
+        keys: Vec<String>,
+        wait_ms: u64,
+        ask: bool,
+        approved: bool,
+        policy_asks_apart: bool,
+    },
 }
 
 /// Most bytes `ReadText` reads.
@@ -415,6 +434,8 @@ pub struct Shared {
     pub harness_runs: Runs,
     /// The chats' Python kernels, which outlive a call.
     pub sessions: Sessions,
+    /// The chats' terminals, which outlive a call too.
+    pub terminals: Terminals,
 }
 
 impl Shared {
@@ -433,6 +454,7 @@ impl Shared {
             mcp_calls: Calls::default(),
             harness_runs: Runs::default(),
             sessions: Sessions::default(),
+            terminals: Terminals::default(),
         }
     }
 
@@ -468,11 +490,13 @@ impl Shared {
             self.mcp_calls.cancel_all();
             self.harness_runs.cancel_all();
             self.sessions.end_all();
+            self.terminals.end_all();
         }
         if !limits.shell {
             self.jobs.cancel_all();
             self.harness_runs.cancel_all();
             self.sessions.end_all();
+            self.terminals.end_all();
         }
         *serving = Ok(Arc::new(Serving { roots, limits }));
     }
@@ -539,6 +563,7 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
         }
         Op::EndSessions { owner } => {
             shared.sessions.end(owner);
+            shared.terminals.end(owner);
             return Answer::Forgot;
         }
         _ => {}
@@ -551,8 +576,9 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
     let roots = &serving.roots;
     let data_dir = shared.data_dir.as_path();
     let now = Instant::now();
-    // Any request is a moment to end the kernels unused for a day.
+    // Any request is a moment to end the kernels and terminals unused for a day.
     shared.sessions.reap(now);
+    shared.terminals.reap(now);
     if needs_unlock(&op)
         && serving
             .limits
@@ -682,6 +708,56 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
                     .python((&owner, &call_id), dir.path(), &code, timeout, now),
             )
         }
+        Op::Terminal {
+            call_id,
+            owner,
+            folders,
+            keys,
+            wait_ms,
+            ask,
+            approved,
+            policy_asks_apart,
+        } => {
+            if !serving.limits.shell {
+                return Answer::Refused(SHELL_OFF.to_owned());
+            }
+            if let Some(folder) = folders
+                .iter()
+                .find(|folder| !roots.allows(Path::new(folder)))
+            {
+                return Answer::Refused(folders::not_shared(folder));
+            }
+            if let Err(why) = terminal::check_keys(&keys) {
+                return Answer::Refused(why);
+            }
+            if wait_ms > terminal::MAX_WAIT_MS {
+                return Answer::Refused(format!(
+                    "wait_seconds must be 0 to {}",
+                    terminal::MAX_WAIT_MS / 1_000
+                ));
+            }
+            let dir = match fs_scope::resolve(&folders, data_dir, ".") {
+                Ok(dir) if dir.path().is_dir() => dir,
+                Ok(dir) => {
+                    return Answer::Refused(format!("{} is not a folder", dir.path().display()));
+                }
+                Err(why) => return Answer::Refused(why),
+            };
+            if ask && !approved {
+                return match policy_asks_apart {
+                    true => Answer::PolicyAsks,
+                    false => Answer::NeedsApproval,
+                };
+            }
+            let wait = Duration::from_millis(wait_ms);
+            match shared
+                .terminals
+                .send((&owner, &call_id), dir.path(), &keys, wait, now)
+            {
+                Ok(outcome) => Answer::Ran(outcome),
+                Err(why) => Answer::Refused(why),
+            }
+        }
         // Answered above.
         Op::EndSessions { .. } => Answer::Forgot,
         Op::ReadText { folders, path } => {
@@ -727,6 +803,7 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
                 shared.mcp_calls.cancel_all();
                 shared.harness_runs.cancel_all();
                 shared.sessions.end_all();
+                shared.terminals.end_all();
             }
             Answer::Lock(serving.limits.lock_state(now))
         }
@@ -777,7 +854,8 @@ fn cancel(shared: &Shared, call_id: &str) -> bool {
     let shell = shared.shells.cancel(call_id);
     let mcp = shared.mcp_calls.cancel(call_id);
     let cell = shared.sessions.cancel(call_id);
-    shell || mcp || cell
+    let wait = shared.terminals.cancel(call_id);
+    shell || mcp || cell || wait
 }
 
 /// Why a machine without a lock refuses to unlock: for the client.
@@ -798,6 +876,7 @@ fn needs_unlock(op: &Op) -> bool {
         | Op::MakeFolder { .. }
         | Op::ReadText { .. }
         | Op::Python { .. }
+        | Op::Terminal { .. }
         | Op::Harness { .. } => true,
         // A running harness is stopped by the lock: a write to one finds none.
         Op::HarnessWrite { .. } => false,
@@ -835,6 +914,7 @@ fn refusal(op: Op, why: String) -> Answer {
         | Op::UnlockFinish { .. }
         | Op::ReadText { .. }
         | Op::Python { .. }
+        | Op::Terminal { .. }
         | Op::Lock => Answer::Refused(why),
     }
 }
@@ -870,6 +950,70 @@ pub(crate) mod tests {
             ask,
             approved: false,
             policy_asks_apart: true,
+        }
+    }
+
+    /// A `terminal_send` to chat 1's terminal, its policy asking or not, in folder `ws`.
+    fn terminal(ws: &Path, keys: &[&str], ask: bool) -> Op {
+        Op::Terminal {
+            call_id: "term".to_owned(),
+            owner: "chat-1".to_owned(),
+            folders: vec![ws.to_str().unwrap().to_owned()],
+            keys: keys.iter().map(|key| (*key).to_owned()).collect(),
+            wait_ms: 15_000,
+            ask,
+            approved: false,
+            policy_asks_apart: true,
+        }
+    }
+
+    /// Keys go to the chat's terminal in its first folder; it asks as a `Run` asks, refuses an
+    /// Enter for a line typed earlier, and ends with its chat and when the shell is turned off.
+    #[test]
+    fn a_terminal_send_types_into_the_chats_terminal_and_ends_with_its_chat() {
+        let (_root, ws, data) = tree();
+        let ran = |op| match serve(op, &data) {
+            Answer::Ran(outcome) => outcome.output,
+            other => panic!("{other:?}"),
+        };
+        let shown = ran(terminal(&ws, &["echo in-the-terminal", "Enter"], false));
+        assert!(
+            shown.lines().any(|line| line == "in-the-terminal"),
+            "{shown}"
+        );
+        assert!(matches!(
+            serve(terminal(&ws, &["ls"], true), &data),
+            Answer::PolicyAsks
+        ));
+        ran(terminal(&ws, &["typed later"], false));
+        match serve(terminal(&ws, &["Enter"], false), &data) {
+            Answer::Refused(why) => assert!(why.starts_with("refused: text typed"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            serve(
+                Op::EndSessions {
+                    owner: "chat-1".to_owned()
+                },
+                &data
+            ),
+            Answer::Forgot
+        ));
+        assert!(data.terminals.owners().is_empty());
+
+        ran(terminal(&ws, &["echo again", "Enter"], false));
+        let off = Limits {
+            shell: false,
+            lock: None,
+        };
+        data.reload(Roots::All, off);
+        assert!(
+            data.terminals.owners().is_empty(),
+            "the shell turned off ends it"
+        );
+        match serve(terminal(&ws, &["ls", "Enter"], false), &data) {
+            Answer::Refused(why) => assert!(why.contains("director-machine shell on"), "{why}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -1162,6 +1306,16 @@ pub(crate) mod tests {
             },
             Op::EndSessions {
                 owner: "chat-1".to_owned(),
+            },
+            Op::Terminal {
+                call_id: "c4".to_owned(),
+                owner: "chat-1".to_owned(),
+                folders: vec!["/w".to_owned()],
+                keys: vec!["ls".to_owned(), "Enter".to_owned()],
+                wait_ms: 2_000,
+                ask: false,
+                approved: false,
+                policy_asks_apart: true,
             },
             Op::UnlockStart,
             Op::Lock,
@@ -1476,6 +1630,7 @@ pub(crate) mod tests {
                     path: "a.txt".to_owned(),
                 },
                 python(&ws, "1", false),
+                terminal(&ws, &["echo hi", "Enter"], false),
             ]
         };
         // Locked: approved or not, nothing runs, loads or is made.
@@ -1861,6 +2016,7 @@ pub(crate) mod tests {
                     path: "a.txt".to_owned(),
                 },
                 python(&ws, "1", false),
+                terminal(&ws, &["echo hi", "Enter"], false),
             ]
         };
         for op in ops() {
