@@ -294,6 +294,9 @@ pub enum Op {
 
 /// Most bytes `ReadText` reads.
 pub const MAX_READ_TEXT_BYTES: u64 = 4 << 20;
+/// Most bytes a `ReadText` answer's text may take once written as JSON, where escaping can grow
+/// it: with the reply around it, it stays within the 8 MB the server takes in one message.
+pub const MAX_READ_TEXT_ANSWER_BYTES: usize = 6 << 20;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "answer", content = "value", rename_all = "snake_case")]
@@ -669,7 +672,14 @@ fn read_text(folders: &[String], data_dir: &Path, path: &str) -> Result<String, 
     if bytes.contains(&0) {
         return Err(format!("{shown} looks binary (it has NUL bytes)"));
     }
-    String::from_utf8(bytes).map_err(|_| format!("{shown} isn't UTF-8 text"))
+    let text = String::from_utf8(bytes).map_err(|_| format!("{shown} isn't UTF-8 text"))?;
+    let encoded = serde_json::to_string(&text).map_or(usize::MAX, |json| json.len());
+    if encoded > MAX_READ_TEXT_ANSWER_BYTES {
+        return Err(format!(
+            "{shown} holds too many characters that need escaping to send whole"
+        ));
+    }
+    Ok(text)
 }
 
 /// Stops the background command, shell or MCP call running for tool call `call_id`; whether one
@@ -794,10 +804,13 @@ pub(crate) mod tests {
         let big = fs::File::create(ws.join("big.txt")).unwrap();
         big.set_len(MAX_READ_TEXT_BYTES + 1).unwrap();
         fs::write(root.path().join("outside.txt"), "x").unwrap();
+        // Under 4 MB, but past 6 MB written as JSON: each control character takes six bytes.
+        fs::write(ws.join("escaped.txt"), "\u{1}".repeat(2 << 20)).unwrap();
         for (path, said) in [
             (".env", "usually holds secrets"),
             ("b.bin", "looks binary"),
             ("big.txt", "over the 4 MB"),
+            ("escaped.txt", "need escaping"),
             ("../outside.txt", "outside"),
         ] {
             match read(path) {

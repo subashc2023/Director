@@ -53,8 +53,9 @@ const PING_EVERY: Duration = Duration::from_secs(30);
 /// is offline.
 const SILENT_FOR: Duration = Duration::from_secs(75);
 /// Most bytes in one message from a machine. An answer is a tool's output (cut to 20,000
-/// characters), a folder listing, or a chat's instruction files.
-const MAX_FROM_MACHINE: usize = 2 << 20;
+/// characters), a folder listing, a chat's instruction files, or a file read whole as input,
+/// which the machine keeps within `protocol::MAX_READ_TEXT_ANSWER_BYTES`.
+const MAX_FROM_MACHINE: usize = 8 << 20;
 /// How long a link that is ending waits for the machine to take its close.
 const CLOSE_WAIT: Duration = Duration::from_secs(5);
 /// How long the folder menu and a folder change wait for a machine to list or check folders.
