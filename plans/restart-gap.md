@@ -1,7 +1,8 @@
 # Upgrades without a public 502
 
-Status: **approved 2026-11-18 as written; steps 1-4 built and checked end to end** (Progress,
-at the end). Step 5, on the box, waits for an OK per item. Nothing on the box has changed.
+Status: **approved 2026-11-18 as written; built, checked end to end, pushed and deployed**
+(Progress, at the end). Since 17:55:43 UTC the box's systemd holds the daemon's socket. The extra
+production restart under a poll (open question 3) wasn't run.
 
 ## Goal
 
@@ -334,7 +335,7 @@ Each leaves `pnpm check` green.
 
 ## Progress
 
-All on `direct-providers`, local, not pushed.
+All on `direct-providers`, pushed 2026-11-18 (`d1063a4..c5fb653`) with this plan's commits.
 
 **Built 2026-11-18:**
 - `34f81e6`, step 1: the daemon takes the socket systemd passes.
@@ -421,9 +422,44 @@ start limit. There check 1 restarted every 2 s, and every request was answered t
 3. Still yours: one extra production restart under a fast poll after the switch, or wait for
    the next deploy.
 
-**Left, step 5 on the box, each item with its own OK:**
-1. Push.
-2. Deploy a release built from the branch's head. Its name is that commit's. The daemon is
-   `fdadde5658`'s, since the later commits change only a test and this file.
-3. The unit switch.
-4. The check.
+**Step 5 on the box, 2026-11-18, each with your go-ahead:**
+- **Push:** `d1063a4..c5fb653` to `origin/direct-providers`, a fast-forward.
+- **Before:** quiet. No turns or streams, one machine linked (3, fedora), load 0.59, schema 49.
+  `d1063a41fc` ran under the old units, the daemon itself listening on 127.0.0.1:7777.
+- **Deploy:** `director-0.1.0-c5fb653a70` (21.9 MB) by `upgrade.sh`, at 17:55:32 UTC.
+  - The old daemon stopped at .631, and the new one listened at .757 with `socket="bound here"`:
+    a 126 ms gap, the last.
+  - No request landed in it: the bridge refused none, and the public poll had no failure then.
+- **Unit switch,** 17:55:42.260 to 43.025 UTC, by the scratchpad's
+  `restart-gap/box-switch-units.sh`:
+  - **It checked first** that the installed `directord.service` matched `d1063a41fc`'s byte for
+    byte (no hand edit to lose), and that DIRECTOR_ADDR is the socket's address.
+  - **Then:** `passed by systemd` at 43.045.
+  - **The cost:** the bridge refused one connection at 42.864, Caddy's only error. That's the
+    public poll's one 502.
+- **After, the box:**
+  - systemd (pid 1) and the daemon hold 127.0.0.1:7777, with a queue of 4096 (128 before). Both
+    units are enabled and active, with `Requires=` and the start limit loaded.
+  - 0 restarts and no warnings or errors. Machine 3 relinked 1.1 s after the deploy and 2.1 s after
+    the switch.
+  - Schema 49, with `quick_check` ok on the live database and on the snapshot
+    `pre-upgrade-20261118T175532Z.db`, which has no broken foreign key. The backup timer is active.
+- **After, the public side:**
+  - The other sites answered 200, 307, 404, 200 and 307 at their roots, as before. The page and
+    its 10 scripts and styles answered 200.
+  - **The public poll** ran from TOWER, 4 loops of fresh connections for 150 s across both steps:
+    1,171 answered 200, 1 got a 502 (the switch), and 8 got no answer within 5 s.
+  - **The 8, unexplained:** two bursts, one request from each loop at once: requests started
+    17:57:38.587 to 39.006 and 17:57:58.770 to 59.213. That's two minutes after the switch, 20 s
+    apart. Each waited out curl's 5 s, while a request started 22 ms earlier was answered.
+  - **Ruled out on the box:**
+    - The daemon logged none of the 8, and answered every request it saw in under 0.5 ms. Its
+      load line came on time at 17:57:43, with no 5xx and database waits at p99 0.25 ms.
+    - The bridge refused nothing, and Caddy logged no error then.
+    - The whole journal had nothing but SSH scans, and Docker had no events.
+  - **Not seen again:** 2 minutes more of the same poll with no restart (17:59:43 to 18:01:43)
+    had 1,022 of 1,022 answered.
+  - **Likely** the path between TOWER and the box, not proven: that first poll didn't record
+    curl's exit code or how far each request got. The poller now does (`poll-public.ps1`), so a
+    repeat would name the stage.
+- **Not run:** open question 3's extra production restart under a poll.
