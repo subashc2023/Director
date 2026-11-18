@@ -603,6 +603,7 @@ mod tests {
                 "llm",
                 "mcp__slack",
                 "notes",
+                "python",
                 "shell",
                 "usage",
                 "wake",

@@ -858,6 +858,29 @@ pub fn waiting(conn: &Connection, id: i64) -> rusqlite::Result<bool> {
     )
 }
 
+/// What a machine calls session `id`'s kernel by (`Op::Python`, `Op::EndSessions`): it keeps no
+/// other idea of a chat.
+pub fn owner_of(id: i64) -> String {
+    format!("chat-{id}")
+}
+
+/// Of `ids`, the sessions that hold folders, with their machine (`None`: this computer): the ones
+/// that may have a kernel somewhere (`Op::EndSessions`).
+pub fn with_folders(conn: &Connection, ids: &[i64]) -> rusqlite::Result<Vec<(i64, Option<i64>)>> {
+    let mut found = Vec::new();
+    let mut read = conn
+        .prepare_cached("SELECT machine_id FROM chat_sessions WHERE id = ?1 AND folders <> '[]'")?;
+    for &id in ids {
+        if let Some(machine) = read
+            .query_row([id], |row| row.get::<_, Option<i64>>(0))
+            .optional()?
+        {
+            found.push((id, machine));
+        }
+    }
+    Ok(found)
+}
+
 /// Session `id` and every agent below it.
 pub fn tree(conn: &Connection, id: i64) -> rusqlite::Result<Vec<i64>> {
     conn.prepare(
@@ -1591,6 +1614,7 @@ pub mod tests {
                     ("web_search", Policy::Allow),
                     ("web_fetch", Policy::Allow),
                     ("llm_map", Policy::Allow),
+                    ("python_run", Policy::Allow),
                 ])
             );
 

@@ -12,6 +12,7 @@ use director_machine::file_tools::{self, FileTool, Pattern};
 use director_machine::jobs::{self, StartCall};
 use director_machine::mcp_servers;
 use director_machine::protocol::McpServer;
+use director_machine::sessions;
 use director_machine::shell::{self, ShellCall};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -98,6 +99,47 @@ pub enum Tool {
     WebSearch(web::Query),
     /// One model call per item (`fanout`, run by `chat::fanout`).
     LlmMap(fanout::MapCall),
+    /// A cell in the chat's Python kernel on its machine (`Op::Python`), reviewed first as a
+    /// shell command is. Stop interrupts it (`Op::Cancel`).
+    Python(PythonCall),
+}
+
+/// A `python_run` call, checked.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PythonCall {
+    pub code: String,
+    pub timeout: std::time::Duration,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PythonArguments {
+    code: String,
+    timeout_seconds: Option<u64>,
+}
+
+impl PythonArguments {
+    fn check(self) -> Result<Tool, String> {
+        if self.code.trim().is_empty() || self.code.chars().count() > sessions::MAX_CODE_CHARS {
+            return Err(format!(
+                "code must be 1 to {} characters",
+                sessions::MAX_CODE_CHARS
+            ));
+        }
+        let seconds = self
+            .timeout_seconds
+            .unwrap_or(sessions::DEFAULT_TIMEOUT_SECS);
+        if !(1..=sessions::MAX_TIMEOUT_SECS).contains(&seconds) {
+            return Err(format!(
+                "timeout_seconds must be 1 to {}",
+                sessions::MAX_TIMEOUT_SECS
+            ));
+        }
+        Ok(Tool::Python(PythonCall {
+            code: self.code,
+            timeout: std::time::Duration::from_secs(seconds),
+        }))
+    }
 }
 
 #[derive(Deserialize)]
@@ -687,6 +729,14 @@ const TOOLSETS: &[Toolset] = &[
         label: "LLM",
         tools: &["llm_map"],
         needs_folder: false,
+        hirers_only: false,
+        directors_only: false,
+    },
+    Toolset {
+        id: "python",
+        label: "Python",
+        tools: &["python_run"],
+        needs_folder: true,
         hirers_only: false,
         directors_only: false,
     },
@@ -1412,11 +1462,32 @@ pub fn specs() -> Vec<ToolSpec> {
                 "additionalProperties": false,
             }),
         },
+        ToolSpec {
+            name: "python_run".into(),
+            description: "Run Python in a session that keeps its variables between calls: imports, data and functions stay, so load data once and work on it across calls. Only what the code prints comes back, its start and end when long, then the value of its last expression, as a REPL shows it; the whole output of the last cell is in _output. It runs on the chat's machine with its Python 3, in the first folder, with a minimal environment and no input; exit() is ignored. Stop or the timeout interrupts it; a cell that doesn't stop is killed, and the variables are lost. With llm_map, write items to a .jsonl file here, map them, and read the results back.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "code": {
+                        "type": "string",
+                        "description": "The cell: Python statements, and an expression last to see its value."
+                    },
+                    "timeout_seconds": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": sessions::MAX_TIMEOUT_SECS,
+                        "description": "Interrupt it after this many seconds, 1 to 600. Default 120."
+                    }
+                },
+                "required": ["code"],
+                "additionalProperties": false,
+            }),
+        },
     ]
 }
 
 /// The tools that change state when they run. Every other tool only reads.
-const WRITING_TOOLS: [&str; 13] = [
+const WRITING_TOOLS: [&str; 14] = [
     "wiki_write",
     "wiki_edit",
     "notes_write",
@@ -1430,11 +1501,12 @@ const WRITING_TOOLS: [&str; 13] = [
     "agents_decide",
     "wake_after",
     "llm_map",
+    "python_run",
 ];
 
 /// The few words a client shows for each tool. The model reads the tool's `description`
 /// instead, which also carries the rules for calling it.
-const SUMMARIES: [(&str, &str); 27] = [
+const SUMMARIES: [(&str, &str); 28] = [
     ("usage_openrouter_credits", "Check credit balance and spend"),
     ("history_search", "Search what was compacted"),
     ("history_read", "Read earlier messages"),
@@ -1462,6 +1534,7 @@ const SUMMARIES: [(&str, &str); 27] = [
     ("web_search", "Search the web"),
     ("web_fetch", "Read a web page"),
     ("llm_map", "Run a prompt on many items"),
+    ("python_run", "Run Python, keeping variables"),
 ];
 
 /// What a client shows about a tool, in the order the model is offered them.
@@ -1718,6 +1791,10 @@ impl Tool {
                 let args: fanout::MapArguments =
                     serde_json::from_str(arguments).map_err(invalid)?;
                 Ok(Tool::LlmMap(args.check()?))
+            }
+            "python_run" => {
+                let args: PythonArguments = serde_json::from_str(arguments).map_err(invalid)?;
+                args.check()
             }
             _ if mcp_toolset(name).is_some() => {
                 match serde_json::from_str::<Value>(arguments).map_err(invalid)? {
@@ -2267,7 +2344,8 @@ mod tests {
                 "context_compact",
                 "web_search",
                 "web_fetch",
-                "llm_map"
+                "llm_map",
+                "python_run"
             ]
         );
         let writes: Vec<bool> = infos.iter().map(|i| i.writes).collect();
@@ -2276,7 +2354,7 @@ mod tests {
             [
                 false, false, false, false, false, false, true, true, false, true, true, false,
                 false, false, true, true, true, true, true, true, false, true, true, false, false,
-                false, true
+                false, true, true
             ]
         );
         assert!(specs().iter().all(|s| !s.description.is_empty()));
@@ -2496,7 +2574,8 @@ mod tests {
                 "files_edit",
                 "shell_run",
                 "shell_start",
-                "shell_stop"
+                "shell_stop",
+                "python_run"
             ]
         );
         assert_eq!(
@@ -2506,10 +2585,10 @@ mod tests {
                 ],
                 true
             ),
-            ["shell_run", "shell_start", "shell_stop"]
+            ["shell_run", "shell_start", "shell_stop", "python_run"]
         );
         let hidden = [
-            "usage", "history", "wake", "context", "web", "llm", "wiki", "files", "shell",
+            "usage", "history", "wake", "context", "web", "llm", "wiki", "files", "shell", "python",
         ];
         assert!(offered(&hidden, true).is_empty());
         assert!(needs_folder("files") && !needs_folder("usage"));
@@ -2632,6 +2711,7 @@ mod tests {
                 ("web_search".to_owned(), Policy::Allow),
                 ("web_fetch".to_owned(), Policy::Allow),
                 ("llm_map".to_owned(), Policy::Allow),
+                ("python_run".to_owned(), Policy::Allow),
             ])
         );
     }
@@ -2729,6 +2809,7 @@ mod tests {
                 "web_fetch" => r#"{"url":"https://example.com/"}"#,
                 "web_search" => r#"{"query":"x"}"#,
                 "llm_map" => r#"{"prompt":"p","items":["a"]}"#,
+                "python_run" => r#"{"code":"1"}"#,
                 _ => "{}",
             };
             assert!(Tool::parse(&spec.name, args).is_ok(), "{}", spec.name);

@@ -1748,9 +1748,10 @@ impl Chat {
         let mut session = updated
             .map_err(SessionError::Invalid)?
             .ok_or(SessionError::NotFound)?;
-        // An archived chat is stopped, with its agents, as Stop does.
+        // An archived chat is stopped, with its agents, as Stop does, and their kernels end.
         if archived == Some(true) {
             self.stop(user, id).await?;
+            self.end_sessions(id).await?;
         } else if starred.is_some() || archived.is_some() {
             self.list_changed();
         }
@@ -2269,6 +2270,7 @@ impl Chat {
             return Err(SessionError::Invalid(HIRES_GO_WITH.into()));
         }
         self.stop(user, id).await?;
+        self.end_sessions(id).await?;
         let tree = self.db.call(move |conn| sessions::tree(conn, id)).await?;
         let deadline = Instant::now() + DELETE_WAIT;
         let mut held = Vec::with_capacity(tree.len());
@@ -2307,6 +2309,28 @@ impl Chat {
             true => Ok(()),
             false => Err(SessionError::NotFound),
         }
+    }
+
+    /// Ends the kernels that session `id` and the agents below it may have on their machines
+    /// (`Op::EndSessions`): the chat is being archived or deleted. Sent in the background: a
+    /// machine that is offline ends them itself after a day unused.
+    async fn end_sessions(self: &Arc<Self>, id: i64) -> rusqlite::Result<()> {
+        let held = self
+            .db
+            .call(move |conn| sessions::with_folders(conn, &sessions::tree(conn, id)?))
+            .await?;
+        let machines = Arc::clone(&self.env.machines);
+        tokio::spawn(async move {
+            for (session, machine) in held {
+                let op = Op::EndSessions {
+                    owner: sessions::owner_of(session),
+                };
+                if let Err(err) = machines.ask(machine, op, machines::FOLDER_TIMEOUT).await {
+                    tracing::info!(session, error = ?err, "couldn't end a chat's kernel");
+                }
+            }
+        });
+        Ok(())
     }
 
     fn stop_turn(&self, id: i64) {
@@ -4111,16 +4135,25 @@ async fn run_tool(
     };
     if (policy == Policy::Ask || guarded)
         && !approved
-        && !matches!(tool, Tool::File(_) | Tool::Shell(_) | Tool::Start(_))
+        && !matches!(
+            tool,
+            Tool::File(_) | Tool::Shell(_) | Tool::Start(_) | Tool::Python(_)
+        )
     {
         return Ok(CallStep::Waiting(match guarded {
             true => agents::Ask::Protected,
             false => agents::Ask::Policy,
         }));
     }
-    let command = match &tool {
-        Tool::Shell(shell) => Some(shell.command.clone()),
-        Tool::Start(start) => Some(start.command.clone()),
+    // What the sentinel's rules make of a call it reviews: a shell command's, or a cell's.
+    let reviewed = match &tool {
+        Tool::Shell(shell) => Some(sentinel::rule(&shell.command)),
+        Tool::Start(start) => Some(sentinel::rule(&start.command)),
+        Tool::Python(python) => Some(sentinel::python_rule(&python.code)),
+        _ => None,
+    };
+    let python = match &tool {
+        Tool::Python(python) => Some(python.clone()),
         _ => None,
     };
     let start = match &tool {
@@ -4140,6 +4173,7 @@ async fn run_tool(
         // Run by `start_job`, once reviewed: it answers at once.
         Tool::Start(_) => (true, machines::TOOL_TIMEOUT, false),
         Tool::Mcp { .. } => (true, machines::MCP_TIMEOUT, true),
+        Tool::Python(python) => (true, python.timeout + machines::SHELL_MARGIN, true),
         Tool::StopJob { job } => {
             chat.stop_job(session, call, job).await?;
             return Ok(CallStep::Answered);
@@ -4300,11 +4334,11 @@ async fn run_tool(
         skip(db, session, call, &why).await?;
         return Ok(CallStep::Answered);
     }
-    let mut review = match command {
-        Some(command) if policy == Policy::Allow && !approved => {
+    let mut review = match reviewed {
+        Some(rule) if policy == Policy::Allow && !approved => {
             let reviewed = env
                 .sentinel
-                .review(db, session, settings, call, sentinel::rule(&command))
+                .review(db, session, settings, call, rule)
                 .await?;
             // Stopped while the review ran, which can take seconds: the review counts in the
             // spend, but the call doesn't run.
@@ -4344,15 +4378,25 @@ async fn run_tool(
         }
         // Only a machine's tool gets this far: an MCP tool, offered on the chat's machine, or one
         // that parsed by its machine's name.
-        let op = match &mcp_arguments {
-            Some(arguments) => Op::McpCall {
+        let op = match (&mcp_arguments, &python) {
+            (Some(arguments), _) => Op::McpCall {
                 call_id: call.id.clone(),
                 tool: name.to_owned(),
                 arguments: arguments.clone(),
                 ask: policy == Policy::Ask,
                 approved,
             },
-            None => Op::Run {
+            (None, Some(python)) => Op::Python {
+                call_id: call.id.clone(),
+                owner: sessions::owner_of(session),
+                folders: settings.folders.clone(),
+                code: python.code.clone(),
+                timeout_secs: python.timeout.as_secs(),
+                ask: policy == Policy::Ask,
+                approved,
+                policy_asks_apart: true,
+            },
+            (None, None) => Op::Run {
                 call_id: call.id.clone(),
                 folders: settings.folders.clone(),
                 tool: tools::machine_name(name)
@@ -8731,32 +8775,32 @@ mod tests {
         };
         assert_eq!(
             patch(json!({})).await,
-            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow" }),
+            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow", "python_run": "allow" }),
             "every tool shows, allow by default"
         );
         assert_eq!(
             patch(json!({ "tool_policies": { "files_write": "ask" } })).await,
-            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow" })
+            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow", "python_run": "allow" })
         );
         // The next PATCH names other tools: write_file keeps its policy.
         assert_eq!(
             patch(json!({ "tool_policies": { "usage_openrouter_credits": "deny", "history_search": "ask" } }))
                 .await,
-            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow" })
+            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow", "python_run": "allow" })
         );
         // Naming a tool sets it, allow included, and the others stay.
         assert_eq!(
             patch(json!({ "tool_policies": { "files_write": "allow" } })).await,
-            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow" })
+            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow", "python_run": "allow" })
         );
         // Other fields, and an empty map, leave them be.
         assert_eq!(
             patch(json!({ "model": "a/b", "hidden_toolsets": ["usage"] })).await,
-            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow" })
+            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow", "python_run": "allow" })
         );
         assert_eq!(
             patch(json!({ "tool_policies": {} })).await,
-            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow" })
+            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow", "python_run": "allow" })
         );
     }
 
@@ -9782,7 +9826,8 @@ mod tests {
                 "wake_after",
                 "context_compact",
                 "web_fetch",
-                "llm_map"
+                "llm_map",
+                "python_run"
             ]
         );
         assert_eq!(
@@ -10620,7 +10665,8 @@ mod tests {
                 ("wake", "Wake"),
                 ("context", "Context"),
                 ("web", "Web"),
-                ("llm", "LLM")
+                ("llm", "LLM"),
+                ("python", "Python")
             ]
         );
         let needs: Vec<(bool, bool, bool)> = body
@@ -10648,7 +10694,8 @@ mod tests {
                 (false, false, false),
                 (false, false, false),
                 (false, false, false),
-                (false, false, false)
+                (false, false, false),
+                (true, false, false)
             ]
         );
         let tools: Vec<&Value> = body
@@ -10690,7 +10737,8 @@ mod tests {
                 ("context_compact", false),
                 ("web_search", false),
                 ("web_fetch", false),
-                ("llm_map", true)
+                ("llm_map", true),
+                ("python_run", true)
             ]
         );
         assert_eq!(body[4]["tools"].as_array().unwrap().len(), 5);
@@ -11041,7 +11089,8 @@ mod tests {
             "wake_after".to_owned(),
             "context_compact".to_owned(),
             "web_fetch".to_owned(),
-            "llm_map".to_owned()
+            "llm_map".to_owned(),
+            "python_run".to_owned()
         ]));
         let got = results(&entries);
         assert_eq!(got.len(), 5, "c1 to c5 answered, c6 waiting: {got:?}");
@@ -11356,6 +11405,104 @@ mod tests {
             got[1],
             ("r2".to_owned(), "     1\tfirst\n".to_owned(), false)
         );
+    }
+
+    #[tokio::test]
+    async fn python_run_is_reviewed_keeps_its_variables_stops_and_ends_with_its_chat() {
+        let cell = |code: &str| json!({ "code": code }).to_string();
+        let h = harness(vec![
+            calls_reply(&[(
+                "p1",
+                "python_run",
+                &cell("rows = [1, 2, 3]\nprint('loaded')"),
+            )]),
+            flagged(),
+            review_reply("allow", "low"),
+            calls_reply(&[("p2", "python_run", &cell("sum(rows)"))]),
+            flagged(),
+            review_reply("allow", "low"),
+            text_reply("6"),
+            calls_reply(&[(
+                "p3",
+                "python_run",
+                &cell("import time\nwhile True:\n    time.sleep(0.05)"),
+            )]),
+            flagged(),
+            review_reply("allow", "low"),
+            text_reply("stopped"),
+        ])
+        .await;
+        let ws = h.files.path().join("ws");
+        let folders = json!([dunce::canonicalize(&ws).unwrap()]).to_string();
+        h.db.call(move |conn| {
+            conn.execute(
+                "UPDATE chat_sessions SET folders = ?1 WHERE id = ?2",
+                rusqlite::params![folders, SESSION],
+            )
+        })
+        .await
+        .unwrap();
+
+        let got = results(&h.say("Load the rows and sum them.").await);
+        assert_eq!(
+            got[..2],
+            [
+                ("p1".to_owned(), "loaded".to_owned(), false),
+                ("p2".to_owned(), "6".to_owned(), false)
+            ]
+        );
+        let reviewed = h.fake.seen()[2].body.to_string();
+        assert!(
+            reviewed.contains("python_run") && reviewed.contains("rows = [1, 2, 3]"),
+            "the reviewer is shown the cell: {reviewed}"
+        );
+
+        h.chat
+            .send(h.user, SESSION, "Spin.".into(), None)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while running(&h).await.as_deref() != Some("p3") {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("p3 starts running");
+        h.chat.stop(h.user, SESSION).await.unwrap();
+        h.ended(SESSION).await;
+        let got = results(&h.transcript().await);
+        assert!(
+            got[2].1.starts_with(
+                "stopped by the user: the cell was interrupted; the variables are kept"
+            ),
+            "{got:?}"
+        );
+        let kernels = || {
+            h.chat
+                .env
+                .machines
+                .this_computer()
+                .unwrap()
+                .sessions
+                .owners()
+        };
+        assert_eq!(kernels(), ["chat-1"]);
+
+        let (status, _) = call(
+            &app(&h),
+            Method::PATCH,
+            &format!("/sessions/{SESSION}"),
+            Some(json!({ "archived": true })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !kernels().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("archiving the chat ends its kernel");
     }
 
     #[tokio::test]
@@ -15688,7 +15835,8 @@ mod tests {
         assert_eq!(
             session["hidden_toolsets"],
             json!([
-                "agents", "context", "history", "llm", "notes", "usage", "wake", "web", "wiki"
+                "agents", "context", "history", "llm", "notes", "python", "usage", "wake", "web",
+                "wiki"
             ])
         );
         assert_eq!(

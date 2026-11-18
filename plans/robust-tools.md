@@ -706,3 +706,22 @@ need no new `director-machine`, so they can deploy first.
     the call as "outcome unknown". Its spend is recorded with the result: a crash in between loses
     that record, though the calls were paid.
   - The input needs the chat's machine to have the new `director-machine`; inline items don't.
+- **Step 8, kernels on the machine.**
+  - The kernel runs as `python -c <kernel.py> <tag>` instead of being written to the state folder:
+    nothing to keep in step with the build. Its answers carry a random tag, so anything else that
+    reaches its pipe (a program a cell starts, on Windows, where handles are inherited) is skipped.
+  - Output capture points fds 0 to 2 (and Windows' standard handles) at a temporary file per cell,
+    so programs a cell starts are captured too, and can't read or write the protocol's pipes.
+  - Interrupts name their cell, and a SIGINT handler raises only while that cell runs: testing
+    found that an interrupt arriving just before a cell started was swallowed while the kernel
+    waited for its next request, and the cell then ran unstopped until killed.
+  - A kernel whose input closes exits at once, so a `director-machine` killed hard leaves no kernel
+    running a cell on Unix, where a process group outlives its parent.
+  - Every request is a moment to end kernels unused for a day; nothing else wakes for it.
+  - These tests need Python 3.9+ on the PATH, and fail without it rather than skip.
+- **Step 9, `python_run`.**
+  - The sentinel's rules for a cell are the shell's, run over the cell with its quotes read as
+    spaces (`os.system('mkfs …')`, `open('.env')`), then Python's own ways to read the
+    environment, reach the network or run hidden text, which go straight to the reviewer.
+  - Archive and delete end the kernels of the chat and every agent below it, in the background; a
+    machine that is offline then ends them after a day unused.

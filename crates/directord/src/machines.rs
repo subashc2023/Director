@@ -83,6 +83,14 @@ pub const NOT_RUN_LOCKED: &str = "not run: the machine is locked; its owner unlo
 
 /// Where requests for folders and file tools go: this computer, in process, or a machine
 /// elsewhere through the relay.
+#[cfg(test)]
+impl Machines {
+    /// What this computer serves, for a test to look at its kernels.
+    pub fn this_computer(&self) -> Option<&Shared> {
+        self.this_computer.as_deref()
+    }
+}
+
 pub struct Machines {
     db: Db,
     relay: Relay,
