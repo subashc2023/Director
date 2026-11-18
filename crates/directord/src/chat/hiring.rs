@@ -447,17 +447,7 @@ impl Chat {
                     .map(|(id, name, os)| Ok((id, name, os, machines::harnesses(conn, id)?)))
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 let shared = agents::shared_machines(conn, user, team.id)?;
-                let mut hired = Vec::new();
-                for agent in agents::hired_by(conn, session)? {
-                    let awaiting: Option<String> = conn.query_row(
-                        "SELECT awaiting_call_id FROM chat_sessions WHERE id = ?1",
-                        [agent.id],
-                        |row| row.get(0),
-                    )?;
-                    let waiting = sessions::waiting(conn, agent.id)?;
-                    let budget = budget::of(conn, agent.id)?;
-                    hired.push((budget, awaiting.is_some(), waiting, agent));
-                }
+                let hired = agents::board(conn, session)?;
                 Ok((
                     budget::of(conn, session)?,
                     machines,
@@ -629,23 +619,23 @@ impl Chat {
             let turns = self.lock();
             hired
                 .into_iter()
-                .map(|(budget, awaiting, waiting, agent)| {
-                    let doing = if turns.is_busy(agent.id) {
+                .map(|row| {
+                    let doing = if turns.is_busy(row.agent.id) {
                         "working"
-                    } else if awaiting {
+                    } else if row.awaiting {
                         "waiting for the user to decide on a tool call"
-                    } else if waiting {
+                    } else if row.waiting {
                         "waiting for its timer or a background command"
                     } else {
                         "idle"
                     };
                     json!({
-                        "id": agent.id,
-                        "role": agent.role,
-                        "title": agent.title,
+                        "id": row.agent.id,
+                        "role": row.agent.role,
+                        "title": row.agent.title,
                         "doing": doing,
-                        "budget": budget.as_ref().map(|b| dollars(b.budget)),
-                        "spent": budget.as_ref().map(|b| dollars(b.spent)),
+                        "budget": row.budget.as_ref().map(|b| dollars(b.budget)),
+                        "spent": row.budget.as_ref().map(|b| dollars(b.spent)),
                     })
                 })
                 .collect()

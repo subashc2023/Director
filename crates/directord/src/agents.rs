@@ -147,6 +147,37 @@ pub fn hired_by(conn: &Connection, id: i64) -> rusqlite::Result<Vec<AgentRef>> {
     .collect()
 }
 
+/// An agent as `board` lists it: what it is, and what it waits on.
+#[derive(Debug)]
+pub struct BoardRow {
+    pub agent: AgentRef,
+    /// It waits for the user's decision on a tool call (`awaiting_call_id`).
+    pub awaiting: bool,
+    /// It waits for its timer or a background command (`sessions::waiting`).
+    pub waiting: bool,
+    pub budget: Option<crate::budget::AgentBudget>,
+}
+
+/// The agents session `id` hired, oldest first, for `agents_overview`. Whether each is working
+/// now is the caller's to add: it is known only to the running turns.
+pub fn board(conn: &Connection, id: i64) -> rusqlite::Result<Vec<BoardRow>> {
+    let mut rows = Vec::new();
+    for agent in hired_by(conn, id)? {
+        let awaiting: Option<String> = conn.query_row(
+            "SELECT awaiting_call_id FROM chat_sessions WHERE id = ?1",
+            [agent.id],
+            |row| row.get(0),
+        )?;
+        rows.push(BoardRow {
+            awaiting: awaiting.is_some(),
+            waiting: crate::sessions::waiting(conn, agent.id)?,
+            budget: crate::budget::of(conn, agent.id)?,
+            agent,
+        });
+    }
+    Ok(rows)
+}
+
 /// At startup, before anything is served: repairs every turn the last process left running
 /// (`chat_store::repair_interrupted`), and queues the report of each hired agent's among them for
 /// the agent that hired it, saying how its turn stopped. The agents with messages waiting wake
