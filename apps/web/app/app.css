@@ -2099,6 +2099,132 @@ tfoot :is(th, td) {
   gap: 8px;
 }
 
+/*
+ * Markdown (markdown-view.tsx): replies, agents' briefs and reports, and wiki pages. The blocks
+ * are spaced here, so the text's own line breaks don't count, except in code blocks. The whole
+ * page is monospace, so code is told apart by its box. A table or a long code line scrolls
+ * sideways in its own box rather than widening the page.
+ */
+.md {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+/* :where, so the spacing below outranks this reset. */
+.md :where(p, ul, ol, li, blockquote, hr, h3, h4, h5, h6, pre, .code-block, .table-scroll) {
+  margin: 0;
+}
+
+.md * + :is(p, ul, ol, blockquote, hr, .code-block, .table-scroll),
+.md .loose > li + li {
+  margin-top: 10px;
+}
+
+.md * + :is(h3, h4, h5, h6) {
+  margin-top: 16px;
+}
+
+/* A tight list's items sit line under line, nested lists too. */
+.md .tight * + :is(p, ul, ol) {
+  margin-top: 0;
+}
+
+.md h3 {
+  font-size: 1.15rem;
+}
+
+.md h4 {
+  font-size: 1.05rem;
+}
+
+.md :is(h5, h6) {
+  font-size: 1rem;
+}
+
+.md :is(ul, ol) {
+  padding-left: 1.5rem;
+}
+
+.md li.task {
+  list-style: none;
+}
+
+.md li.task input {
+  margin: 0 8px 0 0;
+  vertical-align: middle;
+}
+
+.md blockquote {
+  padding-left: 12px;
+  color: var(--fg-muted);
+  border-left: 3px solid var(--line-strong);
+}
+
+.md hr {
+  border: 0;
+  border-top: 1px solid var(--line);
+}
+
+.md :not(pre) > code {
+  padding: 0 4px;
+  background: var(--surface-2);
+}
+
+.md .code-block {
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+}
+
+.md .code-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 2px 0 10px;
+  font-size: 0.8rem;
+  color: var(--fg-muted);
+}
+
+.md .code-head .icon-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 5px;
+  color: inherit;
+  background: none;
+  border-color: transparent;
+}
+
+.md .code-head .icon-button:hover {
+  color: var(--fg);
+}
+
+.md pre {
+  padding: 2px 10px 10px;
+  overflow-x: auto;
+  white-space: pre;
+  overflow-wrap: normal;
+}
+
+/* Cells wrap only between words, so a wide table scrolls rather than squeezing its columns. */
+.md table {
+  width: auto;
+  overflow-wrap: normal;
+}
+
+.md thead th {
+  color: inherit;
+  font-weight: 600;
+}
+
+.md :is(th, td).align-center {
+  text-align: center;
+}
+
+.md :is(th, td).align-right {
+  text-align: right;
+}
+
 /* Small buttons under a message: copy, edit, retry, versions. */
 .msg-actions {
   display: flex;

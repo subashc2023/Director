@@ -34,6 +34,7 @@ import { Composer } from "./composer";
 import { COPY_LABEL, CopyButton, CopyFace, useCopy } from "./copy";
 import { compactTokens, formatDuration } from "./format";
 import { Icon } from "./icon";
+import { Markdown } from "./markdown-view";
 import { errorText } from "./load";
 import { MessageRail } from "./message-rail";
 import { formatUsd } from "./money";
@@ -1096,7 +1097,11 @@ function LiveReply({ live }: { live: LiveCall }) {
           <div className="muted">{live.thinking}</div>
         </details>
       )}
-      {live.text !== "" && <div className="text">{live.text}</div>}
+      {live.text !== "" && (
+        <div className="text md">
+          <Markdown text={live.text} />
+        </div>
+      )}
     </div>
   );
 }
@@ -1213,8 +1218,8 @@ function EntryView({
             </details>
           )}
           {entry.text !== null && (
-            <div className="text" {...hold}>
-              {entry.text}
+            <div className="text md" {...hold}>
+              <Markdown text={entry.text} />
             </div>
           )}
           {entry.text === null && entry.tool_calls.length === 0 && entry.thinking === null && (
