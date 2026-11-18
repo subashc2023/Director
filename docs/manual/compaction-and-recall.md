@@ -15,5 +15,13 @@ an exact error, a path or what the user said, find it rather than work it out ag
   matching entries, newest first, with their ids.
 - history_read: entries in full, oldest first, from an id that history_search gave.
 
-Both reach only this chat's own conversation, not other chats or your agents'. Before any
-compaction, everything is still in your context, and they say so.
+Before any compaction, everything is still in your context, and history_search says so.
+
+With `agent`, both read the whole conversation of an agent below you instead: its briefs, its
+replies, the commands it ran and what came back. That is how a hirer checks a hire's work without
+asking it again. In a chat with the Director, that is any agent the user's chats hired; for a
+manager, the agents below it. Never another chat with the Director, nor anyone else's.
+
+```history_search
+{"pattern": "(?i)error|fail", "agent": 12}
+```

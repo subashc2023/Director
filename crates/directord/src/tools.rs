@@ -55,11 +55,20 @@ pub enum Tool {
     Delegate(Delegation),
     /// Shows the caller's machines, models, budget and agents (`chat::Chat::overview`).
     Overview,
-    /// Searches what compaction took out of the chat's own conversation (`history_search`).
-    /// Reads only.
-    HistorySearch { pattern: Pattern, limit: usize },
-    /// Reads the chat's own conversation from an entry on (`history_read`). Reads only.
-    HistoryRead { from: i64, limit: usize },
+    /// Searches what compaction took out of the chat's own conversation, or the whole
+    /// conversation of `agent`, one below it (`history_search`). Reads only.
+    HistorySearch {
+        pattern: Pattern,
+        limit: usize,
+        agent: Option<i64>,
+    },
+    /// Reads the chat's own conversation, or `agent`'s, from an entry on (`history_read`). Reads
+    /// only.
+    HistoryRead {
+        from: i64,
+        limit: usize,
+        agent: Option<i64>,
+    },
     /// Reads or changes the chat's team's wiki (`wiki`). A change is one transaction with its
     /// result.
     Wiki(WikiCall),
@@ -254,6 +263,7 @@ impl WakeArguments {
 struct HistorySearchArguments {
     pattern: String,
     limit: Option<usize>,
+    agent: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -261,6 +271,7 @@ struct HistorySearchArguments {
 struct HistoryReadArguments {
     from: i64,
     limit: Option<usize>,
+    agent: Option<i64>,
 }
 
 /// The arguments of any wiki tool: each takes the ones its spec names (`WikiArguments::check`),
@@ -612,7 +623,7 @@ pub fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "history_search".into(),
-            description: "Search what compaction took out of this conversation: the messages, replies, tool calls and results that the summary at its start replaced. Lists matching entries newest first, as `#id kind, time: …the matching line…`; read one in full with history_read. Before any compaction everything is still in your context, and it says so.".into(),
+            description: "Search what compaction took out of this conversation: the messages, replies, tool calls and results that the summary at its start replaced. Or, with agent, the whole conversation of an agent below you (in a chat with the Director, any agent the user's chats hired), to check its work or find what it found. Lists matching entries newest first, as `#id kind, time: …the matching line…`; read one in full with history_read. Before any compaction everything is still in your context, and it says so.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -625,6 +636,10 @@ pub fn specs() -> Vec<ToolSpec> {
                         "minimum": 1,
                         "maximum": MAX_HISTORY_HITS,
                         "description": "Most entries to list, 1 to 50. Default 20."
+                    },
+                    "agent": {
+                        "type": "integer",
+                        "description": "An agent's id, from agents_overview, to search its whole conversation instead of what compaction took out of yours."
                     }
                 },
                 "required": ["pattern"],
@@ -633,7 +648,7 @@ pub fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "history_read".into(),
-            description: "Read this conversation's own messages, replies, tool calls and results in full, oldest first, from an entry id that history_search gave. Each entry is cut at 20,000 characters, 40,000 in all, and the result says which id to read from next.".into(),
+            description: "Read this conversation's own messages, replies, tool calls and results in full, oldest first, from an entry id that history_search gave; or, with agent, that agent's. Each entry is cut at 20,000 characters, 40,000 in all, and the result says which id to read from next.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -646,6 +661,10 @@ pub fn specs() -> Vec<ToolSpec> {
                         "minimum": 1,
                         "maximum": MAX_HISTORY_READ,
                         "description": "Most entries to read, 1 to 100. Default 20."
+                    },
+                    "agent": {
+                        "type": "integer",
+                        "description": "An agent below you, as for history_search, to read its conversation."
                     }
                 },
                 "required": ["from"],
@@ -1278,6 +1297,7 @@ impl Tool {
                 Ok(Tool::HistorySearch {
                     pattern: Pattern::parse(&args.pattern)?,
                     limit: limit_of(args.limit, DEFAULT_HISTORY_HITS, MAX_HISTORY_HITS)?,
+                    agent: args.agent,
                 })
             }
             "history_read" => {
@@ -1286,6 +1306,7 @@ impl Tool {
                 Ok(Tool::HistoryRead {
                     from: args.from,
                     limit: limit_of(args.limit, DEFAULT_HISTORY_READ, MAX_HISTORY_READ)?,
+                    agent: args.agent,
                 })
             }
             "wiki_list" | "wiki_read" | "wiki_search" | "wiki_write" | "wiki_edit" => {
@@ -1358,19 +1379,27 @@ pub const NOTHING_COMPACTED: &str =
 
 /// The `history_search` tool: the entries of session `session`'s branch before its newest
 /// compaction's kept part (`chat_store::compacted_before`) that match `pattern`, newest first, at
-/// most `limit`. It reads them a page at a time (`chat_store::entries_before`), so other queries
-/// get the connection in between, and stops after `MAX_SCAN_BYTES`.
+/// most `limit`; or, for `agent` (one the caller may read: `agents::readable`), every entry of
+/// that agent's branch. It reads them a page at a time (`chat_store::entries_before`), so other
+/// queries get the connection in between, and stops after `MAX_SCAN_BYTES`.
 pub async fn history_search(
     db: &Db,
     session: i64,
     pattern: &Pattern,
     limit: usize,
+    agent: Option<i64>,
 ) -> rusqlite::Result<Outcome> {
-    let Some(mut before) = db
-        .call(move |conn| chat_store::compacted_before(conn, session))
-        .await?
-    else {
-        return Ok(Outcome::ok(NOTHING_COMPACTED.to_owned()));
+    let (session, mut before, what) = match agent {
+        Some(agent) => (agent, i64::MAX, format!("agent #{agent}'s conversation")),
+        None => {
+            let Some(before) = db
+                .call(move |conn| chat_store::compacted_before(conn, session))
+                .await?
+            else {
+                return Ok(Outcome::ok(NOTHING_COMPACTED.to_owned()));
+            };
+            (session, before, "what was compacted".to_owned())
+        }
     };
     let (mut hits, mut more, mut scanned) = (Vec::new(), 0, 0);
     let mut stopped_at = None;
@@ -1404,12 +1433,9 @@ pub async fn history_search(
         }
     }
     let mut text = match hits.len() {
-        0 => format!(
-            "Nothing that was compacted matches {:?}.",
-            pattern.regex().as_str()
-        ),
+        0 => format!("Nothing in {what} matches {:?}.", pattern.regex().as_str()),
         n => format!(
-            "{n} {} of what was compacted, newest first:\n{}",
+            "{n} {} of {what}, newest first:\n{}",
             if n == 1 { "entry" } else { "entries" },
             hits.join("\n")
         ),
@@ -1426,27 +1452,35 @@ pub async fn history_search(
         ));
     }
     if !hits.is_empty() {
-        text.push_str("\nhistory_read with from set to an id reads on from that entry.");
+        let and_agent = agent.map_or(String::new(), |agent| format!(" and agent {agent}"));
+        text.push_str(&format!(
+            "\nhistory_read with from set to an id{and_agent} reads on from that entry."
+        ));
     }
     Ok(Outcome::ok(text))
 }
 
-/// The `history_read` tool: session `session`'s branch from entry `from` on, oldest first, at most
-/// `limit` entries, each cut at `ENTRY_SHOWN_CHARS` and all at `READ_SHOWN_CHARS`, then the id to
-/// read on from.
+/// The `history_read` tool: session `session`'s branch from entry `from` on, or `agent`'s (one the
+/// caller may read: `agents::readable`), oldest first, at most `limit` entries, each cut at
+/// `ENTRY_SHOWN_CHARS` and all at `READ_SHOWN_CHARS`, then the id to read on from.
 pub async fn history_read(
     db: &Db,
     session: i64,
     from: i64,
     limit: usize,
+    agent: Option<i64>,
 ) -> rusqlite::Result<Outcome> {
+    let read = agent.unwrap_or(session);
     // One more than asked, to know whether there is a next one.
     let entries = db
-        .call(move |conn| chat_store::entries_from(conn, session, from, limit + 1))
+        .call(move |conn| chat_store::entries_from(conn, read, from, limit + 1))
         .await?;
     let Some(entries) = entries else {
+        let whose = agent.map_or("this conversation".to_owned(), |agent| {
+            format!("agent #{agent}'s conversation")
+        });
         return Ok(Outcome::error(format!(
-            "there is no entry #{from} in this conversation; history_search lists the ids"
+            "there is no entry #{from} in {whose}; history_search lists the ids"
         )));
     };
     let mut shown = Vec::new();
@@ -2185,17 +2219,32 @@ mod tests {
 
     #[test]
     fn a_history_call_is_checked_when_parsed() {
-        let Ok(Tool::HistorySearch { pattern, limit }) =
-            Tool::parse("history_search", r#"{"pattern":"(?i)plum"}"#)
+        let Ok(Tool::HistorySearch {
+            pattern,
+            limit,
+            agent,
+        }) = Tool::parse("history_search", r#"{"pattern":"(?i)plum"}"#)
         else {
             panic!("a history_search")
         };
-        assert_eq!((pattern.regex().as_str(), limit), ("(?i)plum", 20));
+        assert_eq!(
+            (pattern.regex().as_str(), limit, agent),
+            ("(?i)plum", 20, None)
+        );
         assert_eq!(
             Tool::parse("history_read", r#"{"from":12,"limit":100}"#),
             Ok(Tool::HistoryRead {
                 from: 12,
-                limit: 100
+                limit: 100,
+                agent: None,
+            })
+        );
+        assert_eq!(
+            Tool::parse("history_read", r#"{"from":12,"agent":7}"#),
+            Ok(Tool::HistoryRead {
+                from: 12,
+                limit: 20,
+                agent: Some(7),
             })
         );
         // Big enough to pass the length check, too big to compile within the size limit.

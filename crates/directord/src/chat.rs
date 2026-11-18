@@ -4014,16 +4014,26 @@ async fn run_tool(
             store_result(db, session, call, outcome, Some(ran_for)).await?;
             return Ok(CallStep::Answered);
         }
-        Tool::HistorySearch { pattern, limit } => {
+        Tool::HistorySearch {
+            pattern,
+            limit,
+            agent,
+        } => {
             let started = Instant::now();
-            let outcome = tools::history_search(db, session, &pattern, limit).await?;
+            let outcome = match unreadable(db, session, settings, agent).await? {
+                Some(refusal) => refusal,
+                None => tools::history_search(db, session, &pattern, limit, agent).await?,
+            };
             let ran_for = started.elapsed();
             store_result(db, session, call, outcome, Some(ran_for)).await?;
             return Ok(CallStep::Answered);
         }
-        Tool::HistoryRead { from, limit } => {
+        Tool::HistoryRead { from, limit, agent } => {
             let started = Instant::now();
-            let outcome = tools::history_read(db, session, from, limit).await?;
+            let outcome = match unreadable(db, session, settings, agent).await? {
+                Some(refusal) => refusal,
+                None => tools::history_read(db, session, from, limit, agent).await?,
+            };
             let ran_for = started.elapsed();
             store_result(db, session, call, outcome, Some(ran_for)).await?;
             return Ok(CallStep::Answered);
@@ -4252,6 +4262,28 @@ async fn run_tool(
     })
     .await?;
     Ok(CallStep::Answered)
+}
+
+/// Why session `session` (whose `settings` these are) may not read `agent`'s conversation with the
+/// history tools, as an error result; `None` when it may, or names no agent (its own).
+async fn unreadable(
+    db: &Db,
+    session: i64,
+    settings: &sessions::Settings,
+    agent: Option<i64>,
+) -> rusqlite::Result<Option<Outcome>> {
+    let Some(agent) = agent else {
+        return Ok(None);
+    };
+    let director = settings.role == Some(Role::Foreman);
+    let readable = db
+        .call(move |conn| agents::readable(conn, session, director, agent))
+        .await?;
+    Ok((!readable).then(|| {
+        Outcome::error(format!(
+            "no agent #{agent} works below you; agents_overview lists the ones that do"
+        ))
+    }))
 }
 
 /// Gives `call` the sentinel's denial as its result, which points at the review.
@@ -9684,6 +9716,79 @@ mod tests {
         assert_eq!(
             h.request_messages(4)[1]["content"],
             compaction::summary_message(&summary).as_str()
+        );
+    }
+
+    /// A chat with the Director searches and reads the whole conversation of an agent below a
+    /// manager it hired, and is refused another account's agent.
+    #[tokio::test]
+    async fn the_director_reads_the_history_of_any_agent_its_chats_hired() {
+        // Sessions 2 to 4 are the hires below; another account's chat and its hire come after.
+        let calls = [
+            ("h1", "history_search", r#"{"pattern":"PLUM","agent":3}"#),
+            ("h2", "history_read", r#"{"from":1,"agent":3}"#),
+            ("h3", "history_search", r#"{"pattern":"PLUM","agent":6}"#),
+        ];
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            calls_reply(&calls),
+            text_reply("Seen."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let manager = hire(&h, SESSION, "manager", 10_000_000).await;
+        let worker = hire(&h, manager, "worker", 1_000_000).await;
+        hire(&h, SESSION, "worker", 1_000_000).await;
+        let theirs =
+            h.db.call(move |conn| {
+                let bob = sessions::tests::insert_user(conn, "bob@example.com");
+                let team = owner(conn, bob).team.id;
+                conn.execute(
+                    "INSERT INTO chat_sessions (id, user_id, team_id, title, model, role,
+                                                budget_nanos, parent_id)
+                     VALUES (5, ?1, ?2, 'Bob', 'm', 'foreman', 100, NULL),
+                            (6, ?1, ?2, 'Bob''s', 'm', 'worker', 10, 5)",
+                    rusqlite::params![bob.0, team],
+                )?;
+                chat_store::queue_from(conn, worker, manager, "The code word is PLUM.")?;
+                chat_store::deliver_queued(conn, worker)?;
+                chat_store::queue_from(conn, 6, 5, "PLUM for Bob.")?;
+                chat_store::deliver_queued(conn, 6)?;
+                conn.query_row(
+                    "SELECT MIN(id) FROM chat_entries WHERE session_id = ?1",
+                    [worker],
+                    |row| row.get::<_, i64>(0),
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!((worker, theirs), (3, 1), "the script names these ids");
+
+        let got = results(&h.say("What did the worker hear?").await);
+        let (search, read, refused) = (&got[0], &got[1], &got[2]);
+        assert!(
+            search
+                .1
+                .starts_with("1 entry of agent #3's conversation, newest first:\n#1 user, "),
+            "{search:?}"
+        );
+        assert!(
+            search.1.ends_with(
+                "history_read with from set to an id and agent 3 reads on from that entry."
+            ),
+            "{search:?}"
+        );
+        assert!(
+            read.1.starts_with("#1 user, ") && read.1.contains("\nThe code word is PLUM."),
+            "{read:?}"
+        );
+        assert_eq!(
+            (refused.1.as_str(), refused.2),
+            (
+                "no agent #6 works below you; agents_overview lists the ones that do",
+                true
+            )
         );
     }
 

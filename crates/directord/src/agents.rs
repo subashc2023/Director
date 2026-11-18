@@ -439,6 +439,37 @@ fn lay_out(found: Vec<Found>, top: Option<i64>, top_level: u32) -> Board {
     board
 }
 
+/// Whether session `reader` may read agent `agent`'s conversation (`history_search`,
+/// `history_read`): a chat with the Director (`director`), any agent its account hired, in any of
+/// its chats; any other agent, one below it. Never another account's, nor a chat with the
+/// Director, which shares nothing with another but notes, settings and the wiki.
+pub fn readable(
+    conn: &Connection,
+    reader: i64,
+    director: bool,
+    agent: i64,
+) -> rusqlite::Result<bool> {
+    if director {
+        return conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM chat_sessions a JOIN chat_sessions r ON r.id = ?1
+                            WHERE a.id = ?2 AND a.user_id = r.user_id
+                              AND a.parent_id IS NOT NULL)",
+            params![reader, agent],
+            |row| row.get(0),
+        );
+    }
+    conn.query_row(
+        "WITH RECURSIVE down(id) AS (
+             SELECT id FROM chat_sessions WHERE parent_id = ?1
+             UNION ALL
+             SELECT c.id FROM chat_sessions c JOIN down ON c.parent_id = down.id
+         )
+         SELECT EXISTS (SELECT 1 FROM down WHERE id = ?2)",
+        params![reader, agent],
+        |row| row.get(0),
+    )
+}
+
 /// The first line of the answer in agent `id`'s newest report to `hirer`, else the report's own
 /// first line ("… stopped without a final answer: …"), cut at `LAST_REPORT_CHARS`.
 fn newest_report(conn: &Connection, id: i64, hirer: i64) -> rusqlite::Result<Option<String>> {
@@ -904,6 +935,46 @@ mod tests {
         assert_eq!(capped.agents.len(), BOARD_ROWS);
         assert_eq!((capped.agents[0].id, capped.agents[199].id), (100, 299));
         assert_eq!((capped.idle_left_out, capped.past_the_cap), (0, 6));
+    }
+
+    /// A chat with the Director reads any agent its account hired; a manager, only those below
+    /// it; nobody, another account's agent or a chat with the Director.
+    #[tokio::test]
+    async fn who_may_read_whose_history() {
+        let db = crate::db::Db::open_in_memory().unwrap();
+        let seen = db
+            .call(|conn| {
+                use crate::sessions::tests::insert_user;
+                let (ann, bob) = (
+                    insert_user(conn, "ann@example.com"),
+                    insert_user(conn, "bob@example.com"),
+                );
+                insert_agent(conn, 1, ann, None, "foreman", "+0 days");
+                insert_agent(conn, 2, ann, Some(1), "manager", "+0 days");
+                insert_agent(conn, 3, ann, Some(2), "worker", "+0 days");
+                insert_agent(conn, 4, ann, Some(1), "worker", "+0 days");
+                insert_agent(conn, 5, ann, None, "foreman", "+0 days");
+                insert_agent(conn, 6, ann, Some(5), "worker", "+0 days");
+                insert_agent(conn, 9, bob, None, "foreman", "+0 days");
+                insert_agent(conn, 10, bob, Some(9), "worker", "+0 days");
+                let mut seen = Vec::new();
+                for (reader, director, agent) in [
+                    (1, true, 3),
+                    (1, true, 6),
+                    (1, true, 5),
+                    (1, true, 10),
+                    (2, false, 3),
+                    (2, false, 4),
+                    (2, false, 2),
+                    (3, false, 2),
+                ] {
+                    seen.push(readable(conn, reader, director, agent)?);
+                }
+                Ok(seen)
+            })
+            .await
+            .unwrap();
+        assert_eq!(seen, [true, true, false, false, true, false, false, false]);
     }
 
     fn reply(text: Option<&str>, calls: Vec<ToolCall>) -> Completion {

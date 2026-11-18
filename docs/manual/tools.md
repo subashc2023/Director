@@ -4,8 +4,8 @@ A chat's tools come in toolsets, each tool named `<toolset>_<verb>`. The user ma
 from a chat, and sets each tool's policy: allow, ask (each call waits for the user) or deny.
 
 - usage: usage_openrouter_credits reads the OpenRouter credit balance and spend.
-- history: history_search and history_read find and read what compaction took out of the chat
-  (director/compaction-and-recall).
+- history: history_search and history_read find and read what compaction took out of the chat,
+  or an agent's below it (director/compaction-and-recall).
 - wiki: wiki_list, wiki_read, wiki_search, wiki_write and wiki_edit (director/wiki).
 - notes, for a chat with the Director: notes_read, notes_write and notes_edit keep its notes,
   which every chat with it is told at its start: agents (the user's standing instructions), soul,
