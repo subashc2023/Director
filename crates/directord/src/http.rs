@@ -2776,6 +2776,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_services_key_is_listed_after_the_providers_saved_and_removed_as_theirs() {
+        let state = test_state_with_env(&[("TAVILY_API_KEY", "tvly-env-secret-1234")]);
+        let inference = Arc::clone(&state.inference);
+        let keys = inference.keys();
+        let app = signed_in_over(router(state, None).unwrap()).await;
+        let (status, body) = send(&app, Method::GET, "/api/providers/services", HOST, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let listing = json_of(&body);
+        assert_eq!(
+            (&listing[0]["id"], &listing[0]["label"]),
+            (&json!("tavily"), &json!("Tavily"))
+        );
+        let slot = &listing[0]["keys"][0];
+        assert_eq!(
+            (&slot["name"], &slot["source"]),
+            (&json!("TAVILY_API_KEY"), &json!("environment"))
+        );
+        let (_, body) = send(&app, Method::GET, "/api/providers", HOST, None).await;
+        assert!(!body.contains("TAVILY"), "not a model provider: {body}");
+
+        let path = "/api/providers/keys/TAVILY_API_KEY";
+        let saved = json!({ "key": "tvly-saved-secret-9876" });
+        let (status, body) = send(&app, Method::PUT, path, HOST, Some(saved)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(!body.contains("secret"), "{body}");
+        assert_eq!(json_of(&body)["last4"], "9876");
+        assert_eq!(
+            keys.get(crate::teams::Team::FIRST, providers::TAVILY_KEY_VAR)
+                .unwrap()
+                .expose(),
+            "tvly-saved-secret-9876"
+        );
+        // Read back from the database as a restart would: its slot is known.
+        keys.reload().await.unwrap();
+        assert!(
+            keys.get(crate::teams::Team::FIRST, providers::TAVILY_KEY_VAR)
+                .is_some()
+        );
+        let (status, body) = send(&app, Method::DELETE, path, HOST, None).await;
+        assert_eq!(
+            (status, json_of(&body)["source"].clone()),
+            (StatusCode::OK, json!("environment"))
+        );
+    }
+
+    #[tokio::test]
     async fn a_saved_key_is_stored_sealed_not_as_written() {
         let state = test_state();
         let db = state.db.clone();

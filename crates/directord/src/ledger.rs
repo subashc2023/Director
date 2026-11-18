@@ -265,8 +265,8 @@ fn call_source(row: &Row, first: usize) -> rusqlite::Result<SupplySource> {
             }
         }
         (id, _, _) => SupplySource::Provider {
-            // A provider a later build dropped keeps its id as its label.
-            label: providers::find(id).map_or(id, |def| def.label).to_owned(),
+            // A service's calls (`tool_spend`) are a supply of their own.
+            label: providers::label_of(id).to_owned(),
             id: provider,
         },
     };

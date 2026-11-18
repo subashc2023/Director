@@ -360,7 +360,7 @@ impl fmt::Display for ChatError {
                 key: Some(slot),
                 message,
             } => match providers::find_key(slot) {
-                Some((provider, _)) => write!(f, "{} rejected {slot}: {message}", provider.label),
+                Some((owner, _)) => write!(f, "{owner} rejected {slot}: {message}"),
                 None => write!(f, "{slot} was rejected: {message}"),
             },
             ChatError::Rejected { key: None, message } => {

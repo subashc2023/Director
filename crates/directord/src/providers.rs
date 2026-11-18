@@ -301,23 +301,71 @@ const OPENAI_KEY_VAR: &str = "OPENAI_API_KEY";
 /// The provider whose models run on one of the caller's machines (`Base::Machine`).
 pub const MACHINE_PROVIDER: &str = "machine";
 
+/// A service that isn't a model provider, whose calls a tool makes with a team's key. Its slots
+/// are saved, read and shown as a provider's are.
+pub struct ServiceDef {
+    /// Also what its spend is recorded under (`tool_spend.provider`).
+    pub id: &'static str,
+    pub label: &'static str,
+    pub keys: &'static [KeyDef],
+}
+
+/// Tavily's search API, for `web_search` (`web`).
+pub const TAVILY: &str = "tavily";
+pub const TAVILY_KEY_VAR: &str = "TAVILY_API_KEY";
+
+const SERVICES: &[ServiceDef] = &[ServiceDef {
+    id: TAVILY,
+    label: "Tavily",
+    keys: &[KeyDef {
+        name: TAVILY_KEY_VAR,
+        label: "API key",
+        used_for: "For web_search.",
+        header: None,
+    }],
+}];
+
 pub fn all() -> &'static [ProviderDef] {
     REGISTRY
+}
+
+pub fn services() -> &'static [ServiceDef] {
+    SERVICES
 }
 
 pub fn find(id: &str) -> Option<&'static ProviderDef> {
     REGISTRY.iter().find(|provider| provider.id == id)
 }
 
-/// The provider and slot named `name` (an environment variable), if there is one.
-pub fn find_key(name: &str) -> Option<(&'static ProviderDef, &'static KeyDef)> {
-    REGISTRY.iter().find_map(|provider| {
-        provider
-            .keys
-            .iter()
-            .find(|key| key.name == name)
-            .map(|key| (provider, key))
-    })
+/// The label of provider or service `id`, as spend rows name it: the id itself for one a later
+/// build dropped.
+pub fn label_of(id: &str) -> &str {
+    find(id)
+        .map(|provider| provider.label)
+        .or_else(|| {
+            SERVICES
+                .iter()
+                .find(|service| service.id == id)
+                .map(|service| service.label)
+        })
+        .unwrap_or(id)
+}
+
+/// Every key slot, each with the label of the provider or service it belongs to.
+pub fn key_slots() -> impl Iterator<Item = (&'static str, &'static KeyDef)> {
+    let providers = REGISTRY
+        .iter()
+        .flat_map(|provider| provider.keys.iter().map(|key| (provider.label, key)));
+    let services = SERVICES
+        .iter()
+        .flat_map(|service| service.keys.iter().map(|key| (service.label, key)));
+    providers.chain(services)
+}
+
+/// The slot named `name` (an environment variable), with the label of its provider or service, if
+/// there is one.
+pub fn find_key(name: &str) -> Option<(&'static str, &'static KeyDef)> {
+    key_slots().find(|(_, key)| key.name == name)
 }
 
 /// What to tell someone whose call needs the key in slot `name` and has none: where to add it.
@@ -325,10 +373,7 @@ pub fn find_key(name: &str) -> Option<(&'static ProviderDef, &'static KeyDef)> {
 /// README lists them.
 pub fn missing_key_message(name: &str) -> String {
     match find_key(name) {
-        Some((provider, key)) => format!(
-            "No {} {}: add one in Settings → Providers.",
-            provider.label, key.label
-        ),
+        Some((owner, key)) => format!("No {owner} {}: add one in Settings → Providers.", key.label),
         None => format!("No key for {name}: add one in Settings → Providers."),
     }
 }
@@ -347,6 +392,15 @@ pub struct ProviderInfo {
     /// The slot (one of `keys`) whose key pays for model calls. `None`: calls need no key.
     pub inference_key: Option<String>,
     pub pricing: ProviderPricing,
+    pub keys: Vec<KeyInfo>,
+}
+
+/// A service's key slots, as Settings → Providers shows them after the providers.
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct ServiceInfo {
+    pub id: String,
+    pub label: String,
     pub keys: Vec<KeyInfo>,
 }
 
@@ -471,6 +525,7 @@ pub fn check_key(raw: &str) -> Result<&str, String> {
 pub fn routes() -> Router<Arc<Inference>> {
     Router::new()
         .route("/providers", get(list))
+        .route("/providers/services", get(list_services))
         .route("/providers/{id}/models", get(models))
         .route("/providers/keys/{name}", put(save).delete(remove))
         .route("/machines/{id}/models", get(machine_models))
@@ -510,6 +565,27 @@ async fn list(State(inference): State<Arc<Inference>>, team: Team) -> Json<Vec<P
                         .map(|key| key_info(key, inference.keys(), team))
                         .collect(),
                 })
+            })
+            .collect(),
+    )
+}
+
+/// The services' key slots for the team, as `list` gives the providers'.
+async fn list_services(
+    State(inference): State<Arc<Inference>>,
+    team: Team,
+) -> Json<Vec<ServiceInfo>> {
+    Json(
+        services()
+            .iter()
+            .map(|service| ServiceInfo {
+                id: service.id.to_owned(),
+                label: service.label.to_owned(),
+                keys: service
+                    .keys
+                    .iter()
+                    .map(|key| key_info(key, inference.keys(), team))
+                    .collect(),
             })
             .collect(),
     )

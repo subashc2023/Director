@@ -149,11 +149,9 @@ impl Keys {
     /// error naming the variable.
     pub fn read_environment() -> Result<HashMap<String, Secret>, String> {
         let mut found = HashMap::new();
-        for provider in providers::all() {
-            for key in provider.keys {
-                if let Some(secret) = Secret::from_env(key.name)? {
-                    found.insert(key.name.to_owned(), secret);
-                }
+        for (_, key) in providers::key_slots() {
+            if let Some(secret) = Secret::from_env(key.name)? {
+                found.insert(key.name.to_owned(), secret);
             }
         }
         Ok(found)

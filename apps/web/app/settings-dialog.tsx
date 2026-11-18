@@ -25,6 +25,7 @@ import type { Login } from "./bindings/Login";
 import type { PasskeyInfo } from "./bindings/PasskeyInfo";
 import type { ProviderInfo } from "./bindings/ProviderInfo";
 import type { RemovePasskey } from "./bindings/RemovePasskey";
+import type { ServiceInfo } from "./bindings/ServiceInfo";
 import type { UpdateProfile } from "./bindings/UpdateProfile";
 import type { User } from "./bindings/User";
 import { DirectorSettings } from "./director-settings";
@@ -183,7 +184,8 @@ function value(form: HTMLFormElement, name: string): string {
 /**
  * The keys of a team the account manages, its personal team first: where each key in use comes
  * from, and a form to save or remove one; OpenRouter's links to its own account and catalog
- * pages. Members of a team never see its keys. What the keys paid for is under Usage.
+ * pages. Then the keys of services a tool calls, such as Tavily for web search. Members of a team
+ * never see its keys. What the keys paid for is under Usage.
  */
 function ProviderSettings() {
   const { teams, reloadOrgs, reloadProviders, view, setSettings } = useShell();
@@ -193,9 +195,13 @@ function ProviderSettings() {
   const chats = managed.find((team) => team.id === view?.teamId);
   const team = picked ?? chats?.id ?? managed[0]?.id ?? null;
   const [providers, reload] = useLoad<ProviderInfo[]>(team === null ? null : `/providers?team=${team}`);
+  const [services, reloadServices] = useLoad<ServiceInfo[]>(
+    team === null ? null : `/providers/services?team=${team}`,
+  );
   // The open chat may run in this team: its model menu reads the shell's copy.
   const changed = () => {
     reload();
+    reloadServices();
     reloadProviders();
   };
   if (teams.status === "error") {
@@ -257,6 +263,20 @@ function ProviderSettings() {
           ))}
         </section>
       ))}
+      {services.status === "error" && (
+        <p role="alert" className="error">
+          Couldn't load the services: {services.message}
+        </p>
+      )}
+      {services.status === "ready" &&
+        services.data.map((service) => (
+          <section key={service.id}>
+            <h3>{service.label}</h3>
+            {service.keys.map((key) => (
+              <KeyForm key={key.name} team={team} provider={service.label} info={key} onChange={changed} />
+            ))}
+          </section>
+        ))}
     </>
   );
 }

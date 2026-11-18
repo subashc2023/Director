@@ -522,7 +522,9 @@ features:
 **Keys** (`keys.rs`):
 
 - **Slots.** Each key is a slot named by its environment variable: `OPENROUTER_API_KEY`,
-  `OPENROUTER_MANAGEMENT_KEY`, `ANTHROPIC_API_KEY` and `OPENAI_API_KEY`. Ollama needs none.
+  `OPENROUTER_MANAGEMENT_KEY`, `ANTHROPIC_API_KEY` and `OPENAI_API_KEY`. Ollama needs none. A
+  service a tool calls has slots too (`providers::services`): `TAVILY_API_KEY`, for
+  `web_search`, listed by `GET /api/providers/services`.
 - **Values.** A key saved through `PUT /api/providers/keys/:name?team=<id>` is that team's, and
   wins over the environment (`.env` included). The environment's keys are the deployment's, used
   only by the operator's team. Saved keys are sealed with AES-256-GCM in `provider_keys`:

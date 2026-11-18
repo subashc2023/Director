@@ -176,15 +176,13 @@ async fn run() -> Result<(), BoxError> {
             .await
             .map_err(|err| format!("reading the saved API keys: {err}"))?,
     );
-    for provider in providers::all() {
-        for key in provider.keys {
-            // Names, never the keys. Keys saved in the app are each team's own.
-            tracing::info!(
-                key = key.name,
-                in_environment = keys.in_environment(key.name),
-                "deployment API key"
-            );
-        }
+    for (_, key) in providers::key_slots() {
+        // Names, never the keys. Keys saved in the app are each team's own.
+        tracing::info!(
+            key = key.name,
+            in_environment = keys.in_environment(key.name),
+            "deployment API key"
+        );
     }
 
     let mut bases = HashMap::new();
