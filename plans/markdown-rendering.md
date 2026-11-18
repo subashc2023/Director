@@ -1,6 +1,7 @@
 # Markdown in replies and the wiki
 
-Status: **draft 2026-11-18, waiting for your approval.** Nothing is built.
+Status: **approved 2026-11-18 with all four picks, and built** (steps 1-6, Progress below). Not
+pushed or deployed.
 
 ## Goal
 
@@ -354,6 +355,85 @@ Pushing and deploying each wait for your go-ahead, as always.
 - Rendering in the message rail's summaries.
 - A lint or check that fails on any `dangerouslySetInnerHTML` or `innerHTML` in `apps/web`, to
   keep the "never HTML from a string" rule true.
+
+## Progress
+
+All on `direct-providers`, local commits, not pushed.
+
+1. **b00a1fc**: the copy button moves to `copy.tsx`, unchanged. Its `CopyFace` draws with the
+   conversation's `Icon`, so `Icon` moves too, into `icon.tsx`. The removed and added lines match
+   apart from `export` and imports.
+2. **10512d1**: `marked` 18.1.3 (exact pin, integrity in the lockfile), `markdown.ts`,
+   `check-markdown.mjs` as `check:markdown` in `pnpm check`.
+   - What a probe of the lexer found, which the parser handles:
+     - Text comes back as written (`AT&T`, `a < b`): no unescaping needed.
+     - Raw HTML comes as `html` tokens, images as `image`, `javascript:` links as plain `link`.
+     - A loose task item's checkbox is inside its paragraph.
+     - An empty label has no tokens, so the link shows its URL.
+     - A link can hold an image.
+     - `&amp;` stays as written in text and URLs, as in plain text; marked decodes numeric
+       references only. Noted in `parseMarkdown`'s comment.
+   - Watched failing: `safeUrl` allowing any scheme fails 3 checks, the random-input one
+     included; dropping inline HTML fails the raw-HTML check.
+3. **798a4a9**: replies, stored and streaming. A `:is()` reset outranked the heading spacing (it
+   takes its most specific argument's weight); fixed with `:where()` before the commit.
+4. **ee73c9d**: briefs and reports.
+5. **0a2e5f8**: wiki pages; a past revision stays a `<pre>` as written.
+6. **b08b6b8**: the speed check failed at first, so the fallback went in (below).
+
+**The end-to-end check** ran on a QA daemon on 7787 (fresh data dir), `fake-md.mjs` streaming as
+Ollama, in the built-in browser, signed up from the page with a password made there and never
+shown. Scratch scripts: `fake-md.mjs`, `qa-md.mjs`, `md-long.mjs`, `bench-entry.js`,
+`build-bench.mjs`.
+- The sample reply (every construct, plus `javascript:` and relative links, `<script>`,
+  `<img onerror>` in a table cell, a raw `<div>` block):
+  - no `<img>` and no `a[href^=javascript]` on the page;
+  - h3 1, h4 1, h6 1, table 1, pre 1, li 7, checkboxes 2 (1 checked), hr 1;
+  - the `<script>` line, the cell and the `<div>` block show as text;
+  - all 3 links have `target=_blank`, `rel="noopener noreferrer"` and the URL as title.
+- The reply's Copy gives the raw markdown, and a code block's Copy its code.
+- No CSP refusals and no React messages in the console. Its only errors are the events stream cut
+  by the QA daemon's restarts, and two API probes of mine.
+- Streaming: the reply formats as it arrives, and an open fence showed as code in 38 of 274
+  samples taken during a stream.
+  - A temporary `performance.mark` in `Markdown`, built and then removed, counted renders while a
+    5 KB reply streamed. The four stored replies above it rendered 0 times. The streaming one
+    rendered 29 times, and the new stored one once.
+- A hire: the brief (list, code block) renders in the worker's chat, and the report (heading,
+  bold, table) in the parent's.
+- The wiki: a two-revision page renders, with its `<script>` and `javascript:` image as text, and
+  revision 1 shows as written. The manual's `director/tools` shows no raw `**` or `#`.
+- Screenshots at desktop and 375 px, light and dark. At 375 px the page doesn't scroll sideways,
+  and the long code line scrolls in its box.
+
+**Speed.** This is the real `Markdown` in React's production build, in the page. Each prefix a
+stream shows is rendered at 48 characters per 40 ms batch (a fast model), and parse, render,
+commit and a forced layout are timed per batch.
+
+| | p50 | p99 | Pass (p99 < 8 ms) |
+|---|---|---|---|
+| 5 KB, 116 batches, before and after the memo | 1.0, 0.9 ms | 2.4, 2.2 ms | yes |
+| 50 KB, 1,071 batches, every block rendering | 3.8 to 4.1 ms | 9.6 to 11.4 ms | no |
+| 50 KB, finished blocks memoized (b08b6b8) | 3.4 to 3.5 ms | 7.3 to 7.7 ms | yes, narrowly |
+
+- Parsing alone takes a p99 of 3.3 to 4.3 ms at 50 KB. Most of the failing time was React
+  re-rendering all 545 blocks.
+- **The fallback taken:** only its render-side half. Each top-level block is memoized on its
+  tree (`sameBlock`), and the whole text is still parsed at each batch. So whole-text rules, such
+  as a reference link defined further down or a list's looseness, stay exact.
+- Parsing only the tail is left until it's measured to matter.
+
+**Bundle:** JavaScript went from 184.6 KB to 200.5 KB gzipped, +15.9 KB against the 13 KB
+estimate (brotli: 163.0 KB to 177.5 KB). `marked` and the view are in their own chunk
+(`markdown-view-*.js`, 16.4 KB gzipped), which loads with the chat and wiki pages.
+
+**Found while building, left alone:**
+- The manual's pages are hard-wrapped at about 100 columns. With single newlines as breaks
+  (pick 1), they show ragged lines on a narrow column, as they did as plain text. Two fixes: join
+  the manual's paragraphs in its source, or use CommonMark's joining for wiki pages only.
+- At 375 px, a table with one long cell squeezes another column to about a word per line, since
+  the browser fits the table rather than scrolling it.
+- The message rail and the tool rows still show the raw text (the rail was a follow-up already).
 
 ## Checked for this plan
 
