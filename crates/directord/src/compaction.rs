@@ -233,6 +233,41 @@ pub fn entry_text(summary: &str, transcript: &Transcript, omitted: usize) -> Str
 pub const RECALL_NOTE: &str = "\n\n(Everything before this summary is still stored, word for \
                                word: history_search finds it, and history_read reads it.)";
 
+/// The line a step's first tool result ends with (`chat_store::set_step_note`), as pi's
+/// context-guard adds one, when the request that made the step was `estimate` tokens of the
+/// `limit` that fit before compaction (`threshold`): from half of it on, and firmer from three
+/// quarters. `None` below half.
+pub fn context_note(estimate: u32, limit: u32) -> Option<String> {
+    if limit == 0 {
+        return None;
+    }
+    let percent = u64::from(estimate) * 100 / u64::from(limit);
+    let advice = match percent {
+        0..50 => return None,
+        50..75 => "Compact at a natural break with context_compact.",
+        _ => {
+            "Finish the step you're on, then compact with context_compact: at 100% it compacts \
+             by itself, wherever that falls."
+        }
+    };
+    let k = |tokens: u32| tokens.saturating_add(500) / 1_000;
+    Some(format!(
+        "[Context: {percent}% of what fits before compaction ({}k of {}k tokens). {advice}]",
+        k(estimate),
+        k(limit)
+    ))
+}
+
+/// `context_compact`'s result when it is scheduled (`tools::Tool::Compact`).
+pub const COMPACT_SCHEDULED: &str = "Compaction scheduled: once this step's tool results are in, \
+                                     everything but the newest part of the conversation is \
+                                     summarized, and you carry on from the summary.";
+
+/// `context_compact`'s error when the conversation is no longer than what a compaction keeps:
+/// an error, so the turn doesn't take it as asked for (`chat_store::compaction_asked`).
+pub const NOTHING_TO_COMPACT: &str = "nothing to compact yet: the conversation is no longer than \
+                                      the newest 20,000 tokens a compaction keeps";
+
 /// How the model is sent a compaction's summary: as the first message, in place of what it
 /// summarizes.
 pub fn summary_message(summary: &str) -> String {
@@ -395,6 +430,28 @@ mod tests {
             "(The oldest {omitted} characters of the conversation didn't fit the model and \
              aren't in this summary.)"
         )));
+    }
+
+    #[test]
+    fn the_context_note_starts_at_half_of_what_fits_and_firms_up_at_three_quarters() {
+        assert_eq!(context_note(55_807, 111_616), None, "just under half");
+        assert_eq!(
+            context_note(55_808, 111_616).as_deref(),
+            Some(
+                "[Context: 50% of what fits before compaction (56k of 112k tokens). Compact at a \
+                 natural break with context_compact.]"
+            )
+        );
+        let firm = context_note(83_712, 111_616).unwrap();
+        assert!(
+            firm.starts_with("[Context: 75% of what fits") && firm.contains("at 100% it compacts"),
+            "{firm}"
+        );
+        assert_eq!(
+            context_note(10, 0),
+            None,
+            "a window too small to hold any context"
+        );
     }
 
     #[test]

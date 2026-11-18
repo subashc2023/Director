@@ -1,6 +1,6 @@
 # Robust tools: a terminal, a Python session, the web, cheap fan-out, compacting on demand
 
-Status: **proposed 2026-11-17, waiting for your approval.** Nothing is built.
+Status: **approved 2026-11-17 with every pick; being built.** Progress is at the end.
 
 ## Goal
 
@@ -645,3 +645,20 @@ need no new `director-machine`, so they can deploy first.
 - **Scrollback in `terminal_send`.**
 - **The self-fix loop:** a papercut, then a worker in its own worktree, then checks, then a branch,
   then your go-ahead.
+
+## Progress
+
+- **Step 1, `context_compact` (part A).** Built as planned, with two choices the plan left open:
+  - The turn finds the ask in the transcript, not in memory: the newest reply called
+    `context_compact`, its result isn't an error, and no compaction or user message came since
+    (`chat_store::compaction_asked`). So an ask survives a step that waits for approval, and a
+    message or Stop makes it stale.
+  - The context note reaches the step's first result through a temporary table on the database
+    connection (`chat_store::set_step_note`), which `insert_tool_result` takes. Every result goes
+    through that one function, from about 40 places; threading the note through all of them was
+    the alternative.
+  - The note reads "[Context: 64% of what fits before compaction (71k of 112k tokens). …]", in
+    brackets so it doesn't read as the tool's output.
+  - A typed hire whose type names its tools doesn't get `context_compact` unless the type names
+    it, as for any tool. None of the built-in types needs it.
+  - Tests that list every tool were extended with the new one; nothing else changed in them.

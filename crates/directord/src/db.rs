@@ -1008,6 +1008,13 @@ impl Db {
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.pragma_update(None, "foreign_keys", true)?;
         migrate(&mut conn)?;
+        // The context note each running step's first tool result ends with
+        // (`chat_store::set_step_note`). A temporary table is this connection's own and never on
+        // disk, so a crash leaves no note behind, and no migration is needed.
+        conn.execute_batch(
+            "CREATE TEMP TABLE step_notes (session_id INTEGER PRIMARY KEY, note TEXT NOT NULL)
+             STRICT;",
+        )?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             waits: Arc::default(),

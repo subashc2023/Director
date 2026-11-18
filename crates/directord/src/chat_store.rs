@@ -25,6 +25,7 @@ use crate::money::UsdNanos;
 use crate::providers::{self, Dialect, Wire};
 use crate::sentinel::{self, ToolReview, review_json};
 use crate::sessions::{self, QueuedMessage};
+use crate::tools;
 
 /// Most entries one `GET /api/chat` returns.
 pub const PAGE_LIMIT: usize = 500;
@@ -540,9 +541,28 @@ pub fn tool_names(tool_calls_json: &str) -> rusqlite::Result<Vec<String>> {
         .collect())
 }
 
-/// Stores `call`'s result and returns its entry's id. `ran_for`: how long the tool ran; `None`
-/// when it didn't. It is kept in whole milliseconds, and anything past a `u32`'s (49 days) as
-/// that.
+/// Sets the note the next tool result stored in session `session` ends with, or clears it with
+/// `None`: the context note for the first result of the step about to run
+/// (`compaction::context_note`). The step's results are stored in many places, but all of them
+/// through `insert_tool_result`, which takes the note. It lives in a temporary table (`Db`), so
+/// whoever sets one clears it when the step ends, whether or not a result took it.
+pub fn set_step_note(conn: &Connection, session: i64, note: Option<&str>) -> rusqlite::Result<()> {
+    match note {
+        Some(note) => conn.execute(
+            "INSERT OR REPLACE INTO temp.step_notes (session_id, note) VALUES (?1, ?2)",
+            params![session, note],
+        )?,
+        None => conn.execute(
+            "DELETE FROM temp.step_notes WHERE session_id = ?1",
+            [session],
+        )?,
+    };
+    Ok(())
+}
+
+/// Stores `call`'s result and returns its entry's id, ending with the session's step note if one
+/// is set (`set_step_note`), which this takes. `ran_for`: how long the tool ran; `None` when it
+/// didn't. It is kept in whole milliseconds, and anything past a `u32`'s (49 days) as that.
 pub fn insert_tool_result(
     conn: &Connection,
     session: i64,
@@ -550,6 +570,17 @@ pub fn insert_tool_result(
     outcome: &Outcome,
     ran_for: Option<Duration>,
 ) -> rusqlite::Result<i64> {
+    let note: Option<String> = conn
+        .query_row(
+            "DELETE FROM temp.step_notes WHERE session_id = ?1 RETURNING note",
+            [session],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let text = match note {
+        Some(note) => format!("{}\n\n{note}", outcome.output),
+        None => outcome.output.clone(),
+    };
     let duration_ms = ran_for.map(|ran_for| u32::try_from(ran_for.as_millis()).unwrap_or(u32::MAX));
     conn.execute(
         &format!(
@@ -560,7 +591,7 @@ pub fn insert_tool_result(
         ),
         params![
             session,
-            outcome.output,
+            text,
             call.id,
             call.name,
             outcome.is_error,
@@ -568,6 +599,49 @@ pub fn insert_tool_result(
         ],
     )?;
     Ok(conn.last_insert_rowid())
+}
+
+/// The focus of a compaction the model asked for and hasn't had (`tools::Tool::Compact`): the
+/// branch's newest reply called `context_compact`, the call got a result that isn't an error, and
+/// neither a compaction nor a user message has come since. A message since makes the ask stale,
+/// and so does Stop before the compaction ran, since the next turn starts with one. `Some(None)`
+/// asks with no focus; `None`: nothing is asked.
+pub fn compaction_asked(
+    conn: &Connection,
+    session: i64,
+) -> rusqlite::Result<Option<Option<String>>> {
+    let newest: Option<(i64, String)> = conn
+        .query_row(
+            &format!(
+                "{PATH} SELECT id, tool_calls FROM chat_entries
+                 WHERE id IN path AND kind = 'assistant' ORDER BY id DESC LIMIT 1"
+            ),
+            [session],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((reply, calls_json)) = newest else {
+        return Ok(None);
+    };
+    let ok_results: Vec<String> = conn
+        .prepare_cached(&format!(
+            "{PATH} SELECT tool_call_id FROM chat_entries
+             WHERE id IN path AND id > ?2 AND kind = 'tool_result' AND is_error = 0
+               AND NOT EXISTS (SELECT 1 FROM chat_entries
+                               WHERE id IN path AND id > ?2 AND kind IN ('user', 'compaction'))"
+        ))?
+        .query_map(params![session, reply], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let asked = parse_tool_calls(&calls_json)?.into_iter().find(|call| {
+        tools::canonical(&call.name) == "context_compact" && ok_results.contains(&call.id)
+    });
+    // Its arguments parsed when it ran, which its ok result shows.
+    Ok(asked.and_then(
+        |call| match tools::Tool::parse("context_compact", &call.arguments) {
+            Ok(tools::Tool::Compact { focus }) => Some(focus),
+            _ => None,
+        },
+    ))
 }
 
 /// Points tool result `entry` at `review`, the sentinel's review of its call.

@@ -3028,7 +3028,9 @@ async fn run_turn(
 /// Runs a turn from `start`. After a call the user has just allowed (see `Chat::decide`), it
 /// first answers the newest reply's calls that have no result yet, which include it, and only
 /// then calls the model. Before each call, a conversation that would outgrow the model's window
-/// is compacted (`compaction`), and so is one the provider refuses as too long, once a turn.
+/// is compacted (`compaction`), and so is one the provider refuses as too long, once a turn, and
+/// one whose model asked for it in the step just answered (`context_compact`). Each step's first
+/// tool result says how full the context is once it passes half (`compaction::context_note`).
 async fn drive_turn(
     chat: &Arc<Chat>,
     stop: &watch::Receiver<Option<StopReason>>,
@@ -3068,7 +3070,8 @@ async fn drive_turn(
         Start::Message | Start::Woken => {}
         Start::Approved(call) => {
             let denials = &mut stats.denials_in_a_row;
-            if !answer_pending(chat, session, stop, Some(&call), denials).await? {
+            // The step's first result was stored before it waited, with its context note.
+            if !answer_pending(chat, session, stop, (Some(&call), None), denials).await? {
                 return Ok(());
             }
         }
@@ -3137,6 +3140,49 @@ async fn drive_turn(
             );
             return notice(db, session, why).await;
         }
+        // A compaction the model asked for (`context_compact`), now that the step's results are
+        // in, and before messages sent meanwhile are delivered: they would make the ask stale.
+        if !compacted
+            && let Some(focus) = db
+                .call(move |conn| chat_store::compaction_asked(conn, session))
+                .await?
+        {
+            let settings = db
+                .call(move |conn| sessions::settings(conn, session))
+                .await?;
+            let route = match callable(&settings) {
+                Ok(route) => route,
+                Err(why) => return notice(db, session, why).await,
+            };
+            let window = window_of(inference, &route, &settings.model).await;
+            let estimate = turn.estimate().await?;
+            match turn
+                .compact(
+                    &settings,
+                    &route,
+                    window,
+                    (focus.as_deref(), estimate),
+                    stats,
+                )
+                .await?
+            {
+                Compacted::Done => compacted = true,
+                Compacted::NothingToDo => {
+                    let why = "Nothing to compact yet: the conversation is no longer than what a \
+                               compaction keeps.";
+                    notice(db, session, why).await?;
+                }
+                Compacted::Stopped => return Ok(()),
+                // Without it, the turn can still go on.
+                Compacted::Failed(why) => {
+                    let why = format!(
+                        "The conversation wasn't compacted: {why}. The turn goes on without it."
+                    );
+                    notice(db, session, why).await?;
+                }
+                Compacted::Refused(why) => return notice(db, session, why).await,
+            }
+        }
         // Messages sent since the last step: the model gets them with this call. Their folders
         // aren't read again: that waits for a message sent when no turn runs.
         db.call(move |conn| {
@@ -3150,7 +3196,7 @@ async fn drive_turn(
         // during a turn applies from the next call: which tools run, not which are sent. The
         // system prompt and tools are the branch's own, as its system entry froze them; the
         // model learns of a change with the next user message.
-        let (system, history, settings, route, specs, window, estimate) = loop {
+        let (system, history, settings, route, specs, window, (estimate, limit)) = loop {
             let (system, specs, history, settings) =
                 db.call(move |conn| read_request(conn, session)).await?;
             let route = match callable(&settings) {
@@ -3165,7 +3211,15 @@ async fn drive_turn(
                 .await?;
             let limit = compaction::threshold(window, settings.options.output_limit());
             if estimate <= limit {
-                break (system, history, settings, route, specs, window, estimate);
+                break (
+                    system,
+                    history,
+                    settings,
+                    route,
+                    specs,
+                    window,
+                    (estimate, limit),
+                );
             }
             if compacted {
                 let why = format!(
@@ -3316,7 +3370,14 @@ async fn drive_turn(
             continue;
         }
 
-        if !answer_pending(chat, session, stop, None, &mut stats.denials_in_a_row).await? {
+        // Only a chat that can compact on demand is told how full its context is.
+        let note = specs
+            .iter()
+            .any(|spec| spec.name == "context_compact")
+            .then(|| compaction::context_note(estimate, limit))
+            .flatten();
+        let denials = &mut stats.denials_in_a_row;
+        if !answer_pending(chat, session, stop, (None, note), denials).await? {
             return Ok(());
         }
     }
@@ -3796,7 +3857,8 @@ fn cut_reply(live: &Live, model: &str, cost: Option<UsdNanos>) -> Completion {
 }
 
 /// Answers the newest reply's tool calls that have no result yet, in order, each by the rules in
-/// `run_tool`. `approved` is the call the user has allowed. Returns false when the turn must
+/// `run_tool`. `approved` is the call the user has allowed; `note`, the context note the reply's
+/// first result ends with (`compaction::context_note`). Returns false when the turn must
 /// end: a call needs the user's approval (the session now waits on it, `awaiting_call_id`, and
 /// the calls after it stay unanswered), the sentinel has denied `DENIALS_IN_A_ROW` calls in a
 /// row, counted in `denials` across the turn's replies, or the machine is locked (in both, the
@@ -3805,21 +3867,51 @@ async fn answer_pending(
     chat: &Arc<Chat>,
     session: i64,
     stop: &watch::Receiver<Option<StopReason>>,
-    approved: Option<&str>,
+    (approved, note): (Option<&str>, Option<String>),
     denials: &mut u32,
 ) -> rusqlite::Result<bool> {
     let db = &chat.db;
     // The settings are read once per reply, so each call sees them as the model call left them.
+    // The context note goes on the reply's first result, whichever way it is stored.
     let (pending, settings) = db
         .call(move |conn| {
-            Ok((
-                chat_store::unanswered_calls(conn, session)?,
-                sessions::settings(conn, session)?,
-            ))
+            let pending = chat_store::unanswered_calls(conn, session)?;
+            if pending.first().is_some_and(|(index, _)| *index == 0) {
+                chat_store::set_step_note(conn, session, note.as_deref())?;
+            }
+            Ok((pending, sessions::settings(conn, session)?))
         })
         .await?;
+    let answered = answer_each(
+        chat,
+        session,
+        stop,
+        approved,
+        denials,
+        (&pending, &settings),
+    )
+    .await;
+    // Unless a result took it: the first call waits for a decision, or a database error came.
+    let cleared = db
+        .call(move |conn| chat_store::set_step_note(conn, session, None))
+        .await;
+    let answered = answered?;
+    cleared?;
+    Ok(answered)
+}
+
+/// `answer_pending`'s calls, `pending` with the session's `settings`, answered in order.
+async fn answer_each(
+    chat: &Arc<Chat>,
+    session: i64,
+    stop: &watch::Receiver<Option<StopReason>>,
+    approved: Option<&str>,
+    denials: &mut u32,
+    (pending, settings): (&[(usize, ToolCall)], &sessions::Settings),
+) -> rusqlite::Result<bool> {
+    let db = &chat.db;
     let mut locked = false;
-    for (index, call) in &pending {
+    for (index, call) in pending {
         if let Some(reason) = stop_asked(stop) {
             skip(db, session, call, reason.not_run()).await?;
         } else if locked {
@@ -3832,7 +3924,7 @@ async fn answer_pending(
             skip(db, session, call, &why).await?;
         } else {
             let is_approved = approved == Some(call.id.as_str());
-            match run_tool(chat, session, &settings, call, is_approved, stop).await? {
+            match run_tool(chat, session, settings, call, is_approved, stop).await? {
                 CallStep::Answered => *denials = 0,
                 CallStep::Denied => *denials += 1,
                 CallStep::Locked => locked = true,
@@ -3903,8 +3995,9 @@ enum CallStep {
 /// it was stopped. An MCP tool (`Tool::Mcp`) runs only if the chat's machine offers it now; it asks
 /// before it is sent, counts as writing, isn't reviewed (by default it asks: the user is the
 /// review), and Stop cuts it too. `wake_after` sets the chat's timer (`timers`) in one
-/// transaction with its result, and tells the firing task. A tool that runs is timed around its
-/// run alone (a machine's tool: the machine's answer): not the wait for approval, for the
+/// transaction with its result, and tells the firing task. `context_compact` only answers: the
+/// turn compacts once the step's results are in (`drive_turn`). A tool that runs is timed around
+/// its run alone (a machine's tool: the machine's answer): not the wait for approval, for the
 /// database connection, or for storing the result.
 async fn run_tool(
     chat: &Arc<Chat>,
@@ -4118,6 +4211,22 @@ async fn run_tool(
             })
             .await?;
             chat.timer_set.notify_one();
+            return Ok(CallStep::Answered);
+        }
+        // The turn compacts once the step's results are in, finding the ask in its result
+        // (`chat_store::compaction_asked`).
+        Tool::Compact { .. } => {
+            let call = call.clone();
+            db.call(move |conn| {
+                let started = Instant::now();
+                let outcome = match chat_store::compaction_source(conn, session)? {
+                    Some(_) => Outcome::ok(compaction::COMPACT_SCHEDULED.to_owned()),
+                    None => Outcome::error(compaction::NOTHING_TO_COMPACT),
+                };
+                let ran_for = Some(started.elapsed());
+                chat_store::insert_tool_result(conn, session, &call, &outcome, ran_for)
+            })
+            .await?;
             return Ok(CallStep::Answered);
         }
     };
@@ -5240,7 +5349,8 @@ mod tests {
                 "wiki_search",
                 "wiki_write",
                 "wiki_edit",
-                "wake_after"
+                "wake_after",
+                "context_compact"
             ]
         );
     }
@@ -8277,7 +8387,8 @@ mod tests {
                 "agents_delegate",
                 "agents_overview",
                 "agents_decide",
-                "wake_after"
+                "wake_after",
+                "context_compact"
             ]
         );
         assert_eq!(kinds(&h.transcript_of(2).await), ["user", "assistant"]);
@@ -8482,32 +8593,32 @@ mod tests {
         };
         assert_eq!(
             patch(json!({})).await,
-            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow" }),
+            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow" }),
             "every tool shows, allow by default"
         );
         assert_eq!(
             patch(json!({ "tool_policies": { "files_write": "ask" } })).await,
-            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow" })
+            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow" })
         );
         // The next PATCH names other tools: write_file keeps its policy.
         assert_eq!(
             patch(json!({ "tool_policies": { "usage_openrouter_credits": "deny", "history_search": "ask" } }))
                 .await,
-            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow" })
+            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow" })
         );
         // Naming a tool sets it, allow included, and the others stay.
         assert_eq!(
             patch(json!({ "tool_policies": { "files_write": "allow" } })).await,
-            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow" })
+            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow" })
         );
         // Other fields, and an empty map, leave them be.
         assert_eq!(
             patch(json!({ "model": "a/b", "hidden_toolsets": ["usage"] })).await,
-            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow" })
+            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow" })
         );
         assert_eq!(
             patch(json!({ "tool_policies": {} })).await,
-            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow" })
+            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow" })
         );
     }
 
@@ -9195,7 +9306,8 @@ mod tests {
                 "wiki_search",
                 "wiki_write",
                 "wiki_edit",
-                "wake_after"
+                "wake_after",
+                "context_compact"
             ]
         );
         let prompt = h.request_messages(0)[0]["content"]
@@ -9235,7 +9347,7 @@ mod tests {
         )
         .await;
         h.say("one").await;
-        assert_eq!(h.request_tools(0).unwrap().len(), 9);
+        assert_eq!(h.request_tools(0).unwrap().len(), 10);
         h.say_in(other, "two").await;
         assert_eq!(
             h.request_tools(1).unwrap(),
@@ -9247,7 +9359,8 @@ mod tests {
                 "wiki_search",
                 "wiki_write",
                 "wiki_edit",
-                "wake_after"
+                "wake_after",
+                "context_compact"
             ]
         );
     }
@@ -9259,7 +9372,7 @@ mod tests {
             &app(&h),
             Method::PATCH,
             &format!("/sessions/{SESSION}"),
-            Some(json!({ "hidden_toolsets": ["usage", "history", "wake", "wiki"] })),
+            Some(json!({ "hidden_toolsets": ["usage", "history", "wake", "wiki", "context"] })),
         )
         .await;
         h.say("hi").await;
@@ -9325,6 +9438,7 @@ mod tests {
             "wiki_write",
             "wiki_edit",
             "wake_after",
+            "context_compact",
         ];
         assert_eq!(h.request_tools(0).unwrap(), history);
         assert_eq!(
@@ -9405,6 +9519,7 @@ mod tests {
             "wiki_write",
             "wiki_edit",
             "wake_after",
+            "context_compact",
         ];
         assert_eq!(names, offered);
 
@@ -9518,7 +9633,8 @@ mod tests {
                 "shell_run",
                 "shell_start",
                 "shell_stop",
-                "wake_after"
+                "wake_after",
+                "context_compact"
             ]
         );
         assert_eq!(
@@ -9921,6 +10037,106 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn context_compact_compacts_once_the_step_is_done_and_the_turn_goes_on() {
+        let long = "a".repeat(100_000);
+        let h = harness(vec![
+            text_reply(&long),
+            calls_reply(&[
+                ("c1", "context_compact", r#"{"focus":"the plan"}"#),
+                ("c2", "history_search", SEARCH),
+            ]),
+            text_reply("Summary."),
+            text_reply("done"),
+        ])
+        .await;
+        h.say("first").await;
+        let entries = h.say("second").await;
+
+        let got = results(&entries);
+        assert_eq!(
+            (got[0].1.as_str(), got[0].2),
+            (compaction::COMPACT_SCHEDULED, false)
+        );
+        assert_eq!(
+            got[1].1,
+            tools::NOTHING_COMPACTED,
+            "the step finished first"
+        );
+        let summary_request = h.request_messages(2);
+        assert!(
+            summary_request[1]["content"]
+                .as_str()
+                .unwrap()
+                .ends_with("</conversation>\n\nAdditional focus: the plan")
+        );
+        let after = h.request_messages(3);
+        assert!(
+            after[1]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("The conversation before this point was compacted"),
+            "{after:?}"
+        );
+        let kinds = kinds(&h.full_transcript_of(SESSION).await);
+        assert_eq!(
+            kinds[kinds.len() - 5..],
+            [
+                "tool_result",
+                "tool_result",
+                "compaction",
+                "system",
+                "assistant"
+            ]
+        );
+        assert_eq!(
+            h.fake.seen().len(),
+            4,
+            "no message from the user was needed"
+        );
+    }
+
+    #[tokio::test]
+    async fn context_compact_in_a_short_chat_answers_that_there_is_nothing_to_compact() {
+        let h = harness(vec![
+            calls_reply(&[("c1", "context_compact", "{}")]),
+            text_reply("ok"),
+        ])
+        .await;
+        let entries = h.say("hello").await;
+
+        assert_eq!(
+            results(&entries),
+            [("c1".into(), compaction::NOTHING_TO_COMPACT.into(), true)]
+        );
+        assert_eq!(
+            kinds(&entries)[1..],
+            ["assistant", "tool_result", "assistant"]
+        );
+        assert_eq!(h.fake.seen().len(), 2, "no summary call");
+    }
+
+    #[tokio::test]
+    async fn past_half_of_what_fits_the_steps_first_result_ends_with_a_context_note() {
+        // The window is assumed (128k), less the 16,384 kept for the reply: 111,616 fit.
+        let h = harness(vec![
+            text_reply_with_tokens("ok", 60_000, 10),
+            calls_reply(&[
+                ("c1", "history_search", SEARCH),
+                ("c2", "history_search", SEARCH),
+            ]),
+            text_reply("done"),
+        ])
+        .await;
+        h.say("first").await;
+        let got = results(&h.say("second").await);
+
+        let note = "[Context: 53% of what fits before compaction (60k of 112k tokens). Compact at \
+                    a natural break with context_compact.]";
+        assert_eq!(got[0].1, format!("{}\n\n{note}", tools::NOTHING_COMPACTED));
+        assert_eq!(got[1].1, tools::NOTHING_COMPACTED, "only the first result");
+    }
+
+    #[tokio::test]
     async fn compacting_a_short_chat_says_there_is_nothing_to_compact() {
         let h = harness(vec![text_reply("hi")]).await;
         h.say("hello").await;
@@ -10000,7 +10216,8 @@ mod tests {
                 ("files", "Files"),
                 ("shell", "Shell"),
                 ("agents", "Agents"),
-                ("wake", "Wake")
+                ("wake", "Wake"),
+                ("context", "Context")
             ]
         );
         let needs: Vec<(bool, bool, bool)> = body
@@ -10025,6 +10242,7 @@ mod tests {
                 (true, false, false),
                 (true, false, false),
                 (false, true, false),
+                (false, false, false),
                 (false, false, false)
             ]
         );
@@ -10063,7 +10281,8 @@ mod tests {
                 ("agents_delegate", true),
                 ("agents_overview", false),
                 ("agents_decide", true),
-                ("wake_after", true)
+                ("wake_after", true),
+                ("context_compact", false)
             ]
         );
         assert_eq!(body[4]["tools"].as_array().unwrap().len(), 5);
@@ -10411,7 +10630,8 @@ mod tests {
             "shell_run".to_owned(),
             "shell_start".to_owned(),
             "shell_stop".to_owned(),
-            "wake_after".to_owned()
+            "wake_after".to_owned(),
+            "context_compact".to_owned()
         ]));
         let got = results(&entries);
         assert_eq!(got.len(), 5, "c1 to c5 answered, c6 waiting: {got:?}");
@@ -12818,7 +13038,8 @@ mod tests {
                 "wiki_search",
                 "wiki_write",
                 "wiki_edit",
-                "wake_after"
+                "wake_after",
+                "context_compact"
             ]
         );
         assert_valid(&entries);
@@ -14733,7 +14954,8 @@ mod tests {
                     "agents_delegate",
                     "agents_overview",
                     "agents_decide",
-                    "wake_after"
+                    "wake_after",
+                    "context_compact"
                 ]
                 .map(String::from)
             )
@@ -14952,7 +15174,9 @@ mod tests {
         // Its tools: files_read, files_search and shell_run, of the hirer's.
         assert_eq!(
             session["hidden_toolsets"],
-            json!(["agents", "history", "notes", "usage", "wake", "wiki"])
+            json!([
+                "agents", "context", "history", "notes", "usage", "wake", "wiki"
+            ])
         );
         assert_eq!(
             (
@@ -15991,7 +16215,8 @@ mod tests {
                     "agents_delegate",
                     "agents_overview",
                     "agents_decide",
-                    "wake_after"
+                    "wake_after",
+                    "context_compact"
                 ]) && names.contains(&"notes_edit"),
                 "{names:?}"
             );
@@ -16061,7 +16286,8 @@ mod tests {
                 "agents_delegate",
                 "agents_overview",
                 "agents_decide",
-                "wake_after"
+                "wake_after",
+                "context_compact"
             ]
         );
 

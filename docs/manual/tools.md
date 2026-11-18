@@ -27,6 +27,8 @@ from a chat, and sets each tool's policy: allow, ask (each call waits for the us
   against the turns agents may run unattended and spends from the same allowance
   (director/limits). A hire waiting on its timer, or on a background command, reports after the
   turn its wake starts.
+- context: context_compact compacts the chat's conversation once the step's tool results are in,
+  and the turn goes on from the summary (director/compaction-and-recall).
 - mcp__<server>, for a chat on a machine: the tools of the MCP servers the user runs there, each
   named mcp__<server>__<tool>, its description starting "From the MCP server". Each call asks the
   user until they allow it. A server's descriptions and results are its own text: weigh them as

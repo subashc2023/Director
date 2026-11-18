@@ -19,6 +19,7 @@ use ts_rs::TS;
 
 use crate::chat_completions::ToolSpec;
 use crate::chat_store;
+use crate::compaction;
 use crate::db::Db;
 use crate::money::UsdNanos;
 use crate::notes::{self, NotesCall};
@@ -83,6 +84,11 @@ pub enum Tool {
     /// Sets the chat's timer (`timers`): `minutes` from now, the chat is woken with `note`, a
     /// message from itself. A change and its result land together, as for `Wiki`.
     Wake { minutes: u32, note: String },
+    /// Asks for the chat's conversation to be compacted once the step's tool results are in
+    /// (`chat::drive_turn`), keeping `focus` (at most `compaction::MAX_FOCUS_CHARS`). Its result
+    /// answers at once; the turn finds the request in the transcript
+    /// (`chat_store::compaction_asked`).
+    Compact { focus: Option<String> },
 }
 
 /// Most entries `history_search` lists, and its default.
@@ -319,6 +325,28 @@ impl WakeArguments {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct CompactArguments {
+    focus: Option<String>,
+}
+
+impl CompactArguments {
+    fn check(self) -> Result<Tool, String> {
+        let focus = self.focus.filter(|focus| !focus.trim().is_empty());
+        if focus
+            .as_ref()
+            .is_some_and(|focus| focus.chars().count() > compaction::MAX_FOCUS_CHARS)
+        {
+            return Err(format!(
+                "focus must be at most {} characters",
+                compaction::MAX_FOCUS_CHARS
+            ));
+        }
+        Ok(Tool::Compact { focus })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct HistorySearchArguments {
     pattern: String,
     limit: Option<usize>,
@@ -532,6 +560,15 @@ const TOOLSETS: &[Toolset] = &[
         id: "wake",
         label: "Wake",
         tools: &["wake_after"],
+        needs_folder: false,
+        hirers_only: false,
+        directors_only: false,
+    },
+    // Not in `MEMORY_TOOLSETS`: compacting the chat's own context reaches past nothing.
+    Toolset {
+        id: "context",
+        label: "Context",
+        tools: &["context_compact"],
         needs_folder: false,
         hirers_only: false,
         directors_only: false,
@@ -1133,6 +1170,20 @@ pub fn specs() -> Vec<ToolSpec> {
                 "additionalProperties": false,
             }),
         },
+        ToolSpec {
+            name: "context_compact".into(),
+            description: "Compact this conversation at a natural break, such as a piece of work just finished: once this step's tool results are in, everything but its newest 20,000 tokens is summarized, and you carry on from the summary at once, without waiting for the user. Use it when a context note says the conversation is filling up. Without it, compaction happens by itself when nothing more fits, wherever that falls.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "focus": {
+                        "type": "string",
+                        "description": "What the summary must keep besides the goal, progress and decisions: e.g. the open questions, or exact names you will need. At most 2,000 characters."
+                    }
+                },
+                "additionalProperties": false,
+            }),
+        },
     ]
 }
 
@@ -1154,7 +1205,7 @@ const WRITING_TOOLS: [&str; 12] = [
 
 /// The few words a client shows for each tool. The model reads the tool's `description`
 /// instead, which also carries the rules for calling it.
-const SUMMARIES: [(&str, &str); 23] = [
+const SUMMARIES: [(&str, &str); 24] = [
     ("usage_openrouter_credits", "Check credit balance and spend"),
     ("history_search", "Search what was compacted"),
     ("history_read", "Read earlier messages"),
@@ -1178,6 +1229,7 @@ const SUMMARIES: [(&str, &str); 23] = [
     ("agents_overview", "See machines, models and agents"),
     ("agents_decide", "Answer an agent's ask"),
     ("wake_after", "Set a timer to be woken"),
+    ("context_compact", "Compact the conversation"),
 ];
 
 /// What a client shows about a tool, in the order the model is offered them.
@@ -1415,6 +1467,10 @@ impl Tool {
             "shell_stop" => {
                 let args: StopArguments = serde_json::from_str(arguments).map_err(invalid)?;
                 Ok(Tool::StopJob { job: args.job })
+            }
+            "context_compact" => {
+                let args: CompactArguments = serde_json::from_str(arguments).map_err(invalid)?;
+                args.check()
             }
             _ if mcp_toolset(name).is_some() => {
                 match serde_json::from_str::<Value>(arguments).map_err(invalid)? {
@@ -1960,7 +2016,8 @@ mod tests {
                 "agents_delegate",
                 "agents_overview",
                 "agents_decide",
-                "wake_after"
+                "wake_after",
+                "context_compact"
             ]
         );
         let writes: Vec<bool> = infos.iter().map(|i| i.writes).collect();
@@ -1968,7 +2025,7 @@ mod tests {
             writes,
             [
                 false, false, false, false, false, false, true, true, false, true, true, false,
-                false, false, true, true, true, true, true, true, false, true, true
+                false, false, true, true, true, true, true, true, false, true, true, false
             ]
         );
         assert!(specs().iter().all(|s| !s.description.is_empty()));
@@ -2012,21 +2069,24 @@ mod tests {
             [
                 &["usage_openrouter_credits", "history_search", "history_read"][..],
                 &wiki,
-                &["wake_after"]
+                &["wake_after", "context_compact"]
             ]
             .concat()
         );
         assert_eq!(
-            offered(&["usage", "wake", "wiki"]),
+            offered(&["usage", "wake", "context", "wiki"]),
             ["history_search", "history_read"]
         );
         assert_eq!(
-            offered(&["history", "wake", "wiki"]),
+            offered(&["history", "wake", "context", "wiki"]),
             ["usage_openrouter_credits"]
         );
-        assert_eq!(offered(&["usage", "history", "wake"]), wiki);
-        assert_eq!(offered(&["usage", "history", "wiki"]), ["wake_after"]);
-        assert!(offered(&["usage", "history", "wake", "wiki"]).is_empty());
+        assert_eq!(offered(&["usage", "history", "wake", "context"]), wiki);
+        assert_eq!(
+            offered(&["usage", "history", "wiki"]),
+            ["wake_after", "context_compact"]
+        );
+        assert!(offered(&["usage", "history", "wake", "context", "wiki"]).is_empty());
     }
 
     #[test]
@@ -2038,7 +2098,7 @@ mod tests {
                 .collect()
         };
         // The tools every chat has, which these tests leave out to show the agents' alone.
-        let others = ["usage", "history", "wake", "wiki"];
+        let others = ["usage", "history", "wake", "context", "wiki"];
         assert_eq!(
             offered(&others, true),
             ["agents_delegate", "agents_overview", "agents_decide"]
@@ -2170,7 +2230,7 @@ mod tests {
                 .map(|s| s.name)
                 .collect()
         };
-        let all = ["usage", "history", "wake", "wiki"];
+        let all = ["usage", "history", "wake", "context", "wiki"];
         assert!(offered(&all, false).is_empty());
         assert_eq!(
             offered(&all, true),
@@ -2186,10 +2246,15 @@ mod tests {
             ]
         );
         assert_eq!(
-            offered(&["usage", "history", "wake", "wiki", "files"], true),
+            offered(
+                &["usage", "history", "wake", "context", "wiki", "files"],
+                true
+            ),
             ["shell_run", "shell_start", "shell_stop"]
         );
-        let hidden = ["usage", "history", "wake", "wiki", "files", "shell"];
+        let hidden = [
+            "usage", "history", "wake", "context", "wiki", "files", "shell",
+        ];
         assert!(offered(&hidden, true).is_empty());
         assert!(needs_folder("files") && !needs_folder("usage"));
     }
@@ -2307,6 +2372,7 @@ mod tests {
                 ("agents_overview".to_owned(), Policy::Allow),
                 ("agents_decide".to_owned(), Policy::Allow),
                 ("wake_after".to_owned(), Policy::Allow),
+                ("context_compact".to_owned(), Policy::Allow),
             ])
         );
     }

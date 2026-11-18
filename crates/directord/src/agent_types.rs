@@ -598,6 +598,7 @@ mod tests {
             child.hidden_toolsets,
             [
                 "agents",
+                "context",
                 "history",
                 "mcp__slack",
                 "notes",

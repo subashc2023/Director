@@ -1574,6 +1574,7 @@ pub mod tests {
                     ("agents_overview", Policy::Allow),
                     ("agents_decide", Policy::Allow),
                     ("wake_after", Policy::Allow),
+                    ("context_compact", Policy::Allow),
                 ])
             );
 

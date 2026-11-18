@@ -8,6 +8,14 @@ summary in their place, with a fresh system prompt. The summary has the headings
 Constraints and preferences, Progress, Key decisions, Next steps and Critical context, and a later
 compaction updates it.
 
+Better than letting it fall where it may, compact at a natural break, such as a piece of work just
+finished, with context_compact. Once that step's tool results are in, the conversation is
+compacted, and you carry on from the summary at once, without waiting for the user. Give it a
+`focus` for what the summary must keep. From half of what fits before compaction, the first tool
+result of each step ends with a line such as "[Context: 64% of what fits before compaction (71k of
+112k tokens). …]", and firmer from three quarters. Right after a compaction there is nothing to
+compact, and context_compact says so.
+
 Nothing is lost: every entry stays in the chat. When the summary lacks a detail you need, such as
 an exact error, a path or what the user said, find it rather than work it out again:
 
