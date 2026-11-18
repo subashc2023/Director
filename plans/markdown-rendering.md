@@ -1,7 +1,7 @@
 # Markdown in replies and the wiki
 
-Status: **approved 2026-11-18 with all four picks, and built** (steps 1-6, Progress below). Not
-pushed or deployed.
+Status: **approved 2026-11-18 with all four picks, built** (steps 1-6, Progress below), **pushed
+and deployed 2026-11-18** as `director-0.1.0-d1063a41fc`.
 
 ## Goal
 
@@ -358,7 +358,7 @@ Pushing and deploying each wait for your go-ahead, as always.
 
 ## Progress
 
-All on `direct-providers`, local commits, not pushed.
+All on `direct-providers`, pushed and deployed (the last part of this section).
 
 1. **b00a1fc**: the copy button moves to `copy.tsx`, unchanged. Its `CopyFace` draws with the
    conversation's `Icon`, so `Icon` moves too, into `icon.tsx`. The removed and added lines match
@@ -434,6 +434,39 @@ estimate (brotli: 163.0 KB to 177.5 KB). `marked` and the view are in their own 
 - At 375 px, a table with one long cell squeezes another column to about a word per line, since
   the browser fits the table rather than scrolling it.
 - The message rail and the tool rows still show the raw text (the rail was a follow-up already).
+
+**Push and deploy, 2026-11-18, each with your go-ahead.**
+- **Push:** `efa600a..d1063a4` to `origin/direct-providers`, a fast-forward, with this plan's own
+  commit `3791138`.
+- **Deploy:** `d1063a4` went to director.subash.us at 16:27:24 UTC as
+  `director-0.1.0-d1063a41fc` (21.9 MB), by `release-linux.ps1` and `upgrade.sh`. Only the web app
+  changed since the last deploy: no server, schema or `deploy/` change. The tarball holds
+  `markdown-view-C2AZqi9U.js`, and the box serves it at the same 55,619 bytes.
+- **Before:** the box was quiet: no turns or streams, one machine linked, load 0.09, schema 49
+  with `quick_check` ok.
+- **After, the box:**
+  - 0 restarts and no warnings or errors. Machine 3 (fedora) relinked a second after the start.
+  - Schema 49, with `quick_check` ok on the live database and on the snapshot
+    `pre-upgrade-20261118T162724Z.db`, no broken foreign key, and all 8 chats there.
+- **After, the public side:**
+  - 119 of 120 tries of the public `/api/health` (16:27:17 to 16:31:11) answered 200. The other
+    one, at 16:27:24.372, got a 502. The journal has the old daemon stopped at 16:27:24.239 and
+    the new one listening at 24.353, and `director-bridge` (`systemd-socket-proxyd`) fails a
+    connection that comes while nothing listens. That's the gap `plans/managed-deployment.md`'s
+    restore drill measured (0.17 s, "likely a 502", not seen then), seen for the first time.
+  - The page and its 10 scripts and styles answer 200. The other sites answered 200, 307, 404,
+    200 and 307 at their roots (subash.us, app, api, docs, pandecta), as at the last deploy.
+- **After, in your signed-in Chrome, read-only** (counts taken in the page, no text read out):
+  - All 8 chats render: 27 markdown bodies with 72 paragraphs, 9 lists, 43 bold and 25 inline
+    code spans, no raw `**` or backticks left, and no image.
+  - All 8 wiki pages render, with 18 headings and 15 lists, and no raw `#`.
+  - No console errors on `/chat`, the chats or `/wiki`.
+- **Found, left alone:** `/chats` (my typo for `/chat`) gets the page from the server, then the
+  client router's "404 Not Found", with React error #418 (a hydration mismatch) in the console.
+  This change doesn't touch the router or that page; whether the last build did the same wasn't
+  checked.
+- **Rollback:** point `current` at `director-0.1.0-007b799b4d` and restart `directord`. The schema
+  didn't change, so the snapshot needn't go back.
 
 ## Checked for this plan
 
