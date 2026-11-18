@@ -330,8 +330,9 @@ features:
       its system entry (8,000 characters at most, cut with a marker), labelled as the team's
       shared knowledge to consult and keep current; a new revision of it comes as a context
       entry, found by its SHA-256 as instruction files' changes are. The web app's Wiki page
-      (`routes/wiki.tsx`, from the left strip) lists a team's pages, shows one as plain text (no
-      markdown rendering) with an editor, and its history, an agent's change linking to its chat.
+      (`routes/wiki.tsx`, from the left strip) lists a team's pages, shows one rendered as markdown
+      (as replies are) with an editor, and its history, where a past revision shows as written and
+      an agent's change links to its chat.
       Every team's wiki also has Director's own manual under `director/`: `docs/manual/*.md`,
       built into the binary, which `wiki::read` and `wiki::list` serve beside the team's pages,
       so the tools, the API and the web app reach it as any page (`wiki_list`'s description

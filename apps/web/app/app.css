@@ -553,12 +553,19 @@ main > .wide {
   margin-top: 8px;
 }
 
-/* A page is shown as its text, line breaks kept: markdown isn't rendered. */
+/*
+ * A page's text in a box: the page itself as markdown (.md), a past revision as written, its
+ * line breaks kept.
+ */
 .wiki-text {
-  white-space: pre-wrap;
+  margin: 1em 0;
   overflow-wrap: anywhere;
   padding: 12px;
   border: 1px solid var(--line);
+}
+
+pre.wiki-text {
+  white-space: pre-wrap;
 }
 
 .wiki-history {

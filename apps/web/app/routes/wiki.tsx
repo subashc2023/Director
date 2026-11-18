@@ -5,15 +5,16 @@ import type { WikiPage } from "../bindings/WikiPage";
 import type { WikiRevisions } from "../bindings/WikiRevisions";
 import { formatDateTime } from "../usage";
 import { errorText } from "../load";
+import { Markdown } from "../markdown-view";
 import { openLeft, usePrefs } from "../prefs";
 import { useLoad, useShell } from "../shell-state";
 import { useWikiPlace, wikiHref } from "../wiki-list";
 
 /**
  * The team wiki (`/api/teams/:id/wiki`), `?team=<id>` or the personal team, and `&page=<path>`:
- * one page as plain text with an editor, and that page's history, an agent's change linking to
- * its chat. The pages are listed in the left sidebar (`WikiList`). Markdown isn't rendered: model
- * text is shown as plain text on purpose.
+ * one page rendered as markdown (`Markdown`, never as HTML) with an editor, and that page's
+ * history, an agent's change linking to its chat. A past revision shows as written, for comparing.
+ * The pages are listed in the left sidebar (`WikiList`).
  */
 export const handle = { title: "Wiki" };
 
@@ -121,7 +122,11 @@ function PageView({ team, path }: { team: number; path: string }) {
       )}
       {editing === null ? (
         <>
-          <pre className="wiki-text">{current?.text}</pre>
+          {current !== null && (
+            <div className="wiki-text md">
+              <Markdown text={current.text} />
+            </div>
+          )}
           {!current?.read_only && (
             <div className="row">
               <button type="button" onClick={() => setDraft(current?.text ?? "")}>
