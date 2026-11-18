@@ -158,8 +158,8 @@ features:
     - `files`: `files_list`, `files_read`, `files_search`, `files_write` and `files_edit`, and
       `shell`: `shell_run`, `shell_start` and `shell_stop`, both run by the machine holding the
       chat's folders (`shell_start` in the background: waking later, below);
-    - `agents`: `agents_delegate` and `agents_overview`, offered only to the Director or a
-      manager (below);
+    - `agents`: `agents_delegate`, `agents_overview` and `agents_decide`, offered only to the
+      Director or a manager (below);
     - `wake`: `wake_after`, a timer that wakes the chat (waking later, below);
     - `notes`: `notes_read`, `notes_write` and `notes_edit`, offered only to a chat with the
       Director (the Director's notes, below);
@@ -195,6 +195,23 @@ features:
     - **Ask** ends the turn and stores the waiting call on the session. Nothing waits in memory.
     - The user's decision goes to `POST /api/sessions/:id/decision`. Allow resumes the turn with
       that call. Deny answers it and ends the turn. A new message instead answers it "not run".
+    - **Asks go up** (`plans/the-company.md`, migration 48). A hired agent's ask goes first to
+      the nearest hirer above it that may decide (offered `agents_decide`, not denied it:
+      `agents::wait` and `decider_from`), held in `awaiting_with` (NULL is the user), and is
+      queued in that hirer's chat as a message naming the call and why it asks, which wakes it.
+      The hirer answers with `agents_decide`: allow runs the call in the agent's turn, deny gives
+      it the note as its error, pass moves the ask up, from a chat with the Director to the
+      user. Each answer is a compare-and-set on the waiting call and its holder, so a stale or
+      second answer changes nothing, and the user may answer any ask first. A hirer whose hire's
+      ask is held above it reports nothing meanwhile (`agents::waits_above`). The reason a call
+      waits is named (`agents::Ask`): a protected one (a file tool's protected name or a shell's
+      protected folder, a harness worker's file outside its folders, the wiki's `index`,
+      `agents/` and `skills/` pages, the agents and soul notes) always goes to the user, and so
+      does every ask when the account says so (`director_settings.asks_go_to`). A machine tells
+      a policy ask from a protected path when asked (`Op::Run`'s `policy_asks_apart`, answered
+      `PolicyAsks`); an older machine's `NeedsApproval` goes to the user, as before. An agent's
+      allow counts as one of the tree's turns without the user, and past them the ask goes to
+      the user instead.
   - **The Director and budgets** (`budget.rs`, migrations 29, 30 and 41, `plans/foreman.md`,
     `plans/director-chats.md`). A chat with a role is an agent, and has a budget in nanodollars.
     Every chat the user starts is a chat with their one Director (`role` `foreman`, as many as
@@ -244,7 +261,14 @@ features:
       prices per million tokens and windows; the budget check counts the dearer prices of long
       prompts and cache writes), the tiers, its agents, and the account's track record over 30
       days (`agents::track_record`): for each type on each model, the agents hired, their
-      reports, those without a final answer, and the average each spent itself.
+      reports, those without a final answer, and the average each spent itself. Its agents are
+      the board (`agents::board`): every agent below the caller, and for a chat with the Director
+      every agent of the account, in tree order, each with what it is doing (an ask names who
+      holds it), its budget and spend, when it was last active and its last report's first line;
+      at most 200 rows, and agents idle for 7 days with nothing newer below them only counted.
+      `GET /api/agents` serves the same board for the account with the asks the user holds, for
+      the web app's Agents page (`routes/agents.tsx`), which reads it again on each list the
+      session stream sends.
     - **Agent types** (`agent_types.rs`, migration 38). A type is a markdown file with
       frontmatter, a superset of Claude Code's `.claude/agents/*.md`: `name`, `description`,
       `role`, `model` (a tier, `provider/model` or `inherit`; Claude Code's haiku, sonnet and opus
@@ -288,7 +312,9 @@ features:
       so the tools, the API and the web app reach it as any page (`wiki_list`'s description
       points to it), and `wiki::write` refuses to change (a 400 to a person; the web app shows
       it read only). It covers roles and hiring, agent types and skills, the wiki, tools, limits,
-      and compaction and recall. A test holds it to the code: each fenced example parses with
+      compaction and recall, and papercuts: every chat offered `wiki_write` is told to file what
+      gets in its way as a page under `papercuts/` (`context::PAPERCUTS_PROMPT`), which the
+      Agents page counts per team. A test holds it to the code: each fenced example parses with
       the parser its info string names (`agent-type`, `skill`, or a tool's name for its
       arguments), each tool it names is one and the tools page names them all, and each limit
       it states is the constant's.
@@ -335,8 +361,9 @@ features:
       since the hire and the brief check for the pause in their own transaction. A short budget pauses
       (`budget`). And every turn an agent's message starts counts on its
       tree's root (`unattended_turns`), which the user's word anywhere in the tree sets back to
-      0: past 100, the woken chat pauses with a notice (`unattended`), so free models can't loop
-      unwatched.
+      0: past the account's limit (`director_settings.unattended_turns`, 100 by default, 10 to
+      10,000 in Settings → Director), the woken chat pauses with a notice (`unattended`), so free
+      models can't loop unwatched.
     - **Waking later** (`plans/wake-timers.md`). `wake_after` sets a chat's one timer
       (`chat_timers`, migration 45), and `shell_start` runs a command in the background on the
       chat's machine (`shell_jobs`, migration 46). When the timer is due (`Chat::run_timers`), or
@@ -460,7 +487,9 @@ features:
     messages, replies (with their calls) and tool results from before the newest compaction,
     newest first, and lists each hit as `#id`, kind, minute and a line around the match.
     `history_read` reads the branch on screen from an id onward, each entry cut at 20,000
-    characters and 40,000 in all, ending with where to read on. The daemon has one database
+    characters and 40,000 in all, ending with where to read on. Both take `agent`: an agent below
+    the caller (any the account hired, for a chat with the Director), whose whole branch they
+    then read; anyone else's is "no such agent". The daemon has one database
     connection, so a search reads 100 entries or about 2 MB per query and stops after 64 MB,
     saying so. A chat under way gets these tools with its next message (a fresh system entry,
     as for any tool a new build adds), and the note with its next compaction.

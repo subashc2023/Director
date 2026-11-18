@@ -71,6 +71,9 @@ Progress.
   `a_chat_with_the_wiki_is_told_to_file_papercuts_after_its_role` fails. On the QA daemon, all
   three chats' stored system prompts carry the line; the Agents page read "None", then "1 open"
   after a page was filed, and its link opened the page.
+- Step 10: README and docs/ARCHITECTURE (asks going up, the board and the Agents page,
+  history by `agent`, the turns setting, papercuts, the machine's `PolicyAsks`). Final
+  `pnpm check` at step 9's commit: exit 0, 118 + 17 + 799 tests. Nothing pushed or deployed.
 - End-to-end script (`e2e-company.mjs` + `fake-company.mjs`, scratchpad): 16 checks pass. The
   ask is on the worker's `files_write`, not `shell_run` as planned: the shell needs a joined
   director-machine, and the route is the same for any tool the policy stops.

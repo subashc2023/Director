@@ -22,7 +22,11 @@ end to end. They support three features:
   tool settings, the notes it keeps (your standing instructions, what it knows of you and your
   setup, what it has learned) and the team wiki. It hires managers and workers that report back
   to it, and each of your messages lets a chat and its agents spend up to its allowance ($5 by
-  default, Settings → Director) before it pauses for your next one. Stop on an agent stops and
+  default, Settings → Director) before it pauses for your next one. Managers hire managers and
+  workers, down to six levels below the Director. An agent's tool call that needs a decision goes to the agent that hired it, which
+  allows it, denies it or passes it up; what reaches you waits on the Agents page, beside every
+  agent of yours and what each is doing (Settings → Director can send every ask to you). Agents
+  file what gets in their way as papercuts/ pages in the wiki. Stop on an agent stops and
   pauses everything below it too. Chats can be starred, archived and deleted; a deleted chat's
   spend still counts.
 - **Usage** (Settings → Usage, or Usage in the account menu): what each team you manage spent,
