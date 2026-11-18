@@ -413,8 +413,8 @@ features:
       the rest, then Archived, folded, each with its tree below it and a dot for each agent
       working, asking, paused or waiting (a timer or a background command), and a menu to star,
       archive or delete it (`left-sidebar.tsx`). A
-      new chat's draft has a No memory switch under its card. Replies, stored and streaming,
-      render as markdown: `markdown.ts` parses with marked's lexer into a closed tree of its own,
+      new chat's draft has a No memory switch under its card. Replies, stored and streaming, and
+      what a brief or a report says, render as markdown: `markdown.ts` parses with marked's lexer into a closed tree of its own,
       where raw HTML stays text, an image becomes a link and a link goes only to an `https:`,
       `http:` or `mailto:` URL, and `markdown-view.tsx` renders the tree; no text becomes HTML.
       The user's own messages, thinking, tool rows and the context rows stay plain text. Briefs and

@@ -1464,7 +1464,11 @@ function AgentMessage({ entry, from }: { entry: UserEntry; from: number | null }
             {heading}
           </Link>
         )}
-        {body !== "" && <div className="agent-body">{body}</div>}
+        {body !== "" && (
+          <div className="agent-body md">
+            <Markdown text={body} />
+          </div>
+        )}
       </div>
       <div className="msg-actions">
         <CopyButton text={entry.text} />
