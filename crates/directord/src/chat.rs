@@ -82,6 +82,7 @@ use crate::timers;
 use crate::tools::{self, Delegation, Hire, NewAgent, Policy, Tool, ToolSettings, ToolsetInfo};
 use crate::web::{self, Web};
 use crate::wiki::{self, Library};
+use director_machine::terminal;
 
 mod background;
 mod fanout;
@@ -4137,7 +4138,7 @@ async fn run_tool(
         && !approved
         && !matches!(
             tool,
-            Tool::File(_) | Tool::Shell(_) | Tool::Start(_) | Tool::Python(_)
+            Tool::File(_) | Tool::Shell(_) | Tool::Start(_) | Tool::Python(_) | Tool::Terminal(_)
         )
     {
         return Ok(CallStep::Waiting(match guarded {
@@ -4145,15 +4146,25 @@ async fn run_tool(
             false => agents::Ask::Policy,
         }));
     }
-    // What the sentinel's rules make of a call it reviews: a shell command's, or a cell's.
+    // What the sentinel's rules make of a call it reviews: a shell command's, a cell's, or a
+    // terminal line's.
     let reviewed = match &tool {
         Tool::Shell(shell) => Some(sentinel::rule(&shell.command)),
         Tool::Start(start) => Some(sentinel::rule(&start.command)),
         Tool::Python(python) => Some(sentinel::python_rule(&python.code)),
+        // Keys that press no Enter run nothing in a shell; in an editor, they edit, as
+        // `files_edit` can.
+        Tool::Terminal(sent) if terminal::presses_enter(&sent.keys) => {
+            Some(sentinel::terminal_rule(&sent.keys))
+        }
         _ => None,
     };
     let python = match &tool {
         Tool::Python(python) => Some(python.clone()),
+        _ => None,
+    };
+    let sent = match &tool {
+        Tool::Terminal(sent) => Some(sent.clone()),
         _ => None,
     };
     let start = match &tool {
@@ -4174,6 +4185,7 @@ async fn run_tool(
         Tool::Start(_) => (true, machines::TOOL_TIMEOUT, false),
         Tool::Mcp { .. } => (true, machines::MCP_TIMEOUT, true),
         Tool::Python(python) => (true, python.timeout + machines::SHELL_MARGIN, true),
+        Tool::Terminal(sent) => (true, sent.wait + machines::TERMINAL_MARGIN, true),
         Tool::StopJob { job } => {
             chat.stop_job(session, call, job).await?;
             return Ok(CallStep::Answered);
@@ -4378,15 +4390,15 @@ async fn run_tool(
         }
         // Only a machine's tool gets this far: an MCP tool, offered on the chat's machine, or one
         // that parsed by its machine's name.
-        let op = match (&mcp_arguments, &python) {
-            (Some(arguments), _) => Op::McpCall {
+        let op = match (&mcp_arguments, &python, &sent) {
+            (Some(arguments), _, _) => Op::McpCall {
                 call_id: call.id.clone(),
                 tool: name.to_owned(),
                 arguments: arguments.clone(),
                 ask: policy == Policy::Ask,
                 approved,
             },
-            (None, Some(python)) => Op::Python {
+            (None, Some(python), _) => Op::Python {
                 call_id: call.id.clone(),
                 owner: sessions::owner_of(session),
                 folders: settings.folders.clone(),
@@ -4396,7 +4408,17 @@ async fn run_tool(
                 approved,
                 policy_asks_apart: true,
             },
-            (None, None) => Op::Run {
+            (None, None, Some(sent)) => Op::Terminal {
+                call_id: call.id.clone(),
+                owner: sessions::owner_of(session),
+                folders: settings.folders.clone(),
+                keys: sent.keys.clone(),
+                wait_ms: u64::try_from(sent.wait.as_millis()).unwrap_or(u64::MAX),
+                ask: policy == Policy::Ask,
+                approved,
+                policy_asks_apart: true,
+            },
+            (None, None, None) => Op::Run {
                 call_id: call.id.clone(),
                 folders: settings.folders.clone(),
                 tool: tools::machine_name(name)
@@ -8775,32 +8797,32 @@ mod tests {
         };
         assert_eq!(
             patch(json!({})).await,
-            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow", "python_run": "allow" }),
+            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow", "python_run": "allow", "terminal_send": "allow" }),
             "every tool shows, allow by default"
         );
         assert_eq!(
             patch(json!({ "tool_policies": { "files_write": "ask" } })).await,
-            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow", "python_run": "allow" })
+            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow", "python_run": "allow", "terminal_send": "allow" })
         );
         // The next PATCH names other tools: write_file keeps its policy.
         assert_eq!(
             patch(json!({ "tool_policies": { "usage_openrouter_credits": "deny", "history_search": "ask" } }))
                 .await,
-            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow", "python_run": "allow" })
+            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow", "python_run": "allow", "terminal_send": "allow" })
         );
         // Naming a tool sets it, allow included, and the others stay.
         assert_eq!(
             patch(json!({ "tool_policies": { "files_write": "allow" } })).await,
-            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow", "python_run": "allow" })
+            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow", "python_run": "allow", "terminal_send": "allow" })
         );
         // Other fields, and an empty map, leave them be.
         assert_eq!(
             patch(json!({ "model": "a/b", "hidden_toolsets": ["usage"] })).await,
-            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow", "python_run": "allow" })
+            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow", "python_run": "allow", "terminal_send": "allow" })
         );
         assert_eq!(
             patch(json!({ "tool_policies": {} })).await,
-            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow", "python_run": "allow" })
+            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow", "python_run": "allow", "terminal_send": "allow" })
         );
     }
 
@@ -9827,7 +9849,8 @@ mod tests {
                 "context_compact",
                 "web_fetch",
                 "llm_map",
-                "python_run"
+                "python_run",
+                "terminal_send"
             ]
         );
         assert_eq!(
@@ -10666,7 +10689,8 @@ mod tests {
                 ("context", "Context"),
                 ("web", "Web"),
                 ("llm", "LLM"),
-                ("python", "Python")
+                ("python", "Python"),
+                ("terminal", "Terminal")
             ]
         );
         let needs: Vec<(bool, bool, bool)> = body
@@ -10695,6 +10719,7 @@ mod tests {
                 (false, false, false),
                 (false, false, false),
                 (false, false, false),
+                (true, false, false),
                 (true, false, false)
             ]
         );
@@ -10738,7 +10763,8 @@ mod tests {
                 ("web_search", false),
                 ("web_fetch", false),
                 ("llm_map", true),
-                ("python_run", true)
+                ("python_run", true),
+                ("terminal_send", true)
             ]
         );
         assert_eq!(body[4]["tools"].as_array().unwrap().len(), 5);
@@ -11090,7 +11116,8 @@ mod tests {
             "context_compact".to_owned(),
             "web_fetch".to_owned(),
             "llm_map".to_owned(),
-            "python_run".to_owned()
+            "python_run".to_owned(),
+            "terminal_send".to_owned()
         ]));
         let got = results(&entries);
         assert_eq!(got.len(), 5, "c1 to c5 answered, c6 waiting: {got:?}");
@@ -11503,6 +11530,80 @@ mod tests {
         })
         .await
         .expect("archiving the chat ends its kernel");
+    }
+
+    #[tokio::test]
+    async fn terminal_send_is_reviewed_only_when_it_presses_enter_and_ends_with_its_chat() {
+        let send = |keys: &[&str], wait: u64| json!({ "keys": keys, "wait_seconds": wait });
+        let h = harness(vec![
+            calls_reply(&[(
+                "t1",
+                "terminal_send",
+                &send(&["echo from-the-terminal", "Enter"], 15).to_string(),
+            )]),
+            flagged(),
+            review_reply("allow", "low"),
+            calls_reply(&[(
+                "t2",
+                "terminal_send",
+                &send(&["echo only-typed"], 2).to_string(),
+            )]),
+            text_reply("Done."),
+        ])
+        .await;
+        let ws = h.files.path().join("ws");
+        let folders = json!([dunce::canonicalize(&ws).unwrap()]).to_string();
+        h.db.call(move |conn| {
+            conn.execute(
+                "UPDATE chat_sessions SET folders = ?1 WHERE id = ?2",
+                rusqlite::params![folders, SESSION],
+            )
+        })
+        .await
+        .unwrap();
+
+        let got = results(&h.say("Use the terminal.").await);
+        assert!(
+            got[0].1.lines().any(|line| line == "from-the-terminal"),
+            "{got:?}"
+        );
+        assert!(got[1].1.contains("echo only-typed"), "{got:?}");
+        let reviewed = h.fake.seen()[2].body.to_string();
+        assert!(
+            reviewed.contains("terminal_send") && reviewed.contains("echo from-the-terminal"),
+            "{reviewed}"
+        );
+        assert_eq!(
+            h.fake.seen().len(),
+            5,
+            "a call, its review's two, a call with no review, the answer"
+        );
+
+        let terminals = || {
+            h.chat
+                .env
+                .machines
+                .this_computer()
+                .unwrap()
+                .terminals
+                .owners()
+        };
+        assert_eq!(terminals(), ["chat-1"]);
+        let (status, _) = call(
+            &app(&h),
+            Method::DELETE,
+            &format!("/sessions/{SESSION}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !terminals().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("deleting the chat ends its terminal");
     }
 
     #[tokio::test]
@@ -15835,8 +15936,8 @@ mod tests {
         assert_eq!(
             session["hidden_toolsets"],
             json!([
-                "agents", "context", "history", "llm", "notes", "python", "usage", "wake", "web",
-                "wiki"
+                "agents", "context", "history", "llm", "notes", "python", "terminal", "usage",
+                "wake", "web", "wiki"
             ])
         );
         assert_eq!(

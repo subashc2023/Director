@@ -1615,6 +1615,7 @@ pub mod tests {
                     ("web_fetch", Policy::Allow),
                     ("llm_map", Policy::Allow),
                     ("python_run", Policy::Allow),
+                    ("terminal_send", Policy::Allow),
                 ])
             );
 

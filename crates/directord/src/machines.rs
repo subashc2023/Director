@@ -62,6 +62,9 @@ const CLOSE_WAIT: Duration = Duration::from_secs(5);
 pub const FOLDER_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a chat waits for a machine to run a file tool.
 pub const TOOL_TIMEOUT: Duration = Duration::from_secs(60);
+/// What a `terminal_send` may take beyond its wait: opening the terminal and its shell's first
+/// prompt, and the trip there and back.
+pub const TERMINAL_MARGIN: Duration = Duration::from_secs(30);
 /// A shell's machine has the command's own timeout plus this to answer.
 pub const SHELL_MARGIN: Duration = Duration::from_secs(10);
 /// How long a chat waits for a machine to run an MCP tool: the call's own limit

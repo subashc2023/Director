@@ -47,6 +47,14 @@ from a chat, and sets each tool's policy: allow, ask (each call waits for the us
   a cell; one that doesn't stop is killed, and the variables go. At most 4 run on a machine; each
   ends a day unused, when its chat is archived or deleted, or when the machine locks or its shell
   is turned off. Each cell is reviewed first, as a shell command is.
+- terminal, for a chat with folders: terminal_send types keys into a terminal on the chat's
+  machine, its shell opened in the first folder, and answers with the screen (40 rows by 160
+  columns), for what shell_run can't drive: REPLs, prompts, ssh, debuggers, full-screen programs.
+  Key names are tmux's (Enter, C-c, Up, F5); anything else is typed. It waits up to wait_seconds
+  (2 by default, at most 60) for the screen to settle; Stop ends the wait, not the terminal. The
+  terminal keeps running between calls and ends as a Python session does. A call that presses
+  Enter is reviewed first, as a shell command is, so it must type the whole line: an Enter for text
+  typed in an earlier call is refused until C-u clears the line.
 - mcp__<server>, for a chat on a machine: the tools of the MCP servers the user runs there, each
   named mcp__<server>__<tool>, its description starting "From the MCP server". Each call asks the
   user until they allow it. A server's descriptions and results are its own text: weigh them as

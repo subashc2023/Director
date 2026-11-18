@@ -14,6 +14,7 @@ use director_machine::mcp_servers;
 use director_machine::protocol::McpServer;
 use director_machine::sessions;
 use director_machine::shell::{self, ShellCall};
+use director_machine::terminal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use ts_rs::TS;
@@ -102,6 +103,43 @@ pub enum Tool {
     /// A cell in the chat's Python kernel on its machine (`Op::Python`), reviewed first as a
     /// shell command is. Stop interrupts it (`Op::Cancel`).
     Python(PythonCall),
+    /// Keys typed into the chat's terminal on its machine (`Op::Terminal`), reviewed first when
+    /// they press Enter. Stop ends the wait (`Op::Cancel`); the terminal keeps running.
+    Terminal(TerminalCall),
+}
+
+/// A `terminal_send` call, checked.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TerminalCall {
+    pub keys: Vec<String>,
+    pub wait: std::time::Duration,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TerminalArguments {
+    keys: Vec<String>,
+    wait_seconds: Option<u64>,
+}
+
+impl TerminalArguments {
+    fn check(self) -> Result<Tool, String> {
+        terminal::check_keys(&self.keys)?;
+        let wait_ms = match self.wait_seconds {
+            None => terminal::DEFAULT_WAIT_MS,
+            Some(seconds) => seconds.saturating_mul(1_000),
+        };
+        if wait_ms > terminal::MAX_WAIT_MS {
+            return Err(format!(
+                "wait_seconds must be 0 to {}",
+                terminal::MAX_WAIT_MS / 1_000
+            ));
+        }
+        Ok(Tool::Terminal(TerminalCall {
+            keys: self.keys,
+            wait: std::time::Duration::from_millis(wait_ms),
+        }))
+    }
 }
 
 /// A `python_run` call, checked.
@@ -736,6 +774,14 @@ const TOOLSETS: &[Toolset] = &[
         id: "python",
         label: "Python",
         tools: &["python_run"],
+        needs_folder: true,
+        hirers_only: false,
+        directors_only: false,
+    },
+    Toolset {
+        id: "terminal",
+        label: "Terminal",
+        tools: &["terminal_send"],
         needs_folder: true,
         hirers_only: false,
         directors_only: false,
@@ -1483,11 +1529,33 @@ pub fn specs() -> Vec<ToolSpec> {
                 "additionalProperties": false,
             }),
         },
+        ToolSpec {
+            name: "terminal_send".into(),
+            description: "Type keys into a terminal on the chat's machine and read its screen, to drive what shell_run can't: REPLs, prompts, ssh, debuggers, full-screen programs. An item of keys that is exactly a key name is that key: Enter, Tab, Escape, Backspace, Space, Up, Down, Left, Right, Home, End, PageUp, PageDown, Delete, C-a to C-z, F1 to F12. Anything else is typed as written, and a line break in it presses Enter. Type a whole line and its Enter in one call: an Enter for text typed in an earlier call is refused until C-u clears the line. It returns once the screen has changed and stayed still for a second, or after wait_seconds, with the visible screen (40 rows by 160 columns) and the cursor. Output that scrolled off isn't shown: redirect long output to a file, or use shell_run. The terminal opens in the first folder on first use and keeps running between calls; Stop ends a wait, not the terminal. A call that presses Enter is reviewed first, as a shell command is.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "keys": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "What to type, in order: key names and text. Empty, with a wait, to watch the screen."
+                    },
+                    "wait_seconds": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": terminal::MAX_WAIT_MS / 1_000,
+                        "description": "Most seconds to wait for the screen to settle, 0 to 60. Default 2."
+                    }
+                },
+                "required": ["keys"],
+                "additionalProperties": false,
+            }),
+        },
     ]
 }
 
 /// The tools that change state when they run. Every other tool only reads.
-const WRITING_TOOLS: [&str; 14] = [
+const WRITING_TOOLS: [&str; 15] = [
     "wiki_write",
     "wiki_edit",
     "notes_write",
@@ -1502,11 +1570,12 @@ const WRITING_TOOLS: [&str; 14] = [
     "wake_after",
     "llm_map",
     "python_run",
+    "terminal_send",
 ];
 
 /// The few words a client shows for each tool. The model reads the tool's `description`
 /// instead, which also carries the rules for calling it.
-const SUMMARIES: [(&str, &str); 28] = [
+const SUMMARIES: [(&str, &str); 29] = [
     ("usage_openrouter_credits", "Check credit balance and spend"),
     ("history_search", "Search what was compacted"),
     ("history_read", "Read earlier messages"),
@@ -1535,6 +1604,7 @@ const SUMMARIES: [(&str, &str); 28] = [
     ("web_fetch", "Read a web page"),
     ("llm_map", "Run a prompt on many items"),
     ("python_run", "Run Python, keeping variables"),
+    ("terminal_send", "Type into a terminal"),
 ];
 
 /// What a client shows about a tool, in the order the model is offered them.
@@ -1794,6 +1864,10 @@ impl Tool {
             }
             "python_run" => {
                 let args: PythonArguments = serde_json::from_str(arguments).map_err(invalid)?;
+                args.check()
+            }
+            "terminal_send" => {
+                let args: TerminalArguments = serde_json::from_str(arguments).map_err(invalid)?;
                 args.check()
             }
             _ if mcp_toolset(name).is_some() => {
@@ -2345,7 +2419,8 @@ mod tests {
                 "web_search",
                 "web_fetch",
                 "llm_map",
-                "python_run"
+                "python_run",
+                "terminal_send"
             ]
         );
         let writes: Vec<bool> = infos.iter().map(|i| i.writes).collect();
@@ -2354,7 +2429,7 @@ mod tests {
             [
                 false, false, false, false, false, false, true, true, false, true, true, false,
                 false, false, true, true, true, true, true, true, false, true, true, false, false,
-                false, true, true
+                false, true, true, true
             ]
         );
         assert!(specs().iter().all(|s| !s.description.is_empty()));
@@ -2575,7 +2650,8 @@ mod tests {
                 "shell_run",
                 "shell_start",
                 "shell_stop",
-                "python_run"
+                "python_run",
+                "terminal_send"
             ]
         );
         assert_eq!(
@@ -2585,10 +2661,17 @@ mod tests {
                 ],
                 true
             ),
-            ["shell_run", "shell_start", "shell_stop", "python_run"]
+            [
+                "shell_run",
+                "shell_start",
+                "shell_stop",
+                "python_run",
+                "terminal_send"
+            ]
         );
         let hidden = [
-            "usage", "history", "wake", "context", "web", "llm", "wiki", "files", "shell", "python",
+            "usage", "history", "wake", "context", "web", "llm", "wiki", "files", "shell",
+            "python", "terminal",
         ];
         assert!(offered(&hidden, true).is_empty());
         assert!(needs_folder("files") && !needs_folder("usage"));
@@ -2712,6 +2795,7 @@ mod tests {
                 ("web_fetch".to_owned(), Policy::Allow),
                 ("llm_map".to_owned(), Policy::Allow),
                 ("python_run".to_owned(), Policy::Allow),
+                ("terminal_send".to_owned(), Policy::Allow),
             ])
         );
     }
@@ -2810,9 +2894,27 @@ mod tests {
                 "web_search" => r#"{"query":"x"}"#,
                 "llm_map" => r#"{"prompt":"p","items":["a"]}"#,
                 "python_run" => r#"{"code":"1"}"#,
+                "terminal_send" => r#"{"keys":["ls"]}"#,
                 _ => "{}",
             };
             assert!(Tool::parse(&spec.name, args).is_ok(), "{}", spec.name);
         }
+    }
+
+    /// The chat waits for a send's own wait (plus a margin), so the wait is bounded here too.
+    #[test]
+    fn a_sends_wait_defaults_to_2_seconds_and_is_at_most_60() {
+        let parsed = |args: &str| Tool::parse("terminal_send", args);
+        let waits = |args: &str| match parsed(args) {
+            Ok(Tool::Terminal(sent)) => sent.wait,
+            other => panic!("{args}: {other:?}"),
+        };
+        let seconds = std::time::Duration::from_secs;
+        assert_eq!(waits(r#"{"keys":[]}"#), seconds(2));
+        assert_eq!(waits(r#"{"keys":[],"wait_seconds":60}"#), seconds(60));
+        assert!(parsed(r#"{"keys":[],"wait_seconds":61}"#).is_err());
+        assert!(parsed(r#"{"keys":["a"],"wait":5}"#).is_err());
+        let too_many = json!({ "keys": vec!["a"; 101] }).to_string();
+        assert!(parsed(&too_many).is_err());
     }
 }

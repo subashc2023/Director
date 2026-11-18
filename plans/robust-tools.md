@@ -740,3 +740,21 @@ need no new `director-machine`, so they can deploy first.
     `harness_runs::the_lock_stops_a_running_harness` failed there before that (it got "started",
     expected "reply"); it passed on the commit before this plan and in every run since, and its
     file isn't touched here, so it's left as a flaky test to look at (Follow-ups).
+- **A fix to step 9, found in step 12.** `python_rule` didn't deny `os.system('rm -rf ~')`: the
+  recursive-delete check wants `rm` as a part's first word, and with quotes as spaces the first
+  word is `os.system(`. Each one-line string in a cell now goes through the shell's rules too, and
+  a hardline in any of them wins. A cell that only holds such a string (`print('rm -rf ~')`) is
+  denied too, as one holding `mkfs` already was.
+- **Step 12, `terminal_send`.**
+  - The rules read a send's text as the terminal gets it, with a cell's rules (the shell's and
+    Python's), since the line may go to a REPL. Pieces typed one after another are one line: I had
+    first joined them with spaces, which `["r", "m -rf ~", "Enter"]` would have slipped past.
+  - A send that presses Enter along with a key that may edit or recall the line (Tab, Backspace,
+    the arrows, Up, C-r, or a control character typed as text) goes straight to the reviewer, as
+    the line that runs isn't only the text the send shows; the reviewer's prompt says so.
+  - A send without Enter isn't reviewed: it runs nothing in a shell, and in an editor it edits, as
+    `files_edit` can. The machine's whole-line rule keeps that text from being run by a bare Enter
+    later.
+  - The server bounds the wait too (60 s), since the chat waits for it plus 30 s.
+  - Tests that list every tool or toolset were extended with the new one; nothing else changed in
+    them.

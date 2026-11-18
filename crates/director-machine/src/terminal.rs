@@ -155,15 +155,26 @@ pub fn presses_enter(keys: &[String]) -> bool {
     })
 }
 
-/// The text `keys` type, its key names left out: what the sentinel's rules read.
-pub fn typed_text(keys: &[String]) -> String {
-    keys.iter()
-        .filter_map(|item| match key(item) {
-            Key::Text(text) => Some(text),
-            Key::Named(_) => None,
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+/// The text `keys` type, as the terminal gets it, each key name a line break: what the
+/// sentinel's rules read. With whether it is all that runs: not when a key other than Enter, C-c
+/// or C-u, or a control character typed as text, is in it, since those may edit or recall the
+/// line (Tab, Backspace, the arrows, history, C-r, C-y).
+pub fn typed_text(keys: &[String]) -> (String, bool) {
+    let (mut text, mut exact) = (String::new(), true);
+    for item in keys {
+        match key(item) {
+            Key::Named(named) => {
+                exact &= is_enter(&named) || is_clear(&named);
+                text.push('\n');
+            }
+            Key::Text(typed) => {
+                let typed = typed.replace("\r\n", "\n").replace('\r', "\n");
+                exact &= !typed.chars().any(|c| c.is_control() && c != '\n');
+                text.push_str(&typed);
+            }
+        }
+    }
+    (text, exact)
 }
 
 /// Why `keys` can't be sent, if they can't: too many, or too much text.
@@ -565,7 +576,27 @@ mod tests {
         assert!(presses_enter(&keys(&["a\n"])));
         assert!(presses_enter(&keys(&["C-m"])) && presses_enter(&keys(&["C-j"])));
         assert!(!presses_enter(&keys(&["vim notes.md", "Escape", ":wq"])));
-        assert_eq!(typed_text(&keys(&["rm -rf ~", "Enter"])), "rm -rf ~");
+    }
+
+    #[test]
+    fn the_rules_read_the_text_as_typed_and_know_when_keys_may_change_it() {
+        let text = |items: &[&str]| typed_text(&keys(items));
+        // Pieces typed one after another are one line.
+        assert_eq!(
+            text(&["r", "m -rf ~", "Enter"]),
+            ("rm -rf ~\n".to_owned(), true)
+        );
+        assert_eq!(text(&["a\r\nb", "C-u", "c"]), ("a\nb\nc".to_owned(), true));
+        for edits in [
+            &["rm -rf /ho", "Tab", "Enter"][..],
+            &["rmx", "Backspace", " -rf ~", "Enter"],
+            &["Up", "Enter"],
+            &["C-r", "rm", "Enter"],
+            &["rmx\x7f -rf ~\n"],
+            &["rm -rf /ho\t\n"],
+        ] {
+            assert!(!text(edits).1, "{edits:?}");
+        }
     }
 
     #[test]
