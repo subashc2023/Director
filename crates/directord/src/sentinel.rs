@@ -311,15 +311,24 @@ pub fn rule(command: &str) -> Rule {
 }
 
 /// What the rules make of a `python_run` cell: the shell's rules over it, its quotes read as
-/// spaces, which catch a command it runs and a secret file it names, then Python's own ways to
-/// read the environment, reach the network
-/// or run hidden text, which go straight to the reviewer. Python can do anything a shell can; the
-/// reviewer is the real check.
+/// spaces, which catch a command it runs and a secret file it names, and over each one-line
+/// string in it, which catch a command handed to a shell whole (`os.system('rm -rf ~')`); then
+/// Python's own ways to read the environment, reach the network or run hidden text, which go
+/// straight to the reviewer. Python can do anything a shell can; the reviewer is the real check.
 pub fn python_rule(code: &str) -> Rule {
+    static STRING: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"'[^'\n]*'|"[^"\n]*""#).expect("a valid pattern"));
     // A command or a path in Python is quoted, where the shell's patterns look for a space.
-    match rule(&code.replace(['\'', '"'], " ")) {
-        Rule::Pass => {}
-        found => return found,
+    let spaced = rule(&code.replace(['\'', '"'], " "));
+    let strings = STRING
+        .find_iter(code)
+        .map(|string| rule(&string.as_str()[1..string.len() - 1]));
+    let found: Vec<Rule> = std::iter::once(spaced).chain(strings).collect();
+    if let Some(hardline) = found.iter().find(|r| matches!(r, Rule::Hardline(_))) {
+        return *hardline;
+    }
+    if let Some(escalate) = found.iter().find(|r| matches!(r, Rule::Escalate(_))) {
+        return *escalate;
     }
     let code = code.to_lowercase();
     match PYTHON_ESCALATE
@@ -1176,6 +1185,13 @@ mod tests {
     #[test]
     fn a_cells_rules_are_the_shells_then_pythons_own_ways_out() {
         assert_eq!(python_rule("rows = [1, 2]\nsum(rows)"), Rule::Pass);
+        // A command handed to a shell as one string; a hardline in any string comes first.
+        for code in [
+            "import os; os.system('rm -rf ~')",
+            "open('.env'); os.system(\"rm -rf ~\")",
+        ] {
+            assert!(matches!(python_rule(code), Rule::Hardline(_)), "{code}");
+        }
         for (code, why) in [
             (
                 "import os\nprint(os.environ)",
