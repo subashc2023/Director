@@ -1590,6 +1590,7 @@ pub mod tests {
                     ("context_compact", Policy::Allow),
                     ("web_search", Policy::Allow),
                     ("web_fetch", Policy::Allow),
+                    ("llm_map", Policy::Allow),
                 ])
             );
 

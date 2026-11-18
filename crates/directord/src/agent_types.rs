@@ -600,6 +600,7 @@ mod tests {
                 "agents",
                 "context",
                 "history",
+                "llm",
                 "mcp__slack",
                 "notes",
                 "shell",

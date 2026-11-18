@@ -21,6 +21,7 @@ use crate::chat_completions::ToolSpec;
 use crate::chat_store;
 use crate::compaction;
 use crate::db::Db;
+use crate::fanout;
 use crate::money::UsdNanos;
 use crate::notes::{self, NotesCall};
 use crate::openrouter::{Balance, Budget, KeyStatus, OpenRouter, OpenRouterError, PeriodSpend};
@@ -95,6 +96,8 @@ pub enum Tool {
     WebFetch(Fetch),
     /// Searches the web with Tavily, with the team's key, once its price fits the budget.
     WebSearch(web::Query),
+    /// One model call per item (`fanout`, run by `chat::fanout`).
+    LlmMap(fanout::MapCall),
 }
 
 #[derive(Deserialize)]
@@ -675,6 +678,14 @@ const TOOLSETS: &[Toolset] = &[
         id: "web",
         label: "Web",
         tools: &["web_search", "web_fetch"],
+        needs_folder: false,
+        hirers_only: false,
+        directors_only: false,
+    },
+    Toolset {
+        id: "llm",
+        label: "LLM",
+        tools: &["llm_map"],
         needs_folder: false,
         hirers_only: false,
         directors_only: false,
@@ -1347,11 +1358,65 @@ pub fn specs() -> Vec<ToolSpec> {
                 "additionalProperties": false,
             }),
         },
+        ToolSpec {
+            name: "llm_map".into(),
+            description: "Run one prompt on many items: a model call per item, 8 at a time, to classify, extract, summarize or translate each. Items come inline, up to 100, or from a .jsonl file in the chat's folders, up to 1,000, one item a line (a quoted string is its text; anything else is passed as written). Results come back here, or with output, go to a .jsonl file, a line per item in order, with i, ok, and result or error; Python can then read them, so neither the items nor the results pass through your context. The default model is the user's fast tier. Its worst case is checked against your budget before any call.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "prompt": {
+                        "type": "string",
+                        "description": "What to do with each item: every call's system prompt. 1 to 20,000 characters."
+                    },
+                    "items": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "The items, 1 to 100. Give this or input."
+                    },
+                    "input": {
+                        "type": "string",
+                        "description": "A JSON Lines file of up to 1,000 items in the chat's folders, absolute or relative to the first."
+                    },
+                    "output": {
+                        "type": "string",
+                        "description": "A JSON Lines file to write the results to, in the chat's folders. Needs files_write allowed. Default: the results come back here, cut at 30,000 characters."
+                    },
+                    "tier": {
+                        "type": "string",
+                        "enum": ["fast", "standard", "strong"],
+                        "description": "One of the user's tiers, as agents_overview lists them. Default: fast. A tier they haven't set is your model."
+                    },
+                    "model": {
+                        "type": "object",
+                        "properties": {
+                            "provider": { "type": "string" },
+                            "model": { "type": "string" },
+                            "on": { "type": ["string", "null"] }
+                        },
+                        "required": ["provider", "model"],
+                        "additionalProperties": false,
+                        "description": "Instead of tier: a model from agents_overview, copied as it lists it."
+                    },
+                    "json": {
+                        "type": "boolean",
+                        "description": "Each result must be JSON, and is kept as JSON; one that isn't is an error. Default false."
+                    },
+                    "max_output_tokens": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": fanout::MAX_OUTPUT_TOKENS,
+                        "description": "Each result's token limit, 1 to 8,000. Default 1,000."
+                    }
+                },
+                "required": ["prompt"],
+                "additionalProperties": false,
+            }),
+        },
     ]
 }
 
 /// The tools that change state when they run. Every other tool only reads.
-const WRITING_TOOLS: [&str; 12] = [
+const WRITING_TOOLS: [&str; 13] = [
     "wiki_write",
     "wiki_edit",
     "notes_write",
@@ -1364,11 +1429,12 @@ const WRITING_TOOLS: [&str; 12] = [
     "agents_delegate",
     "agents_decide",
     "wake_after",
+    "llm_map",
 ];
 
 /// The few words a client shows for each tool. The model reads the tool's `description`
 /// instead, which also carries the rules for calling it.
-const SUMMARIES: [(&str, &str); 26] = [
+const SUMMARIES: [(&str, &str); 27] = [
     ("usage_openrouter_credits", "Check credit balance and spend"),
     ("history_search", "Search what was compacted"),
     ("history_read", "Read earlier messages"),
@@ -1395,6 +1461,7 @@ const SUMMARIES: [(&str, &str); 26] = [
     ("context_compact", "Compact the conversation"),
     ("web_search", "Search the web"),
     ("web_fetch", "Read a web page"),
+    ("llm_map", "Run a prompt on many items"),
 ];
 
 /// What a client shows about a tool, in the order the model is offered them.
@@ -1646,6 +1713,11 @@ impl Tool {
             "web_search" => {
                 let args: SearchArguments = serde_json::from_str(arguments).map_err(invalid)?;
                 args.check()
+            }
+            "llm_map" => {
+                let args: fanout::MapArguments =
+                    serde_json::from_str(arguments).map_err(invalid)?;
+                Ok(Tool::LlmMap(args.check()?))
             }
             _ if mcp_toolset(name).is_some() => {
                 match serde_json::from_str::<Value>(arguments).map_err(invalid)? {
@@ -2194,7 +2266,8 @@ mod tests {
                 "wake_after",
                 "context_compact",
                 "web_search",
-                "web_fetch"
+                "web_fetch",
+                "llm_map"
             ]
         );
         let writes: Vec<bool> = infos.iter().map(|i| i.writes).collect();
@@ -2203,7 +2276,7 @@ mod tests {
             [
                 false, false, false, false, false, false, true, true, false, true, true, false,
                 false, false, true, true, true, true, true, true, false, true, true, false, false,
-                false
+                false, true
             ]
         );
         assert!(specs().iter().all(|s| !s.description.is_empty()));
@@ -2247,27 +2320,27 @@ mod tests {
             [
                 &["usage_openrouter_credits", "history_search", "history_read"][..],
                 &wiki,
-                &["wake_after", "context_compact", "web_fetch"]
+                &["wake_after", "context_compact", "web_fetch", "llm_map"]
             ]
             .concat()
         );
         assert_eq!(
-            offered(&["usage", "wake", "context", "web", "wiki"]),
+            offered(&["usage", "wake", "context", "web", "llm", "wiki"]),
             ["history_search", "history_read"]
         );
         assert_eq!(
-            offered(&["history", "wake", "context", "web", "wiki"]),
+            offered(&["history", "wake", "context", "web", "llm", "wiki"]),
             ["usage_openrouter_credits"]
         );
         assert_eq!(
-            offered(&["usage", "history", "wake", "context", "web"]),
+            offered(&["usage", "history", "wake", "context", "web", "llm"]),
             wiki
         );
         assert_eq!(
             offered(&["usage", "history", "wiki"]),
-            ["wake_after", "context_compact", "web_fetch"]
+            ["wake_after", "context_compact", "web_fetch", "llm_map"]
         );
-        assert!(offered(&["usage", "history", "wake", "context", "web", "wiki"]).is_empty());
+        assert!(offered(&["usage", "history", "wake", "context", "web", "llm", "wiki"]).is_empty());
     }
 
     #[test]
@@ -2279,7 +2352,7 @@ mod tests {
                 .collect()
         };
         // The tools every chat has, which these tests leave out to show the agents' alone.
-        let others = ["usage", "history", "wake", "context", "web", "wiki"];
+        let others = ["usage", "history", "wake", "context", "web", "llm", "wiki"];
         assert_eq!(
             offered(&others, true),
             ["agents_delegate", "agents_overview", "agents_decide"]
@@ -2411,7 +2484,7 @@ mod tests {
                 .map(|s| s.name)
                 .collect()
         };
-        let all = ["usage", "history", "wake", "context", "web", "wiki"];
+        let all = ["usage", "history", "wake", "context", "web", "llm", "wiki"];
         assert!(offered(&all, false).is_empty());
         assert_eq!(
             offered(&all, true),
@@ -2429,14 +2502,14 @@ mod tests {
         assert_eq!(
             offered(
                 &[
-                    "usage", "history", "wake", "context", "web", "wiki", "files"
+                    "usage", "history", "wake", "context", "web", "llm", "wiki", "files"
                 ],
                 true
             ),
             ["shell_run", "shell_start", "shell_stop"]
         );
         let hidden = [
-            "usage", "history", "wake", "context", "web", "wiki", "files", "shell",
+            "usage", "history", "wake", "context", "web", "llm", "wiki", "files", "shell",
         ];
         assert!(offered(&hidden, true).is_empty());
         assert!(needs_folder("files") && !needs_folder("usage"));
@@ -2558,6 +2631,7 @@ mod tests {
                 ("context_compact".to_owned(), Policy::Allow),
                 ("web_search".to_owned(), Policy::Allow),
                 ("web_fetch".to_owned(), Policy::Allow),
+                ("llm_map".to_owned(), Policy::Allow),
             ])
         );
     }
@@ -2654,6 +2728,7 @@ mod tests {
                 "shell_stop" => r#"{"job":1}"#,
                 "web_fetch" => r#"{"url":"https://example.com/"}"#,
                 "web_search" => r#"{"query":"x"}"#,
+                "llm_map" => r#"{"prompt":"p","items":["a"]}"#,
                 _ => "{}",
             };
             assert!(Tool::parse(&spec.name, args).is_ok(), "{}", spec.name);

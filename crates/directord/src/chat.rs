@@ -84,6 +84,7 @@ use crate::web::{self, Web};
 use crate::wiki::{self, Library};
 
 mod background;
+mod fanout;
 mod harness_turn;
 mod hiring;
 
@@ -4275,6 +4276,7 @@ async fn run_tool(
             search(chat, session, settings, call, &query).await?;
             return Ok(CallStep::Answered);
         }
+        Tool::LlmMap(map) => return chat.llm_map(session, settings, call, map, stop).await,
         // The turn compacts once the step's results are in, finding the ask in its result
         // (`chat_store::compaction_asked`).
         Tool::Compact { .. } => {
@@ -5483,7 +5485,8 @@ mod tests {
                 "wiki_edit",
                 "wake_after",
                 "context_compact",
-                "web_fetch"
+                "web_fetch",
+                "llm_map"
             ]
         );
     }
@@ -8522,7 +8525,8 @@ mod tests {
                 "agents_decide",
                 "wake_after",
                 "context_compact",
-                "web_fetch"
+                "web_fetch",
+                "llm_map"
             ]
         );
         assert_eq!(kinds(&h.transcript_of(2).await), ["user", "assistant"]);
@@ -8727,32 +8731,32 @@ mod tests {
         };
         assert_eq!(
             patch(json!({})).await,
-            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow" }),
+            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow" }),
             "every tool shows, allow by default"
         );
         assert_eq!(
             patch(json!({ "tool_policies": { "files_write": "ask" } })).await,
-            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow" })
+            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow" })
         );
         // The next PATCH names other tools: write_file keeps its policy.
         assert_eq!(
             patch(json!({ "tool_policies": { "usage_openrouter_credits": "deny", "history_search": "ask" } }))
                 .await,
-            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow" })
+            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow" })
         );
         // Naming a tool sets it, allow included, and the others stay.
         assert_eq!(
             patch(json!({ "tool_policies": { "files_write": "allow" } })).await,
-            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow" })
+            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow" })
         );
         // Other fields, and an empty map, leave them be.
         assert_eq!(
             patch(json!({ "model": "a/b", "hidden_toolsets": ["usage"] })).await,
-            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow" })
+            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow" })
         );
         assert_eq!(
             patch(json!({ "tool_policies": {} })).await,
-            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow" })
+            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow" })
         );
     }
 
@@ -9442,7 +9446,8 @@ mod tests {
                 "wiki_edit",
                 "wake_after",
                 "context_compact",
-                "web_fetch"
+                "web_fetch",
+                "llm_map"
             ]
         );
         let prompt = h.request_messages(0)[0]["content"]
@@ -9482,7 +9487,7 @@ mod tests {
         )
         .await;
         h.say("one").await;
-        assert_eq!(h.request_tools(0).unwrap().len(), 11);
+        assert_eq!(h.request_tools(0).unwrap().len(), 12);
         h.say_in(other, "two").await;
         assert_eq!(
             h.request_tools(1).unwrap(),
@@ -9496,7 +9501,8 @@ mod tests {
                 "wiki_edit",
                 "wake_after",
                 "context_compact",
-                "web_fetch"
+                "web_fetch",
+                "llm_map"
             ]
         );
     }
@@ -9508,7 +9514,7 @@ mod tests {
             &app(&h),
             Method::PATCH,
             &format!("/sessions/{SESSION}"),
-            Some(json!({ "hidden_toolsets": ["usage", "history", "wake", "wiki", "context", "web"] })),
+            Some(json!({ "hidden_toolsets": ["usage", "history", "wake", "wiki", "context", "web", "llm"] })),
         )
         .await;
         h.say("hi").await;
@@ -9576,6 +9582,7 @@ mod tests {
             "wake_after",
             "context_compact",
             "web_fetch",
+            "llm_map",
         ];
         assert_eq!(h.request_tools(0).unwrap(), history);
         assert_eq!(
@@ -9658,6 +9665,7 @@ mod tests {
             "wake_after",
             "context_compact",
             "web_fetch",
+            "llm_map",
         ];
         assert_eq!(names, offered);
 
@@ -9773,7 +9781,8 @@ mod tests {
                 "shell_stop",
                 "wake_after",
                 "context_compact",
-                "web_fetch"
+                "web_fetch",
+                "llm_map"
             ]
         );
         assert_eq!(
@@ -10306,6 +10315,228 @@ mod tests {
         assert_eq!(got[1].1, format!("{made_up}\n\nplain text"));
     }
 
+    /// The item each of the fake's requests `calls` carried, and the reply it got: requests and
+    /// replies pair in the order the requests came.
+    fn mapped_items(
+        h: &Harness,
+        calls: std::ops::Range<usize>,
+        replies: &[&str],
+    ) -> Vec<(String, String)> {
+        calls
+            .zip(replies)
+            .map(|(n, reply)| {
+                let item = h.request_messages(n)[1]["content"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                (item, (*reply).to_owned())
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn llm_map_calls_the_model_once_an_item_and_returns_the_results_in_order() {
+        let map = json!({ "prompt": "Upper-case it.", "items": ["a", "b", "c"] }).to_string();
+        let h = harness(vec![
+            calls_reply(&[("c1", "llm_map", &map)]),
+            text_reply("R1"),
+            text_reply("R2"),
+            text_reply("R3"),
+            text_reply("Mapped."),
+        ])
+        .await;
+        let got = results(&h.say("Map them.").await);
+
+        assert_eq!(h.request_messages(1)[0]["content"], "Upper-case it.");
+        let mut by_item = mapped_items(&h, 1..4, &["R1", "R2", "R3"]);
+        by_item.sort();
+        let lines: Vec<String> = by_item
+            .iter()
+            .enumerate()
+            .map(|(i, (_, reply))| format!(r#"{{"i":{i},"ok":true,"result":"{reply}"}}"#))
+            .collect();
+        let (summary, rest) = got[0].1.split_once('\n').unwrap();
+        assert!(
+            summary.starts_with("3 of 3 items done on OpenRouter vendor/model, for $"),
+            "{summary}"
+        );
+        assert_eq!(rest, lines.join("\n"));
+        assert!(!got[0].2);
+        let spent =
+            h.db.call(|conn| {
+                conn.query_row(
+                    "SELECT provider, model, calls, cost_nanos, prompt_tokens FROM tool_spend",
+                    [],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, i64>(2)?,
+                            row.get::<_, i64>(3)?,
+                            row.get::<_, i64>(4)?,
+                        ))
+                    },
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            spent,
+            (
+                "openrouter".into(),
+                "vendor/model".into(),
+                3,
+                3 * 12_500,
+                300
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn llm_map_never_has_more_than_8_calls_in_flight() {
+        let items: Vec<String> = (0..10).map(|i| format!("item {i}")).collect();
+        let map = json!({ "prompt": "p", "items": items }).to_string();
+        let g = gated((0..10).map(|i| text_reply(&format!("R{i}"))).collect());
+        let mut script = vec![calls_reply(&[("c1", "llm_map", &map)])];
+        script.extend(g.replies);
+        script.push(text_reply("Done."));
+        let h = harness(script).await;
+        h.chat
+            .send(h.user, SESSION, "go".into(), None)
+            .await
+            .unwrap();
+        for i in 0..8 {
+            g.arrived.wait(i).await;
+        }
+        let ninth = tokio::time::timeout(Duration::from_millis(300), g.arrived.0[8].notified());
+        assert!(
+            ninth.await.is_err(),
+            "a ninth call started with 8 in flight"
+        );
+        g.gates[0].notify_one();
+        g.arrived.wait(8).await;
+        for gate in &g.gates[1..] {
+            gate.notify_one();
+        }
+        h.ended(SESSION).await;
+        let got = results(&h.transcript().await);
+        assert!(got[0].1.starts_with("10 of 10 items done"), "{got:?}");
+    }
+
+    #[tokio::test]
+    async fn stop_during_llm_map_keeps_the_finished_items_and_cuts_the_rest() {
+        let map = json!({ "prompt": "p", "items": ["a", "b", "c"] }).to_string();
+        let g = gated(vec![text_reply("R0"), text_reply("R1"), text_reply("R2")]);
+        let mut script = vec![calls_reply(&[("c1", "llm_map", &map)])];
+        script.extend(g.replies);
+        let h = harness(script).await;
+        h.chat
+            .send(h.user, SESSION, "go".into(), None)
+            .await
+            .unwrap();
+        for i in 0..3 {
+            g.arrived.wait(i).await;
+        }
+        g.gates[0].notify_one();
+        // Time for the released reply to land; the others hold until they are cut.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        h.chat.stop(h.user, SESSION).await.unwrap();
+        h.ended(SESSION).await;
+
+        let got = results(&h.transcript().await);
+        let (summary, lines) = got[0].1.split_once('\n').unwrap();
+        assert!(summary.starts_with("1 of 3 items done"), "{summary}");
+        assert_eq!(lines.matches("stopped while the model replied").count(), 2);
+        let calls =
+            h.db.call(|conn| {
+                conn.query_row("SELECT calls FROM tool_spend", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(calls, 3, "the finished call and the two cut are paid for");
+    }
+
+    #[tokio::test]
+    async fn llm_map_reads_its_items_from_a_file_and_writes_its_results_to_one() {
+        let map = json!({ "prompt": "p", "input": "items.jsonl", "output": "out/results.jsonl",
+                          "json": true })
+        .to_string();
+        let h = harness(vec![
+            calls_reply(&[("c1", "llm_map", &map)]),
+            text_reply("{\"n\": 1}"),
+            text_reply("not json"),
+            text_reply("Wrote them."),
+        ])
+        .await;
+        let ws = dunce::canonicalize(h.files.path().join("ws")).unwrap();
+        std::fs::write(ws.join("items.jsonl"), "\"first\"\n{\"second\": 2}\n").unwrap();
+        let folders = json!([ws]).to_string();
+        h.db.call(move |conn| {
+            conn.execute(
+                "UPDATE chat_sessions SET folders = ?1 WHERE id = ?2",
+                rusqlite::params![folders, SESSION],
+            )
+        })
+        .await
+        .unwrap();
+        let got = results(&h.say("Map the file.").await);
+
+        assert_eq!(
+            got[0].1,
+            "1 of 2 items done on OpenRouter vendor/model, for $0.000025. The results are in \
+             out/results.jsonl, a line per item in order."
+        );
+        let pairs = mapped_items(&h, 1..3, &["{\"n\": 1}", "not json"]);
+        let first_ok = pairs
+            .iter()
+            .any(|(item, reply)| item == "first" && reply.starts_with('{'));
+        let written = std::fs::read_to_string(ws.join("out").join("results.jsonl")).unwrap();
+        let lines: Vec<Value> = written
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let (good, bad) = if first_ok { (0, 1) } else { (1, 0) };
+        assert_eq!(
+            lines[good],
+            json!({ "i": good, "ok": true, "result": { "n": 1 } })
+        );
+        assert_eq!(lines[bad]["ok"], false);
+        assert!(
+            lines[bad]["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("not JSON")
+        );
+    }
+
+    #[tokio::test]
+    async fn llm_map_refuses_a_map_whose_worst_case_the_allowance_cant_hold() {
+        let map = json!({ "prompt": "p", "items": ["a", "b", "c"] }).to_string();
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            calls_reply(&[("c1", "llm_map", &map)]),
+            text_reply("Too dear."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        // Three replies of up to 1,000 tokens at $5 a million: $0.015 at least.
+        make_foreman(&h, SESSION, 10_000_000).await;
+        let got = results(&h.say("Map them.").await);
+        assert!(
+            got[0]
+                .1
+                .starts_with("not run: the map could cost up to $0.015"),
+            "{got:?}"
+        );
+        assert_eq!(
+            h.fake.seen().len(),
+            3,
+            "the prices, then two turn calls: no map call"
+        );
+    }
+
     #[tokio::test]
     async fn compacting_a_short_chat_says_there_is_nothing_to_compact() {
         let h = harness(vec![text_reply("hi")]).await;
@@ -10388,7 +10619,8 @@ mod tests {
                 ("agents", "Agents"),
                 ("wake", "Wake"),
                 ("context", "Context"),
-                ("web", "Web")
+                ("web", "Web"),
+                ("llm", "LLM")
             ]
         );
         let needs: Vec<(bool, bool, bool)> = body
@@ -10413,6 +10645,7 @@ mod tests {
                 (true, false, false),
                 (true, false, false),
                 (false, true, false),
+                (false, false, false),
                 (false, false, false),
                 (false, false, false),
                 (false, false, false)
@@ -10456,7 +10689,8 @@ mod tests {
                 ("wake_after", true),
                 ("context_compact", false),
                 ("web_search", false),
-                ("web_fetch", false)
+                ("web_fetch", false),
+                ("llm_map", true)
             ]
         );
         assert_eq!(body[4]["tools"].as_array().unwrap().len(), 5);
@@ -10806,7 +11040,8 @@ mod tests {
             "shell_stop".to_owned(),
             "wake_after".to_owned(),
             "context_compact".to_owned(),
-            "web_fetch".to_owned()
+            "web_fetch".to_owned(),
+            "llm_map".to_owned()
         ]));
         let got = results(&entries);
         assert_eq!(got.len(), 5, "c1 to c5 answered, c6 waiting: {got:?}");
@@ -13215,7 +13450,8 @@ mod tests {
                 "wiki_edit",
                 "wake_after",
                 "context_compact",
-                "web_fetch"
+                "web_fetch",
+                "llm_map"
             ]
         );
         assert_valid(&entries);
@@ -15231,7 +15467,8 @@ mod tests {
                     "agents_decide",
                     "wake_after",
                     "context_compact",
-                    "web_fetch"
+                    "web_fetch",
+                    "llm_map"
                 ]
                 .map(String::from)
             )
@@ -15451,7 +15688,7 @@ mod tests {
         assert_eq!(
             session["hidden_toolsets"],
             json!([
-                "agents", "context", "history", "notes", "usage", "wake", "web", "wiki"
+                "agents", "context", "history", "llm", "notes", "usage", "wake", "web", "wiki"
             ])
         );
         assert_eq!(
@@ -16493,7 +16730,8 @@ mod tests {
                     "agents_decide",
                     "wake_after",
                     "context_compact",
-                    "web_fetch"
+                    "web_fetch",
+                    "llm_map"
                 ]) && names.contains(&"notes_edit"),
                 "{names:?}"
             );
@@ -16565,7 +16803,8 @@ mod tests {
                 "agents_decide",
                 "wake_after",
                 "context_compact",
-                "web_fetch"
+                "web_fetch",
+                "llm_map"
             ]
         );
 

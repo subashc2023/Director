@@ -688,3 +688,21 @@ need no new `director-machine`, so they can deploy first.
   - Two assertions in step 4's test held their expected text as literal line breaks (a shell
     quirk ate the escapes); rewritten with `
 `, same values.
+- **Step 6, `Op::ReadText`.** As planned, and then a fix: the server took at most 2 MB in one
+  message from a machine, and a message over that closes the link, so a 4 MB input couldn't
+  have arrived. The server now takes 8 MB, and the machine refuses a file whose text, written as
+  JSON, would pass 6 MB.
+- **Step 7, `llm_map`.**
+  - A refactor came first: resolving a model choice moved out of hiring (`resolve_choice`), so a
+    map picks its model as a hire does.
+  - Each call has the prompt as its system prompt and the item as its message, at the model's
+    weakest thinking level from the price list (`Inference::lowest_effort`); a model the list
+    doesn't describe thinks at its default.
+  - With `json`, a Markdown code fence around the reply is allowed, since models often add one.
+  - One map may ask for at most 2,000,000 output tokens in all (items times the limit), so an
+    output file stays well within what the link carries to the machine.
+  - Calls aren't retried: a failed one is that item's error.
+  - The session is marked running from the first call to the result, so a crash meanwhile repairs
+    the call as "outcome unknown". Its spend is recorded with the result: a crash in between loses
+    that record, though the calls were paid.
+  - The input needs the chat's machine to have the new `director-machine`; inline items don't.

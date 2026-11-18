@@ -14,6 +14,7 @@ mod context;
 mod db;
 mod director;
 mod families;
+mod fanout;
 mod harness;
 mod http;
 mod inference;

@@ -585,6 +585,18 @@ impl Inference {
         .await
     }
 
+    /// The weakest thinking level `model` on `route` takes, as the price list says
+    /// (`ModelSummary::efforts`): `None` when it doesn't say, or the list can't be read, and the
+    /// model then thinks at its default.
+    pub async fn lowest_effort(&self, route: &Route, model: &str) -> Option<Effort> {
+        let efforts = self
+            .priced(route, model, Vec::new(), |priced| {
+                Some(priced.summary.efforts.clone())
+            })
+            .await;
+        efforts.ok()?.into_iter().min()
+    }
+
     /// `model`'s list prices on `route` per million prompt and reply tokens
     /// (`pricing::list_prices`); a free provider's are zero.
     pub async fn list_prices(
