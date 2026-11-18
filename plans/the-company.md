@@ -50,6 +50,20 @@ Progress.
   server not setting the flag fails
   `a_worker_s_file_ask_goes_to_its_hirer_and_a_protected_name_to_the_user`, and the machine
   ignoring it fails `a_policy_ask_is_told_apart_from_a_protected_path_when_the_server_asks`.
+- Step 8: the Agents page (`/agents`, a strip button under Wiki): Needs you (each ask with its
+  call, the sentinel's review, who passed it up and why, Allow and Deny; paused agents with a
+  link to their chat), then the company as indented trees (state, model and machine, spent of
+  budget, last active, asks it holds, last report). It reads `/api/agents` again on each list
+  the session stream sends. **Changed from the plan:** the papercuts count is step 9's.
+  Checked in the built-in browser against the QA daemon on 7787, after the end-to-end script
+  (below) left an ask with the user: the ask card and the worker's "Asks you" row; Allow ran
+  it and the page showed the worker's report; a message posted from outside the page brought a
+  new ask onto it with no reload (seven `/api/agents` reads followed the stream); Deny gave the
+  call "Denied by the user."; at 375 px nothing scrolls sideways; Settings → Director saved
+  "Their hirer" and 50 turns, and left Save disabled at 5. No console errors.
+- End-to-end script (`e2e-company.mjs` + `fake-company.mjs`, scratchpad): 16 checks pass. The
+  ask is on the worker's `files_write`, not `shell_run` as planned: the shell needs a joined
+  director-machine, and the route is the same for any tool the policy stops.
 
 ## Goal
 

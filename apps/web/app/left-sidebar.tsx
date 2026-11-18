@@ -6,6 +6,7 @@ import {
   Ellipsis,
   LogOut,
   MessagesSquare,
+  Network,
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
@@ -65,6 +66,9 @@ export function LeftSidebar() {
         </NavLink>
         <NavLink to="/wiki" className="square" aria-label="Wiki" title="Wiki">
           <BookOpen size={22} aria-hidden="true" />
+        </NavLink>
+        <NavLink to="/agents" className="square" aria-label="Agents" title="Agents">
+          <Network size={22} aria-hidden="true" />
         </NavLink>
       </nav>
       {leftOpen && <div className="panel">{onWiki ? <WikiList /> : <ChatList />}</div>}

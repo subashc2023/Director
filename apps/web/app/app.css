@@ -565,6 +565,63 @@ main > .wide {
   padding-left: 1.5rem;
 }
 
+/* The Agents page (routes/agents.tsx): asks you hold as cards, then the company as a tree. */
+.agents-page section + section {
+  margin-top: 24px;
+}
+
+.ask-card {
+  margin-bottom: 12px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.ask-card p {
+  margin: 2px 0;
+}
+
+/* The call's arguments as the model wrote them: kept whole, wrapped anywhere. */
+.ask-call pre {
+  margin: 4px 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.ask-notes,
+.paused-list {
+  margin: 6px 0;
+  padding-left: 18px;
+}
+
+.board {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.board-row {
+  padding-block: 6px;
+  border-bottom: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+
+.board-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.board-title .tag {
+  margin-left: 0;
+}
+
+.board-report {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
 main[data-fill] {
   display: flex;
   padding: 0;

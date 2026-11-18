@@ -1577,7 +1577,7 @@ function AgentMessage({ entry, from }: { entry: UserEntry; from: number | null }
 const VERDICT_WORDS: Record<Verdict, string> = { allow: "allowed", deny: "denied", ask_user: "left to you" };
 
 /** A review in a few words: "Reviewed · allowed · low risk · 180 ms". */
-function reviewLabel(review: ToolReview): string {
+export function reviewLabel(review: ToolReview): string {
   switch (review.stage) {
     case "rule":
       return "Denied by the sentinel's rules";
