@@ -1,8 +1,8 @@
 # Upgrades without a public 502
 
 Status: **approved 2026-11-18 as written; built, checked end to end, pushed and deployed**
-(Progress, at the end). Since 17:55:43 UTC the box's systemd holds the daemon's socket. The extra
-production restart under a poll (open question 3) wasn't run.
+(Progress, at the end). Since 17:55:43 UTC the box's systemd holds the daemon's socket. The next
+deploy, at 18:29:03 UTC, restarted it under a public poll and lost no request (open question 3).
 
 ## Goal
 
@@ -409,7 +409,7 @@ start limit. There check 1 restarted every 2 s, and every request was answered t
   - The first try used sign-in, and it failed with no restart at all: 1,853 broken pipes in 10 s.
   - Its rate limit answers 429 without reading the body, and hyper then drops the kept-open
     connection without `Connection: close`.
-  - That predates this change, and it's a follow-up.
+  - That predated this change. `0f527c7` fixed it, and the next deploy below carried it.
 - **journald's rate limit lifted in the container:** at these request rates it dropped most of
   the daemon's lines, so the first run counted 7 of 20 restarts.
 - **Restarts 7 s apart instead of 2,** to stay under the start limit.
@@ -419,8 +419,7 @@ start limit. There check 1 restarted every 2 s, and every request was answered t
 **Open questions, as built:**
 1. `SETTLE` stays at 100 ms: no request was cut in any run above.
 2. The unit switch fits right after the deploy, as rehearsed.
-3. Still yours: one extra production restart under a fast poll after the switch, or wait for
-   the next deploy.
+3. Answered by the next deploy, not an extra restart: the last part of Progress.
 
 **Step 5 on the box, 2026-11-18, each with your go-ahead:**
 - **Push:** `d1063a4..c5fb653` to `origin/direct-providers`, a fast-forward.
@@ -462,4 +461,32 @@ start limit. There check 1 restarted every 2 s, and every request was answered t
   - **Likely** the path between TOWER and the box, not proven: that first poll didn't record
     curl's exit code or how far each request got. The poller now does (`poll-public.ps1`), so a
     repeat would name the stage.
-- **Not run:** open question 3's extra production restart under a poll.
+
+**The next deploy, 2026-11-18, with your go-ahead:** `0f527c7`, where an answer given before its
+request's body is read says `Connection: close` (the POST poller's follow-up above). It was pushed
+with this record's first part, `c5fb653..0f527c7`.
+- **Before:** quiet. No turns or streams, machine 3 linked, load 0.17, schema 49, and no warning
+  in the last 10 minutes.
+- **Deploy:** `director-0.1.0-0f527c75b6` (21.9 MB) by `upgrade.sh`, at 18:29:03 UTC. It was the
+  first restart on the socket.
+  - "shutting down" at .136, and the new daemon listening at .383 with `socket="passed by
+    systemd"`: 247 ms, close to the container's 191-216.
+  - The bridge and Caddy logged no error, and the daemon no warning. Machine 3 relinked 1.5 s
+    later.
+  - Schema 49, with `quick_check` ok on the live database and on the snapshot
+    `pre-upgrade-20261118T182903Z.db`, which has no broken foreign key.
+- **The fix, on the box:** straight to the daemon, a POST `/api/sessions` with a body and no login
+  answers 401 with `connection: close`. `/api/health` answers without it.
+- **The public poll** (open question 3): 4 loops of fresh connections from TOWER, 18:29:00 to
+  18:31:30.
+  - 1,215 of 1,219 answered 200, and none got another status.
+  - Every request started across the restart was answered. Those that reached the daemon in its
+    gap waited up to about 0.15 s: 0.55-0.59 s in all, against the usual 0.43.
+  - **4 got no answer,** one per loop at once, started 18:29:38.349 to .621, 35 s after the
+    restart. That's the shape of the 8 above, and now the stage is named. DNS answered, but no TCP
+    connection was made within curl's 5 s, so they never reached Caddy, let alone the daemon.
+  - **On the box:** since its container started, Caddy's network namespace counts 755 listen
+    drops (`TcpExtListenDrops`) and 0 overflows; the host counts 4 drops. A single reading can't
+    tie them to this burst.
+- **The other sites** answered 200, 307, 404, 200 and 307 at their roots, as before. The page,
+  its 10 scripts and styles, `/chats`, `/agents` and `/settings` answered 200.
