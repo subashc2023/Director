@@ -132,8 +132,8 @@ SYSTEM, `*S-1-5-32-545` is Users), so the commands work in any Windows language.
    git config --global core.hooksPath "$HOME/.git-hooks"
    ```
 
-8. **Start it at boot,** as the account, whether or not anyone is signed in. The task runs the
-   same script `install` writes for its own task, with this config and log: it sets the config's
+8. **Start it at boot,** as the account, whether or not anyone is signed in. The task runs a script
+   with the loop `install` writes for its own task, and this config and log: it sets the config's
    path, keeps a log, starts the program again a minute after a failure, and doesn't after a
    removed machine's exit (0). `conhost --headless` holds what the script runs, so ending the
    task (`Stop-ScheduledTask`, or End in Task Scheduler) ends the program and all it started.
