@@ -11,6 +11,7 @@ use ts_rs::TS;
 use crate::auth::UserId;
 use crate::chat_completions::ToolCall;
 use crate::chat_store::{self, PATH};
+use crate::ledger::SPEND;
 use crate::machines::{self, OnMachine, SharedMachine};
 use crate::money::UsdNanos;
 use crate::sessions::{AgentRef, Paused, Role};
@@ -884,8 +885,11 @@ pub struct TrackRecord {
 
 /// `user`'s agents hired in the last `TRACK_DAYS` days, by type and model, most hired first. A
 /// report is a user entry, or a queued message, from the agent in its hirer's chat.
+///
+/// `paid` filters `spend` by `IN hired` rather than by a correlated `session_id = h.id`, which
+/// SQLite doesn't push into the view: it would scan every entry.
 pub fn track_record(conn: &Connection, user: UserId) -> rusqlite::Result<Vec<TrackRecord>> {
-    conn.prepare_cached(
+    conn.prepare_cached(&format!(
         "WITH hired AS (
              SELECT id, parent_id, provider, model,
                     COALESCE(json_extract(agent_type, '$.name'),
@@ -900,21 +904,20 @@ pub fn track_record(conn: &Connection, user: UserId) -> rusqlite::Result<Vec<Tra
              UNION ALL
              SELECT q.from_session_id, q.text FROM chat_queue q
              JOIN hired h ON h.id = q.from_session_id AND q.session_id = h.parent_id
-             WHERE q.text NOT LIKE ?4 || '%')
+             WHERE q.text NOT LIKE ?4 || '%'),
+         {SPEND},
+         paid AS (
+             SELECT session_id, SUM(cost) AS cost FROM spend
+             WHERE session_id IN (SELECT id FROM hired) GROUP BY session_id)
          SELECT kind, provider, model, COUNT(*) AS hired,
                 SUM((SELECT COUNT(*) FROM reports r WHERE r.agent = h.id)) AS reports,
                 SUM((SELECT COUNT(*) FROM reports r
                      WHERE r.agent = h.id AND r.text NOT LIKE ?3 || '%')) AS short,
-                SUM((SELECT COALESCE(SUM(cost_nanos), 0) FROM chat_entries
-                     WHERE session_id = h.id)
-                    + (SELECT COALESCE(SUM(cost_nanos), 0) FROM tool_reviews
-                       WHERE session_id = h.id)
-                    + (SELECT COALESCE(SUM(cost_nanos), 0) FROM tool_spend
-                       WHERE session_id = h.id)) AS spent
+                SUM(COALESCE((SELECT cost FROM paid WHERE session_id = h.id), 0)) AS spent
          FROM hired h
          GROUP BY kind, provider, model
-         ORDER BY hired DESC, kind, provider, model",
-    )?
+         ORDER BY hired DESC, kind, provider, model"
+    ))?
     .query_map(
         params![user.0, format!("-{TRACK_DAYS} days"), REPORT, ASK],
         |row| {

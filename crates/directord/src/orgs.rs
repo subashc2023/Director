@@ -22,6 +22,7 @@ use crate::auth::{self, UserId};
 use crate::db::Db;
 use crate::http::ApiError;
 use crate::keys::Keys;
+use crate::ledger::SPEND;
 use crate::money::UsdNanos;
 use crate::openrouter::PeriodSpend;
 use crate::teams;
@@ -933,22 +934,15 @@ fn spend_of(conn: &Connection, team: i64) -> rusqlite::Result<TeamSpend> {
     let (today, week, month, ever, calls, unpriced): (i64, i64, i64, i64, i64, i64) = conn
         .query_row(
             &format!(
-                "SELECT
-                     COALESCE(SUM(CASE WHEN created_at >= {TODAY} THEN cost_nanos END), 0),
-                     COALESCE(SUM(CASE WHEN created_at >= {THIS_WEEK} THEN cost_nanos END), 0),
-                     COALESCE(SUM(CASE WHEN created_at >= {THIS_MONTH} THEN cost_nanos END), 0),
-                     COALESCE(SUM(cost_nanos), 0),
+                "WITH {SPEND}
+                 SELECT
+                     COALESCE(SUM(CASE WHEN at >= {TODAY} THEN cost END), 0),
+                     COALESCE(SUM(CASE WHEN at >= {THIS_WEEK} THEN cost END), 0),
+                     COALESCE(SUM(CASE WHEN at >= {THIS_MONTH} THEN cost END), 0),
+                     COALESCE(SUM(cost), 0),
                      COALESCE(SUM(calls), 0),
                      COALESCE(SUM(unpriced), 0)
-                 FROM (SELECT created_at, cost_nanos, 1 AS calls, cost_nanos IS NULL AS unpriced
-                       FROM chat_entries
-                       WHERE team_id = ?1 AND kind IN ('assistant', 'compaction')
-                       UNION ALL
-                       SELECT created_at, cost_nanos, model_calls, unpriced_calls
-                       FROM tool_reviews WHERE team_id = ?1
-                       UNION ALL
-                       SELECT created_at, cost_nanos, calls, unpriced_calls
-                       FROM tool_spend WHERE team_id = ?1
+                 FROM (SELECT at, cost, calls, unpriced FROM spend WHERE team_id = ?1
                        UNION ALL
                        SELECT day, cost_nanos, calls, unpriced_calls
                        FROM deleted_spend WHERE team_id = ?1)"

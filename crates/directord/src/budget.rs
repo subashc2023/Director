@@ -18,6 +18,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use ts_rs::TS;
 
+use crate::ledger::SPEND;
 use crate::money::UsdNanos;
 use crate::sessions::{self, AgentRef};
 
@@ -268,27 +269,27 @@ fn cap(
     // with time, in every chat), and reviews made from its time on, on the server's one clock. A
     // lifetime budget counts from entry 0 and the dawn of time.
     let (spent, reserved): (i64, i64) = conn.query_row(
-        "WITH RECURSIVE tree(id) AS (
-             SELECT ?1
-             UNION ALL
-             SELECT s.id FROM chat_sessions s JOIN tree ON s.parent_id = tree.id
-         ),
-         since(id, at) AS (
-             SELECT id, created_at FROM chat_entries
-             WHERE ?2 AND session_id IN tree AND kind = 'user'
-               AND from_session_id IS NULL
-             UNION ALL SELECT 0, ''
-             ORDER BY 1 DESC LIMIT 1
-         )
-         SELECT (SELECT COALESCE(SUM(cost_nanos), 0) FROM chat_entries
-                 WHERE session_id IN tree AND kind IN ('assistant', 'compaction')
-                   AND id > (SELECT id FROM since))
-                + (SELECT COALESCE(SUM(cost_nanos), 0) FROM tool_reviews
-                   WHERE session_id IN tree AND created_at >= (SELECT at FROM since))
-                + (SELECT COALESCE(SUM(cost_nanos), 0) FROM tool_spend
-                   WHERE session_id IN tree AND created_at >= (SELECT at FROM since)),
-                (SELECT COALESCE(SUM(reserved_nanos), 0) FROM chat_sessions
-                 WHERE id IN tree)",
+        &format!(
+            "WITH RECURSIVE tree(id) AS (
+                 SELECT ?1
+                 UNION ALL
+                 SELECT s.id FROM chat_sessions s JOIN tree ON s.parent_id = tree.id
+             ),
+             since(id, at) AS (
+                 SELECT id, created_at FROM chat_entries
+                 WHERE ?2 AND session_id IN tree AND kind = 'user'
+                   AND from_session_id IS NULL
+                 UNION ALL SELECT 0, ''
+                 ORDER BY 1 DESC LIMIT 1
+             ),
+             {SPEND}
+             SELECT (SELECT COALESCE(SUM(cost), 0) FROM spend
+                     WHERE session_id IN tree
+                       AND CASE WHEN entry_id IS NULL THEN at >= (SELECT at FROM since)
+                                ELSE entry_id > (SELECT id FROM since) END),
+                    (SELECT COALESCE(SUM(reserved_nanos), 0) FROM chat_sessions
+                     WHERE id IN tree)"
+        ),
         params![agent.id, per_message],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
