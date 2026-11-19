@@ -91,7 +91,7 @@ pub struct HarnessReport {
     /// sandbox isn't set up. Never the account's name or email.
     pub problems: Vec<String>,
     /// What its owner should know though it runs: Codex's own rules let some commands run
-    /// without asking Director. A server too old to know it skips it.
+    /// without asking Director.
     #[serde(default)]
     pub warnings: Vec<String>,
 }

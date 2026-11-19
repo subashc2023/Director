@@ -33,7 +33,7 @@ const MAX_CHALLENGES: usize = 4;
 #[serde(tag = "state", rename_all = "snake_case")]
 #[ts(export)]
 pub enum LockState {
-    /// No lock: the machine has none, or its program is too old to have one.
+    /// No lock: the machine has none.
     #[default]
     Off,
     Locked,

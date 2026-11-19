@@ -22,18 +22,17 @@ pub(crate) struct Config {
     /// was one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) models: Option<ModelsConfig>,
-    /// `director-machine shell on|off`. Written only when off, so a config with the shell on
-    /// reads the same in an older program; that older program ignores it when off, though.
+    /// `director-machine shell on|off`. Written only when off.
     #[serde(default = "shell_on", skip_serializing_if = "is_on")]
     pub(crate) shell: bool,
     /// `director-machine lock on`: the passkeys pinned at the computer, and how long an unlock
-    /// lasts. An older program ignores it: downgrading drops the lock.
+    /// lasts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) lock: Option<LockConfig>,
-    /// `director-machine mcp add`, by name. An older program ignores it, running none.
+    /// `director-machine mcp add`, by name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) mcp: BTreeMap<String, McpConfig>,
-    /// `director-machine harness add`, by kind. An older program ignores it, offering none.
+    /// `director-machine harness add`, by kind.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) harnesses: BTreeMap<HarnessKind, HarnessConfig>,
 }
@@ -290,8 +289,7 @@ mod tests {
         let old = load(&path).unwrap();
         assert!(old.models.is_none() && old.shell && old.mcp.is_empty());
         assert!(old.harnesses.is_empty());
-        // On, the switch isn't written, nor are no MCP servers or harnesses, so the file reads
-        // the same in an older program.
+        // On, the switch isn't written, nor are no MCP servers or harnesses.
         save(&path, &old).unwrap();
         let saved = std::fs::read_to_string(&path).unwrap();
         assert!(

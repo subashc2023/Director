@@ -21,6 +21,6 @@ models: Array<HarnessModel>,
 problems: Array<string>, 
 /**
  * What its owner should know though it runs: Codex's own rules let some commands run
- * without asking Director. A server too old to know it skips it.
+ * without asking Director.
  */
 warnings: Array<string>, };

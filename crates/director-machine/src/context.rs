@@ -46,7 +46,7 @@ pub struct LoadedContext {
     /// Skills found in the chat folders, ordered by folder then by name.
     pub skills: Vec<SkillRef>,
     /// Agent type files in the chat folders, whole and unread (the daemon reads them), ordered by
-    /// folder then by path. None from a machine older than types.
+    /// folder then by path.
     #[serde(default)]
     pub agent_types: Vec<LoadedFile>,
     /// What was found but couldn't be used, each "<path>: <why>" (unreadable, not UTF-8, a skill
@@ -874,10 +874,10 @@ mod tests {
             "{:?}",
             context.skipped
         );
-        // An older machine's answer has no types: it still reads.
-        let older: LoadedContext =
+        // An answer without types reads with none.
+        let without: LoadedContext =
             serde_json::from_str(r#"{"instructions":[],"skills":[],"skipped":[]}"#).unwrap();
-        assert!(older.agent_types.is_empty());
+        assert!(without.agent_types.is_empty());
     }
 
     fn skill(t: &Tree, folder: &str, dir: &str, text: &str) {
