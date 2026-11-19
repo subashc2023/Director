@@ -27,8 +27,8 @@ The chat's file tools, its `shell_run`, its Python and its terminal run on that 
 - **Protected names:** reading or changing a file whose name usually holds secrets (`.env` files,
   keys, `.npmrc`, anything under `.ssh`), and writing inside `.git`, whose hooks run code, always
   asks you. The reviewer sees such a write first, so you're asked with what it would do, and
-  its denial stands. A shell command, Python cell or terminal line run in a folder like that
-  (inside `.ssh`, say) asks you too.
+  its denial stands. A shell command whose working folder is like that (inside `.ssh`, say) asks
+  you too. A Python cell or terminal line runs at the chat's folder itself, so this doesn't apply.
 - **Environment:** a command gets only an allowlisted environment, so the computer's API keys don't reach it.
 - **Shell switch:** `director-machine shell off`, run on that computer, refuses every shell call
   there, whatever the server asks; the file tools still work. `shell on` undoes it, `status`
@@ -292,9 +292,12 @@ director-machine install
   once (it may need an admin).
 - **macOS:** a launchd agent, `~/Library/LaunchAgents/com.director.machine.plist`, started now and
   at each login, and again after a failure. Its log: `~/Library/Logs/director-machine.log`.
-- **Windows:** a Task Scheduler task for your account, run at each logon. It needs no admin
-  rights, starts `director-machine.exe run` through `conhost.exe --headless` so that no console
-  window shows, restarts it after a failure, and carries `DIRECTOR_MACHINE_CONFIG`.
+- **Windows:** a per-user scheduled task named `director-machine`, started now and at each logon,
+  and again after a failure, with no time limit. It runs through `conhost.exe --headless` and
+  `cmd /c`, which sets `DIRECTOR_MACHINE_CONFIG` and appends the program's output to
+  `director-machine.log` beside the config. Whether it needs administrator rights, and whether a
+  window shows, hasn't been checked on a real PC yet.
 
-`director-machine uninstall` stops it and removes the unit, agent or task. A removed machine's
+`director-machine uninstall` stops it and removes the unit, agent or task (on Windows, it stops
+and deletes the scheduled task). A removed machine's
 program exits without an error (0), so no service manager starts it again.
