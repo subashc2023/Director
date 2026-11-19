@@ -820,3 +820,20 @@ need no new `director-machine`, so they can deploy first.
   - **Not done:** the Tavily search, and the new `director-machine` on fedora and TOWER. Until
     they're updated, Python, the terminal and `llm_map`'s files are refused there with a request
     to update.
+- **TOWER on the new `director-machine`, 2026-11-19 00:42 UTC, with your go-ahead.**
+  - TOWER's program wasn't running (the box counted one machine, fedora). It had been run from
+    `target\release`, which any release build overwrites, and that copy predated this plan.
+  - Installed the Windows build from the box's release `director-0.1.0-0f527c75b6`: the tarball
+    matched its `.sha256`, and the extracted `director-machine-windows-x86_64.exe` (11,645,952
+    bytes) has the same SHA-256 as the one the box offers, `ea5910be…854b`. It's at
+    `%LOCALAPPDATA%\Programs\Director\director-machine.exe`, on the same `machine.json`.
+  - `status`: machine 2 on director.subash.us, sharing `C:\Users\meeet` and `C:\` (whole drive),
+    shell on, lock off, no models, MCP servers or harnesses.
+  - Running in a Terminal tab (`director-machine.exe run`): "linked to https://director.subash.us".
+    The box logged `machine linked machine_id=2 offers_models=false shares=2` at 00:42:38, and its
+    next load line `machines=2`, with no warnings.
+  - Not checked: a chat using Python, the terminal or `llm_map`'s files on TOWER; that takes a
+    model call. On TOWER's PATH `python3` is MSYS2's Python 3.12, which `python_run` finds before
+    `python` (3.13).
+  - Still to do: fedora (machine 3), and starting TOWER's program at login (README: a shortcut in
+    `shell:startup`, since `install` doesn't cover Windows yet).
