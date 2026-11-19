@@ -582,7 +582,9 @@ Each step leaves `pnpm check` green, and structural steps are separate from beha
       for `crates/directord/src/agent_types/*.md` would fix it, as e55e443 did for the bindings.
       Fixed by 48a8c97 (the manual's pages too), deployed below.
     - `sentinel.rs`'s screening call still sends `instructions`, which GPT-6.2+ bills uncached if it
-      goes to OpenAI. It is short.
+      goes to OpenAI. It is short. Wrong, found 2026-11-19: that `instructions` is a field of a
+      question in OpenRouter's Decisions API body, sent to Jev (`screen_with_jev`), not OpenAI's.
+      Nothing to fix.
     - Plus the follow-ups listed above.
 - 2026-11-19, shipped on "Ship it": `direct-providers` fast-forwarded to `prompt-layers` and pushed
   (64119a0..15a1fd6). Deployed by `upgrade.sh` at 22:21:17 UTC as director-0.1.0-15a1fd6321.
