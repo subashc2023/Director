@@ -23,8 +23,8 @@
 //!     director-machine install
 //!     director-machine uninstall
 //!
-//! `install` starts `run` at login through the OS's service manager (Linux and macOS). `run`
-//! exits 0 once the server says the machine was removed, so the service isn't started again.
+//! `install` starts `run` at login through the OS's service manager (Linux, macOS, and Windows
+//! through a per-user scheduled task). `run` exits 0 once the server says the machine was removed, so the service isn't started again.
 //! Asked from the Machines page, `run` replaces itself with the server's build and restarts in
 //! place (`update`); `version` says which build it is.
 //! `mcp add` sets up an MCP server that `run` runs here, whose tools the owner's chats on this
