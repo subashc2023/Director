@@ -76,6 +76,15 @@ impl fmt::Display for UsdNanos {
     }
 }
 
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct PeriodSpend {
+    pub today: UsdNanos,
+    pub this_week: UsdNanos,
+    pub this_month: UsdNanos,
+    pub all_time: UsdNanos,
+}
+
 /// An amount `UsdNanos` can't hold: not a number, infinite, or beyond `±MAX_ABS_USD`.
 #[derive(Debug, PartialEq)]
 pub struct MoneyError(String);

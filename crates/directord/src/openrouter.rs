@@ -26,6 +26,8 @@ use crate::chat_completions::{CappedBody, Effort};
 use crate::http::ApiError;
 use crate::keys::Keys;
 use crate::money::UsdNanos;
+// tools.rs still names it here; the chat track's import line moves to `money` and this goes.
+pub use crate::money::PeriodSpend;
 use crate::providers::missing_key_message;
 use crate::secret::Secret;
 use crate::teams::Team;
@@ -68,15 +70,6 @@ pub struct KeyStatus {
     /// The budget that blocks requests first. `None`: nothing is budgeted.
     pub effective_budget: Option<Budget>,
     pub free_model_requests_today: FreeModelRequests,
-}
-
-#[derive(Debug, Serialize, TS)]
-#[ts(export)]
-pub struct PeriodSpend {
-    pub today: UsdNanos,
-    pub this_week: UsdNanos,
-    pub this_month: UsdNanos,
-    pub all_time: UsdNanos,
 }
 
 #[derive(Debug, Serialize, TS)]
