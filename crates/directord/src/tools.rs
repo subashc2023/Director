@@ -954,14 +954,42 @@ impl ToolSettings {
     }
 }
 
-/// The tools the model is offered.
+/// The tools the model is offered: each toolset's, in `TOOLSETS` order.
 pub fn specs() -> Vec<ToolSpec> {
+    [
+        usage_specs,
+        history_specs,
+        wiki_specs,
+        notes_specs,
+        files_specs,
+        shell_specs,
+        agents_specs,
+        models_specs,
+        wake_specs,
+        context_specs,
+        web_specs,
+        llm_specs,
+        python_specs,
+        terminal_specs,
+    ]
+    .into_iter()
+    .flat_map(|toolset_specs| toolset_specs())
+    .collect()
+}
+
+/// The `usage` toolset's tools, in the order `TOOLSETS` lists them.
+fn usage_specs() -> Vec<ToolSpec> {
+    vec![ToolSpec {
+        name: "usage_openrouter_credits".into(),
+        description: "Read the OpenRouter credit balance and this key's spend and spending limits."
+            .into(),
+        parameters: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+    }]
+}
+
+/// The `history` toolset's tools, in the order `TOOLSETS` lists them.
+fn history_specs() -> Vec<ToolSpec> {
     vec![
-        ToolSpec {
-            name: "usage_openrouter_credits".into(),
-            description: "Read the OpenRouter credit balance and this key's spend and spending limits.".into(),
-            parameters: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
-        },
         ToolSpec {
             name: "history_search".into(),
             description: "Search what compaction took out of this conversation: the messages, replies, tool calls and results that the summary at its start replaced. Or, with agent, the whole conversation of an agent below you (in a chat with the Director, any agent the user's chats hired), to check its work or find what it found. Lists matching entries newest first, as `#id kind, time: …the matching line…`; read one in full with history_read. Before any compaction everything is still in your context, and it says so.".into(),
@@ -1012,6 +1040,12 @@ pub fn specs() -> Vec<ToolSpec> {
                 "additionalProperties": false,
             }),
         },
+    ]
+}
+
+/// The `wiki` toolset's tools, in the order `TOOLSETS` lists them.
+fn wiki_specs() -> Vec<ToolSpec> {
+    vec![
         ToolSpec {
             name: "wiki_list".into(),
             description: "List the pages of the team's wiki, which its people and agents share: each page's path, length, revision and last change, by path. The pages under director/ are Director's own manual, read only: roles and hiring, agent types and skills and how to add them, the wiki, tools, limits, and compaction.".into(),
@@ -1098,6 +1132,12 @@ pub fn specs() -> Vec<ToolSpec> {
                 "additionalProperties": false,
             }),
         },
+    ]
+}
+
+/// The `notes` toolset's tools, in the order `TOOLSETS` lists them.
+fn notes_specs() -> Vec<ToolSpec> {
+    vec![
         ToolSpec {
             name: "notes_read".into(),
             description: "Read one of your notes, which every chat with you is told at its start: agents (the user's standing instructions), soul (who you are), user (what you know of the user), environment (their machines, folders, accounts and conventions) or memory (decisions and lessons worth keeping).".into(),
@@ -1137,6 +1177,12 @@ pub fn specs() -> Vec<ToolSpec> {
                 "additionalProperties": false,
             }),
         },
+    ]
+}
+
+/// The `files` toolset's tools, in the order `TOOLSETS` lists them.
+fn files_specs() -> Vec<ToolSpec> {
+    vec![
         ToolSpec {
             name: "files_list".into(),
             description: "List a directory in the chat's folders: one entry a line, sorted, as `d name/`, `f name size` (bytes) or `l name` (a link); at most 1,000.".into(),
@@ -1247,6 +1293,12 @@ pub fn specs() -> Vec<ToolSpec> {
                 "additionalProperties": false,
             }),
         },
+    ]
+}
+
+/// The `shell` toolset's tools, in the order `TOOLSETS` lists them.
+fn shell_specs() -> Vec<ToolSpec> {
+    vec![
         ToolSpec {
             name: "shell_run".into(),
             description: "Run a command in a shell in one of the chat's folders: PowerShell on Windows machines, /bin/sh on Linux and macOS (the result names which). Returns its exit code and output, the start and end of each stream when long. It gets a minimal environment, no input, and is killed with everything it started when it ends, times out or the user stops it, so nothing keeps running in the background: for that, use shell_start. Prefer the file tools for reading and editing files.".into(),
@@ -1312,6 +1364,12 @@ pub fn specs() -> Vec<ToolSpec> {
                 "additionalProperties": false,
             }),
         },
+    ]
+}
+
+/// The `agents` toolset's tools, in the order `TOOLSETS` lists them.
+fn agents_specs() -> Vec<ToolSpec> {
+    vec![
         ToolSpec {
             name: "agents_delegate".into(),
             description: "Hire an agent to work on its own, or give one you hired more work. It returns at once, and the agent's report comes back to you as a message when its turn ends. The agent sees nothing of this chat: put everything it needs in the brief.".into(),
@@ -1416,6 +1474,12 @@ pub fn specs() -> Vec<ToolSpec> {
                 "additionalProperties": false,
             }),
         },
+    ]
+}
+
+/// The `models` toolset's tools, in the order `TOOLSETS` lists them.
+fn models_specs() -> Vec<ToolSpec> {
+    vec![
         ToolSpec {
             name: "models_pick".into(),
             description: "See which models you may use are the best value for a kind of job, scored on LMArena's public leaderboards: the best free one, then the cheapest good one, then each dearer one only if clearly better, with prices; your own model and the user's tiers alongside, and Claude Code and Codex on the user's machines apart. Copy a row's model into agents_delegate or llm_map as it is. agent is a hire that works with tools over many steps; the others are LMArena's boards and the text board's categories, languages and industries.".into(),
@@ -1432,6 +1496,12 @@ pub fn specs() -> Vec<ToolSpec> {
                 "additionalProperties": false,
             }),
         },
+    ]
+}
+
+/// The `wake` toolset's tools, in the order `TOOLSETS` lists them.
+fn wake_specs() -> Vec<ToolSpec> {
+    vec![
         ToolSpec {
             name: "wake_after".into(),
             description: "Be woken in this chat after `minutes` (1 to 1440), with `note` as a message from yourself. End your turn after setting it: you'll be woken even if nobody writes. One timer per chat; a new one replaces it. A wake counts against the turns agents may run unattended, and spends from the same allowance.".into(),
@@ -1453,6 +1523,12 @@ pub fn specs() -> Vec<ToolSpec> {
                 "additionalProperties": false,
             }),
         },
+    ]
+}
+
+/// The `context` toolset's tools, in the order `TOOLSETS` lists them.
+fn context_specs() -> Vec<ToolSpec> {
+    vec![
         ToolSpec {
             name: "context_compact".into(),
             description: "Compact this conversation at a natural break, such as a piece of work just finished: once this step's tool results are in, everything but its newest 20,000 tokens is summarized, and you carry on from the summary at once, without waiting for the user. Use it when a context note says the conversation is filling up. Without it, compaction happens by itself when nothing more fits, wherever that falls.".into(),
@@ -1467,6 +1543,12 @@ pub fn specs() -> Vec<ToolSpec> {
                 "additionalProperties": false,
             }),
         },
+    ]
+}
+
+/// The `web` toolset's tools, in the order `TOOLSETS` lists them.
+fn web_specs() -> Vec<ToolSpec> {
+    vec![
         ToolSpec {
             name: "web_search".into(),
             description: "Search the web. Returns each result's title, URL, date when known, and a snippet; read one in full with web_fetch. Each search costs about a cent, from your budget.".into(),
@@ -1524,6 +1606,12 @@ pub fn specs() -> Vec<ToolSpec> {
                 "additionalProperties": false,
             }),
         },
+    ]
+}
+
+/// The `llm` toolset's tools, in the order `TOOLSETS` lists them.
+fn llm_specs() -> Vec<ToolSpec> {
+    vec![
         ToolSpec {
             name: "llm_map".into(),
             description: "Run one prompt on many items: a model call per item, 8 at a time, to classify, extract, summarize or translate each. Items come inline, up to 100, or from a .jsonl file in the chat's folders, up to 1,000, one item a line (a quoted string is its text; anything else is passed as written). Results come back here, or with output, go to a .jsonl file, a line per item in order, with i, ok, and result or error; Python can then read them, so neither the items nor the results pass through your context. The default model is the user's fast tier. Its worst case is checked against your budget before any call.".into(),
@@ -1578,6 +1666,12 @@ pub fn specs() -> Vec<ToolSpec> {
                 "additionalProperties": false,
             }),
         },
+    ]
+}
+
+/// The `python` toolset's tools, in the order `TOOLSETS` lists them.
+fn python_specs() -> Vec<ToolSpec> {
+    vec![
         ToolSpec {
             name: "python_run".into(),
             description: "Run Python in a session that keeps its variables between calls: imports, data and functions stay, so load data once and work on it across calls. Only what the code prints comes back, its start and end when long, then the value of its last expression, as a REPL shows it; the whole output of the last cell is in _output. It runs on the chat's machine with its Python 3, in the first folder, with a minimal environment and no input; exit() is ignored. Stop or the timeout interrupts it; a cell that doesn't stop is killed, and the variables are lost. With llm_map, write items to a .jsonl file here, map them, and read the results back.".into(),
@@ -1599,6 +1693,12 @@ pub fn specs() -> Vec<ToolSpec> {
                 "additionalProperties": false,
             }),
         },
+    ]
+}
+
+/// The `terminal` toolset's tools, in the order `TOOLSETS` lists them.
+fn terminal_specs() -> Vec<ToolSpec> {
+    vec![
         ToolSpec {
             name: "terminal_send".into(),
             description: "Type keys into a terminal on the chat's machine and read its screen, to drive what shell_run can't: REPLs, prompts, ssh, debuggers, full-screen programs. An item of keys that is exactly a key name is that key: Enter, Tab, Escape, Backspace, Space, Up, Down, Left, Right, Home, End, PageUp, PageDown, Delete, C-a to C-z, F1 to F12. Anything else is typed as written, and a line break in it presses Enter. Type a whole line and its Enter in one call: an Enter for text typed in an earlier call is refused until C-u clears the line. It returns once the screen has changed and stayed still for a second, or after wait_seconds, with the visible screen (40 rows by 160 columns) and the cursor. Output that scrolled off isn't shown: redirect long output to a file, or use shell_run. The terminal opens in the first folder on first use and keeps running between calls; Stop ends a wait, not the terminal. A call that presses Enter is reviewed first, as a shell command is.".into(),
