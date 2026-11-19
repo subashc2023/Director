@@ -19,7 +19,7 @@ use crate::folders::{self, FolderListing, Roots, SharedFolder};
 use crate::harness::HarnessReport;
 use crate::harness_runs::{Launch, Runs};
 use crate::jobs::{Job, Jobs, StartCall};
-use crate::kernels::{self, Sessions};
+use crate::kernels::{self, Kernels};
 use crate::lock::{Challenge, Lock, LockState};
 use crate::mcp_servers::Calls;
 use crate::shell::{self, ShellCall, Shells};
@@ -294,7 +294,7 @@ pub enum Op {
     /// `Ran` with its text, or `Refused`: outside the folders, a name that usually holds secrets,
     /// over `MAX_READ_TEXT_BYTES`, binary, or not UTF-8 (`read_text`).
     ReadText { folders: Vec<String>, path: String },
-    /// A `python_run` cell: `code`, in chat `owner`'s kernel (`sessions`), which starts on first
+    /// A `python_run` cell: `code`, in chat `owner`'s kernel (`kernels`), which starts on first
     /// use in the first of `folders` (stored resolved), for at most `timeout_secs`. `ask` as for
     /// `Run`; no protected path is possible here (it runs at the chat's folder, never one), so
     /// `approved` only lets a policy ask through. Answered `Ran`, `PolicyAsks`, `NeedsUnlock`, or
@@ -310,7 +310,7 @@ pub enum Op {
         approved: bool,
     },
     /// Ends chat `owner`'s kernel and terminal, because the chat was archived or deleted.
-    /// Answered `Forgot`.
+    /// Answered `Forgot`. The op keeps its wire name, from when `kernels` was `sessions`.
     EndSessions { owner: String },
     /// A `terminal_send`: `keys` typed into chat `owner`'s terminal (`terminal`), which opens on
     /// first use in the first of `folders`, then its screen once it has settled or `wait_ms` is
@@ -453,7 +453,7 @@ pub struct Shared {
     /// `director-machine` program runs any.
     pub harness_runs: Runs,
     /// The chats' Python kernels, which outlive a call.
-    pub sessions: Sessions,
+    pub kernels: Kernels,
     /// The chats' terminals, which outlive a call too.
     pub terminals: Terminals,
 }
@@ -473,7 +473,7 @@ impl Shared {
             jobs: Arc::default(),
             mcp_calls: Calls::default(),
             harness_runs: Runs::default(),
-            sessions: Sessions::default(),
+            kernels: Kernels::default(),
             terminals: Terminals::default(),
         }
     }
@@ -511,7 +511,7 @@ impl Shared {
         if !limits.shell {
             self.jobs.cancel_all();
             self.harness_runs.cancel_all();
-            self.sessions.end_all();
+            self.kernels.end_all();
             self.terminals.end_all();
         }
         *serving = Ok(Arc::new(Serving { roots, limits }));
@@ -526,7 +526,7 @@ impl Shared {
         self.shells.cancel_all();
         self.mcp_calls.cancel_all();
         self.harness_runs.cancel_all();
-        self.sessions.end_all();
+        self.kernels.end_all();
         self.terminals.end_all();
     }
 
@@ -591,7 +591,7 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
             return Answer::Forgot;
         }
         Op::EndSessions { owner } => {
-            shared.sessions.end(owner);
+            shared.kernels.end(owner);
             shared.terminals.end(owner);
             return Answer::Forgot;
         }
@@ -606,7 +606,7 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
     let data_dir = shared.data_dir.as_path();
     let now = Instant::now();
     // Any request is a moment to end the kernels and terminals unused for a day.
-    shared.sessions.reap(now);
+    shared.kernels.reap(now);
     shared.terminals.reap(now);
     if needs_unlock(&op)
         && serving
@@ -704,7 +704,7 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
             let timeout = Duration::from_secs(timeout_secs);
             Answer::Ran(
                 shared
-                    .sessions
+                    .kernels
                     .python((&owner, &call_id), dir.path(), &code, timeout, now),
             )
         }
@@ -890,7 +890,7 @@ fn cancel(shared: &Shared, call_id: &str) -> bool {
     }
     let shell = shared.shells.cancel(call_id);
     let mcp = shared.mcp_calls.cancel(call_id);
-    let cell = shared.sessions.cancel(call_id);
+    let cell = shared.kernels.cancel(call_id);
     let wait = shared.terminals.cancel(call_id);
     shell || mcp || cell || wait
 }
@@ -1056,7 +1056,7 @@ pub(crate) mod tests {
                 other => panic!("{call_id}: {other:?}"),
             }
         }
-        assert!(data.sessions.owners().is_empty() && data.terminals.owners().is_empty());
+        assert!(data.kernels.owners().is_empty() && data.terminals.owners().is_empty());
     }
 
     /// Keys go to the chat's terminal in its first folder; it asks as a `Run` asks, refuses an
@@ -1146,7 +1146,7 @@ pub(crate) mod tests {
             ),
             Answer::Forgot
         ));
-        assert!(data.sessions.owners().is_empty());
+        assert!(data.kernels.owners().is_empty());
         ran(python(&ws, "y = 1", false));
         let (lock, _, _) = locked(12);
         let locking = Limits {
@@ -1155,7 +1155,7 @@ pub(crate) mod tests {
         };
         data.reload(Roots::All, locking);
         assert!(
-            data.sessions.owners().is_empty(),
+            data.kernels.owners().is_empty(),
             "a new lock, locked, ends it"
         );
 
@@ -1167,7 +1167,7 @@ pub(crate) mod tests {
         };
         data.reload(Roots::All, off);
         assert!(
-            data.sessions.owners().is_empty(),
+            data.kernels.owners().is_empty(),
             "the shell turned off ends it"
         );
         match serve(python(&ws, "1", false), &data) {

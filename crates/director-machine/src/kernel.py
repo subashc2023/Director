@@ -1,5 +1,5 @@
 """The python_run kernel: one Python process per chat, kept between calls (director-machine's
-sessions.rs runs it as `python -c <this> <tag>`).
+kernels.rs runs it as `python -c <this> <tag>`).
 
 Requests come as JSON lines on stdin: {"id": n, "code": "..."} runs a cell, and
 {"interrupt": n} raises KeyboardInterrupt in cell n, as soon as it runs if it hasn't started yet.

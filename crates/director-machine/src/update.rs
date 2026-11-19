@@ -91,7 +91,7 @@ pub fn running(shared: &Shared) -> Running {
         shells: count(shared.shells.running()),
         jobs: count(shared.jobs.running()),
         harnesses: count(shared.harness_runs.running()),
-        kernels: count(shared.sessions.owners().len()),
+        kernels: count(shared.kernels.owners().len()),
         terminals: count(shared.terminals.owners().len()),
     }
 }

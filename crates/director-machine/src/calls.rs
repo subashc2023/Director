@@ -1,5 +1,5 @@
 //! The calls running on a machine, by their tool call's id, so a Stop (`Op::Cancel`) can reach
-//! them: shells (`shell`), MCP calls (`mcp_servers`), Python cells (`sessions`) and terminal sends
+//! them: shells (`shell`), MCP calls (`mcp_servers`), Python cells (`kernels`) and terminal sends
 //! (`terminal`) each keep one inside their own lock.
 //!
 //! A machine serves one poll's requests at once, so a Stop's `Cancel` can come before the call it
