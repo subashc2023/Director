@@ -1,3 +1,5 @@
+//! `SessionError`: what a chat request can fail with, and the text and status each gets.
+
 use super::*;
 
 /// Why a session request was refused. Nothing was stored, except for `Db`, which may have been.

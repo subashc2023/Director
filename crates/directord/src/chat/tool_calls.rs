@@ -1,3 +1,6 @@
+//! Answering the tool calls of a reply: `answer_pending` and `run_tool`, which gates a call and runs
+//! it on the daemon or on a machine.
+
 use super::*;
 
 /// Answers the newest reply's tool calls that have no result yet, in order, each by the rules in

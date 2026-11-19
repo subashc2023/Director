@@ -1,3 +1,5 @@
+//! The views of a chat: its state, the next request's body, the context estimate and the exports.
+
 use super::*;
 
 /// The body the session's next model call would send (`GET /api/sessions/:id/request`).

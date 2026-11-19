@@ -1,3 +1,6 @@
+//! One model call of a turn: the budget hold, the context estimate, compaction, the call and its
+//! retries.
+
 use super::*;
 
 /// What the session's next model call is made from, read as one: its branch's system prompt and

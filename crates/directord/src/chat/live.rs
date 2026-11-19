@@ -1,3 +1,5 @@
+//! The call in flight (`Live`), the events streams that follow it, and the session list stream.
+
 use super::*;
 
 /// Numbers each model call, so an update for one call is never taken as more of another's, in

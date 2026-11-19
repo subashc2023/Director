@@ -1,3 +1,5 @@
+//! The turn slots: how many turns run at once, per team and across the server.
+
 use super::*;
 
 /// Turn slots: at most `MAX_TEAM_TURNS` turns of one team run at once, at most `MAX_AGENT_TURNS`

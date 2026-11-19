@@ -1,3 +1,5 @@
+//! The turn task: `run_turn` and the loop of model calls and tool calls in `drive_turn`.
+
 use super::*;
 
 /// What a turn cost, for the log.

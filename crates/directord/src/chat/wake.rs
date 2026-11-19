@@ -1,3 +1,5 @@
+//! Waking a chat: agents' messages, timers and the reports a finished turn sends its hirer.
+
 use super::*;
 
 impl Chat {

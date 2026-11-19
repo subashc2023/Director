@@ -1,3 +1,6 @@
+//! The running turns: claiming a chat for one, launching, stopping, deleting, settling and shutting
+//! down.
+
 use super::*;
 
 /// What stopped a turn, which its notices and the calls it skips say.

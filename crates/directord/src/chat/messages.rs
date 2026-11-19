@@ -1,3 +1,6 @@
+//! What the user does to a chat's transcript: send, take back a queued message, decide a call, run
+//! a denied call anyway, compact by hand, show another branch.
+
 use super::*;
 
 #[derive(Deserialize, TS)]

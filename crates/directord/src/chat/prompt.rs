@@ -1,3 +1,5 @@
+//! What a chat's model is told and offered: its context, the tools offered, the frozen prompt.
+
 use super::*;
 
 /// Who a chat is: its role, the agent that hired it, and its type as it was at the hire.

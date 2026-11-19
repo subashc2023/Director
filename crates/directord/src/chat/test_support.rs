@@ -1,3 +1,5 @@
+//! The chat tests' harness, fakes and helpers, shared by the `mod tests` of the chat modules.
+
 use axum::body::Body;
 use axum::http::{Method, Request, header};
 use http_body_util::BodyExt;

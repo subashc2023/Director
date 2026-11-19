@@ -1,3 +1,5 @@
+//! A chat's settings: readiness, team, machine and folder checks, `create` and `update`.
+
 use super::*;
 
 impl Chat {

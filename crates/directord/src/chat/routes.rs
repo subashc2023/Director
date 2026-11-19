@@ -1,3 +1,5 @@
+//! The HTTP handlers of the chat API.
+
 use super::*;
 
 pub fn routes() -> Router<Arc<Chat>> {
