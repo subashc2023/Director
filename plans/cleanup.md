@@ -4,7 +4,7 @@ Status: **approved 2026-11-19 with the three picks; C1 with a migration, as you 
 day. Built on branch `cleanup`; the Windows `install` check failed on three counts, and after you
 said to try it again it was reworked and passed its second check (Progress). Pushed (branch
 `cleanup`) and deployed 2026-11-19 17:15 UTC as director-0.1.0-08b6b987b1; both machines
-updated, and TOWER runs under `install`'s task. Its follow-ups are on branch `follow-ups`.**
+updated, and TOWER runs under `install`'s task. Its follow-ups are pushed on `direct-providers`.**
 You asked for an extensive cleanup: untangling, merging features that are too similar, removing
 ones that aren't needed, and adding ones that would help.
 
@@ -721,7 +721,8 @@ checkpoint after each phase, with Progress filled in.
     `cmd` and the program under it and no window. It linked on 1bfbbb6d… at 17:34:36, and logs to
     `%APPDATA%\Director\director-machine.log`. No server warnings or errors since the deploy.
   - Not tried: a sign-out and sign-in (the logon trigger itself).
-- **The follow-ups** (branch `follow-ups`, d0a6415..b1d0813, not pushed; `pnpm check` passed:
+- **The follow-ups** (branch `follow-ups`, d0a6415..b1d0813; on your "Yes, push it",
+  `direct-providers` fast-forwarded to it and pushed; `pnpm check` passed:
   151 + 22 + 1 director-machine, 866 directord, 74 web):
   - The setsid shell test: under load (twice as many busy loops as CPUs, in rust:1.98-trixie),
     40 of 100 runs failed before (no held-output note: the child was killed before it left the
