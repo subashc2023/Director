@@ -26,6 +26,7 @@ pub mod lock;
 pub mod mcp;
 pub mod mcp_servers;
 pub mod models;
+mod process;
 pub mod protocol;
 pub mod pty;
 pub mod sessions;

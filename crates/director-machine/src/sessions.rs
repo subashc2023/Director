@@ -21,7 +21,8 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 
 use crate::Outcome;
-use crate::shell::{self, MAX_EARLY_CANCELS, Tree};
+use crate::process::{self, Tree};
+use crate::shell::MAX_EARLY_CANCELS;
 
 const KERNEL: &str = include_str!("kernel.py");
 
@@ -350,17 +351,8 @@ impl Sessions {
 
 impl Python {
     fn command(&self) -> Command {
-        let mut command = Command::new(self.program);
-        command
-            .args(self.args)
-            .env_clear()
-            .envs(shell::allowed_env());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            // No console window pops up on the machine.
-            command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
-        }
+        let mut command = process::sandboxed(self.program);
+        command.args(self.args);
         command
     }
 
@@ -416,12 +408,6 @@ impl Kernel {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            // Its own process group, which the kill takes whole.
-            command.process_group(0);
-        }
         let mut child = command
             .spawn()
             .map_err(|err| format!("couldn't start Python: {err}"))?;

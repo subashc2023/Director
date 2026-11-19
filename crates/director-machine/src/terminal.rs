@@ -16,9 +16,10 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::Outcome;
+use crate::process;
 use crate::pty::{Pty, Read};
 use crate::sessions::IDLE_FOR;
-use crate::shell::{self, MAX_EARLY_CANCELS};
+use crate::shell::MAX_EARLY_CANCELS;
 
 /// Most terminals running on a machine.
 pub const MAX_TERMINALS: usize = 4;
@@ -515,7 +516,7 @@ impl Terminal {
     /// type `vt100` draws, and waits for its first prompt.
     fn open(dir: &Path) -> Result<Terminal, String> {
         let (program, args, shell) = shell_program();
-        let mut env: Vec<(OsString, OsString)> = shell::allowed_env()
+        let mut env: Vec<(OsString, OsString)> = process::allowed_env()
             .into_iter()
             .filter(|(name, _)| !name.eq_ignore_ascii_case("TERM"))
             .collect();

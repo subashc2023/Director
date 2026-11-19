@@ -9,7 +9,6 @@
 //! that program's log, which stays on the machine.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,8 +22,8 @@ use tokio::sync::{Notify, Semaphore, watch};
 
 use crate::Outcome;
 use crate::mcp::{Client, Era, Listed, ListedTool, MODERN};
+use crate::process::{self, Tree};
 use crate::protocol::{Answer, McpServer, McpTool, Shared};
-use crate::shell::{self, Tree};
 
 /// Most servers a machine runs.
 pub const MAX_SERVERS: usize = 16;
@@ -64,7 +63,7 @@ pub struct McpConfig {
     pub command: PathBuf,
     #[serde(default)]
     pub args: Vec<String>,
-    /// Added to the minimal environment shell commands get (`shell::allowed_env`).
+    /// Added to the minimal environment shell commands get (`process::allowed_env`).
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     /// Where it runs; the home folder when absent.
@@ -774,28 +773,20 @@ async fn launch(name: &str, config: &McpConfig, probe_wait: Duration) -> Result<
         Some(cwd) => cwd.clone(),
         None => std::env::home_dir().ok_or("there is no home folder to run it in")?,
     };
-    let mut command = tokio::process::Command::new(&config.command);
+    let mut command = tokio::process::Command::from(process::sandboxed(&config.command));
     command
         .args(&config.args)
         .current_dir(&cwd)
-        .env_clear()
-        .envs(shell::allowed_env())
         .envs(&config.env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         // Should this task be dropped mid-start, the process goes with it.
         .kill_on_drop(true);
-    // No console window pops up on the machine; elsewhere, its own process group, which the kill
-    // takes whole.
-    #[cfg(windows)]
-    command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
-    #[cfg(unix)]
-    command.process_group(0);
     let mut child = command
         .spawn()
         .map_err(|err| format!("couldn't start {}: {err}", config.command.display()))?;
-    let tree = match tree_of(&child) {
+    let tree = match Tree::of_async(&child) {
         Ok(tree) => tree,
         Err(err) => {
             // Without its tree it couldn't be stopped: don't let it run.
@@ -822,22 +813,6 @@ async fn launch(name: &str, config: &McpConfig, probe_wait: Duration) -> Result<
             Err(why)
         }
     }
-}
-
-#[cfg(windows)]
-pub(crate) fn tree_of(child: &tokio::process::Child) -> io::Result<Tree> {
-    let process = child
-        .raw_handle()
-        .ok_or_else(|| io::Error::other("it exited at once"))?;
-    Tree::holding(process)
-}
-
-#[cfg(unix)]
-pub(crate) fn tree_of(child: &tokio::process::Child) -> io::Result<Tree> {
-    let pid = child
-        .id()
-        .ok_or_else(|| io::Error::other("it exited at once"))?;
-    Tree::led_by(pid)
 }
 
 /// Writes what server `name` writes to its stderr to this program's log, line by line.
