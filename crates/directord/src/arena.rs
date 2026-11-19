@@ -166,34 +166,62 @@ impl TaskScores {
     }
 
     /// The score of a model OpenRouter's catalog lists as `catalog_id` and `catalog_name` (`Author:
-    /// Name`), or of another provider's model by its own id and name: its arena rows by the keys
-    /// of its id and name (`id_keys`, `key`). A model with a row per thinking level scores its
-    /// lowest, since a hire runs at the provider's default level, which Director doesn't know
-    /// (`plans/model-picking.md`, option 5); rows run another way than Director runs it
-    /// (`OTHER_SETUPS`) count only when there are no others. `None`: not rated for this task.
+    /// Name`), or of another provider's model by its own id and name. Its keys are tried in turn
+    /// (Pi's `match`, and then its name): its id's slug (after the author, before any `:variant`),
+    /// that without its release, and the same of its name without notes. The first key with rows
+    /// whose release agrees with the model's (`agreeing`) gives its score: the lowest of them,
+    /// since a hire runs at the provider's default thinking level, which Director doesn't know
+    /// (`plans/model-picking.md`, option 5), and rows run another way than Director runs it
+    /// (`OTHER_SETUPS`) only when there are no others. `None`: not rated for this task.
     pub fn rated(&self, catalog_id: &str, catalog_name: &str) -> Option<&Score> {
+        let slug = catalog_id.rsplit('/').next().unwrap_or(catalog_id);
+        let slug = slug.split(':').next().unwrap_or(slug);
         let name = catalog_name
             .split_once(": ")
             .map_or(catalog_name, |(_, name)| name);
-        let mut keys = id_keys(catalog_id);
-        keys.push(key(name));
-        let mut found: Vec<usize> = keys
+        let name = without_notes(name);
+        let wanted = release(slug).or_else(|| release(name));
+        let keys = [slug, name].into_iter().flat_map(|text| {
+            let full = normalized(text);
+            let bare = release(text)
+                .and_then(|release| full.strip_suffix(release.as_str()).map(str::to_owned))
+                .filter(|bare| !bare.is_empty());
+            [Some(full), bare].into_iter().flatten()
+        });
+        let rows = keys
+            .filter_map(|key| self.by_key.get(&key))
+            .map(|found| self.agreeing(found, wanted.as_deref()))
+            .find(|rows| !rows.is_empty())?;
+        let usual: Vec<&Score> = rows
             .iter()
-            .filter_map(|key| self.by_key.get(key))
-            .flatten()
             .copied()
+            .filter(|score| !other_setup(&score.name))
             .collect();
-        found.sort_unstable();
-        found.dedup();
-        let usual: Vec<usize> = found
-            .iter()
-            .copied()
-            .filter(|&i| !other_setup(&self.scores[i].name))
-            .collect();
-        let pool = if usual.is_empty() { found } else { usual };
+        let pool = if usual.is_empty() { rows } else { usual };
         pool.into_iter()
-            .map(|i| &self.scores[i])
             .min_by(|a, b| a.low.total_cmp(&b.low).then_with(|| a.name.cmp(&b.name)))
+    }
+
+    /// The rows of `found` a model with release `wanted` may be: those whose digits hold it, if
+    /// any do, else those that name no release ("DeepSeek-V4-Flash" for deepseek-v4-flash-0731).
+    /// A row naming another release is another model: Mistral Large (2402) isn't
+    /// mistral-large-2512. Without a release, every row.
+    fn agreeing(&self, found: &[usize], wanted: Option<&str>) -> Vec<&Score> {
+        let rows = found.iter().map(|&i| &self.scores[i]);
+        let Some(wanted) = wanted else {
+            return rows.collect();
+        };
+        let named: Vec<&Score> = rows
+            .clone()
+            .filter(|score| {
+                let digits: String = score.name.chars().filter(char::is_ascii_digit).collect();
+                digits.contains(wanted)
+            })
+            .collect();
+        if !named.is_empty() {
+            return named;
+        }
+        rows.filter(|score| !names_a_release(&score.name)).collect()
     }
 }
 
@@ -224,45 +252,61 @@ static TRAILING_DATE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"[-_ @]?(\d{8}|\d{4}-\d{2}-\d{2})$").expect("the pattern is valid")
 });
 
-/// The key an arena name is compared by (Pi's `_akey`): without up to two notes in parentheses
-/// at its end (a thinking level, a date), then `normalized`. "DeepSeek-V4-Pro (High, 20260813)"
-/// is `deepseekv4pro`.
+/// The key an arena name is compared by (Pi's `_akey`): `normalized`, without the notes at its
+/// end. "DeepSeek-V4-Pro (High, 20260813)" is `deepseekv4pro`.
 pub fn key(name: &str) -> String {
+    normalized(without_notes(name))
+}
+
+/// `name` without up to two notes in parentheses at its end: a thinking level, a release.
+fn without_notes(name: &str) -> &str {
     let mut base = name.trim();
     for _ in 0..2 {
         if let Some(note) = TRAILING_NOTE.find(base) {
             base = &base[..note.start()];
         }
     }
-    normalized(base)
+    base
 }
 
-/// The keys a catalog id is compared by (Pi's `_ckey`): its slug (after the author, before any
-/// `:variant`) `normalized`, and that without four digits at its end, which some ids carry as a
-/// release ("qwen3-max-0902").
-fn id_keys(id: &str) -> Vec<String> {
-    let slug = id.rsplit('/').next().unwrap_or(id);
-    let slug = slug.split(':').next().unwrap_or(slug);
-    let full = normalized(slug);
-    let mut keys = Vec::new();
-    if let Some(start) = full.len().checked_sub(4).filter(|&start| start > 0)
-        && full[start..].bytes().all(|byte| byte.is_ascii_digit())
-    {
-        keys.push(full[..start].to_owned());
-    }
-    keys.push(full);
-    keys
-}
-
-/// `text` lowercase, without a release date at its end or edition words, in letters and digits
-/// only: "Gemma-3-27B-it" is `gemma327b`, and so is "gemma-3-27b-it".
+/// `text` as one word: lowercase letters and digits (`words`), without a release date at its end.
+/// "Gemma-3-27B-it" is `gemma327b`, and so is "gemma-3-27b-it".
 fn normalized(text: &str) -> String {
     let lower = text.to_lowercase();
-    let undated = TRAILING_DATE.replace(&lower, "");
-    undated
+    words(&TRAILING_DATE.replace(&lower, "")).concat()
+}
+
+/// The words of `text`, lowercase letters and digits, without edition words; "+" is the word
+/// "plus", since Command R+ isn't Command R.
+fn words(text: &str) -> Vec<String> {
+    text.to_lowercase()
+        .replace('+', " plus ")
         .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|word| !EDITION_WORDS.contains(word))
+        .filter(|word| !word.is_empty() && !EDITION_WORDS.contains(word))
+        .map(str::to_owned)
         .collect()
+}
+
+/// The release `text` ends with: its last words of two or more digits only, together at least
+/// four ("gpt-3.5-turbo-0613", "command-r-08-2024", "o1-2024-12-17"). "deepseek-v3.1",
+/// "mistral-large-4-0" and "gemini-2.0-flash-001" end with none.
+fn release(text: &str) -> Option<String> {
+    let words = words(text);
+    let digits = words
+        .iter()
+        .rev()
+        .take_while(|word| word.len() >= 2 && word.bytes().all(|byte| byte.is_ascii_digit()))
+        .count();
+    let release = words[words.len() - digits..].concat();
+    (release.len() >= 4).then_some(release)
+}
+
+/// Whether an arena name names a release: four digits in a row, as in "Mistral Large (2402)" or
+/// "DeepSeek-V4.1-Flash-20261017".
+fn names_a_release(name: &str) -> bool {
+    name.as_bytes()
+        .windows(4)
+        .any(|four| four.iter().all(u8::is_ascii_digit))
 }
 
 /// Whether arena name `name` is the model run another way than Director runs it.
@@ -998,6 +1042,83 @@ pub(crate) mod tests {
         let why = "the parquet reader panicked".into();
         let board = Board::Agent;
         assert_eq!(err, ArenaError::BadFile { board, why });
+    }
+
+    #[test]
+    fn a_release_is_the_digits_an_id_ends_with() {
+        for (text, wanted) in [
+            ("gpt-3.5-turbo-0613", Some("0613")),
+            ("command-r-plus-08-2024", Some("082024")),
+            ("o1-2024-12-17", Some("20241217")),
+            ("gpt-4-1106-preview", Some("1106")),
+            ("Mistral Large 3 2512", Some("2512")),
+            ("deepseek-v3.1", None),
+            ("mistral-large-4-0", None),
+            ("gemini-2.0-flash-001", None),
+            ("llama-3.1-405b", None),
+        ] {
+            assert_eq!(release(text).as_deref(), wanted, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_release_must_agree_and_a_plus_is_another_model() {
+        // As today's text board names them.
+        let scores = board(&[
+            ("Mistral Large (2402)", 1300.0),
+            ("Mistral Large 3", 1400.0),
+            ("DeepSeek-V4.1-Flash-20260910 (Max)", 1380.0),
+            ("DeepSeek-V4.1-Flash-20261017 (Max)", 1420.0),
+            ("DeepSeek-V3", 1300.0),
+            ("DeepSeek-V3 (0324)", 1350.0),
+            ("Command R", 1200.0),
+            ("Command R+ (08-2024)", 1250.0),
+            ("Command A (03-2025)", 1330.0),
+            ("GPT-3.5 Turbo (1106)", 1100.0),
+        ]);
+        for (id, name, arena) in [
+            // The release in the id picks its row, though another scores lower.
+            (
+                "deepseek/deepseek-v4.1-flash-1017",
+                "",
+                Some("DeepSeek-V4.1-Flash-20261017 (Max)"),
+            ),
+            (
+                "deepseek/deepseek-chat-v3-0324",
+                "DeepSeek: DeepSeek V3 0324",
+                Some("DeepSeek-V3 (0324)"),
+            ),
+            // Without one, the lowest.
+            (
+                "deepseek/deepseek-v4.1-flash",
+                "",
+                Some("DeepSeek-V4.1-Flash-20260910 (Max)"),
+            ),
+            // A row naming another release is another model; one naming none may be it.
+            (
+                "mistralai/mistral-large-2407",
+                "Mistral: Mistral Large 2407",
+                None,
+            ),
+            (
+                "mistralai/mistral-large-2512",
+                "Mistral: Mistral Large 3 2512",
+                Some("Mistral Large 3"),
+            ),
+            (
+                "openai/gpt-3.5-turbo-0613",
+                "OpenAI: GPT-3.5 Turbo (older v0613)",
+                None,
+            ),
+            (
+                "cohere/command-r-plus-08-2024",
+                "Cohere: Command R+ (08-2024)",
+                Some("Command R+ (08-2024)"),
+            ),
+            ("cohere/command-a-plus", "Cohere: Command A+", None),
+        ] {
+            assert_eq!(found(&scores, id, name), arena, "{id}");
+        }
     }
 
     #[test]
