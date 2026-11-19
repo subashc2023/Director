@@ -190,15 +190,51 @@ impl ChatContext {
     }
 }
 
-/// The whole system prompt for `context`.
-pub fn system_text(context: &ChatContext) -> String {
-    let snapshot = &context.snapshot;
-    let mut lines = vec![computer_line(snapshot), folders_line(snapshot)];
-    if !snapshot.tools {
-        lines.push(tools_line(snapshot));
+/// The system prompt's three parts, most stable first (`plans/prompt-layers.md`): Director's (the
+/// base rules, the role and the papercuts line), the account's (its notes), and the chat's (where
+/// it works, its folders' files, the wiki's index, skills and types). Each part but the last ends
+/// with the "\n\n" that joins it to the next, so `concat` is the prompt exactly; an empty part is
+/// left out.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SystemParts {
+    pub fixed: String,
+    pub yours: String,
+    pub chat: String,
+}
+
+impl SystemParts {
+    pub fn concat(&self) -> String {
+        [self.fixed.as_str(), &self.yours, &self.chat].concat()
     }
-    lines.push(date_line(snapshot));
-    let mut text = BASE_PROMPT.to_owned();
+}
+
+/// The whole system prompt for `context`: its parts (`system_parts`), joined.
+pub fn system_text(context: &ChatContext) -> String {
+    system_parts(context).concat()
+}
+
+/// The system prompt for `context`, in its parts.
+pub fn system_parts(context: &ChatContext) -> SystemParts {
+    let blocks = |blocks: Vec<String>| blocks.join("\n\n");
+    let (fixed, yours, chat) = (
+        blocks(fixed_blocks(context)),
+        blocks(Vec::new()),
+        blocks(chat_blocks(context)),
+    );
+    SystemParts {
+        fixed: format!("{fixed}\n\n"),
+        yours: match yours.is_empty() {
+            true => yours,
+            false => format!("{yours}\n\n"),
+        },
+        chat,
+    }
+}
+
+/// Director's part: the base rules, the role, and for a chat offered `wiki_write`, the papercuts.
+fn fixed_blocks(context: &ChatContext) -> Vec<String> {
+    let snapshot = &context.snapshot;
+    let mut blocks = vec![BASE_PROMPT.to_owned()];
     let hirer = match snapshot.hired_by {
         Some(id) => format!("agent #{id}"),
         None => "the agent that hired you".to_owned(),
@@ -219,16 +255,27 @@ pub fn system_text(context: &ChatContext) -> String {
         }
         None => None,
     };
-    if let Some(role) = role {
-        text.push_str(&format!("\n\n{role}"));
-    }
+    blocks.extend(role);
     if context
         .tool_specs
         .iter()
         .any(|tool| tool.name == "wiki_write")
     {
-        text.push_str(&format!("\n\n{PAPERCUTS_PROMPT}"));
+        blocks.push(PAPERCUTS_PROMPT.to_owned());
     }
+    blocks
+}
+
+/// The chat's part: its notes, its environment, its folders' instruction files, the team wiki's
+/// index, its skills and the types it can hire.
+fn chat_blocks(context: &ChatContext) -> Vec<String> {
+    let snapshot = &context.snapshot;
+    let mut lines = vec![computer_line(snapshot), folders_line(snapshot)];
+    if !snapshot.tools {
+        lines.push(tools_line(snapshot));
+    }
+    lines.push(date_line(snapshot));
+    let mut blocks = Vec::new();
     // The notes after the role, but the user's standing instructions (the agents note) beside
     // the folders' instruction files, which win where they differ. A chat that keeps the notes is
     // told how, even before there are any.
@@ -242,37 +289,34 @@ pub fn system_text(context: &ChatContext) -> String {
         .zip(&context.note_texts)
         .partition(|(note, _)| note.name == Note::Agents);
     if keeps || !kept.is_empty() {
-        text.push_str("\n\n");
-        text.push_str(&notes_block(keeps, &kept));
+        blocks.push(notes_block(keeps, &kept));
     }
-    text.push_str(&format!("\n\nEnvironment:\n{}", lines.join("\n")));
+    blocks.push(format!("Environment:\n{}", lines.join("\n")));
     if let Some((note, body)) = standing.first() {
-        text.push_str(
-            "\n\nThe user's standing instructions, from the agents note. Where the project \
-             instructions below say otherwise, those win:\n",
-        );
-        text.push_str(&note_block(note, body));
+        blocks.push(format!(
+            "The user's standing instructions, from the agents note. Where the project \
+             instructions below say otherwise, those win:\n{}",
+            note_block(note, body)
+        ));
     }
     if !context.texts.is_empty() {
-        text.push_str("\n\nProject instructions, from the chat's folders. Follow them:");
+        let mut block = "Project instructions, from the chat's folders. Follow them:".to_owned();
         for (file, body) in snapshot.instructions.iter().zip(&context.texts) {
-            text.push('\n');
-            text.push_str(&instructions_block(&file.path, body));
+            block.push('\n');
+            block.push_str(&instructions_block(&file.path, body));
         }
+        blocks.push(block);
     }
     if let (Some(index), Some(sent)) = (&snapshot.wiki_index, &context.index) {
-        text.push_str("\n\n");
-        text.push_str(&index_block(index.revision, sent));
+        blocks.push(index_block(index.revision, sent));
     }
     if !snapshot.skills.is_empty() {
-        text.push_str("\n\n");
-        text.push_str(&skills_block(&snapshot.skills));
+        blocks.push(skills_block(&snapshot.skills));
     }
     if !snapshot.agent_types.is_empty() {
-        text.push_str("\n\n");
-        text.push_str(&types_block(&snapshot.agent_types));
+        blocks.push(types_block(&snapshot.agent_types));
     }
-    text
+    blocks
 }
 
 /// The type name of an agent of `role` hired with no other.
