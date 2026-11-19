@@ -27,6 +27,7 @@ pub mod lock;
 pub mod mcp;
 pub mod mcp_servers;
 pub mod models;
+mod owned;
 mod process;
 pub mod protocol;
 pub mod pty;

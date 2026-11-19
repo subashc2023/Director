@@ -8,18 +8,17 @@
 //! line typed in one send can't be submitted by a bare Enter in a later one (`typed`): the
 //! sentinel reviews a send that presses Enter, so it must see the whole line.
 
-use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Mutex, MutexGuard};
+
 use std::time::{Duration, Instant};
 
 use crate::Outcome;
-use crate::calls::MAX_EARLY_CANCELS;
+use crate::calls::STOPPED_BEFORE_START;
+use crate::owned::{Begun, Handle, Owned, Refusal};
 use crate::process;
 use crate::pty::{Pty, Read};
-use crate::sessions::IDLE_FOR;
 
 /// Most terminals running on a machine.
 pub const MAX_TERMINALS: usize = 4;
@@ -194,9 +193,16 @@ pub fn check_keys(keys: &[String]) -> Result<(), String> {
 }
 
 /// The chats' terminals here.
-#[derive(Default)]
 pub struct Terminals {
-    state: Mutex<State>,
+    terminals: Owned<Terminal, Stop>,
+}
+
+impl Default for Terminals {
+    fn default() -> Self {
+        Self {
+            terminals: Owned::new(MAX_TERMINALS),
+        }
+    }
 }
 
 impl std::fmt::Debug for Terminals {
@@ -207,20 +213,17 @@ impl std::fmt::Debug for Terminals {
     }
 }
 
-#[derive(Default)]
-struct State {
-    /// Terminals between sends, by owner.
-    idle: HashMap<String, Terminal>,
-    /// Sends waiting on their screen, by call id: their owner, and how to end the wait.
-    waiting: HashMap<String, (String, Sender<()>)>,
-    /// Owners whose send is starting: its terminal was taken from `idle` or is opening (up to
-    /// `OPENING`), and it isn't `waiting` yet. Each holds a slot (`take_or_open`).
-    starting: Vec<String>,
-    /// Owners whose terminal was ended while a send was starting or waiting on it: it goes when
-    /// the send gets to that point.
-    ended: HashSet<String>,
-    /// Calls stopped before their send started, newest last (`Terminals::cancel`).
-    early: VecDeque<String>,
+/// How a waiting send is reached: by Stop, and by its chat ending, which both end the wait.
+struct Stop(Sender<()>);
+
+impl Handle for Stop {
+    fn stop(&self) -> bool {
+        self.0.send(()).is_ok()
+    }
+
+    fn end(&self) {
+        let _ = self.0.send(());
+    }
 }
 
 /// A shell in a pseudo-terminal, and its screen.
@@ -231,7 +234,6 @@ struct Terminal {
     shell: String,
     /// Text typed in an earlier send is still on the line (`typed`).
     pending: bool,
-    used: Instant,
 }
 
 /// How a send's wait ended.
@@ -258,219 +260,95 @@ impl Terminals {
         now: Instant,
     ) -> Result<Outcome, String> {
         self.reap(now);
-        let (mut terminal, opened) = self.take_or_open((owner, call_id), dir)?;
+        let (mut terminal, opened) = match self.terminals.begin(owner, call_id) {
+            Ok(Begun::Taken(terminal)) => (terminal, false),
+            Ok(Begun::New { .. }) => match Terminal::open(dir) {
+                Ok(terminal) => (terminal, true),
+                Err(why) => {
+                    self.terminals.release(call_id);
+                    return Err(why);
+                }
+            },
+            Err(Refusal::Full) => {
+                return Err(format!(
+                    "not run: {MAX_TERMINALS} terminals run on this machine already; they end \
+                     when their chats are archived, or after a day unused"
+                ));
+            }
+            Err(_) => return Err(STOPPED_BEFORE_START.to_owned()),
+        };
         let (bytes, pending) = match typed(keys, terminal.pending) {
             Ok(typed) => typed,
             Err(why) => {
-                let mut state = self.lock();
-                state.stop_starting(owner);
-                if !state.ended.remove(owner) {
-                    state.idle.insert(owner.to_owned(), terminal);
-                }
+                self.terminals.finish(call_id, Some(terminal));
                 return Err(why);
             }
         };
         let (stop, stopped) = mpsc::channel();
-        {
-            let mut state = self.lock();
-            state.stop_starting(owner);
-            let ended = state.ended.remove(owner);
-            let early = state.take_early(call_id);
-            if ended || early {
-                if early && !ended {
-                    state.idle.insert(owner.to_owned(), terminal);
-                }
-                return Err(match early {
-                    true => STOPPED_BEFORE.to_owned(),
-                    false => ENDED_AS_IT_STARTED.to_owned(),
-                });
-            }
-            state
-                .waiting
-                .insert(call_id.to_owned(), (owner.to_owned(), stop));
+        if let Err(refusal) = self.terminals.attach(call_id, Stop(stop)) {
+            self.terminals.finish(call_id, Some(terminal));
+            return Err(match refusal {
+                Refusal::Ended => ENDED_AS_IT_STARTED.to_owned(),
+                _ => STOPPED_BEFORE_START.to_owned(),
+            });
         }
         let waited = match terminal.pty.write(&bytes) {
             Ok(()) => terminal.wait(wait, &stopped),
             Err(_) => Waited::Exited(terminal.pty.exited().unwrap_or(-1)),
         };
         terminal.pending = pending;
-        terminal.used = Instant::now();
         let mut text = String::new();
         if opened {
             text.push_str(&format!("(A new terminal, in {}.)\n", dir.display()));
         }
         text.push_str(&terminal.shown());
-        let mut state = self.lock();
-        state.waiting.remove(call_id);
-        let ended = state.ended.remove(owner);
         match waited {
             Waited::Exited(code) => {
                 text.push_str(&format!(
                     "\n(The shell exited with code {code}; the next call opens a new terminal.)"
                 ));
+                self.terminals.finish(call_id, None);
             }
             Waited::Stopped => {
                 text.push_str("\n(Stopped waiting; the terminal keeps running.)");
-                if !ended {
-                    state.idle.insert(owner.to_owned(), terminal);
-                }
+                self.terminals.finish(call_id, Some(terminal));
             }
-            Waited::Done if !ended => {
-                state.idle.insert(owner.to_owned(), terminal);
-            }
-            Waited::Done => {}
+            Waited::Done => self.terminals.finish(call_id, Some(terminal)),
         }
         Ok(Outcome::ok(text))
     }
 
     /// Ends the wait of the send for `call_id`; whether one was waiting. Otherwise the send, if it
-    /// comes later, doesn't start (the last `MAX_EARLY_CANCELS` such calls are remembered), since
-    /// a Stop's `Cancel` can come before the send it stops.
+    /// comes later, doesn't start, since a Stop's `Cancel` can come before the send it stops.
     pub fn cancel(&self, call_id: &str) -> bool {
-        let mut state = self.lock();
-        if let Some((_, stop)) = state.waiting.get(call_id) {
-            return stop.send(()).is_ok();
-        }
-        if state.early.len() == MAX_EARLY_CANCELS {
-            state.early.pop_front();
-        }
-        state.early.push_back(call_id.to_owned());
-        false
+        self.terminals.cancel(call_id)
     }
 
     /// Ends `owner`'s terminal: its chat was archived or deleted.
     pub fn end(&self, owner: &str) {
-        let mut state = self.lock();
-        let idle = state.idle.remove(owner);
-        let waiting: Vec<Sender<()>> = state
-            .waiting
-            .values()
-            .filter(|(waiter, _)| waiter == owner)
-            .map(|(_, stop)| stop.clone())
-            .collect();
-        if !waiting.is_empty() || state.starting.iter().any(|starting| starting == owner) {
-            state.ended.insert(owner.to_owned());
-        }
-        drop(state);
-        for stop in waiting {
-            let _ = stop.send(());
-        }
-        drop(idle);
+        self.terminals.end(owner);
     }
 
     /// Ends every terminal: the machine locked, or its shell was turned off.
     pub fn end_all(&self) {
-        let mut state = self.lock();
-        let idle: Vec<Terminal> = state.idle.drain().map(|(_, terminal)| terminal).collect();
-        let waiting: Vec<(String, Sender<()>)> = state.waiting.values().cloned().collect();
-        for (owner, _) in &waiting {
-            state.ended.insert(owner.clone());
-        }
-        let starting = state.starting.clone();
-        state.ended.extend(starting);
-        drop(state);
-        for (_, stop) in waiting {
-            let _ = stop.send(());
-        }
-        drop(idle);
+        self.terminals.end_all();
     }
 
     /// Ends the terminals unused for `IDLE_FOR` by `now`.
     pub fn reap(&self, now: Instant) {
-        let mut state = self.lock();
-        let stale: Vec<String> = state
-            .idle
-            .iter()
-            .filter(|(_, terminal)| now.saturating_duration_since(terminal.used) >= IDLE_FOR)
-            .map(|(owner, _)| owner.clone())
-            .collect();
-        let ended: Vec<Terminal> = stale
-            .iter()
-            .filter_map(|owner| state.idle.remove(owner))
-            .collect();
-        drop(state);
-        drop(ended);
+        self.terminals.reap(now);
     }
 
     /// The owners with a terminal now, sorted.
     pub fn owners(&self) -> Vec<String> {
-        let state = self.lock();
-        let mut owners: Vec<String> = state
-            .idle
-            .keys()
-            .cloned()
-            .chain(state.waiting.values().map(|(owner, _)| owner.clone()))
-            .chain(state.starting.iter().cloned())
-            .collect();
-        owners.sort();
-        owners.dedup();
-        owners
-    }
-
-    fn lock(&self) -> MutexGuard<'_, State> {
-        self.state
-            .lock()
-            .expect("no terminal panics holding the table")
-    }
-
-    /// `owner`'s terminal, or a new one in `dir` when there is room, and whether it is new. The
-    /// send is `starting` until it waits (`send`): its slot is held under the lock (opening takes
-    /// a while, and a second open meanwhile mustn't pass the limit), and an `end` meanwhile finds
-    /// it. `Err` too when the send was stopped before it started (`cancel`).
-    fn take_or_open(
-        &self,
-        (owner, call_id): (&str, &str),
-        dir: &Path,
-    ) -> Result<(Terminal, bool), String> {
-        {
-            let mut state = self.lock();
-            if state.take_early(call_id) {
-                return Err(STOPPED_BEFORE.to_owned());
-            }
-            if let Some(terminal) = state.idle.remove(owner) {
-                state.starting.push(owner.to_owned());
-                return Ok((terminal, false));
-            }
-            if state.idle.len() + state.waiting.len() + state.starting.len() >= MAX_TERMINALS {
-                return Err(format!(
-                    "not run: {MAX_TERMINALS} terminals run on this machine already; they end \
-                     when their chats are archived, or after a day unused"
-                ));
-            }
-            state.starting.push(owner.to_owned());
-        }
-        match Terminal::open(dir) {
-            Ok(terminal) => Ok((terminal, true)),
-            Err(why) => {
-                self.lock().stop_starting(owner);
-                Err(why)
-            }
-        }
+        self.terminals.owners()
     }
 }
 
-/// Why a send that was stopped before it started doesn't run, and why one whose chat was ended
-/// meanwhile doesn't: for the model.
-const STOPPED_BEFORE: &str = "not run: stopped by the user before it started";
+/// Why a send whose chat was ended as it started doesn't run: for the model.
 const ENDED_AS_IT_STARTED: &str = "not run: the terminal was ended as the send started (its chat \
                                    was archived or deleted, or the machine locked or its shell \
                                    was turned off)";
-
-impl State {
-    /// `owner`'s send is no longer starting.
-    fn stop_starting(&mut self, owner: &str) {
-        if let Some(at) = self.starting.iter().position(|starting| starting == owner) {
-            self.starting.remove(at);
-        }
-    }
-
-    /// Whether a Stop came for `call_id` before its send started (`Terminals::cancel`), using it
-    /// up.
-    fn take_early(&mut self, call_id: &str) -> bool {
-        let at = self.early.iter().position(|id| id == call_id);
-        at.and_then(|at| self.early.remove(at)).is_some()
-    }
-}
 
 /// The machine's interactive shell: `pwsh` on Windows, else Windows PowerShell; `$SHELL`
 /// elsewhere, else `/bin/bash`, else `/bin/sh`. Its program, its arguments and its name.
@@ -534,7 +412,6 @@ impl Terminal {
             screen,
             shell,
             pending: false,
-            used: Instant::now(),
         };
         terminal.settle(OPENING, OPENED);
         Ok(terminal)
@@ -821,7 +698,7 @@ mod tests {
             // A Stop before the send starts stops it before it starts; this one comes once it
             // waits.
             let deadline = Instant::now() + Duration::from_secs(10);
-            while !stopper.lock().waiting.contains_key("waiting") {
+            while !stopper.terminals.is_reachable("waiting") {
                 assert!(Instant::now() < deadline, "the send didn't wait in 10 s");
                 std::thread::sleep(Duration::from_millis(20));
             }
