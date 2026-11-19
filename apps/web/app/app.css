@@ -1057,10 +1057,6 @@ main[data-fill] {
 
 /* Right sidebar panels */
 
-.wide-input {
-  width: 100%;
-}
-
 .facts.stacked {
   flex-direction: column;
   gap: 8px;

@@ -13,7 +13,7 @@ import { getPasskey } from "./passkey";
  * user's authenticator signs it, and the machine checks the answer against the passkeys it
  * pinned. Resolves with its lock then; throws the server's or the browser's error.
  */
-export async function unlockMachine(id: number): Promise<LockState> {
+async function unlockMachine(id: number): Promise<LockState> {
   const unlocking = await api<Unlocking>(`/machines/${id}/unlock`, { method: "POST" });
   const credential = await getPasskey(unlocking.options);
   const finish: UnlockMachine = { challenge: unlocking.challenge, credential };
