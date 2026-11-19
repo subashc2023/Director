@@ -278,6 +278,12 @@ The four decisions above that are yours:
   - **Fast tier** (`qwen/qwen3.7-flash` on OpenRouter): one call on the summarized part's
     transcript, 13,997 tokens, $0.00066, priced. Its summary is weaker: it calls each file 281
     entries, and its next step is a reply already sent.
+- 2026-11-19: on "Push and deploy", `direct-providers` pushed (81fdc81..be1a138) and deployed
+  21:02:58 UTC as director-0.1.0-be1a138f13 by `upgrade.sh`. Schema 50 → 52; the one account is
+  on `cached`. Snapshot `/var/backups/director/pre-upgrade-20261119T210258Z.db`; rollback is
+  `restore.sh` with it and director-0.1.0-08b6b987b1. No warning or error in the journal; both
+  machines relinked within 1.5 s. Their programs differ from the new downloads, but the only
+  machine-side changes since are the follow-ups' tests and comments, so neither was updated.
 
 ### Where the build differs from the plan
 
