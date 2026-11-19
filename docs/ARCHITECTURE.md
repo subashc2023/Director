@@ -174,6 +174,10 @@ With them, the cookie would have to be third-party, and webviews block or partit
 A machine is a computer running `director-machine`. Setting one up, what it shares, its lock and
 its updates are in [machines.md](machines.md).
 
+In `directord` the machines are `machines/`: `link`, `folders`, `lock`, `update` and `sharing`. In
+`director-machine`, the program is `config`, `account` (join, lock, passkeys), `share`, `setup` (models,
+shell, MCP, harness), `status`, `link` (with `link/update`) and `service`.
+
 ### The link
 
 - `director-machine` keeps a link open to the daemon (a WebSocket it opens itself, so it needs no
@@ -183,7 +187,7 @@ its updates are in [machines.md](machines.md).
   servers (`plans/mcp-on-machines.md`) and its harnesses (below).
 - Its hello says which build it runs, and Update on the Machines page has it fetch the server's
   build on its token, check it, and restart in place (`Op::Update`,
-  `director-machine/src/update.rs`, `plans/machine-self-update.md`). A program whose hello names
+  `director-machine/src/link/update.rs`, `plans/machine-self-update.md`). A program whose hello names
   no build, one from before updates or one that can't read its own file, is `Program::Unknown`:
   the page says "Can't tell its build".
 
@@ -206,7 +210,7 @@ with the program. Stop interrupts a cell; for a send it ends only the wait.
   machine offline keeps its tools offered. A chat on that machine is offered them after the
   built-in tools (`tools::mcp_specs`), names and toolsets taken by their syntax, since what a
   machine offers changes; a call goes as `Op::McpCall` through the machine-tool path in
-  `run_tool`: marked running, cut by Stop, refused while locked. The daemon's own disk runs
+  `run_tool` (`chat/tool_calls.rs`): marked running, cut by Stop, refused while locked. The daemon's own disk runs
   none.
 
 ### Harness workers
@@ -239,7 +243,7 @@ turned on at the computer, so a stolen login or a compromised server can't open 
   can share its models with a team of an org they may use (`PUT` and `DELETE
   /api/machines/:id/model-teams/:team`). That team's chats may then run their models on it,
   over its link and free; its folders, shell and lock stay the owner's.
-  - `machines::model_access` alone decides who may run a model on a machine, and every model
+  - `machines::model_access` (`machines/sharing.rs`) alone decides who may run a model on a machine, and every model
     call asks it again (`sessions::settings`). So stopping a share, moving a chat to another
     team, the owner leaving the team, and deleting the team all apply from the chat's next
     call; the chat keeps naming the machine, and goes on if the share counts again.
@@ -347,7 +351,26 @@ turned on at the computer, so a stolen login or a compromised server can't open 
 
 ## The chat
 
-**The Director chat** (`chat.rs`, `sessions.rs`, `chat_store.rs`, `tools.rs`, `/chat`).
+**The Director chat** (`chat.rs` and `chat/`, `sessions.rs`, `chat_store.rs`, `tools.rs`, `/chat`).
+
+`chat.rs` holds the modules, the constants, `Chat` and `ToolEnv`; the rest of the agent loop is in
+`chat/`, one file per job:
+
+- `error.rs`: `SessionError` and its texts.
+- `slots.rs`: the turn slots.
+- `live.rs`: the live call, the event streams and following.
+- `export.rs`: the request view and the exports.
+- `prompt.rs`: the context, the tools offered and the frozen prompt.
+- `settings.rs`: readiness, team, machine, folders, `create` and `update`.
+- `messages.rs`: `send`, unqueue, `decide`, run anyway, compact and branch.
+- `turns.rs`: claims, launch, stop, delete, settle and shutdown.
+- `wake.rs`: wakes, timers, agents' messages and reports.
+- `turn.rs`: `run_turn` and `drive_turn`.
+- `turn_call.rs`: the reserve, the estimate, compaction, the model call and its retries.
+- `tool_calls.rs`: answering calls and `run_tool`.
+- `routes.rs`: the HTTP handlers.
+- `background.rs`, `hiring.rs`, `fanout.rs`, `picking.rs` and `harness_turn.rs`: background jobs,
+  hiring, `llm_map`, `models_pick` and harness turns.
 
 - Each user has many sessions with the Director, an LLM with tools.
 - **Versions and branches.** A session's entries form a tree (`parent_id`). Editing or retrying
@@ -791,7 +814,7 @@ Config changes its own.
   models can't loop unwatched.
 - **Waking later** (`plans/wake-timers.md`). `wake_after` sets a chat's one timer
   (`chat_timers`, migration 45), and `shell_start` runs a command in the background on the
-  chat's machine (`shell_jobs`, migration 46). When the timer is due (`Chat::run_timers`), or
+  chat's machine (`shell_jobs`, migration 46). When the timer is due (`Chat::run_timers`, `chat/wake.rs`), or
   the command ends, its message is queued from the chat itself (`from_session_id` its own id)
   and wakes it as a report does, so it is never the user's word: it renews no allowance, the
   sentinel never hears it as the user, and it counts as an unattended turn. A machine reports
