@@ -1814,6 +1814,15 @@ async fn download(
             "sign in first, or send a live join code",
         ));
     }
+    serve_download(&machines, target, req).await
+}
+
+/// The build `target` names, as a file to save; 404 for a build this server doesn't offer.
+async fn serve_download(
+    machines: &Machines,
+    target: Result<UrlPath<DownloadTarget>, PathRejection>,
+    req: Request,
+) -> Result<Response, ApiError> {
     let no_such_download = || ApiError::new(StatusCode::NOT_FOUND, "no such download");
     // A name that isn't a `DownloadTarget` is one more build this server doesn't offer; the
     // target only ever picks a file from `downloads`, so nothing in it reaches a path.
