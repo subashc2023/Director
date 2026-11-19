@@ -2,7 +2,7 @@
 
 Status: **approved 2026-11-19 UTC with every pick**, and the first option of each open question;
 **steps 1 to 5 built and checked end to end; the paid check passed after a wording fix; merged
-with chat 12's fixes and pushed; deploy waits for your OK**
+with chat 12's fixes, pushed and deployed**
 (Progress at the end).
 It is the "choosing models by graded results" item that `plans/the-company.md` and
 `plans/robust-tools.md` left for later, built on LMArena's public leaderboards as your Pi does it
@@ -627,4 +627,11 @@ Steps 2 to 5 are about 200 lines each. Push and deploy are separate, each on you
   and the hiring manual keep both sides' rewording (the folders each machine shares, and that
   `models_pick` lists more models); `pnpm check` passed on the merged tree. A second merge brings
   in the record, a plan file only.
-- **Not done:** deploy, on your OK.
+- **Deployed, on your OK, 2026-11-19:** 08:32:47 UTC as director-0.1.0-471229687a by `upgrade.sh`
+  (snapshot pre-upgrade-20261119T083247Z.db; rollback: `upgrade.sh` with
+  director-0.1.0-7593775392, no migrations between). Step 1 was already live in that build.
+  - **Before:** the box fetched the `agent` and `text_style_control` boards from Hugging Face
+    (200, 11 KB and 630 KB, under 0.4 s each), which the paid check hadn't shown.
+  - **After:** the new daemon listened 0.18 s after the old one stopped, on the socket; fedora and
+    TOWER relinked within 1.6 s; no errors, warnings or 5xx in the log; the page, its 10 assets,
+    `/chats`, `/agents`, `/settings` and health answer 200. No `models_pick` call was made there.
