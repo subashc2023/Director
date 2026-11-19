@@ -317,11 +317,13 @@ features:
       segments of `a-z0-9._-` joined by `/`, at most 200 characters) and its text (at most 64,000
       characters; 2,000 pages a team), with every revision (the newest 200) and who made it, a
       person or an agent's chat. The `wiki` toolset, in the chat's team, has `wiki_list`,
-      `wiki_read`, `wiki_search`, `wiki_write` and `wiki_edit`, which read and edit as the file
-      tools do (`wiki_edit` matches by `director_machine::file_tools::replace_text`); a change
-      and its result are one transaction. A model's change to `index`, `agents/*` or `skills/*`,
-      which shape what every agent in the team is told, asks the user first whatever its policy,
-      as a write to a protected file name does; people edit them freely. For people:
+      `wiki_read`, `wiki_search`, `wiki_write`, `wiki_edit` and `wiki_delete`, which read and edit
+      as the file tools do (`wiki_edit` matches by `director_machine::file_tools::replace_text`;
+      `wiki_delete` deletes from the revision it read, as a person's `DELETE` does); a change
+      and its result are one transaction. A model's change (a delete included) to `index`,
+      `agents/*` or `skills/*`, which shape what every agent in the team is told, asks the user
+      first whatever its policy, as a write to a protected file name does; people edit them
+      freely. For people:
       `GET /api/teams/:id/wiki?prefix=`, `GET/PUT/DELETE /api/teams/:id/wiki/page?path=` and
       `GET .../wiki/revisions?path=`; a
       `PUT` or `DELETE` names the revision it was made from, and another one now is a 409, so

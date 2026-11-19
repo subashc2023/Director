@@ -5551,6 +5551,7 @@ mod tests {
                 "wiki_search",
                 "wiki_write",
                 "wiki_edit",
+                "wiki_delete",
                 "wake_after",
                 "context_compact",
                 "web_fetch",
@@ -8585,6 +8586,7 @@ mod tests {
                 "wiki_search",
                 "wiki_write",
                 "wiki_edit",
+                "wiki_delete",
                 "notes_read",
                 "notes_write",
                 "notes_edit",
@@ -8799,32 +8801,32 @@ mod tests {
         };
         assert_eq!(
             patch(json!({})).await,
-            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow", "python_run": "allow", "terminal_send": "allow" }),
+            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "wiki_delete": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow", "python_run": "allow", "terminal_send": "allow" }),
             "every tool shows, allow by default"
         );
         assert_eq!(
             patch(json!({ "tool_policies": { "files_write": "ask" } })).await,
-            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow", "python_run": "allow", "terminal_send": "allow" })
+            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "wiki_delete": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow", "python_run": "allow", "terminal_send": "allow" })
         );
         // The next PATCH names other tools: write_file keeps its policy.
         assert_eq!(
             patch(json!({ "tool_policies": { "usage_openrouter_credits": "deny", "history_search": "ask" } }))
                 .await,
-            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow", "python_run": "allow", "terminal_send": "allow" })
+            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "wiki_delete": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow", "python_run": "allow", "terminal_send": "allow" })
         );
         // Naming a tool sets it, allow included, and the others stay.
         assert_eq!(
             patch(json!({ "tool_policies": { "files_write": "allow" } })).await,
-            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow", "python_run": "allow", "terminal_send": "allow" })
+            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "wiki_delete": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow", "python_run": "allow", "terminal_send": "allow" })
         );
         // Other fields, and an empty map, leave them be.
         assert_eq!(
             patch(json!({ "model": "a/b", "hidden_toolsets": ["usage"] })).await,
-            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow", "python_run": "allow", "terminal_send": "allow" })
+            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "wiki_delete": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow", "python_run": "allow", "terminal_send": "allow" })
         );
         assert_eq!(
             patch(json!({ "tool_policies": {} })).await,
-            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow", "python_run": "allow", "terminal_send": "allow" })
+            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "wiki_delete": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow", "python_run": "allow", "terminal_send": "allow" })
         );
     }
 
@@ -9512,6 +9514,7 @@ mod tests {
                 "wiki_search",
                 "wiki_write",
                 "wiki_edit",
+                "wiki_delete",
                 "wake_after",
                 "context_compact",
                 "web_fetch",
@@ -9555,7 +9558,7 @@ mod tests {
         )
         .await;
         h.say("one").await;
-        assert_eq!(h.request_tools(0).unwrap().len(), 12);
+        assert_eq!(h.request_tools(0).unwrap().len(), 13);
         h.say_in(other, "two").await;
         assert_eq!(
             h.request_tools(1).unwrap(),
@@ -9567,6 +9570,7 @@ mod tests {
                 "wiki_search",
                 "wiki_write",
                 "wiki_edit",
+                "wiki_delete",
                 "wake_after",
                 "context_compact",
                 "web_fetch",
@@ -9647,6 +9651,7 @@ mod tests {
             "wiki_search",
             "wiki_write",
             "wiki_edit",
+            "wiki_delete",
             "wake_after",
             "context_compact",
             "web_fetch",
@@ -9730,6 +9735,7 @@ mod tests {
             "wiki_search",
             "wiki_write",
             "wiki_edit",
+            "wiki_delete",
             "wake_after",
             "context_compact",
             "web_fetch",
@@ -9837,7 +9843,7 @@ mod tests {
         // The prompt holds the change, so the message comes as it was written.
         assert_eq!(second.last().unwrap()["content"], "second");
         assert_eq!(
-            h.request_tools(1).unwrap()[8..],
+            h.request_tools(1).unwrap()[9..],
             [
                 "files_list",
                 "files_read",
@@ -10746,6 +10752,7 @@ mod tests {
                 ("wiki_search", false),
                 ("wiki_write", true),
                 ("wiki_edit", true),
+                ("wiki_delete", true),
                 ("notes_read", false),
                 ("notes_write", true),
                 ("notes_edit", true),
@@ -11237,6 +11244,52 @@ mod tests {
 
         decide_call(&h, "b", true).await;
         assert!(h.db.call(page("agents/x")).await.unwrap().is_some());
+    }
+
+    /// A model deletes a fixed papercut at once; deleting one of the team's agent types waits
+    /// for the user, as writing one does.
+    #[tokio::test]
+    async fn a_models_delete_of_an_agent_type_waits_for_the_user() {
+        let papercut = json!({ "path": "papercuts/x" });
+        let kind = json!({ "path": "agents/x" });
+        let h = harness(vec![
+            calls_reply(&[
+                ("a", "wiki_delete", &papercut.to_string()),
+                ("b", "wiki_delete", &kind.to_string()),
+            ]),
+            text_reply("Done."),
+        ])
+        .await;
+        let (team, user) = (team_of(&h.db, h.user).id, h.user);
+        h.db.call(move |conn| {
+            for (path, text) in [
+                ("papercuts/x", "Slow."),
+                ("agents/x", "---\nname: x\n---\nDo."),
+            ] {
+                wiki::write(
+                    conn,
+                    team,
+                    path,
+                    Some(text),
+                    wiki::Author::Person(user),
+                    None,
+                )?
+                .unwrap();
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let page = move |path: &'static str| {
+            move |conn: &mut rusqlite::Connection| wiki::read(conn, team, path)
+        };
+        h.say("Close them.").await;
+        assert_eq!(awaiting(&h).await.as_deref(), Some("b"));
+        assert_eq!(h.db.call(page("papercuts/x")).await.unwrap(), None);
+        assert!(h.db.call(page("agents/x")).await.unwrap().is_some());
+
+        decide_call(&h, "b", true).await;
+        assert_eq!(h.db.call(page("agents/x")).await.unwrap(), None);
     }
 
     /// A chat writes, edits and reads its team's wiki; each change is a revision by its chat.
@@ -13698,6 +13751,7 @@ mod tests {
                 "wiki_search",
                 "wiki_write",
                 "wiki_edit",
+                "wiki_delete",
                 "wake_after",
                 "context_compact",
                 "web_fetch",

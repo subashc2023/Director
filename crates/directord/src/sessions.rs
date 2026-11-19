@@ -1595,6 +1595,7 @@ pub mod tests {
                     ("wiki_search", Policy::Allow),
                     ("wiki_write", Policy::Allow),
                     ("wiki_edit", Policy::Allow),
+                    ("wiki_delete", Policy::Allow),
                     ("notes_read", Policy::Allow),
                     ("notes_write", Policy::Allow),
                     ("notes_edit", Policy::Allow),

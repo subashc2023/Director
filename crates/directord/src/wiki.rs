@@ -624,16 +624,22 @@ pub enum WikiCall {
         new_text: String,
         replace_all: bool,
     },
+    /// Deletes the page as it is now; its history keeps every revision.
+    Delete {
+        path: String,
+    },
 }
 
 impl WikiCall {
     /// Whether it changes a page that shapes every agent in the team: the index every chat is
     /// told, or the team's agent types and skills (`TYPES`, `SKILLS`); or one of the user's own
     /// notes, which shape every chat with their Director (`notes::is_the_users`). A model's change
-    /// to one asks the user first (`chat::run_tool`); people edit them freely.
+    /// to one, a delete included, asks the user first (`chat::run_tool`); people edit them freely.
     pub fn guarded(&self) -> bool {
         match self {
-            WikiCall::Write { path, .. } | WikiCall::Edit { path, .. } => {
+            WikiCall::Write { path, .. }
+            | WikiCall::Edit { path, .. }
+            | WikiCall::Delete { path } => {
                 path == INDEX
                     || path.starts_with(TYPES)
                     || path.starts_with(SKILLS)
@@ -752,6 +758,20 @@ pub fn run(
                         Err(refused) => Outcome::error(refused_text(refused)),
                     }
                 }
+            }
+        }
+        // Read first: the result names the revision the history keeps, and a missing page gets
+        // the same text as a read; a manual page gets a write's refusal.
+        WikiCall::Delete { path } => {
+            let Some(page) = read(conn, team, path)? else {
+                return Ok(Outcome::error(missing(path)));
+            };
+            match write(conn, team, path, None, author, Some(page.revision))? {
+                Ok(_) => Outcome::ok(format!(
+                    "deleted {path}; its history keeps revision {}",
+                    page.revision
+                )),
+                Err(refused) => Outcome::error(refused_text(refused)),
             }
         }
     })
@@ -956,6 +976,10 @@ mod tests {
             new_text: "b".into(),
             replace_all: false,
         };
+        let delete = |path: &str| WikiCall::Delete {
+            path: path.to_owned(),
+        };
+        let changes = |path: &str| [write(path), edit(path), delete(path)];
         for path in [
             "index",
             "agents/reviewer",
@@ -963,10 +987,16 @@ mod tests {
             "notes/agents",
             "notes/soul",
         ] {
-            assert!(write(path).guarded() && edit(path).guarded(), "{path}");
+            assert!(changes(path).iter().all(WikiCall::guarded), "{path}");
         }
-        for path in ["how/build", "notes/memory", "notes/build", "index/more"] {
-            assert!(!write(path).guarded() && !edit(path).guarded(), "{path}");
+        for path in [
+            "how/build",
+            "notes/memory",
+            "notes/build",
+            "index/more",
+            "papercuts/x",
+        ] {
+            assert!(!changes(path).iter().any(WikiCall::guarded), "{path}");
         }
         let read = WikiCall::Read {
             path: "index".into(),
@@ -1179,6 +1209,61 @@ mod tests {
                 none.1 && none.0.starts_with("there is no page nope"),
                 "{none:?}"
             );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    /// An agent deletes a page as a person does: it's gone from reads and the list, and its
+    /// history keeps every revision, the delete last.
+    #[tokio::test]
+    async fn the_delete_tool_removes_a_page_and_its_history_stays() {
+        let db = crate::db::Db::open_in_memory().unwrap();
+        db.call(|conn| {
+            let (team, ann) = page(conn)?;
+            write(
+                conn,
+                team,
+                "papercuts/x",
+                Some("Slow."),
+                Author::Person(ann),
+                None,
+            )?
+            .unwrap();
+            let call = |call: WikiCall| run(conn, team, 7, &call).map(|o| (o.output, o.is_error));
+            let delete = |path: &str| WikiCall::Delete {
+                path: path.to_owned(),
+            };
+            assert_eq!(
+                call(delete("papercuts/x"))?,
+                (
+                    "deleted papercuts/x; its history keeps revision 1".into(),
+                    false
+                )
+            );
+            assert_eq!(read(conn, team, "papercuts/x")?, None);
+            assert!(list(conn, team, "papercuts/")?.is_empty());
+            let history: Vec<(i64, Option<String>, Option<Author>)> =
+                revisions(conn, team, "papercuts/x")?
+                    .into_iter()
+                    .map(|r| (r.revision, r.text, r.author))
+                    .collect();
+            assert_eq!(
+                history,
+                [
+                    (2, None, Some(Author::Agent(7))),
+                    (1, Some("Slow.".into()), Some(Author::Person(ann))),
+                ]
+            );
+            let again = call(delete("papercuts/x"))?;
+            assert_eq!(again, (missing("papercuts/x"), true));
+            let manual = call(delete("director/tools"))?;
+            assert!(
+                manual.1 && manual.0.contains("Director's own manual"),
+                "{manual:?}"
+            );
+            assert!(read(conn, team, "director/tools")?.is_some());
             Ok(())
         })
         .await

@@ -14,7 +14,7 @@ Pages a team's people and agents share, kept by Director, so every chat in the t
 - `papercuts/<name>`: what got in an agent's way, for whoever fixes Director (director/papercuts).
 - `director/`: this manual, built into Director. It can't be changed.
 
-A model's change to `index`, `agents/` or `skills/` asks the user first, whatever the tool's policy: those pages change what every agent in the team is told. People change any page freely in the app's Wiki page.
+A model's change to `index`, `agents/` or `skills/`, a delete included, asks the user first, whatever the tool's policy: those pages change what every agent in the team is told. People change any page freely in the app's Wiki page.
 
 ## Conventions
 
@@ -22,4 +22,5 @@ A model's change to `index`, `agents/` or `skills/` asks the user first, whateve
 - Read a page before you change it, and change a part with wiki_edit: wiki_write replaces the whole page, and doesn't see a change made since you read it.
 - Say how you know: the command that showed it, the file, the date.
 - When a page is wrong, fix it; its history keeps what it said.
-- After adding a page, add it to `index`.
+- When a page no longer holds, such as a papercut that is fixed, delete it with wiki_delete; its history keeps every revision.
+- After adding a page, add it to `index`, and take a deleted one out.

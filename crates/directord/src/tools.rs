@@ -577,6 +577,7 @@ impl WikiArguments {
             "wiki_read" => &["path", "offset", "limit"],
             "wiki_search" => &["pattern", "prefix"],
             "wiki_write" => &["path", "content"],
+            "wiki_delete" => &["path"],
             _ => &["path", "old_text", "new_text", "replace_all"],
         };
         if let Some((field, _)) = given
@@ -617,6 +618,9 @@ impl WikiArguments {
             "wiki_write" => WikiCall::Write {
                 path: path(self.path)?,
                 content: needed(self.content, "content")?,
+            },
+            "wiki_delete" => WikiCall::Delete {
+                path: path(self.path)?,
             },
             _ => {
                 let (old_text, new_text) = (
@@ -694,6 +698,7 @@ const TOOLSETS: &[Toolset] = &[
             "wiki_search",
             "wiki_write",
             "wiki_edit",
+            "wiki_delete",
         ],
         needs_folder: false,
         hirers_only: false,
@@ -1051,6 +1056,18 @@ pub fn specs() -> Vec<ToolSpec> {
                     "replace_all": { "type": "boolean", "description": "Replace every occurrence instead of exactly one. Default false." }
                 },
                 "required": ["path", "old_text", "new_text"],
+                "additionalProperties": false,
+            }),
+        },
+        ToolSpec {
+            name: "wiki_delete".into(),
+            description: "Delete a page of the team's wiki, such as a papercut that is fixed. Its history keeps every revision.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "The page's path." }
+                },
+                "required": ["path"],
                 "additionalProperties": false,
             }),
         },
@@ -1555,9 +1572,10 @@ pub fn specs() -> Vec<ToolSpec> {
 }
 
 /// The tools that change state when they run. Every other tool only reads.
-const WRITING_TOOLS: [&str; 15] = [
+const WRITING_TOOLS: [&str; 16] = [
     "wiki_write",
     "wiki_edit",
+    "wiki_delete",
     "notes_write",
     "notes_edit",
     "files_write",
@@ -1575,7 +1593,7 @@ const WRITING_TOOLS: [&str; 15] = [
 
 /// The few words a client shows for each tool. The model reads the tool's `description`
 /// instead, which also carries the rules for calling it.
-const SUMMARIES: [(&str, &str); 29] = [
+const SUMMARIES: [(&str, &str); 30] = [
     ("usage_openrouter_credits", "Check credit balance and spend"),
     ("history_search", "Search what was compacted"),
     ("history_read", "Read earlier messages"),
@@ -1584,6 +1602,7 @@ const SUMMARIES: [(&str, &str); 29] = [
     ("wiki_search", "Search the team's wiki"),
     ("wiki_write", "Create or replace a wiki page"),
     ("wiki_edit", "Replace text in a wiki page"),
+    ("wiki_delete", "Delete a wiki page"),
     ("notes_read", "Read a note"),
     ("notes_write", "Replace a note"),
     ("notes_edit", "Replace text in a note"),
@@ -1830,7 +1849,8 @@ impl Tool {
                     agent: args.agent,
                 })
             }
-            "wiki_list" | "wiki_read" | "wiki_search" | "wiki_write" | "wiki_edit" => {
+            "wiki_list" | "wiki_read" | "wiki_search" | "wiki_write" | "wiki_edit"
+            | "wiki_delete" => {
                 let args: WikiArguments = serde_json::from_str(arguments).map_err(invalid)?;
                 Ok(Tool::Wiki(args.check(name)?))
             }
@@ -2400,6 +2420,7 @@ mod tests {
                 "wiki_search",
                 "wiki_write",
                 "wiki_edit",
+                "wiki_delete",
                 "notes_read",
                 "notes_write",
                 "notes_edit",
@@ -2427,9 +2448,9 @@ mod tests {
         assert_eq!(
             writes,
             [
-                false, false, false, false, false, false, true, true, false, true, true, false,
-                false, false, true, true, true, true, true, true, false, true, true, false, false,
-                false, true, true, true
+                false, false, false, false, false, false, true, true, true, false, true, true,
+                false, false, false, true, true, true, true, true, true, false, true, true, false,
+                false, false, true, true, true
             ]
         );
         assert!(specs().iter().all(|s| !s.description.is_empty()));
@@ -2467,6 +2488,7 @@ mod tests {
             "wiki_search",
             "wiki_write",
             "wiki_edit",
+            "wiki_delete",
         ];
         assert_eq!(
             offered(&[]),
@@ -2775,6 +2797,7 @@ mod tests {
                 ("wiki_search".to_owned(), Policy::Allow),
                 ("wiki_write".to_owned(), Policy::Allow),
                 ("wiki_edit".to_owned(), Policy::Allow),
+                ("wiki_delete".to_owned(), Policy::Allow),
                 ("notes_read".to_owned(), Policy::Allow),
                 ("notes_write".to_owned(), Policy::Allow),
                 ("notes_edit".to_owned(), Policy::Allow),
@@ -2851,6 +2874,24 @@ mod tests {
     }
 
     #[test]
+    fn a_wiki_delete_names_one_page_by_a_valid_path() {
+        assert_eq!(
+            Tool::parse("wiki_delete", r#"{"path":"papercuts/x"}"#),
+            Ok(Tool::Wiki(WikiCall::Delete {
+                path: "papercuts/x".into()
+            }))
+        );
+        for (arguments, expected) in [
+            ("{}", "missing field `path`"),
+            (r#"{"path":"a","old_text":"x"}"#, "unknown field `old_text`"),
+            (r#"{"path":"../x"}"#, "isn't a page's path"),
+        ] {
+            let err = Tool::parse("wiki_delete", arguments).unwrap_err();
+            assert!(err.contains(expected), "{arguments}: {err}");
+        }
+    }
+
+    #[test]
     fn a_snippet_is_the_matching_line_cut_around_the_match() {
         let long = format!("{}PLUM{}", "a".repeat(200), "b".repeat(300));
         let text = format!("first line\n{long}\nlast line");
@@ -2875,7 +2916,7 @@ mod tests {
             let args = match spec.name.as_str() {
                 "files_list" | "files_read" => r#"{"path":"."}"#,
                 "files_search" | "history_search" | "wiki_search" => r#"{"pattern":"x"}"#,
-                "wiki_read" => r#"{"path":"index"}"#,
+                "wiki_read" | "wiki_delete" => r#"{"path":"index"}"#,
                 "wiki_write" => r#"{"path":"index","content":""}"#,
                 "wiki_edit" => r#"{"path":"index","old_text":"x","new_text":"y"}"#,
                 "notes_read" => r#"{"name":"memory"}"#,
