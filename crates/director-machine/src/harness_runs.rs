@@ -633,21 +633,18 @@ mod tests {
 
     /// A script that stands in for a CLI: `windows` as a batch file there, `unix` as a shell
     /// script elsewhere.
-    fn script(dir: &Path, name: &str, windows: &str, unix: &str) -> PathBuf {
-        if cfg!(windows) {
-            let path = dir.join(format!("{name}.cmd"));
-            std::fs::write(&path, windows).unwrap();
-            path
-        } else {
-            let path = dir.join(name);
-            std::fs::write(&path, unix).unwrap();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-            }
-            path
-        }
+    #[cfg(windows)]
+    fn script(dir: &Path, name: &str, windows: &str, _unix: &str) -> PathBuf {
+        let path = dir.join(format!("{name}.cmd"));
+        std::fs::write(&path, windows).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    fn script(dir: &Path, name: &str, _windows: &str, unix: &str) -> PathBuf {
+        let path = dir.join(name);
+        crate::harness::tests::write_script(&path, unix);
+        path
     }
 
     /// A machine sharing one folder, `work`, under `limits`; and that folder.
@@ -689,6 +686,13 @@ mod tests {
         }
     }
 
+    /// The run's first message, which must be `Started`: anything else, such as a refusal, is
+    /// shown whole.
+    async fn started(sent: &mut mpsc::Receiver<Sent>) {
+        let first = next(sent).await;
+        assert_eq!(first["type"], "started", "{first}");
+    }
+
     #[tokio::test]
     async fn a_harness_passes_its_lines_both_ways_then_ends() {
         let (root, shared, work) = machine(Limits::default());
@@ -700,7 +704,7 @@ mod tests {
         );
         let harnesses = Harnesses::offering(HarnessKind::Codex, echo);
         let (task, mut sent) = start_run(&shared, &harnesses, &work);
-        assert_eq!(next(&mut sent).await["type"], "started");
+        started(&mut sent).await;
         assert!(shared.harness_runs.write(7, Some(r#"{"id":1}"#.to_owned())));
         assert!(shared.harness_runs.write(7, Some("second".to_owned())));
         // A line break would split a line in two: refused, and so is a harness that isn't here.
@@ -741,7 +745,7 @@ mod tests {
         );
         let harnesses = Harnesses::offering(HarnessKind::Codex, fails);
         let (_task, mut sent) = start_run(&shared, &harnesses, &work);
-        assert_eq!(next(&mut sent).await["type"], "started");
+        started(&mut sent).await;
         let end = next(&mut sent).await;
         let error = end["error"].as_str().unwrap();
         assert!(error.contains('3') && error.ends_with("oops"), "{error}");
@@ -815,7 +819,7 @@ mod tests {
             running.push(tokio::spawn(async move {
                 serve_run(&shared, &harnesses, id, vec![work], Launch::Codex, &out).await;
             }));
-            assert_eq!(next(&mut sent).await["type"], "started");
+            started(&mut sent).await;
             std::mem::forget(sent);
         }
         let (_task, mut sent) = start_run(&shared, &harnesses, &work);
@@ -852,7 +856,7 @@ mod tests {
         );
         let harnesses = Harnesses::offering(HarnessKind::Codex, echo);
         let (task, mut sent) = start_run(&shared, &harnesses, &work);
-        assert_eq!(next(&mut sent).await["type"], "started");
+        started(&mut sent).await;
         shared.harness_runs.cancel_all();
         let end = next(&mut sent).await;
         assert!(

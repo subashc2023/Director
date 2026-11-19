@@ -747,8 +747,25 @@ async fn lines_of(mut reader: impl tokio::io::AsyncRead + Unpin) -> Result<Vec<V
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// Writes `text` to `path` as an executable script through a `sh` of its own. Written from
+    /// this process, it could fail to start with "Text file busy" (ETXTBSY): a child another test
+    /// forks while the file is open for writing keeps a copy of that handle until it execs, and
+    /// Linux won't run a file open for writing. Nothing forks from the `sh` but its own commands.
+    #[cfg(unix)]
+    pub(crate) fn write_script(path: &Path, text: &str) {
+        use std::io::Write;
+        let mut sh = std::process::Command::new("/bin/sh")
+            .args(["-c", r#"cat > "$0" && chmod 755 "$0""#])
+            .arg(path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        sh.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+        assert!(sh.wait().unwrap().success(), "couldn't write {path:?}");
+    }
 
     #[tokio::test]
     async fn lines_are_split_without_their_endings_and_a_long_one_is_refused() {
@@ -903,12 +920,8 @@ mod tests {
             path
         } else {
             let path = dir.join("hangs");
-            std::fs::write(&path, "#!/bin/sh\nsleep 60\n").unwrap();
             #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-            }
+            write_script(&path, "#!/bin/sh\nsleep 60\n");
             path
         }
     }
