@@ -1409,7 +1409,7 @@ dialog.settings::backdrop {
   gap: 6px;
 }
 
-.key-form + .key-form {
+:is(.key-form, .openrouter-panel) + .key-form {
   margin-top: 22px;
 }
 

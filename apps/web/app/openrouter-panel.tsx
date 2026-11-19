@@ -16,7 +16,7 @@ export function OpenRouterPanel({ team }: { team: number }) {
   const [balance, reloadBalance] = useLoad<Balance>(`/openrouter/balance?team=${team}`);
   const [key, reloadKey] = useLoad<KeyStatus>(`/openrouter/key?team=${team}`);
   return (
-    <div className="stack">
+    <div className="stack openrouter-panel">
       <Part title="Balance" what="the balance" result={balance} reload={reloadBalance}>
         {(data) => (
           <dl className="facts">
