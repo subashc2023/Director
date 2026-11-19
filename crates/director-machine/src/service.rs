@@ -14,6 +14,12 @@ const TASK_ENV: &str = "DIRECTOR_MACHINE_TASK";
 /// What `run` under the task exits with after an update: its script then starts the new program
 /// at once.
 pub(crate) const UPDATED_EXIT: i32 = 75;
+/// The job `hold_task_job` puts the task's processes in, named in the user's session.
+#[cfg(windows)]
+const TASK_JOB: &str = r"Local\director-machine-task";
+/// winnt.h's; windows-sys has it only behind a feature nothing else here needs.
+#[cfg(windows)]
+const JOB_OBJECT_QUERY: u32 = 0x0004;
 const NOT_HERE: &str = "install is for Linux, macOS and Windows";
 
 /// `install`: starts `run` at login with the config in use now, through the OS's own service
@@ -42,8 +48,12 @@ pub(crate) fn install() -> Result<(), String> {
                 cmd_path(&log_file)?,
             );
             let xml = task_xml(cmd_path(&script_file)?, &windows_user()?);
-            // Registered already, from an earlier install: it is stopped and replaced.
+            // Registered already, from an earlier install: ending it ends all it runs
+            // (`hold_task_job`), before its script is replaced. `/end` returns before that, and
+            // a `/run` right after it leaves nothing running, so the end is waited for.
             let _ = command("schtasks", &["/end", "/tn", TASK_NAME]);
+            #[cfg(windows)]
+            task_ended()?;
             write_file(&script_file, &script)?;
             let xml_file = config_file.with_file_name("director-machine-task.xml");
             std::fs::write(&xml_file, utf16_with_bom(&xml))
@@ -118,8 +128,10 @@ pub(crate) fn uninstall() -> Result<(), String> {
                     "it isn't installed, as far as schtasks says: {why}"
                 ));
             }
-            // Not running (stopped by hand already): nothing to stop.
+            // Ending it ends all it runs (`hold_task_job`). Not running: nothing to end.
             let _ = command("schtasks", &["/end", "/tn", TASK_NAME]);
+            #[cfg(windows)]
+            task_ended()?;
             command("schtasks", &["/delete", "/tn", TASK_NAME, "/f"])?;
             println!("Uninstalled the scheduled task {TASK_NAME}.");
             if script.exists() {
@@ -302,6 +314,180 @@ fn task_xml(script: &str, user: &str) -> String {
 /// Whether this program is the one the scheduled task runs: its script says so.
 pub(crate) fn under_task() -> bool {
     cfg!(windows) && std::env::var_os(TASK_ENV).is_some()
+}
+
+/// For `run` under the task, first: puts the task's `cmd` and this program in a job that only the
+/// task's `conhost` holds open, and that kills all in it once closed. Ending the task (`uninstall`,
+/// a new `install`, End in Task Scheduler) kills only `conhost`, so it then ends the script, this
+/// program and all it started too. A run the script starts again is in the job already, and one
+/// that isn't is a second copy, which is refused.
+#[cfg(windows)]
+pub(crate) fn hold_task_job() -> Result<(), String> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectExtendedLimitInformation, OpenJobObjectW, SetInformationJobObject,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, PROCESS_DUP_HANDLE, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+    };
+    let failed = |what: &str| format!("{what}: {}", std::io::Error::last_os_error());
+    // A handle that is closed when dropped, or the error that `raw` (null) stands for.
+    let owned = |raw: HANDLE, what: &str| {
+        // SAFETY: a handle just returned to this function, owned by nothing else.
+        (!raw.is_null())
+            .then(|| unsafe { OwnedHandle::from_raw_handle(raw) })
+            .ok_or_else(|| failed(what))
+    };
+    let name: Vec<u16> = TASK_JOB.encode_utf16().chain([0]).collect();
+    // SAFETY: plain Win32 calls on handles opened here and closed on drop, a NUL-terminated name,
+    // and local out-parameters and limits that outlive the calls that use them.
+    unsafe {
+        let existing = OpenJobObjectW(JOB_OBJECT_QUERY, 0, name.as_ptr());
+        if !existing.is_null() {
+            let job = OwnedHandle::from_raw_handle(existing);
+            let mut inside = 0;
+            if IsProcessInJob(GetCurrentProcess(), job.as_raw_handle(), &mut inside) == 0 {
+                return Err(failed("checking the task's job"));
+            }
+            return match inside {
+                0 => Err("another director-machine runs under the task already".to_owned()),
+                _ => Ok(()),
+            };
+        }
+        let (script, host) = task_processes()?;
+        let job = owned(
+            CreateJobObjectW(std::ptr::null(), name.as_ptr()),
+            "creating the task's job",
+        )?;
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        // Breakaway for a child that asks for it, as it may outside the job.
+        limits.BasicLimitInformation.LimitFlags =
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+        let set = SetInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectExtendedLimitInformation,
+            (&raw const limits).cast(),
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        if set == 0 {
+            return Err(failed("setting up the task's job"));
+        }
+        let script = owned(
+            OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, script),
+            "opening the task's cmd",
+        )?;
+        if AssignProcessToJobObject(job.as_raw_handle(), script.as_raw_handle()) == 0 {
+            return Err(failed("putting the task's cmd in its job"));
+        }
+        // Until `conhost` holds the job, an error closes it with the script in it, which ends the
+        // task: a task its own End can't stop shouldn't run. After, a failure to join leaves the
+        // script to start this program again, in the job then.
+        let host = owned(
+            OpenProcess(PROCESS_DUP_HANDLE, 0, host),
+            "opening the task's conhost",
+        )?;
+        let mut held = std::ptr::null_mut();
+        let duplicated = DuplicateHandle(
+            GetCurrentProcess(),
+            job.as_raw_handle(),
+            host.as_raw_handle(),
+            &mut held,
+            0,
+            0,
+            DUPLICATE_SAME_ACCESS,
+        );
+        if duplicated == 0 {
+            return Err(failed("handing the task's job to its conhost"));
+        }
+        if AssignProcessToJobObject(job.as_raw_handle(), GetCurrentProcess()) == 0 {
+            return Err(failed("joining the task's job"));
+        }
+        Ok(())
+    }
+}
+
+/// The task's `cmd` (this program's parent) and `conhost` (its parent), by process id, from a
+/// snapshot of the processes running.
+#[cfg(windows)]
+fn task_processes() -> Result<(u32, u32), String> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    // (id, parent's id, program file name)
+    let mut all: Vec<(u32, u32, String)> = Vec::new();
+    // SAFETY: a snapshot handle opened here and closed on drop, and an entry whose size field is
+    // set as the calls require.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return Err(format!(
+                "listing the processes running: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let snapshot = OwnedHandle::from_raw_handle(snapshot);
+        let mut entry = PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut more = Process32FirstW(snapshot.as_raw_handle(), &mut entry);
+        while more != 0 {
+            let end = entry.szExeFile.iter().position(|&unit| unit == 0);
+            let file =
+                String::from_utf16_lossy(&entry.szExeFile[..end.unwrap_or(entry.szExeFile.len())]);
+            all.push((entry.th32ProcessID, entry.th32ParentProcessID, file));
+            more = Process32NextW(snapshot.as_raw_handle(), &mut entry);
+        }
+    }
+    let parent = |id: u32, file: &str| {
+        let (_, parent, _) = all.iter().find(|(each, ..)| *each == id)?;
+        all.iter()
+            .find(|(each, _, name)| each == parent && name.eq_ignore_ascii_case(file))
+            .map(|(each, ..)| *each)
+    };
+    let script = parent(std::process::id(), "cmd.exe");
+    let host = script.and_then(|script| parent(script, "conhost.exe"));
+    match (script, host) {
+        (Some(script), Some(host)) => Ok((script, host)),
+        _ => Err(format!(
+            "{TASK_ENV} is set, but this program wasn't started by the task's script (cmd.exe \
+             under conhost.exe)"
+        )),
+    }
+}
+
+/// Waits until the task's job is gone, which its `conhost` holds (`hold_task_job`): the task has
+/// ended, with all it ran. Gives up after 10 s.
+#[cfg(windows)]
+fn task_ended() -> Result<(), String> {
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND};
+    use windows_sys::Win32::System::JobObjects::OpenJobObjectW;
+    let name: Vec<u16> = TASK_JOB.encode_utf16().chain([0]).collect();
+    let limit = Instant::now() + Duration::from_secs(10);
+    loop {
+        // SAFETY: a NUL-terminated name.
+        let job = unsafe { OpenJobObjectW(JOB_OBJECT_QUERY, 0, name.as_ptr()) };
+        if job.is_null() {
+            let err = std::io::Error::last_os_error();
+            return match err.raw_os_error() {
+                Some(code) if code == ERROR_FILE_NOT_FOUND as i32 => Ok(()),
+                _ => Err(format!("checking whether the task has ended: {err}")),
+            };
+        }
+        // SAFETY: the handle just opened, closed once.
+        unsafe { CloseHandle(job) };
+        if Instant::now() >= limit {
+            return Err("the task running didn't end within 10 s".to_owned());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// `path` as text the task's `cmd` line and script can hold inside double quotes. `plain_path`'s

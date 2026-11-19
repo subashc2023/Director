@@ -52,13 +52,15 @@ test-passkey = ["dep:aws-lc-rs", "dep:base64"]
 # `MoveFileExW` with `MOVEFILE_WRITE_THROUGH`, the durable rename `write_file` and `edit_file`
 # replace a file with; the Job Object the `shell` tool's process tree is killed through; and the
 # local drives `join` offers to share (`GetLogicalDrives`, `GetDriveTypeW` and its `DRIVE_*`
-# values); and the pseudo-console `terminal_send` types into (`pty`: `Console` and `Pipes`).
-# Already in the build, at this version.
+# values); and the pseudo-console `terminal_send` types into (`pty`: `Console` and `Pipes`); and
+# the scheduled task's job, and the process list its script and conhost are found in (`service`:
+# `ToolHelp`). Already in the build, at this version.
 windows-sys = { version = "=0.61.2", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_JobObjects",
     "Win32_System_Pipes",
     "Win32_System_Threading",

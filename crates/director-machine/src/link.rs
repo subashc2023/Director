@@ -55,6 +55,11 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 /// then starts the new program in its place (`update::restart`), or under the Windows task
 /// exits for the task's script to (`service::UPDATED_EXIT`).
 pub(crate) fn run() -> Result<(), String> {
+    // Before anything it starts, which then is in the task's job too.
+    #[cfg(windows)]
+    if service::under_task() {
+        service::hold_task_job()?;
+    }
     let path = config_path()?;
     // Before reading: a change made while it is read is seen by the first check.
     let stamp = stamp_of(&path);

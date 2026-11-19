@@ -296,11 +296,15 @@ director-machine install
 - **macOS:** a launchd agent, `~/Library/LaunchAgents/com.director.machine.plist`, started now and
   at each login, and again after a failure. Its log: `~/Library/Logs/director-machine.log`.
 - **Windows:** a per-user scheduled task named `director-machine`, started now and at each logon,
-  and again after a failure, with no time limit. It runs through `conhost.exe --headless` and
-  `cmd /c`, which sets `DIRECTOR_MACHINE_CONFIG` and appends the program's output to
-  `director-machine.log` beside the config. Whether it needs administrator rights, and whether a
-  window shows, hasn't been checked on a real PC yet.
+  with no time limit and no administrator rights needed. It runs `director-machine-task.cmd`,
+  which `install` writes beside the config, through `conhost.exe --headless`, so no window shows.
+  The script sets `DIRECTOR_MACHINE_CONFIG`, appends the program's output to
+  `director-machine.log` beside the config, starts the program again a minute after a failure,
+  and starts the new one after an update. Ending the task (a new `install`, `uninstall`, or End in
+  Task Scheduler) stops the program and all it started. A copy you started by hand isn't the
+  task's: stop it before `install`, or two copies run on one token. The start at logon hasn't
+  been checked with a real sign-in yet.
 
-`director-machine uninstall` stops it and removes the unit, agent or task (on Windows, it stops
-and deletes the scheduled task). A removed machine's
-program exits without an error (0), so no service manager starts it again.
+`director-machine uninstall` stops it and removes the unit, agent or task (on Windows, also the
+task's script). A removed machine's program exits without an error (0), so no service manager
+starts it again.
