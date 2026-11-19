@@ -1,8 +1,8 @@
 # Model picking: the cheapest model good enough for the job
 
 Status: **approved 2026-11-19 UTC with every pick**, and the first option of each open question;
-**steps 1 to 5 built and checked end to end; the paid check passed after a wording fix; push
-and deploy wait for your OK**
+**steps 1 to 5 built and checked end to end; the paid check passed after a wording fix; merged
+with chat 12's fixes and pushed; deploy waits for your OK**
 (Progress at the end).
 It is the "choosing models by graded results" item that `plans/the-company.md` and
 `plans/robust-tools.md` left for later, built on LMArena's public leaderboards as your Pi does it
@@ -622,4 +622,9 @@ Steps 2 to 5 are about 200 lines each. Push and deploy are separate, each on you
     the task is small"), the worker wrote both files, fixed a wrong test case of its own and
     reported 10 tests passing; they pass when run again outside it. Costs were all priced and sum
     to the tree's spend.
-- **Not done:** push and deploy, each on your OK.
+- **Merged and pushed, on your OK, 2026-11-19:** origin had chat 12's fixes (39c9a2f, deployed),
+  a cherry-pick of fc0aee0 and its record. 5165cad merges them: `agents_overview`'s description
+  and the hiring manual keep both sides' rewording (the folders each machine shares, and that
+  `models_pick` lists more models); `pnpm check` passed on the merged tree. A second merge brings
+  in the record, a plan file only.
+- **Not done:** deploy, on your OK.
