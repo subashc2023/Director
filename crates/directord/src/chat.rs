@@ -16769,6 +16769,67 @@ mod tests {
         assert_eq!(seen["agents_not_listed"], Value::Null);
     }
 
+    /// Each of the user's machines shows the folders it shares while it is online, which is where
+    /// a hire's folders may be; one that is offline can't say, so it shows none.
+    #[tokio::test]
+    async fn overview_shows_the_folders_each_online_machine_shares() {
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            calls_reply(&[("o", "agents_overview", "{}")]),
+            text_reply("Seen."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let remote = h.files.path().join("remote");
+        std::fs::create_dir_all(remote.join("data")).unwrap();
+        let user = h.user;
+        let (laptop, _desk) =
+            h.db.call(move |conn| {
+                let add = |name: &str| {
+                    conn.query_row(
+                        "INSERT INTO machines (user_id, name, os, token_hash)
+                         VALUES (?1, ?2, 'linux', ?2) RETURNING id",
+                        rusqlite::params![user.0, name],
+                        |r| r.get::<_, i64>(0),
+                    )
+                };
+                Ok((add("Laptop")?, add("Desk")?))
+            })
+            .await
+            .unwrap();
+        let machines = Arc::clone(&h.chat.env.machines);
+        let root = dunce::canonicalize(&remote).unwrap();
+        let shared = director_machine::protocol::Shared::new(
+            dunce::canonicalize(remote.join("data")).unwrap(),
+            director_machine::folders::Roots::Under(vec![root.clone()]),
+        );
+        let serving = tokio::spawn({
+            let machines = Arc::clone(&machines);
+            async move { machines.serve_in_process(laptop, shared, None, None).await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !machines.is_online(laptop) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the laptop comes online");
+
+        let got = results(&h.say("look").await);
+        let seen: Value = serde_json::from_str(&got[0].1).unwrap();
+        // By name, after this computer: the desk never linked.
+        assert_eq!(
+            seen["machines"],
+            json!([{ "name": "this computer", "os": std::env::consts::OS, "online": true,
+                     "offers_models": false },
+                   { "name": "Desk", "os": "linux", "online": false, "offers_models": false },
+                   { "name": "Laptop", "os": "linux", "online": true, "offers_models": false,
+                     "shared_folders": [root.to_str().unwrap()] }])
+        );
+        serving.abort();
+    }
+
     /// Agents' turns take at most 3 of a team's 4 slots: with 3 running, your own turn starts at
     /// once, a 4th agent's waits without holding a team slot, and it starts when one of the
     /// three ends. Agents' turns count in the team's 4 too.

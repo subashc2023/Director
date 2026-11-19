@@ -1319,7 +1319,7 @@ pub fn specs() -> Vec<ToolSpec> {
                     "folders": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Folders on that machine for it to work in. Default: yours, when it is on your machine."
+                        "description": "Folders on that machine for it to work in. Each must exist, inside one the machine shares (agents_overview). Default: yours, when it is on your machine."
                     },
                     "model": {
                         "type": "object",
@@ -1349,7 +1349,7 @@ pub fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "agents_overview".into(),
-            description: "See what you can hire with and who works below you: the user's machines and those their team shares for models only, the models you may use with their prices and windows, your budget, and every agent below you, each after the one that hired it, with what it is doing and the gist of its last report. In a chat with the Director, that is every agent of the user's, in all their chats.".into(),
+            description: "See what you can hire with and who works below you: the user's machines, each with the folders it shares while online, and those their team shares for models only, the models you may use with their prices and windows, your budget, and every agent below you, each after the one that hired it, with what it is doing and the gist of its last report. In a chat with the Director, that is every agent of the user's, in all their chats.".into(),
             parameters: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
         },
         ToolSpec {

@@ -758,9 +758,14 @@ impl Chat {
             );
         }
         for (id, name, os, harnesses) in &machines {
-            let mut machine = json!({ "name": name, "os": os,
-                "online": self.env.machines.is_online(*id),
+            let online = self.env.machines.is_online(*id);
+            let mut machine = json!({ "name": name, "os": os, "online": online,
                 "offers_models": self.env.machines.offered(*id).is_some() });
+            // Where a hire's folders may be: they must exist inside one. Known only while online.
+            if online {
+                let shares = self.env.machines.shares(*id);
+                machine["shared_folders"] = shares.into_iter().map(|shared| shared.path).collect();
+            }
             if !harnesses.is_empty() {
                 machine["harnesses"] = harnesses
                     .iter()

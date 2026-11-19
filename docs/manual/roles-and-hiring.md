@@ -16,7 +16,7 @@ A new agent gets your account, team, tool settings, machine, folders and model, 
 
 - `type`: an agent type your system prompt lists (director/agent-types). Its text tells the agent its job, and it may narrow the tools and set the model.
 - `role`: worker or manager. Default: the type's, else worker.
-- `machine` and `folders`: where it works, as agents_overview lists them.
+- `machine` and `folders`: where it works, as agents_overview lists them. Each folder must already exist, inside one its machine shares.
 - `model`, or `tier`: fast, standard or strong, the models the user chose for each. The agent's model is the call's `model`, else its `tier`, else the type's model, else yours; a tier the user hasn't set is yours.
 - `budget_usd`: what it and the agents it hires may spend in all, at most your own budget. Needed to hire (director/limits). A chat with the Director has an allowance instead: what its tree may spend between the user's messages, which each message renews; a hire's budget is for its lifetime.
 
@@ -47,7 +47,7 @@ agents_overview lists the harnesses each of the user's machines offers: Codex or
 
 ## Seeing what you have
 
-agents_overview shows the user's machines and those their team shares for models, the models you may use with their prices and windows, the tiers, your budget, and the user's track record over the last 30 days: for each type on each model, the agents hired, their reports, those that ended without a final answer, and what each spent on average. Prefer what has worked.
+agents_overview shows the user's machines, each with the folders it shares while it is online, and those their team shares for models, the models you may use with their prices and windows, the tiers, your budget, and the user's track record over the last 30 days: for each type on each model, the agents hired, their reports, those that ended without a final answer, and what each spent on average. Prefer what has worked.
 
 It also lists every agent below you, each right after the one that hired it, with its level, type, model, machine, what it is doing (working, waiting on a decision and who holds it, paused, waiting for a timer, idle), its budget and spend, when it was last active, and the first line of its last report. In a chat with the Director, that is every agent of the user's, under each chat that hired any. Agents idle for 7 days with nothing newer below them are counted rather than listed, and so is every agent past the first 200.
 
