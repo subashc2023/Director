@@ -272,3 +272,18 @@ Each leaves `pnpm check` green, and is about 200 lines of diff or less.
 ## Progress
 
 - 2026-11-19: plan revised with your answers; building.
+- 2026-11-19: steps 1-5 built on branch `compaction-warnings` (56b503f..f892f24, migration 51), not
+  merged, pushed or deployed.
+  - **Found and fixed on the way:** a chat whose `context` toolset is turned off after its branch
+    froze its tools still sends `context_compact`, but can't run it; it was still told to compact.
+    The note now needs the tool both sent and offered (test: watched it fail without the check).
+  - **The settings UI** became a grid after the first screenshot showed the four rows cramped and
+    wrapping on a phone (f4e64f8).
+  - **Checks:** `pnpm check` passed (876 server tests). The free e2e passed on a QA daemon on 7799
+    with a fake model on 11538, no paid keys:
+    - chat 1 (defaults): notes at levels 64,000, 76,800 and 89,600, once each, the last firm;
+      compacted before the call past 96k; the nine requests before it each the one before plus
+      what came after; `/context` gave 96,000 and [64000, 76800, 89600];
+    - `PATCH /api/director {"context_warn_percent": 60}`: chat 2's notes at 76,800 and 89,600; 101%
+      refused with "context_compact_percent must be 50 to 100".
+  - **Not run:** the optional paid check (needs your go-ahead).
