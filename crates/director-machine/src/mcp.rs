@@ -20,10 +20,11 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::Outcome;
+use crate::lines::{self, LineError};
 
 /// The modern revision this client speaks.
 pub const MODERN: &str = "2026-07-28";
@@ -581,21 +582,15 @@ async fn read_lines<R: AsyncRead + Unpin>(
     out: mpsc::WeakSender<String>,
 ) {
     let mut reader = BufReader::new(reader);
-    let mut line = Vec::new();
     let why = loop {
-        line.clear();
-        let read = (&mut reader)
-            .take(MAX_LINE_BYTES as u64 + 1)
-            .read_until(b'\n', &mut line)
-            .await;
-        match read {
-            Ok(0) => break "its output closed".to_owned(),
-            Ok(_) if line.last() != Some(&b'\n') && line.len() > MAX_LINE_BYTES => {
+        let line = match lines::read_line(&mut reader, MAX_LINE_BYTES).await {
+            Ok(Some(line)) => line,
+            Ok(None) => break "its output closed".to_owned(),
+            Err(LineError::TooLong) => {
                 break format!("it sent a message over {} MB", MAX_LINE_BYTES >> 20);
             }
-            Ok(_) => {}
-            Err(err) => break format!("reading its output failed: {err}"),
-        }
+            Err(LineError::Read(why)) => break why,
+        };
         // A line that isn't JSON is skipped: some servers print a banner there, against the spec.
         let Ok(Value::Object(mut message)) = serde_json::from_slice(line.trim_ascii()) else {
             continue;
@@ -654,7 +649,7 @@ async fn read_lines<R: AsyncRead + Unpin>(
 
 #[cfg(test)]
 mod tests {
-    use tokio::io::{DuplexStream, ReadHalf, WriteHalf};
+    use tokio::io::{AsyncBufReadExt, DuplexStream, ReadHalf, WriteHalf};
 
     use super::*;
 

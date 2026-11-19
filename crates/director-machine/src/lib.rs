@@ -23,6 +23,7 @@ mod fs_scope;
 pub mod harness;
 pub mod harness_runs;
 pub mod jobs;
+mod lines;
 pub mod lock;
 pub mod mcp;
 pub mod mcp_servers;

@@ -18,6 +18,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::watch;
 use ts_rs::TS;
 
+use crate::lines::{self, LineError};
 use crate::process::{self, KillOnDrop, Tree};
 
 /// How long a probe may take, all its steps together.
@@ -692,32 +693,12 @@ pub fn spawnable(program: &Path, arguments: &[String], cwd: &Path) -> tokio::pro
 pub async fn read_line(
     reader: &mut (impl AsyncBufReadExt + Unpin),
 ) -> Result<Option<Vec<u8>>, String> {
-    let mut line = Vec::new();
-    loop {
-        let buffer = reader
-            .fill_buf()
-            .await
-            .map_err(|err| format!("reading its output failed: {err}"))?;
-        if buffer.is_empty() {
-            return Ok((!line.is_empty()).then_some(line));
-        }
-        let (taken, ended) = match buffer.iter().position(|byte| *byte == b'\n') {
-            Some(at) => (at + 1, true),
-            None => (buffer.len(), false),
-        };
-        line.extend_from_slice(&buffer[..taken]);
-        reader.consume(taken);
-        if line.len() > MAX_LINE_BYTES + 1 {
-            return Err("it wrote a line longer than 8 MiB".to_owned());
-        }
-        if ended {
-            line.pop();
-            if line.last() == Some(&b'\r') {
-                line.pop();
-            }
-            return Ok(Some(line));
-        }
-    }
+    lines::read_line(reader, MAX_LINE_BYTES)
+        .await
+        .map_err(|err| match err {
+            LineError::TooLong => "it wrote a line longer than 8 MiB".to_owned(),
+            LineError::Read(why) => why,
+        })
 }
 
 /// Every line `reader` holds, as `read_line` reads them.
