@@ -459,10 +459,9 @@ mod tests {
         // The fake's models aren't in any list the harness can read: the window is assumed.
         assert_eq!(before["window_tokens"], compaction::UNKNOWN_WINDOW);
         assert_eq!(before["window_known"], false);
-        assert_eq!(
-            before["compact_at_tokens"],
-            compaction::UNKNOWN_WINDOW - compaction::MIN_RESERVE_TOKENS
-        );
+        // Three quarters of it, by the default limits, and the warnings below that.
+        assert_eq!(before["compact_at_tokens"], 96_000);
+        assert_eq!(before["warn_at_tokens"], json!([64_000, 76_800, 89_600]));
         assert_eq!(before["output_reserve_tokens"], 8_192);
         assert_eq!(before["spend"]["model_calls"], 0);
         assert_eq!(before["spend"]["total"], 0);

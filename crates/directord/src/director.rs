@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::auth::UserId;
+use crate::compaction::{self, ContextLimits};
 use crate::db::Db;
 use crate::http::ApiError;
 use crate::money::{UsdNanos, money_from_nanos};
@@ -87,6 +88,28 @@ pub fn unattended_turns(conn: &Connection, user: UserId) -> rusqlite::Result<u32
     Ok(stored.unwrap_or(DEFAULT_UNATTENDED_TURNS))
 }
 
+/// When `user`'s chats are warned that their context is filling up, and when they compact by
+/// themselves: every chat of the account, hires included, from its next model call.
+pub fn context_limits(conn: &Connection, user: UserId) -> rusqlite::Result<ContextLimits> {
+    let stored = conn
+        .query_row(
+            "SELECT context_warn_tokens, context_warn_percent, context_warn_every_percent,
+                    context_compact_percent
+             FROM director_settings WHERE user_id = ?1",
+            [user.0],
+            |row| {
+                Ok(ContextLimits {
+                    warn_tokens: row.get(0)?,
+                    warn_percent: row.get(1)?,
+                    warn_every_percent: row.get(2)?,
+                    compact_percent: row.get(3)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(stored.unwrap_or(ContextLimits::DEFAULT))
+}
+
 #[derive(Debug, PartialEq, Serialize, TS)]
 #[ts(export)]
 pub struct DirectorSettings {
@@ -107,6 +130,14 @@ pub struct DirectorSettings {
     /// The turns agents' messages may start in a tree since the user last wrote in it; the next
     /// pauses the chat it would start in.
     pub unattended_turns: u32,
+    /// The account's `compaction::ContextLimits`: a chat is first warned that its context is
+    /// filling up at the smaller of `context_warn_tokens` and `context_warn_percent` of its
+    /// model's window, then every `context_warn_every_percent` of it, and compacts by itself at
+    /// `context_compact_percent`, or sooner when the reply needs the room.
+    pub context_warn_tokens: u32,
+    pub context_warn_percent: u8,
+    pub context_warn_every_percent: u8,
+    pub context_compact_percent: u8,
 }
 
 /// Fields left out stay as they are. Each change applies to every chat with the Director from its
@@ -132,6 +163,34 @@ pub struct DirectorUpdate {
     /// turns each tree has run already.
     #[ts(optional)]
     pub unattended_turns: Option<u32>,
+    /// 10,000 to 10,000,000. This and the three below apply from each chat's next model call.
+    #[ts(optional)]
+    pub context_warn_tokens: Option<u32>,
+    /// 10 to 90.
+    #[ts(optional)]
+    pub context_warn_percent: Option<u8>,
+    /// 5 to 50.
+    #[ts(optional)]
+    pub context_warn_every_percent: Option<u8>,
+    /// 50 to 100.
+    #[ts(optional)]
+    pub context_compact_percent: Option<u8>,
+}
+
+/// A 400 naming `field`'s range when `value` is outside it.
+fn check_range<T: PartialOrd + std::fmt::Display>(
+    field: &str,
+    value: Option<T>,
+    range: &RangeInclusive<T>,
+) -> Result<(), ApiError> {
+    match value {
+        Some(value) if !range.contains(&value) => Err(ApiError::bad_request(format!(
+            "{field} must be {} to {}",
+            range.start(),
+            range.end()
+        ))),
+        _ => Ok(()),
+    }
 }
 
 pub fn routes() -> Router<Db> {
@@ -147,8 +206,8 @@ async fn show(
 }
 
 /// Changes the settings it names and answers with all of them. 400 for an allowance of $0 or
-/// less, turns outside `UNATTENDED_TURNS`, or a toolset or tool that doesn't exist; nothing is
-/// changed then.
+/// less, turns or a context limit outside its range, or a toolset or tool that doesn't exist;
+/// nothing is changed then.
 async fn update(
     State(db): State<Db>,
     Extension(user): Extension<UserId>,
@@ -158,15 +217,31 @@ async fn update(
         sessions::check_budget(allowance)
             .map_err(|_| ApiError::bad_request("allowance must be more than 0"))?;
     }
-    if let Some(turns) = input.unattended_turns
-        && !UNATTENDED_TURNS.contains(&turns)
-    {
-        return Err(ApiError::bad_request(format!(
-            "unattended_turns must be {} to {}",
-            UNATTENDED_TURNS.start(),
-            UNATTENDED_TURNS.end()
-        )));
-    }
+    check_range(
+        "unattended_turns",
+        input.unattended_turns,
+        &UNATTENDED_TURNS,
+    )?;
+    let warn_tokens = input.context_warn_tokens;
+    let warn_percent = input.context_warn_percent;
+    let every_percent = input.context_warn_every_percent;
+    let compact_percent = input.context_compact_percent;
+    check_range("context_warn_tokens", warn_tokens, &compaction::WARN_TOKENS)?;
+    check_range(
+        "context_warn_percent",
+        warn_percent,
+        &compaction::WARN_PERCENT,
+    )?;
+    check_range(
+        "context_warn_every_percent",
+        every_percent,
+        &compaction::WARN_EVERY_PERCENT,
+    )?;
+    check_range(
+        "context_compact_percent",
+        compact_percent,
+        &compaction::COMPACT_PERCENT,
+    )?;
     let hidden = input
         .hidden_toolsets
         .map(|ids| tools::parse_hidden(&ids))
@@ -193,7 +268,11 @@ async fn update(
                      tool_policies = CASE WHEN ?4 IS NULL THEN tool_policies
                                           ELSE json_patch(tool_policies, ?4) END,
                      asks_go_to = COALESCE(?5, asks_go_to),
-                     unattended_turns = COALESCE(?6, unattended_turns)
+                     unattended_turns = COALESCE(?6, unattended_turns),
+                     context_warn_tokens = COALESCE(?7, context_warn_tokens),
+                     context_warn_percent = COALESCE(?8, context_warn_percent),
+                     context_warn_every_percent = COALESCE(?9, context_warn_every_percent),
+                     context_compact_percent = COALESCE(?10, context_compact_percent)
                  WHERE user_id = ?1",
                 params![
                     user.0,
@@ -201,7 +280,11 @@ async fn update(
                     hidden.as_deref().map(sessions::list_json),
                     policies.as_ref().map(sessions::policies_patch),
                     asks_go_to,
-                    turns
+                    turns,
+                    warn_tokens,
+                    warn_percent,
+                    every_percent,
+                    compact_percent
                 ],
             )?;
             let settings = load(&tx, user)?;
@@ -215,12 +298,17 @@ async fn update(
 /// `user`'s Director settings; the defaults until they change them.
 pub fn load(conn: &Connection, user: UserId) -> rusqlite::Result<DirectorSettings> {
     let (allowance, tools) = stored(conn, user)?;
+    let context = context_limits(conn, user)?;
     Ok(DirectorSettings {
         allowance: money_from_nanos(allowance)?,
         tool_policies: tools.all_policies(),
         hidden_toolsets: tools.hidden_toolsets,
         asks_go_to: asks_go_to(conn, user)?,
         unattended_turns: unattended_turns(conn, user)?,
+        context_warn_tokens: context.warn_tokens,
+        context_warn_percent: context.warn_percent,
+        context_warn_every_percent: context.warn_every_percent,
+        context_compact_percent: context.compact_percent,
     })
 }
 
@@ -460,5 +548,101 @@ mod tests {
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         let (_, after) = send(&app, Method::GET, None).await;
         assert_eq!(after, body);
+    }
+
+    /// The context limits start at the defaults, change one by one, and refuse values outside
+    /// their ranges, changing nothing; another account keeps its own.
+    #[tokio::test]
+    async fn an_account_sets_its_context_limits_within_their_ranges() {
+        let db = Db::open_in_memory().unwrap();
+        let (ada, bob) = db
+            .call(|conn| {
+                Ok((
+                    insert_user(conn, "ada@example.com"),
+                    insert_user(conn, "bob@example.com"),
+                ))
+            })
+            .await
+            .unwrap();
+        let app = routes().layer(Extension(ada)).with_state(db.clone());
+        let limits = |body: &Value| {
+            [
+                "context_warn_tokens",
+                "context_warn_percent",
+                "context_warn_every_percent",
+                "context_compact_percent",
+            ]
+            .map(|field| body[field].clone())
+        };
+        let (_, start) = send(&app, Method::GET, None).await;
+        assert_eq!(
+            limits(&start),
+            [json!(300_000), json!(50), json!(10), json!(75)]
+        );
+
+        let set = json!({ "context_warn_tokens": 10_000, "context_warn_percent": 90,
+                          "context_warn_every_percent": 5, "context_compact_percent": 100 });
+        let (status, body) = send(&app, Method::PATCH, Some(set)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            limits(&body),
+            [json!(10_000), json!(90), json!(5), json!(100)]
+        );
+        let (_, body) = send(
+            &app,
+            Method::PATCH,
+            Some(json!({ "context_compact_percent": 50 })),
+        )
+        .await;
+        assert_eq!(
+            limits(&body),
+            [json!(10_000), json!(90), json!(5), json!(50)]
+        );
+        let stored = db
+            .call(move |conn| context_limits(conn, ada))
+            .await
+            .unwrap();
+        assert_eq!(
+            stored,
+            ContextLimits {
+                warn_tokens: 10_000,
+                warn_percent: 90,
+                warn_every_percent: 5,
+                compact_percent: 50,
+            }
+        );
+
+        for (field, outside, range) in [
+            ("context_warn_tokens", 9_999, "10000 to 10000000"),
+            ("context_warn_tokens", 10_000_001, "10000 to 10000000"),
+            ("context_warn_percent", 9, "10 to 90"),
+            ("context_warn_percent", 91, "10 to 90"),
+            ("context_warn_every_percent", 4, "5 to 50"),
+            ("context_warn_every_percent", 51, "5 to 50"),
+            ("context_compact_percent", 49, "50 to 100"),
+            ("context_compact_percent", 101, "50 to 100"),
+        ] {
+            let (status, reply) = send(
+                &app,
+                Method::PATCH,
+                Some(json!({ "allowance": 1, field: outside })),
+            )
+            .await;
+            assert_eq!(
+                (status, reply["error"].as_str()),
+                (
+                    StatusCode::BAD_REQUEST,
+                    Some(format!("{field} must be {range}").as_str())
+                ),
+                "{field} {outside}"
+            );
+        }
+        let (_, after) = send(&app, Method::GET, None).await;
+        assert_eq!(after, body, "nothing changed, the allowance included");
+        let bobs = db
+            .call(move |conn| context_limits(conn, bob))
+            .await
+            .unwrap();
+        assert_eq!(bobs, ContextLimits::DEFAULT);
     }
 }

@@ -19,7 +19,7 @@ use crate::auth::UserId;
 use crate::budget::{self, AgentBudget};
 use crate::chat_completions::{CallOptions, Effort};
 use crate::chat_store::{self, ChatEntry};
-use crate::compaction;
+use crate::compaction::{self, ContextLimits};
 use crate::director;
 use crate::jobs::{self, Job};
 use crate::ledger::SPEND;
@@ -405,8 +405,12 @@ pub struct SessionContext {
     pub window_tokens: u32,
     /// Whether the provider listed the window; false: it is assumed.
     pub window_known: bool,
-    /// The size at which the next call compacts the conversation first (`compaction::threshold`).
+    /// The size at which the next call compacts the conversation first
+    /// (`compaction::ContextLimits::compact_at`, by the account's limits).
     pub compact_at_tokens: u32,
+    /// The sizes at which the chat is warned that its context is filling up, each once, lowest
+    /// first (`compaction::ContextLimits::levels`); empty when it compacts before the first.
+    pub warn_at_tokens: Vec<u32>,
     /// Output tokens each call may use: the session's reply limit.
     pub output_reserve_tokens: u32,
     /// The newest model call's reported tokens, if it reported them.
@@ -505,6 +509,17 @@ pub struct Settings {
     pub parent: Option<i64>,
     /// A hired agent's type as it was at the hire; `None` for one hired before types.
     pub agent_type: Option<HiredAs>,
+    /// When it is warned that its context is filling up, and when it compacts by itself: its
+    /// account's (`director::context_limits`), or the defaults for a session no account owns.
+    pub context: ContextLimits,
+}
+
+/// The context limits of a session owned by `user`.
+fn context_limits(conn: &Connection, user: Option<i64>) -> rusqlite::Result<ContextLimits> {
+    match user {
+        Some(user) => director::context_limits(conn, UserId(user)),
+        None => Ok(ContextLimits::DEFAULT),
+    }
 }
 
 /// A session's columns, its timer's (`timers`) as `timer_due_at` and `timer_note` (NULL
@@ -1248,6 +1263,7 @@ pub fn settings(conn: &Connection, id: i64) -> rusqlite::Result<Settings> {
                     .get::<_, Option<String>>("agent_type")?
                     .map(|json| parse_json("agent_type", &json))
                     .transpose()?,
+                context: ContextLimits::DEFAULT,
             };
             Ok((
                 settings,
@@ -1292,6 +1308,7 @@ pub fn settings(conn: &Connection, id: i64) -> rusqlite::Result<Settings> {
         team: team(conn, id)?,
         this_computer,
         user: user.map(UserId),
+        context: context_limits(conn, user)?,
         ..settings
     })
 }
@@ -1329,6 +1346,13 @@ pub fn context(
     let estimate =
         chat_store::context_estimate(conn, id, system_prompt_tokens.saturating_add(tool_tokens))?;
     let window_tokens = window.unwrap_or(compaction::UNKNOWN_WINDOW);
+    let user = conn.query_row(
+        "SELECT user_id FROM chat_sessions WHERE id = ?1",
+        [id],
+        |row| row.get(0),
+    )?;
+    let limits = context_limits(conn, user)?;
+    let compact_at_tokens = limits.compact_at(window_tokens, output_limit);
     Ok(SessionContext {
         model,
         system_prompt_tokens,
@@ -1338,7 +1362,8 @@ pub fn context(
             .saturating_sub(tool_tokens),
         window_tokens,
         window_known: window.is_some(),
-        compact_at_tokens: compaction::threshold(window_tokens, output_limit),
+        compact_at_tokens,
+        warn_at_tokens: limits.levels(window_tokens, compact_at_tokens),
         output_reserve_tokens: output_limit,
         last_call: last_call(conn, id)?,
         spend: spend(conn, id)?,
@@ -2210,7 +2235,8 @@ pub mod tests {
             assert_eq!(before.message_tokens, 3);
             assert_eq!(before.last_call, None);
             // The reserve is the session's reply limit. A window nobody lists is assumed, and
-            // compaction comes that reserve (at least 16,384) short of it.
+            // compaction comes at three quarters of it, or that reserve (at least 16,384) short
+            // of it if sooner, as here.
             assert_eq!(before.output_reserve_tokens, 32_768);
             assert_eq!(
                 (before.window_tokens, before.window_known),
@@ -2220,10 +2246,24 @@ pub mod tests {
                 before.compact_at_tokens,
                 compaction::UNKNOWN_WINDOW - 32_768
             );
+            assert_eq!(before.warn_at_tokens, [64_000, 76_800, 89_600]);
             assert_eq!(before.model, "x/y");
             let listed = context(conn, id, "x/y".into(), 41, 8, 8_192, Some(200_000))?;
             assert_eq!((listed.window_tokens, listed.window_known), (200_000, true));
-            assert_eq!(listed.compact_at_tokens, 200_000 - 16_384);
+            assert_eq!(listed.compact_at_tokens, 150_000);
+            assert_eq!(listed.warn_at_tokens, [100_000, 120_000, 140_000]);
+            // The account's own limits.
+            conn.execute(
+                "INSERT INTO director_settings (user_id, context_warn_tokens, context_compact_percent)
+                 VALUES (?1, 50000, 90)",
+                [ann.0],
+            )?;
+            let set = context(conn, id, "x/y".into(), 41, 8, 8_192, Some(200_000))?;
+            assert_eq!(set.compact_at_tokens, 180_000);
+            assert_eq!(
+                set.warn_at_tokens,
+                [50_000, 70_000, 90_000, 110_000, 130_000, 150_000, 170_000]
+            );
 
             // A reply that reported 100 + 20 tokens: messages are the total minus the estimates.
             insert_call(conn, id, Some(5), Some((100, 20)))?;

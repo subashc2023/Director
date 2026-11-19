@@ -8,6 +8,7 @@
 //! turn makes the call (`chat::compact`).
 
 use std::collections::BTreeSet;
+use std::ops::RangeInclusive;
 
 use serde_json::Value;
 
@@ -84,6 +85,13 @@ pub struct ContextLimits {
     pub warn_every_percent: u8,
     pub compact_percent: u8,
 }
+
+/// What an account may set each limit to (`director::DirectorUpdate`); migration 51's checks
+/// say the same.
+pub const WARN_TOKENS: RangeInclusive<u32> = 10_000..=10_000_000;
+pub const WARN_PERCENT: RangeInclusive<u8> = 10..=90;
+pub const WARN_EVERY_PERCENT: RangeInclusive<u8> = 5..=50;
+pub const COMPACT_PERCENT: RangeInclusive<u8> = 50..=100;
 
 impl ContextLimits {
     /// On a 1M window: warnings at 300K and every 100K, compacting at 750K. On 128K: at 64K and

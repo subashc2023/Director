@@ -25,9 +25,15 @@ window_tokens: number,
  */
 window_known: boolean, 
 /**
- * The size at which the next call compacts the conversation first (`compaction::threshold`).
+ * The size at which the next call compacts the conversation first
+ * (`compaction::ContextLimits::compact_at`, by the account's limits).
  */
 compact_at_tokens: number, 
+/**
+ * The sizes at which the chat is warned that its context is filling up, each once, lowest
+ * first (`compaction::ContextLimits::levels`); empty when it compacts before the first.
+ */
+warn_at_tokens: Array<number>, 
 /**
  * Output tokens each call may use: the session's reply limit.
  */

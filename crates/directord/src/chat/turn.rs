@@ -252,7 +252,8 @@ pub(super) async fn drive_turn(
         // during a turn applies from the next call: which tools run, not which are sent. The
         // system prompt and tools are the branch's own, as its system entry froze them; the
         // model learns of a change with the next user message.
-        // Past `compact_at` (the account's `ContextLimits`) the conversation is compacted first.
+        // Past `compact_at` (the account's `ContextLimits`, `Settings::context`) the conversation
+        // is compacted first.
         // One that compacting can't bring under it still goes, up to `room`, past which the reply
         // might not fit.
         let (system, history, settings, route, specs, window, (estimate, compact_at)) = loop {
@@ -271,7 +272,7 @@ pub(super) async fn drive_turn(
                 .call(move |conn| chat_store::context_estimate(conn, session, fixed))
                 .await?;
             let output_limit = settings.options.output_limit();
-            let compact_at = compaction::ContextLimits::DEFAULT.compact_at(window, output_limit);
+            let compact_at = settings.context.compact_at(window, output_limit);
             let room = compaction::threshold(window, output_limit);
             if estimate <= compact_at || ((compacted || early_failed) && estimate <= room) {
                 break (
@@ -450,7 +451,7 @@ pub(super) async fn drive_turn(
             let told = db
                 .call(move |conn| chat_store::context_told(conn, session))
                 .await?;
-            let levels = compaction::ContextLimits::DEFAULT.levels(window, compact_at);
+            let levels = settings.context.levels(window, compact_at);
             compaction::context_note(estimate, window, compact_at, &levels, told).map(
                 |(text, level)| chat_store::StepNote {
                     text,

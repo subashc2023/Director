@@ -183,6 +183,10 @@ function useDirector(): Director {
           tool_policies: { ...current.tool_policies, ...update.tool_policies },
           asks_go_to: update.asks_go_to ?? current.asks_go_to,
           unattended_turns: update.unattended_turns ?? current.unattended_turns,
+          context_warn_tokens: update.context_warn_tokens ?? current.context_warn_tokens,
+          context_warn_percent: update.context_warn_percent ?? current.context_warn_percent,
+          context_warn_every_percent: update.context_warn_every_percent ?? current.context_warn_every_percent,
+          context_compact_percent: update.context_compact_percent ?? current.context_compact_percent,
         });
       }
       setError(null);

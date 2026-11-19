@@ -1279,6 +1279,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_accounts_context_limits_set_the_levels() {
+        let h = harness(vec![
+            text_reply_with_tokens("ok", 70_000, 0),
+            searches_at(&["c1"], 78_000),
+            searches_at(&["c2"], 80_000),
+            text_reply("done"),
+        ])
+        .await;
+        h.say("first").await;
+        // From 60%: 76.8k, then 89.6k, of the assumed 128k.
+        let user = h.user.0;
+        h.db.call(move |conn| {
+            conn.execute(
+                "INSERT INTO director_settings (user_id, context_warn_percent) VALUES (?1, 60)",
+                [user],
+            )
+        })
+        .await
+        .unwrap();
+        let got = results(&h.say("second").await);
+        assert_eq!(
+            got[0].1,
+            tools::NOTHING_COMPACTED,
+            "70k: under the first level"
+        );
+        assert!(
+            got[1]
+                .1
+                .contains("[Context: 78k of a 128k-token window (60%)"),
+            "{}",
+            got[1].1
+        );
+    }
+
+    #[tokio::test]
     async fn a_chat_whose_context_toolset_is_off_gets_no_note() {
         let h = harness(vec![
             text_reply_with_tokens("ok", 64_000, 0),
