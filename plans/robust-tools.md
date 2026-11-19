@@ -648,7 +648,7 @@ need no new `director-machine`, so they can deploy first.
 - **The self-fix loop:** a papercut, then a worker in its own worktree, then checks, then a branch,
   then your go-ahead.
 - **`the_lock_stops_a_running_harness` failed once on Linux** (step 11's note): a timing flake to
-  find, in code this plan doesn't touch.
+  find, in code this plan doesn't touch. Fixed 2026-11-19 (Progress, last entry).
 
 ## Progress
 
@@ -837,3 +837,16 @@ need no new `director-machine`, so they can deploy first.
     `python` (3.13).
   - Still to do: fedora (machine 3), and starting TOWER's program at login (README: a shortcut in
     `shell:startup`, since `install` doesn't cover Windows yet).
+- **The flaky harness tests, fixed 2026-11-19** (`6892bdd`, on `direct-providers`, not deployed).
+  The step 11 note has the two sides backwards: that run got a `reply` where `started` was
+  expected, a refusal to start the test's script.
+  - Reproduced by running director-machine's unit tests 40 times in a `rust:1.98-trixie`
+    container: 2 failed, in `a_harness_that_fails_says_how` and
+    `a_harness_passes_its_lines_both_ways_then_ends`, once the first check showed the whole
+    message: "couldn't start /tmp/…: Text file busy (os error 26)".
+  - The cause is ETXTBSY. Tests share one process, and a test that spawns forks a child that holds
+    a copy of every open handle until it execs. If another test has its script open for writing
+    at that moment, Linux won't run the script until that copy closes.
+  - The tests' scripts are now written by a `sh` of their own (`harness::tests::write_script`),
+    so this process never holds them open for writing. All seven go through it. After: 0 harness
+    failures in 200 runs, and clippy passes on Linux and Windows.

@@ -468,6 +468,23 @@ estimate (brotli: 163.0 KB to 177.5 KB). `marked` and the view are in their own 
 - **Rollback:** point `current` at `director-0.1.0-007b799b4d` and restart `directord`. The schema
   didn't change, so the snapshot needn't go back.
 
+**The three found and left alone, fixed 2026-11-19** (on `direct-providers`, not deployed). Each
+was checked in the browser pane on a fresh QA daemon, before and after:
+- **`/chats`** (`87368b3`): the router's own 404 had no loader to wait for, so the first render
+  was the error page, not the prerendered "Loading…". A catch-all route inside the shell waits on
+  the shell's loader like every page. Before: #418 in the console. After: none, and "Not found"
+  in the shell with a link to a new chat. `/chat` had no error before either, and `/wiki` is
+  still its own page.
+- **The 375 px table** (`5120be1`): the sample's table fitted its 317 px box with every column at
+  its longest word, so the long cell took 10 lines. Each body cell now keeps a minimum width of
+  its longest line, up to 20 characters. That table is 465 px, scrolling in its box, with the
+  long cell on 3 lines; at 1280 px it is the same within 2 px.
+- **The manual's hard wraps** (`ae0a5c7`): its paragraphs and list items are joined, one to a
+  line, by a scratch script that checked itself. Under CommonMark, as GitHub shows the files, the
+  HTML is the same as before. The app's parser finds no break left; there were 155 across the
+  eight pages. `the_manual_keeps_each_paragraph_on_one_line` fails on a line that continues the
+  one above it.
+
 ## Checked for this plan
 
 - **Read:** `~/.agents/ENGINEERING.md` Design, Tests, Performance and numerics, and Security.
