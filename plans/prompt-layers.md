@@ -1,8 +1,8 @@
 # Prompt layers: what every agent is told, in one place you can see and edit
 
 Status: **approved 2026-11-19** ("you do prompt layers"), with the picks as drafted: the tab is
-Prompt, the base rules as written below, Director's part can't be replaced. The paid check waits for
-its own OK. Step 1 (OpenAI) is built apart by a subagent; progress is at the end.
+Prompt, the base rules as written below, Director's part can't be replaced. The paid check passed
+2026-11-19 ($0.015). Step 1 (OpenAI) was built apart by a subagent; progress is at the end.
 
 ## Goal
 
@@ -548,7 +548,35 @@ Each step leaves `pnpm check` green, and structural steps are separate from beha
     - no page errors.
   - **`pnpm check`** passed at bee80b1 (exit 0): format, clippy, 174 director-machine tests, 904
     directord tests, 79 web tests and the build.
-  - **Paid check:** not run; it waits for its OK.
+  - **Paid check** (OK'd 2026-11-19 "go ahead"; passed on the first run, $0.015 in all). QA
+    directord on 7799 at b25ef4b, with the Anthropic and OpenAI keys only; script `paid.mjs` in the
+    session scratchpad `prompt/`.
+    - **Claude:** a Director chat on a free fake model hired a plain worker on claude-haiku-5-5,
+      then a second one 10 s after the first's call. The account's part held a ~4,000-character
+      agents note, so stopping at Director's part and reaching through the account's differ by
+      ~1,500 tokens. Both hires' requests had three system blocks, `cache_control` on the first
+      two and on the request. Their tools and first two parts were the same, byte for byte.
+
+      | First call | Prompt | Cache read | Cache write | Cost |
+      |---|---|---|---|---|
+      | Hire 1 | 6,250 | 0 | 6,246 | $0.000783 |
+      | Hire 2 | 6,250 | 6,079 | 167 | $0.000084 |
+
+      Estimated from the characters, the tools and Director's part are 4,608 tokens, and through
+      the account's part 6,141. Hire 2 read through the account's part, and wrote only its chat's
+      part and brief.
+    - **OpenAI:** a Director chat on gpt-6.2-sol (the cheapest model 6.2 or later the key reaches),
+      two messages. The request led with a `developer` message and had no `instructions`.
+
+      | Call | Prompt | Cache read | Cache write | Cost |
+      |---|---|---|---|---|
+      | 1 | 5,438 | 0 | 5,435 | $0.013643 |
+      | 2 | 5,459 | 5,435 | 21 | $0.000652 |
+
+    - Not run: the older paid checks the risks section names (`paid-check.ps1`,
+      `paid-foreman.mjs`), which watch whole Director turns for a behavior change. They predate
+      per-account tool policies and the allowance, so they need porting first. OpenRouter's
+      `anthropic/*` path was not checked with a real call either.
   - **Follow-ups:**
     - Built-in type text carries CRLF on a Windows build, in the prompt too. An `eol=lf` attribute
       for `crates/directord/src/agent_types/*.md` would fix it, as e55e443 did for the bindings.
