@@ -302,9 +302,10 @@ pub enum Op {
     /// as a request it can't read.
     ReadText { folders: Vec<String>, path: String },
     /// A `python_run` cell: `code`, in chat `owner`'s kernel (`sessions`), which starts on first
-    /// use in the first of `folders` (stored resolved), for at most `timeout_secs`. `ask` and
-    /// `approved` as for `Run`. Answered `Ran`, `PolicyAsks`, `NeedsUnlock`, or `Refused`: the
-    /// shell is off, a folder isn't shared, or the code or timeout is out of bounds.
+    /// use in the first of `folders` (stored resolved), for at most `timeout_secs`. `ask` as for
+    /// `Run`; no protected path is possible here (it runs at the chat's folder, never one), so
+    /// `approved` only lets a policy ask through. Answered `Ran`, `PolicyAsks`, `NeedsUnlock`, or
+    /// `Refused`: the shell is off, a folder isn't shared, or the code or timeout is out of bounds.
     /// `Cancel { call_id }` interrupts it. An older machine refuses it as a request it can't read.
     Python {
         call_id: String,
@@ -320,9 +321,10 @@ pub enum Op {
     EndSessions { owner: String },
     /// A `terminal_send`: `keys` typed into chat `owner`'s terminal (`terminal`), which opens on
     /// first use in the first of `folders`, then its screen once it has settled or `wait_ms` is
-    /// up. `ask` and `approved` as for `Run`. Answered `Ran`, `PolicyAsks`, `NeedsUnlock`, or
-    /// `Refused`: the shell is off, a folder isn't shared, the keys are out of bounds, or an
-    /// Enter would submit a line typed in an earlier call (`terminal::typed`).
+    /// up. `ask` as for `Run`; no protected path is possible here (it runs at the chat's folder,
+    /// never one), so `approved` only lets a policy ask through. Answered `Ran`, `PolicyAsks`,
+    /// `NeedsUnlock`, or `Refused`: the shell is off, a folder isn't shared, the keys are out of
+    /// bounds, or an Enter would submit a line typed in an earlier call (`terminal::typed`).
     /// `Cancel { call_id }` ends the wait; the terminal keeps running. An older machine refuses
     /// it as a request it can't read.
     Terminal {

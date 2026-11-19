@@ -1,0 +1,550 @@
+//! `install` and `uninstall`: running `run` at login through the OS's service manager.
+
+use crate::config::{config_path, load};
+use std::path::{Path, PathBuf};
+
+/// The systemd user unit, the launchd agent and the scheduled task `install` writes.
+const UNIT_NAME: &str = "director-machine.service";
+const AGENT_LABEL: &str = "com.director.machine";
+const TASK_NAME: &str = "director-machine";
+const NOT_HERE: &str = "install is for Linux, macOS and Windows";
+
+/// `install`: starts `run` at login with the config in use now, through the OS's own service
+/// manager: a systemd user unit on Linux, a launchd agent on macOS, a per-user scheduled task on
+/// Windows (no administrator needed). Each restarts it after a failure, and not after a removed
+/// machine's exit (0).
+pub(crate) fn install() -> Result<(), String> {
+    let config_file = config_path()?;
+    // Something to run: a machine that has joined.
+    load(&config_file)?;
+    let config_file = dunce::canonicalize(&config_file)
+        .map_err(|err| format!("resolving {}: {err}", config_file.display()))?;
+    let exe_file = std::env::current_exe()
+        .and_then(dunce::canonicalize)
+        .map_err(|err| format!("finding this program's own path: {err}"))?;
+    let (exe, config) = (plain_path(&exe_file)?, plain_path(&config_file)?);
+    match std::env::consts::OS {
+        "windows" => {
+            // Beside the config, so a copy of this program joined elsewhere logs elsewhere.
+            let log_file = config_file.with_file_name("director-machine.log");
+            let xml = task_xml(
+                cmd_path(&exe_file)?,
+                cmd_path(&config_file)?,
+                cmd_path(&log_file)?,
+                &windows_user()?,
+            );
+            let xml_file = config_file.with_file_name("director-machine-task.xml");
+            std::fs::write(&xml_file, utf16_with_bom(&xml))
+                .map_err(|err| format!("writing {}: {err}", xml_file.display()))?;
+            // Registered already, from an earlier install: it is stopped and replaced.
+            let _ = command("schtasks", &["/end", "/tn", TASK_NAME]);
+            let created = command(
+                "schtasks",
+                &[
+                    "/create",
+                    "/tn",
+                    TASK_NAME,
+                    "/xml",
+                    plain_path(&xml_file)?,
+                    "/f",
+                ],
+            );
+            let removed = remove_file(&xml_file);
+            created.and(removed)?;
+            command("schtasks", &["/run", "/tn", TASK_NAME])?;
+            println!(
+                "Installed the scheduled task {TASK_NAME}: director-machine runs now and at each \
+                 logon, and restarts after a failure.\nIts log: {}",
+                log_file.display()
+            );
+            Ok(())
+        }
+        "linux" => {
+            let unit = systemd_dir()?.join(UNIT_NAME);
+            write_file(&unit, &systemd_unit(exe, config))?;
+            command("systemctl", &["--user", "daemon-reload"])?;
+            command("systemctl", &["--user", "enable", "--now", UNIT_NAME])?;
+            println!(
+                "Installed {}: director-machine runs now and at each login, and restarts after a \
+                 failure.\nIts log: journalctl --user -u director-machine\nOn a computer nobody \
+                 signs in to, also run once: loginctl enable-linger $USER",
+                unit.display()
+            );
+            Ok(())
+        }
+        "macos" => {
+            let plist = agent_path()?;
+            let log = home()?.join("Library/Logs/director-machine.log");
+            write_file(&plist, &launchd_plist(exe, config, plain_path(&log)?))?;
+            let domain = format!("gui/{}", user_id()?);
+            // Loaded already, from an earlier install: it is replaced.
+            let _ = command(
+                "launchctl",
+                &["bootout", &format!("{domain}/{AGENT_LABEL}")],
+            );
+            command("launchctl", &["bootstrap", &domain, plain_path(&plist)?])?;
+            println!(
+                "Installed {}: director-machine runs now and at each login, and restarts after a \
+                 failure.\nIts log: {}",
+                plist.display(),
+                log.display()
+            );
+            Ok(())
+        }
+        _ => Err(NOT_HERE.to_owned()),
+    }
+}
+
+/// `uninstall`: stops it and undoes `install`.
+pub(crate) fn uninstall() -> Result<(), String> {
+    match std::env::consts::OS {
+        "windows" => {
+            // `schtasks` says why not in the user's language, so a failed query is taken to mean
+            // there is no such task, with its own message shown in case it is something else.
+            if let Err(why) = command("schtasks", &["/query", "/tn", TASK_NAME]) {
+                return Err(format!(
+                    "it isn't installed, as far as schtasks says: {why}"
+                ));
+            }
+            // Not running (stopped by hand already): nothing to stop.
+            let _ = command("schtasks", &["/end", "/tn", TASK_NAME]);
+            command("schtasks", &["/delete", "/tn", TASK_NAME, "/f"])?;
+            println!("Uninstalled the scheduled task {TASK_NAME}.");
+            Ok(())
+        }
+        "linux" => {
+            let unit = systemd_dir()?.join(UNIT_NAME);
+            if !unit.exists() {
+                return Err(format!(
+                    "it isn't installed: {} doesn't exist",
+                    unit.display()
+                ));
+            }
+            command("systemctl", &["--user", "disable", "--now", UNIT_NAME])?;
+            remove_file(&unit)?;
+            command("systemctl", &["--user", "daemon-reload"])?;
+            println!("Uninstalled {}.", unit.display());
+            Ok(())
+        }
+        "macos" => {
+            let plist = agent_path()?;
+            if !plist.exists() {
+                return Err(format!(
+                    "it isn't installed: {} doesn't exist",
+                    plist.display()
+                ));
+            }
+            let domain = format!("gui/{}", user_id()?);
+            // Not loaded (stopped by hand already): nothing to stop.
+            let _ = command(
+                "launchctl",
+                &["bootout", &format!("{domain}/{AGENT_LABEL}")],
+            );
+            remove_file(&plist)?;
+            println!("Uninstalled {}.", plist.display());
+            Ok(())
+        }
+        _ => Err(NOT_HERE.to_owned()),
+    }
+}
+
+/// The unit `install` writes on Linux: `run` with the config at `config`, restarted 10 s after a
+/// failure.
+fn systemd_unit(exe: &str, config: &str) -> String {
+    // `$` starts a variable in a command line only.
+    let exe = systemd_quote(&exe.replace('$', "$$"));
+    let config = systemd_quote(&format!("DIRECTOR_MACHINE_CONFIG={config}"));
+    format!(
+        "[Unit]\n\
+         Description=Director machine: serves this computer to a Director server\n\
+         \n\
+         [Service]\n\
+         ExecStart={exe} run\n\
+         Environment={config}\n\
+         Restart=on-failure\n\
+         RestartSec=10\n\
+         \n\
+         [Install]\n\
+         WantedBy=default.target\n"
+    )
+}
+
+/// `value` as one quoted word in a unit file: `\` and `"` escaped, `%` (a specifier) doubled.
+fn systemd_quote(value: &str) -> String {
+    let escaped = value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('%', "%%");
+    format!("\"{escaped}\"")
+}
+
+/// The agent `install` writes on macOS: `run` with the config at `config`, its output in `log`,
+/// started again only after an exit that isn't 0.
+fn launchd_plist(exe: &str, config: &str, log: &str) -> String {
+    let [exe, config, log] = [exe, config, log].map(xml_escape);
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>{AGENT_LABEL}</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>{exe}</string>
+		<string>run</string>
+	</array>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>DIRECTOR_MACHINE_CONFIG</key>
+		<string>{config}</string>
+	</dict>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<key>StandardOutPath</key>
+	<string>{log}</string>
+	<key>StandardErrorPath</key>
+	<string>{log}</string>
+</dict>
+</plist>
+"#
+    )
+}
+
+/// The task `install` registers on Windows, for `user`: at their logon, `run` with the config at
+/// `config` and its output appended to `log`, with no console window, and started again 1
+/// minute after a failure. Task Scheduler can neither set a variable nor redirect output, so a
+/// `cmd` does both, and `conhost --headless` keeps its console from showing. The task has no
+/// time limit (the default, 72 hours, would end it), runs on battery, and is never started twice.
+/// `exe`, `config` and `log` are checked by `cmd_path`.
+fn task_xml(exe: &str, config: &str, log: &str, user: &str) -> String {
+    let user = xml_escape(user);
+    let command =
+        format!(r#"set "DIRECTOR_MACHINE_CONFIG={config}" && "{exe}" run >> "{log}" 2>&1"#);
+    let arguments = xml_escape(&format!(r#"--headless cmd.exe /d /s /c "{command}""#));
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>Director machine: serves this computer to a Director server</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <UserId>{user}</UserId>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>{user}</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <RestartOnFailure>
+      <Interval>PT1M</Interval>
+      <Count>999</Count>
+    </RestartOnFailure>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>conhost.exe</Command>
+      <Arguments>{arguments}</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+"#
+    )
+}
+
+/// `path` as text the task's `cmd` line can hold inside double quotes. `plain_path`'s checks, and
+/// no character `cmd` would act on there (`%` expands a variable, `!` may, the rest are
+/// refused rather than escaped, and a `"` can't be).
+fn cmd_path(path: &Path) -> Result<&str, String> {
+    let text = plain_path(path)?;
+    match text
+        .chars()
+        .find(|c| matches!(c, '"' | '%' | '^' | '&' | '|' | '<' | '>' | '!'))
+    {
+        Some(bad) => Err(format!(
+            "{text} has a {bad} in it, which the command the task runs can't hold; use a path \
+             without it"
+        )),
+        None => Ok(text),
+    }
+}
+
+/// `text` as the UTF-16 file `schtasks /xml` reads: little-endian, with a byte order mark.
+fn utf16_with_bom(text: &str) -> Vec<u8> {
+    let mut bytes = vec![0xFF, 0xFE];
+    for unit in text.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes
+}
+
+fn xml_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+/// `path` as text a unit file, a plist or a task's file can hold: Unicode, with no control characters (a line
+/// break would end a unit file's line).
+fn plain_path(path: &Path) -> Result<&str, String> {
+    path.to_str()
+        .filter(|text| !text.chars().any(char::is_control))
+        .ok_or_else(|| {
+            format!(
+                "{} isn't plain Unicode text, which the service's file must hold",
+                path.display()
+            )
+        })
+}
+
+fn home() -> Result<PathBuf, String> {
+    std::env::home_dir().ok_or_else(|| "there is no home folder".to_owned())
+}
+
+/// Where systemd looks for a user's own units.
+fn systemd_dir() -> Result<PathBuf, String> {
+    Ok(match std::env::var_os("XDG_CONFIG_HOME") {
+        Some(dir) => PathBuf::from(dir),
+        None => home()?.join(".config"),
+    }
+    .join("systemd")
+    .join("user"))
+}
+
+fn agent_path() -> Result<PathBuf, String> {
+    Ok(home()?
+        .join("Library/LaunchAgents")
+        .join(format!("{AGENT_LABEL}.plist")))
+}
+
+/// This user as Task Scheduler names them: `DOMAIN\name`, the domain being this computer's name
+/// on a computer that isn't in one.
+fn windows_user() -> Result<String, String> {
+    let name = std::env::var("USERNAME").map_err(|_| "USERNAME isn't set".to_owned())?;
+    Ok(match std::env::var("USERDOMAIN") {
+        Ok(domain) if !domain.is_empty() => format!("{domain}\\{name}"),
+        _ => name,
+    })
+}
+
+/// This user's id, as launchd names their session's domain.
+fn user_id() -> Result<String, String> {
+    let output = std::process::Command::new("id")
+        .arg("-u")
+        .output()
+        .map_err(|err| format!("running id: {err}"))?;
+    let id = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if output.status.success() && !id.is_empty() {
+        Ok(id)
+    } else {
+        Err("`id -u` gave no user id".to_owned())
+    }
+}
+
+/// Runs `program` with `args`; its error output says why it failed.
+fn command(program: &str, args: &[&str]) -> Result<(), String> {
+    let output = std::process::Command::new(program)
+        .args(args)
+        .output()
+        .map_err(|err| format!("running {program}: {err}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(format!(
+        "`{program} {}` failed: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&output.stderr).trim()
+    ))
+}
+
+fn write_file(path: &Path, text: &str) -> Result<(), String> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| format!("{} has no folder", path.display()))?;
+    std::fs::create_dir_all(dir).map_err(|err| format!("creating {}: {err}", dir.display()))?;
+    std::fs::write(path, text).map_err(|err| format!("writing {}: {err}", path.display()))
+}
+
+fn remove_file(path: &Path) -> Result<(), String> {
+    std::fs::remove_file(path).map_err(|err| format!("removing {}: {err}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_unit_runs_this_program_with_its_config_and_restarts_it_after_a_failure() {
+        let unit = systemd_unit(
+            "/home/ann/bin/director-machine",
+            "/home/ann/.config/director/machine.json",
+        );
+        assert!(
+            unit.contains("\nExecStart=\"/home/ann/bin/director-machine\" run\n"),
+            "{unit}"
+        );
+        assert!(
+            unit.contains(
+                "\nEnvironment=\"DIRECTOR_MACHINE_CONFIG=/home/ann/.config/director/machine.json\"\n"
+            ),
+            "{unit}"
+        );
+        assert!(
+            unit.contains("\nRestart=on-failure\nRestartSec=10\n"),
+            "{unit}"
+        );
+        assert!(unit.contains("\nWantedBy=default.target\n"), "{unit}");
+        // A path's quotes, backslashes, specifiers and (in the command) variables stay literal.
+        let odd = systemd_unit(r#"/opt/my "odd" \dir/100%/$HOME/dm"#, "/c/50%/$x.json");
+        assert!(
+            odd.contains(r#"ExecStart="/opt/my \"odd\" \\dir/100%%/$$HOME/dm" run"#),
+            "{odd}"
+        );
+        assert!(
+            odd.contains(r#"Environment="DIRECTOR_MACHINE_CONFIG=/c/50%%/$x.json""#),
+            "{odd}"
+        );
+    }
+
+    #[test]
+    fn the_agent_runs_this_program_with_its_config_and_restarts_it_only_after_a_failure() {
+        let plist = launchd_plist(
+            "/Users/ann/bin/director-machine",
+            "/Users/ann/.config/director/machine.json",
+            "/Users/ann/Library/Logs/director-machine.log",
+        );
+        for part in [
+            "<key>Label</key>\n\t<string>com.director.machine</string>",
+            "<string>/Users/ann/bin/director-machine</string>\n\t\t<string>run</string>",
+            "<key>DIRECTOR_MACHINE_CONFIG</key>\n\t\t<string>/Users/ann/.config/director/machine.json</string>",
+            "<key>RunAtLoad</key>\n\t<true/>",
+            "<key>SuccessfulExit</key>\n\t\t<false/>",
+            "<key>StandardErrorPath</key>\n\t<string>/Users/ann/Library/Logs/director-machine.log</string>",
+        ] {
+            assert!(plist.contains(part), "{part}\n{plist}");
+        }
+        let odd = launchd_plist("/Apps/R&D <x>/dm", "/c/'q'.json", "/l");
+        assert!(
+            odd.contains("<string>/Apps/R&amp;D &lt;x&gt;/dm</string>"),
+            "{odd}"
+        );
+        assert!(
+            odd.contains("<string>/c/&apos;q&apos;.json</string>"),
+            "{odd}"
+        );
+        // A path a unit file or a plist can't hold is refused.
+        assert!(plain_path(Path::new("/a/line\nbreak")).is_err());
+        assert_eq!(plain_path(Path::new("/plain/path")), Ok("/plain/path"));
+    }
+
+    #[test]
+    fn the_task_runs_this_program_hidden_at_logon_with_its_config_and_log_and_restarts_it() {
+        let xml = task_xml(
+            r"C:\Tools\director-machine.exe",
+            r"C:\Users\ann\AppData\Roaming\Director\machine.json",
+            r"C:\Users\ann\AppData\Roaming\Director\director-machine.log",
+            r"PC\ann",
+        );
+        let expected = r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>Director machine: serves this computer to a Director server</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <UserId>PC\ann</UserId>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>PC\ann</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <RestartOnFailure>
+      <Interval>PT1M</Interval>
+      <Count>999</Count>
+    </RestartOnFailure>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>conhost.exe</Command>
+      <Arguments>--headless cmd.exe /d /s /c &quot;set &quot;DIRECTOR_MACHINE_CONFIG=C:\Users\ann\AppData\Roaming\Director\machine.json&quot; &amp;&amp; &quot;C:\Tools\director-machine.exe&quot; run &gt;&gt; &quot;C:\Users\ann\AppData\Roaming\Director\director-machine.log&quot; 2&gt;&amp;1&quot;</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+"#;
+        assert_eq!(xml, expected);
+    }
+
+    #[test]
+    fn a_path_with_a_space_is_quoted_in_the_tasks_command() {
+        let xml = task_xml(
+            r"C:\Program Files\Director\director-machine.exe",
+            r"C:\Users\Ann Lee\machine.json",
+            r"C:\Users\Ann Lee\director-machine.log",
+            r"PC\Ann Lee",
+        );
+        for part in [
+            r#"&quot;set &quot;DIRECTOR_MACHINE_CONFIG=C:\Users\Ann Lee\machine.json&quot; &amp;&amp; "#,
+            r#"&quot;C:\Program Files\Director\director-machine.exe&quot; run &gt;&gt; "#,
+            r#"&quot;C:\Users\Ann Lee\director-machine.log&quot; 2&gt;&amp;1&quot;</Arguments>"#,
+            r"<UserId>PC\Ann Lee</UserId>",
+        ] {
+            assert!(xml.contains(part), "{part}\n{xml}");
+        }
+    }
+
+    #[test]
+    fn a_path_the_tasks_command_cant_quote_safely_is_refused() {
+        for bad in [
+            r#"C:\a"b"#,
+            r"C:\100%\x",
+            r"C:\a^b",
+            r"C:\a&b",
+            r"C:\a|b",
+            r"C:\a<b",
+            r"C:\a>b",
+            r"C:\a!b",
+        ] {
+            let err = cmd_path(Path::new(bad)).unwrap_err();
+            assert!(err.contains(bad), "{err}");
+        }
+        assert!(cmd_path(Path::new("C:\\a\nb")).is_err());
+        let fine = r"C:\Program Files (x86)\Ann's\Director";
+        assert_eq!(cmd_path(Path::new(fine)), Ok(fine));
+    }
+
+    #[test]
+    fn the_tasks_file_is_utf16_with_a_byte_order_mark() {
+        assert_eq!(
+            utf16_with_bom("<a>é"),
+            [0xFF, 0xFE, 0x3C, 0, 0x61, 0, 0x3E, 0, 0xE9, 0]
+        );
+    }
+}
