@@ -99,8 +99,6 @@ pub const NO_THIS_COMPUTER: &str =
 pub const NOT_RUN_LOCKED: &str = "not run: the machine is locked; its owner unlocks it with \
                                   their passkey, in Settings → Machines";
 
-/// Where requests for folders and file tools go: this computer, in process, or a machine
-/// elsewhere through the relay.
 #[cfg(test)]
 impl Machines {
     /// What this computer serves, for a test to look at its kernels.
@@ -109,6 +107,8 @@ impl Machines {
     }
 }
 
+/// Where requests for folders and file tools go: this computer, in process, or a machine
+/// elsewhere through the relay.
 pub struct Machines {
     db: Db,
     relay: Relay,
