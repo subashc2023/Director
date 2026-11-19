@@ -344,7 +344,12 @@ pub(super) async fn drive_turn(
             tools: &specs,
             on_delta: &on_delta,
         };
-        if let Err(why) = turn.reserve(&settings, &route, estimate).await? {
+        let output_limit = settings.options.output_limit();
+        let model = (&route, settings.model.as_str());
+        if let Err(why) = turn
+            .reserve(&settings, model, estimate, output_limit)
+            .await?
+        {
             return notice(db, session, why).await;
         }
         let (reply, cut) = match turn.call_model(&route, &call).await? {

@@ -163,26 +163,56 @@ pub fn first_kept(newest_first: &[Item]) -> Option<i64> {
     cut.filter(|&id| id != oldest)
 }
 
-/// The part being summarized, as text for the summarizer, and the files its tool calls read and
-/// changed, which the summary lists (as pi's does).
+/// The part being summarized, a line per message, call and result, which the summarizer is sent
+/// as text (`text`), and the files its tool calls read and changed, which the summary lists (as
+/// pi's does).
 #[derive(Debug, Default)]
 pub struct Transcript {
-    text: String,
+    lines: Vec<Line>,
     read: BTreeSet<String>,
     changed: BTreeSet<String>,
 }
 
+/// A line of a `Transcript`.
+#[derive(Debug)]
+enum Line {
+    /// A user message, a reply's text or one of its calls, as shown.
+    Said(String),
+    /// A tool's result, kept whole.
+    Result { tool: String, output: String },
+}
+
+impl Line {
+    /// The line as the summarizer is shown it.
+    fn shown(&self) -> String {
+        match self {
+            Line::Said(text) => text.clone(),
+            Line::Result { tool, output } => {
+                let shown = match output.char_indices().nth(RESULT_CHARS) {
+                    Some((end, _)) => format!(
+                        "{}… [{} more characters the agent saw, left out here]",
+                        &output[..end],
+                        output[end..].chars().count()
+                    ),
+                    None => output.clone(),
+                };
+                format!("[Tool result] {tool}: {shown}")
+            }
+        }
+    }
+}
+
 impl Transcript {
     pub fn user(&mut self, text: &str) {
-        self.line(&format!("[User]: {text}"));
+        self.line(format!("[User]: {text}"));
     }
 
     pub fn assistant(&mut self, text: Option<&str>, calls: &[ToolCall]) {
         if let Some(text) = text {
-            self.line(&format!("[Assistant]: {text}"));
+            self.line(format!("[Assistant]: {text}"));
         }
         for call in calls {
-            self.line(&format!("[Tool call] {} {}", call.name, call.arguments));
+            self.line(format!("[Tool call] {} {}", call.name, call.arguments));
             let path = serde_json::from_str::<Value>(&call.arguments)
                 .ok()
                 .and_then(|args| Some(args.get("path")?.as_str()?.to_owned()));
@@ -199,22 +229,20 @@ impl Transcript {
     }
 
     pub fn result(&mut self, tool: &str, output: &str) {
-        let shown = match output.char_indices().nth(RESULT_CHARS) {
-            Some((end, _)) => format!(
-                "{}… [{} more characters the agent saw, left out here]",
-                &output[..end],
-                output[end..].chars().count()
-            ),
-            None => output.to_owned(),
-        };
-        self.line(&format!("[Tool result] {tool}: {shown}"));
+        self.lines.push(Line::Result {
+            tool: tool.to_owned(),
+            output: output.to_owned(),
+        });
     }
 
-    fn line(&mut self, line: &str) {
-        if !self.text.is_empty() {
-            self.text.push('\n');
-        }
-        self.text.push_str(line);
+    fn line(&mut self, line: String) {
+        self.lines.push(Line::Said(line));
+    }
+
+    /// The transcript as the summarizer is sent it: its lines, one under the other.
+    pub fn text(&self) -> String {
+        let lines: Vec<String> = self.lines.iter().map(Line::shown).collect();
+        lines.join("\n")
     }
 }
 
@@ -236,7 +264,7 @@ pub fn request(
     let room = usize::try_from(budget)
         .unwrap_or(usize::MAX)
         .saturating_mul(4);
-    let text = &transcript.text;
+    let text = &transcript.text();
     let total = text.chars().count();
     let (kept, omitted) = if total > room {
         let skip = total - room;
@@ -471,7 +499,7 @@ mod tests {
              [Tool call] shell {{\"path\":\"ignored\"}}",
             "x".repeat(RESULT_CHARS)
         );
-        assert_eq!(transcript.text, expected);
+        assert_eq!(transcript.text(), expected);
         assert_eq!(
             entry_text("  The summary.  ", &transcript, 0),
             "The summary.\n\n\
@@ -497,12 +525,12 @@ mod tests {
         // A window with room for 100 characters of conversation keeps the newest 100.
         let room_tokens = tokens(SUMMARY_PROMPT.len()) + REQUEST_MARGIN_TOKENS + 8_192 + 25;
         let (cut, omitted) = request(None, &transcript, None, room_tokens, 8_192);
-        let total = transcript.text.chars().count();
+        let total = transcript.text().chars().count();
         assert_eq!(omitted, total - 100);
         assert!(cut.contains(&format!("[The oldest {omitted} characters didn't fit")));
         assert!(cut.ends_with(&format!(
             "<conversation>\n{}\n</conversation>",
-            &transcript.text[total - 100..]
+            &transcript.text()[total - 100..]
         )));
         assert!(entry_text("S.", &transcript, omitted).ends_with(&format!(
             "(The oldest {omitted} characters of the conversation didn't fit the model and \

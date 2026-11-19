@@ -15,14 +15,14 @@ enum Called {
 }
 
 /// What a map's calls came to: each item's outcome, in order, and what they reported.
-struct Ran {
-    outcomes: Vec<Item>,
+pub(super) struct Ran {
+    pub(super) outcomes: Vec<Item>,
     /// Calls that got an answer or were cut: what is paid for.
-    calls: u32,
-    unpriced: u32,
-    cost: UsdNanos,
-    prompt_tokens: u64,
-    completion_tokens: u64,
+    pub(super) calls: u32,
+    pub(super) unpriced: u32,
+    pub(super) cost: UsdNanos,
+    pub(super) prompt_tokens: u64,
+    pub(super) completion_tokens: u64,
 }
 
 impl Chat {
@@ -370,8 +370,8 @@ impl Chat {
 /// Makes a call per item on `route`'s `model` with `options`, the `prompt` as each one's system
 /// prompt, `fanout::IN_FLIGHT` at a time, until they are all answered or `stop` comes: then the
 /// calls in flight are cut, and those not started don't start. With `json`, each reply must be
-/// JSON (`fanout::outcome`).
-async fn run_calls(
+/// JSON (`fanout::outcome`). Also a compaction's summaries of long tool results.
+pub(super) async fn run_calls(
     inference: Arc<Inference>,
     (route, model, options): (Route, String, CallOptions),
     (prompt, items, json): (Arc<str>, Vec<String>, bool),

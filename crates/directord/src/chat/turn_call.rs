@@ -122,25 +122,25 @@ impl Turn<'_> {
     }
 
     /// Holds the most the next model call can cost against the session's budget, when it has
-    /// one (`budget::reserve`): a prompt of about `prompt_tokens`, and the session's reply limit.
-    /// Storing the call's reply, or the turn's end, lets go of it. `Err` with the notice when the
-    /// call can't be made: what it could cost isn't known, or doesn't fit what is left. The
-    /// session is then paused (`Paused::Budget`), so no agent's message starts its next turn,
-    /// unless only what other calls in flight hold is short: their agents' reports, once they
-    /// land, start it again.
+    /// one (`budget::reserve`): a call to `model` on `route` with a prompt of about
+    /// `prompt_tokens` and a reply of up to `output_tokens`. Storing the call's reply, or the
+    /// turn's end, lets go of it. `Err` with the notice when the call can't be made: what it
+    /// could cost isn't known, or doesn't fit what is left. The session is then paused
+    /// (`Paused::Budget`), so no agent's message starts its next turn, unless only what other
+    /// calls in flight hold is short: their agents' reports, once they land, start it again.
     pub(super) async fn reserve(
         &self,
         settings: &sessions::Settings,
-        route: &Route,
+        (route, model): (&Route, &str),
         prompt_tokens: u32,
+        output_tokens: u32,
     ) -> rusqlite::Result<Result<(), String>> {
         if settings.budget.is_none() {
             return Ok(Ok(()));
         }
-        let output_tokens = settings.options.output_limit();
         let worst = self
             .inference
-            .worst_case(route, &settings.model, prompt_tokens, output_tokens)
+            .worst_case(route, model, prompt_tokens, output_tokens)
             .await;
         let session = self.session;
         let worst = match worst {
@@ -150,9 +150,8 @@ impl Turn<'_> {
                     .call(move |conn| sessions::pause(conn, session, Paused::Budget))
                     .await?;
                 return Ok(Err(format!(
-                    "Stopped: what a call to {} could cost isn't known, so this chat's budget \
-                     can't hold it: {why}.",
-                    settings.model
+                    "Stopped: what a call to {model} could cost isn't known, so this chat's \
+                     budget can't hold it: {why}."
                 )));
             }
         };
@@ -245,8 +244,14 @@ impl Turn<'_> {
             output_limit,
         );
         let prompt_chars = compaction::SUMMARY_PROMPT.chars().count() + request.chars().count();
+        let prompt_tokens = compaction::tokens(prompt_chars);
         if let Err(why) = self
-            .reserve(settings, route, compaction::tokens(prompt_chars))
+            .reserve(
+                settings,
+                (route, &settings.model),
+                prompt_tokens,
+                output_limit,
+            )
             .await?
         {
             return Ok(Compacted::Refused(why));
