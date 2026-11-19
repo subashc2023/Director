@@ -1,6 +1,7 @@
 //! `run`: the link to the server, and what answers each request that comes over it.
 
 use crate::config::{Config, ModelsConfig, config_path, load, server_origin};
+use crate::service;
 use crate::share::{listed, listed_shares};
 use crate::{CALL_TIMEOUT, MAX_BODY_BYTES, client, error_message, own_path, runtime};
 use director_machine::folders::{Roots, SharedFolder};
@@ -51,7 +52,8 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 /// `run`: keeps a link open to the server until Ctrl+C, answering each request on its own task,
 /// and opens it again whenever it drops. After an update (`Op::Update`) it stops as on Ctrl+C,
-/// then starts the new program in its place (`update::restart`).
+/// then starts the new program in its place (`update::restart`), or under the Windows task
+/// exits for the task's script to (`service::UPDATED_EXIT`).
 pub(crate) fn run() -> Result<(), String> {
     let path = config_path()?;
     // Before reading: a change made while it is read is seen by the first check.
@@ -116,6 +118,12 @@ pub(crate) fn run() -> Result<(), String> {
     match after {
         After::Exit => Ok(()),
         After::Restart => {
+            // A program started from here would be outside the script's loop, so nothing would
+            // start it again after a failure.
+            if service::under_task() {
+                eprintln!("director-machine: exiting for the task to start the new program");
+                std::process::exit(service::UPDATED_EXIT);
+            }
             eprintln!(
                 "director-machine: starting the new program, {}",
                 started.exe.display()

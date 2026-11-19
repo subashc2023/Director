@@ -7,6 +7,13 @@ use std::path::{Path, PathBuf};
 const UNIT_NAME: &str = "director-machine.service";
 const AGENT_LABEL: &str = "com.director.machine";
 const TASK_NAME: &str = "director-machine";
+/// The script the task runs (`task_script`), beside the config.
+const SCRIPT_NAME: &str = "director-machine-task.cmd";
+/// Set by the task's script: this `run` is the task's (`under_task`).
+const TASK_ENV: &str = "DIRECTOR_MACHINE_TASK";
+/// What `run` under the task exits with after an update: its script then starts the new program
+/// at once.
+pub(crate) const UPDATED_EXIT: i32 = 75;
 const NOT_HERE: &str = "install is for Linux, macOS and Windows";
 
 /// `install`: starts `run` at login with the config in use now, through the OS's own service
@@ -25,19 +32,22 @@ pub(crate) fn install() -> Result<(), String> {
     let (exe, config) = (plain_path(&exe_file)?, plain_path(&config_file)?);
     match std::env::consts::OS {
         "windows" => {
-            // Beside the config, so a copy of this program joined elsewhere logs elsewhere.
+            // Beside the config, so a copy of this program joined elsewhere logs elsewhere. The
+            // config's folder is never served, so no chat can change what the task runs.
             let log_file = config_file.with_file_name("director-machine.log");
-            let xml = task_xml(
+            let script_file = config_file.with_file_name(SCRIPT_NAME);
+            let script = task_script(
                 cmd_path(&exe_file)?,
                 cmd_path(&config_file)?,
                 cmd_path(&log_file)?,
-                &windows_user()?,
             );
+            let xml = task_xml(cmd_path(&script_file)?, &windows_user()?);
+            // Registered already, from an earlier install: it is stopped and replaced.
+            let _ = command("schtasks", &["/end", "/tn", TASK_NAME]);
+            write_file(&script_file, &script)?;
             let xml_file = config_file.with_file_name("director-machine-task.xml");
             std::fs::write(&xml_file, utf16_with_bom(&xml))
                 .map_err(|err| format!("writing {}: {err}", xml_file.display()))?;
-            // Registered already, from an earlier install: it is stopped and replaced.
-            let _ = command("schtasks", &["/end", "/tn", TASK_NAME]);
             let created = command(
                 "schtasks",
                 &[
@@ -99,6 +109,8 @@ pub(crate) fn install() -> Result<(), String> {
 pub(crate) fn uninstall() -> Result<(), String> {
     match std::env::consts::OS {
         "windows" => {
+            // The one `install` wrote beside the config in use.
+            let script = config_path()?.with_file_name(SCRIPT_NAME);
             // `schtasks` says why not in the user's language, so a failed query is taken to mean
             // there is no such task, with its own message shown in case it is something else.
             if let Err(why) = command("schtasks", &["/query", "/tn", TASK_NAME]) {
@@ -110,6 +122,10 @@ pub(crate) fn uninstall() -> Result<(), String> {
             let _ = command("schtasks", &["/end", "/tn", TASK_NAME]);
             command("schtasks", &["/delete", "/tn", TASK_NAME, "/f"])?;
             println!("Uninstalled the scheduled task {TASK_NAME}.");
+            if script.exists() {
+                remove_file(&script)?;
+                println!("Removed {}.", script.display());
+            }
             Ok(())
         }
         "linux" => {
@@ -216,17 +232,37 @@ fn launchd_plist(exe: &str, config: &str, log: &str) -> String {
     )
 }
 
-/// The task `install` registers on Windows, for `user`: at their logon, `run` with the config at
-/// `config` and its output appended to `log`, with no console window, and started again 1
-/// minute after a failure. Task Scheduler can neither set a variable nor redirect output, so a
-/// `cmd` does both, and `conhost --headless` keeps its console from showing. The task has no
-/// time limit (the default, 72 hours, would end it), runs on battery, and is never started twice.
-/// `exe`, `config` and `log` are checked by `cmd_path`.
-fn task_xml(exe: &str, config: &str, log: &str, user: &str) -> String {
+/// The script the task runs on Windows: `run` with the config at `config` and its output appended
+/// to `log`, started again a minute after a failure (`ping` waits) and at once after an update
+/// (`UPDATED_EXIT`), and not after an exit of 0 (a removed machine). Task Scheduler can't do
+/// these: it can't set a variable or redirect output, and `conhost --headless` exits 0 whatever
+/// its child did, so the task never sees a failure. UTF-8: `cmd` reads the lines after `chcp
+/// 65001` so, and a path with a letter like é is lost without it. `exe`, `config` and `log` are
+/// checked by `cmd_path`.
+fn task_script(exe: &str, config: &str, log: &str) -> String {
+    format!(
+        "@echo off\r\n\
+         rem director-machine install wrote this for its scheduled task.\r\n\
+         chcp 65001 >nul\r\n\
+         set \"DIRECTOR_MACHINE_CONFIG={config}\"\r\n\
+         set \"{TASK_ENV}=1\"\r\n\
+         :run\r\n\
+         \"{exe}\" run >> \"{log}\" 2>&1\r\n\
+         if %errorlevel% equ 0 exit /b 0\r\n\
+         if %errorlevel% equ {UPDATED_EXIT} goto run\r\n\
+         ping -n 61 127.0.0.1 >nul\r\n\
+         goto run\r\n"
+    )
+}
+
+/// The task `install` registers on Windows, for `user`: at their logon, the script at `script`
+/// (`task_script`), with no console window: `conhost --headless` keeps it from showing. `call`:
+/// without it, `cmd /c` takes the quotes off a path with a space and an `@` in it. The task has
+/// no time limit (the default, 72 hours, would end it), runs on battery, and is never started
+/// twice. `script` is checked by `cmd_path`.
+fn task_xml(script: &str, user: &str) -> String {
     let user = xml_escape(user);
-    let command =
-        format!(r#"set "DIRECTOR_MACHINE_CONFIG={config}" && "{exe}" run >> "{log}" 2>&1"#);
-    let arguments = xml_escape(&format!(r#"--headless cmd.exe /d /s /c "{command}""#));
+    let arguments = xml_escape(&format!(r#"--headless cmd.exe /d /c call "{script}""#));
     format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -251,10 +287,6 @@ fn task_xml(exe: &str, config: &str, log: &str, user: &str) -> String {
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
     <StartWhenAvailable>true</StartWhenAvailable>
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
-    <RestartOnFailure>
-      <Interval>PT1M</Interval>
-      <Count>999</Count>
-    </RestartOnFailure>
   </Settings>
   <Actions Context="Author">
     <Exec>
@@ -267,9 +299,14 @@ fn task_xml(exe: &str, config: &str, log: &str, user: &str) -> String {
     )
 }
 
-/// `path` as text the task's `cmd` line can hold inside double quotes. `plain_path`'s checks, and
-/// no character `cmd` would act on there (`%` expands a variable, `!` may, the rest are
-/// refused rather than escaped, and a `"` can't be).
+/// Whether this program is the one the scheduled task runs: its script says so.
+pub(crate) fn under_task() -> bool {
+    cfg!(windows) && std::env::var_os(TASK_ENV).is_some()
+}
+
+/// `path` as text the task's `cmd` line and script can hold inside double quotes. `plain_path`'s
+/// checks, and no character `cmd` would act on there (`%` expands a variable, `!` may, the rest
+/// are refused rather than escaped, and a `"` can't be).
 fn cmd_path(path: &Path) -> Result<&str, String> {
     let text = plain_path(path)?;
     match text
@@ -456,11 +493,30 @@ mod tests {
     }
 
     #[test]
-    fn the_task_runs_this_program_hidden_at_logon_with_its_config_and_log_and_restarts_it() {
-        let xml = task_xml(
+    fn the_tasks_script_runs_this_program_with_its_config_and_log_and_restarts_it() {
+        let script = task_script(
             r"C:\Tools\director-machine.exe",
-            r"C:\Users\ann\AppData\Roaming\Director\machine.json",
-            r"C:\Users\ann\AppData\Roaming\Director\director-machine.log",
+            r"C:\Users\Ann Lee\AppData\Roaming\Director\machine.json",
+            r"C:\Users\Ann Lee\AppData\Roaming\Director\director-machine.log",
+        );
+        let expected = "@echo off\r\n\
+             rem director-machine install wrote this for its scheduled task.\r\n\
+             chcp 65001 >nul\r\n\
+             set \"DIRECTOR_MACHINE_CONFIG=C:\\Users\\Ann Lee\\AppData\\Roaming\\Director\\machine.json\"\r\n\
+             set \"DIRECTOR_MACHINE_TASK=1\"\r\n\
+             :run\r\n\
+             \"C:\\Tools\\director-machine.exe\" run >> \"C:\\Users\\Ann Lee\\AppData\\Roaming\\Director\\director-machine.log\" 2>&1\r\n\
+             if %errorlevel% equ 0 exit /b 0\r\n\
+             if %errorlevel% equ 75 goto run\r\n\
+             ping -n 61 127.0.0.1 >nul\r\n\
+             goto run\r\n";
+        assert_eq!(script, expected);
+    }
+
+    #[test]
+    fn the_task_runs_its_script_hidden_at_logon() {
+        let xml = task_xml(
+            r"C:\Users\ann\AppData\Roaming\Director\director-machine-task.cmd",
             r"PC\ann",
         );
         let expected = r#"<?xml version="1.0" encoding="UTF-16"?>
@@ -486,15 +542,11 @@ mod tests {
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
     <StartWhenAvailable>true</StartWhenAvailable>
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
-    <RestartOnFailure>
-      <Interval>PT1M</Interval>
-      <Count>999</Count>
-    </RestartOnFailure>
   </Settings>
   <Actions Context="Author">
     <Exec>
       <Command>conhost.exe</Command>
-      <Arguments>--headless cmd.exe /d /s /c &quot;set &quot;DIRECTOR_MACHINE_CONFIG=C:\Users\ann\AppData\Roaming\Director\machine.json&quot; &amp;&amp; &quot;C:\Tools\director-machine.exe&quot; run &gt;&gt; &quot;C:\Users\ann\AppData\Roaming\Director\director-machine.log&quot; 2&gt;&amp;1&quot;</Arguments>
+      <Arguments>--headless cmd.exe /d /c call &quot;C:\Users\ann\AppData\Roaming\Director\director-machine-task.cmd&quot;</Arguments>
     </Exec>
   </Actions>
 </Task>
@@ -504,16 +556,9 @@ mod tests {
 
     #[test]
     fn a_path_with_a_space_is_quoted_in_the_tasks_command() {
-        let xml = task_xml(
-            r"C:\Program Files\Director\director-machine.exe",
-            r"C:\Users\Ann Lee\machine.json",
-            r"C:\Users\Ann Lee\director-machine.log",
-            r"PC\Ann Lee",
-        );
+        let xml = task_xml(r"C:\Users\Ann Lee (x)\@d\task.cmd", r"PC\Ann Lee");
         for part in [
-            r#"&quot;set &quot;DIRECTOR_MACHINE_CONFIG=C:\Users\Ann Lee\machine.json&quot; &amp;&amp; "#,
-            r#"&quot;C:\Program Files\Director\director-machine.exe&quot; run &gt;&gt; "#,
-            r#"&quot;C:\Users\Ann Lee\director-machine.log&quot; 2&gt;&amp;1&quot;</Arguments>"#,
+            r"<Arguments>--headless cmd.exe /d /c call &quot;C:\Users\Ann Lee (x)\@d\task.cmd&quot;</Arguments>",
             r"<UserId>PC\Ann Lee</UserId>",
         ] {
             assert!(xml.contains(part), "{part}\n{xml}");
