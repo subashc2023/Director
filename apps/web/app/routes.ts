@@ -16,5 +16,6 @@ export default [
     route("providers/openrouter", "routes/openrouter.tsx"),
     route("providers/openrouter/models", "routes/openrouter-models.tsx"),
     route("providers/openrouter/models/:author/:slug", "routes/openrouter-model.tsx"),
+    route("*", "routes/not-found.tsx"),
   ]),
 ] satisfies RouteConfig;
