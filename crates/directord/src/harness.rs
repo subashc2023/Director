@@ -135,8 +135,8 @@ pub trait Cli: Send {
     fn interrupt(&mut self) -> Vec<String>;
 }
 
-/// What a call a CLI made asks to do, as its `Ask` says it, from the call as stored: what lets the
-/// call the user allowed be made again (`Start::Approved`). `cwd` is the chat's first folder,
+/// What a call a CLI made asks to do, as its `Ask` says it, from the call as stored: what lets an
+/// allowed call be made again (`Start::Approved`). `cwd` is the chat's first folder,
 /// where Claude Code's commands run. `None` for a call no CLI asks about in Director's terms.
 pub fn asked_of(call: &ToolCall, cwd: &str) -> Option<Asked> {
     let arguments: Value = serde_json::from_str(&call.arguments).ok()?;

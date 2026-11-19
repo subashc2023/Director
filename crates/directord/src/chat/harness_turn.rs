@@ -3,8 +3,9 @@
 //! takes the turn's slots, starts the CLI there (`Op::Harness`), sends it what it hasn't seen,
 //! stores what it streams as the chat's entries, and decides what it asks the way Director decides
 //! its own tools' calls (a command as `shell_run`, a file change as `files_write`). When the user
-//! must decide, the CLI is told no and its turn ends; allowing the call starts a turn that lets it
-//! make that call again, once (`Start::Approved`). Stop interrupts it, then ends it.
+//! or an agent above must decide, the CLI is told no and its turn ends; allowing the call starts a
+//! turn that tells it who allowed it and lets it make that call again, once (`Start::Approved`).
+//! Stop interrupts it, then ends it.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -81,11 +82,11 @@ pub(super) async fn drive_turn(
     let stored = db
         .call(move |conn| sessions::harness_session(conn, session))
         .await?;
-    // What it starts with: the call the user just allowed, or what it hasn't seen.
+    // What it starts with: the call just allowed, or what it hasn't seen.
     let mut allowed_once = None;
     let input = match &start {
-        Start::Approved(call_id) => {
-            let call_id = call_id.clone();
+        Start::Approved(allowed) => {
+            let call_id = allowed.call_id.clone();
             let call = db
                 .call(move |conn| {
                     Ok(chat_store::unanswered_calls(conn, session)?
@@ -100,11 +101,15 @@ pub(super) async fn drive_turn(
             let cwd = settings.folders.first().map_or("", String::as_str);
             let asked = harness::asked_of(&call, cwd);
             let input = format!(
-                "The user allowed your call. Make it again now, exactly as it was: {}.",
+                "{}\nMake it again now, exactly as it was: {}.",
+                allowed.told(),
                 said(&call, asked.as_ref(), cwd)
             );
             // The call it allowed is made again, as a new call: this one is answered so.
-            let outcome = Outcome::ok(format!("Allowed by the user: {label} makes it again."));
+            let outcome = Outcome::ok(format!(
+                "Allowed by {}: {label} makes it again.",
+                allowed.by()
+            ));
             db.call(move |conn| {
                 chat_store::insert_tool_result(conn, session, &call, &outcome, None)
             })
