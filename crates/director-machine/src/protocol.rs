@@ -512,12 +512,8 @@ impl Shared {
             kept = true;
         }
         if limits.lock.is_some() && !kept {
-            self.shells.cancel_all();
+            self.stop_all();
             self.jobs.cancel_all();
-            self.mcp_calls.cancel_all();
-            self.harness_runs.cancel_all();
-            self.sessions.end_all();
-            self.terminals.end_all();
         }
         if !limits.shell {
             self.jobs.cancel_all();
@@ -526,6 +522,19 @@ impl Shared {
             self.terminals.end_all();
         }
         *serving = Ok(Arc::new(Serving { roots, limits }));
+    }
+
+    /// Stops what runs for the server's chats here, short of background commands (`Jobs`, which a
+    /// stopping program waits for or lets go on its own terms): shells, MCP calls, harnesses,
+    /// kernels and terminals. Harnesses, kernels and terminals are ended outright: an exit would
+    /// end them anyway, but a restart (`exec`) keeps the process and its children, and the new
+    /// program wouldn't know them.
+    pub fn stop_all(&self) {
+        self.shells.cancel_all();
+        self.mcp_calls.cancel_all();
+        self.harness_runs.cancel_all();
+        self.sessions.end_all();
+        self.terminals.end_all();
     }
 
     /// Refuses everything but stopping a shell, saying `why` (a config that doesn't parse),
@@ -634,32 +643,16 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
             if cwd.is_some() && !serving.limits.shell {
                 return Answer::Refused(SHELL_OFF.to_owned());
             }
-            if let Some(folder) = folders
-                .iter()
-                .find(|folder| !roots.allows(Path::new(folder)))
-            {
-                return Answer::Refused(folders::not_shared(folder));
-            }
-            let resolved = match (&call, cwd) {
-                (Call::File(file), _) if file.writes() => {
-                    fs_scope::resolve_for_writing(&folders, data_dir, file.path())
-                }
-                (Call::File(file), _) => fs_scope::resolve(&folders, data_dir, file.path()),
-                (_, cwd) => fs_scope::resolve(&folders, data_dir, cwd.unwrap_or(".")),
+            let place = match &call {
+                Call::File(file) if file.writes() => Place::Write(file.path()),
+                Call::File(file) => Place::Read(file.path()),
+                Call::Shell(shell) => Place::Folder(&shell.cwd),
+                Call::Start(start) => Place::Folder(&start.cwd),
             };
-            let scoped = match resolved {
+            let scoped = match gate(roots, data_dir, &folders, place, (ask, approved)) {
                 Ok(scoped) => scoped,
-                Err(why) => return Answer::Refused(why),
+                Err(answer) => return *answer,
             };
-            if cwd.is_some() && !scoped.path().is_dir() {
-                return Answer::Refused(format!("{} is not a folder", scoped.path().display()));
-            }
-            if scoped.is_protected() && !approved {
-                return Answer::NeedsApproval;
-            }
-            if ask && !approved {
-                return Answer::PolicyAsks;
-            }
             Answer::Ran(match call {
                 Call::File(file) => file.run(&scoped, data_dir),
                 Call::Shell(shell) => shell::run(&shell, scoped.path(), &shared.shells, &call_id),
@@ -693,12 +686,6 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
             if !serving.limits.shell {
                 return Answer::Refused(SHELL_OFF.to_owned());
             }
-            if let Some(folder) = folders
-                .iter()
-                .find(|folder| !roots.allows(Path::new(folder)))
-            {
-                return Answer::Refused(folders::not_shared(folder));
-            }
             if code.trim().is_empty() || code.chars().count() > sessions::MAX_CODE_CHARS {
                 return Answer::Refused(format!(
                     "code must be 1 to {} characters",
@@ -711,16 +698,16 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
                     sessions::MAX_TIMEOUT_SECS
                 ));
             }
-            let dir = match fs_scope::resolve(&folders, data_dir, ".") {
-                Ok(dir) if dir.path().is_dir() => dir,
-                Ok(dir) => {
-                    return Answer::Refused(format!("{} is not a folder", dir.path().display()));
-                }
-                Err(why) => return Answer::Refused(why),
+            let dir = match gate(
+                roots,
+                data_dir,
+                &folders,
+                Place::Folder("."),
+                (ask, approved),
+            ) {
+                Ok(dir) => dir,
+                Err(answer) => return *answer,
             };
-            if ask && !approved {
-                return Answer::PolicyAsks;
-            }
             let timeout = Duration::from_secs(timeout_secs);
             Answer::Ran(
                 shared
@@ -740,12 +727,6 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
             if !serving.limits.shell {
                 return Answer::Refused(SHELL_OFF.to_owned());
             }
-            if let Some(folder) = folders
-                .iter()
-                .find(|folder| !roots.allows(Path::new(folder)))
-            {
-                return Answer::Refused(folders::not_shared(folder));
-            }
             if let Err(why) = terminal::check_keys(&keys) {
                 return Answer::Refused(why);
             }
@@ -755,16 +736,16 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
                     terminal::MAX_WAIT_MS / 1_000
                 ));
             }
-            let dir = match fs_scope::resolve(&folders, data_dir, ".") {
-                Ok(dir) if dir.path().is_dir() => dir,
-                Ok(dir) => {
-                    return Answer::Refused(format!("{} is not a folder", dir.path().display()));
-                }
-                Err(why) => return Answer::Refused(why),
+            let dir = match gate(
+                roots,
+                data_dir,
+                &folders,
+                Place::Folder("."),
+                (ask, approved),
+            ) {
+                Ok(dir) => dir,
+                Err(answer) => return *answer,
             };
-            if ask && !approved {
-                return Answer::PolicyAsks;
-            }
             let wait = Duration::from_millis(wait_ms);
             match shared
                 .terminals
@@ -814,16 +795,63 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
                 lock.close();
                 // Locked, nothing runs: shells, background commands and MCP calls started while
                 // it was open stop too.
-                shared.shells.cancel_all();
+                shared.stop_all();
                 shared.jobs.cancel_all();
-                shared.mcp_calls.cancel_all();
-                shared.harness_runs.cancel_all();
-                shared.sessions.end_all();
-                shared.terminals.end_all();
             }
             Answer::Lock(serving.limits.lock_state(now))
         }
     }
+}
+
+/// Where an op that runs something works, as it names it.
+#[derive(Clone, Copy)]
+enum Place<'a> {
+    /// A file that exists.
+    Read(&'a str),
+    /// A file a tool may create or replace.
+    Write(&'a str),
+    /// A folder a command runs in; `.` is the chat's first folder.
+    Folder(&'a str),
+}
+
+/// The checks every op that runs something passes before it does, in this order: every one of the
+/// chat's `folders` is still shared here (a server can't widen what this machine serves), `place`
+/// resolves inside them and, for a folder, is one, then the asks. Unless `approved`, a protected
+/// path (a name that usually holds secrets, or inside `.git`) answers `NeedsApproval`, which only
+/// the user may allow, and else a tool whose policy asks (`ask`) answers `PolicyAsks`, which
+/// whoever decides the agent's asks may allow. So a call that can't run is refused without asking
+/// anyone. (The answer is boxed: it is the largest thing a Result here would carry.)
+fn gate(
+    roots: &Roots,
+    data_dir: &Path,
+    folders: &[String],
+    place: Place<'_>,
+    (ask, approved): (bool, bool),
+) -> Result<fs_scope::ScopedPath, Box<Answer>> {
+    if let Some(folder) = folders
+        .iter()
+        .find(|folder| !roots.allows(Path::new(folder)))
+    {
+        return Err(Box::new(Answer::Refused(folders::not_shared(folder))));
+    }
+    let scoped = match place {
+        Place::Write(path) => fs_scope::resolve_for_writing(folders, data_dir, path),
+        Place::Read(path) | Place::Folder(path) => fs_scope::resolve(folders, data_dir, path),
+    }
+    .map_err(|why| Box::new(Answer::Refused(why)))?;
+    if matches!(place, Place::Folder(_)) && !scoped.path().is_dir() {
+        return Err(Box::new(Answer::Refused(format!(
+            "{} is not a folder",
+            scoped.path().display()
+        ))));
+    }
+    if scoped.is_protected() && !approved {
+        return Err(Box::new(Answer::NeedsApproval));
+    }
+    if ask && !approved {
+        return Err(Box::new(Answer::PolicyAsks));
+    }
+    Ok(scoped)
 }
 
 /// The text of the file at `path` in `folders`, for `ReadText`; otherwise why not, for the model.
