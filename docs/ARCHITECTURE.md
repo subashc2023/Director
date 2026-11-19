@@ -409,11 +409,12 @@ turned on at the computer, so a stolen login or a compromised server can't open 
   machine), the branch keeps the files, skills and types it had, the team's as they were then,
   and the system entry shows why.
 - **Compaction** (`compaction.rs`, as in pi). Nothing is cut silently: every call sends the whole
-  branch since its last compaction. Before a call whose context would come within the reply limit
-  (at least 16,384 tokens) of the model's window, and once a turn when a provider refuses a call as
-  too long, the session's own model summarizes all but the newest ~20,000 tokens (never parting a
-  tool result from its call) into a `compaction` entry, followed by a fresh system entry with the
-  tools offered now. From then on the model is sent the summary, the user message the cut fell
+  branch since its last compaction. Before a call past the account's share of the model's window
+  (`compaction::ContextLimits`, 75% by default) or within the reply limit (at least 16,384 tokens)
+  of it, and once a turn when a provider refuses a call as too long, the session's own model
+  summarizes all but the newest ~20,000 tokens (never parting a tool result from its call) into a
+  `compaction` entry, followed by a fresh system entry with the tools offered now. A conversation
+  compacting can't bring under the share still goes, up to the reply's room. From then on the model is sent the summary, the user message the cut fell
   inside of (word for word), and the entries kept. `POST /api/sessions/:id/compact` does it by hand,
   with an optional focus, and the model asks for it with `context_compact` (in Tools and approvals).
   The window is the provider's (Anthropic's list, OpenRouter's catalog, the catalog entry OpenAI's
@@ -437,8 +438,9 @@ turned on at the computer, so a stolen login or a compromised server can't open 
   - the session's spend;
   - an agent's budget: what its tree spent and holds, and what is left of it or of a budget
     above it that leaves less;
-  - the context window: the model's window (and whether it is assumed), where it compacts, and
-    what the next call sends, split into system prompt, tool definitions and messages (the
+  - the context window: the model's window (and whether it is assumed), where it is warned and
+    where it compacts, and what the next call sends, split into system prompt, tool definitions
+    and messages (the
     estimate above; the split at characters ÷ 4);
   - the latest 200 model calls, compactions included, each with its tools, tokens,
     prompt-cache hits and cost.
@@ -573,8 +575,11 @@ lowercase letters, and `mcp` is left for MCP servers' tools, `mcp__<server>__<to
   Director (the Director's notes, in Agents);
 - `context`: `context_compact`, which compacts the chat once the step's tool results are in
   and goes on from the summary (compaction, in The chat). The turn finds the ask in the transcript
-  (`chat_store::compaction_asked`), so it survives a wait for approval. Past half the window,
-  a step's first tool result carries how full the context is (`compaction::context_note`);
+  (`chat_store::compaction_asked`), so it survives a wait for approval. At each of the account's
+  warning levels (by default 300,000 tokens or half the window, whichever comes first, then every
+  tenth), the first tool result of the step that reaches it says how full the context is
+  (`compaction::context_note`), once: the result keeps the level (`context_note_tokens`), and a
+  compaction starts the levels over;
 - `web` (`web.rs`): `web_fetch` reads a page from the daemon, HTML as Markdown (`htmd`), at
   most 5 MB in 30 s, http and https only. Each connection's address must be public, checked
   as it is made (a resolver that drops private addresses, redirects followed by hand), so DNS
@@ -857,7 +862,8 @@ Config changes its own.
   (`conversation.tsx`, `composer.tsx`). The Config tab shows a chat's allowance per message
   (editable) and what's spent since your message, or a hire's role, hirer and budget, and the agents
   it hired; its Tools are the Director's in a chat with it, for every chat (`right-sidebar.tsx`).
-  Settings → Director sets the allowance and lists the notes, each opening in the wiki's editor. An
+  Settings → Director sets the allowance, who answers asks, the turns without you and the context
+  limits (Compaction, in The chat), and lists the notes, each opening in the wiki's editor. An
   open chat starts following its events when the list says a turn started there.
 - **Needs you.** The count of asks the user holds (`awaiting_approval` with `awaiting_with` null)
   plus paused chats, computed in the browser from the session list stream with no request of its

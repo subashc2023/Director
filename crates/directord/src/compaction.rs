@@ -1,5 +1,6 @@
-//! Compaction: when a branch's conversation would outgrow its model's window, or the user asks,
-//! the older part is summarized by the session's own model into a `compaction` entry, and from
+//! Compaction: when a branch's conversation passes its account's share of its model's window
+//! (`ContextLimits`) or would outgrow it, or the model or the user asks, the older part is
+//! summarized by the session's own model into a `compaction` entry, and from
 //! then on the model is sent that summary in its place (`chat_store::history`). Nothing goes
 //! silently: every entry stays in the transcript, the summary is an entry anyone can read, and
 //! the current request is kept word for word. Modeled on pi's (`plans/harness-core.md`).
