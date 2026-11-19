@@ -6,6 +6,23 @@ use director_machine::jobs::StartCall;
 
 use super::*;
 use crate::jobs;
+use crate::relay::RelayError;
+
+/// What a machine said to a cancel it understood.
+enum Cancelled {
+    Stopped,
+    /// The job's end had come already, with its own message.
+    AlreadyEnded,
+}
+
+/// Why a cancel got no stop's answer.
+enum NotCancelled {
+    /// The machine answered with something that isn't a stop's, a refusal among them.
+    WrongAnswer,
+    Unreachable(RelayError),
+}
+
+const NOT_A_STOPS_ANSWER: &str = "the machine's answer isn't a stop's";
 
 impl Chat {
     /// Runs `shell_start` `call` for session `session` (whose `settings` these are), which its
@@ -123,37 +140,33 @@ impl Chat {
         call: &ToolCall,
         job: i64,
     ) -> rusqlite::Result<()> {
-        let Chat { db, env, .. } = self;
+        let db = &self.db;
         let running = db.call(move |conn| jobs::running_in(conn, session)).await?;
         let Some(run) = running.iter().find(|run| run.job.id == job) else {
             let why = jobs::not_running(job, &running);
             return store_result(db, session, call, Outcome::error(why), None).await;
         };
-        let name = run.job.machine.as_deref().unwrap_or("this computer");
-        let cancel = Op::Cancel {
-            call_id: jobs::call_id(job),
-        };
         let started = Instant::now();
-        let answer = env
-            .machines
-            .ask(run.machine_id, cancel, machines::FOLDER_TIMEOUT)
-            .await;
+        let answer = self.cancel_running(run.machine_id, job).await;
         let ran_for = Some(started.elapsed());
         let shown = jobs::shown(&run.job.command);
-        let stopped = matches!(answer, Ok(Answer::Cancelled(true)));
+        let stopped = matches!(answer, Ok(Cancelled::Stopped));
         let outcome = match answer {
-            Ok(Answer::Cancelled(true)) => {
+            Ok(Cancelled::Stopped) => {
                 let took = jobs::took(run.ran_ms);
                 Outcome::ok(format!("Stopped job {job} (`{shown}`) after {took}."))
             }
-            Ok(Answer::Cancelled(false)) => Outcome::ok(format!(
+            Ok(Cancelled::AlreadyEnded) => Outcome::ok(format!(
                 "Job {job} (`{shown}`) had ended already; how it ended comes as a message."
             )),
-            Ok(_) => Outcome::error("the machine's answer isn't a stop's"),
-            Err(err) => Outcome::error(format!(
-                "job {job} wasn't stopped: {}",
-                machines::unavailable(name, &err)
-            )),
+            Err(NotCancelled::WrongAnswer) => Outcome::error(NOT_A_STOPS_ANSWER),
+            Err(NotCancelled::Unreachable(err)) => {
+                let name = run.job.machine.as_deref().unwrap_or("this computer");
+                Outcome::error(format!(
+                    "job {job} wasn't stopped: {}",
+                    machines::unavailable(name, &err)
+                ))
+            }
         };
         let call = call.clone();
         db.call(move |conn| {
@@ -176,24 +189,40 @@ impl Chat {
         let Some(run) = running.into_iter().find(|run| run.job.id == job) else {
             return Err(SessionError::NoSuchJob);
         };
-        let cancel = Op::Cancel {
-            call_id: jobs::call_id(job),
-        };
-        let answer = self
-            .env
-            .machines
-            .ask(run.machine_id, cancel, machines::FOLDER_TIMEOUT)
-            .await;
-        match answer {
-            // False: it had ended already, which its end's message says.
-            Ok(Answer::Cancelled(_)) => Ok(()),
-            Ok(_) => Err(SessionError::Machine(
-                "the machine's answer isn't a stop's".to_owned(),
-            )),
-            Err(err) => {
+        // A job that had ended already is fine: its end's message says how.
+        match self.cancel_running(run.machine_id, job).await {
+            Ok(_) => Ok(()),
+            Err(NotCancelled::WrongAnswer) => {
+                Err(SessionError::Machine(NOT_A_STOPS_ANSWER.to_owned()))
+            }
+            Err(NotCancelled::Unreachable(err)) => {
                 let name = run.job.machine.as_deref().unwrap_or("this computer");
                 Err(SessionError::Machine(machines::unavailable(name, &err)))
             }
+        }
+    }
+
+    /// Asks `machine` (`None`: this computer) to stop running job `job` and waits for its answer,
+    /// for `shell_stop` and the Stop beside the job. What each does with the answer is theirs:
+    /// the tool also ends the job, and the Stop leaves that to the machine's next report.
+    async fn cancel_running(
+        &self,
+        machine: Option<i64>,
+        job: i64,
+    ) -> Result<Cancelled, NotCancelled> {
+        let cancel = Op::Cancel {
+            call_id: jobs::call_id(job),
+        };
+        match self
+            .env
+            .machines
+            .ask(machine, cancel, machines::FOLDER_TIMEOUT)
+            .await
+        {
+            Ok(Answer::Cancelled(true)) => Ok(Cancelled::Stopped),
+            Ok(Answer::Cancelled(false)) => Ok(Cancelled::AlreadyEnded),
+            Ok(_) => Err(NotCancelled::WrongAnswer),
+            Err(err) => Err(NotCancelled::Unreachable(err)),
         }
     }
 
