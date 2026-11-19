@@ -1,7 +1,8 @@
 # Model picking: the cheapest model good enough for the job
 
 Status: **approved 2026-11-19 UTC with every pick**, and the first option of each open question;
-**steps 1 to 5 built and checked end to end; the paid check, push and deploy wait for your OK**
+**steps 1 to 5 built and checked end to end; the paid check passed after a wording fix; push
+and deploy wait for your OK**
 (Progress at the end).
 It is the "choosing models by graded results" item that `plans/the-company.md` and
 `plans/robust-tools.md` left for later, built on LMArena's public leaderboards as your Pi does it
@@ -559,6 +560,7 @@ Steps 2 to 5 are about 200 lines each. Push and deploy are separate, each on you
   | 3 | e607824 | Every model the team can call; the best free one first; your model and tiers; Claude Code and Codex apart |
   | 4 | d06eaa9 | `visibility::is_shown`; picks leave hidden models out |
   | 5 | 6de0886 | The Director's prompt, the manager type and the manual |
+  | 6 | 4d3dd29 | Hiring texts say a `models_pick` row may be hired (found by the paid check) |
 
 - **Deviations, and why:**
   - **Step 1 was about 1,800 lines, not 500:** about 900 are tests, 100 the lockfile, and 30
@@ -604,4 +606,20 @@ Steps 2 to 5 are about 200 lines each. Push and deploy are separate, each on you
     hidden model showed but the strong tier; your model and both tiers showed; every request
     offered the tool; no board read failed. The Tools panel lists Models between Agents and
     Wake, on, with "Find the best value models" (screenshot). Nothing was spent.
-- **Not done:** the paid check, capped at $0.15, on your OK; push and deploy, each on your OK.
+- **Paid check (scratchpad `paid-pick.mjs`), on your OK, 2026-11-19:** a QA daemon on 7787 with
+  only the OpenRouter key; the Director's allowance set to $0.15 first, so the product's own cap
+  held the tree; a chat on the default model (OpenRouter's Claude Haiku 5.5) asked, without
+  naming a tool, to hire a worker for `is_palindrome` and its unittest tests in a scratch folder.
+  Two runs, $0.0124 in all:
+  - **Run 1 failed ($0.0050):** the chat called `models_pick` for coding, then hired its own
+    model, "the only model I was allowed to use". `agents_overview` called its list (own model,
+    tiers, pins) "the models you may use", and `agents_delegate`'s and `llm_map`'s `model` said to
+    take one from it, while a hire takes any model the team's keys reach. 4d3dd29 rewords those,
+    the Director's prompt, the pick's note when a board can't be read, and the manual; `pnpm
+    check` passed.
+  - **Run 2 passed ($0.0074, 19 calls in 39 s):** the chat called `models_pick` for coding, hired
+    the third option, GLM-5.3-Flash at $0.15/$0.50 ("within about 28 points of the best ... and
+    the task is small"), the worker wrote both files, fixed a wrong test case of its own and
+    reported 10 tests passing; they pass when run again outside it. Costs were all priced and sum
+    to the tree's spend.
+- **Not done:** push and deploy, each on your OK.
