@@ -365,8 +365,9 @@ struct ListQuery {
     path: Option<String>,
 }
 
-/// `POST /api/folders` and `/api/machines/:id/folders`: the folder menu's New folder.
-#[derive(Deserialize, TS)]
+/// `POST /api/folders` and `/api/machines/:id/folders`: the folder menu's New folder. Also
+/// `agents_delegate`'s `new_folder`.
+#[derive(Debug, PartialEq, Deserialize, TS)]
 #[ts(export)]
 #[serde(deny_unknown_fields)]
 pub struct NewFolder {
@@ -664,6 +665,11 @@ impl Machines {
         self.relay.offered(id)
     }
 
+    /// The folders machine `id` shares, as it last said while online (`Relay::shares`).
+    pub fn shares(&self, id: i64) -> Vec<SharedFolder> {
+        self.relay.shares(id)
+    }
+
     /// `op` on machine `id`, whose answer streams (a model call through its model server, or a
     /// harness), within `timeout`: its response once it begins (`Relay::stream`).
     pub async fn stream(
@@ -754,11 +760,12 @@ impl Machines {
         }
     }
 
-    /// Stands in for `director-machine` on machine `id`: holds its link open, answers its
-    /// requests in process with `serve`, on this disk, from `shared`, and makes its model calls
-    /// through `models` when it offers one, until the task is dropped. `answers` answers the ops
-    /// it takes first, `serve` the ones it hands back: a test's MCP servers, which `serve` has
-    /// none of. Each request is answered on a task of its own, as the program does.
+    /// Stands in for `director-machine` on machine `id`: holds its link open, says what it shares
+    /// as the program's hello does, answers its requests in process with `serve`, on this disk,
+    /// from `shared`, and makes its model calls through `models` when it offers one, until the
+    /// task is dropped. `answers` answers the ops it takes first, `serve` the ones it hands back:
+    /// a test's MCP servers, which `serve` has none of. Each request is answered on a task of its
+    /// own, as the program does.
     #[cfg(test)]
     pub async fn serve_in_process(
         &self,
@@ -773,6 +780,12 @@ impl Machines {
         let link = self
             .relay
             .open(id, models.as_ref().map(|(_, offered)| *offered));
+        if let Ok(serving) = shared.serving()
+            && let Roots::Under(roots) = &serving.roots
+        {
+            let shares = roots.iter().map(|root| SharedFolder::of(root)).collect();
+            self.relay.set_shares(id, shares);
+        }
         let (out, mut sent) = tokio::sync::mpsc::channel(16);
         let mut calls = std::collections::HashMap::new();
         let mut tasks = tokio::task::JoinSet::new();

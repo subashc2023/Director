@@ -254,9 +254,11 @@ pub fn ask_text(conn: &Connection, asker: i64, call: &ToolCall) -> rusqlite::Res
         None => String::new(),
     };
     let why = match crate::sentinel::review_of(conn, asker, &call.id)? {
-        Some(review) if review.verdict == crate::sentinel::Verdict::AskUser => {
-            format!("the sentinel left it to the user: {}", review.reason)
-        }
+        // The reviewer's reason is a sentence, and the line ends with a period of its own.
+        Some(review) if review.verdict == crate::sentinel::Verdict::AskUser => format!(
+            "the sentinel left it to the user: {}",
+            review.reason.trim_end_matches('.')
+        ),
         _ => format!("its tool settings ask before each {}", call.name),
     };
     let mut text = format!(
@@ -1337,6 +1339,39 @@ mod tests {
             queued[0].text
         );
         assert_eq!(answers, (false, false, false, true, Some(1), true));
+    }
+
+    /// An ask the sentinel left to the user quotes its reason, which ends a sentence, once.
+    #[tokio::test]
+    async fn an_ask_quotes_the_sentinel_s_reason_with_one_period() {
+        let db = crate::db::Db::open_in_memory().unwrap();
+        let text = db
+            .call(|conn| {
+                let ann = crate::sessions::tests::insert_user(conn, "ann@example.com");
+                insert_agent(conn, 1, ann, None, "foreman", "+0 days");
+                insert_agent(conn, 2, ann, Some(1), "worker", "+0 days");
+                conn.execute(
+                    "INSERT INTO tool_reviews
+                         (session_id, call_id, tool_name, arguments, stage, verdict, reason, ms)
+                     VALUES (2, 'a', 'shell_run', '{}', 'review', 'ask_user',
+                             'It deletes a folder.', 0)",
+                    [],
+                )?;
+                let call = ToolCall {
+                    id: "a".into(),
+                    name: "shell_run".into(),
+                    arguments: r#"{"command":"rm -r x"}"#.into(),
+                };
+                ask_text(conn, 2, &call)
+            })
+            .await
+            .unwrap();
+        assert!(
+            text.contains(
+                "\nWhy it asks: the sentinel left it to the user: It deletes a folder.\n"
+            ),
+            "{text}"
+        );
     }
 
     fn reply(text: Option<&str>, calls: Vec<ToolCall>) -> Completion {

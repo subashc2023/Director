@@ -1103,6 +1103,45 @@ impl Chat {
         }
     }
 
+    /// Makes `folder` on `machine` (`None`: this computer) for a hire (`Op::MakeFolder`): the new
+    /// folder as the machine resolves it, or why not, as a message for the model. This
+    /// computer's disk is only for those it serves (`Machines::this_computer_refusal`).
+    async fn make_folder(
+        &self,
+        user: UserId,
+        machine: Option<&OnMachine>,
+        folder: machines::NewFolder,
+    ) -> rusqlite::Result<Result<String, String>> {
+        if machine.is_none()
+            && let Some(why) = self.env.machines.this_computer_refusal(user).await?
+        {
+            return Ok(Err(why.to_owned()));
+        }
+        let op = Op::MakeFolder {
+            parent: folder.parent,
+            name: folder.name,
+        };
+        let name = machine.map_or("this computer", |machine| &machine.name);
+        let answer = self
+            .env
+            .machines
+            .ask(machine.map(|m| m.id), op, machines::FOLDER_TIMEOUT)
+            .await;
+        Ok(match answer {
+            Ok(Answer::Made(Ok(path))) => Ok(path),
+            Ok(Answer::Made(Err(why)))
+                if why.ends_with(director_machine::folders::ALREADY_EXISTS) =>
+            {
+                Err(format!("{why}; give it in folders instead"))
+            }
+            // An older director-machine can't read the op, and says to update it.
+            Ok(Answer::Made(Err(why)) | Answer::Refused(why)) => Err(why),
+            Ok(Answer::NeedsUnlock) => Err(machines::NOT_RUN_LOCKED.to_owned()),
+            Ok(_) => Err(format!("{name}'s answer isn't a new folder")),
+            Err(err) => Err(machines::unanswered_tool(name, &err, true)),
+        })
+    }
+
     /// The chat's context as of now (`chat_context`): for a chat offered the wiki, its `team`'s
     /// wiki index; the Director's notes it is told (`notes::told`), from its account's (`user`)
     /// personal team; its folders' instruction files, as the computer holding them reads them
@@ -2091,7 +2130,13 @@ impl Chat {
         if !cleared {
             return Err(SessionError::NotWaiting);
         }
-        self.launch(reservation, id, Start::Approved(call_id));
+        let allowed = Allowed {
+            call_id,
+            agent: None,
+            note: None,
+            hired: session.parent_id.is_some(),
+        };
+        self.launch(reservation, id, Start::Approved(allowed));
         Ok(())
     }
 
@@ -2462,7 +2507,7 @@ impl Chat {
     }
 
     /// Spawns the turn in the session `reservation` holds a slot for, beginning with `start`. A
-    /// call the user has just allowed (`Start::Approved`) runs without asking again.
+    /// call just allowed (`Start::Approved`) runs without asking again.
     fn launch(self: &Arc<Self>, mut reservation: Reservation, id: i64, start: Start) {
         // Spawning and recording the task happen under one lock hold, with no await between.
         let mut turns = self.lock();
@@ -3014,11 +3059,45 @@ enum Start {
     /// Messages agents queued, just delivered (`Chat::wake`): call the model, once the turn has
     /// an agent slot (`Slots`).
     Woken,
-    /// A call the user just allowed (`Chat::decide`): run it and the reply's later calls first.
-    Approved(String),
+    /// A call just allowed, by the user (`Chat::decide`) or an agent above (`agents_decide`): run
+    /// it and the reply's later calls first.
+    Approved(Allowed),
     /// Only a compaction, asked for by hand (`Chat::compact`), with what the user wants its
     /// summary to keep.
     Compact(Option<String>),
+}
+
+/// A call that waited for a decision and was just allowed, and by whom.
+#[derive(Debug)]
+struct Allowed {
+    call_id: String,
+    /// The agent that allowed it, as `AgentRef` shows it; `None` when the user did.
+    agent: Option<String>,
+    /// The agent's note, if it gave one.
+    note: Option<String>,
+    /// Whether the call is a hire's. A hire reports to agents that weren't in its chat, so its
+    /// call's result says who allowed it; the user's own chat isn't told what the user did.
+    hired: bool,
+}
+
+impl Allowed {
+    fn by(&self) -> &str {
+        self.agent.as_deref().unwrap_or("the user")
+    }
+
+    /// What the call's agent is told, so it can say so: the call waited, and who allowed it, with
+    /// the note as the notice in its chat shows it (`Chat::decide_for`). A note ends a sentence
+    /// itself, so nothing follows it.
+    fn told(&self) -> String {
+        let said = self
+            .note
+            .as_deref()
+            .map_or_else(|| ".".to_owned(), |note| format!(": {note}"));
+        format!(
+            "Your call waited for a decision. Allowed by {}{said}",
+            self.by()
+        )
+    }
 }
 
 /// The turn task. Its outcome is in the transcript; the only thing left to do with a database
@@ -3138,10 +3217,13 @@ async fn drive_turn(
     };
     match start {
         Start::Message | Start::Woken => {}
-        Start::Approved(call) => {
+        Start::Approved(allowed) => {
             let denials = &mut stats.denials_in_a_row;
-            // The step's first result was stored before it waited, with its context note.
-            if !answer_pending(chat, session, stop, (Some(&call), None), denials).await? {
+            // The step's first result was stored before it waited, with its context note; a
+            // hire's allowed call's ends with who allowed it.
+            let told = allowed.hired.then(|| allowed.told());
+            let approved = (Some(allowed.call_id.as_str()), told);
+            if !answer_pending(chat, session, stop, approved, denials).await? {
                 return Ok(());
             }
         }
@@ -3931,8 +4013,9 @@ fn cut_reply(live: &Live, model: &str, cost: Option<UsdNanos>) -> Completion {
 }
 
 /// Answers the newest reply's tool calls that have no result yet, in order, each by the rules in
-/// `run_tool`. `approved` is the call the user has allowed; `note`, the context note the reply's
-/// first result ends with (`compaction::context_note`). Returns false when the turn must
+/// `run_tool`. `approved` is the call just allowed; `note`, what its result ends with (who
+/// allowed it, `Allowed::told`), or with no call allowed, what the reply's first result ends
+/// with (the context note, `compaction::context_note`). Returns false when the turn must
 /// end: a call needs the user's approval (the session now waits on it, `awaiting_call_id`, and
 /// the calls after it stay unanswered), the sentinel has denied `DENIALS_IN_A_ROW` calls in a
 /// row, counted in `denials` across the turn's replies, or the machine is locked (in both, the
@@ -3946,11 +4029,19 @@ async fn answer_pending(
 ) -> rusqlite::Result<bool> {
     let db = &chat.db;
     // The settings are read once per reply, so each call sees them as the model call left them.
-    // The context note goes on the reply's first result, whichever way it is stored.
+    // The note goes on its call's result, whichever way it is stored. An approved call is the
+    // first left: the calls before it were answered before it waited.
+    let approved_id = approved.map(str::to_owned);
     let (pending, settings) = db
         .call(move |conn| {
             let pending = chat_store::unanswered_calls(conn, session)?;
-            if pending.first().is_some_and(|(index, _)| *index == 0) {
+            let noted = pending
+                .first()
+                .is_some_and(|(index, call)| match &approved_id {
+                    Some(approved) => call.id == *approved,
+                    None => *index == 0,
+                });
+            if noted {
                 chat_store::set_step_note(conn, session, note.as_deref())?;
             }
             Ok((pending, sessions::settings(conn, session)?))
@@ -7696,7 +7787,8 @@ mod tests {
         // the command no longer matches the one allowed.
         assert_eq!(
             again["message"]["content"],
-            "The user allowed your call. Make it again now, exactly as it was: `npm test`."
+            "Your call waited for a decision. Allowed by the user.\nMake it again now, exactly as \
+             it was: `npm test`."
         );
         // Made again once, with no review: the one call the user allowed.
         assert_eq!(
@@ -8013,7 +8105,8 @@ mod tests {
             .unwrap();
         assert_eq!(
             again["params"]["input"][0]["text"],
-            "The user allowed your call. Make it again now, exactly as it was: `npm test`."
+            "Your call waited for a decision. Allowed by the user.\nMake it again now, exactly as \
+             it was: `npm test`."
         );
         // Made again once, with no review: the one call the user allowed.
         assert_eq!(sent.last().unwrap()["result"]["decision"], "accept");
@@ -15292,6 +15385,15 @@ mod tests {
             notice_text(&worked[2]),
             "Allowed by manager #2 (hired): Reading is fine."
         );
+        // The notice isn't sent to the model: the call's result tells the worker instead.
+        let ran = results(&worked);
+        assert!(
+            ran[0].1.ends_with(
+                "\n\nYour call waited for a decision. Allowed by manager #2 (hired): Reading is \
+                 fine."
+            ),
+            "{ran:?}"
+        );
         let results = results(&h.transcript_of(manager).await);
         assert_eq!(
             results[0].1,
@@ -15406,8 +15508,9 @@ mod tests {
         .await;
         h.chat.wait_idle().await;
         // Each pass left a notice in the worker's chat, where the call is.
+        let worked = h.transcript_of(worker).await;
         assert_eq!(
-            kinds(&h.transcript_of(worker).await),
+            kinds(&worked),
             [
                 "user",
                 "assistant",
@@ -15416,6 +15519,13 @@ mod tests {
                 "tool_result",
                 "assistant"
             ]
+        );
+        let ran = results(&worked);
+        assert!(
+            ran[0]
+                .1
+                .ends_with("\n\nYour call waited for a decision. Allowed by the user."),
+            "{ran:?}"
         );
     }
 
@@ -16487,6 +16597,159 @@ mod tests {
         assert!(hired_by(&h, SESSION).await.is_empty());
     }
 
+    /// A hire's new folder is made on its machine after every other check, and is its only
+    /// folder; a hire refused before then makes none, and one refused after says what stays.
+    #[tokio::test]
+    async fn a_hire_in_a_new_folder_works_there_alone_and_a_refused_one_says_what_was_made() {
+        let mut h = harness(vec![]).await;
+        make_foreman(&h, SESSION, 100_000_000).await;
+        // The foreman works on the laptop, served in process sharing `remote/` only.
+        let remote = h.files.path().join("remote");
+        for dir in ["ws", "data"] {
+            std::fs::create_dir_all(remote.join(dir)).unwrap();
+        }
+        let user = h.user;
+        let laptop =
+            h.db.call(move |conn| {
+                conn.query_row(
+                    "INSERT INTO machines (user_id, name, os, token_hash)
+                     VALUES (?1, 'Laptop', 'linux', 'h') RETURNING id",
+                    [user.0],
+                    |r| r.get::<_, i64>(0),
+                )
+            })
+            .await
+            .unwrap();
+        let shared = director_machine::protocol::Shared::new(
+            dunce::canonicalize(remote.join("data")).unwrap(),
+            director_machine::folders::Roots::Under(vec![dunce::canonicalize(&remote).unwrap()]),
+        );
+        let machines = Arc::clone(&h.chat.env.machines);
+        let serving = tokio::spawn({
+            let machines = Arc::clone(&machines);
+            async move { machines.serve_in_process(laptop, shared, None, None).await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !machines.is_online(laptop) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the laptop comes online");
+        let resolved =
+            |path: std::path::PathBuf| dunce::canonicalize(path).unwrap().display().to_string();
+        let ws = resolved(remote.join("ws"));
+        let own = serde_json::to_string(&[&ws]).unwrap();
+        h.db.call(move |conn| {
+            conn.execute(
+                "UPDATE chat_sessions SET machine_id = ?2, folders = ?3 WHERE id = ?1",
+                rusqlite::params![SESSION, laptop, own],
+            )
+        })
+        .await
+        .unwrap();
+        let unshared = h.files.path().join("ws");
+        let many: Vec<String> = (0..16)
+            .map(|i| {
+                let dir = remote.join("many").join(i.to_string());
+                std::fs::create_dir_all(&dir).unwrap();
+                resolved(dir)
+            })
+            .collect();
+        let in_ws = |name: &str| json!({ "parent": ws, "name": name });
+        let calls = [
+            json!({ "brief": "x", "budget_usd": 0.01, "new_folder": in_ws("job") }),
+            json!({ "brief": "x", "budget_usd": 0.01, "new_folder": in_ws("job") }),
+            json!({ "brief": "x", "budget_usd": 0.01,
+                    "new_folder": { "parent": resolved(unshared.clone()), "name": "job" } }),
+            json!({ "brief": "x", "budget_usd": 0.01, "new_folder": in_ws("typo"),
+                    "model": { "provider": "machine", "model": "qwen" } }),
+            json!({ "brief": "x", "budget_usd": 0.01, "folders": [ws], "new_folder": in_ws("inner") }),
+            json!({ "brief": "x", "budget_usd": 0.01, "folders": many, "new_folder": in_ws("extra") }),
+        ]
+        .map(|args| args.to_string());
+        let ids = ["a", "b", "c", "d", "e", "f"];
+        let refs: Vec<(&str, &str, &str)> = ids
+            .iter()
+            .zip(&calls)
+            .map(|(id, args)| (*id, "agents_delegate", args.as_str()))
+            .collect();
+        // The foreman's next step, its worker's turn and the foreman's on its report.
+        h.fake = FakeEndpoint::start(vec![
+            vendor_model_prices(),
+            calls_reply(&refs),
+            text_reply("Done."),
+            text_reply("Done."),
+            text_reply("Done."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+
+        let got = results(&h.say("hire").await);
+        let said: Vec<&str> = got.iter().map(|(_, output, _)| output.as_str()).collect();
+        let job = resolved(remote.join("ws/job"));
+        assert!(
+            !got[0].2 && said[0].starts_with(&format!("Made {job}. Hired worker #")),
+            "{}",
+            said[0]
+        );
+        assert!(
+            said[0].contains(&format!(" on Laptop in {job}, with ")),
+            "{}",
+            said[0]
+        );
+        let [worker] = hired_by(&h, SESSION).await[..] else {
+            panic!("one agent hired")
+        };
+        let stored: (Option<i64>, String) =
+            h.db.call(move |conn| {
+                conn.query_row(
+                    "SELECT machine_id, folders FROM chat_sessions WHERE id = ?1",
+                    [worker],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            stored,
+            (Some(laptop), serde_json::to_string(&[&job]).unwrap())
+        );
+        assert!(got[1..].iter().all(|(_, _, is_error)| *is_error), "{got:?}");
+        assert_eq!(
+            said[1],
+            format!("{job} already exists; give it in folders instead")
+        );
+        assert!(
+            said[2].contains("isn't shared on this machine"),
+            "{}",
+            said[2]
+        );
+        assert!(!unshared.join("job").exists());
+        assert_eq!(
+            said[3],
+            "a machine's model needs on: its machine, as agents_overview lists it"
+        );
+        assert!(
+            !remote.join("ws/typo").exists(),
+            "made before the model was checked"
+        );
+        let inner = resolved(remote.join("ws/inner"));
+        assert!(
+            said[4].starts_with(&format!("made {inner}, which stays; "))
+                && said[4].contains("overlap"),
+            "{}",
+            said[4]
+        );
+        assert_eq!(
+            said[5],
+            "a chat holds at most 16 folders, new_folder included"
+        );
+        assert!(!remote.join("ws/extra").exists());
+        h.chat.wait_idle().await;
+        serving.abort();
+    }
+
     /// A hire on a harness is a worker on the hirer's own machine, in folders there, on a harness
     /// that machine offers; the overview lists what each machine offers.
     #[tokio::test]
@@ -16920,6 +17183,67 @@ mod tests {
                      "spent": "$0.00", "last_report": null }])
         );
         assert_eq!(seen["agents_not_listed"], Value::Null);
+    }
+
+    /// Each of the user's machines shows the folders it shares while it is online, which is where
+    /// a hire's folders may be; one that is offline can't say, so it shows none.
+    #[tokio::test]
+    async fn overview_shows_the_folders_each_online_machine_shares() {
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            calls_reply(&[("o", "agents_overview", "{}")]),
+            text_reply("Seen."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let remote = h.files.path().join("remote");
+        std::fs::create_dir_all(remote.join("data")).unwrap();
+        let user = h.user;
+        let (laptop, _desk) =
+            h.db.call(move |conn| {
+                let add = |name: &str| {
+                    conn.query_row(
+                        "INSERT INTO machines (user_id, name, os, token_hash)
+                         VALUES (?1, ?2, 'linux', ?2) RETURNING id",
+                        rusqlite::params![user.0, name],
+                        |r| r.get::<_, i64>(0),
+                    )
+                };
+                Ok((add("Laptop")?, add("Desk")?))
+            })
+            .await
+            .unwrap();
+        let machines = Arc::clone(&h.chat.env.machines);
+        let root = dunce::canonicalize(&remote).unwrap();
+        let shared = director_machine::protocol::Shared::new(
+            dunce::canonicalize(remote.join("data")).unwrap(),
+            director_machine::folders::Roots::Under(vec![root.clone()]),
+        );
+        let serving = tokio::spawn({
+            let machines = Arc::clone(&machines);
+            async move { machines.serve_in_process(laptop, shared, None, None).await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !machines.is_online(laptop) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the laptop comes online");
+
+        let got = results(&h.say("look").await);
+        let seen: Value = serde_json::from_str(&got[0].1).unwrap();
+        // By name, after this computer: the desk never linked.
+        assert_eq!(
+            seen["machines"],
+            json!([{ "name": "this computer", "os": std::env::consts::OS, "online": true,
+                     "offers_models": false },
+                   { "name": "Desk", "os": "linux", "online": false, "offers_models": false },
+                   { "name": "Laptop", "os": "linux", "online": true, "offers_models": false,
+                     "shared_folders": [root.to_str().unwrap()] }])
+        );
+        serving.abort();
     }
 
     /// Agents' turns take at most 3 of a team's 4 slots: with 3 running, your own turn starts at
