@@ -5,12 +5,11 @@
 use axum::extract::State;
 use axum::routing::get;
 use axum::{Extension, Json, Router};
-use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::auth::UserId;
-use crate::db::Db;
+use crate::db::{self, Db};
 use crate::http::ApiError;
 use crate::providers;
 
@@ -63,20 +62,10 @@ async fn replace(
 
 /// `user`'s pins; none until they save some.
 pub fn load(conn: &rusqlite::Connection, user: UserId) -> rusqlite::Result<ModelPins> {
-    let stored: Option<String> = conn
-        .query_row(
-            "SELECT pins FROM model_pins WHERE user_id = ?1",
-            [user.0],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let pins = match stored {
-        None => Vec::new(),
-        Some(json) => serde_json::from_str(&json).map_err(|err| {
-            rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, err.into())
-        })?,
-    };
-    Ok(ModelPins { pins })
+    let pins = db::load_json(conn, "model_pins", "pins", user.0)?;
+    Ok(ModelPins {
+        pins: pins.unwrap_or_default(),
+    })
 }
 
 fn store(
@@ -84,14 +73,7 @@ fn store(
     user: UserId,
     pins: ModelPins,
 ) -> rusqlite::Result<ModelPins> {
-    let json = serde_json::to_string(&pins.pins)
-        .map_err(|err| rusqlite::Error::ToSqlConversionFailure(err.into()))?;
-    conn.execute(
-        "INSERT INTO model_pins (user_id, pins) VALUES (?1, ?2)
-         ON CONFLICT (user_id) DO UPDATE
-         SET pins = excluded.pins, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
-        params![user.0, json],
-    )?;
+    db::store_json(conn, "model_pins", "pins", user.0, &pins.pins)?;
     Ok(pins)
 }
 
