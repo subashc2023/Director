@@ -132,18 +132,29 @@ SYSTEM, `*S-1-5-32-545` is Users), so the commands work in any Windows language.
    git config --global core.hooksPath "$HOME/.git-hooks"
    ```
 
-8. **Start it at boot,** as the account, whether or not anyone is signed in. A small wrapper sets
-   the config's path and keeps a log:
+8. **Start it at boot,** as the account, whether or not anyone is signed in. The task runs the
+   same script `install` writes for its own task, with this config and log: it sets the config's
+   path, keeps a log, starts the program again a minute after a failure, and doesn't after a
+   removed machine's exit (0). `conhost --headless` holds what the script runs, so ending the
+   task (`Stop-ScheduledTask`, or End in Task Scheduler) ends the program and all it started.
+   Task Scheduler's own restart can't be used: `conhost` exits 0 whatever the program did.
 
    ```powershell
    Set-Content 'C:\Program Files\Director\director-machine-run.cmd' -Encoding ascii -Value @'
-   @set DIRECTOR_MACHINE_CONFIG=C:\ProgramData\Director\machine.json
-   @"%~dp0director-machine.exe" run >> "C:\ProgramData\Director\logs\director-machine.log" 2>&1
+   @echo off
+   set "DIRECTOR_MACHINE_CONFIG=C:\ProgramData\Director\machine.json"
+   set "DIRECTOR_MACHINE_TASK=1"
+   :run
+   "%~dp0director-machine.exe" run >> "C:\ProgramData\Director\logs\director-machine.log" 2>&1
+   if %errorlevel% equ 0 exit /b 0
+   if %errorlevel% equ 75 goto run
+   ping -n 61 127.0.0.1 >nul
+   goto run
    '@
-   $action = New-ScheduledTaskAction -Execute 'C:\Program Files\Director\director-machine-run.cmd'
+   $action = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument `
+       '--headless cmd.exe /d /c call "C:\Program Files\Director\director-machine-run.cmd"'
    $trigger = New-ScheduledTaskTrigger -AtStartup
-   $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) `
-       -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)
+   $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero)
    $credential = Get-Credential director-machine
    Register-ScheduledTask -TaskName 'Director machine' -Action $action -Trigger $trigger `
        -Settings $settings -User director-machine `
@@ -261,7 +272,9 @@ Not checked:
 - **The Windows steps.** Windows Sandbox isn't enabled on the computer this was written on, and
   turning it on is a Windows feature change for its owner to make. Steps 1 to 9 follow
   Microsoft's documented commands, but none has run: in particular whether granting `C:\` reaches
-  a profile folder (step 4), and whether step 8 needs the batch logon right granted by hand.
+  a profile folder (step 4), whether step 8 needs the batch logon right granted by hand, and
+  whether its `conhost --headless` runs the script in a task that runs with nobody signed in.
+  `install`'s own task, which runs at logon, was checked on 2026-11-19 (`plans/cleanup.md`).
 - **The systemd unit** (Linux step 4): a container has no systemd.
 - **Pushing with the account's own GitHub token:** the container pushed to a local repository
   instead.
