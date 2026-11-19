@@ -216,11 +216,13 @@ impl Turn<'_> {
             .await
     }
 
-    /// Compacts the branch (`compaction`): the session's model summarizes all but its newest
-    /// entries from their transcript (`summarize_transcript`), and the summary is stored in their
-    /// place with a fresh system prompt. `window`: the model's, which each call must fit;
-    /// `focus`: what the user asked the summary to keep; `tokens_before`: the estimate that set
-    /// it off. Every call it makes is counted in `stats` and in the spend, summary or not.
+    /// Compacts the branch (`compaction`): the session's model summarizes the conversation from
+    /// the request its next call would make (`summarize_cached`), or from the transcript of all
+    /// but its newest entries when that can't fit (`summarize_transcript`), and the summary is
+    /// stored in place of those entries with a fresh system prompt. `window`: the model's, which
+    /// each call must fit; `focus`: what the user asked the summary to keep; `tokens_before`: the
+    /// estimate that set it off. Every call it makes is counted in `stats` and in the spend,
+    /// summary or not.
     pub(super) async fn compact(
         &self,
         settings: &sessions::Settings,
@@ -243,9 +245,16 @@ impl Turn<'_> {
             window,
             options: call_options(session, settings),
         };
-        let summarized = self
-            .summarize_transcript(settings, &by, &mut source, focus, stats)
-            .await?;
+        // What its calls before the summary's cost is a tool's paid work, under this name.
+        let paid_as = format!("compaction-{}", source.first_kept);
+        let summarized = match self.summarize_cached(&by, focus, &paid_as, stats).await? {
+            Some(summarized) => summarized,
+            None => {
+                let source = &mut source;
+                self.summarize_transcript(settings, &by, (source, focus), &paid_as, stats)
+                    .await?
+            }
+        };
         let (reply, made) = match summarized {
             Ok(summarized) => summarized,
             Err(ended) => return Ok(ended),
@@ -253,16 +262,24 @@ impl Turn<'_> {
         let route = &by.route;
         let (team, provider) = (route.team.id, route.provider.id);
         let machine = route.machine.as_ref().map(|machine| machine.id);
-        let Some(summary) = written(&reply) else {
-            let why = format!(
-                "the model wrote no summary (finish reason: {:?})",
-                reply.finish_reason
-            );
+        let summary = written(&reply).filter(|_| reply.tool_calls.is_empty());
+        let Some(summary) = summary else {
+            let why = match reply.tool_calls.first() {
+                Some(call) => format!(
+                    "the model called {} instead of writing the summary",
+                    call.name
+                ),
+                None => format!(
+                    "the model wrote no summary (finish reason: {:?})",
+                    reply.finish_reason
+                ),
+            };
             // Stored as an empty reply, so its cost counts. No request sends one
-            // (`chat_store::history`), and no native content goes back to the model.
+            // (`chat_store::history`), and no native content or call goes back to the model.
             let empty = Completion {
                 text: None,
                 native: None,
+                tool_calls: Vec::new(),
                 ..reply
             };
             self.db
@@ -318,20 +335,112 @@ impl Turn<'_> {
         Ok(Compacted::Done)
     }
 
+    /// Summarizes the branch on `by`, the session's own model, with the call its next turn
+    /// would make (`read_request`: the same system prompt, tools, messages and options) and one
+    /// more message, `compaction::cached_request`, so the provider reads all but the newest step
+    /// from its cache. The tools stay, since changing them would lose it; a reply that calls one
+    /// anyway is no summary (`compact`). `None` when the call can't fit: past `threshold` by the
+    /// estimate, or refused as too long. Then the transcript takes its place.
+    async fn summarize_cached(
+        &self,
+        by: &Summarizer,
+        focus: Option<&str>,
+        paid_as: &str,
+        stats: &mut TurnStats,
+    ) -> rusqlite::Result<Option<Result<(Completion, Made), Compacted>>> {
+        let session = self.session;
+        let inference = Arc::clone(self.inference);
+        let ((system, specs, history, settings), estimate) = self
+            .db
+            .call(move |conn| {
+                let request = read_request(conn, session, inference.keys())?;
+                let fixed = compaction::tokens(request.0.chars().count())
+                    .saturating_add(compaction::tokens(tool_chars(&request.1)));
+                let estimate = chat_store::context_estimate(conn, session, fixed)?;
+                Ok((request, estimate))
+            })
+            .await?;
+        let request = compaction::cached_request(focus);
+        let prompt_tokens = estimate.saturating_add(compaction::tokens(request.len()));
+        let output_limit = by.options.output_limit();
+        if prompt_tokens > compaction::threshold(by.window, output_limit) {
+            return Ok(None);
+        }
+        let held = self
+            .reserve(
+                &settings,
+                (&by.route, &by.model),
+                prompt_tokens,
+                output_limit,
+            )
+            .await?;
+        if let Err(why) = held {
+            return Ok(Some(Err(Compacted::Refused(why))));
+        }
+        let mut messages = request_messages(system, history);
+        messages.push(Message::User(request));
+        let on_delta = |delta: Delta<'_>| {
+            self.live.send_modify(|live| match delta {
+                Delta::Thinking(more) => live.thinking.push_str(more),
+                Delta::Text(more) => live.text.push_str(more),
+            });
+        };
+        let call = Call {
+            model: &by.model,
+            options: by.options,
+            messages: &messages,
+            tools: &specs,
+            on_delta: &on_delta,
+        };
+        Ok(Some(match self.call_model(&by.route, &call).await? {
+            Called::Replied(reply) => {
+                stats.count(reply.cost);
+                Ok((reply, Made::default()))
+            }
+            Called::Cut { cost } => {
+                stats.count(cost);
+                self.pay_for(by, paid_as, Spent::cut(cost)).await?;
+                Err(self.stopped_compacting(cost).await?)
+            }
+            Called::Stopped => Err(Compacted::Stopped),
+            Called::Failed(ChatError::Refused { status, message })
+                if compaction::is_overflow(status, &message) =>
+            {
+                return Ok(None);
+            }
+            Called::Failed(err) => {
+                Err(Compacted::Failed(format!("the summary call failed: {err}")))
+            }
+        }))
+    }
+
+    /// Says Stop came while compacting, after a call it cut that cost `cost`, if reported.
+    async fn stopped_compacting(&self, cost: Option<UsdNanos>) -> rusqlite::Result<Compacted> {
+        let unreported = match cost {
+            Some(_) => "",
+            None => ", and the summary call's cost wasn't reported",
+        };
+        let why = format!(
+            "{} while compacting; nothing was compacted{unreported}.",
+            stop_reason(self.stop).stopped()
+        );
+        notice(self.db, self.session, why).await?;
+        Ok(Compacted::Stopped)
+    }
+
     /// Summarizes `source`'s transcript on `by`, leaving nothing out: in one call when it fits,
     /// else with its longest tool results shortened first (`shorten`), else in parts, each call
     /// updating the summary of the parts before it. The calls before the last are paid for as
-    /// they end (`pay_for`); the last one's reply is returned with how it was made, for the
-    /// compaction entry. `Err` with how the compaction ended when it couldn't be made.
+    /// they end, as `paid_as` (`pay_for`); the last one's reply is returned with how it was made,
+    /// for the compaction entry. `Err` with how the compaction ended when it couldn't be made.
     async fn summarize_transcript(
         &self,
         settings: &sessions::Settings,
         by: &Summarizer,
-        source: &mut CompactionSource,
-        focus: Option<&str>,
+        (source, focus): (&mut CompactionSource, Option<&str>),
+        paid_as: &str,
         stats: &mut TurnStats,
     ) -> rusqlite::Result<Result<(Completion, Made), Compacted>> {
-        let paid_as = format!("compaction-{}", source.first_kept);
         let output_limit = by.options.output_limit();
         let previous = source.previous.as_deref();
         let previous_tokens = previous.map_or(0, |text| compaction::tokens(text.len()));
@@ -344,7 +453,7 @@ impl Turn<'_> {
                     settings,
                     by,
                     (&mut source.transcript, &long),
-                    &paid_as,
+                    paid_as,
                     stats,
                 )
                 .await?;
@@ -378,13 +487,13 @@ impl Turn<'_> {
         for (n, part) in earlier.iter().enumerate() {
             let request = compaction::request(summary.as_deref(), part, focus);
             let reply = match self
-                .summary_call(settings, by, request, &paid_as, stats)
+                .summary_call(settings, by, request, paid_as, stats)
                 .await?
             {
                 Ok(reply) => reply,
                 Err(ended) => return Ok(Err(ended)),
             };
-            self.pay_for(by, &paid_as, Spent::of(&reply)).await?;
+            self.pay_for(by, paid_as, Spent::of(&reply)).await?;
             let Some(text) = written(&reply) else {
                 return Ok(Err(Compacted::Failed(format!(
                     "the model wrote no summary of part {} of {} (finish reason: {:?})",
@@ -397,7 +506,7 @@ impl Turn<'_> {
         }
         let request = compaction::request(summary.as_deref(), last, focus);
         let reply = self
-            .summary_call(settings, by, request, &paid_as, stats)
+            .summary_call(settings, by, request, paid_as, stats)
             .await?;
         Ok(reply.map(|reply| (reply, made)))
     }
@@ -535,16 +644,7 @@ impl Turn<'_> {
             Called::Cut { cost } => {
                 stats.count(cost);
                 self.pay_for(by, paid_as, Spent::cut(cost)).await?;
-                let unreported = match cost {
-                    Some(_) => "",
-                    None => ", and the summary call's cost wasn't reported",
-                };
-                let why = format!(
-                    "{} while compacting; nothing was compacted{unreported}.",
-                    stop_reason(self.stop).stopped()
-                );
-                notice(self.db, self.session, why).await?;
-                Err(Compacted::Stopped)
+                Err(self.stopped_compacting(cost).await?)
             }
             Called::Stopped => Err(Compacted::Stopped),
             Called::Failed(err) => {
@@ -1648,12 +1748,18 @@ mod tests {
             tools::NOTHING_COMPACTED,
             "the step finished first"
         );
+        // The step's results, then the summary's ask with the model's focus.
         let summary_request = h.request_messages(2);
-        assert!(
-            summary_request[1]["content"]
-                .as_str()
-                .unwrap()
-                .ends_with("</conversation>\n\nAdditional focus: the plan")
+        let roles: Vec<&Value> = summary_request
+            .iter()
+            .rev()
+            .take(3)
+            .map(|m| &m["role"])
+            .collect();
+        assert_eq!(roles, ["user", "tool", "tool"]);
+        assert_eq!(
+            summary_request.last().unwrap()["content"],
+            compaction::cached_request(Some("the plan")).as_str()
         );
         let after = h.request_messages(3);
         assert!(
@@ -1813,6 +1919,20 @@ mod tests {
         assert_eq!(got[0].1, tools::NOTHING_COMPACTED);
     }
 
+    /// A summary reply that read `cached` of its prompt's tokens from the provider's cache.
+    fn summary_reading_the_cache(summary: &str, cached: u32) -> Reply {
+        Reply::json(
+            200,
+            json!({
+                "model": "vendor/model-answered",
+                "choices": [{ "index": 0, "finish_reason": "stop",
+                              "message": { "role": "assistant", "content": summary } }],
+                "usage": { "prompt_tokens": 100_100, "completion_tokens": 50, "cost": 0.000_012_5,
+                           "prompt_tokens_details": { "cached_tokens": cached } },
+            }),
+        )
+    }
+
     #[tokio::test]
     async fn past_three_quarters_of_the_window_the_conversation_is_compacted_first() {
         // 100,000 of the assumed 128k: past the 96k where it compacts, though the 111,616 that
@@ -1820,6 +1940,111 @@ mod tests {
         let long = "a".repeat(100_000);
         let h = harness(vec![
             text_reply_with_tokens(&long, 100_000, 0),
+            summary_reading_the_cache("Summary of it.", 100_000),
+            text_reply("done"),
+        ])
+        .await;
+        h.say("first").await;
+        h.say("second").await;
+
+        assert_eq!(kinds(&h.full_transcript_of(SESSION).await), COMPACTED);
+        // The turn's next call and the summary's ask: the same model, system prompt, tools and
+        // options, and the conversation so far, so the provider reads it from its cache.
+        let (before, compacting) = {
+            let seen = h.fake.seen();
+            (seen[0].body.clone(), seen[1].body.clone())
+        };
+        let messages = compacting["messages"].as_array().unwrap();
+        let earlier = before["messages"].as_array().unwrap();
+        assert_eq!(messages[..earlier.len()], earlier[..]);
+        let rest: Vec<&Value> = messages[earlier.len()..]
+            .iter()
+            .map(|m| &m["content"])
+            .collect();
+        assert_eq!(
+            rest,
+            [
+                &json!(long),
+                &json!("second"),
+                &json!(compaction::CACHED_PROMPT)
+            ]
+        );
+        for field in [
+            "model",
+            "tools",
+            "reasoning",
+            "session_id",
+            "max_completion_tokens",
+        ] {
+            assert_eq!(compacting[field], before[field], "{field}");
+        }
+        assert!(
+            compacting["tools"]
+                .as_array()
+                .is_some_and(|t| !t.is_empty())
+        );
+        // The summary call shows what it read from the cache.
+        let (_, context) = call(
+            &app(&h),
+            Method::GET,
+            &format!("/sessions/{SESSION}/context"),
+            None,
+        )
+        .await;
+        let summary_call = &context["calls"][1];
+        assert_eq!(
+            (&summary_call["summary"], &summary_call["cached_tokens"]),
+            (&json!(true), &json!(100_000))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cached_compaction_that_calls_a_tool_stores_no_summary_and_says_so() {
+        let long = "a".repeat(100_000);
+        let h = harness(vec![
+            text_reply_with_tokens(&long, 100_000, 0),
+            calls_reply(&[("c1", "history_search", SEARCH)]),
+            text_reply("done"),
+        ])
+        .await;
+        h.say("first").await;
+        let entries = h.say("second").await;
+
+        assert_eq!(
+            kinds(&entries)[2..],
+            ["user", "assistant", "notice", "assistant"]
+        );
+        assert_eq!(
+            notice_text(&entries[4]),
+            "The conversation wasn't compacted: the model called history_search instead of \
+             writing the summary. The turn goes on without it."
+        );
+        // Its cost counts; the call isn't kept, so nothing waits for a result.
+        let ChatEntry::Assistant {
+            text, tool_calls, ..
+        } = &entries[3]
+        else {
+            panic!("expected the summary call's empty reply");
+        };
+        assert_eq!((text, tool_calls.is_empty()), (&None, true));
+        assert_valid(&entries);
+        assert_eq!(h.fake.seen().len(), 3, "the search never ran");
+        let (_, context) = call(
+            &app(&h),
+            Method::GET,
+            &format!("/sessions/{SESSION}/context"),
+            None,
+        )
+        .await;
+        assert_eq!(context["spend"]["model_calls"], 3);
+    }
+
+    #[tokio::test]
+    async fn a_cached_compaction_refused_as_too_long_is_made_from_the_transcript() {
+        let long = "a".repeat(100_000);
+        let h = harness(vec![
+            text_reply_with_tokens(&long, 100_000, 0),
+            failure(400, "prompt is too long: 130000 tokens > 128000 maximum"),
             text_reply("Summary of it."),
             text_reply("done"),
         ])
@@ -1828,9 +2053,11 @@ mod tests {
         h.say("second").await;
 
         assert_eq!(kinds(&h.full_transcript_of(SESSION).await), COMPACTED);
+        let summary_call = h.request_messages(2);
+        assert_eq!(summary_call[0]["content"], compaction::SUMMARY_PROMPT);
         assert_eq!(
-            h.request_messages(1)[0]["content"],
-            compaction::SUMMARY_PROMPT
+            summary_call[1]["content"],
+            "<conversation>\n[User]: first\n</conversation>"
         );
     }
 

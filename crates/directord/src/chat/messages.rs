@@ -1064,12 +1064,11 @@ mod tests {
         assert_eq!(status, StatusCode::ACCEPTED);
         h.chat.wait_for_turn(SESSION).await;
 
+        // The chat's own request, ended by the summary's ask with the focus.
         let request = h.request_messages(2);
-        assert!(
-            request[1]["content"]
-                .as_str()
-                .unwrap()
-                .ends_with("</conversation>\n\nAdditional focus: the plan")
+        assert_eq!(
+            request.last().unwrap()["content"],
+            compaction::cached_request(Some("the plan")).as_str()
         );
         let kinds = kinds(&h.full_transcript_of(SESSION).await);
         assert_eq!(kinds[kinds.len() - 2..], ["compaction", "system"]);
