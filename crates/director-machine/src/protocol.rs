@@ -19,9 +19,9 @@ use crate::folders::{self, FolderListing, Roots, SharedFolder};
 use crate::harness::HarnessReport;
 use crate::harness_runs::{Launch, Runs};
 use crate::jobs::{Job, Jobs, StartCall};
+use crate::kernels::{self, Sessions};
 use crate::lock::{Challenge, Lock, LockState};
 use crate::mcp_servers::Calls;
-use crate::sessions::{self, Sessions};
 use crate::shell::{self, ShellCall, Shells};
 use crate::terminal::{self, Terminals};
 use crate::{Outcome, fs_scope};
@@ -679,16 +679,16 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
             if !serving.limits.shell {
                 return Answer::Refused(SHELL_OFF.to_owned());
             }
-            if code.trim().is_empty() || code.chars().count() > sessions::MAX_CODE_CHARS {
+            if code.trim().is_empty() || code.chars().count() > kernels::MAX_CODE_CHARS {
                 return Answer::Refused(format!(
                     "code must be 1 to {} characters",
-                    sessions::MAX_CODE_CHARS
+                    kernels::MAX_CODE_CHARS
                 ));
             }
-            if !(1..=sessions::MAX_TIMEOUT_SECS).contains(&timeout_secs) {
+            if !(1..=kernels::MAX_TIMEOUT_SECS).contains(&timeout_secs) {
                 return Answer::Refused(format!(
                     "timeout_seconds must be 1 to {}",
-                    sessions::MAX_TIMEOUT_SECS
+                    kernels::MAX_TIMEOUT_SECS
                 ));
             }
             let dir = match gate(
