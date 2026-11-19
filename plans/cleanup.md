@@ -695,8 +695,8 @@ checkpoint after each phase, with Progress filled in.
   - Left as it was: `docs/machine-isolation.md` step 8 (the isolated account's task at boot)
     still counts on `RestartCount` and starts an updated program outside the task; a follow-up.
 - **Pushed and deployed** on your "Go ahead and push and deploy":
-  - `cleanup` pushed to origin as a new branch (08b6b98); `direct-providers` is unchanged, so the
-    box runs a build that isn't on the default branch yet.
+  - `cleanup` pushed to origin as a new branch (08b6b98). Then, on your "Fast-forward it",
+    `direct-providers` was fast-forwarded to it (fa21413..cdb3889) and pushed.
   - Release director-0.1.0-08b6b987b1 (22.4 MB; `scripts/release-linux.ps1`, both
     director-machine builds in `downloads/`), installed by `upgrade.sh` at 17:15:37 UTC. The
     snapshot is `/var/backups/director/pre-upgrade-20261119T171537Z.db` (schema 49, quick_check
