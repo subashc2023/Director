@@ -1,0 +1,910 @@
+use super::*;
+
+impl Chat {
+    /// Cancels the timer of `user`'s session `id`, the timer line's ×. A hire that waited on it
+    /// with no turn running reports its last turn now (`settle`), which wakes its hirer.
+    pub async fn cancel_timer(self: &Arc<Self>, user: UserId, id: i64) -> Result<(), SessionError> {
+        self.owned(user, id).await?;
+        let cancelled = self.db.call(move |conn| timers::cancel(conn, id)).await?;
+        if cancelled {
+            self.settle(id).await?;
+        }
+        self.list_changed();
+        Ok(())
+    }
+
+    /// Starts a turn in session `id` on what agents queued for it (`chat_store::queue_from`), in
+    /// an agent slot (`Start::Woken`), or, while a turn starts or runs there, marks it to wake
+    /// the session again when it ends. Starts nothing while the session is paused, or waits for
+    /// the user's decision on a tool call (which resumes a turn that takes the queue), or when
+    /// nothing is queued: a wake the running turn already answered costs no model call. The turn
+    /// counts against its tree's unattended turns (`sessions::count_unattended`); past the most,
+    /// the session pauses (`Paused::Unattended`) with a notice instead. Whether a turn started,
+    /// or the running one will take what is queued.
+    pub(crate) async fn wake(self: &Arc<Self>, id: i64) -> rusqlite::Result<bool> {
+        // Busy: the turn takes it, or wakes the session again when it ends. Shutting down: what
+        // is queued waits for the next start (`wake_agents`).
+        let reservation = match self.reserve_or_mark(id, true) {
+            Ok(reservation) => reservation,
+            Err(SessionError::Busy) => return Ok(true),
+            Err(_) => return Ok(false),
+        };
+        let due = self
+            .db
+            .call(move |conn| {
+                let awaiting: Option<String> = conn.query_row(
+                    "SELECT awaiting_call_id FROM chat_sessions WHERE id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )?;
+                Ok(awaiting.is_none()
+                    && sessions::paused(conn, id)?.is_none()
+                    && !chat_store::queued(conn, id)?.is_empty())
+            })
+            .await?;
+        if !due {
+            return Ok(false);
+        }
+        let (context, unread) = self.session_context(id).await?;
+        let started = self
+            .db
+            .call(move |conn| {
+                let tx = conn.transaction()?;
+                chat_store::repair(&tx, id)?;
+                if let Err(turns) = sessions::count_unattended(&tx, id)? {
+                    sessions::pause(&tx, id, Paused::Unattended)?;
+                    let why = format!(
+                        "Paused: agents in this chat's tree have run {turns} turns on their own \
+                         since your last message there. Send a message to go on."
+                    );
+                    chat_store::insert_notice(&tx, id, &why)?;
+                    tx.commit()?;
+                    return Ok(false);
+                }
+                chat_store::deliver_queued(&tx, id)?;
+                chat_store::refresh_context(&tx, id, context, unread)?;
+                chat_store::begin_turn(&tx, id, TurnKind::Messages)?;
+                tx.commit()?;
+                Ok(true)
+            })
+            .await?;
+        match started {
+            true => self.launch(reservation, id, Start::Woken),
+            false => self.list_changed(),
+        }
+        Ok(started)
+    }
+
+    /// Wakes session `id` for a message its timer or a background command queued (`wake`).
+    /// When that starts no turn and the message still waits (the chat is paused, or waits for
+    /// the user's decision), a hire that no longer waits for anything reports now (`settle`), as
+    /// that turn would have. A message another turn took meanwhile was reported with that turn.
+    pub(super) async fn woken(self: &Arc<Self>, id: i64) -> rusqlite::Result<()> {
+        if self.wake(id).await? {
+            return Ok(());
+        }
+        let waits = self
+            .db
+            .call(move |conn| Ok(!chat_store::queued(conn, id)?.is_empty()))
+            .await?;
+        if waits {
+            self.settle(id).await?;
+        }
+        Ok(())
+    }
+
+    /// The chats' timers (`timers`), from startup until the server has shut down: fires each one
+    /// due and wakes its chat (`wake`), as a report wakes the agent it's for. It sleeps until the
+    /// soonest is due, at most `TIMER_CHECK` at a time, and looks again at once when one is set
+    /// (`timer_set`). A timer that came due while the server was down fires at the first look,
+    /// saying how late it is. A wake while the server shuts down leaves its message queued, for
+    /// `wake_agents` at the next start, as for a report.
+    pub async fn run_timers(self: Arc<Self>) {
+        let mut closed = self.closed.subscribe();
+        loop {
+            let wait = self.fire_timers().await.unwrap_or_else(|err| {
+                tracing::error!(error = %err, "couldn't fire the chats' timers");
+                TIMER_CHECK
+            });
+            tokio::select! {
+                () = tokio::time::sleep(wait) => {}
+                () = self.timer_set.notified() => {}
+                // The chat holds the sender.
+                _ = closed.wait_for(|closed| *closed) => return,
+            }
+        }
+    }
+
+    /// Fires the timers due now and wakes their chats; how long until the next one is due, at
+    /// most `TIMER_CHECK`.
+    async fn fire_timers(self: &Arc<Self>) -> rusqlite::Result<Duration> {
+        let (fired, next) = self
+            .db
+            .call(|conn| {
+                let tx = conn.transaction()?;
+                let fired = timers::fire_due(&tx)?;
+                let next = timers::next_due_in(&tx)?;
+                tx.commit()?;
+                Ok((fired, next))
+            })
+            .await?;
+        if !fired.is_empty() {
+            tracing::info!(chats = fired.len(), "timers fired");
+        }
+        for id in fired {
+            if let Err(err) = self.woken(id).await {
+                tracing::error!(session = id, error = %err, "couldn't wake a chat");
+            }
+        }
+        Ok(next.map_or(TIMER_CHECK, |seconds| {
+            Duration::from_secs_f64(seconds.clamp(0.0, TIMER_CHECK.as_secs_f64()))
+        }))
+    }
+
+    /// At startup, once the server listens: wakes every chat an agent's message waits in, such as
+    /// a report `agents::repair_interrupted` or the last shutdown queued. As any wake, it starts
+    /// nothing in a paused chat or one waiting for the user's decision.
+    pub async fn wake_agents(self: &Arc<Self>) -> rusqlite::Result<()> {
+        let waiting: Vec<i64> = self
+            .db
+            .call(|conn| {
+                conn.prepare(
+                    "SELECT DISTINCT session_id FROM chat_queue
+                     WHERE from_session_id IS NOT NULL ORDER BY session_id",
+                )?
+                .query_map([], |row| row.get(0))?
+                .collect()
+            })
+            .await?;
+        for id in waiting {
+            self.wake(id).await?;
+        }
+        Ok(())
+    }
+
+    /// When session `id` is a hired agent whose own agents have all stopped working: queues the
+    /// report of its turn that just ended for the agent that hired it (`agents::report`), and
+    /// returns that agent, to wake, unless the user stopped this one (`Paused::Stopped`): then
+    /// the report waits for its next turn. While one of its agents works, it doesn't report: that
+    /// agent's report wakes it, and it reports when that turn ends. An agent that waits to be
+    /// woken (`sessions::waiting`) counts as working, so it doesn't report either: it does when
+    /// the turn its wake starts ends with nothing to wait for. So does one whose ask is held above
+    /// this agent (`agents::waits_above`): it reports once that is decided. A session that waits
+    /// on an ask an agent holds returns that agent instead, whose chat its ask was queued in when
+    /// the wait began (`agents::wait`).
+    pub(super) async fn report(&self, id: i64) -> rusqlite::Result<Option<i64>> {
+        let holder = self
+            .db
+            .call(move |conn| agents::ask_holder(conn, id))
+            .await?;
+        if holder.is_some() {
+            return Ok(holder);
+        }
+        let found = self
+            .db
+            .call(move |conn| match agents::agent(conn, id)? {
+                Some((agent, Some(parent))) => {
+                    let hired = agents::hired_by(conn, id)?;
+                    let mut waiting = sessions::waiting(conn, id)?;
+                    for child in &hired {
+                        waiting = waiting
+                            || sessions::waiting(conn, child.id)?
+                            || agents::waits_above(conn, child.id, id)?;
+                    }
+                    Ok(Some((agent, parent, hired, waiting)))
+                }
+                _ => Ok(None),
+            })
+            .await?;
+        let Some((agent, parent, hired, waiting)) = found else {
+            return Ok(None);
+        };
+        {
+            let turns = self.lock();
+            if waiting || hired.iter().any(|child| turns.is_busy(child.id)) {
+                return Ok(None);
+            }
+        }
+        let wakes = self
+            .db
+            .call(move |conn| {
+                let Some(text) = agents::report(conn, &agent)? else {
+                    return Ok(false);
+                };
+                chat_store::queue_from(conn, parent, agent.id, &text)?;
+                Ok(sessions::paused(conn, agent.id)? != Some(Paused::Stopped))
+            })
+            .await?;
+        Ok(wakes.then_some(parent))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::Method;
+    use serde_json::Value;
+
+    use super::*;
+    use crate::chat::test_support::{
+        Harness, SEARCH, SESSION, app, app_as, asks_go_to_the_user, brief_by_hand, call,
+        calls_reply, delta, gated, harness, hire, kinds, make_foreman, message_at, notice_text,
+        patch_tools, paused_of, queued_of, read_prices_from_the_fake, results, streams_then_holds,
+        text_reply, unattended_of, until, vendor_model_prices,
+    };
+    use crate::chat_completions::fake::{FakeEndpoint, Reply};
+    use crate::sessions::tests::insert_user;
+
+    /// A worker that stopped to ask about a tool call reports once the user denies the call, and
+    /// its report wakes the agent that hired it, as the end of any turn of its would: a denial
+    /// runs no turn, so without this the foreman would wait on the worker for good.
+    #[tokio::test]
+    async fn a_worker_whose_waiting_call_is_denied_reports_and_wakes_its_foreman() {
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            calls_reply(&[("a", "history_search", SEARCH)]),
+            text_reply("Noted."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        asks_go_to_the_user(&h).await;
+        let worker = hire(&h, SESSION, "worker", 50_000_000).await;
+        patch_tools(
+            &h,
+            worker,
+            json!({ "tool_policies": { "history_search": "ask" } }),
+        )
+        .await;
+        brief_by_hand(&h, worker, SESSION).await;
+        h.chat.wait_for_turn(worker).await;
+        assert_eq!(kinds(&h.transcript_of(worker).await), ["user", "assistant"]);
+
+        let deny = Decision {
+            call_id: "a".into(),
+            allow: false,
+        };
+        h.chat.decide(h.user, worker, deny).await.unwrap();
+        until(&h, SESSION, &["user", "assistant"]).await;
+        h.chat.wait_idle().await;
+        let entries = h.transcript().await;
+        let ChatEntry::User { text, from, .. } = &entries[0] else {
+            panic!("{entries:?}")
+        };
+        assert_eq!(
+            (text.as_str(), *from),
+            (
+                &*format!(
+                    "Worker #{worker} (hired) stopped without a final answer: Stopped: a tool \
+                     call was denied."
+                ),
+                Some(worker)
+            )
+        );
+    }
+
+    /// A worker the server stops says so in its report, which waits for its foreman: nothing is
+    /// woken while the server stops.
+    #[tokio::test]
+    async fn a_worker_the_server_stops_reports_that_and_wakes_no_one() {
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            streams_then_holds(&[delta(json!({ "content": "Hel" }))]),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let worker = hire(&h, SESSION, "worker", 10_000_000).await;
+        brief_by_hand(&h, worker, SESSION).await;
+        h.streamed(worker, "Hel").await;
+
+        tokio::time::timeout(Duration::from_secs(1), h.chat.shutdown())
+            .await
+            .expect("shutdown cuts the call");
+        let queued =
+            h.db.call(|conn| chat_store::queued(conn, SESSION))
+                .await
+                .unwrap();
+        assert_eq!(queued.len(), 1, "{queued:?}");
+        assert_eq!(
+            queued[0].text,
+            format!(
+                "Worker #{worker} (hired) stopped without a final answer: Stopped as the server \
+                 shut down while the model was replying; the call's cost wasn't reported."
+            )
+        );
+        assert_eq!(queued[0].from, Some(worker));
+        assert_eq!(h.chat.running_turns(), 0);
+        assert_eq!(
+            h.fake.seen().len(),
+            2,
+            "the price list and the worker's call"
+        );
+    }
+
+    /// After a restart, the worker turn the crash cut off is repaired and its foreman gets the
+    /// report, whose turn starts once the server runs; the worker waits for a brief.
+    #[tokio::test]
+    async fn after_a_restart_an_interrupted_workers_foreman_gets_its_report_and_runs() {
+        let mut h = harness(vec![vendor_model_prices(), text_reply("Noted.")]).await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let worker = hire(&h, SESSION, "worker", 10_000_000).await;
+        // As a crash leaves it: the worker's brief stored, its turn still marked running.
+        h.db.call(move |conn| {
+            chat_store::queue_from(conn, worker, SESSION, "Go.")?;
+            chat_store::deliver_queued(conn, worker)?;
+            chat_store::begin_turn(conn, worker, TurnKind::Messages)
+        })
+        .await
+        .unwrap();
+
+        let repaired =
+            h.db.call(|conn| {
+                let tx = conn.transaction()?;
+                let repaired = agents::repair_interrupted(&tx)?;
+                tx.commit()?;
+                Ok(repaired)
+            })
+            .await
+            .unwrap();
+        assert_eq!(repaired, 1);
+        h.chat.wake_agents().await.unwrap();
+        until(&h, SESSION, &["user", "assistant"]).await;
+        let ChatEntry::User { text, from, .. } = &h.transcript().await[0] else {
+            panic!()
+        };
+        let report = format!(
+            "Worker #{worker} (hired) stopped without a final answer: The previous turn was \
+             interrupted before it finished."
+        );
+        assert_eq!((text, *from), (&report, Some(worker)));
+        assert_eq!(kinds(&h.transcript_of(worker).await), ["user", "notice"]);
+        h.chat.wait_idle().await;
+    }
+
+    /// Stop on a worker pauses it alone, and its report wakes no one, not even its foreman, which
+    /// isn't paused. A brief from the foreman resumes it.
+    #[tokio::test]
+    async fn a_stopped_workers_report_wakes_no_one_and_a_brief_from_its_foreman_resumes_it() {
+        let mut h = harness(vec![]).await;
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let worker = hire(&h, SESSION, "worker", 10_000_000).await;
+        let again = json!({ "brief": "Again.", "agent": worker });
+        // After the brief, the foreman's and the worker's calls race to the fake.
+        h.fake = FakeEndpoint::start(vec![
+            vendor_model_prices(),
+            streams_then_holds(&[delta(json!({ "content": "Hel" }))]),
+            calls_reply(&[("a", "agents_delegate", &again.to_string())]),
+            text_reply("Done."),
+            text_reply("Done."),
+            text_reply("Done."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        brief_by_hand(&h, worker, SESSION).await;
+        h.streamed(worker, "Hel").await;
+
+        h.chat.stop(h.user, worker).await.unwrap();
+        h.ended(worker).await;
+        h.chat.wait_idle().await;
+        assert_eq!(paused_of(&h, worker).await, Some(Paused::Stopped));
+        assert_eq!(paused_of(&h, SESSION).await, None);
+        assert!(h.transcript().await.is_empty(), "the foreman wasn't woken");
+        // A wake alone starts nothing in a paused chat.
+        brief_by_hand(&h, worker, SESSION).await;
+        assert_eq!(
+            kinds(&h.transcript_of(worker).await),
+            ["user", "assistant", "notice"]
+        );
+
+        // The foreman takes the report with your message, and briefs the worker again.
+        let entries = h.say("brief it again").await;
+        assert_eq!(&kinds(&entries)[..2], ["user", "user"]);
+        until(
+            &h,
+            worker,
+            &["user", "assistant", "notice", "user", "user", "assistant"],
+        )
+        .await;
+        assert_eq!(paused_of(&h, worker).await, None);
+        h.chat.wait_idle().await;
+    }
+
+    /// A call past what the budget can ever hold pauses the chat; one short only for what
+    /// another call in flight holds doesn't (`of_two_workers_that_each_fit_alone…`).
+    #[tokio::test]
+    async fn a_foreman_whose_budget_runs_short_pauses_and_a_report_doesnt_wake_it() {
+        let mut h = harness(vec![vendor_model_prices(), text_reply("Done.")]).await;
+        read_prices_from_the_fake(&mut h);
+        // Less than one call's worst case ($0.005 for its 1,000 reply tokens).
+        make_foreman(&h, SESSION, 1_000_000).await;
+        let worker = hire(&h, SESSION, "worker", 1_000_000).await;
+
+        let entries = h.say("go").await;
+        assert!(
+            notice_text(entries.last().unwrap())
+                .ends_with("left. Raise the allowance, then send a message to go on."),
+            "{entries:?}"
+        );
+        assert_eq!(paused_of(&h, SESSION).await, Some(Paused::Budget));
+        h.db.call(move |conn| chat_store::queue_from(conn, SESSION, worker, "Report."))
+            .await
+            .unwrap();
+        h.chat.wake(SESSION).await.unwrap();
+        assert_eq!(kinds(&h.transcript().await), ["user", "notice"]);
+    }
+
+    #[tokio::test]
+    async fn an_agents_message_queued_while_a_compaction_runs_starts_a_turn_after_it() {
+        let long = "a".repeat(100_000);
+        let g = gated(vec![text_reply("Summary.")]);
+        let mut script = vec![text_reply(&long), text_reply("ok")];
+        script.extend(g.replies);
+        script.push(text_reply("On it."));
+        let h = harness(script).await;
+        h.say("first").await;
+        h.say("second").await;
+        let sender = h.new_session("vendor/model").await;
+        let uri = format!("/sessions/{SESSION}/compact");
+        let (status, _) = call(&app(&h), Method::POST, &uri, Some(json!({}))).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        g.arrived.wait(0).await;
+
+        // A compaction takes no messages: this one waits for its end.
+        h.db.call(move |conn| chat_store::queue_from(conn, SESSION, sender, "Report: done."))
+            .await
+            .unwrap();
+        h.chat.wake(SESSION).await.unwrap();
+        g.gates[0].notify_one();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let entries = h.transcript().await;
+            if kinds(&entries).ends_with(&["compaction", "user", "assistant"]) {
+                let ChatEntry::User { text, from, .. } = &entries[entries.len() - 2] else {
+                    panic!()
+                };
+                assert_eq!((text.as_str(), *from), ("Report: done.", Some(sender)));
+                break;
+            }
+            assert!(Instant::now() < deadline, "{:?}", kinds(&entries));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        h.chat.wait_idle().await;
+        assert_eq!(
+            h.fake.seen().len(),
+            4,
+            "two messages, the summary, and the report's turn"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_wake_the_running_turn_already_answered_makes_no_model_call() {
+        let g = gated(vec![calls_reply(&[("c", "history_search", SEARCH)])]);
+        let mut script = g.replies;
+        script.push(text_reply("Both."));
+        let h = harness(script).await;
+        let sender = h.new_session("vendor/model").await;
+        h.chat
+            .send(h.user, SESSION, "go".into(), None)
+            .await
+            .unwrap();
+        g.arrived.wait(0).await;
+        h.db.call(move |conn| chat_store::queue_from(conn, SESSION, sender, "Report: done."))
+            .await
+            .unwrap();
+        h.chat.wake(SESSION).await.unwrap();
+        g.gates[0].notify_one();
+
+        h.chat.wait_for_turn(SESSION).await;
+        h.chat.wait_idle().await;
+        // The turn took the report at its next step; the wake it left found nothing queued.
+        assert_eq!(
+            kinds(&h.transcript().await),
+            ["user", "assistant", "tool_result", "user", "assistant"]
+        );
+        assert_eq!(h.fake.seen().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_wake_while_a_session_is_claimed_is_passed_on_when_the_claim_is_dropped() {
+        let h = harness(vec![text_reply("On it.")]).await;
+        let sender = h.new_session("vendor/model").await;
+        let held = h.chat.reserve(SESSION).unwrap();
+        h.db.call(move |conn| chat_store::queue_from(conn, SESSION, sender, "Report: done."))
+            .await
+            .unwrap();
+        h.chat.wake(SESSION).await.unwrap();
+        assert!(h.transcript().await.is_empty(), "the claim holds it off");
+
+        drop(held);
+        until(&h, SESSION, &["user", "assistant"]).await;
+        h.chat.wait_idle().await;
+    }
+
+    #[tokio::test]
+    async fn a_wake_while_a_turn_starts_wakes_the_session_again_when_that_turn_ends() {
+        let h = harness(vec![text_reply("On it.")]).await;
+        let sender = h.new_session("vendor/model").await;
+        let held = h.chat.reserve(SESSION).unwrap();
+        h.db.call(move |conn| chat_store::queue_from(conn, SESSION, sender, "Report: done."))
+            .await
+            .unwrap();
+        h.chat.wake(SESSION).await.unwrap();
+        // A turn that takes no messages: a compaction, with nothing to compact.
+        h.chat.launch(held, SESSION, Start::Compact(None));
+
+        until(&h, SESSION, &["notice", "user", "assistant"]).await;
+        h.chat.wait_idle().await;
+    }
+
+    #[tokio::test]
+    async fn a_manager_reports_only_once_its_workers_are_done() {
+        let g = gated(vec![text_reply("Worked.")]);
+        let mut script = vec![vendor_model_prices()];
+        script.extend(g.replies);
+        script.extend([
+            text_reply("Waiting for my worker."),
+            text_reply("Managed."),
+            text_reply("Thanks."),
+        ]);
+        let mut h = harness(script).await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let manager = hire(&h, SESSION, "manager", 50_000_000).await;
+        let worker = hire(&h, manager, "worker", 10_000_000).await;
+
+        h.chat
+            .send(h.user, worker, "work".into(), None)
+            .await
+            .unwrap();
+        g.arrived.wait(0).await;
+        h.say_in(manager, "manage").await;
+        // Its worker still works: no report, so the foreman isn't woken.
+        assert!(h.transcript().await.is_empty());
+
+        g.gates[0].notify_one();
+        // The worker's report wakes the manager, whose turn then reports to the foreman.
+        until(&h, manager, &["user", "assistant", "user", "assistant"]).await;
+        until(&h, SESSION, &["user", "assistant"]).await;
+        let ChatEntry::User { text, from, .. } = &h.transcript().await[0] else {
+            panic!()
+        };
+        assert_eq!(
+            (text.as_str(), *from),
+            (
+                format!("Report from manager #{manager} (hired):\n\nManaged.").as_str(),
+                Some(manager)
+            )
+        );
+        h.chat.wait_idle().await;
+    }
+
+    /// A reply calling `wake_after` with call id `id`.
+    fn wake_call(id: &str, minutes: u32, note: &str) -> Reply {
+        let arguments = json!({ "minutes": minutes, "note": note }).to_string();
+        calls_reply(&[(id, "wake_after", &arguments)])
+    }
+
+    /// Session `session`'s timer, if it has one.
+    async fn timer_of(h: &Harness, session: i64) -> Option<timers::Timer> {
+        h.db.call(move |conn| timers::pending(conn, session))
+            .await
+            .unwrap()
+    }
+
+    /// Makes session `session`'s timer due `seconds` ago.
+    async fn due_ago(h: &Harness, session: i64, seconds: i64) {
+        h.db.call(move |conn| {
+            conn.execute(
+                "UPDATE chat_timers
+                 SET due_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-' || ?2 || ' seconds')
+                 WHERE session_id = ?1",
+                rusqlite::params![session, seconds],
+            )
+        })
+        .await
+        .unwrap();
+    }
+
+    /// `wake_after` sets the chat's timer and says when it fires. The firing task, told a timer
+    /// changed, wakes the chat once it's due: a turn starts by itself on the note, a message from
+    /// the chat itself, and counts as unattended. The task ends once the chat has shut down.
+    #[tokio::test]
+    async fn a_timer_wakes_its_chat_with_its_note_as_a_message_from_itself() {
+        let h = harness(vec![
+            wake_call("w", 10, "Check CI run 4821."),
+            text_reply("Waiting for CI."),
+            text_reply("CI is green."),
+        ])
+        .await;
+        let entries = h.say("watch CI").await;
+        assert_eq!(
+            kinds(&entries),
+            ["user", "assistant", "tool_result", "assistant"]
+        );
+        // The call told the firing task, which would otherwise look again only after
+        // `TIMER_CHECK`: what it told waits for the task.
+        tokio::time::timeout(Duration::from_secs(1), h.chat.timer_set.notified())
+            .await
+            .expect("setting a timer tells the firing task");
+        let firing = tokio::spawn(Arc::clone(&h.chat).run_timers());
+        let timer = timer_of(&h, SESSION).await.expect("the timer is set");
+        assert_eq!(timer.note, "Check CI run 4821.");
+        let set = format!(
+            "Timer set: you'll be woken at {} UTC (in 10 minutes).",
+            &timer.due_at[11..16]
+        );
+        assert_eq!(results(&entries), [("w".to_owned(), set, false)]);
+
+        due_ago(&h, SESSION, 0).await;
+        h.chat.timer_set.notify_one();
+        let woken = [
+            "user",
+            "assistant",
+            "tool_result",
+            "assistant",
+            "user",
+            "assistant",
+        ];
+        until(&h, SESSION, &woken).await;
+        h.chat.wait_idle().await;
+        let (text, from) = message_at(&h, SESSION, 4).await;
+        assert!(
+            text.starts_with("Timer set at ") && text.ends_with(" UTC:\n\nCheck CI run 4821."),
+            "{text}"
+        );
+        assert_eq!(from, Some(SESSION));
+        assert_eq!(h.request_messages(2).last().unwrap()["content"], text);
+        assert_eq!(timer_of(&h, SESSION).await, None);
+        assert_eq!(unattended_of(&h, SESSION).await, 1);
+
+        h.chat.shutdown().await;
+        tokio::time::timeout(Duration::from_secs(5), firing)
+            .await
+            .expect("the firing task ends with the chat")
+            .unwrap();
+    }
+
+    /// A timer that came due while the server was down fires as soon as the firing task starts,
+    /// and says how late it is.
+    #[tokio::test]
+    async fn a_timer_due_while_the_server_was_down_fires_at_start_and_says_how_late() {
+        let h = harness(vec![text_reply("Late, but on it.")]).await;
+        h.db.call(|conn| timers::set(conn, SESSION, 5, "Check the deploy."))
+            .await
+            .unwrap();
+        due_ago(&h, SESSION, 150).await;
+
+        let firing = tokio::spawn(Arc::clone(&h.chat).run_timers());
+        until(&h, SESSION, &["user", "assistant"]).await;
+        h.chat.wait_idle().await;
+        let (text, from) = message_at(&h, SESSION, 0).await;
+        assert!(
+            text.ends_with(" UTC, 2 min late:\n\nCheck the deploy."),
+            "{text}"
+        );
+        assert_eq!(from, Some(SESSION));
+        h.chat.shutdown().await;
+        firing.await.unwrap();
+    }
+
+    /// "Check the deploy in 30 minutes" survives your talking about something else meanwhile;
+    /// Stop cancels it.
+    #[tokio::test]
+    async fn your_message_leaves_the_timer_and_stop_cancels_it() {
+        let h = harness(vec![
+            wake_call("w", 30, "Check the deploy."),
+            text_reply("I'll check in 30 minutes."),
+            text_reply("Sure."),
+        ])
+        .await;
+        h.say("deploy, then check it").await;
+        let timer = timer_of(&h, SESSION).await;
+        assert!(timer.is_some());
+        h.say("something else meanwhile").await;
+        assert_eq!(timer_of(&h, SESSION).await, timer);
+
+        h.chat.stop(h.user, SESSION).await.unwrap();
+        assert_eq!(timer_of(&h, SESSION).await, None);
+    }
+
+    /// A wake starts a turn nobody asked for, so it counts against the tree's unattended turns:
+    /// past the most, the chat pauses with a notice instead, and the wake's message waits.
+    #[tokio::test]
+    async fn a_wake_past_the_unattended_turns_pauses_the_chat_and_its_message_waits() {
+        let h = harness(vec![]).await;
+        make_foreman(&h, SESSION, 100_000_000).await;
+        h.db.call(|conn| {
+            conn.execute(
+                "UPDATE chat_sessions SET unattended_turns = ?2 WHERE id = ?1",
+                rusqlite::params![SESSION, director::DEFAULT_UNATTENDED_TURNS],
+            )?;
+            timers::set(conn, SESSION, 5, "Check CI.")
+        })
+        .await
+        .unwrap();
+        due_ago(&h, SESSION, 0).await;
+
+        h.chat.fire_timers().await.unwrap();
+        assert_eq!(paused_of(&h, SESSION).await, Some(Paused::Unattended));
+        assert_eq!(kinds(&h.transcript().await), ["notice"]);
+        let queued = queued_of(&h, SESSION).await;
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].1, Some(SESSION));
+        assert_eq!(h.fake.seen().len(), 0);
+    }
+
+    /// A wake isn't the user's word: the allowance still counts from the user's message before
+    /// it, so the wake's turn spends from the same allowance.
+    #[tokio::test]
+    async fn a_wake_spends_from_the_allowance_and_doesnt_renew_it() {
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            wake_call("w", 5, "Check CI."),
+            text_reply("Waiting."),
+            text_reply("Green."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        h.say("watch CI").await;
+        due_ago(&h, SESSION, 0).await;
+        h.chat.fire_timers().await.unwrap();
+        let woken = [
+            "user",
+            "assistant",
+            "tool_result",
+            "assistant",
+            "user",
+            "assistant",
+        ];
+        until(&h, SESSION, &woken).await;
+        h.chat.wait_idle().await;
+
+        let spent =
+            h.db.call(|conn| budget::of(conn, SESSION))
+                .await
+                .unwrap()
+                .expect("a chat with the Director has an allowance")
+                .spent;
+        // Three calls at $0.0000125 each: the wake's too.
+        assert_eq!(spent, UsdNanos::from_nanos(37_500).unwrap());
+    }
+
+    /// A worker that ends its turn with a timer set doesn't report yet, and neither does the
+    /// manager it works for: both count as working. When the wake's turn ends with no timer, the
+    /// worker reports, which wakes the manager, whose report wakes the foreman.
+    #[tokio::test]
+    async fn a_hire_waiting_on_its_timer_and_its_manager_report_only_after_the_wakes_turn() {
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            wake_call("w", 5, "Check CI."),
+            text_reply("Waiting for CI."),
+            text_reply("Waiting on my worker."),
+            text_reply("CI is green."),
+            text_reply("All green."),
+            text_reply("Noted."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let manager = hire(&h, SESSION, "manager", 50_000_000).await;
+        let worker = hire(&h, manager, "worker", 10_000_000).await;
+        brief_by_hand(&h, worker, manager).await;
+        h.chat.wait_idle().await;
+        assert_eq!(
+            kinds(&h.transcript_of(worker).await),
+            ["user", "assistant", "tool_result", "assistant"]
+        );
+        brief_by_hand(&h, manager, SESSION).await;
+        h.chat.wait_idle().await;
+        assert_eq!(
+            kinds(&h.transcript_of(manager).await),
+            ["user", "assistant"],
+            "no report from the worker"
+        );
+        assert!(
+            queued_of(&h, SESSION).await.is_empty(),
+            "no report from the manager"
+        );
+        assert!(h.transcript().await.is_empty());
+
+        due_ago(&h, worker, 0).await;
+        h.chat.fire_timers().await.unwrap();
+        until(&h, SESSION, &["user", "assistant"]).await;
+        h.chat.wait_idle().await;
+        let report = format!("Report from worker #{worker} (hired):\n\nCI is green.");
+        assert_eq!(message_at(&h, manager, 2).await, (report, Some(worker)));
+        let report = format!("Report from manager #{manager} (hired):\n\nAll green.");
+        assert_eq!(message_at(&h, SESSION, 0).await, (report, Some(manager)));
+    }
+
+    /// A chat shows its timer, in its state and in the list; `DELETE …/timer` cancels it, and
+    /// again is still 204. Someone else's chat is 404.
+    #[tokio::test]
+    async fn a_chat_shows_its_timer_and_delete_cancels_it() {
+        let h = harness(vec![]).await;
+        let set =
+            h.db.call(|conn| timers::set(conn, SESSION, 5, "Check CI."))
+                .await
+                .unwrap();
+        let expected = json!({ "due_at": set.due_at, "note": "Check CI." });
+        let app = app(&h);
+        let (_, state) = call(&app, Method::GET, &format!("/sessions/{SESSION}"), None).await;
+        assert_eq!(state["session"]["timer"], expected);
+        let (_, list) = call(&app, Method::GET, "/sessions", None).await;
+        assert_eq!(list[0]["timer"], expected);
+
+        let uri = format!("/sessions/{SESSION}/timer");
+        let bob =
+            h.db.call(|conn| Ok(insert_user(conn, "bob@example.com")))
+                .await
+                .unwrap();
+        let (status, _) = call(&app_as(&h, bob), Method::DELETE, &uri, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(timer_of(&h, SESSION).await.is_some());
+        for _ in 0..2 {
+            let (status, _) = call(&app, Method::DELETE, &uri, None).await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+        }
+        assert_eq!(timer_of(&h, SESSION).await, None);
+        let (_, list) = call(&app, Method::GET, "/sessions", None).await;
+        assert_eq!(list[0]["timer"], Value::Null);
+    }
+
+    /// The × on a hire's timer, while no turn runs there, has it report its last turn now, which
+    /// wakes its foreman: it no longer waits for anything.
+    #[tokio::test]
+    async fn cancelling_a_waiting_hires_timer_reports_it_and_wakes_its_foreman() {
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            wake_call("w", 5, "Check CI."),
+            text_reply("Waiting for CI."),
+            text_reply("Noted."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let worker = hire(&h, SESSION, "worker", 10_000_000).await;
+        brief_by_hand(&h, worker, SESSION).await;
+        h.chat.wait_idle().await;
+        assert!(h.transcript().await.is_empty());
+
+        let uri = format!("/sessions/{worker}/timer");
+        let (status, _) = call(&app(&h), Method::DELETE, &uri, None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        until(&h, SESSION, &["user", "assistant"]).await;
+        h.chat.wait_idle().await;
+        let report = format!("Report from worker #{worker} (hired):\n\nWaiting for CI.");
+        assert_eq!(message_at(&h, SESSION, 0).await, (report, Some(worker)));
+    }
+
+    /// Stop on a hire that waits on its timer with no turn running cancels the timer, and the
+    /// hire reports the turn that set it now: queued for its foreman, whom it doesn't wake.
+    #[tokio::test]
+    async fn stopping_a_hire_that_waits_on_its_timer_cancels_it_and_queues_its_report() {
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            wake_call("w", 5, "Check CI."),
+            text_reply("Waiting for CI."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let worker = hire(&h, SESSION, "worker", 10_000_000).await;
+        brief_by_hand(&h, worker, SESSION).await;
+        h.chat.wait_idle().await;
+        assert!(timer_of(&h, worker).await.is_some());
+        assert!(queued_of(&h, SESSION).await.is_empty());
+
+        h.chat.stop(h.user, worker).await.unwrap();
+        h.chat.wait_idle().await;
+        assert_eq!(timer_of(&h, worker).await, None);
+        let report = format!("Report from worker #{worker} (hired):\n\nWaiting for CI.");
+        assert_eq!(queued_of(&h, SESSION).await, [(report, Some(worker))]);
+        assert!(h.transcript().await.is_empty(), "the foreman wasn't woken");
+    }
+
+    // Background commands (`jobs`), on this computer, which runs them in process.
+}

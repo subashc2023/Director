@@ -1,0 +1,707 @@
+use super::*;
+
+/// What a turn cost, for the log.
+pub(super) struct TurnStats {
+    pub(super) session: i64,
+    pub(super) model_calls: u32,
+    /// Sum of the calls that reported a cost.
+    pub(super) cost: UsdNanos,
+    pub(super) unpriced_calls: u32,
+    /// The sentinel's denials since the last call that wasn't denied (`DENIALS_IN_A_ROW`).
+    pub(super) denials_in_a_row: u32,
+}
+
+impl TurnStats {
+    /// Counts a model call that cost `cost`, when it was reported.
+    pub(super) fn count(&mut self, cost: Option<UsdNanos>) {
+        self.model_calls += 1;
+        match cost {
+            // Cannot overflow: each cost is at most $9M, and 200 calls of that is under the
+            // $9.2B a `UsdNanos` holds.
+            Some(cost) => self.cost = self.cost.checked_add(cost).unwrap_or(self.cost),
+            None => self.unpriced_calls += 1,
+        }
+    }
+}
+
+/// A call that waited for a decision and was just allowed, and by whom.
+#[derive(Debug)]
+pub(super) struct Allowed {
+    pub(super) call_id: String,
+    /// The agent that allowed it, as `AgentRef` shows it; `None` when the user did.
+    pub(super) agent: Option<String>,
+    /// The agent's note, if it gave one.
+    pub(super) note: Option<String>,
+    /// Whether the call is a hire's. A hire reports to agents that weren't in its chat, so its
+    /// call's result says who allowed it; the user's own chat isn't told what the user did.
+    pub(super) hired: bool,
+}
+
+impl Allowed {
+    pub(super) fn by(&self) -> &str {
+        self.agent.as_deref().unwrap_or("the user")
+    }
+
+    /// What the call's agent is told, so it can say so: the call waited, and who allowed it, with
+    /// the note as the notice in its chat shows it (`Chat::decide_for`). A note ends a sentence
+    /// itself, so nothing follows it.
+    pub(super) fn told(&self) -> String {
+        let said = self
+            .note
+            .as_deref()
+            .map_or_else(|| ".".to_owned(), |note| format!(": {note}"));
+        format!(
+            "Your call waited for a decision. Allowed by {}{said}",
+            self.by()
+        )
+    }
+}
+
+/// The turn task. Its outcome is in the transcript; the only thing left to do with a database
+/// failure is to log it.
+pub(super) async fn run_turn(
+    chat: Arc<Chat>,
+    session: i64,
+    stop: watch::Receiver<Option<StopReason>>,
+    live: watch::Sender<Live>,
+    start: Start,
+) {
+    let db = &chat.db;
+    let mut stats = TurnStats {
+        session,
+        model_calls: 0,
+        cost: UsdNanos::ZERO,
+        unpriced_calls: 0,
+        denials_in_a_row: 0,
+    };
+    // A compaction asked for by hand isn't work an agent reports on.
+    let reports = !matches!(start, Start::Compact(_));
+    // A harness chat's turns run in its CLI, on its machine.
+    let provider = db
+        .call(move |conn| sessions::settings(conn, session).map(|settings| settings.provider))
+        .await;
+    let driven = match provider.map(|provider| providers::harness_of(&provider)) {
+        Ok(Some(_)) => harness_turn::drive_turn(&chat, &stop, &live, start, &mut stats).await,
+        Ok(None) => drive_turn(&chat, &stop, &live, start, &mut stats).await,
+        Err(err) => Err(err),
+    };
+    // However it ended; what is still queued waits for the next message. Left marked, the
+    // session's next message still starts a turn (`Chat::send`).
+    if let Err(err) = db
+        .call(move |conn| chat_store::end_turn(conn, session))
+        .await
+    {
+        tracing::error!(session, error = %err, "couldn't store that the chat turn ended");
+    }
+    if let Err(err) = driven {
+        tracing::error!(session, error = %err, "chat turn aborted by a database error");
+        if let Err(err) = notice(db, session, "The turn stopped because of a database error.").await
+        {
+            tracing::error!(session, error = %err, "couldn't record the database error either");
+        }
+    }
+    let hirer = match reports {
+        true => chat.report(session).await.unwrap_or_else(|err| {
+            tracing::error!(session, error = %err, "couldn't report the agent's turn");
+            None
+        }),
+        false => None,
+    };
+    // The turn takes itself out, so another may start. While the server shuts down, `wake`
+    // starts nothing.
+    let again = match chat.lock().sessions.remove(&session) {
+        Some(TurnState::Running { again, .. }) => Some(again),
+        _ => None,
+    };
+    chat.list_changed();
+    if let Some(again) = again {
+        let woken = hirer.into_iter().chain(again.then_some(session));
+        for id in woken {
+            if let Err(err) = chat.wake(id).await {
+                tracing::error!(session = id, error = %err, "couldn't wake a chat");
+            }
+        }
+    }
+    tracing::info!(
+        session,
+        model_calls = stats.model_calls,
+        cost_nanodollars = stats.cost.nanos(),
+        unpriced_calls = stats.unpriced_calls,
+        "chat turn finished"
+    );
+}
+
+/// Runs a turn from `start`. After a call the user has just allowed (see `Chat::decide`), it
+/// first answers the newest reply's calls that have no result yet, which include it, and only
+/// then calls the model. Before each call, a conversation that would outgrow the model's window
+/// is compacted (`compaction`), and so is one the provider refuses as too long, once a turn, and
+/// one whose model asked for it in the step just answered (`context_compact`). Each step's first
+/// tool result says how full the context is once it passes half (`compaction::context_note`).
+pub(super) async fn drive_turn(
+    chat: &Arc<Chat>,
+    stop: &watch::Receiver<Option<StopReason>>,
+    live: &watch::Sender<Live>,
+    start: Start,
+    stats: &mut TurnStats,
+) -> rusqlite::Result<()> {
+    let Chat {
+        db, inference, env, ..
+    } = &**chat;
+    let session = stats.session;
+    let limits = env.limits;
+    // Slots before anything that costs, and before the turn's time starts.
+    let Some(team) = db.call(move |conn| sessions::team(conn, session)).await? else {
+        return notice(
+            db,
+            session,
+            format!("The turn didn't start: {NOT_IN_TEAM}."),
+        )
+        .await;
+    };
+    let woken = matches!(start, Start::Woken);
+    let _slot = match env.slots.take(team.id, woken, live, stop).await {
+        Ok(slot) => slot,
+        Err(reason) => return notice(db, session, format!("{}.", reason.stopped())).await,
+    };
+    let mut started = Instant::now();
+    let turn = Turn {
+        db,
+        inference,
+        session,
+        stop,
+        live,
+        first_retry_wait: limits.first_retry_wait,
+    };
+    match start {
+        Start::Message | Start::Woken => {}
+        Start::Approved(allowed) => {
+            let denials = &mut stats.denials_in_a_row;
+            // The step's first result was stored before it waited, with its context note; a
+            // hire's allowed call's ends with who allowed it.
+            let told = allowed.hired.then(|| allowed.told());
+            let approved = (Some(allowed.call_id.as_str()), told);
+            if !answer_pending(chat, session, stop, approved, denials).await? {
+                return Ok(());
+            }
+        }
+        Start::Compact(focus) => {
+            let settings = db
+                .call(move |conn| sessions::settings(conn, session))
+                .await?;
+            let route = match callable(&settings) {
+                Ok(route) => route,
+                Err(why) => return notice(db, session, why).await,
+            };
+            let window = window_of(inference, &route, &settings.model).await;
+            let estimate = turn.estimate().await?;
+            let compacted = turn
+                .compact(
+                    &settings,
+                    &route,
+                    window,
+                    (focus.as_deref(), estimate),
+                    stats,
+                )
+                .await?;
+            return match compacted {
+                Compacted::Done => Ok(()),
+                Compacted::NothingToDo => {
+                    let why = "Nothing to compact yet: the conversation is no longer than what a \
+                               compaction keeps.";
+                    notice(db, session, why).await
+                }
+                Compacted::Stopped => Ok(()),
+                Compacted::Failed(why) => {
+                    notice(
+                        db,
+                        session,
+                        format!("The conversation wasn't compacted: {why}."),
+                    )
+                    .await
+                }
+                Compacted::Refused(why) => notice(db, session, why).await,
+            };
+        }
+    }
+    // A compaction since the last reply: a second in a row can't help.
+    let mut compacted = false;
+    // A call refused as too long has been compacted for once already this turn.
+    let mut overflowed = false;
+    // Model calls since the turn, or its latest round, began.
+    let mut calls = 0;
+    'calls: loop {
+        if calls == limits.model_calls {
+            let why = format!(
+                "Stopped after {} model calls without a final answer. Send a message to continue.",
+                limits.model_calls
+            );
+            return notice(db, session, why).await;
+        }
+        calls += 1;
+        if let Some(reason) = stop_asked(stop) {
+            return notice(db, session, format!("{}.", reason.stopped())).await;
+        }
+        if started.elapsed() >= limits.time {
+            let why = format!(
+                "Stopped after {} without a final answer: the turn's time limit. Send a message \
+                 to continue.",
+                hours_or_minutes(limits.time)
+            );
+            return notice(db, session, why).await;
+        }
+        // A compaction the model asked for (`context_compact`), now that the step's results are
+        // in, and before messages sent meanwhile are delivered: they would make the ask stale.
+        if !compacted
+            && let Some(focus) = db
+                .call(move |conn| chat_store::compaction_asked(conn, session))
+                .await?
+        {
+            let settings = db
+                .call(move |conn| sessions::settings(conn, session))
+                .await?;
+            let route = match callable(&settings) {
+                Ok(route) => route,
+                Err(why) => return notice(db, session, why).await,
+            };
+            let window = window_of(inference, &route, &settings.model).await;
+            let estimate = turn.estimate().await?;
+            match turn
+                .compact(
+                    &settings,
+                    &route,
+                    window,
+                    (focus.as_deref(), estimate),
+                    stats,
+                )
+                .await?
+            {
+                Compacted::Done => compacted = true,
+                Compacted::NothingToDo => {
+                    let why = "Nothing to compact yet: the conversation is no longer than what a \
+                               compaction keeps.";
+                    notice(db, session, why).await?;
+                }
+                Compacted::Stopped => return Ok(()),
+                // Without it, the turn can still go on.
+                Compacted::Failed(why) => {
+                    let why = format!(
+                        "The conversation wasn't compacted: {why}. The turn goes on without it."
+                    );
+                    notice(db, session, why).await?;
+                }
+                Compacted::Refused(why) => return notice(db, session, why).await,
+            }
+        }
+        // Messages sent since the last step: the model gets them with this call. Their folders
+        // aren't read again: that waits for a message sent when no turn runs.
+        db.call(move |conn| {
+            let tx = conn.transaction()?;
+            chat_store::deliver_queued(&tx, session)?;
+            tx.commit()
+        })
+        .await?;
+
+        // The session's model and tool settings are read before every call, so a change made
+        // during a turn applies from the next call: which tools run, not which are sent. The
+        // system prompt and tools are the branch's own, as its system entry froze them; the
+        // model learns of a change with the next user message.
+        let (system, history, settings, route, specs, window, (estimate, limit)) = loop {
+            let reading = Arc::clone(inference);
+            let (system, specs, history, settings) = db
+                .call(move |conn| read_request(conn, session, reading.keys()))
+                .await?;
+            let route = match callable(&settings) {
+                Ok(route) => route,
+                Err(why) => return notice(db, session, why).await,
+            };
+            let window = window_of(inference, &route, &settings.model).await;
+            let fixed = compaction::tokens(system.chars().count())
+                .saturating_add(compaction::tokens(tool_chars(&specs)));
+            let estimate = db
+                .call(move |conn| chat_store::context_estimate(conn, session, fixed))
+                .await?;
+            let limit = compaction::threshold(window, settings.options.output_limit());
+            if estimate <= limit {
+                break (
+                    system,
+                    history,
+                    settings,
+                    route,
+                    specs,
+                    window,
+                    (estimate, limit),
+                );
+            }
+            if compacted {
+                let why = format!(
+                    "Stopped: the conversation is still about {estimate} tokens after compacting, \
+                     past the {limit} that fit {}'s window with room for its reply. Pick a \
+                     model with a bigger window, or start a new chat.",
+                    settings.model
+                );
+                return notice(db, session, why).await;
+            }
+            compacted = true;
+            match turn
+                .compact(&settings, &route, window, (None, estimate), stats)
+                .await?
+            {
+                Compacted::Done => {}
+                Compacted::NothingToDo => {
+                    let why = format!(
+                        "Stopped: the conversation is about {estimate} tokens, past the {limit} \
+                         that fit {}'s window with room for its reply, and its newest part alone \
+                         is that long. Pick a model with a bigger window.",
+                        settings.model
+                    );
+                    return notice(db, session, why).await;
+                }
+                Compacted::Stopped => return Ok(()),
+                Compacted::Failed(why) => {
+                    let why = format!(
+                        "Stopped: the conversation is too long for {}, and compacting it \
+                         failed: {why}.",
+                        settings.model
+                    );
+                    return notice(db, session, why).await;
+                }
+                Compacted::Refused(why) => return notice(db, session, why).await,
+            }
+        };
+        let messages = request_messages(system, history);
+        let on_delta = |delta: Delta<'_>| {
+            live.send_modify(|live| match delta {
+                Delta::Thinking(more) => live.thinking.push_str(more),
+                Delta::Text(more) => live.text.push_str(more),
+            });
+        };
+        let call = Call {
+            model: &settings.model,
+            options: call_options(session, &settings),
+            messages: &messages,
+            tools: &specs,
+            on_delta: &on_delta,
+        };
+        if let Err(why) = turn.reserve(&settings, &route, estimate).await? {
+            return notice(db, session, why).await;
+        }
+        let (reply, cut) = match turn.call_model(&route, &call).await? {
+            Called::Replied(reply) => (reply, false),
+            Called::Cut { cost } => (cut_reply(&live.borrow(), &settings.model, cost), true),
+            Called::Stopped => return Ok(()),
+            Called::Failed(ChatError::Refused { status, message })
+                if !overflowed && compaction::is_overflow(status, &message) =>
+            {
+                // Longer than the estimate said: compact, then make the call again.
+                overflowed = true;
+                match turn
+                    .compact(&settings, &route, window, (None, estimate), stats)
+                    .await?
+                {
+                    Compacted::Done => continue 'calls,
+                    Compacted::Stopped => return Ok(()),
+                    Compacted::Refused(why) => return notice(db, session, why).await,
+                    Compacted::NothingToDo | Compacted::Failed(_) => {
+                        let why = format!(
+                            "The model call failed: {}. Compacting the conversation didn't \
+                             make room.",
+                            ChatError::Refused { status, message }
+                        );
+                        return notice(db, session, why).await;
+                    }
+                }
+            }
+            Called::Failed(err) => {
+                return notice(db, session, format!("The model call failed: {err}")).await;
+            }
+        };
+        compacted = false;
+
+        stats.count(reply.cost);
+        let stored = reply.clone();
+        let (team, provider) = (route.team.id, route.provider.id);
+        let machine = route.machine.as_ref().map(|machine| machine.id);
+        let entry = db
+            .call(move |conn| {
+                let tx = conn.transaction()?;
+                let entry = chat_store::insert_assistant(
+                    &tx,
+                    session,
+                    Some(team),
+                    provider,
+                    machine,
+                    &stored,
+                )?;
+                budget::release(&tx, session)?;
+                tx.commit()?;
+                Ok(entry)
+            })
+            .await?;
+        live.send_modify(|live| live.entry = Some(entry));
+
+        if cut {
+            let reason = stop_reason(stop);
+            let why = if reply.cost.is_some() {
+                format!("{}.", reason.stopped())
+            } else {
+                reason.cut_unpriced()
+            };
+            return notice(db, session, why).await;
+        }
+        if reply.finish_reason == FinishReason::Length {
+            notice(db, session, chat_store::CUT_AT_LIMIT).await?;
+        }
+        if reply.tool_calls.is_empty() {
+            if reply.text.is_none() {
+                notice(
+                    db,
+                    session,
+                    format!(
+                        "The model sent an empty reply (finish reason: {:?}).",
+                        reply.finish_reason
+                    ),
+                )
+                .await?;
+            }
+            // Messages sent meanwhile begin the next round, as a new message would: with fresh
+            // limits. With none, the turn ends, and nothing more is queued for it.
+            let more = db
+                .call(move |conn| {
+                    let tx = conn.transaction()?;
+                    let more = chat_store::deliver_or_end(&tx, session)?;
+                    tx.commit()?;
+                    Ok(more)
+                })
+                .await?;
+            if !more {
+                return Ok(());
+            }
+            calls = 0;
+            started = Instant::now();
+            continue;
+        }
+
+        // Only a chat that can compact on demand is told how full its context is.
+        let note = specs
+            .iter()
+            .any(|spec| spec.name == "context_compact")
+            .then(|| compaction::context_note(estimate, limit))
+            .flatten();
+        let denials = &mut stats.denials_in_a_row;
+        if !answer_pending(chat, session, stop, (None, note), denials).await? {
+            return Ok(());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chat::test_support::{
+        SEARCH, SESSION, assert_valid, brief_by_hand, calls_reply, harness, harness_limited, hire,
+        kinds, make_foreman, notice_text, paused_of, read_prices_from_the_fake, reply, team_of,
+        text_reply, unattended_of, until, vendor_model_prices,
+    };
+
+    #[tokio::test]
+    async fn a_plain_answer_is_stored_with_model_cost_and_tokens() {
+        let h = harness(vec![text_reply("Hello!")]).await;
+        let entries = h.say("hi").await;
+
+        assert_eq!(kinds(&entries), ["user", "assistant"]);
+        let ChatEntry::Assistant {
+            text,
+            model,
+            cost,
+            prompt_tokens,
+            completion_tokens,
+            ..
+        } = &entries[1]
+        else {
+            panic!()
+        };
+        assert_eq!(text.as_deref(), Some("Hello!"));
+        assert_eq!(model, "vendor/model-answered");
+        assert_eq!(cost.map(UsdNanos::nanos), Some(12_500));
+        assert_eq!((*prompt_tokens, *completion_tokens), (Some(100), Some(20)));
+        // Its spend counts toward the team whose key paid: the session's.
+        let paid_by: Option<i64> =
+            h.db.call(|conn| {
+                conn.query_row(
+                    "SELECT team_id FROM chat_entries WHERE kind = 'assistant'",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(paid_by, Some(team_of(&h.db, h.user).id));
+
+        let messages = h.request_messages(0);
+        assert_eq!(messages[0]["role"], "system");
+        // The system prompt is the one the message's system entry froze, sent as it is.
+        let prompt = messages[0]["content"].as_str().unwrap();
+        assert_eq!(Some(prompt.to_owned()), h.system_prompt().await);
+        assert!(prompt.starts_with(context::BASE_PROMPT), "{prompt}");
+        assert!(prompt.contains("\n- Folders: none; "), "{prompt}");
+        assert_eq!(messages[1], json!({ "role": "user", "content": "hi" }));
+        assert_eq!(
+            h.request_tools(0).unwrap(),
+            [
+                "usage_openrouter_credits",
+                "history_search",
+                "history_read",
+                "wiki_list",
+                "wiki_read",
+                "wiki_search",
+                "wiki_write",
+                "wiki_edit",
+                "wiki_delete",
+                "models_pick",
+                "wake_after",
+                "context_compact",
+                "web_fetch",
+                "llm_map"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_200th_model_call_is_the_last_and_a_notice_says_how_to_go_on() {
+        let calls = TURN_LIMITS.model_calls;
+        let script = (0..=calls)
+            .map(|i| calls_reply(&[(&format!("c{i}"), "history_search", SEARCH)]))
+            .collect();
+        let h = harness(script).await;
+        let entries = h.say("loop forever").await;
+
+        assert_eq!(h.fake.seen().len(), calls);
+        assert_eq!(entries.len(), 1 + 2 * calls + 1);
+        assert_eq!(
+            notice_text(entries.last().unwrap()),
+            "Stopped after 200 model calls without a final answer. Send a message to continue."
+        );
+        assert_valid(&entries);
+    }
+
+    #[tokio::test]
+    async fn a_turn_past_its_time_limit_makes_no_more_model_calls() {
+        let limits = TurnLimits {
+            time: Duration::ZERO,
+            ..TURN_LIMITS
+        };
+        let h = harness_limited(vec![text_reply("never sent")], limits).await;
+        let entries = h.say("go").await;
+
+        assert!(h.fake.seen().is_empty());
+        assert_eq!(kinds(&entries), ["user", "notice"]);
+        assert_eq!(
+            notice_text(&entries[1]),
+            "Stopped after 0 minutes without a final answer: the turn's time limit. Send a \
+             message to continue."
+        );
+        assert_eq!(hours_or_minutes(TURN_LIMITS.time), "2 hours");
+        assert_eq!(hours_or_minutes(Duration::from_secs(3600)), "1 hour");
+        assert_eq!(hours_or_minutes(Duration::from_secs(90 * 60)), "90 minutes");
+    }
+
+    #[tokio::test]
+    async fn an_empty_reply_is_recorded_with_its_cost_and_flagged() {
+        let h = harness(vec![reply(
+            json!({ "role": "assistant", "content": "" }),
+            "length",
+        )])
+        .await;
+        let entries = h.say("hi").await;
+        assert_eq!(kinds(&entries), ["user", "assistant", "notice", "notice"]);
+        let ChatEntry::Assistant {
+            text,
+            tool_calls,
+            cost,
+            ..
+        } = &entries[1]
+        else {
+            panic!()
+        };
+        assert!(text.is_none() && tool_calls.is_empty());
+        assert_eq!(cost.map(UsdNanos::nanos), Some(12_500));
+        assert!(notice_text(&entries[2]).contains("token limit"));
+        assert!(notice_text(&entries[3]).contains("empty reply"));
+    }
+
+    /// Past the turns an account allows (100 by default) in a tree since your last word in it, an agent's message
+    /// pauses its chat with a notice, and no call. Your message there resumes it and starts the
+    /// count again.
+    #[tokio::test]
+    async fn too_many_unattended_turns_pause_with_a_notice_and_your_message_resets_the_count() {
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            text_reply("Done."),
+            text_reply("Noted."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let worker = hire(&h, SESSION, "worker", 10_000_000).await;
+        h.db.call(|conn| {
+            conn.execute(
+                "UPDATE chat_sessions SET unattended_turns = ?2 WHERE id = ?1",
+                rusqlite::params![SESSION, director::DEFAULT_UNATTENDED_TURNS],
+            )
+        })
+        .await
+        .unwrap();
+
+        brief_by_hand(&h, worker, SESSION).await;
+        assert_eq!(paused_of(&h, worker).await, Some(Paused::Unattended));
+        let entries = h.transcript_of(worker).await;
+        assert_eq!(kinds(&entries), ["notice"]);
+        assert_eq!(
+            notice_text(&entries[0]),
+            "Paused: agents in this chat's tree have run 100 turns on their own since your last \
+             message there. Send a message to go on."
+        );
+        assert_eq!(h.fake.seen().len(), 0, "no call, so no price list either");
+
+        // Your message takes the brief too; the worker's report then wakes the foreman, which
+        // counts one turn.
+        let entries = h.say_in(worker, "carry on").await;
+        assert_eq!(kinds(&entries), ["notice", "user", "user", "assistant"]);
+        until(&h, SESSION, &["user", "assistant"]).await;
+        h.chat.wait_idle().await;
+        assert_eq!(paused_of(&h, worker).await, None);
+        assert_eq!(unattended_of(&h, SESSION).await, 1);
+    }
+
+    /// The turns without you are the account's setting: a tree at 10 of 10 pauses on the next
+    /// agent's message, and the notice names them.
+    #[tokio::test]
+    async fn the_turns_without_you_are_the_account_s_setting() {
+        let mut h = harness(vec![vendor_model_prices()]).await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let worker = hire(&h, SESSION, "worker", 10_000_000).await;
+        let user = h.user;
+        h.db.call(move |conn| {
+            conn.execute(
+                "INSERT INTO director_settings (user_id, unattended_turns) VALUES (?1, 10)",
+                [user.0],
+            )?;
+            conn.execute(
+                "UPDATE chat_sessions SET unattended_turns = 10 WHERE id = ?1",
+                [SESSION],
+            )
+        })
+        .await
+        .unwrap();
+
+        brief_by_hand(&h, worker, SESSION).await;
+        assert_eq!(paused_of(&h, worker).await, Some(Paused::Unattended));
+        let entries = h.transcript_of(worker).await;
+        assert_eq!(
+            notice_text(&entries[0]),
+            "Paused: agents in this chat's tree have run 10 turns on their own since your last \
+             message there. Send a message to go on."
+        );
+    }
+}

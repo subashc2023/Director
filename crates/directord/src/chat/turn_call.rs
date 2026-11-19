@@ -1,0 +1,1550 @@
+use super::*;
+
+/// What the session's next model call is made from, read as one: its branch's system prompt and
+/// tools (`request_head`), its history, and its settings. The turn and `Chat::next_request` both
+/// build from it.
+pub(super) fn read_request(
+    conn: &rusqlite::Connection,
+    session: i64,
+    keys: &Keys,
+) -> rusqlite::Result<(String, Vec<ToolSpec>, Vec<Message>, sessions::Settings)> {
+    let history = chat_store::history(conn, session)?;
+    let settings = sessions::settings(conn, session)?;
+    let (system, tools) = request_head(conn, &settings, history.frozen, keys)?;
+    Ok((system, tools, history.messages, settings))
+}
+
+/// A call's messages: the system prompt, then the history.
+pub(super) fn request_messages(system: String, history: Vec<Message>) -> Vec<Message> {
+    let mut messages = vec![Message::System(system)];
+    messages.extend(history);
+    messages
+}
+
+/// A call's options: the session's, with the session as the conversation its provider caches
+/// prompts under.
+pub(super) fn call_options(session: i64, settings: &sessions::Settings) -> CallOptions {
+    CallOptions {
+        conversation: Some(session),
+        ..settings.options
+    }
+}
+
+/// What a turn's model calls work with: where they are stored, made and shown, and when they
+/// stop.
+pub(super) struct Turn<'a> {
+    pub(super) db: &'a Db,
+    pub(super) inference: &'a Arc<Inference>,
+    pub(super) session: i64,
+    pub(super) stop: &'a watch::Receiver<Option<StopReason>>,
+    pub(super) live: &'a watch::Sender<Live>,
+    /// `TurnLimits::first_retry_wait`.
+    pub(super) first_retry_wait: Duration,
+}
+
+/// How a model call, its retries included, ended.
+pub(super) enum Called {
+    Replied(Completion),
+    /// Stop cut it as it streamed: what had streamed is in `live`. `cost` as `Ended::Stopped`'s.
+    Cut {
+        cost: Option<UsdNanos>,
+    },
+    /// Stop came during a wait between attempts; a notice says so.
+    Stopped,
+    /// It failed in a way that doesn't pass, or on its last attempt.
+    Failed(ChatError),
+}
+
+/// How a compaction ended.
+pub(super) enum Compacted {
+    /// Stored.
+    Done,
+    /// The branch is no longer than what a compaction keeps (`compaction::first_kept`).
+    NothingToDo,
+    /// Stop came; a notice says so, and nothing was stored.
+    Stopped,
+    /// The summary call failed, or gave no summary: why, for a notice.
+    Failed(String),
+    /// The summary call wasn't made: the session's budget can't hold it (`Turn::reserve`). The
+    /// notice to write.
+    Refused(String),
+}
+
+impl Turn<'_> {
+    /// Makes `call` on `route`, trying again after a failure that passes (`retry_wait`) with a
+    /// notice each time. Each attempt has its own call number, so a client drops what a failed one
+    /// streamed.
+    pub(super) async fn call_model(
+        &self,
+        route: &Route,
+        call: &Call<'_>,
+    ) -> rusqlite::Result<Called> {
+        let next_call = || {
+            self.live.send_replace(Live {
+                call: NEXT_CALL.fetch_add(1, Ordering::Relaxed),
+                ..Live::default()
+            })
+        };
+        let mut attempt = 1;
+        loop {
+            next_call();
+            let ended = self
+                .inference
+                .complete(route, call, stopped(self.stop).map(drop))
+                .await;
+            let err = match ended {
+                Ok(Ended::Replied(reply)) => return Ok(Called::Replied(reply)),
+                Ok(Ended::Stopped { cost }) => return Ok(Called::Cut { cost }),
+                Err(err) => err,
+            };
+            tracing::warn!(session = self.session, attempt, error = %err, "model call failed");
+            let Some(wait) = retry_wait(&err, attempt, self.first_retry_wait) else {
+                return Ok(Called::Failed(err));
+            };
+            let streamed = {
+                let live = self.live.borrow();
+                !live.text.is_empty() || !live.thinking.is_empty()
+            };
+            next_call();
+            let why = retry_notice(&err, wait, attempt, streamed);
+            notice(self.db, self.session, why).await?;
+            tokio::select! {
+                () = tokio::time::sleep(wait) => attempt += 1,
+                reason = stopped(self.stop) => {
+                    notice(self.db, self.session, format!("{}.", reason.stopped())).await?;
+                    return Ok(Called::Stopped);
+                }
+            }
+        }
+    }
+
+    /// Holds the most the next model call can cost against the session's budget, when it has
+    /// one (`budget::reserve`): a prompt of about `prompt_tokens`, and the session's reply limit.
+    /// Storing the call's reply, or the turn's end, lets go of it. `Err` with the notice when the
+    /// call can't be made: what it could cost isn't known, or doesn't fit what is left. The
+    /// session is then paused (`Paused::Budget`), so no agent's message starts its next turn,
+    /// unless only what other calls in flight hold is short: their agents' reports, once they
+    /// land, start it again.
+    pub(super) async fn reserve(
+        &self,
+        settings: &sessions::Settings,
+        route: &Route,
+        prompt_tokens: u32,
+    ) -> rusqlite::Result<Result<(), String>> {
+        if settings.budget.is_none() {
+            return Ok(Ok(()));
+        }
+        let output_tokens = settings.options.output_limit();
+        let worst = self
+            .inference
+            .worst_case(route, &settings.model, prompt_tokens, output_tokens)
+            .await;
+        let session = self.session;
+        let worst = match worst {
+            Ok(worst) => worst,
+            Err(why) => {
+                self.db
+                    .call(move |conn| sessions::pause(conn, session, Paused::Budget))
+                    .await?;
+                return Ok(Err(format!(
+                    "Stopped: what a call to {} could cost isn't known, so this chat's budget \
+                     can't hold it: {why}.",
+                    settings.model
+                )));
+            }
+        };
+        let held = self
+            .db
+            .call(move |conn| {
+                let tx = conn.transaction()?;
+                let held = budget::reserve(&tx, session, worst)?;
+                if held.as_ref().is_err_and(|short| !short.held_up) {
+                    sessions::pause(&tx, session, Paused::Budget)?;
+                }
+                tx.commit()?;
+                Ok(held)
+            })
+            .await?;
+        Ok(held.map_err(|short| {
+            // A chat with the Director's is an allowance per message (`budget`), which the
+            // user's next message renews, unless one call can cost more than all of it.
+            let allowance = short.agent.role == Role::Foreman;
+            let (kind, per) = match allowance {
+                true => ("allowance", " per message"),
+                false => ("budget", ""),
+            };
+            let whose = if short.agent.id == session {
+                format!("this chat's {kind}")
+            } else {
+                format!("the {kind} of {}", short.agent)
+            };
+            let what_next = match short.held_up {
+                true => "while other calls in flight hold the rest. The next report from an \
+                         agent goes on once they land, as does your next message."
+                    .to_owned(),
+                false if allowance && worst <= short.budget => {
+                    "left. Send a message to go on.".to_owned()
+                }
+                false => format!("left. Raise the {kind}, then send a message to go on."),
+            };
+            format!(
+                "Stopped: the next call could cost up to ${worst}, and {whose} of ${}{per} has \
+                 ${} {what_next}",
+                short.budget, short.left
+            )
+        }))
+    }
+
+    /// The branch's context size as the next call would send it (`chat_store::context_estimate`),
+    /// for a compaction's `tokens_before`.
+    pub(super) async fn estimate(&self) -> rusqlite::Result<u32> {
+        let session = self.session;
+        let inference = Arc::clone(self.inference);
+        self.db
+            .call(move |conn| {
+                let settings = sessions::settings(conn, session)?;
+                let frozen = chat_store::frozen(conn, session)?;
+                let (system, specs) = request_head(conn, &settings, frozen, inference.keys())?;
+                let fixed = compaction::tokens(system.chars().count())
+                    .saturating_add(compaction::tokens(tool_chars(&specs)));
+                chat_store::context_estimate(conn, session, fixed)
+            })
+            .await
+    }
+
+    /// Compacts the branch (`compaction`): the session's model summarizes all but its newest
+    /// entries, and the summary is stored in their place with a fresh system prompt. The summary
+    /// streams like a reply. `window`: the model's, which the request must fit; `focus`: what
+    /// the user asked the summary to keep; `tokens_before`: the estimate that set it off. A
+    /// summary call that replies is counted in `stats`, and in the spend, summary or not.
+    pub(super) async fn compact(
+        &self,
+        settings: &sessions::Settings,
+        route: &Route,
+        window: u32,
+        (focus, tokens_before): (Option<&str>, u32),
+        stats: &mut TurnStats,
+    ) -> rusqlite::Result<Compacted> {
+        let session = self.session;
+        let source = self
+            .db
+            .call(move |conn| chat_store::compaction_source(conn, session))
+            .await?;
+        let Some(source) = source else {
+            return Ok(Compacted::NothingToDo);
+        };
+        let output_limit = settings.options.output_limit();
+        let (request, omitted) = compaction::request(
+            source.previous.as_deref(),
+            &source.transcript,
+            focus,
+            window,
+            output_limit,
+        );
+        let prompt_chars = compaction::SUMMARY_PROMPT.chars().count() + request.chars().count();
+        if let Err(why) = self
+            .reserve(settings, route, compaction::tokens(prompt_chars))
+            .await?
+        {
+            return Ok(Compacted::Refused(why));
+        }
+        let messages = [
+            Message::System(compaction::SUMMARY_PROMPT.to_owned()),
+            Message::User(request),
+        ];
+        let on_delta = |delta: Delta<'_>| {
+            self.live.send_modify(|live| match delta {
+                Delta::Thinking(more) => live.thinking.push_str(more),
+                Delta::Text(more) => live.text.push_str(more),
+            });
+        };
+        let call = Call {
+            model: &settings.model,
+            options: CallOptions {
+                conversation: Some(session),
+                ..settings.options
+            },
+            messages: &messages,
+            tools: &[],
+            on_delta: &on_delta,
+        };
+        let reply = match self.call_model(route, &call).await? {
+            Called::Replied(reply) => reply,
+            Called::Cut { .. } => {
+                let why = format!(
+                    "{} while compacting; nothing was compacted, and the summary call's cost \
+                     wasn't reported.",
+                    stop_reason(self.stop).stopped()
+                );
+                notice(self.db, session, why).await?;
+                return Ok(Compacted::Stopped);
+            }
+            Called::Stopped => return Ok(Compacted::Stopped),
+            Called::Failed(err) => {
+                return Ok(Compacted::Failed(format!("the summary call failed: {err}")));
+            }
+        };
+        stats.count(reply.cost);
+        let (team, provider) = (route.team.id, route.provider.id);
+        let machine = route.machine.as_ref().map(|machine| machine.id);
+        let summary = reply
+            .text
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty());
+        let Some(summary) = summary else {
+            let why = format!(
+                "the model wrote no summary (finish reason: {:?})",
+                reply.finish_reason
+            );
+            // Stored as an empty reply, so its cost counts. No request sends one
+            // (`chat_store::history`), and no native content goes back to the model.
+            let empty = Completion {
+                text: None,
+                native: None,
+                ..reply
+            };
+            self.db
+                .call(move |conn| {
+                    let tx = conn.transaction()?;
+                    chat_store::insert_assistant(
+                        &tx,
+                        session,
+                        Some(team),
+                        provider,
+                        machine,
+                        &empty,
+                    )?;
+                    budget::release(&tx, session)?;
+                    tx.commit()
+                })
+                .await?;
+            return Ok(Compacted::Failed(why));
+        };
+        let mut text = compaction::entry_text(summary, &source.transcript, omitted);
+        if reply.finish_reason == FinishReason::Length {
+            text.push_str("\n\n(The summary was cut off at the reply's token limit.)");
+        }
+        let tools = offered_tools(settings, self.inference.keys());
+        if tools.iter().any(|tool| tool.name == "history_search") {
+            text.push_str(compaction::RECALL_NOTE);
+        }
+        let new = NewCompaction {
+            text,
+            first_kept: source.first_kept,
+            tokens_before,
+            tools,
+        };
+        let id = self
+            .db
+            .call(move |conn| {
+                let tx = conn.transaction()?;
+                let id = chat_store::insert_compaction(
+                    &tx,
+                    session,
+                    Some(team),
+                    provider,
+                    machine,
+                    &reply,
+                    &new,
+                )?;
+                budget::release(&tx, session)?;
+                tx.commit()?;
+                Ok(id)
+            })
+            .await?;
+        self.live.send_modify(|live| live.entry = Some(id));
+        Ok(Compacted::Done)
+    }
+}
+
+/// Where a session's calls go (its team, its provider and its model's machine), or the notice
+/// that says why none can be made.
+pub(super) fn callable(settings: &sessions::Settings) -> Result<Route, String> {
+    // Only a hand-edited database, or a provider a later build dropped, gets here: the API
+    // refuses providers that aren't in the registry.
+    let Some(provider) = providers::find(&settings.provider) else {
+        return Err(format!(
+            "This session's provider ({}) is no longer available.",
+            settings.provider
+        ));
+    };
+    let Some(team) = settings.team else {
+        return Err(format!("The model call wasn't made: {NOT_IN_TEAM}."));
+    };
+    let machine = settings
+        .model_machine
+        .clone()
+        .map_err(|why| format!("{why}."))?;
+    Ok(Route {
+        team,
+        provider,
+        machine,
+    })
+}
+
+/// `model`'s window on `route`, or `compaction::UNKNOWN_WINDOW` when it isn't known.
+pub(super) async fn window_of(inference: &Inference, route: &Route, model: &str) -> u32 {
+    inference
+        .context_window(route, model)
+        .await
+        .unwrap_or(compaction::UNKNOWN_WINDOW)
+}
+
+/// How long to wait before trying failed attempt `attempt` (from 1) of a model call again, or
+/// `None` when it isn't tried again: it was the last of `MODEL_ATTEMPTS`, or its error isn't one
+/// that passes (a timeout already took up to 30 minutes; a refusal or a missing key would only
+/// repeat). A rate limit's own `Retry-After` wins; otherwise the wait doubles from `first`. Never
+/// longer than `MAX_RETRY_WAIT`.
+pub(super) fn retry_wait(err: &ChatError, attempt: u32, first: Duration) -> Option<Duration> {
+    if attempt >= MODEL_ATTEMPTS {
+        return None;
+    }
+    let wait = match err {
+        ChatError::RateLimited {
+            retry_after: Some(asked),
+            ..
+        } => *asked,
+        ChatError::RateLimited { .. } | ChatError::Unavailable(_) => {
+            first.saturating_mul(1 << (attempt - 1))
+        }
+        _ => return None,
+    };
+    Some(wait.min(MAX_RETRY_WAIT))
+}
+
+/// The notice before a retry. `streamed`: the failed attempt had sent some of its reply, which
+/// is dropped; the provider may bill it, and its cost isn't known.
+fn retry_notice(err: &ChatError, wait: Duration, attempt: u32, streamed: bool) -> String {
+    let seconds = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+    let dropped = if streamed {
+        " What it had sent is dropped; the provider may still bill it."
+    } else {
+        ""
+    };
+    format!(
+        "Trying the model call again in {seconds} s (attempt {} of {MODEL_ATTEMPTS}).{dropped} \
+         It failed: {err}",
+        attempt + 1
+    )
+}
+
+/// `time` in words: whole hours as hours, anything else in minutes.
+pub(super) fn hours_or_minutes(time: Duration) -> String {
+    let minutes = time.as_secs() / 60;
+    match (minutes / 60, minutes % 60) {
+        (1, 0) => "1 hour".to_owned(),
+        (hours, 0) if hours > 0 => format!("{hours} hours"),
+        _ => format!("{minutes} minutes"),
+    }
+}
+
+/// The reply a call cut by Stop leaves: the text and thinking that had streamed (blank is
+/// `None`), which is what the user saw. No tool calls: their arguments may be cut short, and a
+/// stored call would need a result. No native content: a thinking block without its signature
+/// can't be sent back. No token counts, and the session's `model`, since no reply reported them.
+pub(super) fn cut_reply(live: &Live, model: &str, cost: Option<UsdNanos>) -> Completion {
+    let kept = |streamed: &str| (!streamed.trim().is_empty()).then(|| streamed.to_owned());
+    Completion {
+        text: kept(&live.text),
+        thinking: kept(&live.thinking),
+        tool_calls: Vec::new(),
+        native: None,
+        model: model.to_owned(),
+        cost,
+        prompt_tokens: None,
+        completion_tokens: None,
+        cached_tokens: None,
+        cache_write_tokens: None,
+        finish_reason: FinishReason::Other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::Method;
+    use serde_json::Value;
+    use tokio::sync::Notify;
+
+    use super::*;
+    use crate::budget::AgentBudget;
+    use crate::chat::test_support::{
+        SEARCH, SESSION, STOPPED_UNPRICED, agent_budget, app, assert_valid, brief_by_hand, call,
+        calls_reply, delta, flagged, gated, harness, harness_limited, hire, keyless_openrouter,
+        kinds, make_foreman, notice_text, paused_of, read_prices_from_the_fake, results,
+        retrying_after, review_reply, streams_then_holds, text_reply, text_reply_with_tokens,
+        until, usd, vendor_model_prices,
+    };
+    use crate::chat_completions::fake::Reply;
+    use crate::pricing::PriceBook;
+
+    /// A 4xx/5xx answer with an OpenRouter-shaped error message.
+    fn failure(status: u16, message: &str) -> Reply {
+        Reply::json(status, json!({ "error": { "message": message } }))
+    }
+
+    #[tokio::test]
+    async fn a_rate_limited_call_is_tried_again_after_the_wait_it_asks_for() {
+        // Retry-After wins over the turn's own wait, which would outlast the test.
+        let limited = failure(429, "slow down").header("retry-after", "0");
+        let limits = retrying_after(Duration::from_secs(600));
+        let h = harness_limited(vec![limited, text_reply("done")], limits).await;
+        let entries = h.say("go").await;
+
+        assert_eq!(kinds(&entries), ["user", "notice", "assistant"]);
+        assert_eq!(
+            notice_text(&entries[1]),
+            "Trying the model call again in 0 s (attempt 2 of 4). It failed: the provider is \
+             limiting this key's rate: slow down"
+        );
+        assert_eq!(h.fake.seen().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_call_that_keeps_failing_ends_the_turn_after_four_attempts() {
+        let script = vec![
+            failure(503, "busy"),
+            failure(502, "busy"),
+            failure(429, "busy"),
+            failure(503, "still busy"),
+            text_reply("never sent"),
+        ];
+        let h = harness_limited(script, retrying_after(Duration::from_millis(1))).await;
+        let entries = h.say("go").await;
+
+        assert_eq!(h.fake.seen().len(), MODEL_ATTEMPTS as usize);
+        let notices: Vec<&str> = entries[1..].iter().map(notice_text).collect();
+        assert_eq!(
+            notices,
+            [
+                "Trying the model call again in 1 s (attempt 2 of 4). It failed: the model is \
+                 unavailable: busy",
+                "Trying the model call again in 1 s (attempt 3 of 4). It failed: the model is \
+                 unavailable: busy",
+                "Trying the model call again in 1 s (attempt 4 of 4). It failed: the provider \
+                 is limiting this key's rate: busy",
+                "The model call failed: the model is unavailable: still busy",
+            ]
+        );
+    }
+
+    #[test]
+    fn retries_wait_longer_each_time_up_to_a_minute_and_only_for_errors_that_pass() {
+        let first = Duration::from_secs(2);
+        let down = ChatError::Unavailable("down".into());
+        let waits: Vec<Option<Duration>> = (1..=4).map(|n| retry_wait(&down, n, first)).collect();
+        let secs = |s| Some(Duration::from_secs(s));
+        assert_eq!(waits, [secs(2), secs(4), secs(8), None]);
+        let asked = |s| ChatError::RateLimited {
+            message: "slow".into(),
+            retry_after: Some(Duration::from_secs(s)),
+        };
+        assert_eq!(retry_wait(&asked(5), 3, first), secs(5));
+        assert_eq!(retry_wait(&asked(3_600), 1, first), Some(MAX_RETRY_WAIT));
+        let unasked = ChatError::RateLimited {
+            message: "slow".into(),
+            retry_after: None,
+        };
+        assert_eq!(retry_wait(&unasked, 2, first), secs(4));
+        for lasting in [
+            ChatError::Timeout(Duration::from_secs(120)),
+            ChatError::Refused {
+                status: 400,
+                message: "bad".into(),
+            },
+            ChatError::BadResponse("junk".into()),
+            ChatError::PaymentRequired("broke".into()),
+            ChatError::NotConfigured(NotReady::NoKey("KEY")),
+        ] {
+            assert_eq!(retry_wait(&lasting, 1, first), None, "{lasting:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_call_is_not_tried_again() {
+        let script = vec![failure(400, "bad request"), text_reply("never sent")];
+        let h = harness_limited(script, retrying_after(Duration::ZERO)).await;
+        let entries = h.say("go").await;
+
+        assert_eq!(kinds(&entries), ["user", "notice"]);
+        assert_eq!(h.fake.seen().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_fails_mid_stream_is_dropped_and_tried_again() {
+        let failed = Reply::sse(&[
+            delta(json!({ "role": "assistant", "content": "Hal" })),
+            json!({ "error": { "code": 502, "message": "Provider disconnected" },
+                    "choices": [{ "index": 0, "delta": { "content": "" }, "finish_reason": "error" }] }),
+        ]);
+        let script = vec![failed, text_reply("Whole.")];
+        let h = harness_limited(script, retrying_after(Duration::ZERO)).await;
+        let entries = h.say("go").await;
+
+        assert_eq!(kinds(&entries), ["user", "notice", "assistant"]);
+        assert_eq!(
+            notice_text(&entries[1]),
+            "Trying the model call again in 0 s (attempt 2 of 4). What it had sent is dropped; \
+             the provider may still bill it. It failed: the model is unavailable: Provider \
+             disconnected"
+        );
+        let ChatEntry::Assistant { text, .. } = &entries[2] else {
+            panic!("expected the reply");
+        };
+        assert_eq!(text.as_deref(), Some("Whole."));
+    }
+
+    #[tokio::test]
+    async fn stop_during_a_retry_wait_ends_the_turn_without_another_call() {
+        let script = vec![failure(503, "busy"), text_reply("never sent")];
+        let h = harness_limited(script, retrying_after(Duration::from_secs(600))).await;
+        h.chat
+            .send(h.user, SESSION, "go".into(), None)
+            .await
+            .expect("turn starts");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while h.transcript().await.len() < 2 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the retry notice comes within 10 s");
+        h.chat.stop(h.user, SESSION).await.unwrap();
+        h.ended(SESSION).await;
+
+        let entries = h.transcript().await;
+        assert_eq!(kinds(&entries), ["user", "notice", "notice"]);
+        assert_eq!(notice_text(&entries[2]), "Stopped.");
+        assert_eq!(h.fake.seen().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn stop_during_a_model_call_cuts_it_and_the_next_message_works() {
+        let slot: Arc<std::sync::OnceLock<Arc<Chat>>> = Arc::new(std::sync::OnceLock::new());
+        let hook_slot = Arc::clone(&slot);
+        let h = harness(vec![
+            // Stopped as it arrives, and never answered.
+            calls_reply(&[
+                ("a", "history_search", SEARCH),
+                ("b", "history_search", SEARCH),
+            ])
+            .on_request(move || hook_slot.get().unwrap().stop_turn(SESSION))
+            .wait_for(Arc::new(Notify::new())),
+            text_reply("back again"),
+        ])
+        .await;
+        slot.set(Arc::clone(&h.chat)).ok().unwrap();
+
+        h.chat
+            .send(h.user, SESSION, "start something".into(), None)
+            .await
+            .unwrap();
+        h.ended(SESSION).await;
+        let entries = h.transcript().await;
+        // Nothing had streamed: an empty reply, which records the call.
+        assert_eq!(kinds(&entries), ["user", "assistant", "notice"]);
+        let ChatEntry::Assistant {
+            text,
+            thinking,
+            tool_calls,
+            cost,
+            ..
+        } = &entries[1]
+        else {
+            panic!()
+        };
+        assert_eq!((text, thinking, cost), (&None, &None, &None));
+        assert!(tool_calls.is_empty());
+        assert_eq!(notice_text(&entries[2]), STOPPED_UNPRICED);
+        let spend = h.chat.context(h.user, SESSION).await.unwrap().spend;
+        assert_eq!((spend.model_calls, spend.unpriced_calls), (1, 1));
+
+        let entries = h.say("hello again").await;
+        assert_eq!(kinds(&entries)[3..], ["user", "assistant"]);
+        assert_valid(&entries);
+        // The empty reply isn't sent back.
+        let roles: Vec<Value> = h
+            .request_messages(1)
+            .iter()
+            .map(|message| message["role"].clone())
+            .collect();
+        assert_eq!(roles, ["system", "user", "user"]);
+    }
+
+    #[tokio::test]
+    async fn stop_during_a_streamed_reply_cuts_the_call_and_keeps_what_streamed() {
+        let h = harness(vec![
+            streams_then_holds(&[
+                delta(json!({ "reasoning": "Greet." })),
+                delta(json!({ "content": "Hel" })),
+            ]),
+            text_reply("lo again."),
+        ])
+        .await;
+        h.chat
+            .send(h.user, SESSION, "hi".into(), None)
+            .await
+            .unwrap();
+        h.streamed(SESSION, "Hel").await;
+        h.chat.stop(h.user, SESSION).await.unwrap();
+        h.ended(SESSION).await;
+
+        let entries = h.transcript().await;
+        assert_eq!(kinds(&entries), ["user", "assistant", "notice"]);
+        let ChatEntry::Assistant {
+            text,
+            thinking,
+            tool_calls,
+            model,
+            cost,
+            prompt_tokens,
+            completion_tokens,
+            ..
+        } = &entries[1]
+        else {
+            panic!()
+        };
+        assert_eq!(
+            (text.as_deref(), thinking.as_deref()),
+            (Some("Hel"), Some("Greet."))
+        );
+        assert!(tool_calls.is_empty());
+        // No reply reported a model or usage: the session's model, unpriced.
+        assert_eq!(
+            (model.as_str(), cost, prompt_tokens, completion_tokens),
+            ("vendor/model", &None, &None, &None)
+        );
+        assert_eq!(notice_text(&entries[2]), STOPPED_UNPRICED);
+        // The request was dropped: the fake sees its connection close.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while h.fake.abandoned() == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the call's connection was closed");
+
+        // The model sees the cut reply as its own, so it can carry on from it.
+        let entries = h.say("go on").await;
+        assert_eq!(kinds(&entries)[3..], ["user", "assistant"]);
+        assert_eq!(
+            h.request_messages(1)[2],
+            json!({ "role": "assistant", "content": "Hel" })
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_while_a_tool_call_streams_keeps_the_text_and_no_call() {
+        let h = harness(vec![streams_then_holds(&[
+            delta(json!({ "content": "Let me check" })),
+            delta(json!({ "tool_calls": [{ "index": 0, "id": "c1", "type": "function",
+                                           "function": { "name": "history_search", "arguments": "{\"pattern\":" } }] })),
+            // Text after the call's first part, so the test knows that part has arrived.
+            delta(json!({ "content": "." })),
+        ])])
+        .await;
+        h.chat
+            .send(h.user, SESSION, "go".into(), None)
+            .await
+            .unwrap();
+        h.streamed(SESSION, "Let me check.").await;
+        h.chat.stop(h.user, SESSION).await.unwrap();
+        h.ended(SESSION).await;
+
+        let entries = h.transcript().await;
+        assert_eq!(kinds(&entries), ["user", "assistant", "notice"]);
+        let ChatEntry::Assistant {
+            text, tool_calls, ..
+        } = &entries[1]
+        else {
+            panic!()
+        };
+        assert_eq!(text.as_deref(), Some("Let me check."));
+        assert!(tool_calls.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_has_arrived_is_kept_whole_when_stop_comes_while_it_is_priced() {
+        let slot: Arc<std::sync::OnceLock<Arc<Chat>>> = Arc::new(std::sync::OnceLock::new());
+        let hook_slot = Arc::clone(&slot);
+        let models = Reply::json(
+            200,
+            json!({ "data": [{ "id": "claude-haiku-5-5" }], "has_more": false }),
+        );
+        let claude = Reply::json(
+            200,
+            json!({
+                "type": "message",
+                "model": "claude-haiku-5-5-20261007",
+                "content": [
+                    { "type": "tool_use", "id": "toolu_a", "name": "history_search", "input": { "pattern": "x" } },
+                    { "type": "tool_use", "id": "toolu_b", "name": "history_search", "input": { "pattern": "x" } },
+                ],
+                "stop_reason": "tool_use",
+                "usage": { "input_tokens": 30, "output_tokens": 5 },
+            }),
+        );
+        // OpenRouter's catalog, read to price the reply: Stop lands while it is read.
+        let catalog = Reply::json(200, json!({ "data": [] }))
+            .on_request(move || hook_slot.get().unwrap().stop_turn(SESSION));
+        let mut h = harness(vec![models, claude, catalog]).await;
+        // Unlike the harness's, this price book reads the fake.
+        let keys = Keys::detached(&[(crate::anthropic::KEY_VAR, "sk-ant-test")]);
+        let catalog_reader = OpenRouter::new(h.fake.base.clone(), Arc::clone(&keys)).unwrap();
+        let base = h.fake.base.clone();
+        let inference = Inference::new(
+            keys,
+            PriceBook::new(Arc::new(catalog_reader)),
+            "vendor/model".into(),
+            Arc::clone(&h.chat.env.machines),
+            move |_| Some(base.clone()),
+        );
+        h.chat = Arc::new(Chat::new(
+            h.db.clone(),
+            Arc::new(inference),
+            keyless_openrouter(),
+            Arc::clone(&h.chat.env.machines),
+            DEFAULT_MAX_TURNS,
+        ));
+        slot.set(Arc::clone(&h.chat)).ok().unwrap();
+        let fields = json!({ "provider": "anthropic", "model": "claude-haiku-5-5" });
+        let uri = format!("/sessions/{SESSION}");
+        let (status, _) = call(&app(&h), Method::PATCH, &uri, Some(fields)).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let entries = h.say("start something").await;
+        assert_eq!(
+            kinds(&entries),
+            ["user", "assistant", "tool_result", "tool_result", "notice"]
+        );
+        let ChatEntry::Assistant { tool_calls, .. } = &entries[1] else {
+            panic!()
+        };
+        assert_eq!(tool_calls.len(), 2);
+        for result in &entries[2..4] {
+            let ChatEntry::ToolResult {
+                output, is_error, ..
+            } = result
+            else {
+                panic!()
+            };
+            assert!(*is_error && output.contains("stopped"), "{output}");
+        }
+        assert_eq!(notice_text(&entries[4]), "Stopped.");
+        assert_eq!(h.fake.seen().len(), 3, "no model call after the stop");
+    }
+
+    #[tokio::test]
+    async fn a_cut_reply_from_a_local_model_costs_nothing() {
+        let h = harness(vec![streams_then_holds(&[delta(
+            json!({ "content": "Hel" }),
+        )])])
+        .await;
+        let fields = json!({ "provider": "ollama", "model": "llama3.2:3b" });
+        let uri = format!("/sessions/{SESSION}");
+        let (status, _) = call(&app(&h), Method::PATCH, &uri, Some(fields)).await;
+        assert_eq!(status, StatusCode::OK);
+        h.chat
+            .send(h.user, SESSION, "hi".into(), None)
+            .await
+            .unwrap();
+        h.streamed(SESSION, "Hel").await;
+        h.chat.stop(h.user, SESSION).await.unwrap();
+        h.ended(SESSION).await;
+
+        let entries = h.transcript().await;
+        assert_eq!(kinds(&entries), ["user", "assistant", "notice"]);
+        let ChatEntry::Assistant { cost, .. } = &entries[1] else {
+            panic!()
+        };
+        assert_eq!(cost.map(UsdNanos::nanos), Some(0));
+        assert_eq!(notice_text(&entries[2]), "Stopped.");
+    }
+
+    #[test]
+    fn a_cut_reply_keeps_only_streamed_text_that_isnt_blank() {
+        // Blank text is dropped, as `anthropic::message_from` drops a whole reply's.
+        let live = Live {
+            call: 1,
+            thinking: "Hm.".into(),
+            text: "\n\n ".into(),
+            ..Live::default()
+        };
+        let cut = cut_reply(&live, "vendor/model", None);
+        assert_eq!((cut.text, cut.thinking.as_deref()), (None, Some("Hm.")));
+    }
+
+    #[tokio::test]
+    async fn shutdown_during_a_streamed_reply_cuts_it_and_keeps_what_streamed() {
+        let h = harness(vec![streams_then_holds(&[delta(
+            json!({ "content": "Hel" }),
+        )])])
+        .await;
+        h.chat
+            .send(h.user, SESSION, "go".into(), None)
+            .await
+            .unwrap();
+        h.streamed(SESSION, "Hel").await;
+
+        // Well inside `SHUTDOWN_GRACE`, which a turn waiting for its reply would use up.
+        tokio::time::timeout(Duration::from_secs(1), h.chat.shutdown())
+            .await
+            .expect("shutdown cuts the call instead of waiting for it");
+        let entries = h.transcript().await;
+        assert_eq!(kinds(&entries), ["user", "assistant", "notice"]);
+        let ChatEntry::Assistant { text, .. } = &entries[1] else {
+            panic!()
+        };
+        assert_eq!(text.as_deref(), Some("Hel"));
+        assert_eq!(
+            notice_text(&entries[2]),
+            "Stopped as the server shut down while the model was replying; the call's cost \
+             wasn't reported."
+        );
+        assert_eq!(h.chat.running_turns(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_model_error_writes_a_notice_and_the_transcript_stays_valid() {
+        let h = harness(vec![
+            Reply::json(
+                402,
+                json!({ "error": { "code": 402, "message": "Insufficient credits" } }),
+            ),
+            text_reply("fine now"),
+        ])
+        .await;
+        let entries = h.say("hi").await;
+        assert_eq!(kinds(&entries), ["user", "notice"]);
+        let text = notice_text(&entries[1]);
+        assert!(
+            text.contains("out of credits") && text.contains("Insufficient credits"),
+            "{text}"
+        );
+
+        let entries = h.say("again").await;
+        assert_eq!(kinds(&entries), ["user", "notice", "user", "assistant"]);
+        // The failed turn's user message is still part of the conversation the model sees.
+        let messages = h.request_messages(1);
+        assert_eq!(messages[1]["content"], "hi");
+        assert_eq!(messages[2]["content"], "again");
+    }
+
+    /// What a compaction leaves in the transcript after "first" (answered at length) and "second".
+    const COMPACTED: [&str; 7] = [
+        "user",
+        "system",
+        "assistant",
+        "user",
+        "compaction",
+        "system",
+        "assistant",
+    ];
+
+    #[tokio::test]
+    async fn a_conversation_near_the_window_is_compacted_before_the_call() {
+        // 25,000 tokens of answer, reported as 120,000: past the assumed window's threshold.
+        let long = "a".repeat(100_000);
+        let h = harness(vec![
+            text_reply_with_tokens(&long, 120_000, 20),
+            text_reply("Summary of it."),
+            text_reply("done"),
+        ])
+        .await;
+        h.say("first").await;
+        h.say("second").await;
+
+        assert_eq!(kinds(&h.full_transcript_of(SESSION).await), COMPACTED);
+        // The summary call: its own instructions, the part before the long answer, no tools.
+        let summary_call = h.request_messages(1);
+        assert_eq!(summary_call[0]["content"], compaction::SUMMARY_PROMPT);
+        assert_eq!(
+            summary_call[1]["content"],
+            "<conversation>\n[User]: first\n</conversation>"
+        );
+        assert!(h.fake.seen()[1].body.get("tools").is_none());
+        // Then the call it made room for: the summary, the request the cut fell inside of, and
+        // what was kept.
+        let after = h.request_messages(2);
+        // The summary ends saying the rest can still be found (`compaction::RECALL_NOTE`).
+        let summary = format!("Summary of it.{}", compaction::RECALL_NOTE);
+        assert_eq!(
+            after[1]["content"],
+            compaction::summary_message(&summary).as_str()
+        );
+        assert_eq!(after[2]["content"], "first");
+        assert_eq!(after[3]["content"], long.as_str());
+        assert_eq!(after.last().unwrap()["content"], "second");
+        // The summary call counts in the spend and shows among the calls.
+        let (_, context) = call(
+            &app(&h),
+            Method::GET,
+            &format!("/sessions/{SESSION}/context"),
+            None,
+        )
+        .await;
+        assert_eq!(context["spend"]["model_calls"], 3);
+        let summaries: Vec<&Value> = context["calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|call| &call["summary"])
+            .collect();
+        // Newest first: the reply, the summary, the first reply.
+        assert_eq!(summaries, [&json!(false), &json!(true), &json!(false)]);
+    }
+
+    /// A summary call that writes nothing still counts in the spend: its empty reply is stored,
+    /// where no request sends it, and the turn stops with a notice.
+    #[tokio::test]
+    async fn a_summary_call_that_writes_nothing_still_counts_in_the_spend() {
+        let long = "a".repeat(100_000);
+        let h = harness(vec![
+            text_reply_with_tokens(&long, 120_000, 20),
+            text_reply(" "),
+        ])
+        .await;
+        h.say("first").await;
+        h.say("second").await;
+
+        let entries = h.full_transcript_of(SESSION).await;
+        assert_eq!(
+            kinds(&entries),
+            ["user", "system", "assistant", "user", "assistant", "notice"]
+        );
+        assert_eq!(
+            notice_text(entries.last().unwrap()),
+            "Stopped: the conversation is too long for vendor/model, and compacting it failed: \
+             the model wrote no summary (finish reason: Stop)."
+        );
+        let (_, context) = call(
+            &app(&h),
+            Method::GET,
+            &format!("/sessions/{SESSION}/context"),
+            None,
+        )
+        .await;
+        assert_eq!(context["spend"]["model_calls"], 2);
+        let history =
+            h.db.call(|conn| chat_store::history(conn, SESSION))
+                .await
+                .unwrap();
+        assert_eq!(history.messages.len(), 3, "first, its answer, second");
+    }
+
+    #[tokio::test]
+    async fn a_call_refused_as_too_long_is_compacted_and_made_again() {
+        let long = "a".repeat(100_000);
+        let h = harness(vec![
+            text_reply(&long),
+            failure(400, "prompt is too long: 210000 tokens > 200000 maximum"),
+            text_reply("Summary."),
+            text_reply("done"),
+        ])
+        .await;
+        h.say("first").await;
+        h.say("second").await;
+
+        assert_eq!(kinds(&h.full_transcript_of(SESSION).await), COMPACTED);
+        assert_eq!(h.fake.seen().len(), 4);
+        let summary = format!("Summary.{}", compaction::RECALL_NOTE);
+        assert_eq!(
+            h.request_messages(3)[1]["content"],
+            compaction::summary_message(&summary).as_str()
+        );
+    }
+
+    /// After a compaction the model finds what only the compacted part held, reads it word for
+    /// word, and is told when an id isn't in the conversation. Before one, a search says there
+    /// is nothing to search.
+    #[tokio::test]
+    async fn after_a_compaction_the_history_tools_find_and_read_what_it_took_out() {
+        let long = "a".repeat(100_000);
+        let early = [("h0", "history_search", r#"{"pattern":"x"}"#)];
+        let later = [
+            ("h1", "history_search", r#"{"pattern":"code word"}"#),
+            ("h2", "history_read", r#"{"from":1,"limit":2}"#),
+            ("h3", "history_read", r#"{"from":999}"#),
+        ];
+        let h = harness(vec![
+            calls_reply(&early),
+            text_reply("Noted."),
+            text_reply_with_tokens(&long, 120_000, 20),
+            text_reply("Summary."),
+            calls_reply(&later),
+            text_reply("It was PLUM."),
+        ])
+        .await;
+        h.say("The code word is PLUM.").await; // 1, and its system entry 2
+        h.say("next").await;
+        // Compacted: everything before the long reply, which is kept with its request.
+        let entries = h.say("What was the code word?").await;
+
+        let got = results(&entries);
+        assert_eq!(got.len(), 4, "{got:?}");
+        assert_eq!(
+            got[0].1,
+            "Nothing in this conversation has been compacted: all of it is still in your \
+             context."
+        );
+        let (search, read, missing) = (&got[1].1, &got[2].1, &got[3]);
+        assert!(
+            search.starts_with("1 entry of what was compacted, newest first:\n#1 user, "),
+            "{search}"
+        );
+        assert!(search.contains(": The code word is PLUM.\n"), "{search}");
+        assert!(read.starts_with("#1 user, "), "{read}");
+        assert!(
+            read.contains("\nThe code word is PLUM.\n\n#3 reply, "),
+            "{read}"
+        );
+        assert!(
+            read.ends_with("\n[call] history_search {\"pattern\":\"x\"}\n\n(Read on with from 4.)"),
+            "{read}"
+        );
+        assert!(
+            missing.2
+                && missing
+                    .1
+                    .starts_with("there is no entry #999 in this conversation"),
+            "{missing:?}"
+        );
+        // The summary the model was sent says the tools are there.
+        let summary = format!("Summary.{}", compaction::RECALL_NOTE);
+        assert_eq!(
+            h.request_messages(4)[1]["content"],
+            compaction::summary_message(&summary).as_str()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_second_refusal_for_length_in_a_turn_ends_it() {
+        let long = "a".repeat(100_000);
+        let too_long = || failure(400, "prompt is too long: 210000 tokens > 200000 maximum");
+        let h = harness(vec![
+            text_reply(&long),
+            too_long(),
+            text_reply("Summary."),
+            too_long(),
+            text_reply("never sent"),
+        ])
+        .await;
+        h.say("first").await;
+        h.say("second").await;
+
+        let entries = h.full_transcript_of(SESSION).await;
+        assert_eq!(kinds(&entries)[4..], ["compaction", "system", "notice"]);
+        assert_eq!(
+            notice_text(entries.last().unwrap()),
+            "The model call failed: the request was refused (400): prompt is too long: 210000 \
+             tokens > 200000 maximum"
+        );
+        assert_eq!(h.fake.seen().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn context_compact_compacts_once_the_step_is_done_and_the_turn_goes_on() {
+        let long = "a".repeat(100_000);
+        let h = harness(vec![
+            text_reply(&long),
+            calls_reply(&[
+                ("c1", "context_compact", r#"{"focus":"the plan"}"#),
+                ("c2", "history_search", SEARCH),
+            ]),
+            text_reply("Summary."),
+            text_reply("done"),
+        ])
+        .await;
+        h.say("first").await;
+        let entries = h.say("second").await;
+
+        let got = results(&entries);
+        assert_eq!(
+            (got[0].1.as_str(), got[0].2),
+            (compaction::COMPACT_SCHEDULED, false)
+        );
+        assert_eq!(
+            got[1].1,
+            tools::NOTHING_COMPACTED,
+            "the step finished first"
+        );
+        let summary_request = h.request_messages(2);
+        assert!(
+            summary_request[1]["content"]
+                .as_str()
+                .unwrap()
+                .ends_with("</conversation>\n\nAdditional focus: the plan")
+        );
+        let after = h.request_messages(3);
+        assert!(
+            after[1]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("The conversation before this point was compacted"),
+            "{after:?}"
+        );
+        let kinds = kinds(&h.full_transcript_of(SESSION).await);
+        assert_eq!(
+            kinds[kinds.len() - 5..],
+            [
+                "tool_result",
+                "tool_result",
+                "compaction",
+                "system",
+                "assistant"
+            ]
+        );
+        assert_eq!(
+            h.fake.seen().len(),
+            4,
+            "no message from the user was needed"
+        );
+    }
+
+    #[tokio::test]
+    async fn context_compact_in_a_short_chat_answers_that_there_is_nothing_to_compact() {
+        let h = harness(vec![
+            calls_reply(&[("c1", "context_compact", "{}")]),
+            text_reply("ok"),
+        ])
+        .await;
+        let entries = h.say("hello").await;
+
+        assert_eq!(
+            results(&entries),
+            [("c1".into(), compaction::NOTHING_TO_COMPACT.into(), true)]
+        );
+        assert_eq!(
+            kinds(&entries)[1..],
+            ["assistant", "tool_result", "assistant"]
+        );
+        assert_eq!(h.fake.seen().len(), 2, "no summary call");
+    }
+
+    #[tokio::test]
+    async fn past_half_of_what_fits_the_steps_first_result_ends_with_a_context_note() {
+        // The window is assumed (128k), less the 16,384 kept for the reply: 111,616 fit.
+        let h = harness(vec![
+            text_reply_with_tokens("ok", 60_000, 10),
+            calls_reply(&[
+                ("c1", "history_search", SEARCH),
+                ("c2", "history_search", SEARCH),
+            ]),
+            text_reply("done"),
+        ])
+        .await;
+        h.say("first").await;
+        let got = results(&h.say("second").await);
+
+        let note = "[Context: 53% of what fits before compaction (60k of 112k tokens). Compact at \
+                    a natural break with context_compact.]";
+        assert_eq!(got[0].1, format!("{}\n\n{note}", tools::NOTHING_COMPACTED));
+        assert_eq!(got[1].1, tools::NOTHING_COMPACTED, "only the first result");
+    }
+
+    /// A reply that calls `history_search` once and reports costing `cost` dollars.
+    fn search_costing(cost: f64) -> Reply {
+        Reply::json(
+            200,
+            json!({
+                "model": "vendor/model-answered",
+                "choices": [{ "index": 0, "finish_reason": "tool_calls", "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{ "id": "c1", "type": "function",
+                                     "function": { "name": "history_search", "arguments": SEARCH } }],
+                } }],
+                "usage": { "prompt_tokens": 100, "completion_tokens": 20, "cost": cost },
+            }),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_chat_stops_before_a_call_its_allowance_cant_hold_and_your_next_message_renews_it() {
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            search_costing(0.006),
+            text_reply("Done."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 10_000_000).await;
+
+        // The first call fits $0.01; the second, after $0.006 spent, can't.
+        let entries = h.say("go").await;
+        assert_eq!(
+            kinds(&entries),
+            ["user", "assistant", "tool_result", "notice"]
+        );
+        let notice = notice_text(&entries[3]);
+        assert!(
+            notice.starts_with("Stopped: the next call could cost up to $0.00"),
+            "{notice}"
+        );
+        assert!(
+            notice.ends_with(
+                "and this chat's allowance of $0.01 per message has $0.004 left. Send a message \
+                 to go on."
+            ),
+            "{notice}"
+        );
+        assert_eq!(h.fake.seen().len(), 2, "the price list and one call");
+        assert_eq!(paused_of(&h, SESSION).await, Some(Paused::Budget));
+        assert_eq!(
+            agent_budget(&h, SESSION).await,
+            Some(AgentBudget {
+                budget: usd(10_000_000),
+                spent: usd(6_000_000),
+                reserved: UsdNanos::ZERO,
+                left: usd(4_000_000),
+                capped_by: None,
+            })
+        );
+
+        // No raise: the message starts a fresh allowance, of which the reply spent $0.0000125.
+        let entries = h.say("go on").await;
+        assert_eq!(kinds(&entries)[4..], ["user", "assistant"]);
+        assert_eq!(h.fake.seen().len(), 3);
+        assert_eq!(paused_of(&h, SESSION).await, None);
+        assert_eq!(
+            agent_budget(&h, SESSION).await.map(|b| (b.spent, b.left)),
+            Some((usd(12_500), usd(10_000_000 - 12_500)))
+        );
+
+        // Config changes this chat's allowance.
+        let uri = format!("/sessions/{SESSION}");
+        let raise = Some(json!({ "budget": 20_000_000 }));
+        let (status, body) = call(&app(&h), Method::PATCH, &uri, raise).await;
+        assert_eq!(
+            (status, &body["budget"]),
+            (StatusCode::OK, &json!(20_000_000))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_model_whose_price_isnt_known_is_refused_to_a_foreman_and_runs_in_a_plain_chat() {
+        // The harness's price list can't be read.
+        let h = harness(vec![text_reply("Plain.")]).await;
+        let plain = h.new_session("vendor/model").await;
+        make_foreman(&h, SESSION, 10_000_000).await;
+
+        let entries = h.say("go").await;
+        assert_eq!(kinds(&entries), ["user", "notice"]);
+        let notice = notice_text(&entries[1]);
+        assert!(
+            notice.starts_with(
+                "Stopped: what a call to vendor/model could cost isn't known, so this chat's \
+                 budget can't hold it: OpenRouter's price list "
+            ),
+            "{notice}"
+        );
+        assert!(h.fake.seen().is_empty());
+
+        let entries = h.say_in(plain, "go").await;
+        assert_eq!(kinds(&entries), ["user", "assistant"]);
+        assert_eq!(agent_budget(&h, plain).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_call_in_flight_holds_its_worst_case_until_its_reply_takes_its_place() {
+        let g = gated(vec![text_reply("Done.")]);
+        let mut script = vec![vendor_model_prices()];
+        script.extend(g.replies);
+        let mut h = harness(script).await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 10_000_000).await;
+
+        h.chat
+            .send(h.user, SESSION, "go".into(), None)
+            .await
+            .unwrap();
+        g.arrived.wait(0).await;
+        let held = agent_budget(&h, SESSION).await.unwrap();
+        // The prompt's price, with its tools, and the reply limit's: most of the budget.
+        assert!(
+            (usd(5_000_000)..usd(10_000_000)).contains(&held.reserved),
+            "{held:?}"
+        );
+        assert_eq!(
+            (held.spent, held.left),
+            (UsdNanos::ZERO, usd(10_000_000 - held.reserved.nanos()))
+        );
+
+        g.gates[0].notify_one();
+        h.chat.wait_for_turn(SESSION).await;
+        // The reply reported $0.0000125.
+        assert_eq!(
+            agent_budget(&h, SESSION).await,
+            Some(AgentBudget {
+                budget: usd(10_000_000),
+                spent: usd(12_500),
+                reserved: UsdNanos::ZERO,
+                left: usd(10_000_000 - 12_500),
+                capped_by: None,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stored_reply_lets_go_of_its_hold_before_its_tool_calls_run() {
+        let hello = json!({ "command": "echo hello" }).to_string();
+        // The sentinel's first stage, held while the test looks.
+        let screen = gated(vec![flagged()]);
+        let mut script = vec![
+            vendor_model_prices(),
+            calls_reply(&[("s1", "shell_run", &hello)]),
+        ];
+        script.extend(screen.replies);
+        script.extend([review_reply("deny", "high"), text_reply("Understood.")]);
+        let mut h = harness(script).await;
+        read_prices_from_the_fake(&mut h);
+        // Room for the Director's prompt and tools at the fake's prices, about $0.005 of it.
+        make_foreman(&h, SESSION, 20_000_000).await;
+        let ws = h.files.path().join("ws");
+        let folders = json!([dunce::canonicalize(&ws).unwrap()]).to_string();
+        h.db.call(move |conn| {
+            conn.execute(
+                "UPDATE chat_sessions SET folders = ?1 WHERE id = ?2",
+                rusqlite::params![folders, SESSION],
+            )
+        })
+        .await
+        .unwrap();
+
+        h.chat
+            .send(h.user, SESSION, "say hello".into(), None)
+            .await
+            .unwrap();
+        screen.arrived.wait(0).await;
+        // The reply that asked for the call is stored with its cost, and holds nothing.
+        let between = agent_budget(&h, SESSION).await.unwrap();
+        assert_eq!(
+            (between.spent, between.reserved),
+            (usd(12_500), UsdNanos::ZERO)
+        );
+
+        screen.gates[0].notify_one();
+        h.chat.wait_for_turn(SESSION).await;
+        assert_eq!(
+            kinds(&h.transcript().await),
+            ["user", "assistant", "tool_result", "assistant"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_compaction_whose_call_the_budget_cant_hold_isnt_made() {
+        let long = "a".repeat(100_000);
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            text_reply(&long),
+            text_reply("ok"),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        h.say("first").await;
+        h.say("second").await;
+        // Its summary call can cost more than $0.005: its reply limit alone is 1000 tokens at $5
+        // per million.
+        make_foreman(&h, SESSION, 4_000_000).await;
+
+        let uri = format!("/sessions/{SESSION}/compact");
+        let (status, _) = call(&app(&h), Method::POST, &uri, Some(json!({}))).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        h.chat.wait_for_turn(SESSION).await;
+
+        let entries = h.transcript().await;
+        let notice = notice_text(entries.last().unwrap());
+        assert!(
+            notice.starts_with("Stopped: the next call could cost up to $0.0"),
+            "{notice}"
+        );
+        // Each reply cost $0.0000125, and only the one since the user's last message counts. A
+        // message alone can't make room for a call that costs more than the whole allowance.
+        assert!(
+            notice.ends_with(
+                "this chat's allowance of $0.004 per message has $0.0039875 left. Raise the \
+                 allowance, then send a message to go on."
+            ),
+            "{notice}"
+        );
+        assert_eq!(h.fake.seen().len(), 3, "no summary call");
+    }
+
+    #[tokio::test]
+    async fn a_worker_stops_at_its_foremans_allowance_when_that_has_less_left_than_its_budget() {
+        let mut h = harness(vec![vendor_model_prices()]).await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 10_000_000).await;
+        let worker = hire(&h, SESSION, "worker", 50_000_000).await;
+        // Since the user's message, the foreman's own calls have spent $0.006 of its $0.01.
+        h.db.call(|conn| {
+            conn.execute_batch(
+                "INSERT INTO chat_entries (session_id, kind, text) VALUES (1, 'user', 'hire one');
+                 INSERT INTO chat_entries
+                     (session_id, kind, model, provider, tool_calls, cost_nanos)
+                 VALUES (1, 'assistant', 'm', 'openrouter', '[]', 6000000);",
+            )
+        })
+        .await
+        .unwrap();
+
+        // A brief, not the user's word: a message from the user would renew the allowance.
+        brief_by_hand(&h, worker, SESSION).await;
+        h.chat.wait_for_turn(worker).await;
+        let entries = h.transcript_of(worker).await;
+        assert_eq!(kinds(&entries), ["user", "notice"]);
+        let notice = notice_text(&entries[1]);
+        assert!(
+            notice.ends_with(
+                "and the allowance of director #1 (test) of $0.01 per message has $0.004 left. \
+                 Send a message to go on."
+            ),
+            "{notice}"
+        );
+        assert_eq!(h.fake.seen().len(), 1, "only the price list");
+        let budget = agent_budget(&h, worker).await.unwrap();
+        assert_eq!(
+            (budget.left, budget.capped_by.map(|agent| agent.id)),
+            (usd(4_000_000), Some(SESSION))
+        );
+    }
+
+    #[tokio::test]
+    async fn of_two_workers_that_each_fit_alone_one_call_runs_and_the_other_stops() {
+        let g = gated(vec![text_reply("First.")]);
+        let mut script = vec![vendor_model_prices()];
+        script.extend(g.replies);
+        script.push(text_reply("Noted."));
+        let mut h = harness(script).await;
+        read_prices_from_the_fake(&mut h);
+        // Each call can cost $0.005 to $0.009: one fits the foreman's $0.01, two don't.
+        make_foreman(&h, SESSION, 10_000_000).await;
+        let first = hire(&h, SESSION, "worker", 10_000_000).await;
+        let second = hire(&h, SESSION, "worker", 10_000_000).await;
+
+        h.chat.send(h.user, first, "go".into(), None).await.unwrap();
+        g.arrived.wait(0).await;
+        let entries = h.say_in(second, "go too").await;
+        assert_eq!(kinds(&entries), ["user", "notice"]);
+        let notice = notice_text(&entries[1]);
+        assert!(
+            notice
+                .contains("and the allowance of director #1 (test) of $0.01 per message has $0.00"),
+            "{notice}"
+        );
+        // Its report wakes the foreman, whose call doesn't fit either while the first holds.
+        until(&h, SESSION, &["user", "notice"]).await;
+
+        g.gates[0].notify_one();
+        h.chat.wait_for_turn(first).await;
+        assert_eq!(kinds(&h.transcript_of(first).await), ["user", "assistant"]);
+        // The first's report wakes the foreman again, and now its call fits.
+        until(&h, SESSION, &["user", "notice", "user", "assistant"]).await;
+        h.chat.wait_idle().await;
+        let foreman = agent_budget(&h, SESSION).await.unwrap();
+        assert_eq!(
+            (foreman.spent, foreman.reserved),
+            (usd(25_000), UsdNanos::ZERO)
+        );
+    }
+}
