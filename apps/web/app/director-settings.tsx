@@ -3,23 +3,9 @@ import { Link } from "react-router";
 import type { AsksGoTo } from "./bindings/AsksGoTo";
 import type { Compactor } from "./bindings/Compactor";
 import type { ModelTiers } from "./bindings/ModelTiers";
-import type { Note } from "./bindings/Note";
-import type { WikiPages } from "./bindings/WikiPages";
 import { useShell } from "./shell-state";
 import { Loaded, useLoad } from "./load";
-import { wikiHref } from "./wiki-list";
-
-/** Longest note the Director writes (notes.rs `MAX_NOTE_CHARS`); a longer one is cut in prompts. */
-const MAX_NOTE_CHARS = 6000;
-
-/** The notes, in the order chats are told them, each with what it holds. */
-const NOTES: { name: Note; holds: string }[] = [
-  { name: "agents", holds: "Your standing instructions" },
-  { name: "soul", holds: "Who it is" },
-  { name: "user", holds: "What it knows of you" },
-  { name: "environment", holds: "Your setup" },
-  { name: "memory", holds: "What it keeps" },
-];
+import { promptHref } from "./prompt-view";
 
 /** Who answers a hired agent's ask first, as the menu names them. */
 const ASKS_GO_TO: { to: AsksGoTo; label: string }[] = [
@@ -97,19 +83,17 @@ function NumberSetting({
 /**
  * Settings → Director: what every chat with it shares (`/api/director`): the allowance a new chat
  * starts with, who answers its agents' asks and how many turns they run without you, when chats
- * are warned that their context is filling up, when and with what they compact, and its notes, pages of
- * your personal team's wiki under `notes/`, which open in the wiki's editor. Its tools are set in
+ * are warned that their context is filling up, and when and with what they compact. Its notes are
+ * edited in the Prompt tab. Its tools are set in
  * any chat's Config → Tools.
  */
 export function DirectorSettings() {
-  const { director, teams, setSettings } = useShell();
+  const { director, setSettings } = useShell();
   /** The dollars being typed; null while the field shows the saved allowance. */
   const [typed, setTyped] = useState<string | null>(null);
   /** The turns being typed; null while the field shows the saved number. */
   const [typedTurns, setTypedTurns] = useState<string | null>(null);
   const id = useId();
-  const personal = teams.status === "ready" ? (teams.data.find((team) => team.personal)?.id ?? null) : null;
-  const [pages, reloadPages] = useLoad<WikiPages>(personal === null ? null : `/teams/${personal}/wiki?prefix=notes/`);
   const [tiers] = useLoad<ModelTiers>("/models/tiers");
 
   const { settings } = director;
@@ -256,31 +240,13 @@ export function DirectorSettings() {
       </section>
       <section>
         <h3>Notes</h3>
-        <p className="muted small">Every chat with it is told them. Agents and soul are yours.</p>
-        <Loaded what="your notes" state={pages} retry={reloadPages} />
-        {personal !== null && (
-          <ul className="note-list">
-            {NOTES.map((note) => {
-              const path = `notes/${note.name}`;
-              const page = pages.status === "ready" ? pages.data.pages.find((p) => p.path === path) : undefined;
-              const size =
-                page === undefined || page.chars === 0
-                  ? "empty"
-                  : `${page.chars.toLocaleString()} / ${MAX_NOTE_CHARS.toLocaleString()}`;
-              return (
-                <li key={note.name}>
-                  <Link to={wikiHref(personal, path)} onClick={() => setSettings(null)}>
-                    {note.name}
-                  </Link>
-                  <span className="muted small">
-                    {" "}
-                    {note.holds} · {size}
-                  </span>
-                </li>
-              );
-            })}
-          </ul>
-        )}
+        <p className="muted small">
+          Edited in the{" "}
+          <Link to={promptHref("director", null)} onClick={() => setSettings(null)}>
+            Prompt tab
+          </Link>
+          .
+        </p>
       </section>
       <section>
         <h3>Tools</h3>

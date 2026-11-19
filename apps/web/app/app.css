@@ -573,6 +573,52 @@ pre.wiki-text {
 }
 
 /* The Agents page (routes/agents.tsx): asks you hold as cards, then the company as a tree. */
+/* The Prompt tab (routes/prompt.tsx): a part's cards, then the sizes. */
+.prompt-page section + section {
+  margin-top: 24px;
+}
+
+.prompt-card {
+  margin: 8px 0;
+  padding: 12px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.prompt-card h4 {
+  margin: 0 0 8px;
+}
+
+.prompt-fold summary {
+  cursor: pointer;
+}
+
+.prompt-chat {
+  margin: 6px 0;
+  padding-left: 18px;
+}
+
+.about-list {
+  margin: 0 0 8px;
+  padding: 0;
+  list-style: none;
+}
+
+.about-list li + li {
+  margin-top: 8px;
+}
+
+.about-list label {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.prompt-sizes {
+  margin-top: 24px;
+}
+
 .agents-page section + section {
   margin-top: 24px;
 }
@@ -2108,8 +2154,7 @@ tfoot :is(th, td) {
   width: 100%;
 }
 
-.agent-list,
-.note-list {
+.agent-list {
   margin: 0;
   padding-left: 18px;
 }

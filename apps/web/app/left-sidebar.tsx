@@ -10,6 +10,7 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
+  ScrollText,
   Settings,
   Star,
   StarOff,
@@ -25,6 +26,7 @@ import { timeAgo } from "./format";
 import { errorText, Loaded } from "./load";
 import { openLeft, setPrefs, usePrefs } from "./prefs";
 import type { SettingsTab } from "./settings-dialog";
+import { PromptList } from "./prompt-list";
 import { WikiList } from "./wiki-list";
 import { useShell } from "./shell-state";
 
@@ -53,11 +55,13 @@ export function LeftToggle() {
 /**
  * The left sidebar: a strip of square tabs, a column when collapsed and a row under the top bar
  * when expanded. Expanded, the open section's list fills the rest: the wiki's pages on the wiki,
- * the chats everywhere else.
+ * the agent kinds on the Prompt tab, the chats everywhere else.
  */
 export function LeftSidebar() {
   const { leftOpen } = usePrefs();
-  const onWiki = useLocation().pathname.startsWith("/wiki");
+  const { pathname } = useLocation();
+  const onWiki = pathname.startsWith("/wiki");
+  const onPrompt = pathname.startsWith("/prompt");
   const { waiting } = useShell();
   return (
     <>
@@ -81,8 +85,11 @@ export function LeftSidebar() {
             </span>
           )}
         </NavLink>
+        <NavLink to="/prompt" className="square" aria-label="Prompt" title="Prompt">
+          <ScrollText size={22} aria-hidden="true" />
+        </NavLink>
       </nav>
-      {leftOpen && <div className="panel">{onWiki ? <WikiList /> : <ChatList />}</div>}
+      {leftOpen && <div className="panel">{onWiki ? <WikiList /> : onPrompt ? <PromptList /> : <ChatList />}</div>}
     </>
   );
 }

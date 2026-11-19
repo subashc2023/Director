@@ -12,6 +12,7 @@ export default [
     route("chat/:id", "routes/chat-session.tsx"),
     route("wiki", "routes/wiki.tsx"),
     route("agents", "routes/agents.tsx"),
+    route("prompt", "routes/prompt.tsx"),
     route("*", "routes/not-found.tsx"),
   ]),
 ] satisfies RouteConfig;
