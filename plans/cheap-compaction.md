@@ -268,6 +268,16 @@ The four decisions above that are yours:
   48,000 characters of reply. Settings → Director → Context checked in headless Edge, desktop
   and phone. `compaction-warnings` and this fast-forwarded into `direct-providers` locally (16
   commits ahead of origin); not pushed or deployed. The paid check waits for your OK.
+- 2026-11-19: the paid check passed, $0.018 in all, on QA 7799 with the Anthropic and OpenRouter
+  keys. Two chats on Claude Haiku 5.5 read five 18,000-character files over two turns (53K
+  tokens), then were compacted by hand:
+  - **Cached:** the summary call's prompt was 53,489 tokens, 53,168 of them read from the cache
+    (all of the turn's last request, 53,170) and 317 written. Its input cost $0.0006 against
+    $0.0053 uncached. It called no tool and wrote a summary with every heading; asked afterwards
+    for a.txt's last line, the chat answered "CODE WORD: heron" from it.
+  - **Fast tier** (`qwen/qwen3.7-flash` on OpenRouter): one call on the summarized part's
+    transcript, 13,997 tokens, $0.00066, priced. Its summary is weaker: it calls each file 281
+    entries, and its next step is a reply already sent.
 
 ### Where the build differs from the plan
 
