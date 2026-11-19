@@ -445,7 +445,6 @@ mod tests {
         assert_eq!(
             sets,
             [
-                ("usage", "Usage"),
                 ("history", "History"),
                 ("wiki", "Wiki"),
                 ("notes", "Notes"),
@@ -478,7 +477,6 @@ mod tests {
             [
                 (false, false, false),
                 (false, false, false),
-                (false, false, false),
                 (false, false, true),
                 (true, false, false),
                 (true, false, false),
@@ -506,7 +504,6 @@ mod tests {
         assert_eq!(
             summary,
             [
-                ("usage_openrouter_credits", false),
                 ("history_search", false),
                 ("history_read", false),
                 ("wiki_list", false),
@@ -539,7 +536,7 @@ mod tests {
                 ("terminal_send", true)
             ]
         );
-        assert_eq!(body[4]["tools"].as_array().unwrap().len(), 5);
+        assert_eq!(body[3]["tools"].as_array().unwrap().len(), 5);
         assert!(
             tools
                 .iter()

@@ -2,7 +2,6 @@
 
 A chat's tools come in toolsets, each tool named `<toolset>_<verb>`. The user may hide a toolset from a chat, and sets each tool's policy: allow, ask (each call waits for the user) or deny.
 
-- usage: usage_openrouter_credits reads the OpenRouter credit balance and spend.
 - history: history_search and history_read find and read what compaction took out of the chat, or an agent's below it (director/compaction-and-recall).
 - wiki: wiki_list, wiki_read, wiki_search, wiki_write, wiki_edit and wiki_delete, which deletes a page and keeps its history (director/wiki).
 - notes, for a chat with the Director: notes_read, notes_write and notes_edit keep its notes, which every chat with it is told at its start: agents (the user's standing instructions), soul, user, environment and memory, each at most 6,000 characters. They are pages under `notes/` in the user's personal team's wiki. A hire is told agents and environment, a No memory chat agents and soul.
@@ -20,4 +19,4 @@ A chat's tools come in toolsets, each tool named `<toolset>_<verb>`. The user ma
 
 Some calls ask the user whatever their policy: a file tool's on a name the machine protects, such as a .env file or a key, a model's change to the wiki's `index`, `agents/` or `skills/` pages, a delete included, and a change to the agents or soul note, which are the user's. A shell_run or shell_start its policy allows is reviewed first by a separate model, which may refuse it or leave it to the user. When the user denies a call, its result says so: don't try another way around.
 
-Older names still work: get_budget, list_dir, read_file, search, write_file, edit_file, shell, delegate and overview.
+Older names still work: list_dir, read_file, search, write_file, edit_file, shell, delegate and overview.

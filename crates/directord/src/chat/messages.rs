@@ -370,10 +370,9 @@ mod tests {
     use super::*;
     use crate::chat::test_support::{
         SEARCH, SESSION, app, app_as, assert_valid, awaiting, call, calls_reply, dangling_call,
-        decide_call, decision, decision_uri, delta, fill, gated, harness, inference_at,
-        keyless_openrouter, kinds, messages_uri, notice_text, patch_tools, priced_harness, queue,
-        results, streams_then_holds, team_of, text_reply, texts, timed, vendor_model_prices,
-        wait_on, waiting,
+        decide_call, decision, decision_uri, delta, fill, gated, harness, inference_at, kinds,
+        messages_uri, notice_text, patch_tools, priced_harness, queue, results, streams_then_holds,
+        team_of, text_reply, texts, timed, vendor_model_prices, wait_on, waiting,
     };
     use crate::chat_completions::fake::FakeEndpoint;
     use crate::sessions::tests::{insert_user, owner};
@@ -454,7 +453,6 @@ mod tests {
         let chat = Arc::new(Chat::new(
             db.clone(),
             inference_at(&fake, Keys::detached(&[]), Arc::clone(&machines)),
-            keyless_openrouter(),
             machines,
             DEFAULT_MAX_TURNS,
         ));
@@ -681,7 +679,6 @@ mod tests {
             Chat::new(
                 h.db.clone(),
                 Arc::clone(&h.chat.inference),
-                keyless_openrouter(),
                 Arc::clone(&h.chat.env.machines),
                 DEFAULT_MAX_TURNS,
             )
@@ -1511,7 +1508,6 @@ mod tests {
         let chat = Arc::new(Chat::new(
             db.clone(),
             inference_at(&fake, Keys::detached(&[]), Arc::clone(&machines)),
-            keyless_openrouter(),
             machines,
             DEFAULT_MAX_TURNS,
         ));

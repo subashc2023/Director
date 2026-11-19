@@ -26,11 +26,9 @@ use crate::compaction;
 use crate::db::Db;
 use crate::fanout;
 use crate::machines::NewFolder;
-use crate::money::{PeriodSpend, UsdNanos};
+use crate::money::UsdNanos;
 use crate::notes::{self, NotesCall};
-use crate::openrouter::{Balance, Budget, KeyStatus, OpenRouter, OpenRouterError};
 use crate::sessions::Role;
-use crate::teams::Team;
 use crate::tiers::Tier;
 use crate::timers;
 use crate::web;
@@ -42,10 +40,6 @@ const MAX_ECHOED_NAME_CHARS: usize = 64;
 /// A validated tool call, grouped by how it runs.
 #[derive(Debug, PartialEq)]
 pub enum Tool {
-    /// Reads the OpenRouter balance and this key's spend and limits (see `get_budget`). It only
-    /// reads, so it runs outside any transaction: if the daemon dies before its result is stored,
-    /// running it again is harmless.
-    GetBudget,
     /// Works on a file or directory in the session's folders, on the machine that holds them
     /// (`director_machine::protocol::serve`).
     File(FileTool),
@@ -692,14 +686,6 @@ struct Toolset {
 /// In offer order: `specs` lists the tools in the same order.
 const TOOLSETS: &[Toolset] = &[
     Toolset {
-        id: "usage",
-        label: "Usage",
-        tools: &["usage_openrouter_credits"],
-        needs_folder: false,
-        hirers_only: false,
-        directors_only: false,
-    },
-    Toolset {
         id: "history",
         label: "History",
         tools: &["history_search", "history_read"],
@@ -827,8 +813,7 @@ pub const MEMORY_TOOLSETS: [&str; 3] = ["history", "notes", "wiki"];
 /// Names a model may still call a tool by, and the tool each is now: a chat under way keeps the
 /// names its system entry froze until its next one, stored calls keep theirs, and a machine's
 /// messages name its own tools ("use write_file"). Kept for good (`plans/superagent.md`, Phase 2).
-const RENAMED: [(&str, &str); 9] = [
-    ("get_budget", "usage_openrouter_credits"),
+const RENAMED: [(&str, &str); 8] = [
     ("list_dir", "files_list"),
     ("read_file", "files_read"),
     ("search", "files_search"),
@@ -957,7 +942,6 @@ impl ToolSettings {
 /// The tools the model is offered: each toolset's, in `TOOLSETS` order.
 pub fn specs() -> Vec<ToolSpec> {
     [
-        usage_specs,
         history_specs,
         wiki_specs,
         notes_specs,
@@ -975,16 +959,6 @@ pub fn specs() -> Vec<ToolSpec> {
     .into_iter()
     .flat_map(|toolset_specs| toolset_specs())
     .collect()
-}
-
-/// The `usage` toolset's tools, in the order `TOOLSETS` lists them.
-fn usage_specs() -> Vec<ToolSpec> {
-    vec![ToolSpec {
-        name: "usage_openrouter_credits".into(),
-        description: "Read the OpenRouter credit balance and this key's spend and spending limits."
-            .into(),
-        parameters: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
-    }]
 }
 
 /// The `history` toolset's tools, in the order `TOOLSETS` lists them.
@@ -1746,8 +1720,7 @@ const WRITING_TOOLS: [&str; 16] = [
 
 /// The few words a client shows for each tool. The model reads the tool's `description`
 /// instead, which also carries the rules for calling it.
-const SUMMARIES: [(&str, &str); 31] = [
-    ("usage_openrouter_credits", "Check credit balance and spend"),
+const SUMMARIES: [(&str, &str); 30] = [
     ("history_search", "Search what was compacted"),
     ("history_read", "Read earlier messages"),
     ("wiki_list", "List the team's wiki pages"),
@@ -1969,10 +1942,6 @@ impl Tool {
         };
         let invalid = |err: serde_json::Error| format!("invalid arguments for {name}: {err}");
         match name {
-            "usage_openrouter_credits" => {
-                serde_json::from_str::<NoArguments>(arguments).map_err(invalid)?;
-                Ok(Tool::GetBudget)
-            }
             "agents_delegate" => {
                 let args: DelegateArguments = serde_json::from_str(arguments).map_err(invalid)?;
                 Ok(Tool::Delegate(args.check()?))
@@ -2308,99 +2277,16 @@ fn cut(text: &str, max: usize) -> String {
     }
 }
 
-/// The `usage_openrouter_credits` tool: reads the balance and the key's status from OpenRouter with
-/// `team`'s keys (the chat's team), both at once. Each call has OpenRouter's own 20 s timeout.
-pub async fn get_budget(openrouter: &OpenRouter, team: Team) -> Outcome {
-    let (balance, key) = tokio::join!(openrouter.balance(team), openrouter.key_status(team));
-    budget_report(balance, key)
-}
-
-/// One section per OpenRouter call, each with its figures or the reason it failed (for example
-/// which key to set). An error only when both failed: half the picture is still an answer.
-fn budget_report(
-    balance: Result<Balance, OpenRouterError>,
-    key: Result<KeyStatus, OpenRouterError>,
-) -> Outcome {
-    let both_failed = balance.is_err() && key.is_err();
-    let credits = match balance {
-        Ok(balance) => json!({
-            "purchased": usd(balance.purchased),
-            "used": usd(balance.used),
-            "remaining": usd(balance.remaining),
-        }),
-        Err(err) => json!({ "error": err.to_string() }),
-    };
-    let this_key = match key {
-        Ok(key) => json!({
-            "spend_in_openrouter_credits": period(&key.spend),
-            "spend_charged_to_own_provider_keys": period(&key.byok_spend),
-            "limit": key.limit.map(|limit| json!({
-                "limit": usd(limit.limit),
-                "remaining": usd(limit.remaining),
-                "resets": limit.reset,
-                "includes_own_provider_keys": limit.includes_byok,
-            })),
-            "budget_that_blocks_first": key.effective_budget.as_ref().map(budget),
-            "free_model_requests_today": {
-                "used": key.free_model_requests_today.used,
-                "limit": key.free_model_requests_today.limit,
-            },
-        }),
-        Err(err) => json!({ "error": err.to_string() }),
-    };
-    let report = to_json(&json!({
-        "amounts": "US dollars, exact",
-        "openrouter_credits": credits,
-        "this_key": this_key,
-    }));
-    if both_failed {
-        Outcome::error(report)
-    } else {
-        Outcome::ok(report)
-    }
-}
-
-fn usd(amount: UsdNanos) -> String {
-    amount.to_string()
-}
-
-fn period(spend: &PeriodSpend) -> Value {
-    json!({
-        "today": usd(spend.today),
-        "this_week": usd(spend.this_week),
-        "this_month": usd(spend.this_month),
-        "all_time": usd(spend.all_time),
-    })
-}
-
-fn budget(budget: &Budget) -> Value {
-    json!({
-        "scope": budget.scope,
-        "limit": usd(budget.limit),
-        "spent": usd(budget.spent),
-        "remaining": usd(budget.remaining),
-        "resets": budget.reset,
-        "next_reset": budget.resets_at,
-        "includes_own_provider_keys": budget.includes_byok,
-    })
-}
-
-fn to_json(value: &impl serde::Serialize) -> String {
-    serde_json::to_string(value).expect("tool results serialize to JSON")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    use crate::openrouter::{FreeModelRequests, KeyLimit};
-
     #[test]
     fn parses_valid_calls() {
-        let budget = Ok(Tool::GetBudget);
-        assert_eq!(Tool::parse("usage_openrouter_credits", "{}"), budget);
-        assert_eq!(Tool::parse("usage_openrouter_credits", ""), budget);
-        assert_eq!(Tool::parse("usage_openrouter_credits", " \n"), budget);
+        let overview = Ok(Tool::Overview);
+        assert_eq!(Tool::parse("agents_overview", "{}"), overview);
+        assert_eq!(Tool::parse("agents_overview", ""), overview);
+        assert_eq!(Tool::parse("agents_overview", " \n"), overview);
         let wake = |minutes: u32, note: &str| {
             let arguments = json!({ "minutes": minutes, "note": note }).to_string();
             Tool::parse("wake_after", &arguments)
@@ -2442,98 +2328,6 @@ mod tests {
         );
     }
 
-    fn dollars(usd: f64) -> UsdNanos {
-        UsdNanos::from_usd(usd).unwrap()
-    }
-
-    fn spend(today: f64) -> PeriodSpend {
-        PeriodSpend {
-            today: dollars(today),
-            this_week: dollars(today * 2.0),
-            this_month: dollars(today * 3.0),
-            all_time: dollars(today * 4.0),
-        }
-    }
-
-    fn key_status() -> KeyStatus {
-        let weekly = Budget {
-            scope: "key".into(),
-            limit: dollars(10.0),
-            spent: dollars(2.5),
-            remaining: dollars(7.5),
-            reset: Some("weekly".into()),
-            resets_at: Some("2026-11-16T00:00:00Z".into()),
-            includes_byok: false,
-        };
-        KeyStatus {
-            label: "sk-or-v1-abc...xyz".into(),
-            is_free_tier: false,
-            spend: spend(0.000_042),
-            byok_spend: spend(1.25),
-            limit: Some(KeyLimit {
-                limit: dollars(10.0),
-                remaining: dollars(7.5),
-                reset: Some("weekly".into()),
-                includes_byok: false,
-            }),
-            budgets: vec![],
-            effective_budget: Some(weekly),
-            free_model_requests_today: FreeModelRequests {
-                used: 3,
-                limit: 1000,
-            },
-        }
-    }
-
-    #[test]
-    fn the_budget_report_shows_exact_dollars_for_both_sections() {
-        let balance = Balance {
-            purchased: dollars(20.0),
-            used: dollars(12.345),
-            remaining: dollars(7.655),
-        };
-        let outcome = budget_report(Ok(balance), Ok(key_status()));
-        assert!(!outcome.is_error);
-        let report: Value = serde_json::from_str(&outcome.output).unwrap();
-        assert_eq!(
-            report["openrouter_credits"],
-            json!({ "purchased": "20.00", "used": "12.345", "remaining": "7.655" })
-        );
-        let key = &report["this_key"];
-        assert_eq!(
-            key["spend_in_openrouter_credits"],
-            json!({ "today": "0.000042", "this_week": "0.000084", "this_month": "0.000126", "all_time": "0.000168" })
-        );
-        assert_eq!(key["spend_charged_to_own_provider_keys"]["today"], "1.25");
-        assert_eq!(key["limit"]["remaining"], "7.50");
-        assert_eq!(key["budget_that_blocks_first"]["spent"], "2.50");
-        assert_eq!(key["budget_that_blocks_first"]["resets"], "weekly");
-        assert_eq!(
-            key["free_model_requests_today"],
-            json!({ "used": 3, "limit": 1000 })
-        );
-        // The masked key label stays out: the model has no use for it.
-        assert!(!outcome.output.contains("sk-or-v1"));
-    }
-
-    #[test]
-    fn a_failed_section_says_why_and_only_two_failures_make_an_error() {
-        let unset = || OpenRouterError::NotConfigured {
-            env_var: "OPENROUTER_MANAGEMENT_KEY",
-        };
-        let half = budget_report(Err(unset()), Ok(key_status()));
-        assert!(!half.is_error);
-        let report: Value = serde_json::from_str(&half.output).unwrap();
-        let why = report["openrouter_credits"]["error"].as_str().unwrap();
-        assert!(why.contains("No OpenRouter Management key"), "{why}");
-        assert_eq!(report["this_key"]["limit"]["limit"], "10.00");
-
-        let none = budget_report(Err(unset()), Err(OpenRouterError::Timeout));
-        assert!(none.is_error);
-        let report: Value = serde_json::from_str(&none.output).unwrap();
-        assert!(report["this_key"]["error"].is_string());
-    }
-
     #[test]
     fn bad_calls_become_messages_for_the_model() {
         let cases = [
@@ -2550,9 +2344,12 @@ mod tests {
                 "unknown field",
             ),
             ("delete_everything", "{}", "unknown tool"),
-            // The Projects toolset is gone (migration 28), and so is the Calculator (35).
+            // The Projects toolset is gone (migration 28), and so are the Calculator (35) and
+            // Usage (50), by its old name too.
             ("list_projects", "{}", "unknown tool"),
             ("calculate", r#"{"expression":"1"}"#, "unknown tool"),
+            ("usage_openrouter_credits", "{}", "unknown tool"),
+            ("get_budget", "{}", "unknown tool"),
             (
                 "wake_after",
                 r#"{"minutes":0,"note":"x"}"#,
@@ -2581,10 +2378,10 @@ mod tests {
         }
         let err = Tool::parse("delete_everything", "{}").unwrap_err();
         assert!(
-            err.contains("usage_openrouter_credits, history_search, history_read, wiki_list"),
+            err.contains("the tools are history_search, history_read, wiki_list"),
             "{err}"
         );
-        let err = Tool::parse("usage_openrouter_credits", r#"{"x":1}"#).unwrap_err();
+        let err = Tool::parse("agents_overview", r#"{"x":1}"#).unwrap_err();
         assert!(err.contains("unknown field"), "{err}");
     }
 
@@ -2605,7 +2402,6 @@ mod tests {
         assert_eq!(
             names,
             [
-                "usage_openrouter_credits",
                 "history_search",
                 "history_read",
                 "wiki_list",
@@ -2642,9 +2438,9 @@ mod tests {
         assert_eq!(
             writes,
             [
-                false, false, false, false, false, false, true, true, true, false, true, true,
-                false, false, false, true, true, true, true, true, true, false, true, false, true,
-                false, false, false, true, true, true
+                false, false, false, false, false, true, true, true, false, true, true, false,
+                false, false, true, true, true, true, true, true, false, true, false, true, false,
+                false, false, true, true, true
             ]
         );
         assert!(specs().iter().all(|s| !s.description.is_empty()));
@@ -2693,31 +2489,18 @@ mod tests {
         ];
         assert_eq!(
             offered(&[]),
-            [
-                &["usage_openrouter_credits", "history_search", "history_read"][..],
-                &wiki,
-                &rest,
-            ]
-            .concat()
+            [&["history_search", "history_read"][..], &wiki, &rest].concat()
         );
         assert_eq!(
-            offered(&["usage", "models", "wake", "context", "web", "llm", "wiki"]),
+            offered(&["models", "wake", "context", "web", "llm", "wiki"]),
             ["history_search", "history_read"]
         );
         assert_eq!(
-            offered(&["history", "models", "wake", "context", "web", "llm", "wiki"]),
-            ["usage_openrouter_credits"]
-        );
-        assert_eq!(
-            offered(&[
-                "usage", "history", "models", "wake", "context", "web", "llm"
-            ]),
+            offered(&["history", "models", "wake", "context", "web", "llm"]),
             wiki
         );
-        assert_eq!(offered(&["usage", "history", "wiki"]), rest);
-        let all = [
-            "usage", "history", "models", "wake", "context", "web", "llm", "wiki",
-        ];
+        assert_eq!(offered(&["history", "wiki"]), rest);
+        let all = ["history", "models", "wake", "context", "web", "llm", "wiki"];
         assert!(offered(&all).is_empty());
     }
 
@@ -2730,9 +2513,7 @@ mod tests {
                 .collect()
         };
         // The tools every chat has, which these tests leave out to show the agents' alone.
-        let others = [
-            "usage", "history", "models", "wake", "context", "web", "llm", "wiki",
-        ];
+        let others = ["history", "models", "wake", "context", "web", "llm", "wiki"];
         assert_eq!(
             offered(&others, true),
             ["agents_delegate", "agents_overview", "agents_decide"]
@@ -2878,9 +2659,7 @@ mod tests {
                 .map(|s| s.name)
                 .collect()
         };
-        let all = [
-            "usage", "history", "models", "wake", "context", "web", "llm", "wiki",
-        ];
+        let all = ["history", "models", "wake", "context", "web", "llm", "wiki"];
         assert!(offered(&all, false).is_empty());
         assert_eq!(
             offered(&all, true),
@@ -2900,7 +2679,7 @@ mod tests {
         assert_eq!(
             offered(
                 &[
-                    "usage", "history", "models", "wake", "context", "web", "llm", "wiki", "files"
+                    "history", "models", "wake", "context", "web", "llm", "wiki", "files"
                 ],
                 true
             ),
@@ -2913,11 +2692,11 @@ mod tests {
             ]
         );
         let hidden = [
-            "usage", "history", "models", "wake", "context", "web", "llm", "wiki", "files",
-            "shell", "python", "terminal",
+            "history", "models", "wake", "context", "web", "llm", "wiki", "files", "shell",
+            "python", "terminal",
         ];
         assert!(offered(&hidden, true).is_empty());
-        assert!(needs_folder("files") && !needs_folder("usage"));
+        assert!(needs_folder("files") && !needs_folder("history"));
     }
 
     #[test]
@@ -2940,7 +2719,7 @@ mod tests {
             .collect();
         let offered: Vec<String> = specs().into_iter().map(|spec| spec.name).collect();
         assert_eq!(listed, offered);
-        assert_eq!(toolset_of("usage_openrouter_credits"), Some("usage"));
+        assert_eq!(toolset_of("history_search"), Some("history"));
         assert_eq!(toolset_of("frobnicate"), None);
     }
 
@@ -2977,14 +2756,15 @@ mod tests {
     #[test]
     fn hidden_toolsets_are_validated_deduplicated_and_sorted() {
         assert_eq!(
-            parse_hidden(&names(&["usage", "history", "usage"])).unwrap(),
-            names(&["history", "usage"])
+            parse_hidden(&names(&["wake", "history", "wake"])).unwrap(),
+            names(&["history", "wake"])
         );
         assert_eq!(parse_hidden(&[]).unwrap(), Vec::<String>::new());
         let err = parse_hidden(&names(&["history", "frobnicate"])).unwrap_err();
-        assert!(err.contains("frobnicate") && err.contains("usage"), "{err}");
-        // A tool's name is not a toolset's.
-        assert!(parse_hidden(&names(&["usage_openrouter_credits"])).is_err());
+        assert!(err.contains("frobnicate") && err.contains("wake"), "{err}");
+        // A tool's name is not a toolset's, and Usage is gone (migration 50).
+        assert!(parse_hidden(&names(&["history_search"])).is_err());
+        assert!(parse_hidden(&names(&["usage"])).is_err());
         assert!(parse_hidden(&["n".repeat(10_000)]).unwrap_err().len() < 300);
     }
 
@@ -2995,25 +2775,24 @@ mod tests {
         let bad = BTreeMap::from([("frobnicate".to_owned(), Policy::Deny)]);
         let err = check_policies(&bad).unwrap_err();
         assert!(
-            err.contains("frobnicate") && err.contains("usage_openrouter_credits"),
+            err.contains("frobnicate") && err.contains("history_search"),
             "{err}"
         );
 
         let settings = ToolSettings {
             hidden_toolsets: vec![],
-            tool_policies: BTreeMap::from([("usage_openrouter_credits".to_owned(), Policy::Deny)]),
+            tool_policies: BTreeMap::from([("wiki_list".to_owned(), Policy::Deny)]),
         };
-        assert_eq!(settings.policy("usage_openrouter_credits"), Policy::Deny);
+        assert_eq!(settings.policy("wiki_list"), Policy::Deny);
         assert_eq!(settings.policy("history_search"), Policy::Allow);
         // The shell is allowed like every other tool: the sentinel reviews its calls.
         assert_eq!(settings.policy("shell_run"), Policy::Allow);
         assert_eq!(
             settings.all_policies(),
             BTreeMap::from([
-                ("usage_openrouter_credits".to_owned(), Policy::Deny),
                 ("history_search".to_owned(), Policy::Allow),
                 ("history_read".to_owned(), Policy::Allow),
-                ("wiki_list".to_owned(), Policy::Allow),
+                ("wiki_list".to_owned(), Policy::Deny),
                 ("wiki_read".to_owned(), Policy::Allow),
                 ("wiki_search".to_owned(), Policy::Allow),
                 ("wiki_write".to_owned(), Policy::Allow),

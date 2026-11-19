@@ -941,6 +941,29 @@ const MIGRATIONS: &[&str] = &[
     ) STRICT;
     CREATE INDEX tool_spend_by_session ON tool_spend (session_id);
     CREATE INDEX tool_spend_by_team ON tool_spend (team_id);",
+    // 50: the Usage toolset is gone (`plans/cleanup.md`, C1): as migration 35 did for the
+    // Calculator, its id leaves the hidden toolsets and `usage_openrouter_credits` leaves the tool
+    // policies, the Director's and every chat's. A hidden list is sent back whole and checked
+    // (`tools::parse_hidden`), so one naming a toolset that doesn't exist would refuse every
+    // later change to it.
+    "UPDATE director_settings SET hidden_toolsets = (
+        SELECT json_group_array(h.value) FROM json_each(director_settings.hidden_toolsets) AS h
+        WHERE h.value <> 'usage')
+        WHERE EXISTS (SELECT 1 FROM json_each(director_settings.hidden_toolsets) AS h
+                      WHERE h.value = 'usage');
+    UPDATE director_settings
+        SET tool_policies = json_remove(tool_policies, '$.usage_openrouter_credits')
+        WHERE EXISTS (SELECT 1 FROM json_each(director_settings.tool_policies) AS p
+                      WHERE p.key = 'usage_openrouter_credits');
+    UPDATE chat_sessions SET hidden_toolsets = (
+        SELECT json_group_array(h.value) FROM json_each(chat_sessions.hidden_toolsets) AS h
+        WHERE h.value <> 'usage')
+        WHERE EXISTS (SELECT 1 FROM json_each(chat_sessions.hidden_toolsets) AS h
+                      WHERE h.value = 'usage');
+    UPDATE chat_sessions
+        SET tool_policies = json_remove(tool_policies, '$.usage_openrouter_credits')
+        WHERE EXISTS (SELECT 1 FROM json_each(chat_sessions.tool_policies) AS p
+                      WHERE p.key = 'usage_openrouter_credits');",
 ];
 
 /// The schema version this build writes: the number of migrations.
@@ -2816,7 +2839,7 @@ mod tests {
                      (id, user_id, team_id, title, model, role, budget_nanos, paused,
                       hidden_toolsets, tool_policies)
                  VALUES (2, 1, 1, 'Director', 'a/b', 'foreman', 20000000000, 'budget',
-                         '["usage"]', '{"files_write":"ask"}');
+                         '["files"]', '{"files_write":"ask"}');
              INSERT INTO chat_sessions
                      (id, user_id, team_id, title, model, role, budget_nanos, parent_id)
                  VALUES (3, 1, 1, 'Worker', 'a/b', 'worker', 300000000, 2);
@@ -2853,7 +2876,7 @@ mod tests {
                         || tool_policies FROM director_settings"
             ),
             [format!(
-                r#"1|{}|["usage"]|{{"files_write":"ask"}}"#,
+                r#"1|{}|["files"]|{{"files_write":"ask"}}"#,
                 crate::director::DEFAULT_ALLOWANCE_NANOS
             )]
         );
@@ -3048,6 +3071,63 @@ mod tests {
                 "{}",
                 r#"{"shell_run":"deny","shell_start":"deny"}"#,
                 r#"{"files_edit":"ask"}"#
+            ]
+        );
+    }
+
+    #[test]
+    fn migration_50_takes_the_usage_toolset_out_of_stored_tool_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("director.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        for sql in &MIGRATIONS[..49] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 49).unwrap();
+        conn.execute_batch(
+            r#"INSERT INTO users (id, email, name, password_hash)
+                 VALUES (1, 'a@x', 'A', 'x'), (2, 'b@x', 'B', 'x'), (3, 'c@x', 'C', 'x');
+             INSERT INTO director_settings (user_id, hidden_toolsets, tool_policies)
+                 VALUES (1, '["files","usage","wake"]',
+                         '{"files_write":"ask","usage_openrouter_credits":"deny"}'),
+                        (2, '["usage"]', '{"usage_openrouter_credits":"ask"}'),
+                        (3, '["history"]', '{"shell_run":"ask"}');
+             INSERT INTO chat_sessions (id, title, model, role, budget_nanos, hidden_toolsets)
+                 VALUES (1, 'No memory', 'a/b', 'foreman', 1, '["history","notes","wiki"]');
+             INSERT INTO chat_sessions (id, title, model, role, budget_nanos, parent_id,
+                                        hidden_toolsets, tool_policies)
+                 VALUES (2, 'Hire', 'a/b', 'worker', 1, 1, '["agents","usage"]',
+                         '{"usage_openrouter_credits":"deny","shell_run":"ask"}'),
+                        (3, 'Other', 'a/b', 'worker', 1, 1, '["usage"]', '{}');"#,
+        )
+        .unwrap();
+        drop(conn);
+
+        let db = Db::open(&path).unwrap();
+
+        // The rest of each list and map stays, in its order.
+        assert_eq!(
+            query::<String>(
+                &db,
+                "SELECT hidden_toolsets || '|' || tool_policies FROM director_settings
+                 ORDER BY user_id"
+            ),
+            [
+                r#"["files","wake"]|{"files_write":"ask"}"#,
+                "[]|{}",
+                r#"["history"]|{"shell_run":"ask"}"#
+            ]
+        );
+        assert_eq!(
+            query::<String>(
+                &db,
+                "SELECT hidden_toolsets || '|' || tool_policies FROM chat_sessions ORDER BY id"
+            ),
+            [
+                r#"["history","notes","wiki"]|{}"#,
+                r#"["agents"]|{"shell_run":"ask"}"#,
+                "[]|{}"
             ]
         );
     }

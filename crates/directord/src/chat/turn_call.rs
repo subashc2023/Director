@@ -473,12 +473,12 @@ mod tests {
     use crate::budget::AgentBudget;
     use crate::chat::test_support::{
         SEARCH, SESSION, STOPPED_UNPRICED, agent_budget, app, assert_valid, brief_by_hand, call,
-        calls_reply, delta, flagged, gated, harness, harness_limited, hire, keyless_openrouter,
-        kinds, make_foreman, notice_text, paused_of, read_prices_from_the_fake, results,
-        retrying_after, review_reply, streams_then_holds, text_reply, text_reply_with_tokens,
-        until, usd, vendor_model_prices,
+        calls_reply, delta, flagged, gated, harness, harness_limited, hire, kinds, make_foreman,
+        notice_text, paused_of, read_prices_from_the_fake, results, retrying_after, review_reply,
+        streams_then_holds, text_reply, text_reply_with_tokens, until, usd, vendor_model_prices,
     };
     use crate::chat_completions::fake::Reply;
+    use crate::openrouter::OpenRouter;
     use crate::pricing::PriceBook;
 
     /// A 4xx/5xx answer with an OpenRouter-shaped error message.
@@ -805,7 +805,6 @@ mod tests {
         h.chat = Arc::new(Chat::new(
             h.db.clone(),
             Arc::new(inference),
-            keyless_openrouter(),
             Arc::clone(&h.chat.env.machines),
             DEFAULT_MAX_TURNS,
         ));

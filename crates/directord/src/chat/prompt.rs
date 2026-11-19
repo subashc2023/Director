@@ -303,7 +303,6 @@ mod tests {
         assert_eq!(
             h.request_tools(0).unwrap(),
             [
-                "usage_openrouter_credits",
                 "wiki_list",
                 "wiki_read",
                 "wiki_search",
@@ -350,11 +349,11 @@ mod tests {
             &app(&h),
             Method::PATCH,
             &format!("/sessions/{other}"),
-            Some(json!({ "hidden_toolsets": ["usage"], "tool_policies": { "history_search": "deny" } })),
+            Some(json!({ "hidden_toolsets": ["wake"], "tool_policies": { "history_search": "deny" } })),
         )
         .await;
         h.say("one").await;
-        assert_eq!(h.request_tools(0).unwrap().len(), 14);
+        assert_eq!(h.request_tools(0).unwrap().len(), 13);
         h.say_in(other, "two").await;
         assert_eq!(
             h.request_tools(1).unwrap(),
@@ -368,7 +367,6 @@ mod tests {
                 "wiki_edit",
                 "wiki_delete",
                 "models_pick",
-                "wake_after",
                 "context_compact",
                 "web_fetch",
                 "llm_map"
@@ -383,7 +381,7 @@ mod tests {
             &app(&h),
             Method::PATCH,
             &format!("/sessions/{SESSION}"),
-            Some(json!({ "hidden_toolsets": ["usage", "history", "wake", "wiki", "context", "web", "llm", "models"] })),
+            Some(json!({ "hidden_toolsets": ["history", "wake", "wiki", "context", "web", "llm", "models"] })),
         )
         .await;
         h.say("hi").await;
@@ -434,13 +432,13 @@ mod tests {
     #[tokio::test]
     async fn a_toolset_shown_again_freezes_the_tools_once_more() {
         let h = harness(vec![text_reply("a"), text_reply("b"), text_reply("c")]).await;
-        patch_tools(&h, SESSION, json!({ "hidden_toolsets": ["usage"] })).await;
+        patch_tools(&h, SESSION, json!({ "hidden_toolsets": ["wake"] })).await;
         h.say("one").await;
         patch_tools(&h, SESSION, json!({ "hidden_toolsets": [] })).await;
         h.say("two").await;
         h.say("three").await;
 
-        let history = [
+        let before = [
             "history_search",
             "history_read",
             "wiki_list",
@@ -450,15 +448,12 @@ mod tests {
             "wiki_edit",
             "wiki_delete",
             "models_pick",
-            "wake_after",
-            "context_compact",
-            "web_fetch",
-            "llm_map",
         ];
-        assert_eq!(h.request_tools(0).unwrap(), history);
+        let after = ["context_compact", "web_fetch", "llm_map"];
+        assert_eq!(h.request_tools(0).unwrap(), [&before[..], &after].concat());
         assert_eq!(
             h.request_tools(1).unwrap(),
-            [&["usage_openrouter_credits"][..], &history].concat()
+            [&before[..], &["wake_after"], &after].concat()
         );
         {
             let seen = h.fake.seen();
@@ -472,7 +467,7 @@ mod tests {
             .count();
         assert_eq!(
             systems, 2,
-            "the first message's, and the one that froze get_budget"
+            "the first message's, and the one that froze wake_after"
         );
     }
 
@@ -484,7 +479,7 @@ mod tests {
         h.db.call(|conn| {
             conn.execute(
                 "UPDATE chat_entries
-                 SET context_json = json_set(context_json, '$.tool_specs[1].description', 'Old.')
+                 SET context_json = json_set(context_json, '$.tool_specs[0].description', 'Old.')
                  WHERE kind = 'system'",
                 [],
             )
@@ -495,11 +490,11 @@ mod tests {
 
         let seen = h.fake.seen();
         assert_eq!(
-            seen[1].body["tools"][1]["function"]["name"],
+            seen[1].body["tools"][0]["function"]["name"],
             "history_search"
         );
-        assert_eq!(seen[1].body["tools"][1]["function"]["description"], "Old.");
-        assert_ne!(seen[0].body["tools"][1]["function"]["description"], "Old.");
+        assert_eq!(seen[1].body["tools"][0]["function"]["description"], "Old.");
+        assert_ne!(seen[0].body["tools"][0]["function"]["description"], "Old.");
     }
 
     #[tokio::test]
@@ -516,7 +511,7 @@ mod tests {
         })
         .await
         .unwrap();
-        patch_tools(&h, SESSION, json!({ "hidden_toolsets": ["usage"] })).await;
+        patch_tools(&h, SESSION, json!({ "hidden_toolsets": ["wake"] })).await;
         let uri = format!("/sessions/{SESSION}/request");
         let (_, view) = call(&app(&h), Method::GET, &uri, None).await;
         let names: Vec<&str> = view["body"]["tools"]
@@ -535,7 +530,6 @@ mod tests {
             "wiki_edit",
             "wiki_delete",
             "models_pick",
-            "wake_after",
             "context_compact",
             "web_fetch",
             "llm_map",
@@ -642,7 +636,7 @@ mod tests {
         // The prompt holds the change, so the message comes as it was written.
         assert_eq!(second.last().unwrap()["content"], "second");
         assert_eq!(
-            h.request_tools(1).unwrap()[9..],
+            h.request_tools(1).unwrap()[8..],
             [
                 "files_list",
                 "files_read",

@@ -168,8 +168,8 @@ struct MachineTool<'a> {
 /// its policy allows is reviewed before it stops: the sentinel may deny it instead, and Run
 /// anyway's allowance runs it. Otherwise the tool runs. An approved call skips only the deny,
 /// review and ask checks; its result keeps the review that left it to the user.
-/// `usage_openrouter_credits`, the history tools and the read-only file tools change nothing, so
-/// they run first and their result is stored after. A file tool that writes can't share a
+/// The history tools and the read-only file tools change nothing, so they run first and their
+/// result is stored after. A file tool that writes can't share a
 /// transaction with the disk, so the session marks it running before asking the machine
 /// (`running_call_id`) and clears the mark with its result, or when the machine asks for approval:
 /// a crash in between leaves "outcome unknown" (`chat_store::repair`). `shell_run` counts as
@@ -323,17 +323,6 @@ async fn daemon_tool(
     match tool {
         Tool::StopJob { job } => {
             chat.stop_job(session, call, job).await?;
-            Ok(CallStep::Answered)
-        }
-        Tool::GetBudget => {
-            let Some(team) = settings.team else {
-                skip(db, session, call, &format!("not run: {NOT_IN_TEAM}")).await?;
-                return Ok(CallStep::Answered);
-            };
-            let started = Instant::now();
-            let outcome = tools::get_budget(&env.openrouter, team).await;
-            let ran_for = started.elapsed();
-            store_result(db, session, call, outcome, Some(ran_for)).await?;
             Ok(CallStep::Answered)
         }
         Tool::Delegate(delegation) => {
@@ -923,46 +912,14 @@ mod tests {
     use super::*;
     use crate::chat::test_support::{
         Harness, SEARCH, SESSION, app, assert_valid, awaiting, call, calls_reply, decide_call,
-        flagged, gated, give_folder, harness, hire, keyless_openrouter, kinds, make_foreman,
-        notice_text, on_machine, patch_tools, read_prices_from_the_fake, results, retrying_after,
-        review_reply, running, screen_reply, team_of, text_reply, timed, vendor_model_prices,
+        flagged, gated, give_folder, harness, hire, kinds, make_foreman, notice_text, on_machine,
+        patch_tools, read_prices_from_the_fake, results, retrying_after, review_reply, running,
+        screen_reply, team_of, text_reply, timed, vendor_model_prices,
     };
     use crate::chat_completions::fake::Reply;
-    use crate::openrouter::INFERENCE_KEY_VAR;
+    use crate::openrouter::{INFERENCE_KEY_VAR, OpenRouter};
     use crate::pricing::PriceBook;
     use crate::sessions::tests::{insert_user, owner};
-
-    #[tokio::test]
-    async fn get_budget_reads_openrouter_and_its_result_reaches_the_model() {
-        let h = harness(vec![
-            calls_reply(&[("b1", "usage_openrouter_credits", "{}")]),
-            text_reply("No OpenRouter keys are set."),
-        ])
-        .await;
-        let entries = h.say("what have we spent?").await;
-
-        assert_eq!(
-            kinds(&entries),
-            ["user", "assistant", "tool_result", "assistant"]
-        );
-        let ChatEntry::ToolResult {
-            tool_name,
-            output,
-            is_error,
-            ..
-        } = &entries[2]
-        else {
-            panic!("expected a tool result, got {:?}", entries[2]);
-        };
-        assert_eq!(tool_name, "usage_openrouter_credits");
-        // Both sections failed, each naming the key to add, so the call is an error.
-        assert!(is_error);
-        assert!(output.contains("No OpenRouter Management key"), "{output}");
-        assert!(output.contains("No OpenRouter API key"), "{output}");
-        let sent = h.request_messages(1);
-        assert_eq!(sent.last().unwrap()["role"], "tool");
-        assert_eq!(sent.last().unwrap()["content"], output.as_str());
-    }
 
     #[tokio::test]
     async fn a_tool_call_runs_stores_its_result_and_the_model_answers() {
@@ -2769,7 +2726,7 @@ mod tests {
     async fn a_hidden_tool_is_refused_before_its_policy_and_a_denied_one_before_its_arguments() {
         let h = harness(vec![
             calls_reply(&[
-                ("c1", "usage_openrouter_credits", "{}"),
+                ("c1", "wake_after", "{}"),
                 ("c2", "history_search", "{"),
                 ("c3", "frobnicate", "{}"),
             ]),
@@ -2779,8 +2736,8 @@ mod tests {
         patch_tools(
             &h,
             SESSION,
-            json!({ "hidden_toolsets": ["usage"],
-                    "tool_policies": { "usage_openrouter_credits": "deny", "history_search": "deny" } }),
+            json!({ "hidden_toolsets": ["wake"],
+                    "tool_policies": { "wake_after": "deny", "history_search": "deny" } }),
         )
         .await;
         let entries = h.say("go").await;
@@ -2788,10 +2745,7 @@ mod tests {
         let got = results(&entries);
         assert_eq!(got.len(), 3);
         // Hidden beats deny.
-        assert_eq!(
-            got[0].1,
-            "usage_openrouter_credits isn't offered in this session"
-        );
+        assert_eq!(got[0].1, "wake_after isn't offered in this session");
         // Deny comes before the arguments are looked at (they are not valid JSON).
         assert_eq!(
             got[1].1,
@@ -2816,7 +2770,6 @@ mod tests {
                 "wiki_edit",
                 "wiki_delete",
                 "models_pick",
-                "wake_after",
                 "context_compact",
                 "web_fetch",
                 "llm_map"
@@ -2974,7 +2927,6 @@ mod tests {
             Chat::new(
                 h.db.clone(),
                 Arc::new(inference),
-                keyless_openrouter(),
                 machines,
                 DEFAULT_MAX_TURNS,
             )

@@ -69,7 +69,6 @@ use crate::keys::Keys;
 use crate::machines::{self, Machines, ModelAccess, OnMachine};
 use crate::money::UsdNanos;
 use crate::notes;
-use crate::openrouter::OpenRouter;
 use crate::pins;
 use crate::providers::{self, Base, NotReady, ProviderDef};
 use crate::sentinel::{self, DENIALS_IN_A_ROW, Sentinel, Stage, Verdict};
@@ -218,8 +217,6 @@ pub struct Chat {
 
 /// What the tools and the turn loop need besides the database and the model.
 struct ToolEnv {
-    /// For `usage_openrouter_credits`.
-    openrouter: Arc<OpenRouter>,
     /// Where file tools and folder checks run: this computer or the session's machine.
     machines: Arc<Machines>,
     /// Reviews a shell call before it runs.
@@ -242,14 +239,12 @@ impl Chat {
     pub fn new(
         db: Db,
         inference: Arc<Inference>,
-        openrouter: Arc<OpenRouter>,
         machines: Arc<Machines>,
         max_turns: usize,
     ) -> Self {
         Self {
             db,
             env: ToolEnv {
-                openrouter,
                 machines,
                 sentinel: Sentinel::new(Arc::clone(&inference)),
                 limits: TURN_LIMITS,

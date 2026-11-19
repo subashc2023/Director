@@ -591,7 +591,6 @@ mod tests {
         assert_eq!(
             h.request_tools(0).unwrap(),
             [
-                "usage_openrouter_credits",
                 "history_search",
                 "history_read",
                 "wiki_list",

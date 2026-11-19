@@ -607,7 +607,6 @@ mod tests {
                 "python",
                 "shell",
                 "terminal",
-                "usage",
                 "wake",
                 "web",
                 "wiki"

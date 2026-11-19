@@ -176,7 +176,6 @@ mod tests {
             chat: Arc::new(Chat::new(
                 db.clone(),
                 inference,
-                openrouter,
                 Arc::clone(&machines),
                 crate::chat::DEFAULT_MAX_TURNS,
             )),

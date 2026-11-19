@@ -1953,7 +1953,7 @@ mod tests {
             session["hidden_toolsets"],
             json!([
                 "agents", "context", "history", "llm", "models", "notes", "python", "terminal",
-                "usage", "wake", "web", "wiki"
+                "wake", "web", "wiki"
             ])
         );
         assert_eq!(

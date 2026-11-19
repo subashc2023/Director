@@ -10,7 +10,7 @@ use tower::ServiceExt;
 use super::*;
 use crate::budget::AgentBudget;
 use crate::chat_completions::fake::{FakeEndpoint, Reply};
-use crate::openrouter::INFERENCE_KEY_VAR;
+use crate::openrouter::{INFERENCE_KEY_VAR, OpenRouter};
 use crate::pricing::PriceBook;
 use crate::sessions::tests::{insert_user, owner};
 
@@ -68,7 +68,6 @@ pub(super) async fn harness_with(
         Chat::new(
             db.clone(),
             inference_at(&fake, keys, Arc::clone(&machines)),
-            keyless_openrouter(),
             machines,
             max_turns,
         )
@@ -833,7 +832,6 @@ pub(super) fn read_prices_from_the_fake_limited(h: &mut Harness, limits: TurnLim
         Chat::new(
             h.db.clone(),
             Arc::new(inference),
-            keyless_openrouter(),
             machines,
             DEFAULT_MAX_TURNS,
         )

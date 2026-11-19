@@ -1559,7 +1559,6 @@ pub mod tests {
             assert_eq!(
                 session.tool_policies,
                 policies(&[
-                    ("usage_openrouter_credits", Policy::Allow),
                     ("history_search", Policy::Allow),
                     ("history_read", Policy::Allow),
                     ("wiki_list", Policy::Allow),

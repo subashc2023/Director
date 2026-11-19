@@ -250,7 +250,6 @@ async fn run() -> Result<(), BoxError> {
     let chat = Arc::new(chat::Chat::new(
         db.clone(),
         Arc::clone(&inference),
-        Arc::clone(&openrouter),
         Arc::clone(&machines),
         max_turns,
     ));
@@ -743,7 +742,6 @@ mod tests {
         let chat = Arc::new(chat::Chat::new(
             db.clone(),
             Arc::clone(&inference),
-            Arc::clone(&openrouter),
             Arc::clone(&machines),
             chat::DEFAULT_MAX_TURNS,
         ));
