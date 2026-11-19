@@ -8,7 +8,7 @@ import type { Decision } from "../bindings/Decision";
 import type { HeldAsk } from "../bindings/HeldAsk";
 import type { Paused } from "../bindings/Paused";
 import type { WikiPages } from "../bindings/WikiPages";
-import { reviewLabel } from "../conversation";
+import { reviewLabel } from "../entry-view";
 import { timeAgo } from "../format";
 import { errorText } from "../load";
 import { formatUsd } from "../money";
