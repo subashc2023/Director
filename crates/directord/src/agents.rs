@@ -14,6 +14,7 @@ use crate::chat_store::{self, PATH};
 use crate::ledger::SPEND;
 use crate::machines::{self, OnMachine, SharedMachine};
 use crate::money::UsdNanos;
+use crate::sentinel::cut;
 use crate::sessions::{self, AgentRef, Paused, Role};
 
 /// Most levels of agents below a foreman: managers on the first five, workers on any of the six.
@@ -941,18 +942,6 @@ fn capitalized(agent: &AgentRef) -> String {
     match chars.next() {
         Some(first) => first.to_uppercase().chain(chars).collect(),
         None => named,
-    }
-}
-
-/// `text`, or its first `max` characters and how many were left out.
-fn cut(text: &str, max: usize) -> String {
-    match text.char_indices().nth(max) {
-        Some((end, _)) => format!(
-            "{}… ({} more characters)",
-            &text[..end],
-            text[end..].chars().count()
-        ),
-        None => text.to_owned(),
     }
 }
 

@@ -477,8 +477,8 @@ fn cut_strings(value: Value) -> Value {
     }
 }
 
-/// `text`, or its first `max` characters and how many were left out.
-fn cut(text: &str, max: usize) -> String {
+/// `text`, or its first `max` characters and how many were left out. Also `agents`' asks.
+pub(crate) fn cut(text: &str, max: usize) -> String {
     match text.char_indices().nth(max) {
         Some((end, _)) => format!(
             "{}… ({} more characters)",
