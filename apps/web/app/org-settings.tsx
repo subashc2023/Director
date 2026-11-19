@@ -11,6 +11,7 @@ import type { Role } from "./bindings/Role";
 import type { TeamMachine } from "./bindings/TeamMachine";
 import type { TeamName } from "./bindings/TeamName";
 import type { User } from "./bindings/User";
+import { CopyField } from "./copy";
 import { errorText } from "./load";
 import { useLoad, useShell } from "./shell-state";
 import { formatDateTime } from "./usage";
@@ -434,7 +435,6 @@ function Invites({ org }: { org: Org }) {
   const base = `/orgs/${org.id}/invites`;
   const [invites, reload] = useLoad<Invite[]>(base);
   const [created, setCreated] = useState<CreatedInvite | null>(null);
-  const [copied, setCopied] = useState<"copied" | "failed" | null>(null);
   const action = useAction(reload);
   const teamName = (id: number) => org.teams.find((team) => team.id === id)?.name ?? `Team ${id}`;
 
@@ -445,7 +445,6 @@ function Invites({ org }: { org: Org }) {
       role: form.get("role") === "admin" ? "admin" : "member",
       team_ids: form.getAll("team").map(Number),
     };
-    setCopied(null);
     void action.run(async () => setCreated(await api<CreatedInvite>(base, json("POST", input))));
   }
 
@@ -478,22 +477,7 @@ function Invites({ org }: { org: Org }) {
       </form>
       {link !== null && created !== null && (
         <div className="stack">
-          <code className="join-command">{link}</code>
-          <div className="row">
-            <button
-              type="button"
-              onClick={() =>
-                void navigator.clipboard.writeText(link).then(
-                  () => setCopied("copied"),
-                  () => setCopied("failed"),
-                )
-              }
-            >
-              Copy
-            </button>
-            {copied === "copied" && <span role="status">Copied.</span>}
-            {copied === "failed" && <span role="status">Couldn't copy; select it instead.</span>}
-          </div>
+          <CopyField text={link} />
           <p className="muted small">
             Anyone with this link can join. Single use · expires {formatDateTime(created.invite.expires_at)} · shown
             once.

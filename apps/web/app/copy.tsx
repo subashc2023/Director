@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { Icon } from "./icon";
 
 /** How long "Copied" shows after a copy. */
@@ -34,6 +34,27 @@ export function CopyFace({ state }: { state: "idle" | "copied" | "failed" }) {
     <>
       <Icon name={state === "copied" ? "check" : "copy"} />
       {state === "failed" && <span>Failed</span>}
+    </>
+  );
+}
+
+/**
+ * A one-time link or command to copy: shown in full (the box can be selected by hand), then a
+ * Copy button whose "Copied." clears after `COPIED_MS`. `children` follow the button in its row.
+ */
+export function CopyField({ text, children }: { text: string; children?: ReactNode }) {
+  const [state, copy] = useCopy();
+  return (
+    <>
+      <code className="join-command">{text}</code>
+      <div className="row">
+        <button type="button" onClick={() => void copy(text)}>
+          Copy
+        </button>
+        {state === "copied" && <span role="status">Copied.</span>}
+        {state === "failed" && <span role="status">Couldn't copy; select it instead.</span>}
+        {children}
+      </div>
     </>
   );
 }

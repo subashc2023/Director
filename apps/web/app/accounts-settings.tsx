@@ -2,6 +2,7 @@ import { useState } from "react";
 import { api } from "./api";
 import type { ResetLink } from "./bindings/ResetLink";
 import type { User } from "./bindings/User";
+import { CopyField } from "./copy";
 import { errorText } from "./load";
 import { useLoad } from "./shell-state";
 import { formatDateTime } from "./usage";
@@ -16,12 +17,10 @@ export function AccountsSettings({ user }: { user: User }) {
   const [made, setMade] = useState<{ account: User; link: ResetLink } | null>(null);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [copied, setCopied] = useState<"copied" | "failed" | null>(null);
 
   async function makeLink(account: User) {
     setPending(true);
     setError(null);
-    setCopied(null);
     try {
       setMade({ account, link: await api<ResetLink>(`/accounts/${account.id}/reset-link`, { method: "POST" }) });
     } catch (cause) {
@@ -80,22 +79,7 @@ export function AccountsSettings({ user }: { user: User }) {
       )}
       {made !== null && url !== null && (
         <div className="stack">
-          <code className="join-command">{url}</code>
-          <div className="row">
-            <button
-              type="button"
-              onClick={() =>
-                void navigator.clipboard.writeText(url).then(
-                  () => setCopied("copied"),
-                  () => setCopied("failed"),
-                )
-              }
-            >
-              Copy
-            </button>
-            {copied === "copied" && <span role="status">Copied.</span>}
-            {copied === "failed" && <span role="status">Couldn't copy; select it instead.</span>}
-          </div>
+          <CopyField text={url} />
           <p className="muted small">
             For {made.account.name}. Works once, until {formatDateTime(made.link.expires_at)}, and signs out their other
             devices. Making another replaces it. It isn't shown again.

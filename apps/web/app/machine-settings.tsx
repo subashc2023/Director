@@ -7,6 +7,7 @@ import type { MachineList } from "./bindings/MachineList";
 import type { MachineUpdate } from "./bindings/MachineUpdate";
 import type { Program } from "./bindings/Program";
 import type { UpdateProgram } from "./bindings/UpdateProgram";
+import { CopyField } from "./copy";
 import { downloadPath, guessTarget, joinLines, TARGET_LABELS } from "./machine-downloads";
 import { LockButton, timeLeft } from "./machine-lock";
 import { HARNESS_LABELS } from "./harnesses";
@@ -393,7 +394,6 @@ function JoinCommand({ downloads }: { downloads: DownloadTarget[] }) {
   const [code, setCode] = useState<JoinCode | null>(null);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [copied, setCopied] = useState<"copied" | "failed" | null>(null);
   // What's picked under For; until something is, the guess.
   const [choice, setChoice] = useState<DownloadTarget | "installed" | null>(null);
   const guessed = guessTarget(navigator.userAgent, downloads);
@@ -403,7 +403,6 @@ function JoinCommand({ downloads }: { downloads: DownloadTarget[] }) {
   async function make() {
     setPending(true);
     setError(null);
-    setCopied(null);
     try {
       setCode(await api<JoinCode>("/machines/join-codes", { method: "POST" }));
     } catch (cause) {
@@ -448,7 +447,6 @@ function JoinCommand({ downloads }: { downloads: DownloadTarget[] }) {
                 onChange={(event) => {
                   const picked = event.target.value;
                   setChoice(downloads.find((offered) => offered === picked) ?? "installed");
-                  setCopied(null);
                 }}
               >
                 {links.map((offered) => (
@@ -460,23 +458,9 @@ function JoinCommand({ downloads }: { downloads: DownloadTarget[] }) {
               </select>
             </label>
           )}
-          <code className="join-command">{command}</code>
-          <div className="row">
-            <button
-              type="button"
-              onClick={() =>
-                void navigator.clipboard.writeText(command).then(
-                  () => setCopied("copied"),
-                  () => setCopied("failed"),
-                )
-              }
-            >
-              Copy
-            </button>
-            {copied === "copied" && <span role="status">Copied.</span>}
-            {copied === "failed" && <span role="status">Couldn't copy; select it instead.</span>}
+          <CopyField text={command}>
             <span className="muted small">Single use · expires {formatDateTime(code.expires_at)}</span>
-          </div>
+          </CopyField>
         </>
       )}
       <div className="row">
