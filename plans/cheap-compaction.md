@@ -261,7 +261,13 @@ The four decisions above that are yours:
 
 - 2026-11-19: drafted; approved.
 - 2026-11-19: steps 1-6 built: 66f1f6f (structural), 15d3f6f (transcript path), 0d2cd7a (cached
-  path), 05d6dad (migration 52, API, fast tier), 3821ea9 (web), then the docs.
+  path), 05d6dad (migration 52, API, fast tier), 3821ea9 + 06eb6e9 (web), c308904 (docs).
+- 2026-11-19: `pnpm check` passed. The free e2e passed on QA 7799 with a fake Ollama model, all
+  three chats as Tests says, but with the fast tier on the assumed 128k window (Ollama names no
+  window), so chat 2 was made long enough for it: eleven 20,000-character reads, each step with
+  48,000 characters of reply. Settings → Director → Context checked in headless Edge, desktop
+  and phone. `compaction-warnings` and this fast-forwarded into `direct-providers` locally (16
+  commits ahead of origin); not pushed or deployed. The paid check waits for your OK.
 
 ### Where the build differs from the plan
 
