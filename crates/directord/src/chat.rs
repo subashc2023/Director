@@ -2077,7 +2077,13 @@ impl Chat {
         if !cleared {
             return Err(SessionError::NotWaiting);
         }
-        self.launch(reservation, id, Start::Approved(call_id));
+        let allowed = Allowed {
+            call_id,
+            agent: None,
+            note: None,
+            hired: session.parent_id.is_some(),
+        };
+        self.launch(reservation, id, Start::Approved(allowed));
         Ok(())
     }
 
@@ -2448,7 +2454,7 @@ impl Chat {
     }
 
     /// Spawns the turn in the session `reservation` holds a slot for, beginning with `start`. A
-    /// call the user has just allowed (`Start::Approved`) runs without asking again.
+    /// call just allowed (`Start::Approved`) runs without asking again.
     fn launch(self: &Arc<Self>, mut reservation: Reservation, id: i64, start: Start) {
         // Spawning and recording the task happen under one lock hold, with no await between.
         let mut turns = self.lock();
@@ -3000,11 +3006,45 @@ enum Start {
     /// Messages agents queued, just delivered (`Chat::wake`): call the model, once the turn has
     /// an agent slot (`Slots`).
     Woken,
-    /// A call the user just allowed (`Chat::decide`): run it and the reply's later calls first.
-    Approved(String),
+    /// A call just allowed, by the user (`Chat::decide`) or an agent above (`agents_decide`): run
+    /// it and the reply's later calls first.
+    Approved(Allowed),
     /// Only a compaction, asked for by hand (`Chat::compact`), with what the user wants its
     /// summary to keep.
     Compact(Option<String>),
+}
+
+/// A call that waited for a decision and was just allowed, and by whom.
+#[derive(Debug)]
+struct Allowed {
+    call_id: String,
+    /// The agent that allowed it, as `AgentRef` shows it; `None` when the user did.
+    agent: Option<String>,
+    /// The agent's note, if it gave one.
+    note: Option<String>,
+    /// Whether the call is a hire's. A hire reports to agents that weren't in its chat, so its
+    /// call's result says who allowed it; the user's own chat isn't told what the user did.
+    hired: bool,
+}
+
+impl Allowed {
+    fn by(&self) -> &str {
+        self.agent.as_deref().unwrap_or("the user")
+    }
+
+    /// What the call's agent is told, so it can say so: the call waited, and who allowed it, with
+    /// the note as the notice in its chat shows it (`Chat::decide_for`). A note ends a sentence
+    /// itself, so nothing follows it.
+    fn told(&self) -> String {
+        let said = self
+            .note
+            .as_deref()
+            .map_or_else(|| ".".to_owned(), |note| format!(": {note}"));
+        format!(
+            "Your call waited for a decision. Allowed by {}{said}",
+            self.by()
+        )
+    }
 }
 
 /// The turn task. Its outcome is in the transcript; the only thing left to do with a database
@@ -3124,10 +3164,13 @@ async fn drive_turn(
     };
     match start {
         Start::Message | Start::Woken => {}
-        Start::Approved(call) => {
+        Start::Approved(allowed) => {
             let denials = &mut stats.denials_in_a_row;
-            // The step's first result was stored before it waited, with its context note.
-            if !answer_pending(chat, session, stop, (Some(&call), None), denials).await? {
+            // The step's first result was stored before it waited, with its context note; a
+            // hire's allowed call's ends with who allowed it.
+            let told = allowed.hired.then(|| allowed.told());
+            let approved = (Some(allowed.call_id.as_str()), told);
+            if !answer_pending(chat, session, stop, approved, denials).await? {
                 return Ok(());
             }
         }
@@ -3917,8 +3960,9 @@ fn cut_reply(live: &Live, model: &str, cost: Option<UsdNanos>) -> Completion {
 }
 
 /// Answers the newest reply's tool calls that have no result yet, in order, each by the rules in
-/// `run_tool`. `approved` is the call the user has allowed; `note`, the context note the reply's
-/// first result ends with (`compaction::context_note`). Returns false when the turn must
+/// `run_tool`. `approved` is the call just allowed; `note`, what its result ends with (who
+/// allowed it, `Allowed::told`), or with no call allowed, what the reply's first result ends
+/// with (the context note, `compaction::context_note`). Returns false when the turn must
 /// end: a call needs the user's approval (the session now waits on it, `awaiting_call_id`, and
 /// the calls after it stay unanswered), the sentinel has denied `DENIALS_IN_A_ROW` calls in a
 /// row, counted in `denials` across the turn's replies, or the machine is locked (in both, the
@@ -3932,11 +3976,19 @@ async fn answer_pending(
 ) -> rusqlite::Result<bool> {
     let db = &chat.db;
     // The settings are read once per reply, so each call sees them as the model call left them.
-    // The context note goes on the reply's first result, whichever way it is stored.
+    // The note goes on its call's result, whichever way it is stored. An approved call is the
+    // first left: the calls before it were answered before it waited.
+    let approved_id = approved.map(str::to_owned);
     let (pending, settings) = db
         .call(move |conn| {
             let pending = chat_store::unanswered_calls(conn, session)?;
-            if pending.first().is_some_and(|(index, _)| *index == 0) {
+            let noted = pending
+                .first()
+                .is_some_and(|(index, call)| match &approved_id {
+                    Some(approved) => call.id == *approved,
+                    None => *index == 0,
+                });
+            if noted {
                 chat_store::set_step_note(conn, session, note.as_deref())?;
             }
             Ok((pending, sessions::settings(conn, session)?))
@@ -7674,7 +7726,8 @@ mod tests {
         // the command no longer matches the one allowed.
         assert_eq!(
             again["message"]["content"],
-            "The user allowed your call. Make it again now, exactly as it was: `npm test`."
+            "Your call waited for a decision. Allowed by the user.\nMake it again now, exactly as \
+             it was: `npm test`."
         );
         // Made again once, with no review: the one call the user allowed.
         assert_eq!(
@@ -7991,7 +8044,8 @@ mod tests {
             .unwrap();
         assert_eq!(
             again["params"]["input"][0]["text"],
-            "The user allowed your call. Make it again now, exactly as it was: `npm test`."
+            "Your call waited for a decision. Allowed by the user.\nMake it again now, exactly as \
+             it was: `npm test`."
         );
         // Made again once, with no review: the one call the user allowed.
         assert_eq!(sent.last().unwrap()["result"]["decision"], "accept");
@@ -15140,6 +15194,15 @@ mod tests {
             notice_text(&worked[2]),
             "Allowed by manager #2 (hired): Reading is fine."
         );
+        // The notice isn't sent to the model: the call's result tells the worker instead.
+        let ran = results(&worked);
+        assert!(
+            ran[0].1.ends_with(
+                "\n\nYour call waited for a decision. Allowed by manager #2 (hired): Reading is \
+                 fine."
+            ),
+            "{ran:?}"
+        );
         let results = results(&h.transcript_of(manager).await);
         assert_eq!(
             results[0].1,
@@ -15254,8 +15317,9 @@ mod tests {
         .await;
         h.chat.wait_idle().await;
         // Each pass left a notice in the worker's chat, where the call is.
+        let worked = h.transcript_of(worker).await;
         assert_eq!(
-            kinds(&h.transcript_of(worker).await),
+            kinds(&worked),
             [
                 "user",
                 "assistant",
@@ -15264,6 +15328,13 @@ mod tests {
                 "tool_result",
                 "assistant"
             ]
+        );
+        let ran = results(&worked);
+        assert!(
+            ran[0]
+                .1
+                .ends_with("\n\nYour call waited for a decision. Allowed by the user."),
+            "{ran:?}"
         );
     }
 

@@ -512,6 +512,12 @@ impl Chat {
                     let why = format!("{asker} is busy; decide once its turn ends");
                     return store_result(&self.db, session, &call, Outcome::error(why), None).await;
                 };
+                let allowed = Allowed {
+                    call_id: call_id.clone(),
+                    agent: Some(decider.to_string()),
+                    note: note.clone(),
+                    hired: true,
+                };
                 let waited = call_id.clone();
                 let stored = call.clone();
                 let launched = self
@@ -562,7 +568,7 @@ impl Chat {
                     })
                     .await?;
                 match launched {
-                    Some(true) => self.launch(reservation, agent, Start::Approved(call_id)),
+                    Some(true) => self.launch(reservation, agent, Start::Approved(allowed)),
                     Some(false) => {
                         drop(reservation);
                         self.list_changed();

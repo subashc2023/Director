@@ -1354,7 +1354,7 @@ pub fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "agents_decide".into(),
-            description: "Answer an ask: an agent below you waits for a decision on a tool call it may not run alone, and the ask came to you as a message naming the agent and the call. allow runs the call and its turn goes on; deny gives the call an error result with your note, and its turn ends; pass sends the ask up to the agent that hired you, or to the user if nobody did. Pass anything irreversible, outward-facing, spending money, touching secrets or outside the brief. The user may decide first: then this says so.".into(),
+            description: "Answer an ask: an agent below you waits for a decision on a tool call it may not run alone, and the ask came to you as a message naming the agent and the call. allow runs the call and tells the agent your note, and its turn goes on; deny gives the call an error result with your note, and its turn ends; pass sends the ask up to the agent that hired you, or to the user if nobody did. Pass anything irreversible, outward-facing, spending money, touching secrets or outside the brief. The user may decide first: then this says so.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
