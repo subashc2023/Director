@@ -1,7 +1,7 @@
 # Machines that update themselves
 
 Status: **approved 2026-11-19 (UTC) as written; built, pushed and deployed the same day (see
-Progress). fedora and TOWER still need their last by-hand update.**
+Progress); TOWER updated by hand. fedora still needs its last by-hand update.**
 
 ## Goal
 
@@ -387,5 +387,9 @@ no 5xx since. `hashed_ms=22` for the two downloads (11.8 MB Windows, 16.2 MB Lin
 `/api/machines` reports both online and `too_old`. Publicly, the page and health answer 200 and
 `/api/machine/download/{target}` 401 without a token, for an unknown target too.
 
-**Next, each with your OK:** one last by-hand update of fedora and TOWER to this build. From the
-next deploy on, Update all.
+**TOWER updated by hand** 2026-11-19 04:12 UTC: the running program renamed to
+`director-machine.exe.old` (ea5910be…), the release's Windows build copied in (c34e1fe2…, its
+`version` line matching), then Ctrl+C in its Terminal tab and `run` again in a new one. Offline
+9 s; it relinked with `build` set, and `/api/machines` reports it `same`.
+
+**Next, with your OK:** one last by-hand update of fedora. From the next deploy on, Update all.
