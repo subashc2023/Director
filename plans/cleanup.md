@@ -2,8 +2,9 @@
 
 Status: **approved 2026-11-19 with the three picks; C1 with a migration, as you picked later that
 day. Built on branch `cleanup`; the Windows `install` check failed on three counts, and after you
-said to try it again it was reworked and passed its second check (Progress). Not pushed or
-deployed.**
+said to try it again it was reworked and passed its second check (Progress). Pushed (branch
+`cleanup`) and deployed 2026-11-19 17:15 UTC as director-0.1.0-08b6b987b1; fedora's update waits
+on its unlock.**
 You asked for an extensive cleanup: untangling, merging features that are too similar, removing
 ones that aren't needed, and adding ones that would help.
 
@@ -693,5 +694,20 @@ checkpoint after each phase, with Progress filled in.
     Linux tests (off Windows nothing changed but `under_task`, false there).
   - Left as it was: `docs/machine-isolation.md` step 8 (the isolated account's task at boot)
     still counts on `RestartCount` and starts an updated program outside the task; a follow-up.
-- **Still open:** the push and the deploy (your OK at that time). The deploy now runs migration
-  50 on the box's database.
+- **Pushed and deployed** on your "Go ahead and push and deploy":
+  - `cleanup` pushed to origin as a new branch (08b6b98); `direct-providers` is unchanged, so the
+    box runs a build that isn't on the default branch yet.
+  - Release director-0.1.0-08b6b987b1 (22.4 MB; `scripts/release-linux.ps1`, both
+    director-machine builds in `downloads/`), installed by `upgrade.sh` at 17:15:37 UTC. The
+    snapshot is `/var/backups/director/pre-upgrade-20261119T171537Z.db` (schema 49, quick_check
+    ok). Rollback: `restore.sh` with that snapshot and director-0.1.0-471229687a, losing what was
+    written since, or a fix forward.
+  - Before: the box ran 471229687a on schema 49, quiet; migration 50 had no rows to rewrite there
+    (no hidden `usage`, no `usage_openrouter_credits` policy), so it only raised the version.
+  - After: schema 50, quick_check ok, no foreign-key errors, no warnings or errors in the journal;
+    the restart took 0.28 s on the socket; fedora relinked 1.5 s later; the public page, its 9
+    assets and the box's other sites answered as before.
+  - Machines: TOWER's program wasn't running (offline since 09:30 UTC). fedora shows Out of date,
+    but it's locked, and a locked machine refuses an update (`NeedsUnlock`); unlocking takes the
+    account's passkey, so it waits for you. Until fedora updates, its old build refuses Python and
+    terminal calls from this server and sends an agent's policy asks to you (Risks above).
