@@ -11,7 +11,7 @@ import {
   X,
 } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { Link, useNavigate, useRevalidator } from "react-router";
+import { useNavigate, useRevalidator } from "react-router";
 import { AccountsSettings } from "./accounts-settings";
 import { api, json } from "./api";
 import { PASSWORD } from "./auth";
@@ -32,6 +32,7 @@ import { DirectorSettings } from "./director-settings";
 import { errorText } from "./load";
 import { MachineSettings } from "./machine-settings";
 import { ModelSettings } from "./model-settings";
+import { OpenRouterPanel } from "./openrouter-panel";
 import { OrgSettings } from "./org-settings";
 import { createPasskey } from "./passkey";
 import { CHAT_WIDTH, setPrefs, shownMode, usePrefs, type Theme, type ToolStyle, type UserStyle } from "./prefs";
@@ -183,12 +184,12 @@ function value(form: HTMLFormElement, name: string): string {
 
 /**
  * The keys of a team the account manages, its personal team first: where each key in use comes
- * from, and a form to save or remove one; OpenRouter's links to its own account and catalog
- * pages. Then the keys of services a tool calls, such as Tavily for web search. Members of a team
+ * from, and a form to save or remove one; OpenRouter's also shows its balance, spend and
+ * budgets. Then the keys of services a tool calls, such as Tavily for web search. Members of a team
  * never see its keys. What the keys paid for is under Usage.
  */
 function ProviderSettings() {
-  const { teams, reloadOrgs, reloadProviders, view, setSettings } = useShell();
+  const { teams, reloadOrgs, reloadProviders, view } = useShell();
   const managed = teams.status === "ready" ? teams.data.filter((team) => team.manages) : [];
   const [picked, setPicked] = useState<number | null>(null);
   // The open chat's team when it is one of them: the model menu sends you here for its keys.
@@ -246,13 +247,7 @@ function ProviderSettings() {
       {providers.data.map((provider) => (
         <section key={provider.id}>
           <h3>{provider.label}</h3>
-          {provider.id === "openrouter" && (
-            <p className="small">
-              <Link to={`/providers/openrouter?team=${team}`} onClick={() => setSettings(null)}>
-                Account and models
-              </Link>
-            </p>
-          )}
+          {provider.id === "openrouter" && <OpenRouterPanel team={team} />}
           {provider.keys.length === 0 && (
             <p className="muted small">
               No key needed · <code>{provider.base_url}</code>

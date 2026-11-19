@@ -12,10 +12,6 @@ export default [
     route("chat/:id", "routes/chat-session.tsx"),
     route("wiki", "routes/wiki.tsx"),
     route("agents", "routes/agents.tsx"),
-    // OpenRouter's own account and catalog, reached from Settings → Providers.
-    route("providers/openrouter", "routes/openrouter.tsx"),
-    route("providers/openrouter/models", "routes/openrouter-models.tsx"),
-    route("providers/openrouter/models/:author/:slug", "routes/openrouter-model.tsx"),
     route("*", "routes/not-found.tsx"),
   ]),
 ] satisfies RouteConfig;
