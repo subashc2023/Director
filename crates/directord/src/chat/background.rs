@@ -185,7 +185,11 @@ impl Chat {
             .ask(run.machine_id, cancel, machines::FOLDER_TIMEOUT)
             .await;
         match answer {
-            Ok(_) => Ok(()),
+            // False: it had ended already, which its end's message says.
+            Ok(Answer::Cancelled(_)) => Ok(()),
+            Ok(_) => Err(SessionError::Machine(
+                "the machine's answer isn't a stop's".to_owned(),
+            )),
             Err(err) => {
                 let name = run.job.machine.as_deref().unwrap_or("this computer");
                 Err(SessionError::Machine(machines::unavailable(name, &err)))

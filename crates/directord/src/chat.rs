@@ -18819,6 +18819,28 @@ mod tests {
         assert_eq!(list[0]["jobs"], json!([]));
     }
 
+    /// The Stop beside a job is an error when its machine refuses the cancel, as `shell_stop`'s
+    /// result is: the page must not show a job stopped that runs on.
+    #[tokio::test]
+    async fn the_stop_beside_a_job_its_machine_refuses_is_an_error() {
+        let h = harness(vec![]).await;
+        let refuses: machines::StandIn = Arc::new(|op| match op {
+            Op::Cancel { .. } => Ok(Box::pin(async {
+                Answer::Refused("this machine serves nothing".to_owned())
+            })),
+            other => Err(other),
+        });
+        let laptop = on_machine(&h, refuses, None).await;
+        let job =
+            h.db.call(move |conn| crate::jobs::insert(conn, SESSION, Some(laptop), "make"))
+                .await
+                .unwrap();
+
+        let stop = format!("/sessions/{SESSION}/jobs/{job}/stop");
+        let (status, body) = call(&app(&h), Method::POST, &stop, None).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    }
+
     /// A hire whose job runs doesn't report. Stop ends the job on its machine; its end is queued
     /// in the paused hire and wakes no one, and the hire then reports its last turn, which wakes
     /// no one either.
