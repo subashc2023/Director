@@ -11,10 +11,10 @@ export interface RailMessage {
 
 /**
  * A short line per user message, stacked around the middle of the transcript's left side. A click
- * on a line scrolls its message to the top of `scroller`; the pointer or keyboard focus on a line
- * shows the message's first words beside it. The line of the message being read is marked: the
- * last one whose top has passed the upper third of the view, or the last of all once the
- * transcript is scrolled to its end.
+ * on a line scrolls its message to the top of `scroller` (smoothly, unless the device asks for
+ * reduced motion) and marks that line, even where the transcript can't scroll that far; the
+ * pointer or keyboard focus on a line shows the message's first words beside it. Once the
+ * transcript moves anywhere else, the line of the message being read is marked (messageInView).
  *
  * Messages are found in `scroller` by their turn's `data-turn` attribute, which conversation.tsx
  * sets to the user message's id.
@@ -31,6 +31,12 @@ export function MessageRail({
   const [reading, setReading] = useState<number | null>(null);
   /** The line whose preview shows, and its middle's distance from the rail's top. */
   const [peek, setPeek] = useState<{ id: number; top: number } | null>(null);
+  /**
+   * The line last clicked, `to` the scroll position its jump heads for, and `closest` the nearest
+   * the transcript has come to it. The line stays marked while the transcript only nears `to`: a
+   * move away is the reader scrolling, or the transcript following a reply.
+   */
+  const jumped = useRef<{ id: number; to: number; closest: number } | null>(null);
 
   useEffect(() => {
     const area = scroller.current;
@@ -38,6 +44,16 @@ export function MessageRail({
     let pending = 0;
     const update = () => {
       pending = 0;
+      const jump = jumped.current;
+      if (jump !== null) {
+        const distance = Math.abs(area.scrollTop - jump.to);
+        // A pixel of slack, since positions are fractional on scaled displays.
+        if (distance <= jump.closest + 1) {
+          jump.closest = Math.min(jump.closest, distance);
+          return;
+        }
+        jumped.current = null;
+      }
       setReading(messageInView(area, messages));
     };
     const schedule = () => {
@@ -75,7 +91,22 @@ export function MessageRail({
   }, [reading]);
 
   function jump(id: number) {
-    scroller.current?.querySelector(`[data-turn="${id}"]`)?.scrollIntoView({ block: "start" });
+    const area = scroller.current;
+    if (area === null) return;
+    const turn = area.querySelector<HTMLElement>(`[data-turn="${id}"]`);
+    if (turn === null) return;
+    // Where scrollIntoView({ block: "start" }) would leave the turn, worked out here: `jumped`
+    // needs it, and scrollIntoView would also scroll the page around `area`.
+    const top =
+      area.scrollTop +
+      turn.getBoundingClientRect().top -
+      area.getBoundingClientRect().top -
+      parseFloat(getComputedStyle(turn).scrollMarginTop);
+    const to = Math.max(0, Math.min(top, area.scrollHeight - area.clientHeight));
+    jumped.current = { id, to, closest: Math.abs(area.scrollTop - to) };
+    setReading(id);
+    const still = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    area.scrollTo({ top: to, behavior: still ? "auto" : "smooth" });
   }
 
   function show(id: number, line: HTMLElement) {
@@ -123,10 +154,15 @@ export function MessageRail({
   );
 }
 
-/** The message being read in `area`: see MessageRail. Null when there are none. */
+/**
+ * The message being read in `area`: the last one whose top has passed the reading line, a third
+ * of the way down the view. Over the last two thirds of a view of scrolling the line slides down
+ * to the view's bottom, so scrolling to the end passes every message on the last screen in turn,
+ * not just the last. Null when there are none.
+ */
 function messageInView(area: HTMLElement, messages: RailMessage[]): number | null {
-  if (area.scrollTop + area.clientHeight >= area.scrollHeight - 1) return messages.at(-1)?.id ?? null;
-  const reached = area.getBoundingClientRect().top + area.clientHeight / 3;
+  const left = area.scrollHeight - area.clientHeight - area.scrollTop;
+  const reached = area.getBoundingClientRect().top + Math.max(area.clientHeight / 3, area.clientHeight - left);
   let found = messages[0]?.id ?? null;
   for (const message of messages) {
     const turn = area.querySelector(`[data-turn="${message.id}"]`);
