@@ -368,6 +368,20 @@ mod tests {
         assert!(untyped_prompt(Role::Manager).starts_with("You are a manager"));
     }
 
+    /// A built-in type goes into every hire's prompt as the binary holds it, so a checkout with
+    /// CRLF line ends would put carriage returns there. `.gitattributes` checks the files out
+    /// with LF; a checkout made before that keeps CRLF until they're checked out again.
+    #[test]
+    fn the_built_in_types_have_lf_line_ends() {
+        for file in BUILT_INS {
+            assert!(
+                !file.contains('\r'),
+                "a built-in type has CR in it: delete crates/directord/src/agent_types/*.md and \
+                 check them out again (git checkout -- crates/directord/src/agent_types)"
+            );
+        }
+    }
+
     #[test]
     fn a_claude_code_agent_file_reads_as_a_type() {
         let file = "---\nname: code-reviewer\ndescription: Reviews code.\n\

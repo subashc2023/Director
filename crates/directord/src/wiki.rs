@@ -1412,6 +1412,20 @@ mod tests {
         }
     }
 
+    /// Agents read the manual as the binary holds it, so a checkout with CRLF line ends would
+    /// put carriage returns in every page. `.gitattributes` checks the pages out with LF; a
+    /// checkout made before that keeps CRLF until they're checked out again.
+    #[test]
+    fn the_manual_has_lf_line_ends() {
+        for (path, text) in MANUAL_PAGES {
+            assert!(
+                !text.contains('\r'),
+                "{path} has CR in it: delete docs/manual/*.md and check them out again \
+                 (git checkout -- docs/manual)"
+            );
+        }
+    }
+
     /// The manual can't drift from the code: each example in it parses with the parser Director
     /// reads its kind with, each snake_case word in it is a tool, a tool's old name or a word of a
     /// tool's parameters, its tools page names every tool, it names each built-in type, and the

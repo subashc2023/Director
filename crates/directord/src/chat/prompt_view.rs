@@ -189,8 +189,7 @@ impl Chat {
                     .as_ref()
                     .filter(|kind| kind.source == agent_types::BUILT_IN)
                     .and_then(|kind| agent_types::built_in_file(&kind.name))
-                    // A Windows checkout's files have CRLF; a page people edit has LF.
-                    .map(|file| file.replace("\r\n", "\n"));
+                    .map(str::to_owned);
                 let fixed = fixed_pieces(role, kind.as_ref(), papercuts);
                 let yours = yours_pieces(told, &written, &context);
                 let chat = chat_pieces(wiki, hires);
