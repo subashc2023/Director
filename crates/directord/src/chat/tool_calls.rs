@@ -128,6 +128,32 @@ pub(super) enum CallStep {
     Locked,
 }
 
+/// What `gate` made of a call.
+enum Gate<'a> {
+    /// The call has its step already: an error result, a wait for a decision.
+    Done(CallStep),
+    /// The call may go on: the tool's current name, its policy and the tool its arguments parsed
+    /// to.
+    Open {
+        name: &'a str,
+        policy: Policy,
+        tool: Tool,
+    },
+}
+
+/// A tool that runs on a machine, once `gate` has passed it.
+struct MachineTool<'a> {
+    name: &'a str,
+    policy: Policy,
+    tool: Tool,
+    /// Whether it may change the disk (a shell or an MCP tool may change anything).
+    writes: bool,
+    /// How long its machine has to answer.
+    timeout: Duration,
+    /// Whether Stop cuts it.
+    stoppable: bool,
+}
+
 /// Handles one tool call, in this order: a tool that doesn't exist, whose toolset the session
 /// hides, or that needs a folder the session doesn't hold, gets an error result and doesn't run,
 /// even though the model called it anyway; then a denied tool; then invalid arguments; then a file
@@ -160,19 +186,56 @@ async fn run_tool(
     approved: bool,
     stop: &watch::Receiver<Option<StopReason>>,
 ) -> rusqlite::Result<CallStep> {
-    let Chat { db, env, .. } = &**chat;
+    let (name, policy, tool) = match gate(chat, session, settings, call, approved).await? {
+        Gate::Done(step) => return Ok(step),
+        Gate::Open { name, policy, tool } => (name, policy, tool),
+    };
+    // What a machine tool needs: whether it may change the disk (a shell or an MCP tool may
+    // change anything), how long its machine has to answer, and whether Stop cuts it.
+    let (writes, timeout, stoppable) = match &tool {
+        Tool::File(file) => (file.writes(), machines::TOOL_TIMEOUT, false),
+        Tool::Shell(shell) => (true, shell.timeout + machines::SHELL_MARGIN, true),
+        // Run by `start_job`, once reviewed: it answers at once.
+        Tool::Start(_) => (true, machines::TOOL_TIMEOUT, false),
+        Tool::Mcp { .. } => (true, machines::MCP_TIMEOUT, true),
+        Tool::Python(python) => (true, python.timeout + machines::SHELL_MARGIN, true),
+        Tool::Terminal(sent) => (true, sent.wait + machines::TERMINAL_MARGIN, true),
+        _ => return daemon_tool(chat, session, settings, call, tool, approved, stop).await,
+    };
+    let machine = MachineTool {
+        name,
+        policy,
+        tool,
+        writes,
+        timeout,
+        stoppable,
+    };
+    machine_tool(chat, session, settings, call, machine, approved, stop).await
+}
+
+/// The checks every tool call passes before it runs, in the order `run_tool` lists them: its name,
+/// its toolset's visibility, the folders and role it needs, its policy's deny, its arguments, and an
+/// ask (policy, a guarded wiki or notes change). Either the call has its step now, or the tool may run.
+async fn gate<'a>(
+    chat: &Arc<Chat>,
+    session: i64,
+    settings: &sessions::Settings,
+    call: &'a ToolCall,
+    approved: bool,
+) -> rusqlite::Result<Gate<'a>> {
+    let db = &chat.db;
     // A call by a name the tool had before is a call to the tool as it is now.
     let name = tools::canonical(&call.name);
     let Some(toolset) = tools::toolset_of(name) else {
         let outcome = Outcome::error(tools::unknown_tool(&call.name));
         store_result(db, session, call, outcome, None).await?;
-        return Ok(CallStep::Answered);
+        return Ok(Gate::Done(CallStep::Answered));
     };
     let policy = settings.tools.policy(name);
     if settings.tools.is_hidden(toolset) {
         let why = format!("{} isn't offered in this session", call.name);
         skip(db, session, call, &why).await?;
-        return Ok(CallStep::Answered);
+        return Ok(Gate::Done(CallStep::Answered));
     }
     let offers_mcp = || {
         settings.machine.is_some()
@@ -187,12 +250,12 @@ async fn run_tool(
             call.name
         );
         skip(db, session, call, &why).await?;
-        return Ok(CallStep::Answered);
+        return Ok(Gate::Done(CallStep::Answered));
     }
     if tools::needs_folder(toolset) && settings.folders.is_empty() {
         let why = format!("{} needs a folder, and the chat has none", call.name);
         skip(db, session, call, &why).await?;
-        return Ok(CallStep::Answered);
+        return Ok(Gate::Done(CallStep::Answered));
     }
     if tools::hirers_only(toolset) && !agents::hires(settings.role) {
         let why = format!(
@@ -200,23 +263,23 @@ async fn run_tool(
             call.name
         );
         skip(db, session, call, &why).await?;
-        return Ok(CallStep::Answered);
+        return Ok(Gate::Done(CallStep::Answered));
     }
     if tools::directors_only(toolset) && settings.role != Some(Role::Foreman) {
         let why = format!("{} is for a chat with the Director", call.name);
         skip(db, session, call, &why).await?;
-        return Ok(CallStep::Answered);
+        return Ok(Gate::Done(CallStep::Answered));
     }
     if policy == Policy::Deny && !approved {
         let why = format!("{} is denied in this session's tool settings", call.name);
         skip(db, session, call, &why).await?;
-        return Ok(CallStep::Answered);
+        return Ok(Gate::Done(CallStep::Answered));
     }
     let tool = match Tool::parse(name, &call.arguments) {
         Ok(tool) => tool,
         Err(message) => {
             store_result(db, session, call, Outcome::error(message), None).await?;
-            return Ok(CallStep::Answered);
+            return Ok(Gate::Done(CallStep::Answered));
         }
     };
     // A file tool or the shell asks once the machine has checked its path (`Op::Run`). A change
@@ -234,11 +297,220 @@ async fn run_tool(
             Tool::File(_) | Tool::Shell(_) | Tool::Start(_) | Tool::Python(_) | Tool::Terminal(_)
         )
     {
-        return Ok(CallStep::Waiting(match guarded {
+        return Ok(Gate::Done(CallStep::Waiting(match guarded {
             true => agents::Ask::Protected,
             false => agents::Ask::Policy,
-        }));
+        })));
     }
+    Ok(Gate::Open { name, policy, tool })
+}
+
+/// Runs a tool of the daemon's own, once `gate` has passed it: every tool but a machine's
+/// (`machine_tool`). Each stores its result, or leaves the call waiting for the user.
+async fn daemon_tool(
+    chat: &Arc<Chat>,
+    session: i64,
+    settings: &sessions::Settings,
+    call: &ToolCall,
+    tool: Tool,
+    approved: bool,
+    stop: &watch::Receiver<Option<StopReason>>,
+) -> rusqlite::Result<CallStep> {
+    let Chat { db, env, .. } = &**chat;
+    match tool {
+        Tool::StopJob { job } => {
+            chat.stop_job(session, call, job).await?;
+            Ok(CallStep::Answered)
+        }
+        Tool::GetBudget => {
+            let Some(team) = settings.team else {
+                skip(db, session, call, &format!("not run: {NOT_IN_TEAM}")).await?;
+                return Ok(CallStep::Answered);
+            };
+            let started = Instant::now();
+            let outcome = tools::get_budget(&env.openrouter, team).await;
+            let ran_for = started.elapsed();
+            store_result(db, session, call, outcome, Some(ran_for)).await?;
+            Ok(CallStep::Answered)
+        }
+        Tool::Delegate(delegation) => {
+            chat.delegate(session, settings, call, delegation).await?;
+            Ok(CallStep::Answered)
+        }
+        Tool::Decide(decision) => {
+            chat.decide_for(session, call, decision).await?;
+            Ok(CallStep::Answered)
+        }
+        Tool::Overview => {
+            let started = Instant::now();
+            let outcome = chat.overview(session, settings).await?;
+            let ran_for = started.elapsed();
+            store_result(db, session, call, outcome, Some(ran_for)).await?;
+            Ok(CallStep::Answered)
+        }
+        Tool::HistorySearch {
+            pattern,
+            limit,
+            agent,
+        } => {
+            let started = Instant::now();
+            let outcome = match unreadable(db, session, settings, agent).await? {
+                Some(refusal) => refusal,
+                None => tools::history_search(db, session, &pattern, limit, agent).await?,
+            };
+            let ran_for = started.elapsed();
+            store_result(db, session, call, outcome, Some(ran_for)).await?;
+            Ok(CallStep::Answered)
+        }
+        Tool::HistoryRead { from, limit, agent } => {
+            let started = Instant::now();
+            let outcome = match unreadable(db, session, settings, agent).await? {
+                Some(refusal) => refusal,
+                None => tools::history_read(db, session, from, limit, agent).await?,
+            };
+            let ran_for = started.elapsed();
+            store_result(db, session, call, outcome, Some(ran_for)).await?;
+            Ok(CallStep::Answered)
+        }
+        Tool::Wiki(wiki) => {
+            let Some(team) = settings.team else {
+                skip(db, session, call, &format!("not run: {NOT_IN_TEAM}")).await?;
+                return Ok(CallStep::Answered);
+            };
+            // A change and its result land together, so a crash leaves both or neither.
+            let call = call.clone();
+            db.call(move |conn| {
+                let started = Instant::now();
+                let tx = conn.transaction()?;
+                let outcome = wiki::run(&tx, team.id, session, &wiki)?;
+                let ran_for = Some(started.elapsed());
+                chat_store::insert_tool_result(&tx, session, &call, &outcome, ran_for)?;
+                tx.commit()
+            })
+            .await?;
+            Ok(CallStep::Answered)
+        }
+        // The notes are in the account's personal team's wiki, whatever team the chat is in.
+        Tool::Notes(notes) => {
+            let Some(user) = settings.user else {
+                skip(db, session, call, "not run: this chat has no account").await?;
+                return Ok(CallStep::Answered);
+            };
+            let call = call.clone();
+            db.call(move |conn| {
+                let started = Instant::now();
+                let tx = conn.transaction()?;
+                let outcome = match teams::personal(&tx, user)? {
+                    Some(personal) => notes::run(&tx, personal.id, session, &notes)?,
+                    None => Outcome::error("not run: the account has no personal team"),
+                };
+                let ran_for = Some(started.elapsed());
+                chat_store::insert_tool_result(&tx, session, &call, &outcome, ran_for)?;
+                tx.commit()
+            })
+            .await?;
+            Ok(CallStep::Answered)
+        }
+        Tool::Wake { minutes, note } => {
+            let call = call.clone();
+            db.call(move |conn| {
+                let started = Instant::now();
+                let tx = conn.transaction()?;
+                let set = timers::set(&tx, session, minutes, &note)?;
+                let outcome = Outcome::ok(timers::set_result(minutes, &set));
+                let ran_for = Some(started.elapsed());
+                chat_store::insert_tool_result(&tx, session, &call, &outcome, ran_for)?;
+                tx.commit()
+            })
+            .await?;
+            chat.timer_set.notify_one();
+            Ok(CallStep::Answered)
+        }
+        // A URL the conversation doesn't hold may carry what the model put in it: only the user
+        // may allow it (`Ask::Protected`).
+        Tool::WebFetch(fetch) => {
+            if !approved {
+                let forms = web::url_forms(&fetch.written, &fetch.url);
+                let seen = db
+                    .call(move |conn| chat_store::url_seen(conn, session, &forms))
+                    .await?;
+                if !seen {
+                    return Ok(CallStep::Waiting(agents::Ask::Protected));
+                }
+            }
+            let started = Instant::now();
+            let outcome = match env.web.fetch(&fetch.url).await {
+                Ok(page) => match web::page_result(&page, fetch.offset, fetch.max_chars) {
+                    Ok(text) => Outcome::ok(text),
+                    Err(why) => Outcome::error(why),
+                },
+                Err(err) => Outcome::error(err.to_string()),
+            };
+            let ran_for = started.elapsed();
+            store_result(db, session, call, outcome, Some(ran_for)).await?;
+            Ok(CallStep::Answered)
+        }
+        Tool::WebSearch(query) => {
+            search(chat, session, settings, call, &query).await?;
+            Ok(CallStep::Answered)
+        }
+        Tool::LlmMap(map) => chat.llm_map(session, settings, call, map, stop).await,
+        Tool::Pick(task) => {
+            let started = Instant::now();
+            let outcome = chat.pick_models(settings, task).await?;
+            let ran_for = started.elapsed();
+            store_result(db, session, call, outcome, Some(ran_for)).await?;
+            Ok(CallStep::Answered)
+        }
+        // The turn compacts once the step's results are in, finding the ask in its result
+        // (`chat_store::compaction_asked`).
+        Tool::Compact { .. } => {
+            let call = call.clone();
+            db.call(move |conn| {
+                let started = Instant::now();
+                let outcome = match chat_store::compaction_source(conn, session)? {
+                    Some(_) => Outcome::ok(compaction::COMPACT_SCHEDULED.to_owned()),
+                    None => Outcome::error(compaction::NOTHING_TO_COMPACT),
+                };
+                let ran_for = Some(started.elapsed());
+                chat_store::insert_tool_result(conn, session, &call, &outcome, ran_for)
+            })
+            .await?;
+            Ok(CallStep::Answered)
+        }
+        Tool::File(_)
+        | Tool::Shell(_)
+        | Tool::Start(_)
+        | Tool::Mcp { .. }
+        | Tool::Python(_)
+        | Tool::Terminal(_) => {
+            unreachable!("`run_tool` sends a machine's tool to `machine_tool`")
+        }
+    }
+}
+
+/// Runs a machine's tool, once `gate` has passed it: not for an account that isn't the operator on
+/// this computer; the sentinel's review of a shell call, a cell or a terminal line its policy allows;
+/// then the call to the machine (a background command is started by `start_job`), stored with its
+/// result. A protected write its policy allows is reviewed once the machine says it is protected.
+async fn machine_tool(
+    chat: &Arc<Chat>,
+    session: i64,
+    settings: &sessions::Settings,
+    call: &ToolCall,
+    machine: MachineTool<'_>,
+    approved: bool,
+    stop: &watch::Receiver<Option<StopReason>>,
+) -> rusqlite::Result<CallStep> {
+    let Chat { db, env, .. } = &**chat;
+    let MachineTool {
+        name,
+        policy,
+        tool,
+        writes,
+        timeout,
+        stoppable,
+    } = machine;
     // What the sentinel's rules make of a call it reviews: a shell command's, a cell's, or a
     // terminal line's.
     let reviewed = match &tool {
@@ -268,177 +540,6 @@ async fn run_tool(
     let mcp_arguments = match &tool {
         Tool::Mcp { arguments } => Some(arguments.clone()),
         _ => None,
-    };
-    // What a machine tool needs: whether it may change the disk (a shell or an MCP tool may
-    // change anything), how long its machine has to answer, and whether Stop cuts it.
-    let (writes, timeout, stoppable) = match tool {
-        Tool::File(file) => (file.writes(), machines::TOOL_TIMEOUT, false),
-        Tool::Shell(shell) => (true, shell.timeout + machines::SHELL_MARGIN, true),
-        // Run by `start_job`, once reviewed: it answers at once.
-        Tool::Start(_) => (true, machines::TOOL_TIMEOUT, false),
-        Tool::Mcp { .. } => (true, machines::MCP_TIMEOUT, true),
-        Tool::Python(python) => (true, python.timeout + machines::SHELL_MARGIN, true),
-        Tool::Terminal(sent) => (true, sent.wait + machines::TERMINAL_MARGIN, true),
-        Tool::StopJob { job } => {
-            chat.stop_job(session, call, job).await?;
-            return Ok(CallStep::Answered);
-        }
-        Tool::GetBudget => {
-            let Some(team) = settings.team else {
-                skip(db, session, call, &format!("not run: {NOT_IN_TEAM}")).await?;
-                return Ok(CallStep::Answered);
-            };
-            let started = Instant::now();
-            let outcome = tools::get_budget(&env.openrouter, team).await;
-            let ran_for = started.elapsed();
-            store_result(db, session, call, outcome, Some(ran_for)).await?;
-            return Ok(CallStep::Answered);
-        }
-        Tool::Delegate(delegation) => {
-            chat.delegate(session, settings, call, delegation).await?;
-            return Ok(CallStep::Answered);
-        }
-        Tool::Decide(decision) => {
-            chat.decide_for(session, call, decision).await?;
-            return Ok(CallStep::Answered);
-        }
-        Tool::Overview => {
-            let started = Instant::now();
-            let outcome = chat.overview(session, settings).await?;
-            let ran_for = started.elapsed();
-            store_result(db, session, call, outcome, Some(ran_for)).await?;
-            return Ok(CallStep::Answered);
-        }
-        Tool::HistorySearch {
-            pattern,
-            limit,
-            agent,
-        } => {
-            let started = Instant::now();
-            let outcome = match unreadable(db, session, settings, agent).await? {
-                Some(refusal) => refusal,
-                None => tools::history_search(db, session, &pattern, limit, agent).await?,
-            };
-            let ran_for = started.elapsed();
-            store_result(db, session, call, outcome, Some(ran_for)).await?;
-            return Ok(CallStep::Answered);
-        }
-        Tool::HistoryRead { from, limit, agent } => {
-            let started = Instant::now();
-            let outcome = match unreadable(db, session, settings, agent).await? {
-                Some(refusal) => refusal,
-                None => tools::history_read(db, session, from, limit, agent).await?,
-            };
-            let ran_for = started.elapsed();
-            store_result(db, session, call, outcome, Some(ran_for)).await?;
-            return Ok(CallStep::Answered);
-        }
-        Tool::Wiki(wiki) => {
-            let Some(team) = settings.team else {
-                skip(db, session, call, &format!("not run: {NOT_IN_TEAM}")).await?;
-                return Ok(CallStep::Answered);
-            };
-            // A change and its result land together, so a crash leaves both or neither.
-            let call = call.clone();
-            db.call(move |conn| {
-                let started = Instant::now();
-                let tx = conn.transaction()?;
-                let outcome = wiki::run(&tx, team.id, session, &wiki)?;
-                let ran_for = Some(started.elapsed());
-                chat_store::insert_tool_result(&tx, session, &call, &outcome, ran_for)?;
-                tx.commit()
-            })
-            .await?;
-            return Ok(CallStep::Answered);
-        }
-        // The notes are in the account's personal team's wiki, whatever team the chat is in.
-        Tool::Notes(notes) => {
-            let Some(user) = settings.user else {
-                skip(db, session, call, "not run: this chat has no account").await?;
-                return Ok(CallStep::Answered);
-            };
-            let call = call.clone();
-            db.call(move |conn| {
-                let started = Instant::now();
-                let tx = conn.transaction()?;
-                let outcome = match teams::personal(&tx, user)? {
-                    Some(personal) => notes::run(&tx, personal.id, session, &notes)?,
-                    None => Outcome::error("not run: the account has no personal team"),
-                };
-                let ran_for = Some(started.elapsed());
-                chat_store::insert_tool_result(&tx, session, &call, &outcome, ran_for)?;
-                tx.commit()
-            })
-            .await?;
-            return Ok(CallStep::Answered);
-        }
-        Tool::Wake { minutes, note } => {
-            let call = call.clone();
-            db.call(move |conn| {
-                let started = Instant::now();
-                let tx = conn.transaction()?;
-                let set = timers::set(&tx, session, minutes, &note)?;
-                let outcome = Outcome::ok(timers::set_result(minutes, &set));
-                let ran_for = Some(started.elapsed());
-                chat_store::insert_tool_result(&tx, session, &call, &outcome, ran_for)?;
-                tx.commit()
-            })
-            .await?;
-            chat.timer_set.notify_one();
-            return Ok(CallStep::Answered);
-        }
-        // A URL the conversation doesn't hold may carry what the model put in it: only the user
-        // may allow it (`Ask::Protected`).
-        Tool::WebFetch(fetch) => {
-            if !approved {
-                let forms = web::url_forms(&fetch.written, &fetch.url);
-                let seen = db
-                    .call(move |conn| chat_store::url_seen(conn, session, &forms))
-                    .await?;
-                if !seen {
-                    return Ok(CallStep::Waiting(agents::Ask::Protected));
-                }
-            }
-            let started = Instant::now();
-            let outcome = match env.web.fetch(&fetch.url).await {
-                Ok(page) => match web::page_result(&page, fetch.offset, fetch.max_chars) {
-                    Ok(text) => Outcome::ok(text),
-                    Err(why) => Outcome::error(why),
-                },
-                Err(err) => Outcome::error(err.to_string()),
-            };
-            let ran_for = started.elapsed();
-            store_result(db, session, call, outcome, Some(ran_for)).await?;
-            return Ok(CallStep::Answered);
-        }
-        Tool::WebSearch(query) => {
-            search(chat, session, settings, call, &query).await?;
-            return Ok(CallStep::Answered);
-        }
-        Tool::LlmMap(map) => return chat.llm_map(session, settings, call, map, stop).await,
-        Tool::Pick(task) => {
-            let started = Instant::now();
-            let outcome = chat.pick_models(settings, task).await?;
-            let ran_for = started.elapsed();
-            store_result(db, session, call, outcome, Some(ran_for)).await?;
-            return Ok(CallStep::Answered);
-        }
-        // The turn compacts once the step's results are in, finding the ask in its result
-        // (`chat_store::compaction_asked`).
-        Tool::Compact { .. } => {
-            let call = call.clone();
-            db.call(move |conn| {
-                let started = Instant::now();
-                let outcome = match chat_store::compaction_source(conn, session)? {
-                    Some(_) => Outcome::ok(compaction::COMPACT_SCHEDULED.to_owned()),
-                    None => Outcome::error(compaction::NOTHING_TO_COMPACT),
-                };
-                let ran_for = Some(started.elapsed());
-                chat_store::insert_tool_result(conn, session, &call, &outcome, ran_for)
-            })
-            .await?;
-            return Ok(CallStep::Answered);
-        }
     };
     // Its folders passed this check when they were stored; it holds however they got there.
     if settings.machine.is_none() && !settings.this_computer {
