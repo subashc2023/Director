@@ -583,3 +583,12 @@ Each step leaves `pnpm check` green, and structural steps are separate from beha
     - `sentinel.rs`'s screening call still sends `instructions`, which GPT-6.2+ bills uncached if it
       goes to OpenAI. It is short.
     - Plus the follow-ups listed above.
+- 2026-11-19, shipped on "Ship it": `direct-providers` fast-forwarded to `prompt-layers` and pushed
+  (64119a0..15a1fd6). Deployed by `upgrade.sh` at 22:21:17 UTC as director-0.1.0-15a1fd6321.
+  - Schema 52 → 53; `machines.about` is there.
+  - Snapshot: `pre-upgrade-20261119T222117Z.db`. Rollback: `restore.sh` with it, then
+    be1a138f13.
+  - On the box: no warnings or errors since the restart, and the socket was passed by systemd.
+    Both machines linked back within 2 s.
+  - Public: `/api/health` and `/prompt` answer 200; `/api/prompt` answers 401 signed out.
+  - The machines need no update: director-machine only made a constant `pub`.
