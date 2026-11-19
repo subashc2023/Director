@@ -837,7 +837,8 @@ need no new `director-machine`, so they can deploy first.
     `python` (3.13).
   - Still to do: fedora (machine 3), and starting TOWER's program at login (README: a shortcut in
     `shell:startup`, since `install` doesn't cover Windows yet).
-- **The flaky harness tests, fixed 2026-11-19** (`6892bdd`, on `direct-providers`, not deployed).
+- **The flaky harness tests, fixed 2026-11-19** (`6892bdd`, test code only; in the build deployed
+  as `director-0.1.0-56e307b441`, markdown-rendering.md).
   The step 11 note has the two sides backwards: that run got a `reply` where `started` was
   expected, a refusal to start the test's script.
   - Reproduced by running director-machine's unit tests 40 times in a `rust:1.98-trixie`

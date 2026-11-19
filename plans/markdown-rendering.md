@@ -468,8 +468,8 @@ estimate (brotli: 163.0 KB to 177.5 KB). `marked` and the view are in their own 
 - **Rollback:** point `current` at `director-0.1.0-007b799b4d` and restart `directord`. The schema
   didn't change, so the snapshot needn't go back.
 
-**The three found and left alone, fixed 2026-11-19** (on `direct-providers`, not deployed). Each
-was checked in the browser pane on a fresh QA daemon, before and after:
+**The three found and left alone, fixed 2026-11-19** (on `direct-providers`, deployed with your
+go-ahead; below). Each was checked in the browser pane on a fresh QA daemon, before and after:
 - **`/chats`** (`87368b3`): the router's own 404 had no loader to wait for, so the first render
   was the error page, not the prerendered "Loading…". A catch-all route inside the shell waits on
   the shell's loader like every page. Before: #418 in the console. After: none, and "Not found"
@@ -484,6 +484,24 @@ was checked in the browser pane on a fresh QA daemon, before and after:
   HTML is the same as before. The app's parser finds no break left; there were 155 across the
   eight pages. `the_manual_keeps_each_paragraph_on_one_line` fails on a line that continues the
   one above it.
+- **Deployed** 2026-11-19 01:58:23 UTC as `director-0.1.0-56e307b441` (21.9 MB, `upgrade.sh`),
+  with the flaky test fix and these records (`d1328d6..56e307b`, pushed first).
+  - **Before:** quiet. No turns or streams, machines 2 and 3 linked, schema 49, and no warning in
+    the last 10 minutes.
+  - **The restart:** "shutting down" at .832, and the new daemon listening at 24.064 with
+    `socket="passed by systemd"`: 232 ms. Machines 3 and 2 relinked 1.6 s later. The daemon
+    logged no warning, and the bridge no error.
+  - Schema 49, with `quick_check` ok on the live database and on the snapshot
+    `pre-upgrade-20261119T015823Z.db`, which has no broken foreign key.
+  - **The public poll** from TOWER, 4 loops of fresh connections from 01:58:15 to 02:00:45:
+    1,059 of 1,059 answered 200, the 6 started across the restart in at most 0.65 s.
+  - **Live, in your Chrome** (element counts only): `/chats` shows the Not found page in the
+    shell, with no console error after a reload. The eight manual pages show no `<br>`.
+  - The page, its 10 scripts and styles, `/chats`, `/agents` and `/settings` answered 200. The
+    other sites answered 200, 307, 404, 200 and 307 at their roots, as before.
+  - `upgrade.sh` kept three releases, so `director-0.1.0-d1063a41fc` is gone from the box.
+  - **Rollback:** point `current` at `director-0.1.0-0f527c75b6` and restart `directord`. The
+    schema didn't change, so the snapshot needn't go back.
 
 ## Checked for this plan
 
