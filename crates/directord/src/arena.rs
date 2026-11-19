@@ -19,6 +19,8 @@ use parquet::schema::types::Type;
 use regex::Regex;
 use reqwest::{Client, Url, redirect};
 
+use crate::chat_completions::CappedBody;
+
 /// The dataset's files: `{DATASET_URL}/{board}/latest-00000-of-00001.parquet`.
 pub const DATASET_URL: &str =
     "https://huggingface.co/datasets/lmarena-ai/leaderboard-dataset/resolve/main";
@@ -591,7 +593,7 @@ fn follows(hop: usize, from: &str, to: &str) -> Result<(), String> {
 /// reqwest counts a connection not made within `CONNECT_TIMEOUT` as a timeout too; that one is a
 /// network failure.
 fn transport_error(err: reqwest::Error) -> ArenaError {
-    if err.is_timeout() && !err.is_connect() {
+    if err.is_timeout() && !crate::chat_completions::connect_timed_out(&err) {
         ArenaError::Timeout
     } else {
         ArenaError::Unavailable(crate::chat_completions::network_failure(err))
@@ -600,18 +602,12 @@ fn transport_error(err: reqwest::Error) -> ArenaError {
 
 /// The whole body, or `Unavailable` once it passes `max` bytes.
 async fn read_capped(mut response: reqwest::Response, max: usize) -> Result<Bytes, ArenaError> {
-    let too_large = || ArenaError::Unavailable(format!("the file is larger than {max} bytes"));
-    if response.content_length().is_some_and(|n| n > max as u64) {
-        return Err(too_large());
-    }
-    let mut body = Vec::new();
+    let too_large = |_| ArenaError::Unavailable(format!("the file is larger than {max} bytes"));
+    let mut body = CappedBody::new(response.content_length(), max).map_err(too_large)?;
     while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
-        if body.len() + chunk.len() > max {
-            return Err(too_large());
-        }
-        body.extend_from_slice(&chunk);
+        body.push(&chunk).map_err(too_large)?;
     }
-    Ok(Bytes::from(body))
+    Ok(Bytes::from(body.into_bytes()))
 }
 
 /// `file` as `board`'s rows, reading only the columns this module uses, each checked by name and

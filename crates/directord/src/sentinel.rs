@@ -678,13 +678,7 @@ pub async fn screen_with_jev(
         .header(header::CONTENT_TYPE, "application/json")
         .body(body.to_string());
     let (status, bytes) = chat_completions::send(endpoint.bearer(request)?, SCREEN_TIMEOUT).await?;
-    if !(200..300).contains(&status) {
-        return Err(chat_completions::error_for_status(
-            status,
-            chat_completions::error_message(&bytes),
-            endpoint.slot(),
-        ));
-    }
+    chat_completions::check_ok(status, &bytes, endpoint.slot())?;
     let reply: Reply = serde_json::from_slice(&bytes)
         .map_err(|err| ChatError::BadResponse(format!("not a decision: {err}")))?;
     let p_risky = match (reply.answers.risky.kind.as_str(), reply.answers.risky.noul) {

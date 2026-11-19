@@ -29,8 +29,8 @@ use serde_json::{Value, json};
 
 use crate::chat_completions::{
     self, Answer, Call, CallOptions, ChatError, Completion, Delta, Endpoint, FinishReason, Message,
-    Native, OnDelta, ToolCall, ToolSpec, arguments_object, conversation_key, error_for_answer,
-    error_message, tokens, truncate_chars,
+    Native, OnDelta, ToolCall, ToolSpec, arguments_object, conversation_key, error_message, tokens,
+    truncate_chars,
 };
 
 /// Sends the call's model the conversation and returns its reply, streaming it to
@@ -81,18 +81,13 @@ pub async fn complete(
         )
         .await?;
     }
-    match answer {
-        Answer::Streamed => assembly.finish(call.model),
-        Answer::Whole { body, .. } if (200..300).contains(&status) => {
-            parse_response(&body, call.model)
-        }
-        Answer::Whole { body, retry_after } => Err(error_for_answer(
-            status,
-            &body,
-            retry_after,
-            endpoint.slot(),
-        )),
-    }
+    chat_completions::finish_answer(
+        status,
+        answer,
+        endpoint.slot(),
+        || assembly.finish(call.model),
+        |body| parse_response(body, call.model),
+    )
 }
 
 async fn post(
