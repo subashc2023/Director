@@ -100,10 +100,10 @@ pub(crate) fn uninstall() -> Result<(), String> {
     match std::env::consts::OS {
         "windows" => {
             // `schtasks` says why not in the user's language, so a failed query is taken to mean
-            // there is no such task.
-            if command("schtasks", &["/query", "/tn", TASK_NAME]).is_err() {
+            // there is no such task, with its own message shown in case it is something else.
+            if let Err(why) = command("schtasks", &["/query", "/tn", TASK_NAME]) {
                 return Err(format!(
-                    "it isn't installed: there is no scheduled task named {TASK_NAME}"
+                    "it isn't installed, as far as schtasks says: {why}"
                 ));
             }
             // Not running (stopped by hand already): nothing to stop.
