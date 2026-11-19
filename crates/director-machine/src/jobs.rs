@@ -245,6 +245,11 @@ impl Jobs {
         self.bump();
     }
 
+    /// How many jobs are running.
+    pub fn running(&self) -> usize {
+        self.lock().running.len()
+    }
+
     /// Stops job `call_id` and everything it started, within 50 ms; false when it isn't
     /// running. Its end then says it was stopped.
     pub fn cancel(&self, call_id: &str) -> bool {

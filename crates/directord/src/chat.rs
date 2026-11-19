@@ -4515,7 +4515,9 @@ async fn run_tool(
                 | Answer::Challenge(_)
                 | Answer::Lock(_)
                 | Answer::Forgot
-                | Answer::Written(_),
+                | Answer::Written(_)
+                | Answer::Updated
+                | Answer::Busy(_),
             ) => (
                 Outcome::error("the machine's answer isn't a tool's result"),
                 None,

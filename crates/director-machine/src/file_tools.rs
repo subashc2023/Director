@@ -566,9 +566,9 @@ fn replace_file(path: &Path, bytes: &[u8], permissions: Option<fs::Permissions>)
 
 /// Renames `from` over `to` and returns once the rename is on disk: on Windows with
 /// `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)`, elsewhere by syncing the
-/// directory after `rename`.
+/// directory after `rename`. `update` swaps the program's own file with it too.
 #[cfg(windows)]
-fn rename_durably(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn rename_durably(from: &Path, to: &Path) -> io::Result<()> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -609,7 +609,7 @@ fn rename_durably(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(windows))]
-fn rename_durably(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn rename_durably(from: &Path, to: &Path) -> io::Result<()> {
     fs::rename(from, to)?;
     File::open(to.parent().expect("a resolved file path has a parent"))?.sync_all()
 }

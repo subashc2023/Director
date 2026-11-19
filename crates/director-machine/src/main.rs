@@ -25,6 +25,8 @@
 //!
 //! `install` starts `run` at login through the OS's service manager (Linux and macOS). `run`
 //! exits 0 once the server says the machine was removed, so the service isn't started again.
+//! Asked from the Machines page, `run` replaces itself with the server's build and restarts in
+//! place (`update`); `version` says which build it is.
 //! `mcp add` sets up an MCP server that `run` runs here, whose tools the owner's chats on this
 //! machine are offered (`mcp_servers`). `harness add` offers the owner's chats Claude Code or
 //! Codex, signed in here by the owner (`harness`).
@@ -41,6 +43,7 @@ use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use director_machine::folders::{self, Roots, SharedFolder};
@@ -59,7 +62,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio::task::{AbortHandle, JoinSet};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode, header};
@@ -1201,14 +1204,16 @@ fn own_path() -> Result<PathBuf, String> {
 }
 
 /// `run`: keeps a link open to the server until Ctrl+C, answering each request on its own task,
-/// and opens it again whenever it drops.
+/// and opens it again whenever it drops. After an update (`Op::Update`) it stops as on Ctrl+C,
+/// then starts the new program in its place (`update::restart`).
 fn run() -> Result<(), String> {
     let path = config_path()?;
     // Before reading: a change made while it is read is seen by the first check.
     let stamp = stamp_of(&path);
     let config = load(&path)?;
     // Checked again: the file may have been edited since `join`, and the token goes there.
-    let link = link_url(&server_origin(&config.server)?);
+    let origin = server_origin(&config.server)?;
+    let link = link_url(&origin);
     let offer = match &config.models {
         Some(ModelsConfig { url, window }) => {
             // Checked again too: `status` prints it, and it is where conversations go.
@@ -1241,14 +1246,35 @@ fn run() -> Result<(), String> {
             None
         }
     };
-    let started = Started { link, offer, build };
-    runtime()?.block_on(async {
+    let started = Started {
+        link,
+        offer,
+        build,
+        exe,
+        download: format!("{origin}/api/machine/download/{}", update::target()),
+        token: config.token.clone(),
+        client: client()?,
+        updating: Arc::default(),
+    };
+    // The runtime is gone before a restart: its threads end, and nothing it ran is left.
+    let after = runtime()?.block_on(async {
         let servers = Servers::new(mcp::PROBE_WAIT, mcp_servers::RESTART_EVERY);
         servers.apply(&config.mcp);
         let harnesses = Harnesses::new();
         harnesses.apply(&config.harnesses);
         serve_server(config, &started, shared, watch, servers, harnesses).await
-    })
+    });
+    match after {
+        After::Exit => Ok(()),
+        After::Restart => {
+            eprintln!(
+                "director-machine: starting the new program, {}",
+                started.exe.display()
+            );
+            let err = update::restart(&started.exe);
+            Err(format!("starting the new program failed: {err}"))
+        }
+    }
 }
 
 /// What `run` starts with that stays the same until the program restarts.
@@ -1259,6 +1285,21 @@ struct Started {
     offer: Option<Offer>,
     /// This program's build, which each link's hello says; `None` if its file couldn't be read.
     build: Option<Build>,
+    /// This program's own file, as found at startup: once an update has replaced it, the OS may
+    /// name the running program's file differently (Linux adds " (deleted)").
+    exe: PathBuf,
+    /// Where an update comes from: the server's build for this target, which `token` opens.
+    download: String,
+    token: String,
+    client: reqwest::Client,
+    updating: Arc<Updating>,
+}
+
+/// What `run` does once it stops serving.
+enum After {
+    Exit,
+    /// Start the new program an update put in place.
+    Restart,
 }
 
 /// A running program's view of `machine.json`. It notices a change (the file's modified time
@@ -1387,7 +1428,7 @@ async fn serve_server(
     mut watch: ConfigWatch,
     servers: Arc<Servers>,
     harnesses: Arc<Harnesses>,
-) -> Result<(), String> {
+) -> After {
     eprintln!(
         "director-machine: serving {} to {} as machine {}",
         listed(&config.roots),
@@ -1403,10 +1444,12 @@ async fn serve_server(
     let mut answering = JoinSet::new();
     let mut backoff = Duration::from_secs(1);
     let mut reachable = true;
-    let stopped = loop {
+    let after = loop {
+        // An update can finish while the link is down: it came over the one that dropped.
         let opened = tokio::select! {
             opened = open_link(&started.link, &config.token) => opened,
-            _ = tokio::signal::ctrl_c() => break Ok(()),
+            () = started.updating.installed.notified() => break After::Restart,
+            _ = tokio::signal::ctrl_c() => break After::Exit,
         };
         match opened {
             Ok(socket) => {
@@ -1423,7 +1466,8 @@ async fn serve_server(
                     &mut watch,
                 );
                 match served.await {
-                    Ended::Stopped => break Ok(()),
+                    Ended::Stopped => break After::Exit,
+                    Ended::Updated => break After::Restart,
                     Ended::Lost(why) => {
                         eprintln!("director-machine: the link dropped ({why}); opening it again");
                     }
@@ -1442,7 +1486,7 @@ async fn serve_server(
                      Machines page. Join again with a new code.",
                     config.server
                 );
-                break Ok(());
+                break After::Exit;
             }
             Err(LinkError::Retry(why)) => {
                 if reachable {
@@ -1453,7 +1497,8 @@ async fn serve_server(
         }
         tokio::select! {
             () = tokio::time::sleep(jittered(backoff)) => {}
-            _ = tokio::signal::ctrl_c() => break Ok(()),
+            () = started.updating.installed.notified() => break After::Restart,
+            _ = tokio::signal::ctrl_c() => break After::Exit,
         }
         backoff = (backoff * 2).min(MAX_BACKOFF);
     };
@@ -1461,19 +1506,32 @@ async fn serve_server(
     // them. The rest finish, and their answers go nowhere: the server has reported each as
     // possibly run. Background commands stop too, and are waited for: on Unix nothing else would
     // kill what they started. The server finds them gone from the next link's first report.
-    shared.shells.cancel_all();
-    shared.mcp_calls.cancel_all();
+    stop_running(&shared);
     let jobs = Arc::clone(&shared.jobs);
     let _ = tokio::task::spawn_blocking(move || jobs.stop_all()).await;
     while answering.join_next().await.is_some() {}
     servers.stop_all().await;
-    stopped
+    after
+}
+
+/// Stops what runs for the server's chats here, short of background commands: the program is
+/// stopping. Harnesses, kernels and terminals are ended outright too: an exit would end them
+/// anyway, but a restart (`exec`) keeps the process and its children, and the new program
+/// wouldn't know them.
+fn stop_running(shared: &Shared) {
+    shared.shells.cancel_all();
+    shared.mcp_calls.cancel_all();
+    shared.harness_runs.cancel_all();
+    shared.sessions.end_all();
+    shared.terminals.end_all();
 }
 
 /// How serving a link ended.
 enum Ended {
     /// Ctrl+C: the answers to what was running are written, and the link is closed.
     Stopped,
+    /// An update put the new program in place: as for Ctrl+C, then it starts.
+    Updated,
     /// It dropped, for this reason.
     Lost(String),
 }
@@ -1523,8 +1581,10 @@ async fn open_link(url: &str, token: &str) -> Result<Socket, LinkError> {
 /// reading never waits on writing. A model call goes to the model server offered, if there is
 /// one, until `Abort` ends it; an MCP call goes to `servers`. Every `CHECK_CONFIG_EVERY` it looks
 /// for a change to the config (`watch`), and tells the server what it shares after one
-/// (`Changed`). On Ctrl+C it reads no more, ends the model calls, stops the shells and MCP calls
-/// running (they finish as "stopped"), and closes the link once every answer is written.
+/// (`Changed`). An update (`Op::Update`) runs on a task of its own (`start_update`). On Ctrl+C,
+/// or once an update is in place, it reads no more, ends the model calls, stops the shells, MCP
+/// calls, harnesses, kernels and terminals running (`stop_running`), and closes the link once
+/// every answer is written.
 async fn serve_link(
     socket: Socket,
     shared: &Arc<Shared>,
@@ -1594,7 +1654,7 @@ async fn serve_link(
         CHECK_CONFIG_EVERY,
     );
     check_config.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // `None` on Ctrl+C; otherwise why the link dropped.
+    // `Stopped` on Ctrl+C, `Updated` once an update is in place; otherwise why the link dropped.
     let read = async {
         // When the server was last heard from: the silence allowed runs from here, not from
         // each config check.
@@ -1646,19 +1706,20 @@ async fn serve_link(
                     }
                     continue;
                 }
-                _ = tokio::signal::ctrl_c() => return None,
+                () = started.updating.installed.notified() => return Ok(Ended::Updated),
+                _ = tokio::signal::ctrl_c() => return Ok(Ended::Stopped),
             };
             let message = match next {
                 Ok(None) | Ok(Some(Ok(Message::Close(_)))) => {
-                    return Some("the server closed it".to_owned());
+                    return Err("the server closed it".to_owned());
                 }
                 Ok(Some(Ok(message))) => {
                     heard = tokio::time::Instant::now();
                     message
                 }
-                Ok(Some(Err(err))) => return Some(err.to_string()),
+                Ok(Some(Err(err))) => return Err(err.to_string()),
                 Err(_) => {
-                    return Some(format!(
+                    return Err(format!(
                         "nothing came over it for {} s",
                         SILENT_FOR.as_secs()
                     ));
@@ -1737,6 +1798,10 @@ async fn serve_link(
                     });
                     runs.insert(id, run);
                 }
+                Read::Request(Request {
+                    id,
+                    op: Op::Update { sha256, force },
+                }) => start_update(id, sha256, force, shared, started, out),
                 Read::Request(request) => {
                     let shared = Arc::clone(shared);
                     answering.spawn(async move {
@@ -1768,7 +1833,7 @@ async fn serve_link(
         }
     };
     let ended = tokio::select! {
-        lost = read => Ok(lost),
+        read = read => Ok(read),
         ended = &mut write => Err(ended),
     };
     // A harness doesn't outlive its link, however it ends: nobody could answer what it asks, and
@@ -1776,22 +1841,95 @@ async fn serve_link(
     for run in runs.values() {
         run.abort();
     }
-    let lost = match ended {
-        Ok(lost) => lost,
+    let stopped = match ended {
+        Ok(Ok(stopped)) => stopped,
+        Ok(Err(why)) => return Ended::Lost(why),
         Err(ended) => return ended,
     };
-    if let Some(why) = lost {
-        return Ended::Lost(why);
-    }
     for call in calls.values() {
         call.abort();
     }
-    shared.shells.cancel_all();
-    shared.mcp_calls.cancel_all();
+    // Before the answers are flushed: a cell or a terminal's wait would hold its answer, and so
+    // the link, for as long as it runs.
+    stop_running(shared);
     drop(out);
     // If writing fails now, what is left finishes in `serve_server`, its answers going nowhere.
     let _ = write.await;
-    Ended::Stopped
+    stopped
+}
+
+/// An update in progress, whichever link it came over: one at a time, and once one is in place
+/// the program restarts, even if the link it came over has dropped since.
+#[derive(Default)]
+struct Updating {
+    running: AtomicBool,
+    /// Told once the new program is in place.
+    installed: Notify,
+}
+
+/// Answers `Op::Update` `id`: refused, `NeedsUnlock` or `Busy` at once (`update::refusal`), or
+/// else the new build is fetched and put in place on a task of its own (`update::install`),
+/// which a dropped link doesn't stop. Its answer goes to `out`; once it's in place,
+/// `Updating::installed` tells the program to restart.
+fn start_update(
+    id: u64,
+    sha256: String,
+    force: bool,
+    shared: &Shared,
+    started: &Started,
+    out: mpsc::Sender<Sent>,
+) {
+    let reply = move |answer| Sent::Message(FromMachine::Reply(Reply { id, answer }));
+    let refused = if started.updating.running.swap(true, Ordering::SeqCst) {
+        Some(Answer::Refused(
+            "an update is running on this machine already".to_owned(),
+        ))
+    } else {
+        let refused = update::refusal(shared, force);
+        if refused.is_some() {
+            started.updating.running.store(false, Ordering::SeqCst);
+        }
+        refused
+    };
+    if let Some(answer) = refused {
+        tokio::spawn(async move {
+            let _ = out.send(reply(answer)).await;
+        });
+        return;
+    }
+    eprintln!("director-machine: updating to {sha256}");
+    let want = Build {
+        target: update::target(),
+        sha256,
+    };
+    let download = started
+        .client
+        .get(&started.download)
+        .bearer_auth(&started.token);
+    let (exe, updating) = (started.exe.clone(), Arc::clone(&started.updating));
+    // Not on `answering`: a Ctrl+C mid-download shouldn't wait for it, and the runtime's end
+    // drops it.
+    tokio::spawn(async move {
+        let installed = update::install(download, &exe, &want).await;
+        let answer = match installed {
+            Ok(()) => {
+                eprintln!("director-machine: the new program is in place; restarting");
+                Answer::Updated
+            }
+            Err(why) => {
+                eprintln!("director-machine: the update failed: {why}");
+                Answer::Refused(why)
+            }
+        };
+        let in_place = matches!(answer, Answer::Updated);
+        // An error means the link dropped: the server reports the update as possibly done.
+        let _ = out.send(reply(answer)).await;
+        if in_place {
+            updating.installed.notify_one();
+        } else {
+            updating.running.store(false, Ordering::SeqCst);
+        }
+    });
 }
 
 /// The systemd user unit and the launchd agent `install` writes.
@@ -2140,6 +2278,7 @@ fn describe(op: &Op) -> String {
         Op::Python { .. } => "ran a Python cell".to_owned(),
         Op::EndSessions { .. } => "ended a chat's sessions".to_owned(),
         Op::Terminal { .. } => "typed into a terminal".to_owned(),
+        Op::Update { .. } => "updated".to_owned(),
     }
 }
 

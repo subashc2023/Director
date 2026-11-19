@@ -186,6 +186,11 @@ impl Shells {
         at.and_then(|at| state.early.remove(at)).is_some()
     }
 
+    /// How many shells are running.
+    pub fn running(&self) -> usize {
+        self.lock().running.len()
+    }
+
     /// Stops every running shell: the serving program is stopping, or its lock closed.
     pub fn cancel_all(&self) {
         for stopped in self.lock().running.values() {

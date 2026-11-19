@@ -341,6 +341,23 @@ pub enum Op {
         approved: bool,
         policy_asks_apart: bool,
     },
+    /// Replace this program with the server's build for its target, whose SHA-256 is `sha256`,
+    /// and restart (`update`). `force`: even if something is running. Answered `Updated`, `Busy`,
+    /// `NeedsUnlock`, or `Refused` with why: the shell is off, the program's folder isn't
+    /// writable, or the download or its check failed. Only the `director-machine` program
+    /// updates itself: `serve` refuses it. An older machine refuses it as a request it can't
+    /// read.
+    Update { sha256: String, force: bool },
+}
+
+/// What an update would stop on a machine (`Answer::Busy`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Running {
+    pub shells: u32,
+    pub jobs: u32,
+    pub harnesses: u32,
+    pub kernels: u32,
+    pub terminals: u32,
 }
 
 /// Most bytes `ReadText` reads.
@@ -387,6 +404,10 @@ pub enum Answer {
     /// To `HarnessWrite`: whether the line was queued for the harness's input; false when it
     /// isn't running, has 64 lines queued, or the line holds a line break.
     Written(bool),
+    /// To `Update`: the new program is in place; this one now stops as on Ctrl+C and starts it.
+    Updated,
+    /// To `Update` without `force`: nothing was replaced, because an update would stop this.
+    Busy(Running),
 }
 
 /// What a machine's owner set on it, which no server can change.
@@ -666,6 +687,7 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
         // The director-machine program answers these before they get here.
         Op::McpCall { .. } => Answer::Refused(NO_MCP.to_owned()),
         Op::Harness { .. } => Answer::Refused(NO_HARNESS.to_owned()),
+        Op::Update { .. } => Answer::Refused(NO_UPDATE.to_owned()),
         Op::HarnessWrite { harness, line } => {
             Answer::Written(shared.harness_runs.write(harness, line))
         }
@@ -877,6 +899,8 @@ const NO_LOCK: &str = "this machine has no lock; turn it on there with `director
 /// Why the server's own disk refuses an MCP call: for the model.
 const NO_MCP: &str = "MCP servers run only on their owner's machines, through director-machine";
 const NO_HARNESS: &str = "harnesses run only on their owner's machines, through director-machine";
+/// Why the server's own disk refuses `Update`: only a `director-machine` replaces itself.
+const NO_UPDATE: &str = "only the director-machine program updates itself";
 
 /// Whether `op` waits while the machine is locked: everything that reads files, runs a tool or
 /// changes the disk. Listing and checking folders, stopping a shell, forgetting a background
@@ -902,6 +926,8 @@ fn needs_unlock(op: &Op) -> bool {
         | Op::UnlockStart
         | Op::UnlockFinish { .. }
         | Op::Lock => false,
+        // The program answers it before it gets here, with its own check of the lock.
+        Op::Update { .. } => false,
     }
 }
 
@@ -928,6 +954,7 @@ fn refusal(op: Op, why: String) -> Answer {
         | Op::ReadText { .. }
         | Op::Python { .. }
         | Op::Terminal { .. }
+        | Op::Update { .. }
         | Op::Lock => Answer::Refused(why),
     }
 }
@@ -950,6 +977,33 @@ pub(crate) mod tests {
             Roots::All,
         );
         (root, ws, data)
+    }
+
+    /// Only the director-machine program replaces itself: the server's own disk refuses an
+    /// update, whatever `force` says.
+    #[test]
+    fn serve_refuses_an_update() {
+        let (_root, _ws, shared) = tree();
+        let update = Op::Update {
+            sha256: "ab".repeat(32),
+            force: true,
+        };
+        assert!(matches!(serve(update, &shared), Answer::Refused(why) if why == NO_UPDATE));
+        // Its answers, as a machine writes them.
+        let busy = Answer::Busy(Running {
+            jobs: 1,
+            terminals: 2,
+            ..Running::default()
+        });
+        assert_eq!(
+            serde_json::to_value(&busy).unwrap(),
+            serde_json::json!({ "answer": "busy", "value": { "shells": 0, "jobs": 1,
+                "harnesses": 0, "kernels": 0, "terminals": 2 } })
+        );
+        assert_eq!(
+            serde_json::to_value(Answer::Updated).unwrap(),
+            serde_json::json!({ "answer": "updated" })
+        );
     }
 
     /// A `python_run` cell in chat 1's kernel, its policy asking or not, in folder `ws`.
@@ -1332,6 +1386,10 @@ pub(crate) mod tests {
             },
             Op::UnlockStart,
             Op::Lock,
+            Op::Update {
+                sha256: "ab".repeat(32),
+                force: false,
+            },
             request.op,
         ] {
             let json = serde_json::to_string(&Request { id: 1, op }).unwrap();

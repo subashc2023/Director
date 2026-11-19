@@ -225,7 +225,13 @@ impl Runs {
             .is_some_and(|run| run.input.try_send(line).is_ok())
     }
 
-    /// Stops every harness running here: the machine locked, or its shell was turned off.
+    /// How many harnesses are running here.
+    pub fn running(&self) -> usize {
+        self.lock().len()
+    }
+
+    /// Stops every harness running here: the machine locked, its shell was turned off, or the
+    /// program is stopping.
     pub fn cancel_all(&self) {
         for run in self.lock().values() {
             run.stop.notify_one();
