@@ -1279,6 +1279,50 @@ mod tests {
         Ok(read(conn, team, path)?.expect("the page").text)
     }
 
+    /// The web app shows a single newline as a line break, so a page wrapped at a column shows
+    /// ragged lines in a narrow window: each paragraph and list item of the manual is one line.
+    /// A line continues the one above it unless one of them is blank, it starts a block (a
+    /// heading, list item, table row, quote or fence), or the one above is a heading, table row
+    /// or fence. Fenced examples keep their lines.
+    #[test]
+    fn the_manual_keeps_each_paragraph_on_one_line() {
+        let starts_block = |line: &str| {
+            let line = line.trim_start();
+            let digits = line.len() - line.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+            let heading = line.starts_with('#') && line.trim_start_matches('#').starts_with(' ');
+            let numbered = digits > 0 && [". ", ") "].iter().any(|p| line[digits..].starts_with(p));
+            heading
+                || numbered
+                || ["- ", "* ", "+ ", "|", ">", "```"]
+                    .iter()
+                    .any(|p| line.starts_with(p))
+        };
+        let ends_block = |line: &str| {
+            let line = line.trim_start();
+            line.starts_with('#') || line.starts_with('|') || line.starts_with("```")
+        };
+        for (path, text) in MANUAL_PAGES {
+            let mut fenced = false;
+            let mut above = "";
+            for (at, line) in text.lines().enumerate() {
+                let fence = line.trim_start().starts_with("```");
+                fenced ^= fence;
+                let continues = !fenced
+                    && !fence
+                    && !line.trim().is_empty()
+                    && !above.trim().is_empty()
+                    && !starts_block(line)
+                    && !ends_block(above);
+                assert!(
+                    !continues,
+                    "{path} line {}: join it to the line above",
+                    at + 1
+                );
+                above = line;
+            }
+        }
+    }
+
     /// The manual can't drift from the code: each example in it parses with the parser Director
     /// reads its kind with, each tool it names is one and its tools page names them all, it names
     /// each built-in type, and the limits it states are the constants'.
