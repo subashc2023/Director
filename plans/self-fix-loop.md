@@ -1,6 +1,7 @@
 # The self-fix loop: papercuts become pull requests
 
-Status: **approved 2026-11-19 UTC with every pick; being built** (Progress at the end). It follows "the self-fix loop" in the
+Status: **approved 2026-11-19 UTC with every pick; steps 1 to 5 built, the push and deploy wait
+for your OK** (Progress at the end). It follows "the self-fix loop" in the
 follow-ups of `plans/the-company.md` and `plans/robust-tools.md`, and `plans/machine-self-update.md`,
 which made shipping a fix to every machine one button.
 
@@ -507,3 +508,58 @@ Each is one commit and leaves `pnpm check` green, unless marked otherwise.
 ## Progress
 
 - 2026-11-19 05:15 UTC: approved as written ("Approved"), with all seven picks.
+- **Step 1, setup and baseline (TOWER, 2026-11-19).**
+  - Made `C:\dev\Director-wt\.cargo\config.toml` (`[build] target-dir = "target"`) and the `fix`
+    worktree, detached at `origin/direct-providers` (456e16d). Cargo built into
+    `C:\dev\Director-wt\target`, not `fix\target`.
+  - Cold: `pnpm install --frozen-lockfile --prefer-offline` 7 s, then `pnpm check` passed in
+    311 s (843 + 142 + 17 + 1 tests). The build folder: 5.6 GB.
+  - **Found and fixed first (e55e443):** after the check, `git status` listed all 144 ts-rs
+    bindings as modified with no byte of content changed. A checkout under `core.autocrlf`
+    writes them with CRLF, `cargo test` rewrites them with LF, and git counts any size change
+    as a change without comparing content (`git update-index --refresh` says "needs update").
+    The fixer's "clean tree" rule would have failed every fix after the first.
+    `.gitattributes` now checks them out with LF; a fresh worktree of e55e443 has no CR in
+    any binding. This worktree's stale entries were re-recorded with `git add` (no staged
+    change).
+  - Warm: on e55e443 with a one-line change to `wiki.rs`, install 1 s, then `pnpm check`
+    passed in 108 s; `git status` then listed only `wiki.rs`, and was empty once it was put
+    back. The build folder: 7.6 GB. So `<cap>` is 20 GB, about four fresh builds; the
+    fixer's 90-minute limit on the checks leaves a wide margin.
+  - Your checkout: `git status` clean before, and its `target` folder's newest file stayed
+    2026-11-19T04:04:22Z through both timed checks (05:16 to 05:26 UTC). The later steps
+    built in your checkout as usual.
+- **Deviations found while writing the type (step 4):**
+  - A manager's `agents_overview` lists only the agents below it, so a fixer can't tell
+    whether the agent named in a "Fixing" line still works. The fixer now reports a "Fixing"
+    line and stops; the Director, whose overview lists every agent, says in the next brief when
+    nobody works on it any more, and the fixer takes it over.
+  - An agent is told who hired it, not its own number, so the claim line can't name the
+    fixer: it is `Fixing: branch fix/<name>, since <date>`.
+  - The manual page is in every team's wiki, so it names no machine or folder: the type has
+    `<machine>`, `<folder>` and `<cap>` to fill in at install, and no fenced block other than
+    the type (the manual test checks every fence by its kind).
+- **Steps 2 to 5, built 2026-11-19** on `direct-providers`, one commit each, each with
+  `pnpm check` passing (846 + 142 + 17 + 1 tests, clippy, format, the web checks and build):
+  - e55e443 `.gitattributes`: the bindings check out with LF (found in step 1).
+  - 6ddb2e8 `wiki_delete`, its tests, `director/tools`, `director/wiki` and ARCHITECTURE. Two
+    more tests that count tools by position moved by one, as agreed. Each new test was watched
+    failing with its part reverted: `guarded()` without `Delete` fails the wiki guard test and
+    the chat test; a `run` arm that doesn't write fails the delete test and the chat test; the
+    check without `wiki_delete`'s field list fails the parse test (its first version, with
+    `content` as the extra field, passed that mutation, so it uses `old_text`).
+  - f5fc0d9 the papercut states in `director/papercuts`.
+  - 9110bc9 `director/self-fix` in `MANUAL_PAGES`; a planted bad tool name in its type fails
+    `the_manual_holds_to_the_code`.
+  - 017a2d9 `AGENTS.md` and `CLAUDE.md`, as drafted, except that the bindings item no longer
+    mentions the line-ending artifact e55e443 removed.
+- **Free end-to-end check, passed** (scratchpad `e2e-delete.mjs` + `fake-delete.mjs`: a fresh
+  QA daemon on 7787, the fake model on 11540): 15 of 15. A chat with the Director deleted
+  `papercuts/slow` at once: the count the Agents page reads went from 1 to 0, the page reads
+  as gone, its history keeps revision 1 and ends with the delete by that chat, and the result
+  says "deleted papercuts/slow; its history keeps revision 1". Its delete of `agents/old` waited
+  in Needs you with the page still there, and the user's Allow deleted it. Every request offered
+  `wiki_delete`.
+- **Next:** step 6, the push and the deploy, each on your OK; then installing the type, whose
+  write to `agents/papercut-fixer` asks you. The `fix` worktree is detached at e55e443 until
+  the push; a fixer starts from `origin/direct-providers`.
