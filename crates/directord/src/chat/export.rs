@@ -137,7 +137,7 @@ impl Chat {
         let session = self.owned(user, id).await?;
         on_harness(&session.provider, "a request view")?;
         let inference = Arc::clone(&self.inference);
-        let (system, specs, history, settings) = self
+        let (head, history, settings) = self
             .db
             .call(move |conn| read_request(conn, id, inference.keys()))
             .await?;
@@ -145,12 +145,12 @@ impl Chat {
             return Err(SessionError::NotConfigured(*why));
         }
         let route = callable(&settings).map_err(SessionError::Invalid)?;
-        let messages = request_messages(system, history);
+        let messages = request_messages(&head, history);
         let call = Call {
             model: &settings.model,
             options: call_options(id, &settings),
             messages: &messages,
-            tools: &specs,
+            tools: &head.tools,
             on_delta: &|_| {},
         };
         let body = self
@@ -289,13 +289,13 @@ impl Chat {
             .db
             .call(move |conn| {
                 let frozen = chat_store::frozen(conn, id)?;
-                let (prompt, specs) = request_head(conn, &settings, frozen, inference.keys())?;
+                let head = request_head(conn, &settings, frozen, inference.keys())?;
                 sessions::context(
                     conn,
                     id,
                     settings.model,
-                    prompt.chars().count(),
-                    tool_chars(&specs),
+                    head.system.chars().count(),
+                    tool_chars(&head.tools),
                     settings.options.output_limit(),
                     window,
                 )

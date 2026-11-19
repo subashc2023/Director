@@ -12,18 +12,29 @@ pub(super) fn read_request(
     conn: &rusqlite::Connection,
     session: i64,
     keys: &Keys,
-) -> rusqlite::Result<(String, Vec<ToolSpec>, Vec<Message>, sessions::Settings)> {
+) -> rusqlite::Result<(chat_store::Frozen, Vec<Message>, sessions::Settings)> {
     let history = chat_store::history(conn, session)?;
     let settings = sessions::settings(conn, session)?;
-    let (system, tools) = request_head(conn, &settings, history.frozen, keys)?;
-    Ok((system, tools, history.messages, settings))
+    let head = request_head(conn, &settings, history.frozen, keys)?;
+    Ok((head, history.messages, settings))
 }
 
-/// A call's messages: the system prompt, then the history.
-pub(super) fn request_messages(system: String, history: Vec<Message>) -> Vec<Message> {
-    let mut messages = vec![Message::System(system)];
+/// A call's messages: the system prompt, one message per part (`Frozen::segments`), then the
+/// history.
+pub(super) fn request_messages(head: &chat_store::Frozen, history: Vec<Message>) -> Vec<Message> {
+    let mut messages: Vec<Message> = head
+        .segments()
+        .into_iter()
+        .map(|part| Message::System(part.to_owned()))
+        .collect();
     messages.extend(history);
     messages
+}
+
+/// The tokens a call's system prompt and tools take, by the estimate compaction uses.
+pub(super) fn head_tokens(head: &chat_store::Frozen) -> u32 {
+    compaction::tokens(head.system.chars().count())
+        .saturating_add(compaction::tokens(tool_chars(&head.tools)))
 }
 
 /// A call's options: the session's, with the session as the conversation its provider caches
@@ -210,10 +221,8 @@ impl Turn<'_> {
             .call(move |conn| {
                 let settings = sessions::settings(conn, session)?;
                 let frozen = chat_store::frozen(conn, session)?;
-                let (system, specs) = request_head(conn, &settings, frozen, inference.keys())?;
-                let fixed = compaction::tokens(system.chars().count())
-                    .saturating_add(compaction::tokens(tool_chars(&specs)));
-                chat_store::context_estimate(conn, session, fixed)
+                let head = request_head(conn, &settings, frozen, inference.keys())?;
+                chat_store::context_estimate(conn, session, head_tokens(&head))
             })
             .await
     }
@@ -368,13 +377,12 @@ impl Turn<'_> {
     ) -> rusqlite::Result<Option<Result<(Completion, Made), Compacted>>> {
         let session = self.session;
         let inference = Arc::clone(self.inference);
-        let ((system, specs, history, settings), estimate) = self
+        let ((head, history, settings), estimate) = self
             .db
             .call(move |conn| {
                 let request = read_request(conn, session, inference.keys())?;
-                let fixed = compaction::tokens(request.0.chars().count())
-                    .saturating_add(compaction::tokens(tool_chars(&request.1)));
-                let estimate = chat_store::context_estimate(conn, session, fixed)?;
+                let estimate =
+                    chat_store::context_estimate(conn, session, head_tokens(&request.0))?;
                 Ok((request, estimate))
             })
             .await?;
@@ -395,7 +403,7 @@ impl Turn<'_> {
         if let Err(why) = held {
             return Ok(Some(Err(Compacted::Refused(why))));
         }
-        let mut messages = request_messages(system, history);
+        let mut messages = request_messages(&head, history);
         messages.push(Message::User(request));
         let on_delta = |delta: Delta<'_>| {
             self.live.send_modify(|live| match delta {
@@ -407,7 +415,7 @@ impl Turn<'_> {
             model: &by.model,
             options: by.options,
             messages: &messages,
-            tools: &specs,
+            tools: &head.tools,
             on_delta: &on_delta,
         };
         Ok(Some(match self.call_model(&by.route, &call).await? {

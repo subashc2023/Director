@@ -4,7 +4,7 @@
 //! `model` (a tier, `provider/model`, or `inherit`, the default; Claude Code's haiku, sonnet and
 //! opus read as the tiers) and `tools` (Director's names, older ones, or Claude Code's). Its body
 //! is what the agent is told of its job, in place of the generic role text; Director's own lines,
-//! who hired it and the report, follow whatever it says (`context::system_text`). The built-in
+//! its job and the report, follow whatever it says (`context::system_parts`). The built-in
 //! types are files in the binary, read by the same rules.
 
 use director_machine::context::{LoadedFile, MAX_DESCRIPTION_CHARS, frontmatter};

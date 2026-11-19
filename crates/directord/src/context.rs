@@ -2,8 +2,9 @@
 //! kept as transcript entries (`chat_store::ChatEntry::System` and `Context`) so the prompt never
 //! changes under the cache and the user sees what the model saw (`plans/harness-core.md`).
 //!
-//! A system prompt is `BASE_PROMPT` and the chat's own context: the Director's notes, its
-//! environment, its folders' instruction files and its skills (`system_text`). A change appends
+//! A system prompt is three parts, most stable first (`system_parts`): Director's (`BASE_PROMPT`
+//! and the role), the account's (the Director's notes), and the chat's own context: where it
+//! works, its folders' instruction files and its skills. A change appends
 //! what changed (`change_text`), which the model gets with the user message it follows; the
 //! prompt itself stays as it was until a compaction writes a fresh one. The tools are frozen with
 //! it (`ChatContext::tool_specs`): only a tool turned on that they lack writes a fresh one sooner.
@@ -232,11 +233,6 @@ impl SystemParts {
         }
         breaks
     }
-}
-
-/// The whole system prompt for `context`: its parts (`system_parts`), joined.
-pub fn system_text(context: &ChatContext) -> String {
-    system_parts(context).concat()
 }
 
 /// The system prompt for `context`, in its parts.
@@ -679,6 +675,11 @@ pub fn skills(folders: Vec<SkillRef>, pages: &[(String, String)]) -> (Vec<Skill>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The whole system prompt for `context`: its parts, joined.
+    fn system_text(context: &ChatContext) -> String {
+        system_parts(context).concat()
+    }
 
     fn context(folders: &[&str], tools: bool) -> ChatContext {
         ChatContext {

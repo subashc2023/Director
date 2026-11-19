@@ -50,12 +50,13 @@ fn chat_context(
 
 /// The system prompt for a branch from before system entries, which only its next message
 /// writes: the one it would get now, without its folders' files (reading them would take a
-/// machine round trip). Only a turn resumed by an approval, and the context panel, need it.
+/// machine round trip), and where its parts begin. Only a turn resumed by an approval, and the
+/// context panel, need it.
 fn fallback_prompt(
     conn: &rusqlite::Connection,
     settings: &sessions::Settings,
     keys: &Keys,
-) -> rusqlite::Result<String> {
+) -> rusqlite::Result<(String, Vec<u32>)> {
     let mut context = chat_context(
         (settings.role, settings.parent, settings.agent_type.clone()),
         settings.machine.as_ref(),
@@ -63,7 +64,8 @@ fn fallback_prompt(
         offered_tools(settings, keys),
     );
     context.snapshot.date = chat_store::today(conn)?;
-    Ok(context::system_text(&context))
+    let text = context.freeze_prompt();
+    Ok((text, context.breaks))
 }
 
 /// The tools a session with these settings is offered now, its team's keys in `keys`. A branch's
@@ -105,25 +107,30 @@ pub(super) fn offered(
     offered
 }
 
-/// The system prompt and tools the branch's next call sends: what its newest system entry froze
-/// (`chat_store::frozen`), and for what that lacks, the ones it would get now. A branch from
-/// before system entries or frozen tools gets its own with its next message.
+/// The system prompt, in its parts, and tools the branch's next call sends: what its newest
+/// system entry froze (`chat_store::frozen`), and for what that lacks, the ones it would get now.
+/// A branch from before system entries or frozen tools gets its own with its next message.
 pub(super) fn request_head(
     conn: &rusqlite::Connection,
     settings: &sessions::Settings,
     frozen: Option<chat_store::Frozen>,
     keys: &Keys,
-) -> rusqlite::Result<(String, Vec<ToolSpec>)> {
-    let (system, tools) = match frozen {
-        Some(frozen) => (frozen.system, frozen.tools),
-        None => (fallback_prompt(conn, settings, keys)?, Vec::new()),
+) -> rusqlite::Result<chat_store::Frozen> {
+    let mut head = match frozen {
+        Some(frozen) => frozen,
+        None => {
+            let (system, breaks) = fallback_prompt(conn, settings, keys)?;
+            chat_store::Frozen {
+                system,
+                breaks,
+                tools: Vec::new(),
+            }
+        }
     };
-    let tools = if tools.is_empty() {
-        offered_tools(settings, keys)
-    } else {
-        tools
-    };
-    Ok((system, tools))
+    if head.tools.is_empty() {
+        head.tools = offered_tools(settings, keys);
+    }
+    Ok(head)
 }
 
 /// Characters of the `tools` array a request with `tools` carries; none is sent without tools.

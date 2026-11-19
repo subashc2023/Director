@@ -1369,11 +1369,21 @@ mod tests {
                     { "role": "user", "content": [{ "type": "text", "text": "second" }] },
                 ])
             );
+            // The system prompt goes in its parts, each but the last cached at its end.
+            let system = seen[2].body["system"].as_array().unwrap();
+            assert!(system.len() >= 2, "{system:?}");
             assert!(
-                seen[2].body["system"]
+                system[0]["text"]
                     .as_str()
                     .unwrap()
                     .contains("works for the user")
+            );
+            let cached: Vec<bool> = system
+                .iter()
+                .map(|block| block.get("cache_control").is_some())
+                .collect();
+            assert!(
+                cached.last() == Some(&false) && cached[..cached.len() - 1].iter().all(|on| *on)
             );
             // Back on OpenRouter, Claude's reply is text again, without its thinking.
             let messages = seen[3].body["messages"].as_array().unwrap();

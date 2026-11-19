@@ -209,6 +209,9 @@ impl Native {
 /// A message of the conversation sent to the model.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Message {
+    /// A system prompt, or one part of it: consecutive ones are its parts, most stable first,
+    /// each ending with what joins it to the next (`context::SystemParts`). They're sent joined as
+    /// they are, or where a provider caches by breakpoint, as blocks cached at each part's end.
     System(String),
     User(String),
     Assistant {
@@ -596,13 +599,27 @@ pub(crate) async fn read_completion(
 ///
 /// Caching: OpenRouter gets the conversation's `session_id`, which keeps the calls of a
 /// conversation on one upstream provider and so on its cache, and for Claude a top-level
-/// `cache_control`, which caches the conversation up to its last block as on Anthropic's own API.
-/// The other models OpenRouter serves cache on their own.
+/// `cache_control`, which caches the conversation up to its last block as on Anthropic's own API,
+/// and the system prompt's parts as text parts cached at their ends, as `anthropic` sends them.
+/// The other models OpenRouter serves cache on their own, and get the parts joined.
 pub(crate) fn request_body(dialect: Dialect, call: &Call<'_>) -> Value {
     let options = call.options;
+    let claude = matches!(dialect, Dialect::OpenRouter) && call.model.starts_with("anthropic/");
+    let mut messages = Vec::new();
+    let mut system: Vec<&str> = Vec::new();
+    for message in call.messages {
+        match message {
+            Message::System(text) => system.push(text),
+            other => {
+                messages.extend(system_message(&std::mem::take(&mut system), claude));
+                messages.push(other.to_json(dialect));
+            }
+        }
+    }
+    messages.extend(system_message(&system, claude));
     let mut body = json!({
         "model": call.model,
-        "messages": call.messages.iter().map(|m| m.to_json(dialect)).collect::<Vec<_>>(),
+        "messages": messages,
         "stream": true,
     });
     match dialect {
@@ -615,7 +632,7 @@ pub(crate) fn request_body(dialect: Dialect, call: &Call<'_>) -> Value {
             if let Some(id) = options.conversation {
                 body["session_id"] = conversation_key(id).into();
             }
-            if call.model.starts_with("anthropic/") {
+            if claude {
                 body["cache_control"] = json!({ "type": "ephemeral" });
             }
         }
@@ -632,6 +649,26 @@ pub(crate) fn request_body(dialect: Dialect, call: &Call<'_>) -> Value {
         body["tools"] = tools_json(call.tools).into();
     }
     body
+}
+
+/// One system message of `parts` (`Message::System`), or none for none: for Claude (`claude`)
+/// with more than one, a text part each, cached at the end of all but the last; else the parts
+/// joined.
+fn system_message(parts: &[&str], claude: bool) -> Option<Value> {
+    match parts {
+        [] => None,
+        [rest @ .., last] if claude && !rest.is_empty() => {
+            let mut content: Vec<Value> = rest
+                .iter()
+                .map(|text| {
+                    json!({ "type": "text", "text": text, "cache_control": { "type": "ephemeral" } })
+                })
+                .collect();
+            content.push(json!({ "type": "text", "text": last }));
+            Some(json!({ "role": "system", "content": content }))
+        }
+        _ => Some(json!({ "role": "system", "content": parts.concat() })),
+    }
 }
 
 /// The ids `GET {base}/models` lists, in the shape OpenAI and Ollama share:
@@ -2892,6 +2929,45 @@ mod tests {
         assert_eq!(
             got.thinking.as_deref(),
             Some("Weighed two options.\n\nThen picked one.")
+        );
+    }
+
+    /// A system prompt in parts goes to Claude on OpenRouter as text parts, each but the last
+    /// cached at its end, and to every other model joined, as one prompt in one part always goes.
+    #[test]
+    fn system_parts_are_cached_parts_for_claude_and_joined_for_the_rest() {
+        let parts = [
+            Message::System("Fixed.\n\n".into()),
+            Message::System("Yours.\n\n".into()),
+            Message::System("Chat.".into()),
+            Message::User("hi".into()),
+        ];
+        let first = |dialect, model, messages: &[Message]| {
+            let call = Call {
+                model,
+                options: CallOptions::default(),
+                messages,
+                tools: &[],
+                on_delta: &ignore_delta,
+            };
+            request_body(dialect, &call)["messages"][0].clone()
+        };
+        let cached = |text: &str| json!({ "type": "text", "text": text, "cache_control": { "type": "ephemeral" } });
+        assert_eq!(
+            first(Dialect::OpenRouter, "anthropic/claude-haiku-5.5", &parts),
+            json!({ "role": "system", "content": [
+                cached("Fixed.\n\n"),
+                cached("Yours.\n\n"),
+                { "type": "text", "text": "Chat." },
+            ] })
+        );
+        let joined = json!({ "role": "system", "content": "Fixed.\n\nYours.\n\nChat." });
+        assert_eq!(first(Dialect::OpenRouter, "openai/gpt-x", &parts), joined);
+        assert_eq!(first(Dialect::Ollama, "qwen3", &parts), joined);
+        let whole = [Message::System("All.".into()), Message::User("hi".into())];
+        assert_eq!(
+            first(Dialect::OpenRouter, "anthropic/claude-haiku-5.5", &whole),
+            json!({ "role": "system", "content": "All." })
         );
     }
 

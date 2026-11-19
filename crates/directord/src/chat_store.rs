@@ -418,9 +418,31 @@ pub fn refresh_context(
 #[derive(Debug, PartialEq)]
 pub struct Frozen {
     pub system: String,
+    /// Where each part of `system` after the first begins (`ChatContext::breaks`); empty for an
+    /// entry from before parts.
+    pub breaks: Vec<u32>,
     /// Empty when the entry froze none, or is from before tools froze: its calls send the tools
     /// offered now, and its next message freezes them.
     pub tools: Vec<ToolSpec>,
+}
+
+impl Frozen {
+    /// The system prompt in its parts (`context::SystemParts`), which joined are `system`, for a
+    /// call to send as one system message each. Breaks that don't fall in order inside the text
+    /// on character boundaries (none is written so) give it whole.
+    pub fn segments(&self) -> Vec<&str> {
+        let (mut segments, mut start) = (Vec::new(), 0);
+        for &at in &self.breaks {
+            let at = at as usize;
+            if at <= start || at >= self.system.len() || !self.system.is_char_boundary(at) {
+                return vec![self.system.as_str()];
+            }
+            segments.push(&self.system[start..at]);
+            start = at;
+        }
+        segments.push(&self.system[start..]);
+        segments
+    }
 }
 
 /// The branch on screen's newest system entry: its id and what it froze. `None` for a branch
@@ -443,6 +465,7 @@ fn newest_system(conn: &Connection, session: i64) -> rusqlite::Result<Option<(i6
             id,
             Frozen {
                 system,
+                breaks: context.breaks,
                 tools: context.tool_specs,
             },
         ))
@@ -1600,6 +1623,30 @@ mod tests {
             .collect()
     }
 
+    /// A system entry's text splits at its breaks; one from before parts, or with breaks that
+    /// don't fit its text, goes whole.
+    #[test]
+    fn a_frozen_prompt_splits_at_its_breaks_and_goes_whole_when_they_dont_fit() {
+        let frozen = |system: &str, breaks: &[u32]| Frozen {
+            system: system.to_owned(),
+            breaks: breaks.to_vec(),
+            tools: Vec::new(),
+        };
+        assert_eq!(
+            frozen("ab\n\ncd\n\nef", &[4, 8]).segments(),
+            ["ab\n\n", "cd\n\n", "ef"]
+        );
+        assert_eq!(frozen("ab\n\nef", &[4]).segments(), ["ab\n\n", "ef"]);
+        for breaks in [&[][..], &[8, 4], &[4, 4], &[10], &[11], &[0]] {
+            assert_eq!(
+                frozen("ab\n\ncd\n\nef", breaks).segments(),
+                ["ab\n\ncd\n\nef"]
+            );
+        }
+        // Inside a character.
+        assert_eq!(frozen("é and more", &[1]).segments(), ["é and more"]);
+    }
+
     /// Where a URL counts as seen: the user's messages in this chat and the chats above it, and
     /// this chat's web results; not a brief, another tool's result, an error, or another chat.
     #[tokio::test]
@@ -2685,7 +2732,7 @@ mod tests {
             .await
             .unwrap();
 
-        let Frozen { system, tools } = history.frozen.unwrap();
+        let Frozen { system, tools, .. } = history.frozen.unwrap();
         assert_eq!(tools, [spec("calculate")]);
         assert!(system.starts_with(context::BASE_PROMPT));
         assert!(system.contains("- Folders: /w (shell commands start here)\n"));
@@ -3030,7 +3077,7 @@ mod tests {
         };
         assert_eq!(off.frozen.unwrap().tools, [spec("calculate")]);
         assert_eq!(thinking(&off.messages), [true, true]);
-        let Frozen { system, tools } = on.frozen.unwrap();
+        let Frozen { system, tools, .. } = on.frozen.unwrap();
         assert_eq!(tools, [spec("calculate"), spec("get_budget")]);
         assert!(!system.contains("- Tools:"), "{system}");
         // The fresh prompt holds the change the context entry told, which isn't sent again; the

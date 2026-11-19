@@ -264,9 +264,9 @@ pub(super) async fn drive_turn(
         // `ContextLimits`, `Settings::context`) the conversation is compacted first; one that
         // compacting can't bring under it still goes, up to `room`, past which the reply might
         // not fit.
-        let (system, history, settings, route, specs, window, (estimate, compact_at)) = loop {
+        let (head, history, settings, route, window, (estimate, compact_at)) = loop {
             let reading = Arc::clone(inference);
-            let (system, specs, history, settings) = db
+            let (head, history, settings) = db
                 .call(move |conn| read_request(conn, session, reading.keys()))
                 .await?;
             let route = match callable(&settings) {
@@ -274,8 +274,7 @@ pub(super) async fn drive_turn(
                 Err(why) => return notice(db, session, why).await,
             };
             let window = window_of(inference, &route, &settings.model).await;
-            let fixed = compaction::tokens(system.chars().count())
-                .saturating_add(compaction::tokens(tool_chars(&specs)));
+            let fixed = head_tokens(&head);
             let estimate = db
                 .call(move |conn| chat_store::context_estimate(conn, session, fixed))
                 .await?;
@@ -284,11 +283,10 @@ pub(super) async fn drive_turn(
             let room = compaction::threshold(window, output_limit);
             if estimate <= compact_at || ((compacted || early_failed) && estimate <= room) {
                 break (
-                    system,
+                    head,
                     history,
                     settings,
                     route,
-                    specs,
                     window,
                     (estimate, compact_at),
                 );
@@ -338,7 +336,8 @@ pub(super) async fn drive_turn(
                 Compacted::Refused(why) => return notice(db, session, why).await,
             }
         };
-        let messages = request_messages(system, history);
+        let messages = request_messages(&head, history);
+        let specs = head.tools;
         let on_delta = |delta: Delta<'_>| {
             live.send_modify(|live| match delta {
                 Delta::Thinking(more) => live.thinking.push_str(more),

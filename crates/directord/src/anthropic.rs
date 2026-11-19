@@ -423,8 +423,23 @@ pub(crate) fn request_body(
         // turn, read it back at a tenth of the price.
         "cache_control": { "type": "ephemeral" },
     });
-    if !system.is_empty() {
-        body["system"] = system.join("\n\n").into();
+    // The system prompt's parts (`Message::System`), most stable first, as text blocks cached at
+    // the end of each but the last: a new chat that sends the same tools and leading parts as one
+    // from the last few minutes reads them from the cache (`plans/prompt-layers.md`). With the
+    // top-level breakpoint, that's at most 3 of the 4 a request may have.
+    match system.as_slice() {
+        [] => {}
+        [whole] => body["system"] = (*whole).into(),
+        [rest @ .., last] => {
+            let mut blocks: Vec<Value> = rest
+                .iter()
+                .map(|text| {
+                    json!({ "type": "text", "text": text, "cache_control": { "type": "ephemeral" } })
+                })
+                .collect();
+            blocks.push(json!({ "type": "text", "text": last }));
+            body["system"] = blocks.into();
+        }
     }
     if let Some(effort) = options.effort {
         body["output_config"] = json!({ "effort": effort });
@@ -620,6 +635,41 @@ mod tests {
 
     async fn call(fake: &FakeEndpoint, messages: &[Message]) -> Result<Completion, ChatError> {
         call_with(fake, CallOptions::default(), messages).await
+    }
+
+    /// A system prompt in parts goes as text blocks, each but the last cached at its end, beside
+    /// the top-level breakpoint; one in one part goes as one string, as before parts.
+    #[test]
+    fn system_parts_are_blocks_cached_at_their_ends() {
+        let body = |messages: &[Message]| {
+            let call = Call {
+                model: "claude-x",
+                options: CallOptions::default(),
+                messages,
+                tools: &[],
+                on_delta: &ignore_delta,
+            };
+            request_body(&call, false, true).0
+        };
+        let user = Message::User("hi".into());
+        let parts = body(&[
+            Message::System("Fixed.\n\n".into()),
+            Message::System("Yours.\n\n".into()),
+            Message::System("Chat.".into()),
+            user.clone(),
+        ]);
+        let cached = |text: &str| json!({ "type": "text", "text": text, "cache_control": { "type": "ephemeral" } });
+        assert_eq!(
+            parts["system"],
+            json!([
+                cached("Fixed.\n\n"),
+                cached("Yours.\n\n"),
+                { "type": "text", "text": "Chat." },
+            ])
+        );
+        assert_eq!(parts["cache_control"], json!({ "type": "ephemeral" }));
+        let whole = body(&[Message::System("All.".into()), user]);
+        assert_eq!(whole["system"], "All.");
     }
 
     async fn call_with(

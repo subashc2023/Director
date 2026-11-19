@@ -191,11 +191,11 @@ pub(crate) fn request_body(
     tools: &[ToolSpec],
     summaries: bool,
 ) -> Value {
-    let mut instructions: Vec<&str> = Vec::new();
+    let mut system: Vec<&str> = Vec::new();
     let mut input: Vec<Value> = Vec::new();
     for message in messages {
         match message {
-            Message::System(text) => instructions.push(text),
+            Message::System(text) => system.push(text),
             Message::User(text) => input.push(json!({ "role": "user", "content": text })),
             Message::Assistant {
                 native: Some(Native::OpenAi(output)),
@@ -229,10 +229,11 @@ pub(crate) fn request_body(
 
     // The system prompt leads `input` as a developer message, not the `instructions` field: from
     // GPT-6.2 on, OpenAI appends `instructions` after `input` and bills them uncached on every call.
-    if !instructions.is_empty() {
+    // Its parts (`Message::System`) are joined as they are: OpenAI caches by prefix on its own.
+    if !system.is_empty() {
         input.insert(
             0,
-            json!({ "role": "developer", "content": instructions.join("\n\n") }),
+            json!({ "role": "developer", "content": system.concat() }),
         );
     }
 
@@ -602,6 +603,25 @@ mod tests {
             tool_call_id: id.into(),
             content: "[]".into(),
         }
+    }
+
+    /// A system prompt in parts is one developer message, the parts joined as they are.
+    #[test]
+    fn system_parts_are_one_developer_message() {
+        let messages = [
+            Message::System("Fixed.\n\n".into()),
+            Message::System("Yours.\n\n".into()),
+            Message::System("Chat.".into()),
+            Message::User("hi".into()),
+        ];
+        let body = request_body("gpt-x", CallOptions::default(), &messages, &[], false);
+        assert_eq!(
+            body["input"],
+            json!([
+                { "role": "developer", "content": "Fixed.\n\nYours.\n\nChat." },
+                { "role": "user", "content": "hi" },
+            ])
+        );
     }
 
     #[tokio::test]
