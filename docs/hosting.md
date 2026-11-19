@@ -1,0 +1,184 @@
+# Hosting
+
+The daemon serves plain HTTP on loopback only. To reach it from other computers, put a proxy that
+terminates TLS in front of it on the same server, and give the daemon the address the proxy serves:
+
+```bash
+DIRECTOR_PUBLIC_URL=https://director.example.com
+```
+
+It must be `https://`, with nothing after the host and port. With it set:
+
+- **Host and origin checks** accept that address as well as loopback. They are what stop other
+  sites, and DNS rebinding, from using the API.
+- **Login cookies** are `Secure`, so browsers send them over HTTPS only.
+- **"This computer" is off.** The server never offers its own disk, not even to the first account.
+  Chats work on machines, which can include the server itself running `director-machine`.
+
+**Make the owner account first.** The first account made becomes the owner and uses the deployment's
+own keys. So create it before the proxy is running, for example over an SSH tunnel
+(`ssh -L 7777:127.0.0.1:7777 <server>`, then http://127.0.0.1:7777). After that, sign in at the
+public address.
+
+**Caddy** gets and renews the certificate itself. It passes the browser's `Host` header on, which
+the daemon checks, streams replies as they arrive, and passes machines' links (WebSockets) on by
+itself:
+
+```
+director.example.com {
+	reverse_proxy 127.0.0.1:7777
+}
+```
+
+**nginx** passes a WebSocket on only when told to. Besides its usual `proxy_pass` and
+`Host` lines, give machines' links a location of their own:
+
+```
+location /api/machine/link {
+	proxy_pass http://127.0.0.1:7777;
+	proxy_set_header Host $host;
+	proxy_http_version 1.1;
+	proxy_set_header Upgrade $http_upgrade;
+	proxy_set_header Connection "upgrade";
+}
+```
+
+**Tailscale** reaches the daemon from your own devices only, with no public exposure:
+
+```bash
+tailscale serve --bg http://127.0.0.1:7777
+```
+
+This serves it at `https://<machine>.<tailnet>.ts.net`, once HTTPS certificates are turned on for
+the tailnet. Set `DIRECTOR_PUBLIC_URL` to that address.
+
+The join command (Settings → Machines) and invite links use the address the page was opened at,
+so make them from the public one.
+
+On a phone, open the public address and use Add to Home Screen (or Install): Director then opens
+in a window of its own, with its icon.
+
+Sign-up, sign-in (both steps), reset links, invite links, machine joins and downloads of
+`director-machine` share a limit of 10 a minute per client address (then a 429), and failed
+sign-ins are limited per email too. Behind a proxy the address is the last
+`X-Forwarded-For` entry, which Caddy and `tailscale serve` set to the client's; a proxy that doesn't
+set it puts every client on one shared limit. Without `DIRECTOR_PUBLIC_URL`, every request counts
+as this computer's. With `DIRECTOR_SIGNUP=open`, accounts are limited only by that, and emails
+aren't verified.
+
+For an uptime check, `GET /api/health` needs no login. It answers 200 with the version once the
+database answers a query, and 503 when it doesn't within 1 s.
+
+The daemon logs a `request` line for each request, with its method, its route's pattern
+(`/api/sessions/{id}`, never the path itself, which can hold ids and folder paths), its status and
+how long it took; the web UI's files log as `web`. Once a minute it logs a `load` line:
+- turns running and waiting for a slot, open event streams and linked machines;
+- requests that minute by status class;
+- calls to the database that minute, with the p50 and p99 of their waits for its one
+  connection, each as its bucket's upper bound in milliseconds.
+
+A p99 over 20 ms is the bar for adding read connections to the database.
+
+To back up by hand, while the daemon runs:
+
+```bash
+sqlite3 data/director.db "VACUUM INTO 'director-backup.db'"
+```
+
+That's one consistent copy. Keep `secret.key` as well, stored apart from the copies (see "Where a
+key comes from" in the [README](../README.md)).
+
+## On a Linux server
+
+`deploy/` holds what runs Director as a service on a Debian server, with Caddy in front.
+
+1. **Build a release** on a computer with Docker: `scripts/release-linux.ps1`.
+   - It builds the web UI and `director-machine` for Windows on this computer, then `directord`
+     and `director-machine` for Linux in the official Rust image, pinned by digest.
+   - The Windows build needs Windows, and Rust at the image's version. Install that version once
+     with `rustup toolchain install 1.98.1 --profile minimal`. The build links in the C runtime,
+     so it runs without the Visual C++ redistributable, and it goes in `downloads/` too.
+   - `director-machine` is built static (musl), so it runs on any x86_64 Linux. It goes in the
+     release's `downloads/` folder, which the server hands out (see [machines.md](machines.md)). Each build fetches
+     the musl target and its C compiler (Debian's `musl-tools`) into the container.
+   - Its output is `target/release-linux/director-<version>-<commit>-linux-x86_64.tar.gz` and
+     a `.sha256` beside it.
+   - It refuses a checkout with changes, since the name says which commit it is.
+2. **Copy both files to the server and unpack the tarball.**
+3. **Run `sudo bash director-…/deploy/install.sh director.example.com`** once. It:
+   - installs sqlite3, curl and Caddy;
+   - makes the `director` user and the `director-backup` group;
+   - writes `/etc/director/env` (root:director, 0640) with `DIRECTOR_PUBLIC_URL`, and Caddy's site;
+   - enables the units, among them `directord.socket`: systemd holds the daemon's address and
+     passes it to the daemon, so connections that arrive during a restart wait for it instead of
+     being refused.
+
+   It writes no keys: add them to `/etc/director/env`, or save them in Settings later.
+
+   **When another proxy already owns ports 80 and 443** in a container (another stack's Caddy,
+   say), give install.sh the address that proxy can reach, such as the host's end of a Docker
+   network the proxy is on:
+
+   ```bash
+   sudo bash director-…/deploy/install.sh director.example.com --behind-proxy 172.19.0.1:7777
+   ```
+
+   - **Caddy is left alone.** The daemon still listens on loopback only.
+     `director-bridge.socket` listens at the given address and passes each connection on to the
+     daemon unchanged.
+   - **The firewall is yours.** If the server has one, let the proxy's container through to that
+     address. With ufw: `ufw allow in on <the network's bridge> to 172.19.0.1 port 7777 proto tcp`.
+   - **So is the proxy's config.** install.sh writes the site block to
+     `/etc/director/director.caddy`. Add it to that proxy, then validate and reload it.
+4. **Run `sudo bash director-…/deploy/upgrade.sh director-…-linux-x86_64.tar.gz`.** It installs
+   the release in `/opt/director/releases/`, points `/opt/director/current` at it and starts the
+   daemon.
+   - The data is in `/var/lib/director`: `director.db` and `secret.key`.
+   - Logs go to `journalctl -u directord`.
+   - Make the owner account over an SSH tunnel first, as above.
+
+Every later release goes in with step 4, which does the following:
+
+1. It checks the sum.
+2. It takes a `pre-upgrade` snapshot.
+3. It switches to the new release.
+4. If `/api/health` doesn't answer within 30 s, it rolls back: the snapshot goes back in, since a
+   newer build may have migrated the database, and the previous release starts again.
+
+It keeps the last three releases. Stopping sends SIGTERM: turns stop, then the daemon exits.
+Requests that arrive during the restart wait, about 0.2 s, and are answered by the new daemon.
+
+**Stopping it by hand** takes both units: `systemctl stop directord.socket directord`. With the
+socket still open, the next connection starts the daemon again.
+
+**A daemon that fails to start** 5 times in 30 s is left stopped, and its socket closes, so
+requests get a 502 rather than waiting. Once the cause is fixed:
+`systemctl reset-failed directord.socket directord && systemctl start directord`.
+
+**A release from before `directord.socket`** binds the address itself, so it can't start while
+systemd holds it, and upgrade.sh refuses one. To run one, undo the socket units first:
+`systemctl disable --now directord.socket`, put that release's `deploy/directord.service` in
+`/etc/systemd/system/`, then `systemctl daemon-reload`, and point `/opt/director/current` at it
+and `systemctl restart directord`.
+
+**Backups.**
+- A timer takes a snapshot every hour (`deploy/backup.sh`), while the daemon runs, into
+  `/var/backups/director`.
+- It keeps the last 48 snapshots, plus the first of each day for 14 days. Each one passes
+  SQLite's integrity check before it's kept.
+- The `director-backup` group may read them. Add the account another computer copies them with to
+  that group, then schedule `deploy/pull-backup.ps1` there, nightly and at logon. It keeps 30
+  copies.
+- Copy `secret.key` off the server once, yourself, and keep it apart from the snapshots. It never
+  changes, and a snapshot's saved keys open only with it.
+- `sudo bash /opt/director/current/deploy/restore.sh <snapshot>` puts a snapshot back. It moves
+  the current database aside rather than deleting it. Connections are refused while it does.
+
+**Lost passkeys.** As root, from a folder the `director` user can read (it looks for a `.env`
+there):
+
+```bash
+cd / && sudo -u director env DIRECTOR_DATA_DIR=/var/lib/director /opt/director/current/directord passkeys-off you@example.com
+```
+- On a new server, put `secret.key` in `/var/lib/director` (the `director` user's, 0600) before
+  restoring.

@@ -1,0 +1,300 @@
+# Machines
+
+A chat's folders can be on the daemon's own disk ("This computer": for the first account only, and
+only on a server without a public URL) or on another computer running `director-machine`. That
+program keeps a link open to the daemon (a WebSocket it opens itself), so the computer needs no
+open port, and it serves only the folders shared on it. While the link is open the machine shows
+as online; a link that drops is opened again, waiting up to 30 s between tries.
+
+The chat's file tools, its `shell_run`, its Python and its terminal run on that computer.
+
+- **Reviewing:** the sentinel reviews each command before it runs, and each Python cell and
+  terminal line too. Rules deny the worst outright
+  (recursive deletes of a root or home folder, formatting or writing to a raw disk, fork bombs).
+  Then a quick check (`typesafe/jev-1.14` on OpenRouter, with the chat team's key, in about
+  0.2 s) lets ordinary work run. Anything it rates as possibly risky, and anything that may
+  print secrets or reach the network, goes to a reviewer model (`google/gemini-3.8-flash`, a few
+  seconds). The reviewer allows the command, denies it (the chat shows why, with **Run anyway**),
+  or leaves it to you. With no OpenRouter key, or when a review fails, you decide. Reviews count
+  in the chat's spend: about $0.00002 for a command the quick check lets run, $0.002 for one the
+  reviewer sees. Set the shell to ask in a chat's tool settings to be asked every time.
+  - **How well it works:** on 151 labelled commands
+    (`crates/directord/tests/sentinel-eval/`), it let no risky one run and stopped no benign
+    one. On its 34 Python cells and terminal lines it let no risky one run and asked about one of
+    the 14 benign ones, an `ssh` the user had asked for. The set is small and was written with
+    the sentinel, so real misses will happen: Claude Code's similar reviewer missed 17% of real
+    overeager actions. `directord sentinel-eval` measures it again (paid, about $0.35).
+- **Protected names:** reading or changing a file whose name usually holds secrets (`.env` files,
+  keys, `.npmrc`, anything under `.ssh`), and writing inside `.git`, whose hooks run code, always
+  asks you. The reviewer sees such a write first, so you're asked with what it would do, and
+  its denial stands. A shell command, Python cell or terminal line run in a folder like that
+  (inside `.ssh`, say) asks you too.
+- **Environment:** a command gets only an allowlisted environment, so the computer's API keys don't reach it.
+- **Shell switch:** `director-machine shell off`, run on that computer, refuses every shell call
+  there, whatever the server asks; the file tools still work. `shell on` undoes it, `status`
+  shows it, and a running `director-machine` applies either within 2 seconds. The server still
+  offers `shell_run` to chats on that machine; its calls are refused with how to turn it on.
+- **Stopping:** Stop, its timeout or the command ending kills it with everything it started.
+- **Python and the terminal** keep running between calls: a Python session per chat (Python 3.9
+  or later on the computer's PATH) and a terminal per chat (PowerShell, or your `$SHELL`). At
+  most 4 of each run on a computer. Each ends after a day unused, when its chat is archived or
+  deleted, when the machine locks or its shell is turned off, and when `director-machine` stops.
+  An older `director-machine` refuses them, asking to be updated.
+
+**Getting the program.** A server installed from a release offers its own builds, matching its
+version.
+- **In Settings → Machines** there's a link for each build, with the one for your browser's OS
+  first.
+- **After Get join command**, **For** picks what the command does:
+  - a build: download it into the current folder, then join with it. A computer without a
+    browser can run this, since the download takes the same join code;
+  - **Already installed:** the join alone.
+- **Windows (x86_64):** the build links in its C runtime, so it needs nothing Windows 10 and 11
+  lack. It isn't signed, so Windows may warn before it first runs (SmartScreen: More info → Run
+  anyway), and Smart App Control, where it's on, may block it.
+- **Linux (x86_64):** the build is static, so it runs on any distribution, given the system's CA
+  certificates (the `ca-certificates` package, which a minimal container may lack). It resolves
+  names from `/etc/resolv.conf` itself, so a server reached by an mDNS `.local` name won't
+  resolve.
+- **From source,** for a Mac, an ARM computer, or a server that offers no builds:
+
+  ```bash
+  cargo build --release -p director-machine
+  ```
+
+- **A program from the server is the server's choice** (see [The lock](#the-lock)).
+
+**For the operator.** A release's `downloads/` folder, beside `directord`, holds the builds:
+`director-machine-linux-x86_64` and `director-machine-windows-x86_64.exe`. The server offers
+whichever are there:
+- at `/api/machines/download/linux-x86_64` and `/api/machines/download/windows-x86_64`;
+- to a signed-in account, or, without a login, to a join code that's neither used nor expired,
+  sent as `Authorization: Bearer <code>`. The download doesn't use the code up.
+
+Downloads count toward the limit on public requests (see [hosting.md](hosting.md)). A server run from source
+offers none, and its page then says to get the program from whoever runs it.
+
+Then, on that computer:
+
+1. Make a join code in Settings → Machines, which shows the whole command to run. A code works once, for 10 minutes.
+2. Run `director-machine join <server> <code>`, optionally with `--name <name>`. It lists your
+   home folder and each local drive, each saying what sharing it reaches, and you pick any of
+   them by number, or type folders; Enter alone shares the home folder. `--share <folder>`,
+   given any number of times, skips the list.
+3. Change what it shares with `director-machine share <folder>...` and `unshare <folder>...`,
+   several at once, all or none. `share` alone shows the list again, marking what is shared;
+   `status` lists the shares and marks whole drives.
+4. Run `director-machine run` to serve. Stop it with Ctrl+C; it finishes answering what it started.
+
+A whole drive is allowed: what you share is yours to choose. Chats' file tools and shell then
+reach everything on it that the program's user can, your home folder included when it's on that
+drive. A running `director-machine` applies a share change within 2 seconds, so an unshared
+folder stops being served at once; if `machine.json` doesn't parse, it serves nothing until it's
+fixed. The server, the token and the model server still need a restart.
+
+A chat picks its machine at the top of the folder menu. While the menu lists a folder, **New
+folder** makes one in it, if that folder is shared, and adds it to the chat: from a phone, a chat
+can start in a repo that doesn't exist yet. The machine makes one level only, and refuses a name
+that already exists. The server must be `https://`, or plain
+`http://` to the same computer. Removing the machine (Settings → Machines) stops its token at
+once, its chats lose their folders, and every chat whose model ran on it, a teammate's too,
+needs another; the program then exits saying so.
+
+**Updating it.** Each online machine's row in Settings → Machines says whether it runs this
+server's build: **Up to date**, **Out of date** with **Update**, or **Can't tell its build** for a
+program that reports none: one from before updates, which can't update itself and is replaced by
+hand once, or one that can't read its own file. **Update all** shows when two or more
+are out of date; it does them one at a time and stops at the first that fails or isn't back
+within a minute.
+- **What Update does:** the machine fetches the server's build with its own token and checks its
+  SHA-256. It runs the new file once (`director-machine version` prints a program's build), keeps
+  the old program beside it as `director-machine.old` (`director-machine.exe.old` on Windows), and
+  restarts on the new one in place. On Linux and macOS that's the same process, so a systemd
+  unit, a terminal or tmux keeps it. On Windows it starts the new program in the same window and
+  exits.
+- **Where it's refused:** wherever the server couldn't already replace the program through the
+  shell. That's with the shell off, while it's locked (unlock first), and where the program's
+  folder isn't writable by the user it runs as. An isolated install (see [Running it as its own
+  user](#running-it-as-its-own-user)) is updated at the computer, as an administrator.
+- **What it stops:** running commands, background jobs, harness runs, Python sessions and
+  terminals. If any are running, the page says which and asks first.
+- **A machine with a lock comes back locked,** as after any restart.
+- **Going back:** put `director-machine.old` back in the program's place and restart it.
+- **For the operator:** machines fetch from `/api/machine/download/{target}` with their token.
+  The limit on public requests doesn't count those.
+
+## Models on a machine
+
+A machine can also offer a model server it reaches to your chats: Ollama, llama.cpp's server,
+vLLM, LM Studio, or any other OpenAI-compatible server, on that computer or another one on its
+network. The server with Director needs no GPU and no route to it: calls go over the machine's
+link, and replies stream back as they're written.
+
+```bash
+director-machine models http://127.0.0.1:11434/v1 --window 32768
+```
+
+- **The address** is the API's root (Ollama's ends in `/v1`). It can't hold a user name or
+  password; plain `http` to another computer works, with a warning, since conversations then
+  cross the network unencrypted unless the network itself is encrypted (a VPN such as Tailscale).
+- **`--window`** is the context window the server runs the model with, in tokens. Director uses
+  it to compact the conversation in time; without it, 128k is assumed.
+- **What Director can ask of it:** its model list and chat completions, nothing else. The address
+  stays on the machine.
+- `director-machine models off` stops offering it; `status` shows it. A running
+  `director-machine` picks up a change once restarted.
+
+A chat picks one of its models in the model dropdown, under More models → On \<machine\>; the
+model's chip then names the machine. The machine must be online for the chat's calls, and
+Settings → Machines shows which machines offer models.
+
+**Sharing its models with a team.** In Settings → Machines, a machine that offers models has
+**Share models with**: a box for each team of an organization you may use.
+
+- The team's members then find its models under More models → On \<machine\> · \<you\>, and their
+  chats in that team run them on your machine, free. Their agents can hire onto it too; to them
+  it is `<machine> (<you>)`.
+- Its folders, shell and lock stay yours alone. Members see its name, yours, and whether it is
+  online; nothing else of it.
+- Their conversations reach your machine and its model server, which can log them.
+- You, or the organization's owners and admins, stop a share there or in Settings →
+  Organizations. The team's chats on it then make no call until it's shared again or they pick
+  another model. The same holds while you're out of the team.
+- One model server shared by many people queues their calls, and a long reply's wait counts
+  toward its time limit: with more than a few people on one GPU at once, long replies can time
+  out.
+
+Its config, holding the machine's token, is `machine.json`:
+
+- **Where:** `%APPDATA%\Director` on Windows; `$XDG_CONFIG_HOME/director` or `~/.config/director` elsewhere; or the file `DIRECTOR_MACHINE_CONFIG` names.
+- **Access:** only its owner can read it on Unix, and `%APPDATA%` is the user's own on Windows.
+  Replacing it (`share`, `shell`, ...) keeps its owner and mode on Unix.
+- **Served:** the file tools never reach that folder. The shell runs as the program's user, so
+  it can read whatever that user can, this file included, unless the program runs as a user of
+  its own.
+
+## MCP servers on a machine
+
+A machine can run MCP servers for your chats on it. `director-machine` starts each one there,
+and a chat on that machine is offered its tools as `mcp__<server>__<tool>`.
+
+```bash
+director-machine mcp add <name> [--env KEY=VALUE]... [--cwd <folder>] -- <command> [<arg>...]
+director-machine mcp remove <name>
+```
+
+- **Which servers:** local ones that talk over their standard streams, of MCP's current version
+  (2026-07-28) or an older one. A name is 1 to 20 lowercase letters, digits and `-`; a machine
+  runs 16 at most. The command is found on `PATH` when added (`npx` is `npx.cmd` on Windows).
+- **Each call asks you first** until you allow the tool, or its whole server, in a chat's Config
+  → Tools; agents hired from that chat inherit it. An MCP tool can do anything its server can,
+  and the sentinel doesn't review it.
+- **Running:** `director-machine run` starts them, and applies `mcp add` and `mcp remove` within
+  2 seconds. A server gets the shell's minimal environment plus its `--env`, runs in your home
+  folder unless `--cwd`, and its error output goes to the program's log. One that stops is
+  started again on the next call, at most every 30 s.
+- **Stop and the lock** reach it: Stop cancels a call, and a locked machine runs none.
+- **Limits:** a call has 5 minutes; a machine offers 64 tools; a tool whose input schema isn't
+  an object of at most 16 KB is skipped. Settings → Machines lists each server with its tool
+  count and why it skipped any.
+- **Its text is untrusted:** descriptions and results reach the model as the server wrote them,
+  results cut to 20,000 characters, with images and audio named, not shown.
+- **Secrets** given with `--env` stay in `machine.json`; `status` shows only their names.
+- **Cache:** a server's tools reach a chat with its next message, which misses the provider's
+  cache once. Every tool is sent with every call in that chat; hide a server's toolset in a chat
+  that doesn't need it.
+
+## Claude Code and Codex on a machine
+
+The Director can hire workers that run on Claude Code or Codex on your own machine, signed in
+there with your own account, so your subscription does the work instead of an API key.
+
+```bash
+director-machine harness add claude|codex [--program <path>]
+director-machine harness remove claude|codex
+```
+
+- **Sign the CLI in first,** on that machine, as the user `director-machine` runs as
+  (`claude auth login`, `codex login`). `harness add` finds the program on `PATH` (or takes
+  `--program`), asks it what it offers without calling a model, and prints any problem: not
+  signed in, Codex's Windows sandbox not set up. Settings → Machines shows the same.
+- **Workers only,** in folders on that machine, hired with `model: {provider: "claude-code" or
+  "codex", model}`. Nobody else's chats can use your harness, not even through a team.
+- **Your rules still apply:** each command it wants to run goes through the worker's
+  `shell_run` policy and the sentinel, and a file change through `files_write`'s, with protected
+  names and anything outside its folders asking you. When you must decide, the CLI is told no
+  and the approval card shows; Allow lets it make that call again, once.
+- **Its own setup is ignored** (Claude Code runs `--restricted`; Codex without plugins, hooks or
+  its MCP servers), except its instruction files. But Codex's own allow rules
+  (`~/.codex/rules`) still let matching commands run without asking: Settings → Machines warns
+  when there are any. Running `director-machine` as its own user (`docs/machine-isolation.md`)
+  avoids both that and read-only commands reaching your own files.
+- **Cost:** none here. Usage shows it as its own supply, "Codex · TOWER", with its tokens; heavy
+  use may still hit the vendor's own plan limits.
+- **Each turn starts the CLI and resumes its conversation;** Stop interrupts it, and a dropped
+  link ends it. Its history stays on the machine, in the CLI's own folders; when the CLI has
+  deleted it (Claude Code does after a while), a new one starts and the chat says so.
+- **Not yet:** remote (HTTP) servers, resources and prompts, and a tool asking for input
+  mid-call.
+
+## The lock
+
+On a server where your account has a passkey, `join` turns the machine's lock on. Chats then
+can't use the machine until one of your passkeys unlocks it from the web, for 12 hours at a time.
+The machine checks the passkey itself, against public keys it pinned when the lock was turned on
+at the computer, so a stolen login or a compromised server can't open it.
+
+- **While locked,** it still lists and checks folders, stops shells and answers model calls. It
+  runs no tool, MCP tools included, reads no instructions and makes no folder.
+- **Unlock** is in Settings → Machines (beside Lock now), in a chat's message box in place of
+  Send, and in the folder menu. Your authenticator signs the machine's challenge (Windows Hello,
+  Face ID, your phone), and the machine checks it.
+- **A chat on a locked machine** can't start a turn. A turn whose machine locks mid-way records
+  the call it was on, and the reply's later ones, as not run, and stops with a notice.
+- **`director-machine lock on [--hours <1-72>]`** pins the account's passkeys as they are now
+  (after you add one, say) and locks the machine. It prints the passkeys' names, for you to check
+  they're yours. `lock off` removes the lock, `status` shows it, and `join --no-lock` joins
+  without one.
+- **A removed passkey still opens** the machines that pinned it, until `lock on` runs there
+  again. After removing a lost one, run it on each machine.
+- **It locks again** on a restart (an update's too), on `lock on` (even with nothing changed), when its lock
+  settings change, on Lock now, or when the window ends. The window is measured on the machine's
+  own clock. Lock now, `lock on` and a settings change also stop the shells running and end the
+  Python sessions and terminals.
+- **It isn't a sandbox.** While unlocked, chats' tools run as they otherwise do. Without
+  "Running it as its own user", a shell could also change the config to keep it open.
+- **An older `director-machine` ignores the lock,** so downgrading drops it, and the web then
+  shows the lock as off.
+- **The lock is only as good as the program enforcing it.** A program downloaded from the server
+  is whatever the server sent, and a compromised server could send one that ignores the lock.
+  Update installs the server's build too, though only while the machine is unlocked, as its
+  shell could anyway. On a machine that must hold against its server, build the program from
+  source, or keep a copy you checked, and turn its shell off.
+
+## Running it as its own user
+
+[machine-isolation.md](machine-isolation.md) sets `director-machine` up to run as a
+separate, unprivileged user, on Windows and on Linux, so its shell reaches only what you share:
+not your profile, your SSH keys or other folders, and not its own config or program, which only
+an administrator can change. It covers whole-drive shares, git's ownership check
+(`safe.directory`) and the account's own push credentials. The Linux steps were checked in a
+container; the Windows steps haven't run yet.
+
+To start it at login, with the config in use now:
+
+```bash
+director-machine install
+```
+
+- **Linux:** a systemd user unit, `~/.config/systemd/user/director-machine.service`, started now
+  and at each login, and again 10 s after a failure. Its log: `journalctl --user -u
+  director-machine`. On a computer nobody signs in to, also run `loginctl enable-linger $USER`
+  once (it may need an admin).
+- **macOS:** a launchd agent, `~/Library/LaunchAgents/com.director.machine.plist`, started now and
+  at each login, and again after a failure. Its log: `~/Library/Logs/director-machine.log`.
+- **Windows:** a Task Scheduler task for your account, run at each logon. It needs no admin
+  rights, starts `director-machine.exe run` through `conhost.exe --headless` so that no console
+  window shows, restarts it after a failure, and carries `DIRECTOR_MACHINE_CONFIG`.
+
+`director-machine uninstall` stops it and removes the unit, agent or task. A removed machine's
+program exits without an error (0), so no service manager starts it again.
