@@ -1,6 +1,7 @@
 # Machines that update themselves
 
-Status: **approved 2026-11-19 (UTC) as written; building.**
+Status: **approved 2026-11-19 (UTC) as written; built the same day (see Progress), not pushed or
+deployed.**
 
 ## Goal
 
@@ -320,3 +321,63 @@ Each step leaves `pnpm check` and the tests green.
 - Automatic updates without a click (open question 1).
 - Telling the model about updates, or letting a chat update machines.
 - Builds for macOS or Linux on ARM.
+
+## Progress
+
+Built 2026-11-19 (UTC) on direct-providers, local commits, not pushed or deployed:
+
+| Step | Commit |
+|---|---|
+| Plan | 59793c2 |
+| 1. `Build`, `version`, sha2 optimized in dev builds | eda219d |
+| 2. (refactor) `Started` gathers what `run` starts with | 010dc7c |
+| 2. Hello's `build`, `Machine.program`, the row's label | b4e1b93 |
+| 3. (refactor) `serve_download` | 1ca8f22 |
+| 3. `GET /api/machine/download/{target}` | 5bc0ea3 |
+| 4. `Op::Update`: gate, install, restart | 892ddb2 |
+| 5. `POST /api/machines/:id/update`, Update, Update all | 4cba752 |
+| 6. Docs | ddfe81d |
+
+**Checks:** fmt, clippy (Windows, and director-machine on Linux), 142 + 17 + 1 director-machine
+tests (Windows; Linux 141 + 18 + 2, the read-only folder case as a plain user), 843 directord
+tests, every web check and the web build.
+
+**End to end, free:**
+- **Windows** (`scratchpad/e2e-update.mjs`, QA daemon on 7787, fake-wake on 11538): the row says
+  differs; shell off → 400 saying so; a 60 s background job → 409 "qa-update-1 would stop 1
+  background job"; force → 202, back on B 1.3 s later as a new process, the file B, `.old` A,
+  `version` B; the job's end reaches its chat as lost. Then in the built-in browser, two machines
+  out of date: Update all showed "Updating…" on the first with the second's button disabled, and
+  both read "Up to date" within 4 s; both files are C, each with a `.old`.
+- **Linux** (`scratchpad/e2e-update-linux.py` in the restart-gap image, systemd as PID 1): one
+  machine by hand and one as a unit with Restart=on-failure each came back on B in about 1.3 s
+  in the same process (157, 159), the file B and mode 755, `.old` A; the unit kept its main PID,
+  stayed active, NRestarts 0.
+- **Hashing the downloads at startup:** 185 ms for a 175 MB debug build on Linux, so about 27 ms
+  for a release's two (about 26 MB); the deploy's `hashed_ms` gives the box's figure. On Windows a
+  file written moments before took up to 1.1 s, which is Defender scanning a new executable; the
+  same file hashes in about 35 ms after.
+
+**Departures from the plan:**
+- **The download cap is 256 MB, not 64 MB,** and the download goes to `<exe>.new` as it arrives
+  instead of into memory. A Linux debug build is 169 MB with its debug info (a release about
+  10 MB), and the 64 MB came from the link's message limit, which has nothing to do with it.
+- **409 says what it would stop as text** ("1 background job, 2 terminals"), which the page puts
+  in its prompt, rather than the `Running` counts: the page's `api()` keeps only the message.
+- **Locked answers 423,** as the lock routes do, not 400.
+- **`program_of` takes the machine's OS too:** a program too old to say its build is `too_old`
+  only where this server offers a build for its OS, and `no_build` otherwise (a Mac).
+- **Ctrl+C now ends harnesses, kernels and terminals too** (`stop_running`), not only a restart:
+  a running cell or terminal wait held Ctrl+C until it ended.
+- **`api()` takes a timeout:** an update can take longer than the page's usual 45 s.
+- **An update that finishes after its link dropped still restarts** (`Updating`), so a machine
+  never runs an old program over a new file.
+
+**Not verified:** a locked machine and a read-only folder on Windows end to end (the route test
+covers 423, the gate's unit test the order, and the Linux test the read-only folder); macOS.
+
+**Found:** a machine with a lock comes back locked after an update, as after any restart; the
+README says so.
+
+**Next, each with your OK:** push; a release and deploy; then one last by-hand update of fedora
+and TOWER to this build. From the next deploy on, Update all.
