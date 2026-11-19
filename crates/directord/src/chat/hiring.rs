@@ -28,7 +28,7 @@ impl Chat {
     ) -> rusqlite::Result<()> {
         let done = match delegation.to {
             Hire::New(new) => {
-                self.hire(session, settings, call, &delegation.brief, new)
+                self.hire(session, settings, call, &delegation.brief, *new)
                     .await?
             }
             Hire::Agent { id, budget } => {
@@ -45,7 +45,9 @@ impl Chat {
     /// Hires `new` for agent `parent`: a chat in its account and team, with its tool settings,
     /// and its machine, folders and model unless `new` names others. The brief, naming `parent`,
     /// is queued with the hire and the call's result, and wakes it (`wake`) once they're stored.
-    /// Nothing is hired once `parent` is paused, as by a Stop while this call ran.
+    /// Nothing is hired once `parent` is paused, as by a Stop while this call ran. A `new_folder`
+    /// is made after every other check, and replaces the hirer's folders; when the hire fails
+    /// after that, the folder stays and the error names it.
     async fn hire(
         self: &Arc<Self>,
         parent: i64,
@@ -127,9 +129,16 @@ impl Chat {
                 Ok(folders) => folders,
                 Err(err) => return told(err).map(Err),
             },
-            None if same_machine => settings.folders.clone(),
+            // A new folder is to give it less reach than its hirer's.
+            None if same_machine && new.new_folder.is_none() => settings.folders.clone(),
             None => Vec::new(),
         };
+        let most = director_machine::folders::MAX_FOLDERS;
+        if new.new_folder.is_some() && folders.len() >= most {
+            return Ok(Err(format!(
+                "a chat holds at most {most} folders, new_folder included"
+            )));
+        }
         // The call's model or tier, else the type's. A tier is the model the account chose for
         // it; one it hasn't set, like a type that inherits, is the hirer's own.
         let tiers = self.db.call(move |conn| tiers::load(conn, user)).await?;
@@ -171,7 +180,8 @@ impl Chat {
         };
         if let Base::Harness(harness) = provider_def.base {
             let on = harness_on.flatten();
-            if let Err(why) = harness_hire(role, machine.as_ref(), on.as_deref(), &folders) {
+            let has_folders = !folders.is_empty() || new.new_folder.is_some();
+            if let Err(why) = harness_hire(role, machine.as_ref(), on.as_deref(), has_folders) {
                 return Ok(Err(format!("{}{why}", provider_def.label)));
             }
             let id = machine.as_ref().map_or(0, |machine| machine.id);
@@ -207,17 +217,6 @@ impl Chat {
             }
             None => String::new(),
         };
-        let place = format!(
-            "on {}{}, with {} {}{}",
-            machine.as_ref().map_or(agents::THIS_COMPUTER, |m| &m.name),
-            match folders.is_empty() {
-                true => " with no folders".to_owned(),
-                false => format!(" in {}", folders.join(", ")),
-            },
-            provider,
-            model,
-            model_place,
-        );
         let title = sessions::title_from(new.title.as_deref().unwrap_or(brief));
         let text = format!("Brief from {hirer}:\n\n{brief}");
         // Never wider than the hirer's: a type's tools only take away, MCP tools on its machine
@@ -241,6 +240,39 @@ impl Chat {
                 provider_def.label
             )));
         }
+        // Made last, so a hire refused for anything else leaves no folder behind. Checked again
+        // with the given folders, which it mustn't overlap.
+        let (folders, made) = match new.new_folder {
+            None => (folders, None),
+            Some(folder) => {
+                let made = match self.make_folder(user, machine.as_ref(), folder).await? {
+                    Ok(made) => made,
+                    Err(why) => return Ok(Err(why)),
+                };
+                let all = folders.into_iter().chain([made.clone()]).collect();
+                match self.check_folders(user, machine.as_ref(), all).await {
+                    Ok(all) => (all, Some(made)),
+                    Err(err) => {
+                        let why = told(err)?;
+                        return Ok(Err(format!("made {made}, which stays; {why}")));
+                    }
+                }
+            }
+        };
+        let place = format!(
+            "on {}{}, with {} {}{}",
+            machine.as_ref().map_or(agents::THIS_COMPUTER, |m| &m.name),
+            match folders.is_empty() {
+                true => " with no folders".to_owned(),
+                false => format!(" in {}", folders.join(", ")),
+            },
+            provider,
+            model,
+            model_place,
+        );
+        let made_it = made
+            .as_ref()
+            .map_or_else(String::new, |made| format!("Made {made}. "));
         let as_kind = match kind.name.as_str() {
             "worker" | "manager" => String::new(),
             name => format!(" as a {name}"),
@@ -284,8 +316,8 @@ impl Chat {
                     role,
                 };
                 let result = format!(
-                    "Hired {agent}{as_kind} {place}, and a budget of ${budget}. Its report comes back to \
-                     you as a message when its turn ends."
+                    "{made_it}Hired {agent}{as_kind} {place}, and a budget of ${budget}. Its report \
+                     comes back to you as a message when its turn ends."
                 );
                 let outcome = Outcome::ok(result);
                 chat_store::insert_tool_result(
@@ -300,7 +332,9 @@ impl Chat {
             })
             .await?;
         let Some(child) = hired else {
-            return Ok(Err(PAUSED_MEANWHILE.to_owned()));
+            let stays =
+                made.map_or_else(String::new, |made| format!(" (made {made}, which stays)"));
+            return Ok(Err(format!("{PAUSED_MEANWHILE}{stays}")));
         };
         self.wake(child).await?;
         Ok(Ok(()))
@@ -997,12 +1031,13 @@ const HARNESSES_NOTE: &str = "Claude Code or Codex on this machine, signed in to
     shell_run policy and the sentinel.";
 
 /// Why a hire on a harness can't be, after its provider's label: it must be a worker, on one of
-/// the account's own machines (the hire's: `on` may only name it), in folders there.
+/// the account's own machines (the hire's: `on` may only name it), in folders there (whether it
+/// `has_folders`).
 fn harness_hire(
     role: Role,
     machine: Option<&OnMachine>,
     on: Option<&str>,
-    folders: &[String],
+    has_folders: bool,
 ) -> Result<(), String> {
     if role != Role::Worker {
         return Err(" runs only workers: leave role out, or name a worker type".to_owned());
@@ -1020,7 +1055,7 @@ fn harness_hire(
             machine.name
         ));
     }
-    if folders.is_empty() {
+    if !has_folders {
         return Err(format!(
             " works in folders: give folders on {}",
             machine.name

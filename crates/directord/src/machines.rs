@@ -365,8 +365,9 @@ struct ListQuery {
     path: Option<String>,
 }
 
-/// `POST /api/folders` and `/api/machines/:id/folders`: the folder menu's New folder.
-#[derive(Deserialize, TS)]
+/// `POST /api/folders` and `/api/machines/:id/folders`: the folder menu's New folder. Also
+/// `agents_delegate`'s `new_folder`.
+#[derive(Debug, PartialEq, Deserialize, TS)]
 #[ts(export)]
 #[serde(deny_unknown_fields)]
 pub struct NewFolder {

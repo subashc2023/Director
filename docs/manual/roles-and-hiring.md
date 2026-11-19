@@ -17,11 +17,18 @@ A new agent gets your account, team, tool settings, machine, folders and model, 
 - `type`: an agent type your system prompt lists (director/agent-types). Its text tells the agent its job, and it may narrow the tools and set the model.
 - `role`: worker or manager. Default: the type's, else worker.
 - `machine` and `folders`: where it works, as agents_overview lists them. Each folder must already exist, inside one its machine shares.
+- `new_folder`: `{"parent": ..., "name": ...}`, a new, empty folder made on its machine for it to work in, along with any `folders`. Without `folders`, it works there alone, not in yours. `parent` must be inside a folder the machine shares, and a folder that already exists is refused: give it in `folders`. It is made after every other check, so a refused hire makes none; a hire that fails once it is made says so, and the folder stays.
 - `model`, or `tier`: fast, standard or strong, the models the user chose for each. The agent's model is the call's `model`, else its `tier`, else the type's model, else yours; a tier the user hasn't set is yours.
 - `budget_usd`: what it and the agents it hires may spend in all, at most your own budget. Needed to hire (director/limits). A chat with the Director has an allowance instead: what its tree may spend between the user's messages, which each message renews; a hire's budget is for its lifetime.
 
 ```agents_delegate
 {"brief": "Review the change on branch fix-login against main in C:\\src\\app. Report each bug with the file, line and the input that makes it fail.", "type": "reviewer", "tier": "strong", "budget_usd": 0.5}
+```
+
+A throwaway job gets a folder of its own, not one that holds the user's work:
+
+```agents_delegate
+{"brief": "Write a Python script that prints the first 20 primes, run it, and report its output.", "machine": "TOWER", "new_folder": {"parent": "C:\\scratch", "name": "primes"}, "budget_usd": 0.05}
 ```
 
 To give an agent you hired more work, name it with `agent`, as agents_overview lists it, and give only the brief and, if it needs one, a new budget:

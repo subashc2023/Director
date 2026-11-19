@@ -1089,6 +1089,45 @@ impl Chat {
         }
     }
 
+    /// Makes `folder` on `machine` (`None`: this computer) for a hire (`Op::MakeFolder`): the new
+    /// folder as the machine resolves it, or why not, as a message for the model. This
+    /// computer's disk is only for those it serves (`Machines::this_computer_refusal`).
+    async fn make_folder(
+        &self,
+        user: UserId,
+        machine: Option<&OnMachine>,
+        folder: machines::NewFolder,
+    ) -> rusqlite::Result<Result<String, String>> {
+        if machine.is_none()
+            && let Some(why) = self.env.machines.this_computer_refusal(user).await?
+        {
+            return Ok(Err(why.to_owned()));
+        }
+        let op = Op::MakeFolder {
+            parent: folder.parent,
+            name: folder.name,
+        };
+        let name = machine.map_or("this computer", |machine| &machine.name);
+        let answer = self
+            .env
+            .machines
+            .ask(machine.map(|m| m.id), op, machines::FOLDER_TIMEOUT)
+            .await;
+        Ok(match answer {
+            Ok(Answer::Made(Ok(path))) => Ok(path),
+            Ok(Answer::Made(Err(why)))
+                if why.ends_with(director_machine::folders::ALREADY_EXISTS) =>
+            {
+                Err(format!("{why}; give it in folders instead"))
+            }
+            // An older director-machine can't read the op, and says to update it.
+            Ok(Answer::Made(Err(why)) | Answer::Refused(why)) => Err(why),
+            Ok(Answer::NeedsUnlock) => Err(machines::NOT_RUN_LOCKED.to_owned()),
+            Ok(_) => Err(format!("{name}'s answer isn't a new folder")),
+            Err(err) => Err(machines::unanswered_tool(name, &err, true)),
+        })
+    }
+
     /// The chat's context as of now (`chat_context`): for a chat offered the wiki, its `team`'s
     /// wiki index; the Director's notes it is told (`notes::told`), from its account's (`user`)
     /// personal team; its folders' instruction files, as the computer holding them reads them
@@ -16403,6 +16442,159 @@ mod tests {
             "agent 99 isn't one you hired; agents_overview lists yours"
         );
         assert!(hired_by(&h, SESSION).await.is_empty());
+    }
+
+    /// A hire's new folder is made on its machine after every other check, and is its only
+    /// folder; a hire refused before then makes none, and one refused after says what stays.
+    #[tokio::test]
+    async fn a_hire_in_a_new_folder_works_there_alone_and_a_refused_one_says_what_was_made() {
+        let mut h = harness(vec![]).await;
+        make_foreman(&h, SESSION, 100_000_000).await;
+        // The foreman works on the laptop, served in process sharing `remote/` only.
+        let remote = h.files.path().join("remote");
+        for dir in ["ws", "data"] {
+            std::fs::create_dir_all(remote.join(dir)).unwrap();
+        }
+        let user = h.user;
+        let laptop =
+            h.db.call(move |conn| {
+                conn.query_row(
+                    "INSERT INTO machines (user_id, name, os, token_hash)
+                     VALUES (?1, 'Laptop', 'linux', 'h') RETURNING id",
+                    [user.0],
+                    |r| r.get::<_, i64>(0),
+                )
+            })
+            .await
+            .unwrap();
+        let shared = director_machine::protocol::Shared::new(
+            dunce::canonicalize(remote.join("data")).unwrap(),
+            director_machine::folders::Roots::Under(vec![dunce::canonicalize(&remote).unwrap()]),
+        );
+        let machines = Arc::clone(&h.chat.env.machines);
+        let serving = tokio::spawn({
+            let machines = Arc::clone(&machines);
+            async move { machines.serve_in_process(laptop, shared, None, None).await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !machines.is_online(laptop) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the laptop comes online");
+        let resolved =
+            |path: std::path::PathBuf| dunce::canonicalize(path).unwrap().display().to_string();
+        let ws = resolved(remote.join("ws"));
+        let own = serde_json::to_string(&[&ws]).unwrap();
+        h.db.call(move |conn| {
+            conn.execute(
+                "UPDATE chat_sessions SET machine_id = ?2, folders = ?3 WHERE id = ?1",
+                rusqlite::params![SESSION, laptop, own],
+            )
+        })
+        .await
+        .unwrap();
+        let unshared = h.files.path().join("ws");
+        let many: Vec<String> = (0..16)
+            .map(|i| {
+                let dir = remote.join("many").join(i.to_string());
+                std::fs::create_dir_all(&dir).unwrap();
+                resolved(dir)
+            })
+            .collect();
+        let in_ws = |name: &str| json!({ "parent": ws, "name": name });
+        let calls = [
+            json!({ "brief": "x", "budget_usd": 0.01, "new_folder": in_ws("job") }),
+            json!({ "brief": "x", "budget_usd": 0.01, "new_folder": in_ws("job") }),
+            json!({ "brief": "x", "budget_usd": 0.01,
+                    "new_folder": { "parent": resolved(unshared.clone()), "name": "job" } }),
+            json!({ "brief": "x", "budget_usd": 0.01, "new_folder": in_ws("typo"),
+                    "model": { "provider": "machine", "model": "qwen" } }),
+            json!({ "brief": "x", "budget_usd": 0.01, "folders": [ws], "new_folder": in_ws("inner") }),
+            json!({ "brief": "x", "budget_usd": 0.01, "folders": many, "new_folder": in_ws("extra") }),
+        ]
+        .map(|args| args.to_string());
+        let ids = ["a", "b", "c", "d", "e", "f"];
+        let refs: Vec<(&str, &str, &str)> = ids
+            .iter()
+            .zip(&calls)
+            .map(|(id, args)| (*id, "agents_delegate", args.as_str()))
+            .collect();
+        // The foreman's next step, its worker's turn and the foreman's on its report.
+        h.fake = FakeEndpoint::start(vec![
+            vendor_model_prices(),
+            calls_reply(&refs),
+            text_reply("Done."),
+            text_reply("Done."),
+            text_reply("Done."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+
+        let got = results(&h.say("hire").await);
+        let said: Vec<&str> = got.iter().map(|(_, output, _)| output.as_str()).collect();
+        let job = resolved(remote.join("ws/job"));
+        assert!(
+            !got[0].2 && said[0].starts_with(&format!("Made {job}. Hired worker #")),
+            "{}",
+            said[0]
+        );
+        assert!(
+            said[0].contains(&format!(" on Laptop in {job}, with ")),
+            "{}",
+            said[0]
+        );
+        let [worker] = hired_by(&h, SESSION).await[..] else {
+            panic!("one agent hired")
+        };
+        let stored: (Option<i64>, String) =
+            h.db.call(move |conn| {
+                conn.query_row(
+                    "SELECT machine_id, folders FROM chat_sessions WHERE id = ?1",
+                    [worker],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            stored,
+            (Some(laptop), serde_json::to_string(&[&job]).unwrap())
+        );
+        assert!(got[1..].iter().all(|(_, _, is_error)| *is_error), "{got:?}");
+        assert_eq!(
+            said[1],
+            format!("{job} already exists; give it in folders instead")
+        );
+        assert!(
+            said[2].contains("isn't shared on this machine"),
+            "{}",
+            said[2]
+        );
+        assert!(!unshared.join("job").exists());
+        assert_eq!(
+            said[3],
+            "a machine's model needs on: its machine, as agents_overview lists it"
+        );
+        assert!(
+            !remote.join("ws/typo").exists(),
+            "made before the model was checked"
+        );
+        let inner = resolved(remote.join("ws/inner"));
+        assert!(
+            said[4].starts_with(&format!("made {inner}, which stays; "))
+                && said[4].contains("overlap"),
+            "{}",
+            said[4]
+        );
+        assert_eq!(
+            said[5],
+            "a chat holds at most 16 folders, new_folder included"
+        );
+        assert!(!remote.join("ws/extra").exists());
+        h.chat.wait_idle().await;
+        serving.abort();
     }
 
     /// A hire on a harness is a worker on the hirer's own machine, in folders there, on a harness

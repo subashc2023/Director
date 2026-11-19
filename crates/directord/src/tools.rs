@@ -24,6 +24,7 @@ use crate::chat_store;
 use crate::compaction;
 use crate::db::Db;
 use crate::fanout;
+use crate::machines::NewFolder;
 use crate::money::UsdNanos;
 use crate::notes::{self, NotesCall};
 use crate::openrouter::{Balance, Budget, KeyStatus, OpenRouter, OpenRouterError, PeriodSpend};
@@ -350,7 +351,7 @@ pub struct Delegation {
 /// Whom an `agents_delegate` call briefs.
 #[derive(Debug, PartialEq)]
 pub enum Hire {
-    New(NewAgent),
+    New(Box<NewAgent>),
     /// One of the caller's agents, with a new budget when one is given.
     Agent {
         id: i64,
@@ -369,6 +370,10 @@ pub struct NewAgent {
     /// A machine's name, or `agents::THIS_COMPUTER`.
     pub machine: Option<String>,
     pub folders: Option<Vec<String>>,
+    /// A folder to make for it on its machine (`Op::MakeFolder`), new and empty, which it works
+    /// in along with `folders`; the caller's own folders aren't added. Made after every other
+    /// check (`Chat::hire`).
+    pub new_folder: Option<NewFolder>,
     pub model: Option<ModelChoice>,
     /// One of the account's tiers instead of `model` (`tiers`); never both.
     pub tier: Option<Tier>,
@@ -398,6 +403,7 @@ struct DelegateArguments {
     title: Option<String>,
     machine: Option<String>,
     folders: Option<Vec<String>>,
+    new_folder: Option<NewFolder>,
     model: Option<ModelChoice>,
     tier: Option<Tier>,
     budget_usd: Option<f64>,
@@ -428,6 +434,7 @@ impl DelegateArguments {
                     self.title.is_some(),
                     self.machine.is_some(),
                     self.folders.is_some(),
+                    self.new_folder.is_some(),
                     self.model.is_some(),
                     self.tier.is_some(),
                 ];
@@ -439,7 +446,7 @@ impl DelegateArguments {
             None if self.model.is_some() && self.tier.is_some() => {
                 return Err("give model or tier, not both".into());
             }
-            None => Hire::New(NewAgent {
+            None => Hire::New(Box::new(NewAgent {
                 role: match self.role.as_deref() {
                     None => None,
                     Some("worker") => Some(Role::Worker),
@@ -450,10 +457,11 @@ impl DelegateArguments {
                 title: self.title.filter(|title| !title.trim().is_empty()),
                 machine: self.machine,
                 folders: self.folders,
+                new_folder: self.new_folder,
                 model: self.model,
                 tier: self.tier,
                 budget: budget.ok_or("budget_usd is needed to hire an agent")?,
-            }),
+            })),
         };
         Ok(Delegation {
             brief: self.brief,
@@ -1319,7 +1327,17 @@ pub fn specs() -> Vec<ToolSpec> {
                     "folders": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Folders on that machine for it to work in. Each must exist, inside one the machine shares (agents_overview). Default: yours, when it is on your machine."
+                        "description": "Folders on that machine for it to work in. Each must exist, inside one the machine shares (agents_overview). Default: yours, when it is on your machine and without new_folder."
+                    },
+                    "new_folder": {
+                        "type": "object",
+                        "properties": {
+                            "parent": { "type": "string", "description": "An existing folder inside one the machine shares (agents_overview)." },
+                            "name": { "type": "string", "description": "The new folder's name: one part, no separators." }
+                        },
+                        "required": ["parent", "name"],
+                        "additionalProperties": false,
+                        "description": "A new, empty folder to make on that machine for it to work in, with any folders. Refused if it already exists. Without folders, it works in this one alone."
                     },
                     "model": {
                         "type": "object",
@@ -2543,16 +2561,17 @@ mod tests {
             Tool::parse("agents_delegate", r#"{"brief":"Fix it.","budget_usd":0.5}"#),
             Ok(Tool::Delegate(Delegation {
                 brief: "Fix it.".into(),
-                to: Hire::New(NewAgent {
+                to: Hire::New(Box::new(NewAgent {
                     role: None,
                     agent_type: None,
                     title: None,
                     machine: None,
                     folders: None,
+                    new_folder: None,
                     model: None,
                     tier: None,
                     budget: UsdNanos::from_usd(0.5).unwrap(),
-                }),
+                })),
             }))
         );
         let Ok(Tool::Delegate(Delegation {
@@ -2569,17 +2588,22 @@ mod tests {
         assert_eq!(fast.agent_type.as_deref(), Some("committer"));
         let manager = r#"{"brief":"Own it.","role":"manager","title":"Docs","machine":"TOWER",
                          "folders":["C:\\w"],"budget_usd":2,
+                         "new_folder":{"parent":"C:\\scratch","name":"docs"},
                          "model":{"provider":"machine","model":"qwen","on":"TOWER"}}"#;
         assert_eq!(
             Tool::parse("agents_delegate", manager),
             Ok(Tool::Delegate(Delegation {
                 brief: "Own it.".into(),
-                to: Hire::New(NewAgent {
+                to: Hire::New(Box::new(NewAgent {
                     role: Some(Role::Manager),
                     agent_type: None,
                     title: Some("Docs".into()),
                     machine: Some("TOWER".into()),
                     folders: Some(vec!["C:\\w".into()]),
+                    new_folder: Some(NewFolder {
+                        parent: "C:\\scratch".into(),
+                        name: "docs".into(),
+                    }),
                     model: Some(ModelChoice {
                         provider: "machine".into(),
                         model: "qwen".into(),
@@ -2587,7 +2611,7 @@ mod tests {
                     }),
                     tier: None,
                     budget: UsdNanos::from_usd(2.0).unwrap(),
-                }),
+                })),
             }))
         );
         assert_eq!(
@@ -2631,6 +2655,14 @@ mod tests {
             (
                 r#"{"brief":"x","agent":7,"type":"reviewer"}"#,
                 "with agent, give only brief and budget_usd",
+            ),
+            (
+                r#"{"brief":"x","agent":7,"new_folder":{"parent":"/w","name":"a"}}"#,
+                "with agent, give only brief and budget_usd",
+            ),
+            (
+                r#"{"brief":"x","budget_usd":1,"new_folder":{"parent":"/w","name":"a","deep":true}}"#,
+                "unknown field `deep`",
             ),
             (
                 r#"{"brief":"x","budget_usd":1,"tier":"strong","model":{"provider":"openai","model":"gpt-6.1"}}"#,

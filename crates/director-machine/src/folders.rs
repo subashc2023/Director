@@ -12,6 +12,9 @@ use crate::fs_scope;
 
 /// Most folders a chat holds. Each tool call checks its path against every one.
 pub const MAX_FOLDERS: usize = 16;
+/// How `make_folder`'s answer for a folder that's already there ends, so a server can tell it
+/// from the other refusals.
+pub const ALREADY_EXISTS: &str = "already exists";
 /// Most subfolder names one listing returns.
 const MAX_LISTED: usize = 1000;
 /// Longest name a new folder takes, in bytes: within what ext4 (255 bytes) and NTFS (255 UTF-16
@@ -208,7 +211,7 @@ pub(crate) fn make_folder(
     }
     let path = parent_path.join(name);
     std::fs::create_dir(&path).map_err(|err| match err.kind() {
-        std::io::ErrorKind::AlreadyExists => format!("{} already exists", path.display()),
+        std::io::ErrorKind::AlreadyExists => format!("{} {ALREADY_EXISTS}", path.display()),
         _ => format!("{} can't be made: {err}", path.display()),
     })?;
     let made = dunce::canonicalize(&path).map_err(|err| format!("{}: {err}", path.display()))?;
