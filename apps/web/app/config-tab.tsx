@@ -1,11 +1,11 @@
 import { useState } from "react";
 import { Link } from "react-router";
-import type { AgentRole } from "./bindings/AgentRole";
 import type { ProviderModel } from "./bindings/ProviderModel";
 import { EstimateInfo } from "./estimate-info";
 import { MACHINE_PROVIDER, machineLabel } from "./model-picker";
 import { formatUsd, formatPrice } from "./money";
 import { compactTokens } from "./format";
+import { ROLE_NAMES } from "./labels";
 import { useShell, type ChatView } from "./shell-state";
 import { ContextSections } from "./context-tab";
 import { Loaded } from "./load";
@@ -50,8 +50,6 @@ export function ConfigTab({ view }: { view: ChatView }) {
     </>
   );
 }
-
-export const ROLE_NAMES: Record<AgentRole, string> = { foreman: "Director", manager: "Manager", worker: "Worker" };
 
 /**
  * An agent's place and money: its role and who hired it, its budget (editable), what it and its
