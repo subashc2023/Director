@@ -285,19 +285,11 @@ pub fn system_parts(context: &ChatContext) -> SystemParts {
 fn fixed_blocks(context: &ChatContext) -> Vec<String> {
     let snapshot = &context.snapshot;
     let mut blocks = vec![BASE_PROMPT.to_owned()];
-    // A hired agent's role text is its type's (an agent hired before types: the plain role's),
-    // then Director's own lines.
     let role = match snapshot.role {
         Some(Role::Foreman) => Some(FOREMAN_PROMPT.to_owned()),
         Some(role) => {
-            let (body, as_kind) = match &snapshot.hired_as {
-                Some(kind) if kind.name != plain_name(role) => {
-                    (kind.prompt.clone(), format!(" as a {}", kind.name))
-                }
-                Some(kind) => (kind.prompt.clone(), String::new()),
-                None => (agent_types::untyped_prompt(role), String::new()),
-            };
-            Some(format!("{body}\n\n{}", hired_lines(role, &as_kind)))
+            let (body, lines) = hire_text(role, snapshot.hired_as.as_ref());
+            Some(format!("{body}\n\n{lines}"))
         }
         None => None,
     };
@@ -310,6 +302,19 @@ fn fixed_blocks(context: &ChatContext) -> Vec<String> {
         blocks.push(PAPERCUTS_PROMPT.to_owned());
     }
     blocks
+}
+
+/// What a hired agent of `role` is told of its role: its type's text (one hired before types: the
+/// plain role's), then Director's own lines (`hired_lines`).
+pub fn hire_text(role: Role, hired_as: Option<&HiredAs>) -> (String, String) {
+    let (body, as_kind) = match hired_as {
+        Some(kind) if kind.name != plain_name(role) => {
+            (kind.prompt.clone(), format!(" as a {}", kind.name))
+        }
+        Some(kind) => (kind.prompt.clone(), String::new()),
+        None => (agent_types::untyped_prompt(role), String::new()),
+    };
+    (body, hired_lines(role, &as_kind))
 }
 
 /// The account's part: the user's standing instructions (the agents note), their machines, then

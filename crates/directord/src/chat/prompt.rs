@@ -8,7 +8,7 @@ type Who = (Option<Role>, Option<i64>, Option<HiredAs>);
 /// The chat's context as its settings give it: who it is, where its tools run, its folders, the
 /// tools it is offered, and for an agent that hires, the types it can hire. The date is filled
 /// in when it is stored (`chat_store::refresh_context`).
-fn chat_context(
+pub(super) fn chat_context(
     (role, hired_by, hired_as): Who,
     machine: Option<&OnMachine>,
     folders: &[String],

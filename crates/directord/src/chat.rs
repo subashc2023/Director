@@ -94,6 +94,7 @@ mod live;
 mod messages;
 mod picking;
 mod prompt;
+mod prompt_view;
 mod routes;
 mod settings;
 mod slots;

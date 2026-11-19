@@ -27,6 +27,17 @@ pub fn routes() -> Router<Arc<Chat>> {
         .route("/sessions/{id}/events", get(events))
         .route("/tools", get(list_tools))
         .route("/agents", get(agents_page))
+        .route("/prompt", get(prompt_view))
+}
+
+/// `GET /api/prompt?kind=director|<type>&team=<id>`: what every new chat of that kind is told
+/// (`PromptView`).
+async fn prompt_view(
+    State(chat): State<Arc<Chat>>,
+    Extension(user): Extension<UserId>,
+    Query(query): Query<super::prompt_view::PromptQuery>,
+) -> Result<Json<super::prompt_view::PromptView>, ApiError> {
+    Ok(Json(chat.prompt_view(user, query).await?))
 }
 
 /// The session as it changes while its turn runs, as server-sent events (see `Follow`):
