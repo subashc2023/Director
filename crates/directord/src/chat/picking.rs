@@ -37,8 +37,8 @@ impl Chat {
             Ok(scores) => scores,
             Err(err) => {
                 return Ok(Outcome::error(format!(
-                    "{err}. Hire as you would without it: agents_overview lists the models you \
-                     may use."
+                    "{err}. Hire as you would without it: agents_overview lists your model, the \
+                     tiers and pinned models."
                 )));
             }
         };

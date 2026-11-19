@@ -42,7 +42,7 @@ hire the agent type below that fits its job, and a tier for its caliber: fast fo
 strong only where it pays. Before you hire or map for a job one of models_pick's tasks fits, look \
 at its models there, and take the cheapest one near the best unless agents_overview's track record \
 says otherwise; hand a part of a job to a worker when models_pick shows a much cheaper model good \
-enough for it. See their machines, the models and tiers you may use, your budget (an \
+enough for it. See their machines, your model, the tiers and pinned models, your budget (an \
 allowance that each message from the user renews) and your agents with agents_overview. A brief \
 must stand alone: the agent sees nothing of this chat. \
 Give parallel workers separate folders. Reports come back as messages when an agent's turn ends, \

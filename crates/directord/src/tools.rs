@@ -1349,7 +1349,7 @@ pub fn specs() -> Vec<ToolSpec> {
                         },
                         "required": ["provider", "model"],
                         "additionalProperties": false,
-                        "description": "A model from agents_overview, copied as it lists it. Default: yours."
+                        "description": "A model from agents_overview or models_pick, copied as it lists it. Default: yours."
                     },
                     "tier": {
                         "type": "string",
@@ -1368,7 +1368,7 @@ pub fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "agents_overview".into(),
-            description: "See what you can hire with and who works below you: the user's machines and those their team shares for models only, the models you may use with their prices and windows, your budget, and every agent below you, each after the one that hired it, with what it is doing and the gist of its last report. In a chat with the Director, that is every agent of the user's, in all their chats.".into(),
+            description: "See what you can hire with and who works below you: the user's machines and those their team shares for models only, your model and the user's tiers and pinned models with their prices and windows (models_pick lists more, by task), your budget, and every agent below you, each after the one that hired it, with what it is doing and the gist of its last report. In a chat with the Director, that is every agent of the user's, in all their chats.".into(),
             parameters: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
         },
         ToolSpec {
@@ -1543,7 +1543,7 @@ pub fn specs() -> Vec<ToolSpec> {
                         },
                         "required": ["provider", "model"],
                         "additionalProperties": false,
-                        "description": "Instead of tier: a model from agents_overview, copied as it lists it."
+                        "description": "Instead of tier: a model from agents_overview or models_pick, copied as it lists it."
                     },
                     "json": {
                         "type": "boolean",

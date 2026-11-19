@@ -14858,7 +14858,7 @@ mod tests {
         assert_eq!(
             got[0].1,
             "LMArena's leaderboard is unavailable: HTTP 503. Hire as you would without it: \
-             agents_overview lists the models you may use."
+             agents_overview lists your model, the tiers and pinned models."
         );
         assert!(got[0].2);
     }
