@@ -24,6 +24,9 @@ regex = "=1.13.1"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+# The SHA-256 of the program's own file, which tells its server which build it runs (`update`).
+# Already in the build through directord, at this version.
+sha2 = "=0.10.9"
 # `io-util` and `process`: the MCP servers a machine runs, and the client's line reading and
 # writing (`mcp_servers`, `mcp`).
 tokio = { version = "1.54.1", features = ["io-util", "macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
@@ -41,10 +44,9 @@ webauthn-rs = "=0.6.2"
 # feature. The same versions directord builds with.
 aws-lc-rs = { version = "=1.19.0", default-features = false, features = ["aws-lc-sys", "alloc"], optional = true }
 base64 = { version = "=0.23.1", optional = true }
-sha2 = { version = "=0.10.9", optional = true }
 
 [features]
-test-passkey = ["dep:aws-lc-rs", "dep:base64", "dep:sha2"]
+test-passkey = ["dep:aws-lc-rs", "dep:base64"]
 
 [target.'cfg(windows)'.dependencies]
 # `MoveFileExW` with `MOVEFILE_WRITE_THROUGH`, the durable rename `write_file` and `edit_file`
@@ -73,4 +75,3 @@ tempfile = "3"
 # `lock::soft`, for this crate's own tests.
 aws-lc-rs = { version = "=1.19.0", default-features = false, features = ["aws-lc-sys", "alloc"] }
 base64 = "=0.23.1"
-sha2 = "=0.10.9"

@@ -9,7 +9,8 @@
 //! forwards a server's model calls to the model server a machine offers. `lock` keeps a machine
 //! closed until its owner's passkey opens it. `mcp_servers` runs the MCP servers a machine's
 //! owner set up there, and `mcp` talks to each. `harness` offers the coding CLIs (Claude Code,
-//! Codex) its owner signed in to there, and `harness_runs` runs them for chats.
+//! Codex) its owner signed in to there, and `harness_runs` runs them for chats. `update` says which
+//! build the program is.
 //!
 //! The server, `directord`, calls `serve` in process for its own disk. The `director-machine`
 //! program calls it for requests from a server elsewhere, so both run the same code.
@@ -30,6 +31,7 @@ pub mod pty;
 pub mod sessions;
 pub mod shell;
 pub mod terminal;
+pub mod update;
 
 /// Whether `path` names a file that usually holds secrets, or is inside a directory of them:
 /// what Director's own file tools ask before touching, for a harness's file changes too.

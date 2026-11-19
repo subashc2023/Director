@@ -12,3 +12,7 @@ publish = false
 opt-level = 3
 [profile.dev.package.blake2]
 opt-level = 3
+# A machine hashes its own program at startup (director-machine's `update`): unoptimized, a 23 MB
+# debug build takes over a second, in every test and QA run that starts one.
+[profile.dev.package.sha2]
+opt-level = 3

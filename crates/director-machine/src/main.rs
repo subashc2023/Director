@@ -18,6 +18,7 @@
 //!     director-machine harness add claude|codex [--program <path>]
 //!     director-machine harness remove claude|codex
 //!     director-machine status
+//!     director-machine version
 //!     director-machine run
 //!     director-machine install
 //!     director-machine uninstall
@@ -53,6 +54,7 @@ use director_machine::protocol::{
     self, Answer, FromMachine, Join, Joined, Limits, ModelCall, Offered, Op, Reply, Request, Sent,
     Shared, ToMachine,
 };
+use director_machine::update;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -105,6 +107,7 @@ const USAGE: &str = "usage:
   director-machine harness add claude|codex [--program <path>]
   director-machine harness remove claude|codex
   director-machine status
+  director-machine version
   director-machine run
   director-machine install
   director-machine uninstall";
@@ -217,6 +220,7 @@ fn main() -> ExitCode {
         ["harness", "add", kind, "--program", program] => harness_add(kind, Some(program)),
         ["harness", "remove", kind] => harness_remove(kind),
         ["status"] => status(),
+        ["version"] => version(),
         ["run"] => run(),
         ["install"] => install(),
         ["uninstall"] => uninstall(),
@@ -1179,6 +1183,21 @@ fn status() -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// `version`: this program's version, target and SHA-256 (`update::version_line`). It reads no
+/// config, so it runs on a computer that hasn't joined, and on a new file before it's swapped in.
+fn version() -> Result<(), String> {
+    let exe = own_path()?;
+    let build =
+        update::this_build(&exe).map_err(|err| format!("reading {}: {err}", exe.display()))?;
+    println!("{}", update::version_line(&build));
+    Ok(())
+}
+
+/// This program's own file.
+fn own_path() -> Result<PathBuf, String> {
+    std::env::current_exe().map_err(|err| format!("finding this program's own path: {err}"))
 }
 
 /// `run`: keeps a link open to the server until Ctrl+C, answering each request on its own task,

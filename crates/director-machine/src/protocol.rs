@@ -142,6 +142,15 @@ pub struct McpTool {
     pub input_schema: serde_json::Value,
 }
 
+/// The program a machine runs, read from its own file once at startup (`update::this_build`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Build {
+    /// `std::env::consts::OS`-`ARCH`: "linux-x86_64", "windows-x86_64", "macos-aarch64", ...
+    pub target: String,
+    /// The SHA-256 of its file, 64 lowercase hex digits.
+    pub sha256: String,
+}
+
 /// A model server a machine offers (`director-machine models`). Its address stays on the machine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Offered {
