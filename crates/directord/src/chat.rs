@@ -51,6 +51,7 @@ use ts_rs::TS;
 
 use crate::agent_types::{self, HiredAs};
 use crate::agents;
+use crate::arena::{self, Arena};
 use crate::auth::UserId;
 use crate::budget;
 use crate::chat_completions::{
@@ -88,6 +89,7 @@ mod background;
 mod fanout;
 mod harness_turn;
 mod hiring;
+mod picking;
 
 /// How far one turn may go before it stops and says so, and how long it waits to retry a failed
 /// model call. A new message starts a new turn with fresh limits, as does a resumed one.
@@ -523,6 +525,8 @@ struct ToolEnv {
     slots: Slots,
     /// Reads web pages, for `web_fetch`.
     web: Web,
+    /// LMArena's leaderboards, for `models_pick`.
+    arena: Arena,
 }
 
 /// Turn slots: at most `MAX_TEAM_TURNS` turns of one team run at once, at most `MAX_AGENT_TURNS`
@@ -898,6 +902,9 @@ impl Chat {
                 limits: TURN_LIMITS,
                 slots: Slots::new(max_turns),
                 web: Web::new(),
+                arena: Arena::new(
+                    reqwest::Url::parse(arena::DATASET_URL).expect("the dataset's URL parses"),
+                ),
             },
             inference,
             turns: Mutex::new(Turns::default()),
@@ -934,6 +941,13 @@ impl Chat {
     #[cfg(test)]
     fn with_web(mut self, web: Web) -> Self {
         self.env.web = web;
+        self
+    }
+
+    /// The same, reading the leaderboards from `arena`: a test's reads its fake.
+    #[cfg(test)]
+    fn with_arena(mut self, arena: Arena) -> Self {
+        self.env.arena = arena;
         self
     }
 
@@ -4323,6 +4337,13 @@ async fn run_tool(
             return Ok(CallStep::Answered);
         }
         Tool::LlmMap(map) => return chat.llm_map(session, settings, call, map, stop).await,
+        Tool::Pick(task) => {
+            let started = Instant::now();
+            let outcome = chat.pick_models(settings, task).await;
+            let ran_for = started.elapsed();
+            store_result(db, session, call, outcome, Some(ran_for)).await?;
+            return Ok(CallStep::Answered);
+        }
         // The turn compacts once the step's results are in, finding the ask in its result
         // (`chat_store::compaction_asked`).
         Tool::Compact { .. } => {
@@ -5552,6 +5573,7 @@ mod tests {
                 "wiki_write",
                 "wiki_edit",
                 "wiki_delete",
+                "models_pick",
                 "wake_after",
                 "context_compact",
                 "web_fetch",
@@ -8593,6 +8615,7 @@ mod tests {
                 "agents_delegate",
                 "agents_overview",
                 "agents_decide",
+                "models_pick",
                 "wake_after",
                 "context_compact",
                 "web_fetch",
@@ -8801,32 +8824,32 @@ mod tests {
         };
         assert_eq!(
             patch(json!({})).await,
-            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "wiki_delete": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow", "python_run": "allow", "terminal_send": "allow" }),
+            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "wiki_delete": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "models_pick": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow", "python_run": "allow", "terminal_send": "allow" }),
             "every tool shows, allow by default"
         );
         assert_eq!(
             patch(json!({ "tool_policies": { "files_write": "ask" } })).await,
-            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "wiki_delete": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow", "python_run": "allow", "terminal_send": "allow" })
+            json!({ "usage_openrouter_credits": "allow", "history_search": "allow", "history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "wiki_delete": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "models_pick": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow", "python_run": "allow", "terminal_send": "allow" })
         );
         // The next PATCH names other tools: write_file keeps its policy.
         assert_eq!(
             patch(json!({ "tool_policies": { "usage_openrouter_credits": "deny", "history_search": "ask" } }))
                 .await,
-            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "wiki_delete": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow", "python_run": "allow", "terminal_send": "allow" })
+            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "wiki_delete": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "models_pick": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow", "python_run": "allow", "terminal_send": "allow" })
         );
         // Naming a tool sets it, allow included, and the others stay.
         assert_eq!(
             patch(json!({ "tool_policies": { "files_write": "allow" } })).await,
-            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "wiki_delete": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow", "python_run": "allow", "terminal_send": "allow" })
+            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "wiki_delete": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "models_pick": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow", "python_run": "allow", "terminal_send": "allow" })
         );
         // Other fields, and an empty map, leave them be.
         assert_eq!(
             patch(json!({ "model": "a/b", "hidden_toolsets": ["usage"] })).await,
-            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "wiki_delete": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow", "python_run": "allow", "terminal_send": "allow" })
+            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "wiki_delete": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "models_pick": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow", "python_run": "allow", "terminal_send": "allow" })
         );
         assert_eq!(
             patch(json!({ "tool_policies": {} })).await,
-            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "wiki_delete": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow", "python_run": "allow", "terminal_send": "allow" })
+            json!({ "usage_openrouter_credits": "deny", "history_search": "ask","history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_write": "allow", "wiki_edit": "allow", "wiki_delete": "allow", "notes_read": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "models_pick": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow", "python_run": "allow", "terminal_send": "allow" })
         );
     }
 
@@ -9515,6 +9538,7 @@ mod tests {
                 "wiki_write",
                 "wiki_edit",
                 "wiki_delete",
+                "models_pick",
                 "wake_after",
                 "context_compact",
                 "web_fetch",
@@ -9558,7 +9582,7 @@ mod tests {
         )
         .await;
         h.say("one").await;
-        assert_eq!(h.request_tools(0).unwrap().len(), 13);
+        assert_eq!(h.request_tools(0).unwrap().len(), 14);
         h.say_in(other, "two").await;
         assert_eq!(
             h.request_tools(1).unwrap(),
@@ -9571,6 +9595,7 @@ mod tests {
                 "wiki_write",
                 "wiki_edit",
                 "wiki_delete",
+                "models_pick",
                 "wake_after",
                 "context_compact",
                 "web_fetch",
@@ -9586,7 +9611,7 @@ mod tests {
             &app(&h),
             Method::PATCH,
             &format!("/sessions/{SESSION}"),
-            Some(json!({ "hidden_toolsets": ["usage", "history", "wake", "wiki", "context", "web", "llm"] })),
+            Some(json!({ "hidden_toolsets": ["usage", "history", "wake", "wiki", "context", "web", "llm", "models"] })),
         )
         .await;
         h.say("hi").await;
@@ -9652,6 +9677,7 @@ mod tests {
             "wiki_write",
             "wiki_edit",
             "wiki_delete",
+            "models_pick",
             "wake_after",
             "context_compact",
             "web_fetch",
@@ -9736,6 +9762,7 @@ mod tests {
             "wiki_write",
             "wiki_edit",
             "wiki_delete",
+            "models_pick",
             "wake_after",
             "context_compact",
             "web_fetch",
@@ -9853,6 +9880,7 @@ mod tests {
                 "shell_run",
                 "shell_start",
                 "shell_stop",
+                "models_pick",
                 "wake_after",
                 "context_compact",
                 "web_fetch",
@@ -10693,6 +10721,7 @@ mod tests {
                 ("files", "Files"),
                 ("shell", "Shell"),
                 ("agents", "Agents"),
+                ("models", "Models"),
                 ("wake", "Wake"),
                 ("context", "Context"),
                 ("web", "Web"),
@@ -10723,6 +10752,8 @@ mod tests {
                 (true, false, false),
                 (true, false, false),
                 (false, true, false),
+                // models
+                (false, false, false),
                 (false, false, false),
                 (false, false, false),
                 (false, false, false),
@@ -10767,6 +10798,7 @@ mod tests {
                 ("agents_delegate", true),
                 ("agents_overview", false),
                 ("agents_decide", true),
+                ("models_pick", false),
                 ("wake_after", true),
                 ("context_compact", false),
                 ("web_search", false),
@@ -11121,6 +11153,7 @@ mod tests {
             "shell_run".to_owned(),
             "shell_start".to_owned(),
             "shell_stop".to_owned(),
+            "models_pick".to_owned(),
             "wake_after".to_owned(),
             "context_compact".to_owned(),
             "web_fetch".to_owned(),
@@ -13752,6 +13785,7 @@ mod tests {
                 "wiki_write",
                 "wiki_edit",
                 "wiki_delete",
+                "models_pick",
                 "wake_after",
                 "context_compact",
                 "web_fetch",
@@ -14499,6 +14533,124 @@ mod tests {
             .with_limits(retrying_after(Duration::ZERO))
             .with_web(web),
         );
+    }
+
+    /// OpenRouter's catalog of `(id, name, price per token, takes tools)`, each model's prompt and
+    /// reply at that price.
+    fn catalog_of(models: &[(&str, &str, &str, bool)]) -> Reply {
+        let data: Vec<Value> = models
+            .iter()
+            .map(|&(id, name, price, tools)| {
+                let parameters: &[&str] = if tools { &["tools"] } else { &[] };
+                json!({
+                    "id": id,
+                    "name": name,
+                    "context_length": 200000,
+                    "architecture": { "input_modalities": ["text"], "output_modalities": ["text"] },
+                    "pricing": { "prompt": price, "completion": price },
+                    "supported_parameters": parameters,
+                })
+            })
+            .collect();
+        Reply::json(200, json!({ "data": data }))
+    }
+
+    /// `priced_harness`, reading the leaderboards from `arena`, a fake.
+    async fn picking_harness(catalog: Reply, script: Vec<Reply>, arena: &FakeEndpoint) -> Harness {
+        let mut h = priced_harness(catalog, script).await;
+        let chat = Arc::into_inner(h.chat).expect("no turn holds the chat yet");
+        h.chat = Arc::new(chat.with_arena(Arena::new(arena.base.clone())));
+        h
+    }
+
+    const PICK_AGENT: &str = r#"{"task":"agent"}"#;
+
+    #[tokio::test]
+    async fn models_pick_lists_the_frontier_of_the_models_the_team_can_hire() {
+        let board = arena::tests::board_reply(arena::tests::two_models());
+        let arena = FakeEndpoint::start(vec![board]).await;
+        let catalog = catalog_of(&[
+            ("vendor/model", "Vendor: Model", "0.000001", true),
+            (
+                "anthropic/claude-fable-5.2",
+                "Anthropic: Claude Fable 5.2",
+                "0.000015",
+                true,
+            ),
+            ("tencent/hy4", "Tencent: Hy4", "0.0000001", true),
+            // Rated and cheaper, but a variant's route, and a model that can't take tools.
+            ("tencent/hy4:free", "Tencent: Hy4 (free)", "0", true),
+            ("tencent/hy4-preview", "Tencent: Hy4 Preview", "0", false),
+            ("acme/router", "Acme: Router", "-1", true),
+        ]);
+        let script = vec![
+            calls_reply(&[("c1", "models_pick", PICK_AGENT)]),
+            text_reply("Picked."),
+        ];
+        let h = picking_harness(catalog, script, &arena).await;
+
+        let got = results(&h.say("Which model for an agent?").await);
+        let (_, output, is_error) = &got[0];
+        assert!(!is_error, "{output}");
+        let pick: Value = serde_json::from_str(output).unwrap();
+        assert_eq!(pick["task"], "agent");
+        assert_eq!(pick["published"], "2026-11-18");
+        assert_eq!(pick["source"], arena::CREDIT);
+        assert_eq!(
+            pick["options"],
+            json!([
+                {
+                    "model": { "provider": "openrouter", "model": "tencent/hy4", "on": null },
+                    "arena": "Hy4 preview",
+                    "score": -0.012,
+                    "gap": -0.257,
+                    "usd_per_million_prompt_tokens": "0.10",
+                    "usd_per_million_reply_tokens": "0.10",
+                    "window_tokens": 200000,
+                },
+                {
+                    "model": {
+                        "provider": "openrouter",
+                        "model": "anthropic/claude-fable-5.2",
+                        "on": null,
+                    },
+                    "arena": "Claude Fable 5.2 (Max)",
+                    "score": 0.245,
+                    "gap": 0.0,
+                    "arena_usd_per_task": "9.160",
+                    "arena_output_tokens_per_task": 41000,
+                    "usd_per_million_prompt_tokens": "15.00",
+                    "usd_per_million_reply_tokens": "15.00",
+                    "window_tokens": 200000,
+                },
+            ])
+        );
+        // The chat's own model and the router have no row on the board.
+        assert_eq!(pick["unrated"], 2);
+        assert_eq!(arena.seen().len(), 1);
+        assert!(
+            h.request_tools(1)
+                .unwrap()
+                .contains(&"models_pick".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn models_pick_says_when_the_leaderboard_cant_be_read_and_hiring_goes_on() {
+        let arena = FakeEndpoint::start(vec![Reply::raw(503, b"busy".to_vec())]).await;
+        let script = vec![
+            calls_reply(&[("c1", "models_pick", PICK_AGENT)]),
+            text_reply("Hiring as before."),
+        ];
+        let h = picking_harness(vendor_model_prices(), script, &arena).await;
+
+        let got = results(&h.say("Which model for an agent?").await);
+        assert_eq!(
+            got[0].1,
+            "LMArena's leaderboard is unavailable: HTTP 503. Hire as you would without it: \
+             agents_overview lists the models you may use."
+        );
+        assert!(got[0].2);
     }
 
     #[tokio::test]
@@ -15769,6 +15921,7 @@ mod tests {
                     "agents_delegate",
                     "agents_overview",
                     "agents_decide",
+                    "models_pick",
                     "wake_after",
                     "context_compact",
                     "web_fetch",
@@ -15992,8 +16145,8 @@ mod tests {
         assert_eq!(
             session["hidden_toolsets"],
             json!([
-                "agents", "context", "history", "llm", "notes", "python", "terminal", "usage",
-                "wake", "web", "wiki"
+                "agents", "context", "history", "llm", "models", "notes", "python", "terminal",
+                "usage", "wake", "web", "wiki"
             ])
         );
         assert_eq!(
@@ -16845,7 +16998,8 @@ mod tests {
         read_prices_from_the_fake(&mut h);
         make_foreman(&h, SESSION, 100_000_000).await;
         let manager = hire(&h, SESSION, "manager", 50_000_000).await;
-        let worker = hire(&h, manager, "worker", 10_000_000).await;
+        // $0.02: a first call's worst case with every tool offered is just over $0.01.
+        let worker = hire(&h, manager, "worker", 20_000_000).await;
         store_message(&h, worker, "Start with the index.", None).await;
         store_message(&h, SESSION, "Deploy the docs site.", None).await;
         store_message(&h, manager, "Run whatever the docs need.", Some(SESSION)).await;
@@ -17033,6 +17187,7 @@ mod tests {
                     "agents_delegate",
                     "agents_overview",
                     "agents_decide",
+                    "models_pick",
                     "wake_after",
                     "context_compact",
                     "web_fetch",
@@ -17106,6 +17261,7 @@ mod tests {
                 "agents_delegate",
                 "agents_overview",
                 "agents_decide",
+                "models_pick",
                 "wake_after",
                 "context_compact",
                 "web_fetch",

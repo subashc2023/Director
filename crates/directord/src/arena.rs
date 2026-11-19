@@ -1,0 +1,1012 @@
+//! LMArena's public leaderboards (huggingface.co/datasets/lmarena-ai/leaderboard-dataset, CC BY
+//! 4.0), read-only, for `models_pick` (`plans/model-picking.md`): the only module that reads them.
+//!
+//! Each board is one GET of its `latest` parquet file, with a timeout, a body cap and no key or
+//! cookie. Redirects are followed, since Hugging Face serves files from its CDN: at most
+//! `MAX_REDIRECTS`, and never from https to http (`follows`). A file is parsed once, here, off the
+//! async threads, into the types below; one that doesn't parse, or panics the parser, is an
+//! error. Each board is kept in memory and read again once it is a day old (`Arena::scores`).
+
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::body::Bytes;
+use parquet::file::reader::{FileReader, SerializedFileReader};
+use parquet::record::{Field, Row};
+use parquet::schema::types::Type;
+use regex::Regex;
+use reqwest::{Client, Url, redirect};
+
+/// The dataset's files: `{DATASET_URL}/{board}/latest-00000-of-00001.parquet`.
+pub const DATASET_URL: &str =
+    "https://huggingface.co/datasets/lmarena-ai/leaderboard-dataset/resolve/main";
+/// The credit the dataset's license asks for, in every result built on it.
+pub const CREDIT: &str =
+    "LMArena leaderboard (huggingface.co/datasets/lmarena-ai/leaderboard-dataset), CC BY 4.0";
+
+/// How long one read of a board is used. LMArena publishes about once a week.
+const FRESH_FOR: Duration = Duration::from_secs(24 * 60 * 60);
+/// How long after a failed read the next one is tried; the last good read is used meanwhile.
+const RETRY_AFTER: Duration = Duration::from_secs(60);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// A whole read, from connecting to the body's last byte, redirects included.
+const TIMEOUT: Duration = Duration::from_secs(30);
+/// Most redirects a read follows: Hugging Face sends a file to its CDN in one.
+const MAX_REDIRECTS: usize = 3;
+/// Most bytes of a file read. The largest board is 630 KB today.
+const MAX_FILE_BYTES: usize = 8 << 20;
+/// Most rows a board may have. The largest has 11,202 today.
+const MAX_ROWS: usize = 200_000;
+/// Longest model name or category a board may hold. The longest name is 53 characters today.
+const MAX_TEXT_CHARS: usize = 200;
+
+/// A board this module reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Board {
+    /// Runs with tools over many steps, in the arena's own harness.
+    Agent,
+}
+
+impl Board {
+    /// Its folder in the dataset.
+    fn folder(self) -> &'static str {
+        match self {
+            Board::Agent => "agent",
+        }
+    }
+
+    /// What a result calls it.
+    pub fn label(self) -> &'static str {
+        match self {
+            Board::Agent => "agent",
+        }
+    }
+
+    /// What its scores are, for the model reading a result.
+    pub fn scale(self) -> &'static str {
+        match self {
+            Board::Agent => {
+                "the lower bound of the model's agent score on LMArena's runs; higher is better"
+            }
+        }
+    }
+
+    /// How much higher a score must be to count as better (Pi's): smaller differences are noise.
+    pub fn threshold(self) -> f64 {
+        match self {
+            Board::Agent => 0.002,
+        }
+    }
+
+    /// The column holding the lower bound of a score.
+    fn low_column(self) -> &'static str {
+        match self {
+            Board::Agent => "score_ci_lower",
+        }
+    }
+}
+
+/// A task `models_pick` takes: the tool's enum value, its board and the board's category.
+#[derive(Debug, PartialEq)]
+pub struct Task {
+    pub name: &'static str,
+    pub board: Board,
+    pub category: &'static str,
+}
+
+/// The tasks, in the tool's order.
+pub const TASKS: &[Task] = &[Task {
+    name: "agent",
+    board: Board::Agent,
+    category: "overall",
+}];
+
+/// The task called `name`.
+pub fn task(name: &str) -> Option<&'static Task> {
+    TASKS.iter().find(|task| task.name == name)
+}
+
+/// One model's row in a task's category.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Score {
+    /// The arena's display name, e.g. "GPT-6.1 Terra (Max)".
+    pub name: String,
+    /// The lower bound of its confidence interval (`Board::scale`).
+    pub low: f64,
+    /// The agent board's median cost of a task in dollars, at the arena's prices, when it says.
+    pub usd_per_task: Option<f64>,
+    /// The agent board's median output tokens per task, when it says.
+    pub output_tokens_per_task: Option<f64>,
+}
+
+/// A board as read: each row's category and score.
+struct Read {
+    /// The newest `leaderboard_publish_date` of its rows.
+    published: String,
+    rows: Vec<(String, Score)>,
+}
+
+/// A task's scores, found by name (`TaskScores::rated`).
+pub struct TaskScores {
+    /// When the board was published, as LMArena writes it (`2026-11-18`).
+    pub published: String,
+    scores: Vec<Score>,
+    /// Each score's index in `scores` by its name's keys (`key`, and without a maker's name).
+    by_key: HashMap<String, Vec<usize>>,
+}
+
+impl TaskScores {
+    fn new(task: &Task, read: &Read) -> Self {
+        let scores: Vec<Score> = read
+            .rows
+            .iter()
+            .filter(|(category, _)| category == task.category)
+            .map(|(_, score)| score.clone())
+            .collect();
+        let mut by_key: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, score) in scores.iter().enumerate() {
+            let full = key(&score.name);
+            let without_maker = MAKERS
+                .iter()
+                .find_map(|maker| full.strip_prefix(maker))
+                .map(str::to_owned);
+            for key in [Some(full.clone()), without_maker].into_iter().flatten() {
+                if !key.is_empty() {
+                    by_key.entry(key).or_default().push(i);
+                }
+            }
+        }
+        Self {
+            published: read.published.clone(),
+            scores,
+            by_key,
+        }
+    }
+
+    /// The score of a model OpenRouter's catalog lists as `catalog_id` and `catalog_name` (`Author:
+    /// Name`), or of another provider's model by its own id and name: its arena rows by the keys
+    /// of its id and name (`id_keys`, `key`). A model with a row per thinking level scores its
+    /// lowest, since a hire runs at the provider's default level, which Director doesn't know
+    /// (`plans/model-picking.md`, option 5); rows run another way than Director runs it
+    /// (`OTHER_SETUPS`) count only when there are no others. `None`: not rated for this task.
+    pub fn rated(&self, catalog_id: &str, catalog_name: &str) -> Option<&Score> {
+        let name = catalog_name
+            .split_once(": ")
+            .map_or(catalog_name, |(_, name)| name);
+        let mut keys = id_keys(catalog_id);
+        keys.push(key(name));
+        let mut found: Vec<usize> = keys
+            .iter()
+            .filter_map(|key| self.by_key.get(key))
+            .flatten()
+            .copied()
+            .collect();
+        found.sort_unstable();
+        found.dedup();
+        let usual: Vec<usize> = found
+            .iter()
+            .copied()
+            .filter(|&i| !other_setup(&self.scores[i].name))
+            .collect();
+        let pool = if usual.is_empty() { found } else { usual };
+        pool.into_iter()
+            .map(|i| &self.scores[i])
+            .min_by(|a, b| a.low.total_cmp(&b.low).then_with(|| a.name.cmp(&b.name)))
+    }
+}
+
+/// Words that mark an edition rather than another model (Pi's): "Gemma-3-27B-it" is Gemma 3 27B.
+const EDITION_WORDS: [&str; 7] = ["instruct", "it", "chat", "preview", "latest", "beta", "exp"];
+/// Makers an arena name may start with (Pi's): "Meta-Llama-4-Maverick" is also found as
+/// llama-4-maverick, OpenRouter's slug.
+const MAKERS: [&str; 10] = [
+    "nvidia",
+    "meta",
+    "mistral",
+    "google",
+    "openai",
+    "anthropic",
+    "deepseek",
+    "alibaba",
+    "qwen",
+    "xai",
+];
+/// Arena names with these in them run the model another way than Director does (Pi's).
+const OTHER_SETUPS: [&str; 4] = ["search", "grounding", "harness", "dev api"];
+
+/// A note in parentheses at the end of an arena name: a thinking level, a date.
+static TRAILING_NOTE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\s*\([^)]*\)\s*$").expect("the pattern is valid"));
+/// A release date at the end of a name or id: `-20261017`, `_2026-10-17`, `@20261017`.
+static TRAILING_DATE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"[-_ @]?(\d{8}|\d{4}-\d{2}-\d{2})$").expect("the pattern is valid")
+});
+
+/// The key an arena name is compared by (Pi's `_akey`): without up to two notes in parentheses
+/// at its end (a thinking level, a date), then `normalized`. "DeepSeek-V4-Pro (High, 20260813)"
+/// is `deepseekv4pro`.
+pub fn key(name: &str) -> String {
+    let mut base = name.trim();
+    for _ in 0..2 {
+        if let Some(note) = TRAILING_NOTE.find(base) {
+            base = &base[..note.start()];
+        }
+    }
+    normalized(base)
+}
+
+/// The keys a catalog id is compared by (Pi's `_ckey`): its slug (after the author, before any
+/// `:variant`) `normalized`, and that without four digits at its end, which some ids carry as a
+/// release ("qwen3-max-0902").
+fn id_keys(id: &str) -> Vec<String> {
+    let slug = id.rsplit('/').next().unwrap_or(id);
+    let slug = slug.split(':').next().unwrap_or(slug);
+    let full = normalized(slug);
+    let mut keys = Vec::new();
+    if let Some(start) = full.len().checked_sub(4).filter(|&start| start > 0)
+        && full[start..].bytes().all(|byte| byte.is_ascii_digit())
+    {
+        keys.push(full[..start].to_owned());
+    }
+    keys.push(full);
+    keys
+}
+
+/// `text` lowercase, without a release date at its end or edition words, in letters and digits
+/// only: "Gemma-3-27B-it" is `gemma327b`, and so is "gemma-3-27b-it".
+fn normalized(text: &str) -> String {
+    let lower = text.to_lowercase();
+    let undated = TRAILING_DATE.replace(&lower, "");
+    undated
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !EDITION_WORDS.contains(word))
+        .collect()
+}
+
+/// Whether arena name `name` is the model run another way than Director runs it.
+fn other_setup(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    OTHER_SETUPS.iter().any(|setup| lower.contains(setup))
+}
+
+/// Why a board can't be read.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ArenaError {
+    /// The read didn't finish within `TIMEOUT`.
+    Timeout,
+    /// A network failure, a refused redirect, or a status other than 200.
+    Unavailable(String),
+    /// The file isn't a board this module can read.
+    BadFile { board: Board, why: String },
+}
+
+impl fmt::Display for ArenaError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ArenaError::Timeout => write!(
+                f,
+                "LMArena's leaderboard didn't download within {} seconds",
+                TIMEOUT.as_secs()
+            ),
+            ArenaError::Unavailable(why) => {
+                write!(f, "LMArena's leaderboard is unavailable: {why}")
+            }
+            ArenaError::BadFile { board, why } => write!(
+                f,
+                "LMArena's {} leaderboard couldn't be read: {why}",
+                board.label()
+            ),
+        }
+    }
+}
+
+/// Reads the boards and keeps them.
+pub struct Arena {
+    http: Client,
+    /// `DATASET_URL`, or a test's fake.
+    base: Url,
+    boards: Mutex<HashMap<Board, Cache>>,
+}
+
+#[derive(Default)]
+struct Cache {
+    /// The last board that was read.
+    read: Option<Arc<Read>>,
+    /// When it was last read, and why it failed if it did.
+    last_read: Option<(Instant, Option<ArenaError>)>,
+}
+
+impl Arena {
+    /// Reads the files under `base`: `DATASET_URL`, or a test's fake. Panics if the TLS stack
+    /// can't initialize, which is a broken installation.
+    pub fn new(base: Url) -> Self {
+        let redirects = redirect::Policy::custom(|attempt| {
+            let from = attempt.previous().last().map_or("", Url::scheme);
+            let verdict = follows(attempt.previous().len(), from, attempt.url().scheme());
+            match verdict {
+                Ok(()) => attempt.follow(),
+                Err(why) => attempt.error(why),
+            }
+        });
+        let http = Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(TIMEOUT)
+            .redirect(redirects)
+            .user_agent(concat!("directord/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .expect("the HTTP client's TLS stack failed to initialize");
+        Self {
+            http,
+            base,
+            boards: Mutex::default(),
+        }
+    }
+
+    /// `task`'s scores, from its board: the last good read while it is under a day old, or while
+    /// a failed read waits a minute to be tried again. The error is the latest read's, when no
+    /// read of the board has ever worked.
+    pub async fn scores(&self, task: &'static Task) -> Result<TaskScores, ArenaError> {
+        self.scores_at(task, Instant::now()).await
+    }
+
+    async fn scores_at(&self, task: &'static Task, now: Instant) -> Result<TaskScores, ArenaError> {
+        let read = self.board_at(task.board, now).await?;
+        Ok(TaskScores::new(task, &read))
+    }
+
+    async fn board_at(&self, board: Board, now: Instant) -> Result<Arc<Read>, ArenaError> {
+        let due = match self
+            .lock()
+            .get(&board)
+            .and_then(|cache| cache.last_read.as_ref())
+        {
+            Some((at, None)) => now.duration_since(*at) >= FRESH_FOR,
+            Some((at, Some(_))) => now.duration_since(*at) >= RETRY_AFTER,
+            None => true,
+        };
+        if due {
+            // Not under the lock: a read takes up to `TIMEOUT`. Picks that find the board due
+            // meanwhile read it too, which costs a download, not a wrong score.
+            let read = self.fetch(board).await;
+            let mut boards = self.lock();
+            let cache = boards.entry(board).or_default();
+            match read {
+                Ok(read) => {
+                    cache.read = Some(Arc::new(read));
+                    cache.last_read = Some((now, None));
+                }
+                Err(err) => {
+                    tracing::warn!(board = board.folder(), error = %err, "reading LMArena's leaderboard failed");
+                    cache.last_read = Some((now, Some(err)));
+                }
+            }
+        }
+        let boards = self.lock();
+        match boards
+            .get(&board)
+            .map(|cache| (&cache.read, &cache.last_read))
+        {
+            Some((Some(read), _)) => Ok(Arc::clone(read)),
+            Some((None, Some((_, Some(err))))) => Err(err.clone()),
+            _ => unreachable!("a read either stores a board or an error"),
+        }
+    }
+
+    /// Downloads and parses `board`.
+    async fn fetch(&self, board: Board) -> Result<Read, ArenaError> {
+        let mut url = self.base.clone();
+        url.path_segments_mut()
+            .expect("the base URL is http(s)")
+            .pop_if_empty()
+            .extend([board.folder(), "latest-00000-of-00001.parquet"]);
+        let response = self.http.get(url).send().await.map_err(transport_error)?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(ArenaError::Unavailable(format!("HTTP {}", status.as_u16())));
+        }
+        let file = read_capped(response, MAX_FILE_BYTES).await?;
+        // Parsing takes a moment, and an untrusted file might panic the parser: off the async
+        // threads, where a panic ends only that task.
+        match tokio::task::spawn_blocking(move || parse(board, file)).await {
+            Ok(parsed) => parsed.map_err(|why| ArenaError::BadFile { board, why }),
+            Err(_) => Err(ArenaError::BadFile {
+                board,
+                why: "the parquet reader panicked".into(),
+            }),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<Board, Cache>> {
+        self.boards
+            .lock()
+            .expect("the leaderboard lock is never held across a panic")
+    }
+}
+
+/// Whether a read follows a redirect, the `hop`th (from 1), from a URL with scheme `from` to one
+/// with scheme `to`. Past `MAX_REDIRECTS` it is a loop, and https never goes to http, which anyone
+/// on the way could answer.
+fn follows(hop: usize, from: &str, to: &str) -> Result<(), String> {
+    if hop > MAX_REDIRECTS {
+        return Err(format!("it redirected more than {MAX_REDIRECTS} times"));
+    }
+    match (from, to) {
+        ("https", "https") | ("http", "http" | "https") => Ok(()),
+        ("https", "http") => Err("it redirected from https to http".into()),
+        (_, to) => Err(format!("it redirected to a {to} URL")),
+    }
+}
+
+/// reqwest counts a connection not made within `CONNECT_TIMEOUT` as a timeout too; that one is a
+/// network failure.
+fn transport_error(err: reqwest::Error) -> ArenaError {
+    if err.is_timeout() && !err.is_connect() {
+        ArenaError::Timeout
+    } else {
+        ArenaError::Unavailable(crate::chat_completions::network_failure(err))
+    }
+}
+
+/// The whole body, or `Unavailable` once it passes `max` bytes.
+async fn read_capped(mut response: reqwest::Response, max: usize) -> Result<Bytes, ArenaError> {
+    let too_large = || ArenaError::Unavailable(format!("the file is larger than {max} bytes"));
+    if response.content_length().is_some_and(|n| n > max as u64) {
+        return Err(too_large());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
+        if body.len() + chunk.len() > max {
+            return Err(too_large());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(Bytes::from(body))
+}
+
+/// `file` as `board`'s rows, reading only the columns this module uses, each checked by name and
+/// type. The error says what is wrong, for `ArenaError::BadFile`.
+///
+/// Ceiling: the reader trusts the file's page sizes, so a crafted file within `MAX_FILE_BYTES`
+/// could still decode to much more memory (a dictionary of long strings). The file comes from one
+/// fixed dataset over TLS; checking pages would mean reading below the record API.
+fn parse(board: Board, file: Bytes) -> Result<Read, String> {
+    let reader = SerializedFileReader::new(file).map_err(|err| format!("not parquet: {err}"))?;
+    let metadata = reader.metadata().file_metadata();
+    if metadata.num_rows() > MAX_ROWS as i64 {
+        return Err(format!(
+            "it has {} rows, more than {MAX_ROWS}",
+            metadata.num_rows()
+        ));
+    }
+    let schema = metadata.schema();
+    let mut wanted = vec![
+        "model_name",
+        "category",
+        "leaderboard_publish_date",
+        board.low_column(),
+    ];
+    if board == Board::Agent {
+        wanted.extend(["cost_per_task_p50", "output_tokens_per_task_p50"]);
+    }
+    let columns = wanted
+        .iter()
+        .map(|name| {
+            schema
+                .get_fields()
+                .iter()
+                .find(|field| field.name() == *name)
+                .cloned()
+                .ok_or_else(|| format!("it has no column {name}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let projection = Type::group_type_builder(schema.name())
+        .with_fields(columns)
+        .build()
+        .map_err(|err| format!("selecting its columns: {err}"))?;
+    let mut published = String::new();
+    let mut rows = Vec::new();
+    let iter = reader
+        .get_row_iter(Some(projection))
+        .map_err(|err| format!("reading its rows: {err}"))?;
+    for (i, row) in iter.enumerate() {
+        let row = row.map_err(|err| format!("row {i}: {err}"))?;
+        if rows.len() == MAX_ROWS {
+            return Err(format!("it has more than {MAX_ROWS} rows"));
+        }
+        let text = |column| text(&row, column).map_err(|why| format!("row {i}: {why}"));
+        let number = |column| number(&row, column).map_err(|why| format!("row {i}: {why}"));
+        let date = text("leaderboard_publish_date")?;
+        if date > published {
+            published = date;
+        }
+        let low = number(board.low_column())?
+            .ok_or_else(|| format!("row {i}: {} is empty", board.low_column()))?;
+        let (usd_per_task, output_tokens_per_task) = match board {
+            Board::Agent => (
+                number("cost_per_task_p50")?,
+                number("output_tokens_per_task_p50")?,
+            ),
+        };
+        let score = Score {
+            name: text("model_name")?,
+            low,
+            usd_per_task,
+            output_tokens_per_task,
+        };
+        rows.push((text("category")?, score));
+    }
+    Ok(Read { published, rows })
+}
+
+/// Column `column` of `row`: a string of 1 to `MAX_TEXT_CHARS` characters.
+fn text(row: &Row, column: &str) -> Result<String, String> {
+    match value(row, column)? {
+        Field::Str(text) if !text.is_empty() && text.chars().count() <= MAX_TEXT_CHARS => {
+            Ok(text.clone())
+        }
+        Field::Str(_) => Err(format!(
+            "{column} is empty or longer than {MAX_TEXT_CHARS} characters"
+        )),
+        other => Err(format!("{column} is {other:?}, not text")),
+    }
+}
+
+/// Column `column` of `row`: a finite number of any numeric type (a count is a float on some
+/// boards and an integer on others), or `None` when it is empty.
+fn number(row: &Row, column: &str) -> Result<Option<f64>, String> {
+    let number = match value(row, column)? {
+        Field::Null => return Ok(None),
+        Field::Byte(n) => f64::from(*n),
+        Field::Short(n) => f64::from(*n),
+        Field::Int(n) => f64::from(*n),
+        Field::Long(n) => *n as f64,
+        Field::UByte(n) => f64::from(*n),
+        Field::UShort(n) => f64::from(*n),
+        Field::UInt(n) => f64::from(*n),
+        Field::ULong(n) => *n as f64,
+        Field::Float(n) => f64::from(*n),
+        Field::Double(n) => *n,
+        other => return Err(format!("{column} is {other:?}, not a number")),
+    };
+    match number.is_finite() {
+        true => Ok(Some(number)),
+        false => Err(format!("{column} is {number}")),
+    }
+}
+
+fn value<'a>(row: &'a Row, column: &str) -> Result<&'a Field, String> {
+    row.get_column_iter()
+        .find(|(name, _)| *name == column)
+        .map(|(_, field)| field)
+        .ok_or_else(|| format!("it has no {column}"))
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::sync::Arc;
+
+    use parquet::basic::Compression;
+    use parquet::data_type::{ByteArray, ByteArrayType, DoubleType, Int64Type};
+    use parquet::file::properties::WriterProperties;
+    use parquet::file::writer::SerializedFileWriter;
+    use parquet::schema::parser::parse_message_type;
+
+    use super::*;
+    use crate::chat_completions::fake::{FakeEndpoint, Reply};
+
+    /// A column of a test board.
+    pub(crate) enum Column<'a> {
+        Text(&'a str, Vec<&'a str>),
+        Double(&'a str, Vec<Option<f64>>),
+        Long(&'a str, Vec<Option<i64>>),
+    }
+
+    /// A parquet file with `columns`, written as LMArena's are: Snappy, dictionaries on.
+    pub(crate) fn board_file(columns: &[Column]) -> Vec<u8> {
+        let fields: Vec<String> = columns
+            .iter()
+            .map(|column| match column {
+                Column::Text(name, _) => format!("REQUIRED BYTE_ARRAY {name} (UTF8);"),
+                Column::Double(name, _) => format!("OPTIONAL DOUBLE {name};"),
+                Column::Long(name, _) => format!("OPTIONAL INT64 {name};"),
+            })
+            .collect();
+        let schema = parse_message_type(&format!("message schema {{ {} }}", fields.join(" ")));
+        let properties = WriterProperties::builder()
+            .set_compression(Compression::SNAPPY)
+            .build();
+        let mut file = Vec::new();
+        let mut writer =
+            SerializedFileWriter::new(&mut file, Arc::new(schema.unwrap()), Arc::new(properties))
+                .unwrap();
+        let mut group = writer.next_row_group().unwrap();
+        for column in columns {
+            let mut writing = group.next_column().unwrap().unwrap();
+            match column {
+                Column::Text(_, values) => {
+                    let values: Vec<ByteArray> = values.iter().map(|&v| v.into()).collect();
+                    writing
+                        .typed::<ByteArrayType>()
+                        .write_batch(&values, None, None)
+                }
+                Column::Double(_, values) => {
+                    let (present, levels) = levels(values);
+                    writing
+                        .typed::<DoubleType>()
+                        .write_batch(&present, Some(&levels), None)
+                }
+                Column::Long(_, values) => {
+                    let (present, levels) = levels(values);
+                    writing
+                        .typed::<Int64Type>()
+                        .write_batch(&present, Some(&levels), None)
+                }
+            }
+            .unwrap();
+            writing.close().unwrap();
+        }
+        group.close().unwrap();
+        writer.close().unwrap();
+        file
+    }
+
+    /// The values that are there, and each one's definition level: 1 there, 0 empty.
+    fn levels<T: Copy>(values: &[Option<T>]) -> (Vec<T>, Vec<i16>) {
+        let present = values.iter().flatten().copied().collect();
+        let levels = values.iter().map(|v| i16::from(v.is_some())).collect();
+        (present, levels)
+    }
+
+    /// An agent board of `(name, score, cost, output tokens)` rows, published 2026-11-18 but for
+    /// the first row, a week before.
+    fn agent_file(rows: &[(&str, f64, Option<f64>, Option<f64>)]) -> Vec<u8> {
+        let dates: Vec<&str> = (0..rows.len())
+            .map(|i| if i == 0 { "2026-11-11" } else { "2026-11-18" })
+            .collect();
+        board_file(&[
+            Column::Text("model_name", rows.iter().map(|r| r.0).collect()),
+            Column::Text("category", vec!["overall"; rows.len()]),
+            Column::Text("leaderboard_publish_date", dates),
+            Column::Double("score_ci_lower", rows.iter().map(|r| Some(r.1)).collect()),
+            Column::Double("cost_per_task_p50", rows.iter().map(|r| r.2).collect()),
+            Column::Double(
+                "output_tokens_per_task_p50",
+                rows.iter().map(|r| r.3).collect(),
+            ),
+        ])
+    }
+
+    pub(crate) fn two_models() -> Vec<u8> {
+        agent_file(&[
+            ("Claude Fable 5.2 (Max)", 0.245, Some(9.16), Some(41_000.0)),
+            ("Hy4 preview", -0.012, None, None),
+        ])
+    }
+
+    const AGENT: &Task = &TASKS[0];
+    const PATH: &str = "/agent/latest-00000-of-00001.parquet";
+
+    #[test]
+    fn a_board_reads_its_rows_their_newest_date_and_empty_numbers_as_none() {
+        let read = parse(Board::Agent, two_models().into()).unwrap();
+        assert_eq!(read.published, "2026-11-18");
+        let scores: Vec<&Score> = read.rows.iter().map(|(_, score)| score).collect();
+        assert_eq!(
+            scores,
+            [
+                &Score {
+                    name: "Claude Fable 5.2 (Max)".into(),
+                    low: 0.245,
+                    usd_per_task: Some(9.16),
+                    output_tokens_per_task: Some(41_000.0),
+                },
+                &Score {
+                    name: "Hy4 preview".into(),
+                    low: -0.012,
+                    usd_per_task: None,
+                    output_tokens_per_task: None,
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn a_number_reads_the_same_as_a_float_or_an_integer() {
+        let file = |tokens| {
+            board_file(&[
+                Column::Text("model_name", vec!["M"]),
+                Column::Text("category", vec!["overall"]),
+                Column::Text("leaderboard_publish_date", vec!["2026-11-18"]),
+                Column::Double("score_ci_lower", vec![Some(0.1)]),
+                Column::Double("cost_per_task_p50", vec![Some(1.5)]),
+                tokens,
+            ])
+        };
+        let tokens = |file: Vec<u8>| {
+            let read = parse(Board::Agent, file.into()).unwrap();
+            read.rows[0].1.output_tokens_per_task
+        };
+        let float = file(Column::Double(
+            "output_tokens_per_task_p50",
+            vec![Some(4.0)],
+        ));
+        let integer = file(Column::Long("output_tokens_per_task_p50", vec![Some(4)]));
+        assert_eq!(tokens(float), Some(4.0));
+        assert_eq!(tokens(integer), Some(4.0));
+    }
+
+    #[test]
+    fn a_file_that_isnt_a_board_says_what_is_wrong() {
+        let not_parquet = parse(Board::Agent, Bytes::from_static(b"<html>Sign in</html>"));
+        assert!(not_parquet.err().unwrap().starts_with("not parquet: "));
+
+        let no_score = board_file(&[
+            Column::Text("model_name", vec!["M"]),
+            Column::Text("category", vec!["overall"]),
+            Column::Text("leaderboard_publish_date", vec!["2026-11-18"]),
+        ]);
+        let err = parse(Board::Agent, no_score.into()).err().unwrap();
+        assert_eq!(err, "it has no column score_ci_lower");
+
+        let not_a_number = agent_file(&[("M", f64::NAN, None, None)]);
+        let err = parse(Board::Agent, not_a_number.into()).err().unwrap();
+        assert_eq!(err, "row 0: score_ci_lower is NaN");
+
+        let numbers_as_names = board_file(&[
+            Column::Long("model_name", vec![Some(1)]),
+            Column::Text("category", vec!["overall"]),
+            Column::Text("leaderboard_publish_date", vec!["2026-11-18"]),
+            Column::Double("score_ci_lower", vec![Some(0.1)]),
+            Column::Double("cost_per_task_p50", vec![None]),
+            Column::Double("output_tokens_per_task_p50", vec![None]),
+        ]);
+        let err = parse(Board::Agent, numbers_as_names.into()).err().unwrap();
+        assert_eq!(err, "row 0: model_name is Long(1), not text");
+
+        let long_name = "x".repeat(MAX_TEXT_CHARS + 1);
+        let err = parse(
+            Board::Agent,
+            agent_file(&[(&long_name, 0.1, None, None)]).into(),
+        );
+        assert_eq!(
+            err.err().unwrap(),
+            "row 0: model_name is empty or longer than 200 characters"
+        );
+    }
+
+    #[test]
+    fn a_board_past_the_row_cap_is_refused_before_its_rows_are_read() {
+        let rows = vec![("M", 0.0, None, None); MAX_ROWS + 1];
+        let err = parse(Board::Agent, agent_file(&rows).into()).err().unwrap();
+        assert_eq!(
+            err,
+            format!("it has {} rows, more than {MAX_ROWS}", MAX_ROWS + 1)
+        );
+    }
+
+    pub(crate) fn board_reply(file: Vec<u8>) -> Reply {
+        Reply::raw(200, file).header("content-type", "application/octet-stream")
+    }
+
+    async fn serving(script: Vec<Reply>) -> (FakeEndpoint, Arena) {
+        let fake = FakeEndpoint::start(script).await;
+        let arena = Arena::new(fake.base.clone());
+        (fake, arena)
+    }
+
+    fn names(scores: &TaskScores) -> Vec<&str> {
+        scores.scores.iter().map(|s| s.name.as_str()).collect()
+    }
+
+    #[tokio::test]
+    async fn a_board_is_read_once_a_day_with_no_key_or_cookie() {
+        let script = vec![board_reply(two_models()), board_reply(two_models())];
+        let (fake, arena) = serving(script).await;
+        let start = Instant::now();
+        let scores = arena.scores_at(AGENT, start).await.unwrap();
+        assert_eq!(names(&scores), ["Claude Fable 5.2 (Max)", "Hy4 preview"]);
+        assert_eq!(scores.published, "2026-11-18");
+        arena
+            .scores_at(AGENT, start + FRESH_FOR - Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(fake.seen().len(), 1);
+        arena.scores_at(AGENT, start + FRESH_FOR).await.unwrap();
+        let seen = fake.seen();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].path, PATH);
+        assert!(
+            seen.iter().all(|request| request.authorization.is_none()
+                && !request.headers.contains_key("cookie"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_keeps_the_last_board_and_is_retried_a_minute_later() {
+        let down = || Reply::raw(503, b"busy".to_vec());
+        let (fake, arena) = serving(vec![down(), board_reply(two_models()), down()]).await;
+        let start = Instant::now();
+        let err = arena.scores_at(AGENT, start).await.err().unwrap();
+        assert_eq!(err, ArenaError::Unavailable("HTTP 503".into()));
+        assert!(
+            arena
+                .scores_at(AGENT, start + RETRY_AFTER / 2)
+                .await
+                .is_err()
+        );
+        assert_eq!(fake.seen().len(), 1);
+
+        let later = start + RETRY_AFTER;
+        assert!(arena.scores_at(AGENT, later).await.is_ok());
+        // A failed refresh a day on still answers with the last good board.
+        let kept = arena.scores_at(AGENT, later + FRESH_FOR).await.unwrap();
+        assert_eq!(names(&kept).len(), 2);
+        assert_eq!(fake.seen().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_redirect_is_followed_three_times_at_most() {
+        let moved = || Reply::raw(302, Vec::new()).header("location", "/cdn/agent.parquet");
+        let (fake, arena) = serving(vec![moved(), board_reply(two_models())]).await;
+        assert!(arena.scores(AGENT).await.is_ok());
+        assert_eq!(fake.seen()[1].path, "/cdn/agent.parquet");
+
+        let (_fake, arena) = serving(vec![moved(), moved(), moved(), moved()]).await;
+        let err = arena.scores(AGENT).await.err().unwrap();
+        let ArenaError::Unavailable(why) = err else {
+            panic!("{err:?}");
+        };
+        assert!(why.ends_with("it redirected more than 3 times"), "{why}");
+    }
+
+    #[test]
+    fn a_redirect_never_goes_from_https_to_http() {
+        assert_eq!(follows(1, "https", "https"), Ok(()));
+        assert_eq!(follows(3, "http", "https"), Ok(()));
+        assert_eq!(follows(1, "http", "http"), Ok(()));
+        assert_eq!(
+            follows(1, "https", "http"),
+            Err("it redirected from https to http".into())
+        );
+        assert_eq!(
+            follows(1, "https", "ftp"),
+            Err("it redirected to a ftp URL".into())
+        );
+        assert_eq!(
+            follows(4, "https", "https"),
+            Err("it redirected more than 3 times".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_file_past_the_cap_is_refused() {
+        let (_fake, arena) = serving(vec![board_reply(vec![0; MAX_FILE_BYTES + 1])]).await;
+        let err = arena.scores(AGENT).await.err().unwrap();
+        assert_eq!(
+            err,
+            ArenaError::Unavailable(format!("the file is larger than {MAX_FILE_BYTES} bytes"))
+        );
+    }
+
+    fn board(rows: &[(&str, f64)]) -> TaskScores {
+        let read = Read {
+            published: "2026-11-18".into(),
+            rows: rows
+                .iter()
+                .map(|&(name, low)| {
+                    let score = Score {
+                        name: name.into(),
+                        low,
+                        usd_per_task: None,
+                        output_tokens_per_task: None,
+                    };
+                    ("overall".to_owned(), score)
+                })
+                .collect(),
+        };
+        TaskScores::new(AGENT, &read)
+    }
+
+    fn found<'a>(scores: &'a TaskScores, id: &str, name: &str) -> Option<&'a str> {
+        scores.rated(id, name).map(|score| score.name.as_str())
+    }
+
+    #[test]
+    fn names_match_catalog_ids_as_today_s_boards_write_them() {
+        let scores = board(&[
+            ("DeepSeek-V4-Pro (High, 20260813)", 0.1),
+            ("DeepSeek-V4.1-Flash-20261017 (Max)", 0.003),
+            ("Qwen3.8-Max", -0.016),
+            ("Gemma-3-27B-it", -0.3),
+            ("Meta-Llama-4-Maverick", -0.4),
+            ("Mistral Large 4", -0.092),
+            ("Hy3", -0.102),
+        ]);
+        for (id, name, arena) in [
+            (
+                "deepseek/deepseek-v4-pro",
+                "DeepSeek: V4 Pro",
+                "DeepSeek-V4-Pro (High, 20260813)",
+            ),
+            (
+                "deepseek/deepseek-v4.1-flash",
+                "",
+                "DeepSeek-V4.1-Flash-20261017 (Max)",
+            ),
+            // A release's four digits.
+            (
+                "deepseek/deepseek-v4.1-flash-1017",
+                "",
+                "DeepSeek-V4.1-Flash-20261017 (Max)",
+            ),
+            ("qwen/qwen3.8-max-0902", "", "Qwen3.8-Max"),
+            // Edition words.
+            ("google/gemma-3-27b-it", "", "Gemma-3-27B-it"),
+            ("tencent/hy3-preview", "", "Hy3"),
+            // The maker's name, which the slug leaves out.
+            ("meta-llama/llama-4-maverick", "", "Meta-Llama-4-Maverick"),
+            // Not by the id: by the catalog's name.
+            (
+                "mistralai/mistral-large-4-0",
+                "Mistral: Mistral Large 4",
+                "Mistral Large 4",
+            ),
+        ] {
+            assert_eq!(found(&scores, id, name), Some(arena), "{id}");
+        }
+        assert_eq!(found(&scores, "deepseek/deepseek-v4", "DeepSeek: V4"), None);
+        assert_eq!(found(&scores, "x/unknown", "X: Unknown"), None);
+    }
+
+    #[test]
+    fn a_model_scores_its_lowest_level_and_another_setup_only_when_alone() {
+        let scores = board(&[
+            ("Claude Fable 5.2 (Max)", 0.245),
+            ("Claude Fable 5.2 (xHigh)", 0.251),
+            ("Grok 4.7 (Search)", -0.2),
+            ("Grok 4.7 (xHigh)", 0.0),
+            ("Sonar (Search)", -0.1),
+        ]);
+        let id = "anthropic/claude-fable-5.2";
+        assert_eq!(found(&scores, id, ""), Some("Claude Fable 5.2 (Max)"));
+        assert_eq!(
+            found(&scores, "x-ai/grok-4.7", ""),
+            Some("Grok 4.7 (xHigh)")
+        );
+        assert_eq!(
+            found(&scores, "perplexity/sonar", ""),
+            Some("Sonar (Search)")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_file_that_panics_the_reader_is_a_bad_file() {
+        // One byte of the footer changed, found by changing this file's bytes one at a time: the
+        // reader then asserts that a column's offset isn't negative (parquet 60.1.0,
+        // file/metadata/mod.rs), and panics.
+        let mut file = two_models();
+        let at = file.len() - 463;
+        assert_eq!(
+            file[at], 0x84,
+            "the file changed: find another byte that panics"
+        );
+        file[at] = 0xff;
+        let (_fake, arena) = serving(vec![board_reply(file)]).await;
+        let err = arena.scores(AGENT).await.err().unwrap();
+        let why = "the parquet reader panicked".into();
+        let board = Board::Agent;
+        assert_eq!(err, ArenaError::BadFile { board, why });
+    }
+
+    #[test]
+    fn a_name_of_punctuation_or_edition_words_has_no_key_and_matches_nothing() {
+        assert_eq!(key("(—) (…)"), "");
+        assert_eq!(key("--"), "");
+        assert_eq!(key("Beta"), "");
+        let scores = board(&[("--", 0.1), ("Beta", 0.2)]);
+        assert_eq!(found(&scores, "x/--", "--"), None);
+        assert_eq!(found(&scores, "x/beta", "X: Beta"), None);
+    }
+}

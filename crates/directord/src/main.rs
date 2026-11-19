@@ -4,6 +4,7 @@
 mod agent_types;
 mod agents;
 mod anthropic;
+mod arena;
 mod auth;
 mod budget;
 mod chat;
@@ -29,6 +30,7 @@ mod openai;
 mod openrouter;
 mod orgs;
 mod passkeys;
+mod picking;
 mod pins;
 mod pricing;
 mod providers;

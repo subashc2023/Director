@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use ts_rs::TS;
 
+use crate::arena;
 use crate::chat_completions::ToolSpec;
 use crate::chat_store;
 use crate::compaction;
@@ -100,12 +101,21 @@ pub enum Tool {
     WebSearch(web::Query),
     /// One model call per item (`fanout`, run by `chat::fanout`).
     LlmMap(fanout::MapCall),
+    /// The best value models for a task, on LMArena's leaderboards (`chat::Chat::pick_models`).
+    /// Reads only.
+    Pick(&'static arena::Task),
     /// A cell in the chat's Python kernel on its machine (`Op::Python`), reviewed first as a
     /// shell command is. Stop interrupts it (`Op::Cancel`).
     Python(PythonCall),
     /// Keys typed into the chat's terminal on its machine (`Op::Terminal`), reviewed first when
     /// they press Enter. Stop ends the wait (`Op::Cancel`); the terminal keeps running.
     Terminal(TerminalCall),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PickArguments {
+    task: String,
 }
 
 /// A `terminal_send` call, checked.
@@ -740,6 +750,15 @@ const TOOLSETS: &[Toolset] = &[
         tools: &["agents_delegate", "agents_overview", "agents_decide"],
         needs_folder: false,
         hirers_only: true,
+        directors_only: false,
+    },
+    // Not hirers only: a worker picks a model for llm_map too.
+    Toolset {
+        id: "models",
+        label: "Models",
+        tools: &["models_pick"],
+        needs_folder: false,
+        hirers_only: false,
         directors_only: false,
     },
     Toolset {
@@ -1380,6 +1399,22 @@ pub fn specs() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
+            name: "models_pick".into(),
+            description: "See which models you may use are the best value for a kind of job, scored on LMArena's public leaderboards: the cheapest good one first, then each dearer one only if clearly better, with prices. Copy a row's model into agents_delegate or llm_map as it is. agent is a hire that works with tools over many steps.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "task": {
+                        "type": "string",
+                        "enum": arena::TASKS.iter().map(|task| task.name).collect::<Vec<_>>(),
+                        "description": "The kind of job."
+                    }
+                },
+                "required": ["task"],
+                "additionalProperties": false,
+            }),
+        },
+        ToolSpec {
             name: "wake_after".into(),
             description: "Be woken in this chat after `minutes` (1 to 1440), with `note` as a message from yourself. End your turn after setting it: you'll be woken even if nobody writes. One timer per chat; a new one replaces it. A wake counts against the turns agents may run unattended, and spends from the same allowance.".into(),
             parameters: json!({
@@ -1593,7 +1628,7 @@ const WRITING_TOOLS: [&str; 16] = [
 
 /// The few words a client shows for each tool. The model reads the tool's `description`
 /// instead, which also carries the rules for calling it.
-const SUMMARIES: [(&str, &str); 30] = [
+const SUMMARIES: [(&str, &str); 31] = [
     ("usage_openrouter_credits", "Check credit balance and spend"),
     ("history_search", "Search what was compacted"),
     ("history_read", "Read earlier messages"),
@@ -1617,6 +1652,7 @@ const SUMMARIES: [(&str, &str); 30] = [
     ("agents_delegate", "Hire or brief an agent"),
     ("agents_overview", "See machines, models and agents"),
     ("agents_decide", "Answer an agent's ask"),
+    ("models_pick", "Find the best value models"),
     ("wake_after", "Set a timer to be woken"),
     ("context_compact", "Compact the conversation"),
     ("web_search", "Search the web"),
@@ -1881,6 +1917,20 @@ impl Tool {
                 let args: fanout::MapArguments =
                     serde_json::from_str(arguments).map_err(invalid)?;
                 Ok(Tool::LlmMap(args.check()?))
+            }
+            "models_pick" => {
+                let args: PickArguments = serde_json::from_str(arguments).map_err(invalid)?;
+                match arena::task(&args.task) {
+                    Some(task) => Ok(Tool::Pick(task)),
+                    None => {
+                        let tasks: Vec<&str> = arena::TASKS.iter().map(|task| task.name).collect();
+                        Err(format!(
+                            "unknown task {:?}; the tasks are {}",
+                            shown(&args.task),
+                            tasks.join(", ")
+                        ))
+                    }
+                }
             }
             "python_run" => {
                 let args: PythonArguments = serde_json::from_str(arguments).map_err(invalid)?;
@@ -2249,6 +2299,31 @@ mod tests {
         assert_eq!(err, "note must be at most 2000 characters");
     }
 
+    #[test]
+    fn a_pick_takes_each_task_its_spec_lists_and_no_other() {
+        let spec = specs().into_iter().find(|spec| spec.name == "models_pick");
+        let tasks = spec.unwrap().parameters["properties"]["task"]["enum"].clone();
+        let tasks = tasks.as_array().unwrap();
+        assert_eq!(tasks.len(), arena::TASKS.len());
+        for task in tasks {
+            let arguments = json!({ "task": task }).to_string();
+            let Ok(Tool::Pick(picked)) = Tool::parse("models_pick", &arguments) else {
+                panic!("{task}");
+            };
+            assert_eq!(picked.name, task);
+        }
+        let err = Tool::parse("models_pick", r#"{"task":"cooking"}"#).unwrap_err();
+        assert!(
+            err.starts_with("unknown task \"cooking\"; the tasks are agent"),
+            "{err}"
+        );
+        let err = Tool::parse("models_pick", "{}").unwrap_err();
+        assert!(
+            err.starts_with("invalid arguments for models_pick: missing field `task`"),
+            "{err}"
+        );
+    }
+
     fn dollars(usd: f64) -> UsdNanos {
         UsdNanos::from_usd(usd).unwrap()
     }
@@ -2435,6 +2510,7 @@ mod tests {
                 "agents_delegate",
                 "agents_overview",
                 "agents_decide",
+                "models_pick",
                 "wake_after",
                 "context_compact",
                 "web_search",
@@ -2449,8 +2525,8 @@ mod tests {
             writes,
             [
                 false, false, false, false, false, false, true, true, true, false, true, true,
-                false, false, false, true, true, true, true, true, true, false, true, true, false,
-                false, false, true, true, true
+                false, false, false, true, true, true, true, true, true, false, true, false, true,
+                false, false, false, true, true, true
             ]
         );
         assert!(specs().iter().all(|s| !s.description.is_empty()));
@@ -2490,32 +2566,41 @@ mod tests {
             "wiki_edit",
             "wiki_delete",
         ];
+        let rest = [
+            "models_pick",
+            "wake_after",
+            "context_compact",
+            "web_fetch",
+            "llm_map",
+        ];
         assert_eq!(
             offered(&[]),
             [
                 &["usage_openrouter_credits", "history_search", "history_read"][..],
                 &wiki,
-                &["wake_after", "context_compact", "web_fetch", "llm_map"]
+                &rest,
             ]
             .concat()
         );
         assert_eq!(
-            offered(&["usage", "wake", "context", "web", "llm", "wiki"]),
+            offered(&["usage", "models", "wake", "context", "web", "llm", "wiki"]),
             ["history_search", "history_read"]
         );
         assert_eq!(
-            offered(&["history", "wake", "context", "web", "llm", "wiki"]),
+            offered(&["history", "models", "wake", "context", "web", "llm", "wiki"]),
             ["usage_openrouter_credits"]
         );
         assert_eq!(
-            offered(&["usage", "history", "wake", "context", "web", "llm"]),
+            offered(&[
+                "usage", "history", "models", "wake", "context", "web", "llm"
+            ]),
             wiki
         );
-        assert_eq!(
-            offered(&["usage", "history", "wiki"]),
-            ["wake_after", "context_compact", "web_fetch", "llm_map"]
-        );
-        assert!(offered(&["usage", "history", "wake", "context", "web", "llm", "wiki"]).is_empty());
+        assert_eq!(offered(&["usage", "history", "wiki"]), rest);
+        let all = [
+            "usage", "history", "models", "wake", "context", "web", "llm", "wiki",
+        ];
+        assert!(offered(&all).is_empty());
     }
 
     #[test]
@@ -2527,7 +2612,9 @@ mod tests {
                 .collect()
         };
         // The tools every chat has, which these tests leave out to show the agents' alone.
-        let others = ["usage", "history", "wake", "context", "web", "llm", "wiki"];
+        let others = [
+            "usage", "history", "models", "wake", "context", "web", "llm", "wiki",
+        ];
         assert_eq!(
             offered(&others, true),
             ["agents_delegate", "agents_overview", "agents_decide"]
@@ -2659,7 +2746,9 @@ mod tests {
                 .map(|s| s.name)
                 .collect()
         };
-        let all = ["usage", "history", "wake", "context", "web", "llm", "wiki"];
+        let all = [
+            "usage", "history", "models", "wake", "context", "web", "llm", "wiki",
+        ];
         assert!(offered(&all, false).is_empty());
         assert_eq!(
             offered(&all, true),
@@ -2679,7 +2768,7 @@ mod tests {
         assert_eq!(
             offered(
                 &[
-                    "usage", "history", "wake", "context", "web", "llm", "wiki", "files"
+                    "usage", "history", "models", "wake", "context", "web", "llm", "wiki", "files"
                 ],
                 true
             ),
@@ -2692,8 +2781,8 @@ mod tests {
             ]
         );
         let hidden = [
-            "usage", "history", "wake", "context", "web", "llm", "wiki", "files", "shell",
-            "python", "terminal",
+            "usage", "history", "models", "wake", "context", "web", "llm", "wiki", "files",
+            "shell", "python", "terminal",
         ];
         assert!(offered(&hidden, true).is_empty());
         assert!(needs_folder("files") && !needs_folder("usage"));
@@ -2812,6 +2901,7 @@ mod tests {
                 ("agents_delegate".to_owned(), Policy::Allow),
                 ("agents_overview".to_owned(), Policy::Allow),
                 ("agents_decide".to_owned(), Policy::Allow),
+                ("models_pick".to_owned(), Policy::Allow),
                 ("wake_after".to_owned(), Policy::Allow),
                 ("context_compact".to_owned(), Policy::Allow),
                 ("web_search".to_owned(), Policy::Allow),
@@ -2925,6 +3015,7 @@ mod tests {
                 "history_read" => r#"{"from":1}"#,
                 "files_write" => r#"{"path":"a","content":""}"#,
                 "files_edit" => r#"{"path":"a","old_text":"x","new_text":"y"}"#,
+                "models_pick" => r#"{"task":"agent"}"#,
                 "shell_run" => r#"{"command":"git status"}"#,
                 "agents_delegate" => r#"{"brief":"x","budget_usd":1}"#,
                 "agents_decide" => r#"{"agent":2,"call":"c","decision":"pass"}"#,

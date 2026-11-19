@@ -161,6 +161,11 @@ features:
       chat's folders (`shell_start` in the background: waking later, below);
     - `agents`: `agents_delegate`, `agents_overview` and `agents_decide`, offered only to the
       Director or a manager (below);
+    - `models` (`chat/picking.rs`, `picking.rs`, `arena.rs`): `models_pick` scores the models a
+      chat may hire on LMArena's public leaderboards and lists their cost/quality frontier
+      (`plans/model-picking.md`). Each board is a parquet file from Hugging Face, read at most
+      daily, parsed off the async threads and kept in memory; names are matched by key, a model
+      with a row per thinking level scoring its lowest;
     - `wake`: `wake_after`, a timer that wakes the chat (waking later, below);
     - `notes`: `notes_read`, `notes_write` and `notes_edit`, offered only to a chat with the
       Director (the Director's notes, below);
