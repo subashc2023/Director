@@ -580,6 +580,7 @@ Each step leaves `pnpm check` green, and structural steps are separate from beha
   - **Follow-ups:**
     - Built-in type text carries CRLF on a Windows build, in the prompt too. An `eol=lf` attribute
       for `crates/directord/src/agent_types/*.md` would fix it, as e55e443 did for the bindings.
+      Fixed by 48a8c97 (the manual's pages too), deployed below.
     - `sentinel.rs`'s screening call still sends `instructions`, which GPT-6.2+ bills uncached if it
       goes to OpenAI. It is short.
     - Plus the follow-ups listed above.
@@ -592,3 +593,15 @@ Each step leaves `pnpm check` green, and structural steps are separate from beha
     Both machines linked back within 2 s.
   - Public: `/api/health` and `/prompt` answer 200; `/api/prompt` answers 401 signed out.
   - The machines need no update: director-machine only made a constant `pub`.
+- 2026-11-19, the line-ending fix shipped on "Ship": 48a8c97 (`eol=lf` for
+  `crates/directord/src/agent_types/*.md` and `docs/manual/*.md`, two tests that fail on a CR,
+  `prompt_view`'s CRLF replace dropped) fast-forwarded onto `direct-providers` and pushed
+  (6c00c66..48a8c97). Deployed by `upgrade.sh` at 22:42:46 UTC as director-0.1.0-48a8c97f0c.
+  - In the binary: `name: ci-fixer` and `# Agent types` were each found once with CRLF and never
+    with LF in 15a1fd6321; in 48a8c97f0c, once with LF and never with CRLF.
+  - Schema stays 53. Snapshot: `pre-upgrade-20261119T224246Z.db`. Rollback: `upgrade.sh` with
+    15a1fd6321's tarball; the schema is the same, so the snapshot needn't go back.
+  - On the box: no warnings or errors since the restart; both machines linked back within 2 s.
+  - Public: `/api/health` and `/prompt` answer 200; `/api/prompt` answers 401 signed out.
+  - The built-in text's bytes changed, so the first hire of each type after the deploy writes its
+    cache again.
