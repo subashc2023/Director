@@ -2,6 +2,7 @@
 import type { HarnessReport } from "./HarnessReport";
 import type { LockState } from "./LockState";
 import type { McpServerInfo } from "./McpServerInfo";
+import type { Program } from "./Program";
 import type { SharedFolder } from "./SharedFolder";
 
 export type Machine = { id: number, name: string, 
@@ -46,6 +47,11 @@ mcp: Array<McpServerInfo>,
  * old to report them.
  */
 harnesses: Array<HarnessReport>, 
+/**
+ * How its program compares with the build this server offers for it; `None` while it's
+ * offline.
+ */
+program: Program | null, 
 /**
  * When its link last opened or closed. UTC, RFC 3339 with milliseconds.
  */

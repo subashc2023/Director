@@ -3188,8 +3188,13 @@ mod tests {
                 },
             ],
             lock: LockState::Off,
+            build: Some(director_machine::protocol::Build {
+                target: "linux-x86_64".to_owned(),
+                sha256: "ab".repeat(32),
+            }),
         })
         .unwrap();
+        assert_eq!(listed(&app, &cookie).await[0]["program"], json!(null));
         link.send(tungstenite::Message::text(hello)).await.unwrap();
         for _ in 0..500 {
             if listed(&app, &cookie).await[0]["online"] == true {
@@ -3197,6 +3202,8 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
+        // This server offers no builds, so there's nothing to compare its program with.
+        assert_eq!(listed(&app, &cookie).await[0]["program"], "no_build");
         // Its owner sees what it shares, whole drives tagged, and what it shares after a change.
         assert_eq!(
             listed(&app, &cookie).await[0]["shares"],

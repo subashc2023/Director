@@ -221,14 +221,21 @@ async fn run() -> Result<(), BoxError> {
         .parent()
         .expect("a program's path has a folder")
         .join("downloads");
+    let hashing = std::time::Instant::now();
     let machines =
         Arc::new(machines::Machines::new(db.clone(), this_computer).with_downloads(&downloads));
+    let hashed_ms = hashing.elapsed().as_millis();
     let offered: Vec<_> = machines
         .downloads()
         .into_iter()
         .map(machines::DownloadTarget::file)
         .collect();
-    tracing::info!(folder = %downloads.display(), ?offered, "director-machine builds to download");
+    tracing::info!(
+        folder = %downloads.display(),
+        ?offered,
+        hashed_ms,
+        "director-machine builds to download"
+    );
     let inference = Arc::new(inference::Inference::new(
         Arc::clone(&keys),
         pricing::PriceBook::new(Arc::clone(&openrouter)),

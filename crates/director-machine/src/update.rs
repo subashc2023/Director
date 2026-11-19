@@ -30,8 +30,14 @@ pub fn version_line(build: &Build) -> String {
 pub fn this_build(exe: &Path) -> io::Result<Build> {
     Ok(Build {
         target: target(),
-        sha256: sha256_of(File::open(exe)?)?,
+        sha256: sha256_of_file(exe)?,
     })
+}
+
+/// The SHA-256 of the file at `path`, as 64 lowercase hex digits: a `Build`'s, for a server to
+/// hash the builds it offers.
+pub fn sha256_of_file(path: &Path) -> io::Result<String> {
+    sha256_of(File::open(path)?)
 }
 
 /// The SHA-256 of what `reader` holds, as 64 lowercase hex digits.

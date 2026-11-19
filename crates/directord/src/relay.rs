@@ -16,7 +16,7 @@ use axum::body::Bytes;
 use director_machine::folders::SharedFolder;
 use director_machine::lock::LockState;
 use director_machine::protocol::{
-    Answer, FromMachine, Offered, Op, Reply, Request, Sent, ToMachine,
+    Answer, Build, FromMachine, Offered, Op, Reply, Request, Sent, ToMachine,
 };
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::Instant;
@@ -129,6 +129,8 @@ struct Line {
     /// `NeedsUnlock`), and when that was. For display, and to refuse a turn up front: the machine
     /// enforces it.
     lock: (LockState, Instant),
+    /// The program it runs, as its hello said; `None` from a program too old to say.
+    build: Option<Build>,
     /// Not taken yet, oldest first.
     queued: VecDeque<(Request, Waiter)>,
     /// Taken, waiting for their answer or the rest of their response.
@@ -183,6 +185,7 @@ impl Relay {
             offered,
             shares: Vec::new(),
             lock: (LockState::Off, Instant::now()),
+            build: None,
             queued: VecDeque::new(),
             handed: HashMap::new(),
             aborts: Vec::new(),
@@ -508,6 +511,19 @@ impl Relay {
     pub fn set_lock(&self, machine: i64, lock: LockState) {
         if let Some(line) = self.lock().lines.get_mut(&machine) {
             line.lock = (lock, Instant::now());
+        }
+    }
+
+    /// The program `machine` runs, as its hello said, while its link is open; `None` otherwise,
+    /// or from a program too old to say.
+    pub fn build(&self, machine: i64) -> Option<Build> {
+        self.lock().lines.get(&machine)?.build.clone()
+    }
+
+    /// Keeps `build` as the program `machine` runs, while its link is open.
+    pub fn set_build(&self, machine: i64, build: Option<Build>) {
+        if let Some(line) = self.lock().lines.get_mut(&machine) {
+            line.build = build;
         }
     }
 

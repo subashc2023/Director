@@ -72,6 +72,10 @@ pub enum FromMachine {
         /// `Off` from a program too old to have a lock.
         #[serde(default)]
         lock: LockState,
+        /// The program's own build; `None` from a program too old to say, which can't update
+        /// itself, or one that couldn't read its own file. An older server ignores it.
+        #[serde(default)]
+        build: Option<Build>,
     },
     /// What the machine shares now, and how its lock stands, after its config changed under it
     /// (`share`, `unshare`, `shell`, `lock`, or an edit); no shares while the config doesn't
@@ -1391,11 +1395,16 @@ pub(crate) mod tests {
                 }),
                 shares: shares.clone(),
                 lock: LockState::Unlocked { for_secs: 60 },
+                build: Some(Build {
+                    target: "linux-x86_64".to_owned(),
+                    sha256: "ab".repeat(32),
+                }),
             },
             FromMachine::Hello {
                 models: None,
                 shares: vec![],
                 lock: LockState::Off,
+                build: None,
             },
             FromMachine::Changed {
                 shares,
@@ -1431,11 +1440,12 @@ pub(crate) mod tests {
             let back: FromMachine = serde_json::from_str(&json).unwrap();
             assert_eq!(serde_json::to_string(&back).unwrap(), json);
         }
-        // An older program's hello reports no shares.
+        // An older program's hello reports no shares, and no build.
         let old = serde_json::json!({ "type": "hello", "models": null });
         assert!(matches!(
             serde_json::from_value(old).unwrap(),
-            FromMachine::Hello { models: None, shares, lock: LockState::Off } if shares.is_empty()
+            FromMachine::Hello { models: None, shares, lock: LockState::Off, build: None }
+                if shares.is_empty()
         ));
         // A model call's body: its id, then its bytes; too short to hold an id, it is refused.
         let frame = body_frame(0x0102_0304_0506_0708, b"data: {}\n\n");

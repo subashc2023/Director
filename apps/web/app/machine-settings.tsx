@@ -4,6 +4,7 @@ import type { DownloadTarget } from "./bindings/DownloadTarget";
 import type { JoinCode } from "./bindings/JoinCode";
 import type { Machine } from "./bindings/Machine";
 import type { MachineUpdate } from "./bindings/MachineUpdate";
+import type { Program } from "./bindings/Program";
 import { downloadPath, guessTarget, joinLines, TARGET_LABELS } from "./machine-downloads";
 import { LockButton, timeLeft } from "./machine-lock";
 import { HARNESS_LABELS } from "./harnesses";
@@ -14,10 +15,18 @@ import { formatDateTime } from "./usage";
 /** How often the list reloads while the tab is open, so a machine that joins or stops shows. */
 const REFRESH_MS = 5000;
 
+/** What a machine's row says of its program, against the build this server offers for it. */
+const PROGRAM_LABELS: Record<Exclude<Program, "no_build">, string> = {
+  same: "Up to date",
+  differs: "Out of date",
+  too_old: "Update by hand once",
+};
+
 
 /**
  * Settings → Machines: the computers running `director-machine` whose folders chats can work in,
- * whether each is online and offers models, what each shares (whole drives tagged), the MCP
+ * whether each is online and offers models, whether it runs the server's own build of the
+ * program, what each shares (whole drives tagged), the MCP
  * servers it runs with their tool counts and problems, its lock with Unlock or Lock now, the teams
  * its models are shared with, and how to add one, with the server's own builds of the program
  * when it offers them. Shares, MCP servers and the lock itself are set on the machine. Removing one stops its token at once, its chats lose their
@@ -149,6 +158,11 @@ function MachineRow({ machine, onChange }: { machine: Machine; onChange: () => v
               {machine.lock.state === "locked" ? "Locked" : `Unlocked · ${timeLeft(machine.lock.for_secs)}`}
             </span>
             <LockButton machine={machine} onChange={onChange} />
+          </div>
+        )}
+        {machine.program && machine.program !== "no_build" && (
+          <div className={machine.program === "same" ? "muted small" : "small"}>
+            {PROGRAM_LABELS[machine.program]}
           </div>
         )}
         {machine.shares.length > 0 && (

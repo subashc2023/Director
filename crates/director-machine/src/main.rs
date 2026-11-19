@@ -51,8 +51,8 @@ use director_machine::mcp;
 use director_machine::mcp_servers::{self, McpConfig, Servers};
 use director_machine::models::{self, ModelServer};
 use director_machine::protocol::{
-    self, Answer, FromMachine, Join, Joined, Limits, ModelCall, Offered, Op, Reply, Request, Sent,
-    Shared, ToMachine,
+    self, Answer, Build, FromMachine, Join, Joined, Limits, ModelCall, Offered, Op, Reply, Request,
+    Sent, Shared, ToMachine,
 };
 use director_machine::update;
 use futures_util::{SinkExt, StreamExt};
@@ -1229,7 +1229,19 @@ fn run() -> Result<(), String> {
         config.limits()?,
     ));
     let watch = ConfigWatch::new(path, stamp, &config);
-    let started = Started { link, offer };
+    let exe = own_path()?;
+    let build = match update::this_build(&exe) {
+        Ok(build) => Some(build),
+        Err(err) => {
+            eprintln!(
+                "director-machine: can't read this program's own file {} ({err}), so its \
+                 server can't update it",
+                exe.display()
+            );
+            None
+        }
+    };
+    let started = Started { link, offer, build };
     runtime()?.block_on(async {
         let servers = Servers::new(mcp::PROBE_WAIT, mcp_servers::RESTART_EVERY);
         servers.apply(&config.mcp);
@@ -1245,6 +1257,8 @@ struct Started {
     link: String,
     /// The model server this machine offers, if any.
     offer: Option<Offer>,
+    /// This program's build, which each link's hello says; `None` if its file couldn't be read.
+    build: Option<Build>,
 }
 
 /// A running program's view of `machine.json`. It notices a change (the file's modified time
@@ -1547,6 +1561,7 @@ async fn serve_link(
         models: offer.map(|offer| offer.offered),
         shares: watch.shares.clone(),
         lock: lock_state(shared),
+        build: started.build.clone(),
     };
     // The writer has room: nothing else is queued yet.
     let _ = out.send(Sent::Message(hello)).await;
