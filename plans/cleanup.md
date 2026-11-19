@@ -1,9 +1,9 @@
 # The cleanup run
 
-Status: **approved 2026-11-19 with the three picks; built on branch `cleanup` but for C1 and
-the Windows `install` check; not pushed or deployed.** You asked for an extensive cleanup:
-untangling, merging features that are too similar, removing ones that aren't needed, and adding
-ones that would help.
+Status: **approved 2026-11-19 with the three picks; C1 with a migration, as you picked later that
+day. Built on branch `cleanup` but for the Windows `install` check; not pushed or deployed.**
+You asked for an extensive cleanup: untangling, merging features that are too similar, removing
+ones that aren't needed, and adding ones that would help.
 
 ## Goal
 
@@ -466,8 +466,11 @@ checkpoint after each phase, with Progress filled in.
     Unix. `pnpm check` on this PC doesn't compile the Unix half, so those steps also run `cargo
     test -p director-machine` in the release script's pinned Rust image. That needs Docker
     running, which it isn't right now.
-- **Rollback:** every commit reverts on its own. There's no migration (unless you pick the view),
-  and no new dependency.
+- **Rollback:** every commit reverts on its own, and there's no new dependency. The one migration
+  is C1's (50). Once it has run, an older build refuses the database, so a rollback after a
+  healthy start means `restore.sh` with `upgrade.sh`'s pre-upgrade snapshot (losing what was
+  written since) or a fix forward. `upgrade.sh` restores that snapshot itself if the new build
+  fails its health check.
 - **What you'll see:**
   - OpenRouter's pages become a panel in Settings → Providers, and their old links show Not found;
   - agents no longer have `usage_openrouter_credits`;
@@ -598,5 +601,21 @@ checkpoint after each phase, with Progress filled in.
     an Agents page with a hired tree.
   - Headless Edge on a fresh profile first synced the Windows profile's extensions; the walk
     then ran with `--disable-extensions --disable-sync`.
-- **Still open:** C1 (your call), the Windows `install` check on TOWER (your OK), then the push
-  and the deploy (your OK at that time).
+- **C1** (b039c7b, 998fbcd), with a migration, your pick:
+  - **First commit, tests only:** tests that used the tool as "any tool" moved to `wiki_list`
+    and the Wake toolset, each still checking what it did.
+  - **Second commit, the removal:** the tool, its toolset, `get_budget` in `RENAMED`, its report
+    code and 3 tests, the manual's lines, and the OpenRouter client `Chat` held only for it (11
+    `Chat::new` callers).
+  - **Migration 50** strips `usage` from stored hidden lists, and `usage_openrouter_credits` from
+    stored policy maps, in `director_settings` and `chat_sessions`.
+    - Its test failed before the migration, with the rows unchanged, and passes after.
+    - Migration 41's test opens at the latest version, so its fixture now hides `files`.
+    - Agent types needed nothing: their parser already leaves out a tool Director doesn't have,
+      with a note.
+  - `pnpm check` passed: 866 directord tests, 151 + 21 + 1 for director-machine, 74 web.
+  - **Not run on a copy of the real database.**
+  - **The manual test has a gap:** it checks `<toolset>_<verb>` words only for toolsets that
+    exist, so the stale manual line passed it.
+- **Still open:** the Windows `install` check on TOWER (your OK), then the push and the deploy
+  (your OK at that time). The deploy now runs migration 50 on the box's database.
