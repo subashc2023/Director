@@ -1,0 +1,155 @@
+import { useState } from "react";
+import { Link } from "react-router";
+import { api, json } from "./api";
+import type { WikiPage } from "./bindings/WikiPage";
+import type { WikiRevisions } from "./bindings/WikiRevisions";
+import { formatDateTime } from "./format";
+import { errorText, Loaded, useLoad } from "./load";
+import { Markdown } from "./markdown-view";
+import { useShell } from "./shell-state";
+
+/** What deleting a page is called, and what the user is asked first. */
+export interface PageRemoval {
+  label: string;
+  confirm: string;
+}
+
+/**
+ * One wiki page of `team`: its text as markdown (`Markdown`, never as HTML), an editor, and its
+ * history. A page that doesn't exist yet opens in the editor. A save is made against the revision
+ * loaded, so one made over another's change is refused, not lost. `onSaved` runs after a save,
+ * `onRemoved` after `remove` deleted the page (history stays); without `remove` the page can't be
+ * deleted from here. The wiki's page and the Prompt tab's notes and types use it.
+ */
+export function PageEditor({
+  team,
+  path,
+  remove,
+  onSaved,
+  onRemoved,
+}: {
+  team: number;
+  path: string;
+  remove?: PageRemoval;
+  onSaved?: () => void;
+  onRemoved?: () => void;
+}) {
+  const base = `/teams/${team}/wiki`;
+  const query = `path=${encodeURIComponent(path)}`;
+  const [page, reload] = useLoad<WikiPage>(`${base}/page?${query}`);
+  const { wikiSaved } = useShell();
+  const [draft, setDraft] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [history, setHistory] = useState(false);
+  const missing = page.status === "error" && page.message.startsWith("there is no page");
+  if (page.status === "loading" || (page.status === "error" && !missing)) {
+    return <Loaded what="the page" state={page} retry={reload} />;
+  }
+  const current = page.status === "ready" ? page.data : null;
+  const editing = draft ?? (current === null ? "" : null);
+  const save = async (text: string) => {
+    setError(null);
+    try {
+      await api<WikiPage>(`${base}/page?${query}`, json("PUT", { text, revision: current?.revision ?? null }));
+      setDraft(null);
+      reload();
+      wikiSaved();
+      onSaved?.();
+    } catch (cause) {
+      setError(errorText(cause));
+    }
+  };
+  const removePage = async () => {
+    if (current === null || remove === undefined || !window.confirm(remove.confirm)) return;
+    try {
+      await api(`${base}/page?${query}&revision=${current.revision}`, { method: "DELETE" });
+      wikiSaved();
+      onRemoved?.();
+    } catch (cause) {
+      setError(errorText(cause));
+    }
+  };
+  return (
+    <>
+      {current !== null && (
+        <p className="muted small">
+          {current.read_only ? (
+            "Director's manual, read only"
+          ) : (
+            <>
+              Revision {current.revision}, {formatDateTime(current.updated_at)}
+            </>
+          )}
+        </p>
+      )}
+      {error && (
+        <p role="alert" className="error">
+          {error}
+        </p>
+      )}
+      {editing === null ? (
+        <>
+          {current !== null && (
+            <div className="wiki-text md">
+              <Markdown text={current.text} />
+            </div>
+          )}
+          {!current?.read_only && (
+            <div className="row">
+              <button type="button" onClick={() => setDraft(current?.text ?? "")}>
+                Edit
+              </button>
+              <button type="button" onClick={() => setHistory(!history)} aria-expanded={history}>
+                History
+              </button>
+              {remove !== undefined && (
+                <button type="button" className="danger" onClick={() => void removePage()}>
+                  {remove.label}
+                </button>
+              )}
+            </div>
+          )}
+        </>
+      ) : (
+        <form
+          onSubmit={(event) => {
+            event.preventDefault();
+            void save(editing);
+          }}
+        >
+          <textarea aria-label={`${path}'s text`} rows={20} value={editing} onChange={(event) => setDraft(event.target.value)} />
+          <div className="row">
+            <button type="submit">Save</button>
+            {current !== null && (
+              <button type="button" onClick={() => setDraft(null)}>
+                Cancel
+              </button>
+            )}
+          </div>
+        </form>
+      )}
+      {history && current !== null && <History url={`${base}/revisions?${query}`} key={current.revision} />}
+    </>
+  );
+}
+
+function History({ url }: { url: string }) {
+  const [revisions, reload] = useLoad<WikiRevisions>(url);
+  const [shown, setShown] = useState<number | null>(null);
+  if (revisions.status !== "ready") return <Loaded what="the history" state={revisions} retry={reload} />;
+  return (
+    <ol className="wiki-history" aria-label="History">
+      {revisions.data.revisions.map((done) => (
+        <li key={done.revision}>
+          <button type="button" className="link" onClick={() => setShown(shown === done.revision ? null : done.revision)}>
+            Revision {done.revision}
+          </button>{" "}
+          {done.text === null ? "deleted by" : "by"}{" "}
+          {done.agent === null ? (done.by ?? "someone gone") : <Link to={`/chat/${done.agent}`}>{done.by ?? `agent #${done.agent}`}</Link>},{" "}
+          {formatDateTime(done.created_at)}
+          {shown === done.revision && done.text !== null && <pre className="wiki-text">{done.text}</pre>}
+        </li>
+      ))}
+    </ol>
+  );
+}
