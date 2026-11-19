@@ -195,7 +195,7 @@ pub(crate) fn server_origin(raw: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::link_url;
+    use crate::link::link_url;
 
     #[test]
     fn the_server_is_https_or_plain_http_to_this_computer_only() {
