@@ -14,7 +14,7 @@ import type { UpdateProfile } from "./bindings/UpdateProfile";
 import type { User } from "./bindings/User";
 import { errorText, Loaded, useLoad } from "./load";
 import { createPasskey } from "./passkey";
-import { formatDateTime } from "./usage";
+import { formatDateTime } from "./format";
 import { useSubmit, value } from "./form";
 
 export function AccountSettings({

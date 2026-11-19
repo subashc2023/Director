@@ -14,7 +14,7 @@ import type { User } from "./bindings/User";
 import { CopyField } from "./copy";
 import { Loaded, useAction, useLoad } from "./load";
 import { useShell } from "./shell-state";
-import { formatDateTime } from "./usage";
+import { formatDateTime } from "./format";
 
 const ROLE_LABEL: Record<Role, string> = { owner: "Owner", admin: "Admin", member: "Member" };
 

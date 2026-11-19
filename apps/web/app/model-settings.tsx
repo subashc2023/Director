@@ -10,7 +10,7 @@ import { EstimateInfo } from "./estimate-info";
 import { Loaded, useLoad, useSaved, type SavedSpec } from "./load";
 import { MACHINE_PROVIDER, modelSource, sameChoice, tierChoices } from "./model-picker";
 import { isShown, setScope, tri, type Scope, type Tri } from "./model-visibility";
-import { formatPrice } from "./usage";
+import { formatPrice } from "./money";
 import { providerReady, useShell } from "./shell-state";
 
 /**

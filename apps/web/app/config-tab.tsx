@@ -4,8 +4,8 @@ import type { AgentRole } from "./bindings/AgentRole";
 import type { ProviderModel } from "./bindings/ProviderModel";
 import { EstimateInfo } from "./estimate-info";
 import { MACHINE_PROVIDER, machineLabel } from "./model-picker";
-import { formatUsd } from "./money";
-import { formatPrice, formatTokens } from "./usage";
+import { formatUsd, formatPrice } from "./money";
+import { compactTokens } from "./format";
 import { useShell, type ChatView } from "./shell-state";
 import { ContextSections } from "./context-tab";
 import { Loaded } from "./load";
@@ -169,7 +169,7 @@ function ModelFacts({ model, provider, estimated }: { model: ProviderModel; prov
       </div>
       <div>
         <dt>Context</dt>
-        <dd>{model.context_length === null ? "unknown" : `${formatTokens(model.context_length)} tokens`}</dd>
+        <dd>{model.context_length === null ? "unknown" : `${compactTokens(model.context_length)} tokens`}</dd>
       </div>
       <div>
         <dt>Input / output, per 1M tokens</dt>

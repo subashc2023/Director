@@ -1,3 +1,4 @@
+import type { Price } from "./bindings/Price";
 import type { UsdNanos } from "./bindings/UsdNanos";
 
 const NANOS_PER_USD = 1e9;
@@ -30,4 +31,20 @@ export function formatCost(nanos: UsdNanos): string {
   // Rounded first, so 99.6¢ becomes "$1.00" rather than "100¢".
   const roundedCents = Number((nanos / NANOS_PER_CENT).toPrecision(2));
   return Math.abs(roundedCents) < 100 ? `${twoDigits.format(roundedCents)}¢` : cents.format(nanos / NANOS_PER_USD);
+}
+
+const perMillion = new Intl.NumberFormat("en-US", {
+  style: "currency",
+  currency: "USD",
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 4,
+});
+
+/** "$3.00", "$0.0833", "free", or "varies", for a price per million tokens. */
+export function formatPrice(price: Price): string {
+  if (price.kind === "Variable") return "varies";
+  const nanos: UsdNanos = price.usd_nanos;
+  if (nanos === 0) return "free";
+  // Below $0.0001 four decimals would read as "$0.00"; show two significant digits instead.
+  return nanos < 100_000 ? formatUsd(nanos) : perMillion.format(nanos / 1e9);
 }

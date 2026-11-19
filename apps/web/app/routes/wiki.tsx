@@ -3,7 +3,7 @@ import { Link, useNavigate } from "react-router";
 import { api, json } from "../api";
 import type { WikiPage } from "../bindings/WikiPage";
 import type { WikiRevisions } from "../bindings/WikiRevisions";
-import { formatDateTime } from "../usage";
+import { formatDateTime } from "../format";
 import { errorText, Loaded, useLoad } from "../load";
 import { Markdown } from "../markdown-view";
 import { openLeft, usePrefs } from "../prefs";

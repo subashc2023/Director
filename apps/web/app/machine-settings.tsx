@@ -13,7 +13,7 @@ import { LockButton, timeLeft } from "./machine-lock";
 import { HARNESS_LABELS } from "./harnesses";
 import { errorText, Loaded, useAction } from "./load";
 import { useShell } from "./shell-state";
-import { formatDateTime } from "./usage";
+import { formatDateTime } from "./format";
 
 /** How often the list reloads while the tab is open, so a machine that joins or stops shows. */
 const REFRESH_MS = 5000;

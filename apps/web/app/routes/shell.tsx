@@ -14,7 +14,7 @@ import {
 } from "../prefs";
 import { RightCorner, RightSidebar } from "../right-sidebar";
 import { SettingsDialog } from "../settings-dialog";
-import { formatDateTime } from "../usage";
+import { formatDateTime } from "../format";
 import { useShell, ShellProvider } from "../shell-state";
 import type { Route } from "./+types/shell";
 

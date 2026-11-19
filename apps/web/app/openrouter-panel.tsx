@@ -4,7 +4,8 @@ import type { Budget } from "./bindings/Budget";
 import type { KeyStatus } from "./bindings/KeyStatus";
 import { formatUsd } from "./money";
 import { Loaded, useLoad, type Loadable } from "./load";
-import { formatDateTime, SpendCells } from "./usage";
+import { SpendCells } from "./usage";
+import { formatDateTime } from "./format";
 
 /**
  * What OpenRouter lets `team` spend with its keys, read live: the credit balance and this key's

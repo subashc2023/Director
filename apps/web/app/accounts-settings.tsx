@@ -4,7 +4,7 @@ import type { ResetLink } from "./bindings/ResetLink";
 import type { User } from "./bindings/User";
 import { CopyField } from "./copy";
 import { Loaded, useAction, useLoad } from "./load";
-import { formatDateTime } from "./usage";
+import { formatDateTime } from "./format";
 
 /**
  * The server's accounts, for its owner alone: a reset link for anyone who lost their password.
