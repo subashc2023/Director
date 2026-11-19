@@ -1400,7 +1400,7 @@ pub fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "models_pick".into(),
-            description: "See which models you may use are the best value for a kind of job, scored on LMArena's public leaderboards: the cheapest good one first, then each dearer one only if clearly better, with prices. Copy a row's model into agents_delegate or llm_map as it is. agent is a hire that works with tools over many steps.".into(),
+            description: "See which models you may use are the best value for a kind of job, scored on LMArena's public leaderboards: the cheapest good one first, then each dearer one only if clearly better, with prices. Copy a row's model into agents_delegate or llm_map as it is. agent is a hire that works with tools over many steps; the others are LMArena's boards and the text board's categories, languages and industries.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {

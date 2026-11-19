@@ -131,6 +131,8 @@ mod tests {
             score: low.map(|low| Score {
                 name: format!("{model} (High)"),
                 low,
+                votes: 1_000.0,
+                from_overall: false,
                 usd_per_task: None,
                 output_tokens_per_task: None,
             }),

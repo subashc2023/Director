@@ -61,8 +61,10 @@ impl Chat {
             },
         }
         let picked = picking::frontier(candidates, task.board.threshold());
+        // As precise as the threshold that tells two scores apart.
         let shown = |low: f64| match task.board {
             arena::Board::Agent => (low * 1_000.0).round() / 1_000.0,
+            _ => low.round(),
         };
         let best = picked
             .options
@@ -79,6 +81,9 @@ impl Chat {
                     row["arena"] = json!(score.name);
                     row["score"] = json!(shown(score.low));
                     row["gap"] = json!(shown(score.low - best));
+                    if score.from_overall {
+                        row["from_overall"] = json!(true);
+                    }
                     if let Some(usd) = score.usd_per_task {
                         row["arena_usd_per_task"] = json!(format!("{usd:.3}"));
                     }
@@ -99,6 +104,15 @@ impl Chat {
             notes.push(format!(
                 "{} rated models have no fixed price, so they aren't ranked",
                 picked.unpriced
+            ));
+        }
+        let mut shown_scores = picked.options.iter().filter_map(|o| o.score.as_ref());
+        if shown_scores.any(|score| score.from_overall) {
+            notes.push(format!(
+                "from_overall: the model has under {} votes for {}, so its score is the board's \
+                 overall",
+                arena::MIN_VOTES,
+                task.name
             ));
         }
         let result = json!({

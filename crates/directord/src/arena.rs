@@ -7,7 +7,7 @@
 //! async threads, into the types below; one that doesn't parse, or panics the parser, is an
 //! error. Each board is kept in memory and read again once it is a day old (`Arena::scores`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -42,9 +42,21 @@ const MAX_ROWS: usize = 200_000;
 /// Longest model name or category a board may hold. The longest name is 53 characters today.
 const MAX_TEXT_CHARS: usize = 200;
 
-/// A board this module reads.
+/// A model's row in a category with fewer votes than this isn't used: its row in the board's
+/// overall stands in (Pi's threshold).
+pub const MIN_VOTES: f64 = 300.0;
+/// The category every board has, with every model it rates.
+const OVERALL: &str = "overall";
+
+/// A board this module reads: style controlled where LMArena publishes both, as its own
+/// leaderboard shows them (`plans/model-picking.md`, option 1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Board {
+    Text,
+    Vision,
+    Document,
+    Search,
+    Webdev,
     /// Runs with tools over many steps, in the arena's own harness.
     Agent,
 }
@@ -53,6 +65,11 @@ impl Board {
     /// Its folder in the dataset.
     fn folder(self) -> &'static str {
         match self {
+            Board::Text => "text_style_control",
+            Board::Vision => "vision_style_control",
+            Board::Document => "document_style_control",
+            Board::Search => "search_style_control",
+            Board::Webdev => "webdev",
             Board::Agent => "agent",
         }
     }
@@ -60,6 +77,11 @@ impl Board {
     /// What a result calls it.
     pub fn label(self) -> &'static str {
         match self {
+            Board::Text => "text, style controlled",
+            Board::Vision => "vision, style controlled",
+            Board::Document => "document, style controlled",
+            Board::Search => "search, style controlled",
+            Board::Webdev => "webdev",
             Board::Agent => "agent",
         }
     }
@@ -70,6 +92,10 @@ impl Board {
             Board::Agent => {
                 "the lower bound of the model's agent score on LMArena's runs; higher is better"
             }
+            _ => {
+                "the lower bound of the model's arena Elo for this task, from people voting \
+                 between two replies; 20 points is about a 53% win rate"
+            }
         }
     }
 
@@ -77,6 +103,7 @@ impl Board {
     pub fn threshold(self) -> f64 {
         match self {
             Board::Agent => 0.002,
+            _ => 2.0,
         }
     }
 
@@ -84,6 +111,15 @@ impl Board {
     fn low_column(self) -> &'static str {
         match self {
             Board::Agent => "score_ci_lower",
+            _ => "rating_lower",
+        }
+    }
+
+    /// The column counting what a score rests on.
+    fn count_column(self) -> &'static str {
+        match self {
+            Board::Agent => "observation_count",
+            _ => "vote_count",
         }
     }
 }
@@ -96,12 +132,60 @@ pub struct Task {
     pub category: &'static str,
 }
 
-/// The tasks, in the tool's order.
-pub const TASKS: &[Task] = &[Task {
-    name: "agent",
-    board: Board::Agent,
-    category: "overall",
-}];
+const fn on(board: Board, name: &'static str, category: &'static str) -> Task {
+    Task {
+        name,
+        board,
+        category,
+    }
+}
+
+/// The tasks, in the tool's order: the boards' own, then the text board's categories. Of its 29,
+/// english, non_english, hard_prompts_english and exclude_ties are left out: they aren't kinds of
+/// job.
+pub const TASKS: &[Task] = &[
+    on(Board::Agent, "agent", OVERALL),
+    on(Board::Webdev, "webdev", OVERALL),
+    on(Board::Document, "document", OVERALL),
+    on(Board::Search, "search", OVERALL),
+    on(Board::Vision, "vision", OVERALL),
+    on(Board::Vision, "vision/ocr", "ocr"),
+    on(Board::Vision, "vision/diagram", "diagram"),
+    on(Board::Text, "overall", OVERALL),
+    on(Board::Text, "coding", "coding"),
+    on(Board::Text, "math", "math"),
+    on(Board::Text, "creative_writing", "creative_writing"),
+    on(
+        Board::Text,
+        "instruction_following",
+        "instruction_following",
+    ),
+    on(Board::Text, "hard_prompts", "hard_prompts"),
+    on(Board::Text, "expert", "expert"),
+    on(Board::Text, "multi_turn", "multi_turn"),
+    on(Board::Text, "longer_query", "longer_query"),
+    on_text("industry_business_and_management_and_financial_operations"),
+    on_text("industry_entertainment_and_sports_and_media"),
+    on_text("industry_legal_and_government"),
+    on_text("industry_life_and_physical_and_social_science"),
+    on_text("industry_mathematical"),
+    on_text("industry_medicine_and_healthcare"),
+    on_text("industry_software_and_it_services"),
+    on_text("industry_writing_and_literature_and_language"),
+    on_text("chinese"),
+    on_text("french"),
+    on_text("german"),
+    on_text("japanese"),
+    on_text("korean"),
+    on_text("polish"),
+    on_text("russian"),
+    on_text("spanish"),
+];
+
+/// A text board category, as the task of the same name.
+const fn on_text(category: &'static str) -> Task {
+    on(Board::Text, category, category)
+}
 
 /// The task called `name`.
 pub fn task(name: &str) -> Option<&'static Task> {
@@ -115,6 +199,11 @@ pub struct Score {
     pub name: String,
     /// The lower bound of its confidence interval (`Board::scale`).
     pub low: f64,
+    /// What it rests on: people's votes, or on the agent board, observed runs.
+    pub votes: f64,
+    /// Its row in the board's overall, standing in for its row in the task's category, which has
+    /// fewer than `MIN_VOTES` or is missing.
+    pub from_overall: bool,
     /// The agent board's median cost of a task in dollars, at the arena's prices, when it says.
     pub usd_per_task: Option<f64>,
     /// The agent board's median output tokens per task, when it says.
@@ -138,13 +227,29 @@ pub struct TaskScores {
 }
 
 impl TaskScores {
+    /// `task`'s rows of `read`: each model's in its category, or where that has fewer than
+    /// `MIN_VOTES` or none, its row in the board's overall.
     fn new(task: &Task, read: &Read) -> Self {
-        let scores: Vec<Score> = read
-            .rows
-            .iter()
-            .filter(|(category, _)| category == task.category)
-            .map(|(_, score)| score.clone())
+        let rows = |category: &'static str| {
+            let rows = read.rows.iter();
+            rows.filter(move |(of, _)| of == category)
+                .map(|(_, score)| score)
+        };
+        let mut scores: Vec<Score> = rows(task.category)
+            .filter(|score| task.category == OVERALL || score.votes >= MIN_VOTES)
+            .cloned()
             .collect();
+        if task.category != OVERALL {
+            let rated: HashSet<&str> = scores.iter().map(|score| score.name.as_str()).collect();
+            let stand_ins: Vec<Score> = rows(OVERALL)
+                .filter(|overall| !rated.contains(overall.name.as_str()))
+                .map(|overall| Score {
+                    from_overall: true,
+                    ..overall.clone()
+                })
+                .collect();
+            scores.extend(stand_ins);
+        }
         let mut by_key: HashMap<String, Vec<usize>> = HashMap::new();
         for (i, score) in scores.iter().enumerate() {
             let full = key(&score.name);
@@ -530,6 +635,7 @@ fn parse(board: Board, file: Bytes) -> Result<Read, String> {
         "category",
         "leaderboard_publish_date",
         board.low_column(),
+        board.count_column(),
     ];
     if board == Board::Agent {
         wanted.extend(["cost_per_task_p50", "output_tokens_per_task_p50"]);
@@ -565,17 +671,19 @@ fn parse(board: Board, file: Bytes) -> Result<Read, String> {
         if date > published {
             published = date;
         }
-        let low = number(board.low_column())?
-            .ok_or_else(|| format!("row {i}: {} is empty", board.low_column()))?;
+        let needed = |column| number(column)?.ok_or_else(|| format!("row {i}: {column} is empty"));
         let (usd_per_task, output_tokens_per_task) = match board {
             Board::Agent => (
                 number("cost_per_task_p50")?,
                 number("output_tokens_per_task_p50")?,
             ),
+            _ => (None, None),
         };
         let score = Score {
             name: text("model_name")?,
-            low,
+            low: needed(board.low_column())?,
+            votes: needed(board.count_column())?,
+            from_overall: false,
             usd_per_task,
             output_tokens_per_task,
         };
@@ -714,11 +822,23 @@ pub(crate) mod tests {
             Column::Text("category", vec!["overall"; rows.len()]),
             Column::Text("leaderboard_publish_date", dates),
             Column::Double("score_ci_lower", rows.iter().map(|r| Some(r.1)).collect()),
+            Column::Double("observation_count", vec![Some(5_000.0); rows.len()]),
             Column::Double("cost_per_task_p50", rows.iter().map(|r| r.2).collect()),
             Column::Double(
                 "output_tokens_per_task_p50",
                 rows.iter().map(|r| r.3).collect(),
             ),
+        ])
+    }
+
+    /// A text board of `(category, name, score, votes)` rows, published 2026-11-18.
+    pub(crate) fn text_file(rows: &[(&str, &str, f64, f64)]) -> Vec<u8> {
+        board_file(&[
+            Column::Text("model_name", rows.iter().map(|r| r.1).collect()),
+            Column::Text("category", rows.iter().map(|r| r.0).collect()),
+            Column::Text("leaderboard_publish_date", vec!["2026-11-18"; rows.len()]),
+            Column::Double("rating_lower", rows.iter().map(|r| Some(r.2)).collect()),
+            Column::Double("vote_count", rows.iter().map(|r| Some(r.3)).collect()),
         ])
     }
 
@@ -743,12 +863,16 @@ pub(crate) mod tests {
                 &Score {
                     name: "Claude Fable 5.2 (Max)".into(),
                     low: 0.245,
+                    votes: 5_000.0,
+                    from_overall: false,
                     usd_per_task: Some(9.16),
                     output_tokens_per_task: Some(41_000.0),
                 },
                 &Score {
                     name: "Hy4 preview".into(),
                     low: -0.012,
+                    votes: 5_000.0,
+                    from_overall: false,
                     usd_per_task: None,
                     output_tokens_per_task: None,
                 }
@@ -757,28 +881,82 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_number_reads_the_same_as_a_float_or_an_integer() {
-        let file = |tokens| {
+    fn a_count_reads_the_same_as_a_float_or_an_integer() {
+        // The text board writes its vote counts as floats, the vision board as integers.
+        let file = |votes| {
             board_file(&[
                 Column::Text("model_name", vec!["M"]),
                 Column::Text("category", vec!["overall"]),
                 Column::Text("leaderboard_publish_date", vec!["2026-11-18"]),
-                Column::Double("score_ci_lower", vec![Some(0.1)]),
-                Column::Double("cost_per_task_p50", vec![Some(1.5)]),
-                tokens,
+                Column::Double("rating_lower", vec![Some(1400.5)]),
+                votes,
             ])
         };
-        let tokens = |file: Vec<u8>| {
-            let read = parse(Board::Agent, file.into()).unwrap();
-            read.rows[0].1.output_tokens_per_task
+        let votes = |file: Vec<u8>| parse(Board::Vision, file.into()).unwrap().rows[0].1.votes;
+        let float = file(Column::Double("vote_count", vec![Some(4266.0)]));
+        let integer = file(Column::Long("vote_count", vec![Some(4266)]));
+        assert_eq!(votes(float), 4266.0);
+        assert_eq!(votes(integer), 4266.0);
+    }
+
+    fn score(name: &str, low: f64, votes: f64) -> Score {
+        Score {
+            name: name.into(),
+            low,
+            votes,
+            from_overall: false,
+            usd_per_task: None,
+            output_tokens_per_task: None,
+        }
+    }
+
+    #[test]
+    fn a_category_row_with_too_few_votes_gives_way_to_the_overall_one() {
+        let rows = [
+            ("overall", "A", 1400.0, 5_000.0),
+            ("overall", "B", 1300.0, 5_000.0),
+            ("overall", "C", 1200.0, 5_000.0),
+            ("coding", "A", 1450.0, 300.0),
+            ("coding", "B", 1500.0, 299.0),
+            ("math", "C", 1350.0, 1_000.0),
+        ];
+        let read = Read {
+            published: "2026-11-18".into(),
+            rows: rows
+                .iter()
+                .map(|&(category, name, low, votes)| (category.into(), score(name, low, votes)))
+                .collect(),
         };
-        let float = file(Column::Double(
-            "output_tokens_per_task_p50",
-            vec![Some(4.0)],
-        ));
-        let integer = file(Column::Long("output_tokens_per_task_p50", vec![Some(4)]));
-        assert_eq!(tokens(float), Some(4.0));
-        assert_eq!(tokens(integer), Some(4.0));
+        let got = |task: &str| -> Vec<(String, f64, bool)> {
+            let scores = TaskScores::new(self::task(task).unwrap(), &read).scores;
+            let got = scores.into_iter();
+            got.map(|s| (s.name, s.low, s.from_overall)).collect()
+        };
+        let row = |name: &str, low, from_overall| (name.to_owned(), low, from_overall);
+        assert_eq!(
+            got("coding"),
+            [
+                row("A", 1450.0, false),
+                row("B", 1300.0, true),
+                row("C", 1200.0, true)
+            ]
+        );
+        assert_eq!(
+            got("overall"),
+            [
+                row("A", 1400.0, false),
+                row("B", 1300.0, false),
+                row("C", 1200.0, false)
+            ]
+        );
+    }
+
+    #[test]
+    fn every_task_has_a_name_of_its_own() {
+        let mut names: Vec<&str> = TASKS.iter().map(|task| task.name).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), TASKS.len());
     }
 
     #[test]
@@ -803,6 +981,7 @@ pub(crate) mod tests {
             Column::Text("category", vec!["overall"]),
             Column::Text("leaderboard_publish_date", vec!["2026-11-18"]),
             Column::Double("score_ci_lower", vec![Some(0.1)]),
+            Column::Double("observation_count", vec![Some(1.0)]),
             Column::Double("cost_per_task_p50", vec![None]),
             Column::Double("output_tokens_per_task_p50", vec![None]),
         ]);
@@ -939,15 +1118,7 @@ pub(crate) mod tests {
             published: "2026-11-18".into(),
             rows: rows
                 .iter()
-                .map(|&(name, low)| {
-                    let score = Score {
-                        name: name.into(),
-                        low,
-                        usd_per_task: None,
-                        output_tokens_per_task: None,
-                    };
-                    ("overall".to_owned(), score)
-                })
+                .map(|&(name, low)| ("overall".to_owned(), score(name, low, 1_000.0)))
                 .collect(),
         };
         TaskScores::new(AGENT, &read)
@@ -1033,7 +1204,7 @@ pub(crate) mod tests {
         let mut file = two_models();
         let at = file.len() - 463;
         assert_eq!(
-            file[at], 0x84,
+            file[at], 0x8a,
             "the file changed: find another byte that panics"
         );
         file[at] = 0xff;

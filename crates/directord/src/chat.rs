@@ -14636,6 +14636,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn models_pick_scores_a_text_task_in_whole_points_and_marks_an_overall_stand_in() {
+        let board = arena::tests::text_file(&[
+            ("overall", "Claude Fable 5.2 (Max)", 1500.4, 9_000.0),
+            ("overall", "Hy4 preview", 1380.6, 4_000.0),
+            ("coding", "Claude Fable 5.2 (Max)", 1520.2, 2_000.0),
+            ("coding", "Hy4 preview", 1450.0, 120.0),
+        ]);
+        let arena = FakeEndpoint::start(vec![arena::tests::board_reply(board)]).await;
+        let catalog = catalog_of(&[
+            ("vendor/model", "Vendor: Model", "0.000001", true),
+            (
+                "anthropic/claude-fable-5.2",
+                "Anthropic: Claude Fable 5.2",
+                "0.000015",
+                true,
+            ),
+            ("tencent/hy4", "Tencent: Hy4", "0.0000001", true),
+        ]);
+        let script = vec![
+            calls_reply(&[("c1", "models_pick", r#"{"task":"coding"}"#)]),
+            text_reply("Picked."),
+        ];
+        let h = picking_harness(catalog, script, &arena).await;
+
+        let got = results(&h.say("Which model for code?").await);
+        let pick: Value = serde_json::from_str(&got[0].1).unwrap();
+        assert_eq!(pick["board"], "text, style controlled");
+        let options = &pick["options"];
+        // Its 120 coding votes are too few: the overall's 1380.6 stands in, not 1450.
+        assert_eq!(options[0]["model"]["model"], "tencent/hy4");
+        assert_eq!(options[0]["score"], 1381.0);
+        assert_eq!(options[0]["gap"], -140.0);
+        assert_eq!(options[0]["from_overall"], true);
+        assert_eq!(options[1]["model"]["model"], "anthropic/claude-fable-5.2");
+        assert_eq!(options[1]["score"], 1520.0);
+        assert_eq!(options[1].get("from_overall"), None);
+        let note = pick["notes"][0].as_str().unwrap();
+        assert!(note.starts_with("from_overall: the model has under 300 votes for coding"));
+        let path = &arena.seen()[0].path;
+        assert_eq!(path, "/text_style_control/latest-00000-of-00001.parquet");
+    }
+
+    #[tokio::test]
     async fn models_pick_says_when_the_leaderboard_cant_be_read_and_hiring_goes_on() {
         let arena = FakeEndpoint::start(vec![Reply::raw(503, b"busy".to_vec())]).await;
         let script = vec![
