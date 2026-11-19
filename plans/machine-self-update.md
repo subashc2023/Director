@@ -1,7 +1,7 @@
 # Machines that update themselves
 
-Status: **approved 2026-11-19 (UTC) as written; built the same day (see Progress), not pushed or
-deployed.**
+Status: **approved 2026-11-19 (UTC) as written; built, pushed and deployed the same day (see
+Progress). fedora and TOWER still need their last by-hand update.**
 
 ## Goal
 
@@ -324,7 +324,7 @@ Each step leaves `pnpm check` and the tests green.
 
 ## Progress
 
-Built 2026-11-19 (UTC) on direct-providers, local commits, not pushed or deployed:
+Built 2026-11-19 (UTC) on direct-providers, pushed (908a60b..0a1382d) and deployed (below):
 
 | Step | Commit |
 |---|---|
@@ -379,5 +379,13 @@ covers 423, the gate's unit test the order, and the Linux test the read-only fol
 **Found:** a machine with a lock comes back locked after an update, as after any restart; the
 README says so.
 
-**Next, each with your OK:** push; a release and deploy; then one last by-hand update of fedora
-and TOWER to this build. From the next deploy on, Update all.
+**Deployed** 2026-11-19 04:09:23 UTC as director-0.1.0-0a1382d2ef by `upgrade.sh` (snapshot
+pre-upgrade-20261119T040923Z.db; rollback: `upgrade.sh` with director-0.1.0-56e307b441, no
+migrations in between). On the socket the new daemon listened 0.25 s after the old one stopped;
+no 5xx since. `hashed_ms=22` for the two downloads (11.8 MB Windows, 16.2 MB Linux). TOWER
+(machine 2) and fedora (machine 3) relinked within 1.7 s, neither hello carrying a build, and
+`/api/machines` reports both online and `too_old`. Publicly, the page and health answer 200 and
+`/api/machine/download/{target}` 401 without a token, for an unknown target too.
+
+**Next, each with your OK:** one last by-hand update of fedora and TOWER to this build. From the
+next deploy on, Update all.
