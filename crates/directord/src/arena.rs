@@ -359,7 +359,7 @@ static TRAILING_DATE: LazyLock<Regex> = LazyLock::new(|| {
 
 /// The key an arena name is compared by (Pi's `_akey`): `normalized`, without the notes at its
 /// end. "DeepSeek-V4-Pro (High, 20260813)" is `deepseekv4pro`.
-pub fn key(name: &str) -> String {
+fn key(name: &str) -> String {
     normalized(without_notes(name))
 }
 

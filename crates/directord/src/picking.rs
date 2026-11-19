@@ -27,7 +27,8 @@ pub struct Candidate {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Cost {
-    /// Nothing from a budget: a model on the user's machines, or the owner's Ollama.
+    /// Nothing from a budget: a model on the user's machines, the owner's Ollama, or Claude Code
+    /// and Codex on the user's subscriptions.
     Free,
     /// List prices per million prompt and reply tokens.
     Priced { prompt: UsdNanos, reply: UsdNanos },
@@ -62,7 +63,10 @@ impl Mark {
     fn rank(self) -> usize {
         match self {
             Mark::Yours => 0,
-            Mark::Tier(tier) => 1 + Tier::ALL.iter().position(|&t| t == tier).unwrap_or(0),
+            Mark::Tier(tier) => {
+                let place = Tier::ALL.iter().position(|&t| t == tier);
+                1 + place.expect("every tier is in Tier::ALL")
+            }
         }
     }
 }

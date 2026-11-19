@@ -340,8 +340,9 @@ fn rated_local(scores: &TaskScores, id: &str, name: &str) -> Option<arena::Score
 }
 
 /// The Claude Code and Codex models of the user's machines (`own`, each with its last report),
-/// where they run now, scored on `scores`. Claude Code lists some by a family alias ("opus"), so
-/// its display name ("Opus 5.5") scores it, as Anthropic names it.
+/// those whose report names no problem, scored on `scores`, online or not: a hire on an offline
+/// machine waits for it, as any does. Claude Code lists some by a family alias ("opus"), so its
+/// display name ("Opus 5.5") scores it, as Anthropic names it.
 fn harness_models(own: &[(Vec<HarnessReport>, OnMachine)], scores: &TaskScores) -> Vec<Candidate> {
     let mut models = Vec::new();
     for (reports, machine) in own {
