@@ -22,7 +22,7 @@ use crate::chat_completions::ChatError;
 use crate::http::ApiError;
 use crate::inference::{Inference, ProviderModels, list_failure};
 use crate::machines::{self, ModelAccess};
-use crate::openrouter::{self, ModelId};
+use crate::openrouter;
 use crate::pricing;
 use crate::relay::RelayError;
 use crate::teams::Team;
@@ -197,7 +197,7 @@ const REGISTRY: &[ProviderDef] = &[
             KeyDef {
                 name: openrouter::MANAGEMENT_KEY_VAR,
                 label: "Management key",
-                used_for: "Optional. Shows balance and activity.",
+                used_for: "Optional. Shows the balance.",
                 header: None,
             },
         ],
@@ -476,13 +476,13 @@ pub fn check_provider(provider: &str) -> Result<&'static ProviderDef, String> {
 }
 
 /// Whether `model` can be one of `provider`'s model ids; the error is a message for the client.
-/// OpenRouter's are `author/slug` (`openrouter::ModelId`). The others' are 1 to 200 characters
+/// OpenRouter's are `author/slug` (`openrouter::check_model_id`). The others' are 1 to 200 characters
 /// of letters, digits and `._:/@+~-`, which covers `claude-haiku-5-5`, `gpt-5.4-nano` and
 /// Ollama's `llama3.2:3b` or `hf.co/org/model:Q4_K_M`. Whether the model exists is the
 /// provider's to say, on the first call.
 pub fn check_model(provider: &ProviderDef, model: &str) -> Result<(), String> {
     if provider.id == DEFAULT_PROVIDER {
-        return ModelId::parse(model).map(|_| ());
+        return openrouter::check_model_id(model);
     }
     let allowed = |b: u8| b.is_ascii_alphanumeric() || b"._:/@+~-".contains(&b);
     if (1..=MODEL_MAX_CHARS).contains(&model.len()) && model.bytes().all(allowed) {

@@ -329,14 +329,13 @@ impl From<rusqlite::Error> for ApiError {
     }
 }
 
-/// Where OpenRouter's answer goes: 503 when the key isn't set, 504 on a timeout, 404 for an
-/// unknown model, and 502 for everything else that went wrong upstream. The message is safe to
-/// show: it names the variable to fix, never a key.
+/// Where OpenRouter's answer goes: 503 when the key isn't set, 504 on a timeout, and 502 for
+/// everything else that went wrong upstream. The message is safe to show: it names the variable
+/// to fix, never a key.
 impl From<OpenRouterError> for ApiError {
     fn from(err: OpenRouterError) -> Self {
         let status = match err {
             OpenRouterError::NotConfigured { .. } => StatusCode::SERVICE_UNAVAILABLE,
-            OpenRouterError::NotFound => StatusCode::NOT_FOUND,
             OpenRouterError::Timeout => StatusCode::GATEWAY_TIMEOUT,
             OpenRouterError::Rejected { .. }
             | OpenRouterError::Unavailable(_)
@@ -1109,7 +1108,6 @@ mod tests {
             }),
             StatusCode::BAD_GATEWAY
         );
-        assert_eq!(status(OpenRouterError::NotFound), StatusCode::NOT_FOUND);
         assert_eq!(
             status(OpenRouterError::Timeout),
             StatusCode::GATEWAY_TIMEOUT
