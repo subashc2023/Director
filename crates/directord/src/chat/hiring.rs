@@ -1063,3 +1063,1737 @@ fn harness_hire(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use axum::http::Method;
+    use serde_json::Value;
+
+    use super::super::*;
+    use crate::chat::test_support::{
+        Harness, SEARCH, SESSION, agent_budget, app, asks_go_to_the_user, brief_by_hand, call,
+        calls_reply, delta, gated, give_folder, harness, hire, kinds, make_foreman, notice_text,
+        patch_tools, paused_of, read_prices_from_the_fake, read_prices_from_the_fake_limited,
+        results, retrying_after, set_director_tools, team_of, text_reply, until, usd,
+        vendor_model_prices,
+    };
+    use crate::chat_completions::fake::{FakeEndpoint, Reply};
+    use crate::sessions::tests::insert_user;
+
+    /// A teammate's foreman on a machine shared with its team sees it in `agents_overview` as
+    /// `gufo (Test)`, for models only; a hire on its model, or naming it so, runs there; a machine
+    /// that isn't shared can't be named.
+    #[tokio::test]
+    async fn an_agent_hires_onto_a_machine_shared_with_its_team_named_with_its_owner() {
+        use director_machine::folders::Roots;
+        use director_machine::models::ModelServer;
+        use director_machine::protocol::{Offered, Shared};
+
+        use crate::chat_completions::fake::{Part, sse_bytes};
+
+        let h = harness(vec![]).await;
+        let streamed = |events: Vec<Value>| Reply::stream(vec![Part::Bytes(sse_bytes(&events))]);
+        let finish = |reason: &str| {
+            json!({ "model": "qwen3:8b",
+                    "choices": [{ "index": 0, "delta": {}, "finish_reason": reason }] })
+        };
+        let calls = |calls: &[(&str, &str, Value)]| {
+            let mut events: Vec<Value> = calls
+                .iter()
+                .enumerate()
+                .map(|(index, (id, name, arguments))| {
+                    delta(
+                        json!({ "tool_calls": [{ "index": index, "id": id, "type": "function",
+                        "function": { "name": name, "arguments": arguments.to_string() } }] }),
+                    )
+                })
+                .collect();
+            events.extend([finish("tool_calls"), json!("[DONE]")]);
+            streamed(events)
+        };
+        let on =
+            |machine: &str| json!({ "provider": "machine", "model": "qwen3:8b", "on": machine });
+        // The foreman's two calls, then whatever asks next (its next call, the workers', the
+        // reports' turns) is answered with a final one.
+        let mut script = vec![
+            calls(&[("o", "agents_overview", json!({}))]),
+            calls(&[
+                (
+                    "d1",
+                    "agents_delegate",
+                    json!({ "brief": "On my model.", "budget_usd": 0.01 }),
+                ),
+                (
+                    "d2",
+                    "agents_delegate",
+                    json!({ "brief": "Named.", "budget_usd": 0.01, "model": on("gufo (Test)") }),
+                ),
+                (
+                    "d3",
+                    "agents_delegate",
+                    json!({ "brief": "Unshared.", "budget_usd": 0.01, "model": on("attic (Test)") }),
+                ),
+            ]),
+        ];
+        script.extend((0..8).map(|_| {
+            streamed(vec![
+                delta(json!({ "content": "Done." })),
+                finish("stop"),
+                json!("[DONE]"),
+            ])
+        }));
+        let model = FakeEndpoint::start(script).await;
+        let ann = h.user;
+        let (bob, foreman, gufo) =
+            h.db.call(move |conn| {
+                let bob = insert_user(conn, "bob@example.com");
+                let acme: i64 = conn.query_row(
+                    "INSERT INTO orgs (name) VALUES ('Acme') RETURNING id",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let engineering: i64 = conn.query_row(
+                    "INSERT INTO teams (org_id, name) VALUES (?1, 'Engineering') RETURNING id",
+                    [acme],
+                    |r| r.get(0),
+                )?;
+                conn.execute(
+                    "INSERT INTO org_members (org_id, user_id, role)
+                     VALUES (?1, ?2, 'owner'), (?1, ?3, 'member')",
+                    rusqlite::params![acme, ann.0, bob.0],
+                )?;
+                conn.execute(
+                    "INSERT INTO team_members (team_id, user_id) VALUES (?1, ?2), (?1, ?3)",
+                    rusqlite::params![engineering, ann.0, bob.0],
+                )?;
+                let add = |name: &str| {
+                    conn.query_row(
+                        "INSERT INTO machines (user_id, name, os, token_hash)
+                         VALUES (?1, ?2, 'linux', ?2) RETURNING id",
+                        rusqlite::params![ann.0, name],
+                        |r| r.get::<_, i64>(0),
+                    )
+                };
+                let (gufo, _attic) = (add("gufo")?, add("attic")?);
+                conn.execute(
+                    "INSERT INTO machine_model_teams (machine_id, team_id) VALUES (?1, ?2)",
+                    [gufo, engineering],
+                )?;
+                let team = teams::usable(conn, bob, engineering)?.expect("its member may use it");
+                let foreman = sessions::create(
+                    conn,
+                    sessions::Owner { user: bob, team },
+                    "bob's",
+                    "qwen3:8b",
+                    &Default::default(),
+                    "machine",
+                    CallOptions::default(),
+                )?
+                .id;
+                conn.execute(
+                    "UPDATE chat_sessions SET model_machine_id = ?2, role = 'foreman',
+                         budget_nanos = 100000000, max_output_tokens = 1000
+                     WHERE id = ?1",
+                    [foreman, gufo],
+                )?;
+                Ok((bob, foreman, gufo))
+            })
+            .await
+            .unwrap();
+        let machines = Arc::clone(&h.chat.env.machines);
+        let data = dunce::canonicalize(h.files.path().join("data")).unwrap();
+        let server = Arc::new(ModelServer::new(
+            model.base.as_str().trim_end_matches('/').to_owned(),
+        ));
+        let offered = Offered {
+            window: Some(32_768),
+        };
+        let serving = tokio::spawn({
+            let machines = Arc::clone(&machines);
+            let shared = Shared::new(data, Roots::Under(Vec::new()));
+            async move {
+                machines
+                    .serve_in_process(gufo, shared, Some((server, offered)), None)
+                    .await;
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !machines.is_online(gufo) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("gufo links");
+
+        h.chat
+            .send(bob, foreman, "hire".into(), None)
+            .await
+            .expect("the turn starts");
+        h.chat.wait_for_turn(foreman).await;
+        let got = results(&h.transcript_of(foreman).await);
+        let seen: Value = serde_json::from_str(&got[0].1).unwrap();
+        assert_eq!(
+            seen["machines"],
+            json!([{ "name": "gufo (Test)", "online": true, "offers_models": true,
+                     "models_only": true }])
+        );
+        assert_eq!(
+            (
+                &seen["models"][0]["on"],
+                &seen["models"][0]["window_tokens"]
+            ),
+            (&json!("gufo (Test)"), &json!(32_768))
+        );
+        for (hired, result) in [&got[1], &got[2]].into_iter().enumerate() {
+            assert!(
+                result.1.contains("with machine qwen3:8b on gufo (Test)") && !result.2,
+                "{hired}: {result:?}"
+            );
+        }
+        assert_eq!(
+            (got[3].1.as_str(), got[3].2),
+            (
+                "no machine named \"attic (Test)\"; agents_overview lists them",
+                true
+            )
+        );
+        let workers: Vec<(i64, Option<i64>)> =
+            h.db.call(move |conn| {
+                conn.prepare(
+                    "SELECT id, model_machine_id FROM chat_sessions WHERE parent_id = ?1
+                     ORDER BY id",
+                )?
+                .query_map([foreman], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            workers.iter().map(|(_, on)| *on).collect::<Vec<_>>(),
+            [Some(gufo), Some(gufo)]
+        );
+        for (worker, _) in workers {
+            until(&h, worker, &["user", "assistant"]).await;
+        }
+        h.chat.wait_idle().await;
+        serving.abort();
+    }
+
+    /// One turn per message, so no two turns call the fake at once and the script's order holds.
+    fn one_call_a_turn() -> TurnLimits {
+        TurnLimits {
+            model_calls: 1,
+            ..retrying_after(Duration::ZERO)
+        }
+    }
+
+    /// A worker's ask goes to the manager that hired it, which the board shows holding it; the
+    /// manager allows it, and the call runs in the worker's turn, which goes on and reports.
+    #[tokio::test]
+    async fn a_worker_s_ask_goes_to_its_manager_which_allows_it() {
+        // Sessions 2 and 3: the manager and its worker.
+        let allow = json!({ "agent": 3, "call": "a", "decision": "allow",
+                            "note": "Reading is fine." });
+        let decide = gated(vec![calls_reply(&[(
+            "d",
+            "agents_decide",
+            &allow.to_string(),
+        )])]);
+        let mut script = vec![
+            vendor_model_prices(),
+            calls_reply(&[("a", "history_search", SEARCH)]),
+        ];
+        script.extend(decide.replies);
+        script.extend([
+            text_reply("Found it."),
+            text_reply("Done."),
+            text_reply("Noted."),
+        ]);
+        let mut h = harness(script).await;
+        read_prices_from_the_fake_limited(&mut h, one_call_a_turn());
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let manager = hire(&h, SESSION, "manager", 50_000_000).await;
+        let worker = hire(&h, manager, "worker", 10_000_000).await;
+        assert_eq!((manager, worker), (2, 3), "the script names these ids");
+        patch_tools(
+            &h,
+            worker,
+            json!({ "tool_policies": { "history_search": "ask" } }),
+        )
+        .await;
+
+        brief_by_hand(&h, worker, manager).await;
+        decide.arrived.wait(0).await;
+        // The manager is deciding: the worker waits on it, and its chat has the ask.
+        let waiting =
+            h.db.call(move |conn| {
+                conn.query_row(
+                    "SELECT awaiting_call_id, awaiting_with FROM chat_sessions WHERE id = ?1",
+                    [worker],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?)),
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(waiting, ("a".to_owned(), Some(manager)));
+        let page = h.chat.agents_page(h.user).await.unwrap();
+        let held = page.board.agents.iter().find(|a| a.id == worker).unwrap();
+        assert_eq!(
+            held.state,
+            agents::BoardState::Asking {
+                call_id: "a".into(),
+                held_by: Some(manager)
+            }
+        );
+        assert!(page.asks.is_empty(), "{:?}", page.asks);
+        let ChatEntry::User { text, from, .. } = &h.transcript_of(manager).await[0] else {
+            panic!("the ask first")
+        };
+        assert_eq!(*from, Some(worker));
+        assert!(
+            text.starts_with(
+                "Ask from worker #3 (hired), hired by manager #2 (hired): it waits for a \
+                 decision on history_search {\"pattern\":\"x\"}.\nWhy it asks: its tool \
+                 settings ask before each history_search.\nDecide with agents_decide {\"agent\": \
+                 3, \"call\": \"a\","
+            ),
+            "{text}"
+        );
+
+        decide.gates[0].notify_one();
+        until(&h, SESSION, &["user", "assistant"]).await;
+        h.chat.wait_idle().await;
+        let worked = h.transcript_of(worker).await;
+        assert_eq!(
+            kinds(&worked),
+            ["user", "assistant", "notice", "tool_result", "assistant"]
+        );
+        assert_eq!(
+            notice_text(&worked[2]),
+            "Allowed by manager #2 (hired): Reading is fine."
+        );
+        // The notice isn't sent to the model: the call's result tells the worker instead.
+        let ran = results(&worked);
+        assert!(
+            ran[0].1.ends_with(
+                "\n\nYour call waited for a decision. Allowed by manager #2 (hired): Reading is \
+                 fine."
+            ),
+            "{ran:?}"
+        );
+        let results = results(&h.transcript_of(manager).await);
+        assert_eq!(
+            results[0].1,
+            "Allowed: worker #3 (hired) runs the call now, and its report comes back as usual."
+        );
+        let reported = h.transcript_of(manager).await;
+        assert!(
+            reported
+                .iter()
+                .any(|e| matches!(e, ChatEntry::User { text, .. }
+                if text == "Report from worker #3 (hired):\n\nFound it.")),
+            "{:?}",
+            kinds(&reported)
+        );
+    }
+
+    /// An ask passed up from the manager reaches the Director, and from it the user: the manager
+    /// doesn't report meanwhile, the Agents page lists the ask with who passed it and why, and the
+    /// user's Allow runs it.
+    #[tokio::test]
+    async fn an_ask_passed_up_twice_reaches_the_user_whose_allow_runs_it() {
+        let pass = |note: &str| {
+            json!({ "agent": 3, "call": "a", "decision": "pass", "note": note }).to_string()
+        };
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            calls_reply(&[("a", "history_search", SEARCH)]),
+            calls_reply(&[("p1", "agents_decide", &pass("Not mine."))]),
+            calls_reply(&[("p2", "agents_decide", &pass("Your call."))]),
+            text_reply("Found it."),
+            text_reply("Done."),
+            text_reply("Noted."),
+        ])
+        .await;
+        read_prices_from_the_fake_limited(&mut h, one_call_a_turn());
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let manager = hire(&h, SESSION, "manager", 50_000_000).await;
+        let worker = hire(&h, manager, "worker", 10_000_000).await;
+        assert_eq!((manager, worker), (2, 3), "the script names these ids");
+        patch_tools(
+            &h,
+            worker,
+            json!({ "tool_policies": { "history_search": "ask" } }),
+        )
+        .await;
+
+        brief_by_hand(&h, worker, manager).await;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let asks = loop {
+            let page = h.chat.agents_page(h.user).await.unwrap();
+            if !page.asks.is_empty() {
+                break page.asks;
+            }
+            assert!(Instant::now() < deadline, "the ask never reached the user");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        h.chat.wait_idle().await;
+        assert_eq!(asks.len(), 1);
+        let ask = &asks[0];
+        assert_eq!(
+            (
+                ask.session,
+                ask.call_id.as_str(),
+                ask.tool.as_str(),
+                ask.arguments.as_str()
+            ),
+            (worker, "a", "history_search", SEARCH)
+        );
+        assert_eq!(
+            ask.notes,
+            [
+                "Passed up by manager #2 (hired) to director #1 (test): Not mine.",
+                "Passed up by director #1 (test) to the user: Your call.",
+            ]
+        );
+        // The Director's ask says who passed it to it.
+        let ChatEntry::User { text, .. } = &h.transcript().await[0] else {
+            panic!("the ask first")
+        };
+        assert!(
+            text.contains("\nPassed up by manager #2 (hired) to director #1 (test): Not mine.\n"),
+            "{text}"
+        );
+        // The manager waits on its worker's ask: no report of its yet.
+        assert!(
+            !h.transcript()
+                .await
+                .iter()
+                .any(|e| matches!(e, ChatEntry::User { text, .. }
+                if text.starts_with("Report from manager"))),
+            "{:?}",
+            kinds(&h.transcript().await)
+        );
+
+        let allow = Decision {
+            call_id: "a".into(),
+            allow: true,
+        };
+        h.chat.decide(h.user, worker, allow).await.unwrap();
+        until(
+            &h,
+            SESSION,
+            &[
+                "user",
+                "assistant",
+                "tool_result",
+                "notice",
+                "user",
+                "assistant",
+            ],
+        )
+        .await;
+        h.chat.wait_idle().await;
+        // Each pass left a notice in the worker's chat, where the call is.
+        let worked = h.transcript_of(worker).await;
+        assert_eq!(
+            kinds(&worked),
+            [
+                "user",
+                "assistant",
+                "notice",
+                "notice",
+                "tool_result",
+                "assistant"
+            ]
+        );
+        let ran = results(&worked);
+        assert!(
+            ran[0]
+                .1
+                .ends_with("\n\nYour call waited for a decision. Allowed by the user."),
+            "{ran:?}"
+        );
+    }
+
+    /// A worker's file write that only its policy stops goes to its hirer, as any ask does; one
+    /// to a protected name goes to the user, whatever the setting.
+    #[tokio::test]
+    async fn a_worker_s_file_ask_goes_to_its_hirer_and_a_protected_name_to_the_user() {
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            calls_reply(&[("a", "files_write", r#"{"path":"notes.txt","content":"x"}"#)]),
+            text_reply("Later."),
+            calls_reply(&[("b", "files_write", r#"{"path":".env","content":"x"}"#)]),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let plain = hire(&h, SESSION, "worker", 10_000_000).await;
+        let secret = hire(&h, SESSION, "worker", 10_000_000).await;
+        let ws = h.files.path().join("ws");
+        let folders = json!([dunce::canonicalize(&ws).unwrap()]).to_string();
+        h.db.call(move |conn| {
+            conn.execute(
+                "UPDATE chat_sessions SET folders = ?1 WHERE id IN (?2, ?3)",
+                rusqlite::params![folders, plain, secret],
+            )
+        })
+        .await
+        .unwrap();
+        for worker in [plain, secret] {
+            patch_tools(
+                &h,
+                worker,
+                json!({ "tool_policies": { "files_write": "ask" } }),
+            )
+            .await;
+        }
+
+        brief_by_hand(&h, plain, SESSION).await;
+        until(&h, SESSION, &["user", "assistant"]).await;
+        h.chat.wait_idle().await;
+        brief_by_hand(&h, secret, SESSION).await;
+        h.chat.wait_idle().await;
+        let held =
+            h.db.call(move |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT awaiting_call_id, awaiting_with FROM chat_sessions
+                     WHERE id IN (?1, ?2) ORDER BY id",
+                )?;
+                stmt.query_map([plain, secret], |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, Option<i64>>(1)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            held,
+            [(Some("a".into()), Some(SESSION)), (Some("b".into()), None)]
+        );
+        assert!(!ws.join("notes.txt").exists() && !ws.join(".env").exists());
+    }
+
+    /// The holder of an ask denies it with a note, which the worker's call gets as its error; an
+    /// answer naming a call the agent doesn't wait on, or an agent that doesn't ask, changes
+    /// nothing.
+    #[tokio::test]
+    async fn a_hirer_denies_an_ask_and_a_stale_answer_is_refused() {
+        let decide = |agent: i64, call: &str, decision: &str| {
+            json!({ "agent": agent, "call": call, "decision": decision, "note": "Not now." })
+                .to_string()
+        };
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            calls_reply(&[("a", "history_search", SEARCH)]),
+            calls_reply(&[
+                ("d1", "agents_decide", &decide(2, "zzz", "allow")),
+                ("d2", "agents_decide", &decide(99, "a", "allow")),
+                ("d3", "agents_decide", &decide(2, "a", "deny")),
+            ]),
+            text_reply("Denied."),
+            text_reply("Noted."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let worker = hire(&h, SESSION, "worker", 10_000_000).await;
+        assert_eq!(worker, 2, "the script names this id");
+        patch_tools(
+            &h,
+            worker,
+            json!({ "tool_policies": { "history_search": "ask" } }),
+        )
+        .await;
+
+        brief_by_hand(&h, worker, SESSION).await;
+        until(&h, worker, &["user", "assistant", "tool_result", "notice"]).await;
+        h.chat.wait_idle().await;
+        let got = results(&h.transcript().await);
+        let stale = |agent: i64, call: &str| {
+            format!(
+                "agent #{agent} doesn't wait on call {call:?} for you: it was decided already, or \
+                 the ask isn't yours; agents_overview shows who holds each one"
+            )
+        };
+        assert_eq!(
+            got[..3],
+            [
+                ("d1".to_owned(), stale(2, "zzz"), true),
+                ("d2".to_owned(), stale(99, "a"), true),
+                (
+                    "d3".to_owned(),
+                    "Denied: worker #2 (hired)'s call has your note as its error, and its turn \
+                     ended; its report comes back as usual."
+                        .to_owned(),
+                    false
+                ),
+            ]
+        );
+        let worked = h.transcript_of(worker).await;
+        assert_eq!(
+            results(&worked),
+            [(
+                "a".to_owned(),
+                "denied by director #1 (test): Not now.".to_owned(),
+                true
+            )]
+        );
+        assert_eq!(
+            notice_text(&worked[3]),
+            "Stopped: a tool call was denied by director #1 (test)."
+        );
+    }
+
+    /// Stop can pause a foreman while an `agents_delegate` of its already runs, past the turn's
+    /// last look for Stop. The hire and the brief see the pause where they would take effect, and
+    /// refuse: neither a new agent nor the worker Stop just paused starts a turn.
+    #[tokio::test]
+    async fn a_delegate_running_as_stop_pauses_its_hirer_hires_and_briefs_no_one() {
+        let mut h = harness(vec![]).await;
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let worker = hire(&h, SESSION, "worker", 10_000_000).await;
+        let new = json!({ "brief": "Help.", "budget_usd": 0.01 }).to_string();
+        let again = json!({ "brief": "Again.", "agent": worker }).to_string();
+        let g = gated(vec![calls_reply(&[
+            ("a", "agents_delegate", &new),
+            ("b", "agents_delegate", &again),
+        ])]);
+        let mut script = vec![vendor_model_prices()];
+        script.extend(g.replies);
+        script.push(text_reply("Noted."));
+        h.fake = FakeEndpoint::start(script).await;
+        read_prices_from_the_fake(&mut h);
+
+        h.chat
+            .send(h.user, SESSION, "go".into(), None)
+            .await
+            .unwrap();
+        g.arrived.wait(0).await;
+        // Stop's pause, committed while the reply with the calls is on its way. Its signal to the
+        // turn is left out: the turn would see it at its next checkpoint, after the calls.
+        h.db.call(|conn| sessions::stop_tree(conn, SESSION))
+            .await
+            .unwrap();
+        g.gates[0].notify_one();
+        h.chat.wait_for_turn(SESSION).await;
+        h.chat.wait_idle().await;
+
+        let refused = |id: &str| (id.to_owned(), PAUSED_MEANWHILE.to_owned(), true);
+        assert_eq!(results(&h.transcript().await), [refused("a"), refused("b")]);
+        assert_eq!(hired_by(&h, SESSION).await, [worker]);
+        assert_eq!(paused_of(&h, worker).await, Some(Paused::Stopped));
+        assert!(h.transcript_of(worker).await.is_empty());
+        assert_eq!(
+            h.fake.seen().len(),
+            3,
+            "the price list and the foreman's two calls"
+        );
+    }
+
+    /// The ids of the agents `parent` hired.
+    async fn hired_by(h: &Harness, parent: i64) -> Vec<i64> {
+        h.db.call(move |conn| agents::hired_by(conn, parent))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|agent| agent.id)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_foreman_hires_a_worker_whose_turn_runs_and_whose_report_wakes_the_foreman() {
+        let brief = json!({ "brief": "Write the notes.\nKeep them short.", "budget_usd": 0.05 });
+        // After the hire, the foreman's and the worker's calls race to the fake, so every reply
+        // after it is the same.
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            calls_reply(&[("d1", "agents_delegate", &brief.to_string())]),
+            text_reply("Done."),
+            text_reply("Done."),
+            text_reply("Done."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        h.say("Get the notes written.").await;
+        let foreman_tools = h.request_tools(1).unwrap();
+        assert!(
+            foreman_tools.ends_with(
+                &[
+                    "agents_delegate",
+                    "agents_overview",
+                    "agents_decide",
+                    "models_pick",
+                    "wake_after",
+                    "context_compact",
+                    "web_fetch",
+                    "llm_map"
+                ]
+                .map(String::from)
+            )
+        );
+        let [worker] = hired_by(&h, SESSION).await[..] else {
+            panic!("one worker hired")
+        };
+        until(&h, worker, &["user", "assistant"]).await;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let foreman = loop {
+            let foreman = h.transcript().await;
+            let reported = foreman
+                .iter()
+                .any(|e| matches!(e, ChatEntry::User { from: Some(from), .. } if *from == worker));
+            if reported && kinds(&foreman).last() == Some(&"assistant") {
+                break foreman;
+            }
+            assert!(Instant::now() < deadline, "{:?}", kinds(&foreman));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        h.chat.wait_idle().await;
+
+        let (_, listed) = call(&app(&h), Method::GET, &format!("/sessions/{worker}"), None).await;
+        let session = &listed["session"];
+        assert_eq!(
+            (&session["role"], &session["budget"], &session["title"]),
+            (
+                &json!("worker"),
+                &json!(50_000_000),
+                &json!("Write the notes.")
+            )
+        );
+        // Its brief names who wrote it, and its prompt who hired it.
+        let entries = h.transcript_of(worker).await;
+        let ChatEntry::User { text, from, .. } = &entries[0] else {
+            panic!("{entries:?}")
+        };
+        assert_eq!(
+            (text.as_str(), *from),
+            (
+                "Brief from director #1 (test):\n\nWrite the notes.\nKeep them short.",
+                Some(SESSION)
+            )
+        );
+        let prompt = h.db.call(move |conn| chat_store::frozen(conn, worker));
+        let prompt = prompt.await.unwrap().unwrap().system;
+        assert!(
+            prompt.contains("You were hired by agent #1 for one job"),
+            "{prompt}"
+        );
+        // The foreman's call said whom it hired, and the worker's report came back to it.
+        let hired = &results(&foreman)[0].1;
+        assert_eq!(
+            hired,
+            &format!(
+                "Hired worker #{worker} (Write the notes.) on this computer with no folders, with \
+                 openrouter vendor/model, and a budget of $0.05. Its report comes back to you as \
+                 a message when its turn ends."
+            )
+        );
+        let report = foreman.iter().find_map(|e| match e {
+            ChatEntry::User {
+                text,
+                from: Some(from),
+                ..
+            } if *from == worker => Some(text.clone()),
+            _ => None,
+        });
+        assert_eq!(
+            report,
+            Some(format!(
+                "Report from worker #{worker} (Write the notes.):\n\nDone."
+            ))
+        );
+    }
+
+    /// A hire on a tier gets the model the account chose for it, and one on a tier it hasn't set
+    /// gets the hirer's own; `agents_overview` lists them both ways.
+    #[tokio::test]
+    async fn a_hire_on_a_tier_gets_its_model_and_one_on_an_unset_tier_the_hirers() {
+        let fast = json!({ "brief": "Quick.", "tier": "fast", "budget_usd": 0.01 }).to_string();
+        let strong = json!({ "brief": "Hard.", "tier": "strong", "budget_usd": 0.01 }).to_string();
+        let calls = [
+            ("o", "agents_overview", "{}"),
+            ("a", "agents_delegate", fast.as_str()),
+            ("b", "agents_delegate", strong.as_str()),
+        ];
+        // After the hires, the agents' calls race to the fake, so every reply after them is the
+        // same.
+        let mut script = vec![vendor_model_prices(), calls_reply(&calls)];
+        script.extend((0..6).map(|_| text_reply("Done.")));
+        let mut h = harness(script).await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let user = h.user;
+        h.db.call(move |conn| {
+            let tiers = r#"{"fast":{"provider":"openrouter","model":"vendor/fast"}}"#;
+            conn.execute(
+                "INSERT INTO model_tiers (user_id, tiers) VALUES (?1, ?2)",
+                rusqlite::params![user.0, tiers],
+            )
+        })
+        .await
+        .unwrap();
+        h.say("Hire two.").await;
+        h.chat.wait_idle().await;
+
+        let mut models = Vec::new();
+        for agent in hired_by(&h, SESSION).await {
+            let (_, listed) =
+                call(&app(&h), Method::GET, &format!("/sessions/{agent}"), None).await;
+            models.push(listed["session"]["model"].clone());
+        }
+        assert_eq!(models, [json!("vendor/fast"), json!("vendor/model")]);
+        let got = results(&h.transcript().await);
+        let overview: Value = serde_json::from_str(&got[0].1).unwrap();
+        assert_eq!(
+            overview["tiers"],
+            json!({
+                "fast": { "provider": "openrouter", "model": "vendor/fast", "on": null },
+                "standard": "not set: your own model",
+                "strong": "not set: your own model",
+            })
+        );
+        let listed: Vec<&Value> = overview["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| &m["model"])
+            .collect();
+        assert_eq!(listed, [&json!("vendor/model"), &json!("vendor/fast")]);
+        // Called before the hires: nothing done yet.
+        assert_eq!(overview["track_record_last_30_days"], json!([]));
+    }
+
+    /// A hire of a type is told the type's text, gets only the tools it allows of the hirer's, and
+    /// the type's model: a tier's, or the hirer's own when that tier isn't set. A type that
+    /// doesn't exist, or a role the type isn't, is refused.
+    #[tokio::test]
+    async fn a_hire_of_a_type_gets_its_text_its_tools_and_its_model() {
+        let hire = |kind: &str, role: Option<&str>| {
+            let mut call = json!({ "brief": "Commit it.", "type": kind, "budget_usd": 0.01 });
+            if let Some(role) = role {
+                call["role"] = json!(role);
+            }
+            call.to_string()
+        };
+        let calls = [
+            hire("committer", None),
+            hire("reviewer", None),
+            hire("nope", None),
+            hire("committer", Some("manager")),
+        ];
+        let calls: Vec<(String, &str, &str)> = calls
+            .iter()
+            .enumerate()
+            .map(|(i, call)| (format!("d{i}"), "agents_delegate", call.as_str()))
+            .collect();
+        let calls: Vec<(&str, &str, &str)> = calls
+            .iter()
+            .map(|(id, name, args)| (id.as_str(), *name, *args))
+            .collect();
+        let mut script = vec![vendor_model_prices(), calls_reply(&calls)];
+        script.extend((0..6).map(|_| text_reply("Done.")));
+        let mut h = harness(script).await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let user = h.user;
+        h.db.call(move |conn| {
+            let tiers = r#"{"fast":{"provider":"openrouter","model":"vendor/fast"}}"#;
+            conn.execute(
+                "INSERT INTO model_tiers (user_id, tiers) VALUES (?1, ?2)",
+                rusqlite::params![user.0, tiers],
+            )
+        })
+        .await
+        .unwrap();
+        h.say("Commit and review.").await;
+        h.chat.wait_idle().await;
+
+        // The foreman's prompt listed the types it can hire.
+        let foreman_prompt = h.request_messages(1)[0]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            foreman_prompt.contains("<agent_type name=\"committer\" role=\"worker\">"),
+            "{foreman_prompt}"
+        );
+        let [committer, reviewer] = hired_by(&h, SESSION).await[..] else {
+            panic!("two agents hired")
+        };
+        let got = results(&h.transcript().await);
+        assert!(
+            got[0].1.contains(" as a committer on this computer"),
+            "{got:?}"
+        );
+        assert_eq!(
+            got[2].1,
+            "no agent type named \"nope\"; your system prompt lists them"
+        );
+        assert_eq!(
+            got[3].1,
+            "committer is a worker type: leave role out, or name another type"
+        );
+
+        let (_, listed) = call(
+            &app(&h),
+            Method::GET,
+            &format!("/sessions/{committer}"),
+            None,
+        )
+        .await;
+        let session = &listed["session"];
+        assert_eq!(session["model"], "vendor/fast", "its tier's model");
+        // Its tools: files_read, files_search and shell_run, of the hirer's.
+        assert_eq!(
+            session["hidden_toolsets"],
+            json!([
+                "agents", "context", "history", "llm", "models", "notes", "python", "terminal",
+                "usage", "wake", "web", "wiki"
+            ])
+        );
+        assert_eq!(
+            (
+                &session["tool_policies"]["files_read"],
+                &session["tool_policies"]["files_write"],
+                &session["tool_policies"]["shell_run"]
+            ),
+            (&json!("allow"), &json!("deny"), &json!("allow"))
+        );
+        let (_, listed) = call(
+            &app(&h),
+            Method::GET,
+            &format!("/sessions/{reviewer}"),
+            None,
+        )
+        .await;
+        assert_eq!(
+            listed["session"]["model"], "vendor/model",
+            "strong isn't set: the hirer's"
+        );
+
+        let prompt = h.db.call(move |conn| chat_store::frozen(conn, committer));
+        let prompt = prompt.await.unwrap().unwrap().system;
+        let kind = agent_types::built_ins().swap_remove(3);
+        assert!(
+            prompt.contains(&format!(
+                "{}\n\nYou were hired by agent #1 as a committer for one job: the brief.",
+                kind.prompt
+            )),
+            "{prompt}"
+        );
+    }
+
+    /// A type in the hirer's folders beats the built-in one of its name and is listed in the
+    /// hirer's prompt, and the hire reads it again, so the agent gets its newest text.
+    #[tokio::test]
+    async fn a_folders_type_beats_a_built_in_one_and_is_read_again_at_the_hire() {
+        let words = |body: &str| format!("---\nname: committer\ndescription: Ours.\n---\n{body}\n");
+        let brief = json!({ "brief": "Commit it.", "type": "committer", "budget_usd": 0.01 });
+        // The file changes after the foreman's system entry, while its call is answered.
+        let file: Arc<std::sync::Mutex<Option<std::path::PathBuf>>> = Arc::default();
+        let (changed, newer) = (Arc::clone(&file), words("New words."));
+        let hire =
+            calls_reply(&[("d", "agents_delegate", &brief.to_string())]).on_request(move || {
+                let path = changed.lock().unwrap().clone().expect("the type's file");
+                std::fs::write(path, newer).unwrap();
+            });
+        let mut script = vec![vendor_model_prices(), hire];
+        script.extend((0..4).map(|_| text_reply("Done.")));
+        let mut h = harness(script).await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let ws = std::path::PathBuf::from(give_folder(&h).await);
+        let path = ws.join(".claude").join("agents").join("committer.md");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, words("Old words.")).unwrap();
+        *file.lock().unwrap() = Some(path);
+        h.say("Commit.").await;
+        h.chat.wait_idle().await;
+
+        let foreman = h.request_messages(1)[0]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            foreman.contains("<agent_type name=\"committer\" role=\"worker\">Ours.</agent_type>"),
+            "{foreman}"
+        );
+        let [committer] = hired_by(&h, SESSION).await[..] else {
+            panic!("one agent hired")
+        };
+        let prompt = h.db.call(move |conn| chat_store::frozen(conn, committer));
+        let prompt = prompt.await.unwrap().unwrap().system;
+        assert!(
+            prompt.contains("New words.\n\nYou were hired by agent #1 as a committer"),
+            "{prompt}"
+        );
+    }
+
+    /// The team wiki's agent types and skills reach a hirer's prompt after its folders' (a
+    /// folder's type beats the team's of its name), and a hire of the team's type gets its page's
+    /// text.
+    #[tokio::test]
+    async fn a_teams_wiki_types_and_skills_are_listed_and_its_type_hired() {
+        let brief = json!({ "brief": "Test it.", "type": "tester", "budget_usd": 0.01 });
+        let mut script = vec![
+            vendor_model_prices(),
+            calls_reply(&[("d", "agents_delegate", &brief.to_string())]),
+        ];
+        script.extend((0..4).map(|_| text_reply("Done.")));
+        let mut h = harness(script).await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let ws = std::path::PathBuf::from(give_folder(&h).await);
+        let path = ws.join(".claude").join("agents").join("committer.md");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            "---\nname: committer\ndescription: Ours.\n---\nMine.\n",
+        )
+        .unwrap();
+        let (team, user) = (team_of(&h.db, h.user).id, h.user);
+        h.db.call(move |conn| {
+            for (path, text) in [
+                (
+                    "agents/committer",
+                    "---\nname: committer\ndescription: The team's.\n---\nTheirs.\n",
+                ),
+                (
+                    "agents/tester",
+                    "---\nname: tester\ndescription: Tests.\n---\nTest what you're given.\n",
+                ),
+                (
+                    "skills/triage",
+                    "---\nname: triage\ndescription: Sorts issues.\n---\nSteps.\n",
+                ),
+            ] {
+                let by = wiki::Author::Person(user);
+                wiki::write(conn, team, path, Some(text), by, None)?.expect("written");
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        h.say("Test.").await;
+        h.chat.wait_idle().await;
+
+        let foreman = h.request_messages(1)[0]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        for listed in [
+            "<agent_type name=\"committer\" role=\"worker\">Ours.</agent_type>",
+            "<agent_type name=\"tester\" role=\"worker\">Tests.</agent_type>",
+            "<skill name=\"triage\" page=\"skills/triage\">Sorts issues.</skill>",
+        ] {
+            assert!(foreman.contains(listed), "{listed}: {foreman}");
+        }
+        let [tester] = hired_by(&h, SESSION).await[..] else {
+            panic!("one agent hired")
+        };
+        let prompt = h.db.call(move |conn| chat_store::frozen(conn, tester));
+        let prompt = prompt.await.unwrap().unwrap().system;
+        assert!(
+            prompt.contains("Test what you're given.\n\nYou were hired by agent #1 as a tester"),
+            "{prompt}"
+        );
+        // The session says which type, for the Config tab.
+        let shown = h.chat.state(h.user, tester, None).await.unwrap().session;
+        assert_eq!(shown.agent_type.as_deref(), Some("tester"));
+    }
+
+    /// End to end (`plans/superagent.md`, Phase 3): the foreman hires a committer into its git
+    /// repo, which is offered the committer's tools of the foreman's, is told the committer's
+    /// text, and commits through `shell_run` once the user allows the call; its report wakes the
+    /// foreman. One model call a turn, so the foreman's turn ends at the hire and no two calls
+    /// race to the fake; an allowed call's turn gets a fresh one.
+    #[tokio::test]
+    async fn a_committer_hired_into_a_repo_commits_through_shell_run() {
+        let brief = json!({ "brief": "Commit notes.md as \"Add notes\".", "type": "committer",
+                            "budget_usd": 0.01 });
+        let commit = json!({ "command": "git add notes.md; git commit -q -m \"Add notes\"" });
+        let limits = TurnLimits {
+            model_calls: 1,
+            ..retrying_after(Duration::ZERO)
+        };
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            calls_reply(&[("d", "agents_delegate", &brief.to_string())]),
+            calls_reply(&[("s1", "shell_run", &commit.to_string())]),
+            text_reply("Committed."),
+            text_reply("Noted."),
+        ])
+        .await;
+        read_prices_from_the_fake_limited(&mut h, limits);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let ws = std::path::PathBuf::from(give_folder(&h).await);
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&ws)
+                .output()
+                .expect("git runs");
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.test"]);
+        std::fs::write(ws.join("notes.md"), "notes\n").unwrap();
+        // The committer gets the Director's policies: its commit waits for the user.
+        set_director_tools(&h, "[]", r#"{"shell_run":"ask"}"#).await;
+        asks_go_to_the_user(&h).await;
+        h.say("Commit the notes.").await;
+        let [committer] = hired_by(&h, SESSION).await[..] else {
+            panic!("one agent hired")
+        };
+        until(&h, committer, &["user", "assistant"]).await;
+        // Both turns end: the foreman's at its one call, the committer's waiting on its commit.
+        h.chat.wait_idle().await;
+
+        let decision = Decision {
+            call_id: "s1".into(),
+            allow: true,
+        };
+        h.chat.decide(h.user, committer, decision).await.unwrap();
+        h.chat.wait_idle().await;
+
+        assert_eq!(git(&["log", "-1", "--format=%s"]), "Add notes\n");
+        let offered = h.request_tools(2).unwrap();
+        assert_eq!(
+            offered,
+            [
+                "files_list",
+                "files_read",
+                "files_search",
+                "files_write",
+                "files_edit",
+                "shell_run",
+                "shell_start",
+                "shell_stop"
+            ]
+        );
+        let (_, listed) = call(
+            &app(&h),
+            Method::GET,
+            &format!("/sessions/{committer}"),
+            None,
+        )
+        .await;
+        let policies = &listed["session"]["tool_policies"];
+        assert_eq!(
+            (&policies["files_write"], &policies["shell_run"]),
+            (&json!("deny"), &json!("ask"))
+        );
+        let prompt = h.request_messages(2)[0]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            prompt.contains("You were hired by agent #1 as a committer for one job"),
+            "{prompt}"
+        );
+        let foreman = h.transcript().await;
+        assert!(
+            foreman
+                .iter()
+                .any(|e| matches!(e, ChatEntry::User { text, .. }
+                if text.starts_with(&format!("Report from worker #{committer}"))
+                    && text.ends_with("Committed."))),
+            "{:?}",
+            kinds(&foreman)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_worker_isnt_offered_delegate_and_a_call_anyway_is_refused() {
+        let brief = json!({ "brief": "Help.", "budget_usd": 0.01 }).to_string();
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            calls_reply(&[("d1", "agents_delegate", &brief)]),
+            text_reply("Alone."),
+            text_reply("Noted."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let worker = hire(&h, SESSION, "worker", 10_000_000).await;
+
+        let entries = h.say_in(worker, "go").await;
+        assert_eq!(
+            results(&entries)[0].1,
+            "agents_delegate is for a foreman or a manager; a worker does its job itself"
+        );
+        let tools = h.request_tools(1).unwrap();
+        assert!(
+            !tools
+                .iter()
+                .any(|t| t == "agents_delegate" || t == "agents_overview" || t == "agents_decide"),
+            "{tools:?}"
+        );
+        assert!(hired_by(&h, worker).await.is_empty());
+        // Its report wakes the foreman.
+        until(&h, SESSION, &["user", "assistant"]).await;
+    }
+
+    #[tokio::test]
+    async fn a_hire_that_cant_be_says_why_and_hires_no_one() {
+        let calls = [
+            ("a", json!({ "brief": "x", "budget_usd": 1 })),
+            (
+                "b",
+                json!({ "brief": "x", "budget_usd": 0.01, "machine": "nowhere" }),
+            ),
+            (
+                "c",
+                json!({ "brief": "x", "budget_usd": 0.01,
+                        "model": { "provider": "machine", "model": "qwen" } }),
+            ),
+            (
+                "d",
+                json!({ "brief": "x", "budget_usd": 0.01, "folders": ["relative"] }),
+            ),
+            ("e", json!({ "brief": "x", "agent": 99 })),
+        ]
+        .map(|(id, args)| (id, args.to_string()));
+        let refs: Vec<(&str, &str, &str)> = calls
+            .iter()
+            .map(|(id, args)| (*id, "agents_delegate", args.as_str()))
+            .collect();
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            calls_reply(&refs),
+            text_reply("I couldn't."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+
+        let got = results(&h.say("hire").await);
+        assert!(got.iter().all(|(_, _, is_error)| *is_error), "{got:?}");
+        let said: Vec<&str> = got.iter().map(|(_, output, _)| output.as_str()).collect();
+        assert_eq!(said[0], "budget_usd is more than your own budget of $0.10");
+        assert_eq!(
+            said[1],
+            "no machine named \"nowhere\"; agents_overview lists them"
+        );
+        assert_eq!(
+            said[2],
+            "a machine's model needs on: its machine, as agents_overview lists it"
+        );
+        assert!(said[3].contains("relative"), "{}", said[3]);
+        assert_eq!(
+            said[4],
+            "agent 99 isn't one you hired; agents_overview lists yours"
+        );
+        assert!(hired_by(&h, SESSION).await.is_empty());
+    }
+
+    /// A hire's new folder is made on its machine after every other check, and is its only
+    /// folder; a hire refused before then makes none, and one refused after says what stays.
+    #[tokio::test]
+    async fn a_hire_in_a_new_folder_works_there_alone_and_a_refused_one_says_what_was_made() {
+        let mut h = harness(vec![]).await;
+        make_foreman(&h, SESSION, 100_000_000).await;
+        // The foreman works on the laptop, served in process sharing `remote/` only.
+        let remote = h.files.path().join("remote");
+        for dir in ["ws", "data"] {
+            std::fs::create_dir_all(remote.join(dir)).unwrap();
+        }
+        let user = h.user;
+        let laptop =
+            h.db.call(move |conn| {
+                conn.query_row(
+                    "INSERT INTO machines (user_id, name, os, token_hash)
+                     VALUES (?1, 'Laptop', 'linux', 'h') RETURNING id",
+                    [user.0],
+                    |r| r.get::<_, i64>(0),
+                )
+            })
+            .await
+            .unwrap();
+        let shared = director_machine::protocol::Shared::new(
+            dunce::canonicalize(remote.join("data")).unwrap(),
+            director_machine::folders::Roots::Under(vec![dunce::canonicalize(&remote).unwrap()]),
+        );
+        let machines = Arc::clone(&h.chat.env.machines);
+        let serving = tokio::spawn({
+            let machines = Arc::clone(&machines);
+            async move { machines.serve_in_process(laptop, shared, None, None).await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !machines.is_online(laptop) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the laptop comes online");
+        let resolved =
+            |path: std::path::PathBuf| dunce::canonicalize(path).unwrap().display().to_string();
+        let ws = resolved(remote.join("ws"));
+        let own = serde_json::to_string(&[&ws]).unwrap();
+        h.db.call(move |conn| {
+            conn.execute(
+                "UPDATE chat_sessions SET machine_id = ?2, folders = ?3 WHERE id = ?1",
+                rusqlite::params![SESSION, laptop, own],
+            )
+        })
+        .await
+        .unwrap();
+        let unshared = h.files.path().join("ws");
+        let many: Vec<String> = (0..16)
+            .map(|i| {
+                let dir = remote.join("many").join(i.to_string());
+                std::fs::create_dir_all(&dir).unwrap();
+                resolved(dir)
+            })
+            .collect();
+        let in_ws = |name: &str| json!({ "parent": ws, "name": name });
+        let calls = [
+            json!({ "brief": "x", "budget_usd": 0.01, "new_folder": in_ws("job") }),
+            json!({ "brief": "x", "budget_usd": 0.01, "new_folder": in_ws("job") }),
+            json!({ "brief": "x", "budget_usd": 0.01,
+                    "new_folder": { "parent": resolved(unshared.clone()), "name": "job" } }),
+            json!({ "brief": "x", "budget_usd": 0.01, "new_folder": in_ws("typo"),
+                    "model": { "provider": "machine", "model": "qwen" } }),
+            json!({ "brief": "x", "budget_usd": 0.01, "folders": [ws], "new_folder": in_ws("inner") }),
+            json!({ "brief": "x", "budget_usd": 0.01, "folders": many, "new_folder": in_ws("extra") }),
+        ]
+        .map(|args| args.to_string());
+        let ids = ["a", "b", "c", "d", "e", "f"];
+        let refs: Vec<(&str, &str, &str)> = ids
+            .iter()
+            .zip(&calls)
+            .map(|(id, args)| (*id, "agents_delegate", args.as_str()))
+            .collect();
+        // The foreman's next step, its worker's turn and the foreman's on its report.
+        h.fake = FakeEndpoint::start(vec![
+            vendor_model_prices(),
+            calls_reply(&refs),
+            text_reply("Done."),
+            text_reply("Done."),
+            text_reply("Done."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+
+        let got = results(&h.say("hire").await);
+        let said: Vec<&str> = got.iter().map(|(_, output, _)| output.as_str()).collect();
+        let job = resolved(remote.join("ws/job"));
+        assert!(
+            !got[0].2 && said[0].starts_with(&format!("Made {job}. Hired worker #")),
+            "{}",
+            said[0]
+        );
+        assert!(
+            said[0].contains(&format!(" on Laptop in {job}, with ")),
+            "{}",
+            said[0]
+        );
+        let [worker] = hired_by(&h, SESSION).await[..] else {
+            panic!("one agent hired")
+        };
+        let stored: (Option<i64>, String) =
+            h.db.call(move |conn| {
+                conn.query_row(
+                    "SELECT machine_id, folders FROM chat_sessions WHERE id = ?1",
+                    [worker],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            stored,
+            (Some(laptop), serde_json::to_string(&[&job]).unwrap())
+        );
+        assert!(got[1..].iter().all(|(_, _, is_error)| *is_error), "{got:?}");
+        assert_eq!(
+            said[1],
+            format!("{job} already exists; give it in folders instead")
+        );
+        assert!(
+            said[2].contains("isn't shared on this machine"),
+            "{}",
+            said[2]
+        );
+        assert!(!unshared.join("job").exists());
+        assert_eq!(
+            said[3],
+            "a machine's model needs on: its machine, as agents_overview lists it"
+        );
+        assert!(
+            !remote.join("ws/typo").exists(),
+            "made before the model was checked"
+        );
+        let inner = resolved(remote.join("ws/inner"));
+        assert!(
+            said[4].starts_with(&format!("made {inner}, which stays; "))
+                && said[4].contains("overlap"),
+            "{}",
+            said[4]
+        );
+        assert_eq!(
+            said[5],
+            "a chat holds at most 16 folders, new_folder included"
+        );
+        assert!(!remote.join("ws/extra").exists());
+        h.chat.wait_idle().await;
+        serving.abort();
+    }
+
+    /// A hire on a harness is a worker on the hirer's own machine, in folders there, on a harness
+    /// that machine offers; the overview lists what each machine offers.
+    #[tokio::test]
+    async fn a_hire_on_a_harness_is_a_worker_on_a_machine_that_offers_it() {
+        let codex = json!({ "provider": "codex", "model": "gpt-5.6-luna" });
+        let calls = [
+            (
+                "a",
+                json!({ "brief": "x", "budget_usd": 0.01, "role": "manager", "model": codex }),
+            ),
+            (
+                "b",
+                json!({ "brief": "x", "budget_usd": 0.01,
+                        "model": { "provider": "codex", "model": "gpt-5.6-luna", "on": "OTHER" } }),
+            ),
+            (
+                "c",
+                json!({ "brief": "x", "budget_usd": 0.01,
+                        "model": { "provider": "claude-code", "model": "opus" } }),
+            ),
+            (
+                "d",
+                json!({ "brief": "x", "budget_usd": 0.01, "model": codex }),
+            ),
+            ("e", json!({})),
+        ]
+        .map(|(id, args)| (id, args.to_string()));
+        let refs: Vec<(&str, &str, &str)> = calls
+            .iter()
+            .map(|(id, args)| match *id {
+                "e" => (*id, "agents_overview", args.as_str()),
+                _ => (*id, "agents_delegate", args.as_str()),
+            })
+            .collect();
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            calls_reply(&refs),
+            text_reply("Done."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let user = h.user;
+        h.db.call(move |conn| {
+            let report = r#"[{"kind":"codex","version":"0.153.4","models":[{"id":"gpt-5.6-luna","label":"Luna","efforts":["low"]}],"problems":[],"warnings":[]}]"#;
+            let machine: i64 = conn.query_row(
+                "INSERT INTO machines (user_id, name, os, token_hash, harnesses_json)
+                 VALUES (?1, 'TOWER', 'windows', 'hash', ?2) RETURNING id",
+                rusqlite::params![user.0, report],
+                |row| row.get(0),
+            )?;
+            conn.execute(
+                r#"UPDATE chat_sessions SET machine_id = ?2, folders = '["C:\\work"]' WHERE id = ?1"#,
+                rusqlite::params![SESSION, machine],
+            )
+        })
+        .await
+        .unwrap();
+
+        let got = results(&h.say("hire").await);
+        let said: Vec<&str> = got.iter().map(|(_, output, _)| output.as_str()).collect();
+        assert_eq!(
+            said[0],
+            "Codex runs only workers: leave role out, or name a worker type"
+        );
+        assert_eq!(
+            said[1],
+            "Codex runs on the hire's own machine, TOWER: leave on out, or give machine \"OTHER\" too"
+        );
+        assert_eq!(
+            said[2],
+            "Claude Code isn't offered on this chat's machine: run `director-machine harness add \
+             claude` there"
+        );
+        assert!(!got[3].2, "{}", said[3]);
+        let overview: Value = serde_json::from_str(said[4]).unwrap();
+        let tower = overview["machines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|machine| machine["name"] == "TOWER")
+            .unwrap();
+        assert_eq!(tower["harnesses"][0]["provider"], "codex");
+        assert_eq!(tower["harnesses"][0]["models"], json!(["gpt-5.6-luna"]));
+        let hired = hired_by(&h, SESSION).await;
+        assert_eq!(hired.len(), 1);
+        let worker = hired[0];
+        let (provider, folders): (String, String) =
+            h.db.call(move |conn| {
+                conn.query_row(
+                    "SELECT provider, folders FROM chat_sessions WHERE id = ?1",
+                    [worker],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            (provider.as_str(), folders.as_str()),
+            ("codex", r#"["C:\\work"]"#)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hire_and_the_calls_result_are_stored_together_or_not_at_all() {
+        let brief = json!({ "brief": "x", "budget_usd": 0.01 }).to_string();
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            calls_reply(&[("d1", "agents_delegate", &brief)]),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        // Storing the call's result fails, as a full disk would.
+        h.db.call(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER no_results BEFORE INSERT ON chat_entries
+                     WHEN NEW.kind = 'tool_result'
+                     BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+            )
+        })
+        .await
+        .unwrap();
+
+        let entries = h.say("hire").await;
+        assert_eq!(kinds(&entries), ["user", "assistant", "notice"]);
+        assert!(notice_text(&entries[2]).contains("database error"));
+        let sessions: i64 = h
+            .db
+            .call(|conn| conn.query_row("SELECT count(*) FROM chat_sessions", [], |r| r.get(0)))
+            .await
+            .unwrap();
+        assert_eq!(sessions, 1, "no hire without its result");
+    }
+
+    #[tokio::test]
+    async fn briefing_an_idle_agent_starts_its_turn_and_another_agents_is_refused() {
+        let mut h = harness(vec![]).await;
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let worker = hire(&h, SESSION, "worker", 10_000_000).await;
+        let manager = hire(&h, SESSION, "manager", 10_000_000).await;
+        let theirs = hire(&h, manager, "worker", 1_000_000).await;
+        let ours = json!({ "brief": "More, please.", "agent": worker, "budget_usd": 0.02 });
+        let not_ours = json!({ "brief": "You too.", "agent": theirs });
+        // After the brief, the foreman's and the worker's calls race to the fake.
+        let script = vec![
+            vendor_model_prices(),
+            calls_reply(&[
+                ("a", "agents_delegate", &ours.to_string()),
+                ("b", "agents_delegate", &not_ours.to_string()),
+            ]),
+            text_reply("Done."),
+            text_reply("Done."),
+            text_reply("Done."),
+        ];
+        h.fake = FakeEndpoint::start(script).await;
+        read_prices_from_the_fake(&mut h);
+
+        let got = results(&h.say("brief them").await);
+        assert_eq!(
+            got[0].1,
+            format!(
+                "Briefed worker #{worker} (hired), with a budget of $0.02. Its report comes back \
+                 to you as a message when its turn ends."
+            )
+        );
+        assert_eq!(
+            got[1].1,
+            format!("agent {theirs} isn't one you hired; agents_overview lists yours")
+        );
+        until(&h, worker, &["user", "assistant"]).await;
+        let ChatEntry::User { text, from, .. } = &h.transcript_of(worker).await[0] else {
+            panic!()
+        };
+        assert_eq!(
+            (text.as_str(), *from),
+            (
+                "Brief from director #1 (test):\n\nMore, please.",
+                Some(SESSION)
+            )
+        );
+        assert_eq!(
+            agent_budget(&h, worker).await.unwrap().budget,
+            usd(20_000_000)
+        );
+        assert!(h.transcript_of(theirs).await.is_empty());
+        h.chat.wait_idle().await;
+    }
+
+    /// Each model shows once, at its list prices: not a cache write's price or a longer prompt's,
+    /// which the budget check counts (`pricing::worst_case`).
+    #[tokio::test]
+    async fn overview_shows_the_budget_machines_models_and_agents() {
+        // `vendor_model_prices`, plus a dearer cache write and a dearer tier above 100k tokens.
+        let prices = Reply::json(
+            200,
+            json!({ "data": [{
+                "id": "vendor/model",
+                "name": "Vendor Model",
+                "context_length": 200000,
+                "architecture": { "input_modalities": ["text"], "output_modalities": ["text"] },
+                "pricing": { "prompt": "0.000001", "completion": "0.000005",
+                             "input_cache_write": "0.00000125",
+                             "overrides": [{ "min_prompt_tokens": 100000, "prompt": "0.000002",
+                                             "completion": "0.00001" }] },
+                "supported_parameters": ["tools"],
+            }] }),
+        );
+        let mut h = harness(vec![
+            prices,
+            calls_reply(&[("o", "agents_overview", "{}")]),
+            text_reply("Seen."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let worker = hire(&h, SESSION, "worker", 10_000_000).await;
+        let waiting = hire(&h, SESSION, "worker", 10_000_000).await;
+        h.db.call(move |conn| timers::set(conn, waiting, 5, "Check CI."))
+            .await
+            .unwrap();
+        // The chat's own model is pinned too, after another.
+        h.db.call(|conn| {
+            conn.execute(
+                "INSERT INTO model_pins (user_id, pins)
+                 SELECT user_id, ?2 FROM chat_sessions WHERE id = ?1",
+                rusqlite::params![
+                    SESSION,
+                    r#"[{"provider":"openrouter","model":"other/model"},
+                        {"provider":"openrouter","model":"vendor/model"}]"#
+                ],
+            )
+        })
+        .await
+        .unwrap();
+
+        let got = results(&h.say("look").await);
+        let seen: Value = serde_json::from_str(&got[0].1).unwrap();
+        // The call that asked for it cost $0.0000125. A chat with the Director's budget is an
+        // allowance per message.
+        assert_eq!(
+            seen["your_budget"],
+            json!({ "budget": "$0.10", "spent": "$0.0000125", "held_for_calls_in_flight": "$0.00",
+                    "left": "$0.0999875", "capped_by": null,
+                    "renews": "with each message from the user" })
+        );
+        assert_eq!(
+            seen["machines"],
+            json!([{ "name": "this computer", "os": std::env::consts::OS, "online": true,
+                     "offers_models": false }])
+        );
+        assert_eq!(
+            seen["models"],
+            json!([{ "provider": "openrouter", "model": "vendor/model", "on": null,
+                     "usd_per_million_prompt_tokens": "1.00",
+                     "usd_per_million_reply_tokens": "5.00", "window_tokens": 200000 },
+                   { "provider": "openrouter", "model": "other/model", "on": null,
+                     "usd_per_million_prompt_tokens": null,
+                     "usd_per_million_reply_tokens": null, "window_tokens": null }])
+        );
+        // The chat itself tops its tree, and its turn runs. Each was active just now.
+        let mut agents = seen["agents"].clone();
+        for agent in agents.as_array_mut().unwrap() {
+            let active = agent
+                .as_object_mut()
+                .unwrap()
+                .remove("last_active")
+                .unwrap();
+            assert!(active.as_str().unwrap().starts_with("20"), "{active}");
+        }
+        assert_eq!(
+            agents,
+            json!([{ "id": SESSION, "hired_by": null, "level": 0, "role": "director",
+                     "type": null, "title": "test", "provider": "openrouter",
+                     "model": "vendor/model", "machine": null, "doing": "working",
+                     "budget": "$0.10", "spent": "$0.0000125", "last_report": null },
+                   { "id": worker, "hired_by": SESSION, "level": 1, "role": "worker",
+                     "type": null, "title": "hired", "provider": "openrouter",
+                     "model": "vendor/model", "machine": null, "doing": "idle",
+                     "budget": "$0.01", "spent": "$0.00", "last_report": null },
+                   { "id": waiting, "hired_by": SESSION, "level": 1, "role": "worker",
+                     "type": null, "title": "hired", "provider": "openrouter",
+                     "model": "vendor/model", "machine": null,
+                     "doing": "waiting for its timer or a background command", "budget": "$0.01",
+                     "spent": "$0.00", "last_report": null }])
+        );
+        assert_eq!(seen["agents_not_listed"], Value::Null);
+    }
+
+    /// Each of the user's machines shows the folders it shares while it is online, which is where
+    /// a hire's folders may be; one that is offline can't say, so it shows none.
+    #[tokio::test]
+    async fn overview_shows_the_folders_each_online_machine_shares() {
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            calls_reply(&[("o", "agents_overview", "{}")]),
+            text_reply("Seen."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let remote = h.files.path().join("remote");
+        std::fs::create_dir_all(remote.join("data")).unwrap();
+        let user = h.user;
+        let (laptop, _desk) =
+            h.db.call(move |conn| {
+                let add = |name: &str| {
+                    conn.query_row(
+                        "INSERT INTO machines (user_id, name, os, token_hash)
+                         VALUES (?1, ?2, 'linux', ?2) RETURNING id",
+                        rusqlite::params![user.0, name],
+                        |r| r.get::<_, i64>(0),
+                    )
+                };
+                Ok((add("Laptop")?, add("Desk")?))
+            })
+            .await
+            .unwrap();
+        let machines = Arc::clone(&h.chat.env.machines);
+        let root = dunce::canonicalize(&remote).unwrap();
+        let shared = director_machine::protocol::Shared::new(
+            dunce::canonicalize(remote.join("data")).unwrap(),
+            director_machine::folders::Roots::Under(vec![root.clone()]),
+        );
+        let serving = tokio::spawn({
+            let machines = Arc::clone(&machines);
+            async move { machines.serve_in_process(laptop, shared, None, None).await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !machines.is_online(laptop) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the laptop comes online");
+
+        let got = results(&h.say("look").await);
+        let seen: Value = serde_json::from_str(&got[0].1).unwrap();
+        // By name, after this computer: the desk never linked.
+        assert_eq!(
+            seen["machines"],
+            json!([{ "name": "this computer", "os": std::env::consts::OS, "online": true,
+                     "offers_models": false },
+                   { "name": "Desk", "os": "linux", "online": false, "offers_models": false },
+                   { "name": "Laptop", "os": "linux", "online": true, "offers_models": false,
+                     "shared_folders": [root.to_str().unwrap()] }])
+        );
+        serving.abort();
+    }
+}

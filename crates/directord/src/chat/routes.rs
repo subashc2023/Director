@@ -1,0 +1,582 @@
+//! The HTTP handlers of the chat API.
+
+use super::*;
+
+pub fn routes() -> Router<Arc<Chat>> {
+    Router::new()
+        .route("/sessions", get(list).post(create))
+        .route("/sessions/events", get(sessions_events))
+        .route("/sessions/defaults", get(defaults))
+        .route(
+            "/sessions/{id}",
+            get(show).patch(update).delete(delete_session),
+        )
+        .route("/sessions/{id}/messages", post(send))
+        .route("/sessions/{id}/branch", post(branch))
+        .route("/sessions/{id}/decision", post(decide))
+        .route("/sessions/{id}/run-anyway", post(run_anyway))
+        .route("/sessions/{id}/stop", post(stop))
+        .route("/sessions/{id}/compact", post(compact))
+        .route("/sessions/{id}/queue/{queued}", delete(unqueue))
+        .route("/sessions/{id}/timer", delete(cancel_timer))
+        .route("/sessions/{id}/jobs/{job}/stop", post(stop_job))
+        .route("/sessions/{id}/request", get(next_request))
+        .route("/sessions/{id}/export", get(export))
+        .route("/me/export", get(export_account))
+        .route("/sessions/{id}/context", get(context))
+        .route("/sessions/{id}/events", get(events))
+        .route("/tools", get(list_tools))
+        .route("/agents", get(agents_page))
+}
+
+/// The session as it changes while its turn runs, as server-sent events (see `Follow`):
+/// - `state`: a `SessionState` with the entries after the last one sent; its id is the newest
+///   entry sent, which a reconnecting `EventSource` sends back as `Last-Event-ID`.
+/// - `live`: a `LiveUpdate`, what's new of the call in flight.
+/// - `renew`: the stream has lasted `EVENTS_LIFETIME`, and ends; open it again.
+///
+/// The first event is a `state`, and the stream ends after a `state` whose session isn't running
+/// (at once without a running turn). `Last-Event-ID` takes precedence over `after`.
+async fn events(
+    State(chat): State<Arc<Chat>>,
+    Extension(user): Extension<UserId>,
+    Path(id): Path<i64>,
+    Query(query): Query<After>,
+    headers: HeaderMap,
+) -> Result<Response, SessionError> {
+    let resumed = match headers.get("last-event-id") {
+        Some(value) => Some(
+            value
+                .to_str()
+                .ok()
+                .and_then(|id| id.parse::<i64>().ok())
+                .ok_or_else(|| SessionError::Invalid("Last-Event-ID must be an entry id".into()))?,
+        ),
+        None => None,
+    };
+    let follow = chat.follow(user, id, resumed.or(query.after)).await?;
+    let events = stream::unfold(follow, |mut follow| async move {
+        let events = follow.next().await?;
+        Some((
+            stream::iter(events.into_iter().map(Ok::<_, Infallible>)),
+            follow,
+        ))
+    })
+    .flatten();
+    Ok(Sse::new(renewing(events))
+        .keep_alive(KeepAlive::new().interval(EVENTS_KEEPALIVE))
+        .into_response())
+}
+
+/// `events` until they end, or until they have lasted `EVENTS_LIFETIME`: then a `renew` event
+/// ends them. Its data is `{}`, since a browser drops an event with no data.
+fn renewing<S>(events: S) -> impl futures_util::Stream<Item = Result<Event, Infallible>> + Send
+where
+    S: futures_util::Stream<Item = Result<Event, Infallible>> + Send + 'static,
+{
+    let due = Box::pin(tokio::time::sleep(EVENTS_LIFETIME));
+    stream::unfold(Some((Box::pin(events), due)), |state| async move {
+        let (mut events, mut due) = state?;
+        tokio::select! {
+            biased;
+            () = &mut due => Some((Ok(Event::default().event("renew").data("{}")), None)),
+            event = events.next() => Some((event?, Some((events, due)))),
+        }
+    })
+}
+
+async fn list(
+    State(chat): State<Arc<Chat>>,
+    Extension(user): Extension<UserId>,
+) -> Result<Json<Vec<Session>>, ApiError> {
+    Ok(Json(chat.sessions(user).await?))
+}
+
+/// `GET /api/agents`: every agent of the signed-in account's, with what each is doing, and the
+/// asks that wait for the user.
+async fn agents_page(
+    State(chat): State<Arc<Chat>>,
+    Extension(user): Extension<UserId>,
+) -> Result<Json<agents::AgentsPage>, ApiError> {
+    Ok(Json(chat.agents_page(user).await?))
+}
+
+/// Server-sent events: `sessions`, the whole list as `GET /api/sessions` gives it, at once and
+/// then whenever it changes (`SessionsFollow`), until a `renew` ends it (`renewing`).
+async fn sessions_events(
+    State(chat): State<Arc<Chat>>,
+    Extension(user): Extension<UserId>,
+) -> Response {
+    let follow = SessionsFollow {
+        _open: OpenStream::new(&chat.streams),
+        changed: chat.list_changed.subscribe(),
+        closed: chat.closed.subscribe(),
+        chat,
+        user,
+        sent: None,
+    };
+    let events = stream::unfold(follow, |mut follow| async move {
+        let event = follow.next().await?;
+        Some((Ok::<_, Infallible>(event), follow))
+    });
+    Sse::new(renewing(events))
+        .keep_alive(KeepAlive::new().interval(EVENTS_KEEPALIVE))
+        .into_response()
+}
+
+/// 202 with the new session and its stored first message; the first turn runs on. Takes JSON
+/// only, which is what keeps a web page on another origin from starting a paid turn with a form
+/// post.
+async fn create(
+    State(chat): State<Arc<Chat>>,
+    Extension(user): Extension<UserId>,
+    Json(input): Json<NewSession>,
+) -> Result<(StatusCode, Json<NewSessionReply>), SessionError> {
+    Ok((StatusCode::ACCEPTED, Json(chat.create(user, input).await?)))
+}
+
+#[derive(Deserialize)]
+struct After {
+    after: Option<i64>,
+}
+
+/// The session with entries with `id > after`, oldest first, at most 500; without `after`, the
+/// newest 500.
+async fn show(
+    State(chat): State<Arc<Chat>>,
+    Extension(user): Extension<UserId>,
+    Path(id): Path<i64>,
+    Query(query): Query<After>,
+) -> Result<Json<SessionState>, SessionError> {
+    Ok(Json(chat.state(user, id, query.after).await?))
+}
+
+async fn update(
+    State(chat): State<Arc<Chat>>,
+    Extension(user): Extension<UserId>,
+    Path(id): Path<i64>,
+    Json(input): Json<SessionUpdate>,
+) -> Result<Json<Session>, SessionError> {
+    Ok(Json(chat.update(user, id, input).await?))
+}
+
+/// 204 once the chat and its hires are gone (`Chat::delete`); 400 for a hire, 409 while its tree
+/// is still stopping.
+async fn delete_session(
+    State(chat): State<Arc<Chat>>,
+    Extension(user): Extension<UserId>,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, SessionError> {
+    chat.delete(user, id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// 202 with the stored user entry and the turn running on, or, while a turn runs, with the
+/// message queued for it. JSON only, like `create`.
+async fn send(
+    State(chat): State<Arc<Chat>>,
+    Extension(user): Extension<UserId>,
+    Path(id): Path<i64>,
+    Json(input): Json<NewChatMessage>,
+) -> Result<(StatusCode, Json<SendReply>), SessionError> {
+    let reply = chat.send(user, id, input.text, input.version_of).await?;
+    Ok((StatusCode::ACCEPTED, Json(reply)))
+}
+
+/// The exact body of the session's next model call; 503 without the key it needs.
+async fn next_request(
+    State(chat): State<Arc<Chat>>,
+    Extension(user): Extension<UserId>,
+    Path(id): Path<i64>,
+) -> Result<Json<NextRequest>, SessionError> {
+    Ok(Json(chat.next_request(user, id).await?))
+}
+
+/// The session as a JSON Lines download (`Chat::export`).
+async fn export(
+    State(chat): State<Arc<Chat>>,
+    Extension(user): Extension<UserId>,
+    Path(id): Path<i64>,
+) -> Result<Response, SessionError> {
+    let lines = chat.export(user, id).await?;
+    let headers = [
+        (header::CONTENT_TYPE, "application/x-ndjson".to_owned()),
+        (
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"director-chat-{id}.jsonl\""),
+        ),
+    ];
+    Ok((headers, lines).into_response())
+}
+
+/// Everything the account has here, as a JSON Lines download (`Chat::export_account`).
+async fn export_account(
+    State(chat): State<Arc<Chat>>,
+    Extension(user): Extension<UserId>,
+) -> Result<Response, SessionError> {
+    let lines = chat.export_account(user).await?;
+    let headers = [
+        (header::CONTENT_TYPE, "application/x-ndjson".to_owned()),
+        (
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"director-account-{}.jsonl\"", user.0),
+        ),
+    ];
+    Ok((headers, lines).into_response())
+}
+
+/// 204 once job `job` is told to stop: its end comes as a message, as any job's does. 404 for a
+/// job that isn't running in that chat.
+async fn stop_job(
+    State(chat): State<Arc<Chat>>,
+    Extension(user): Extension<UserId>,
+    Path((id, job)): Path<(i64, i64)>,
+) -> Result<StatusCode, SessionError> {
+    chat.stop_job_for(user, id, job).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// 204 once the session has no timer, whether or not it had one.
+async fn cancel_timer(
+    State(chat): State<Arc<Chat>>,
+    Extension(user): Extension<UserId>,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, SessionError> {
+    chat.cancel_timer(user, id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// 204 once queued message `queued` is taken back; 404 when its turn already took it.
+async fn unqueue(
+    State(chat): State<Arc<Chat>>,
+    Extension(user): Extension<UserId>,
+    Path((id, queued)): Path<(i64, i64)>,
+) -> Result<StatusCode, SessionError> {
+    chat.unqueue(user, id, queued).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The session with the newest 500 entries of the branch now on screen. 409 while a turn runs
+/// or a tool call waits for a decision; 400 for an entry that isn't a user message here.
+async fn branch(
+    State(chat): State<Arc<Chat>>,
+    Extension(user): Extension<UserId>,
+    Path(id): Path<i64>,
+    Json(input): Json<ShowBranch>,
+) -> Result<Json<SessionState>, SessionError> {
+    Ok(Json(chat.show_branch(user, id, input.entry_id).await?))
+}
+
+/// 202 when the call was allowed and the turn runs on, 204 when it was denied. JSON only, like
+/// `send`: an allow spends money.
+async fn decide(
+    State(chat): State<Arc<Chat>>,
+    Extension(user): Extension<UserId>,
+    Path(id): Path<i64>,
+    Json(input): Json<Decision>,
+) -> Result<StatusCode, SessionError> {
+    let allow = input.allow;
+    chat.decide(user, id, input).await?;
+    Ok(if allow {
+        StatusCode::ACCEPTED
+    } else {
+        StatusCode::NO_CONTENT
+    })
+}
+
+/// 202 with the stored message asking the model to make the denied call again; the turn runs on.
+/// JSON only, like `send`. 400 when the call has no denial to run anyway on the branch on screen.
+async fn run_anyway(
+    State(chat): State<Arc<Chat>>,
+    Extension(user): Extension<UserId>,
+    Path(id): Path<i64>,
+    Json(input): Json<RunAnyway>,
+) -> Result<(StatusCode, Json<ChatEntry>), SessionError> {
+    let entry = chat.run_anyway(user, id, input.call_id).await?;
+    Ok((StatusCode::ACCEPTED, Json(entry)))
+}
+
+/// 202 when the compaction turn has started; 409 while a turn runs or a call waits for a
+/// decision. JSON only, like `send`: it spends money.
+async fn compact(
+    State(chat): State<Arc<Chat>>,
+    Extension(user): Extension<UserId>,
+    Path(id): Path<i64>,
+    Json(input): Json<CompactRequest>,
+) -> Result<StatusCode, SessionError> {
+    chat.compact(user, id, input.focus).await?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StopRequest {}
+
+async fn stop(
+    State(chat): State<Arc<Chat>>,
+    Extension(user): Extension<UserId>,
+    Path(id): Path<i64>,
+    Json(_): Json<StopRequest>,
+) -> Result<StatusCode, SessionError> {
+    chat.stop(user, id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn context(
+    State(chat): State<Arc<Chat>>,
+    Extension(user): Extension<UserId>,
+    Path(id): Path<i64>,
+) -> Result<Json<SessionContext>, SessionError> {
+    Ok(Json(chat.context(user, id).await?))
+}
+
+/// What a draft shows before its first message creates the session.
+async fn defaults(State(chat): State<Arc<Chat>>) -> Json<SessionDefaults> {
+    Json(SessionDefaults {
+        model: chat.inference.default_model().to_owned(),
+        provider: providers::DEFAULT_PROVIDER.to_owned(),
+    })
+}
+
+async fn list_tools() -> Json<Vec<ToolsetInfo>> {
+    Json(tools::toolsets())
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::Body;
+    use axum::http::{Method, Request, header};
+    use serde_json::Value;
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::chat::test_support::{
+        SESSION, app, app_as, awaiting, call, decision_uri, harness, messages_uri, text_reply,
+        wait_on,
+    };
+    use crate::sessions::tests::insert_user;
+
+    #[tokio::test]
+    async fn posts_need_a_json_content_type() {
+        let h = harness(vec![]).await;
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(messages_uri(SESSION))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from("text=hi"))
+            .unwrap();
+        let response = app(&h).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert!(h.transcript().await.is_empty());
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/sessions")
+            .header(header::CONTENT_TYPE, "text/plain")
+            .body(Body::from("{}"))
+            .unwrap();
+        let response = app(&h).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    }
+
+    #[tokio::test]
+    async fn another_users_session_is_404_everywhere_and_nothing_happens() {
+        let h = harness(vec![text_reply("never sent")]).await;
+        let bob =
+            h.db.call(|conn| Ok(insert_user(conn, "bob@example.com")))
+                .await
+                .unwrap();
+        let theirs = app_as(&h, bob);
+        let uri = format!("/sessions/{SESSION}");
+
+        for (method, path, body) in [
+            (Method::GET, uri.clone(), None),
+            (Method::PATCH, uri.clone(), Some(json!({ "model": "a/b" }))),
+            (
+                Method::POST,
+                messages_uri(SESSION),
+                Some(json!({ "text": "hello" })),
+            ),
+            (Method::POST, format!("{uri}/stop"), Some(json!({}))),
+            (Method::GET, format!("{uri}/context"), None),
+            (Method::GET, format!("{uri}/events"), None),
+            // A session that doesn't exist at all answers the same way.
+            (Method::GET, "/sessions/999".to_owned(), None),
+        ] {
+            let (status, body) = call(&theirs, method.clone(), &path, body).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
+            assert_eq!(body["error"], "no such session");
+        }
+        let (status, listed) = call(&theirs, Method::GET, "/sessions", None).await;
+        assert_eq!((status, listed), (StatusCode::OK, json!([])));
+
+        // Nothing started, stored or changed for the owner either.
+        assert!(h.fake.seen().is_empty());
+        assert!(h.transcript().await.is_empty());
+        let (_, mine) = call(&app(&h), Method::GET, &uri, None).await;
+        assert_eq!(mine["session"]["model"], "vendor/model");
+        let (_, listed) = call(&app(&h), Method::GET, "/sessions", None).await;
+        assert_eq!(listed.as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_defaults_route_names_the_model_and_provider_a_new_session_gets() {
+        let h = harness(vec![]).await;
+        let (status, body) = call(&app(&h), Method::GET, "/sessions/defaults", None).await;
+        assert_eq!(
+            (status, body),
+            (
+                StatusCode::OK,
+                json!({ "model": "vendor/model", "provider": "openrouter" })
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn the_tools_route_lists_each_toolset_with_its_tools_and_whether_they_write() {
+        let h = harness(vec![]).await;
+        let (status, body) = call(&app(&h), Method::GET, "/tools", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let sets: Vec<(&str, &str)> = body
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| (s["id"].as_str().unwrap(), s["label"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            sets,
+            [
+                ("usage", "Usage"),
+                ("history", "History"),
+                ("wiki", "Wiki"),
+                ("notes", "Notes"),
+                ("files", "Files"),
+                ("shell", "Shell"),
+                ("agents", "Agents"),
+                ("models", "Models"),
+                ("wake", "Wake"),
+                ("context", "Context"),
+                ("web", "Web"),
+                ("llm", "LLM"),
+                ("python", "Python"),
+                ("terminal", "Terminal")
+            ]
+        );
+        let needs: Vec<(bool, bool, bool)> = body
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                (
+                    s["needs_folder"].as_bool().unwrap(),
+                    s["hirers_only"].as_bool().unwrap(),
+                    s["directors_only"].as_bool().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            needs,
+            [
+                (false, false, false),
+                (false, false, false),
+                (false, false, false),
+                (false, false, true),
+                (true, false, false),
+                (true, false, false),
+                (false, true, false),
+                // models
+                (false, false, false),
+                (false, false, false),
+                (false, false, false),
+                (false, false, false),
+                (false, false, false),
+                (true, false, false),
+                (true, false, false)
+            ]
+        );
+        let tools: Vec<&Value> = body
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|s| s["tools"].as_array().unwrap())
+            .collect();
+        let summary: Vec<(&str, bool)> = tools
+            .iter()
+            .map(|t| (t["name"].as_str().unwrap(), t["writes"].as_bool().unwrap()))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("usage_openrouter_credits", false),
+                ("history_search", false),
+                ("history_read", false),
+                ("wiki_list", false),
+                ("wiki_read", false),
+                ("wiki_search", false),
+                ("wiki_write", true),
+                ("wiki_edit", true),
+                ("wiki_delete", true),
+                ("notes_read", false),
+                ("notes_write", true),
+                ("notes_edit", true),
+                ("files_list", false),
+                ("files_read", false),
+                ("files_search", false),
+                ("files_write", true),
+                ("files_edit", true),
+                ("shell_run", true),
+                ("shell_start", true),
+                ("shell_stop", true),
+                ("agents_delegate", true),
+                ("agents_overview", false),
+                ("agents_decide", true),
+                ("models_pick", false),
+                ("wake_after", true),
+                ("context_compact", false),
+                ("web_search", false),
+                ("web_fetch", false),
+                ("llm_map", true),
+                ("python_run", true),
+                ("terminal_send", true)
+            ]
+        );
+        assert_eq!(body[4]["tools"].as_array().unwrap().len(), 5);
+        assert!(
+            tools
+                .iter()
+                .all(|t| !t["summary"].as_str().unwrap().is_empty())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_decision_takes_only_json_with_exactly_its_fields() {
+        let h = harness(vec![]).await;
+        wait_on(&h, SESSION, "a").await;
+        let app = app(&h);
+        for body in [
+            json!({ "call_id": "a" }),
+            json!({ "allow": true }),
+            json!({ "call_id": "a", "allow": true, "extra": 1 }),
+            json!({ "call_id": "a", "allow": "yes" }),
+        ] {
+            let (status, _) = call(
+                &app,
+                Method::POST,
+                &decision_uri(SESSION),
+                Some(body.clone()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        }
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(decision_uri(SESSION))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from("call_id=a&allow=true"))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert_eq!(awaiting(&h).await.as_deref(), Some("a"));
+    }
+
+    // Foremen and budgets.
+}

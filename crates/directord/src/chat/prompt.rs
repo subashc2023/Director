@@ -1,0 +1,1000 @@
+//! What a chat's model is told and offered: its context, the tools offered, the frozen prompt.
+
+use super::*;
+
+/// Who a chat is: its role, the agent that hired it, and its type as it was at the hire.
+type Who = (Option<Role>, Option<i64>, Option<HiredAs>);
+
+/// The chat's context as its settings give it: who it is, where its tools run, its folders, the
+/// tools it is offered, and for an agent that hires, the types it can hire. The date is filled
+/// in when it is stored (`chat_store::refresh_context`).
+fn chat_context(
+    (role, hired_by, hired_as): Who,
+    machine: Option<&OnMachine>,
+    folders: &[String],
+    offered: Vec<ToolSpec>,
+) -> ChatContext {
+    let (computer, os) = match machine {
+        Some(machine) => (machine.name.clone(), machine.os.clone()),
+        None => (
+            context::THIS_COMPUTER.to_owned(),
+            std::env::consts::OS.to_owned(),
+        ),
+    };
+    let agent_types = match agents::hires(role) {
+        true => agent_types::built_ins()
+            .iter()
+            .map(|kind| kind.listed())
+            .collect(),
+        false => Vec::new(),
+    };
+    ChatContext {
+        snapshot: ContextSnapshot {
+            role,
+            hired_by,
+            hired_as,
+            agent_types,
+            computer,
+            os,
+            folders: folders.to_vec(),
+            tools: !offered.is_empty(),
+            ..ContextSnapshot::default()
+        },
+        texts: Vec::new(),
+        tool_specs: offered,
+        index: None,
+        note_texts: Vec::new(),
+    }
+}
+
+/// The system prompt for a branch from before system entries, which only its next message
+/// writes: the one it would get now, without its folders' files (reading them would take a
+/// machine round trip). Only a turn resumed by an approval, and the context panel, need it.
+fn fallback_prompt(
+    conn: &rusqlite::Connection,
+    settings: &sessions::Settings,
+    keys: &Keys,
+) -> rusqlite::Result<String> {
+    let mut context = chat_context(
+        (settings.role, settings.parent, settings.agent_type.clone()),
+        settings.machine.as_ref(),
+        &settings.folders,
+        offered_tools(settings, keys),
+    );
+    context.snapshot.date = chat_store::today(conn)?;
+    Ok(context::system_text(&context))
+}
+
+/// The tools a session with these settings is offered now, its team's keys in `keys`. A branch's
+/// calls send the ones its system entry froze (`request_head`); these decide when it freezes them
+/// again, and what runs.
+pub(super) fn offered_tools(settings: &sessions::Settings, keys: &Keys) -> Vec<ToolSpec> {
+    offered(
+        &settings.tools.hidden_toolsets,
+        (!settings.folders.is_empty(), settings.role),
+        settings.machine.as_ref(),
+        &settings.mcp,
+        searches(keys, settings.team),
+    )
+}
+
+/// Whether `team` has a key to search the web with (`web_search`).
+pub(super) fn searches(keys: &Keys, team: Option<Team>) -> bool {
+    team.is_some_and(|team| keys.get(team, providers::TAVILY_KEY_VAR).is_some())
+}
+
+/// The tools offered to a session that hides the toolsets `hidden`, does or doesn't hold a
+/// folder, and has `role`, which says whether it hires and is a chat with the Director
+/// (`tools::offered_specs`), on `machine` (`None`: this computer), whose MCP servers are `mcp`,
+/// and whose team can or can't search (`searches`): the built-in tools, then the MCP servers'
+/// (`tools::mcp_specs`).
+pub(super) fn offered(
+    hidden: &[String],
+    (has_folders, role): (bool, Option<Role>),
+    machine: Option<&OnMachine>,
+    mcp: &[McpServer],
+    searches: bool,
+) -> Vec<ToolSpec> {
+    let directs = role == Some(Role::Foreman);
+    let hires = agents::hires(role);
+    let mut offered = tools::offered_specs(hidden, has_folders, (hires, directs), searches);
+    if let Some(machine) = machine {
+        offered.extend(tools::mcp_specs(&machine.name, mcp, hidden));
+    }
+    offered
+}
+
+/// The system prompt and tools the branch's next call sends: what its newest system entry froze
+/// (`chat_store::frozen`), and for what that lacks, the ones it would get now. A branch from
+/// before system entries or frozen tools gets its own with its next message.
+pub(super) fn request_head(
+    conn: &rusqlite::Connection,
+    settings: &sessions::Settings,
+    frozen: Option<chat_store::Frozen>,
+    keys: &Keys,
+) -> rusqlite::Result<(String, Vec<ToolSpec>)> {
+    let (system, tools) = match frozen {
+        Some(frozen) => (frozen.system, frozen.tools),
+        None => (fallback_prompt(conn, settings, keys)?, Vec::new()),
+    };
+    let tools = if tools.is_empty() {
+        offered_tools(settings, keys)
+    } else {
+        tools
+    };
+    Ok((system, tools))
+}
+
+/// Characters of the `tools` array a request with `tools` carries; none is sent without tools.
+pub(super) fn tool_chars(tools: &[ToolSpec]) -> usize {
+    if tools.is_empty() {
+        return 0;
+    }
+    serde_json::to_string(&tools_json(tools))
+        .expect("tool specs serialize")
+        .chars()
+        .count()
+}
+
+impl Chat {
+    /// The chat's context as of now (`chat_context`): for a chat offered the wiki, its `team`'s
+    /// wiki index; the Director's notes it is told (`notes::told`), from its account's (`user`)
+    /// personal team; its folders' instruction files, as the computer holding them reads them
+    /// (`load_folders`); its skills, the folders' then the team wiki's (a chat offered the wiki);
+    /// and for an agent that hires, its agent types, the folders' then the team wiki's then the
+    /// built-in ones. When the folders can't be read, the second value says why, and the branch
+    /// keeps the files, skills and types it had (`chat_store::refresh_context`).
+    pub(super) async fn read_context(
+        &self,
+        (who, team, user): (Who, Option<i64>, Option<UserId>),
+        machine: Option<&OnMachine>,
+        folders: &[String],
+        offered: Vec<ToolSpec>,
+        this_computer: bool,
+    ) -> rusqlite::Result<(ChatContext, Option<String>)> {
+        let hires = agents::hires(who.0);
+        let wiki = offered.iter().any(|tool| tool.name == "wiki_read");
+        let told = notes::told(who.0, offered.iter().any(|tool| tool.name == "notes_read"));
+        let mut context = chat_context(who, machine, folders, offered);
+        let (index, types, skills, kept) = self
+            .db
+            .call(move |conn| {
+                let (index, types, skills) = match team {
+                    Some(team) => (
+                        match wiki {
+                            true => wiki::read(conn, team, wiki::INDEX)?,
+                            false => None,
+                        },
+                        match hires {
+                            true => wiki::library(conn, team, wiki::TYPES)?,
+                            false => Library::default(),
+                        },
+                        match wiki {
+                            true => wiki::library(conn, team, wiki::SKILLS)?,
+                            false => Library::default(),
+                        },
+                    ),
+                    None => Default::default(),
+                };
+                let personal = match user {
+                    Some(user) => teams::personal(conn, user)?,
+                    None => None,
+                };
+                let kept = match personal {
+                    Some(personal) => notes::load(conn, personal.id, told)?,
+                    None => Vec::new(),
+                };
+                Ok((index, types, skills, kept))
+            })
+            .await?;
+        if let Some(index) = index {
+            context.set_wiki_index(index.revision, &index.text);
+        }
+        context.set_notes(kept);
+        context
+            .snapshot
+            .problems
+            .extend(types.more.into_iter().chain(skills.more));
+        let (mut folder_types, mut folder_skills, mut unread) = (Vec::new(), Vec::new(), None);
+        if !folders.is_empty() {
+            match self.load_folders(machine, folders, this_computer).await {
+                Ok(loaded) => {
+                    for file in loaded.instructions {
+                        context.add_instructions(file.path, file.text, file.cut);
+                    }
+                    context.snapshot.problems.extend(loaded.skipped);
+                    (folder_types, folder_skills) = (loaded.agent_types, loaded.skills);
+                }
+                Err(why) => unread = Some(format!("The folders' instructions weren't read: {why}")),
+            }
+        }
+        let (listed, problems) = context::skills(folder_skills, &skills.pages);
+        context.snapshot.skills = listed;
+        context.snapshot.problems.extend(problems);
+        if hires {
+            let (kinds, problems) = agent_types::available(&folder_types, &types.pages);
+            context.snapshot.agent_types = kinds.iter().map(|kind| kind.listed()).collect();
+            context.snapshot.problems.extend(problems);
+        }
+        Ok((context, unread))
+    }
+
+    /// The types an agent with `settings` can hire, read from its folders and its team's wiki now
+    /// (the newest version of each), and why its folders' couldn't be read, if they couldn't:
+    /// then only the team's and the built-in ones.
+    pub(super) async fn hirable(
+        &self,
+        settings: &sessions::Settings,
+    ) -> rusqlite::Result<(Vec<agent_types::AgentType>, Option<String>)> {
+        let pages = match settings.team.map(|team| team.id) {
+            Some(team) => {
+                self.db
+                    .call(move |conn| wiki::library(conn, team, wiki::TYPES))
+                    .await?
+                    .pages
+            }
+            None => Vec::new(),
+        };
+        if settings.folders.is_empty() {
+            return Ok((agent_types::available(&[], &pages).0, None));
+        }
+        let loaded = self
+            .load_folders(
+                settings.machine.as_ref(),
+                &settings.folders,
+                settings.this_computer,
+            )
+            .await;
+        Ok(match loaded {
+            Ok(loaded) => (agent_types::available(&loaded.agent_types, &pages).0, None),
+            Err(why) => (agent_types::available(&[], &pages).0, Some(why)),
+        })
+    }
+
+    /// `read_context` for session `id` as its settings are now.
+    pub(super) async fn session_context(
+        &self,
+        id: i64,
+    ) -> rusqlite::Result<(ChatContext, Option<String>)> {
+        let settings = self
+            .db
+            .call(move |conn| sessions::settings(conn, id))
+            .await?;
+        let who = (settings.role, settings.parent, settings.agent_type.clone());
+        self.read_context(
+            (who, settings.team.map(|team| team.id), settings.user),
+            settings.machine.as_ref(),
+            &settings.folders,
+            offered_tools(&settings, self.inference.keys()),
+            settings.this_computer,
+        )
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::Method;
+
+    use super::*;
+    use crate::chat::test_support::{
+        Harness, SEARCH, SESSION, app, brief_by_hand, call, calls_reply, give_folder, harness,
+        hire, kinds, make_foreman, patch_tools, priced_harness, read_prices_from_the_fake, results,
+        second_team, set_director_tools, team_of, text_reply, vendor_model_prices,
+    };
+
+    #[tokio::test]
+    async fn a_hidden_toolset_is_not_offered_not_listed_and_not_run_if_called_anyway() {
+        let h = harness(vec![
+            calls_reply(&[("c1", "history_search", SEARCH)]),
+            text_reply("I couldn't."),
+        ])
+        .await;
+        call(
+            &app(&h),
+            Method::PATCH,
+            &format!("/sessions/{SESSION}"),
+            Some(json!({ "hidden_toolsets": ["history"] })),
+        )
+        .await;
+        let entries = h.say("work it out").await;
+
+        // The request left the toolset's tools out of `tools`; the prompt names no tool.
+        assert_eq!(
+            h.request_tools(0).unwrap(),
+            [
+                "usage_openrouter_credits",
+                "wiki_list",
+                "wiki_read",
+                "wiki_search",
+                "wiki_write",
+                "wiki_edit",
+                "wiki_delete",
+                "models_pick",
+                "wake_after",
+                "context_compact",
+                "web_fetch",
+                "llm_map"
+            ]
+        );
+        let prompt = h.request_messages(0)[0]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(!prompt.contains("history_search"), "{prompt}");
+        // The model called it anyway: an error result, which says it didn't run.
+        assert_eq!(
+            kinds(&entries),
+            ["user", "assistant", "tool_result", "assistant"]
+        );
+        let ChatEntry::ToolResult {
+            output, is_error, ..
+        } = &entries[2]
+        else {
+            panic!()
+        };
+        assert!(*is_error);
+        assert_eq!(output, "history_search isn't offered in this session");
+        // ...and the model was shown that error.
+        assert_eq!(
+            h.request_messages(1).last().unwrap()["content"],
+            "history_search isn't offered in this session"
+        );
+    }
+
+    #[tokio::test]
+    async fn another_sessions_tool_settings_do_not_apply() {
+        let h = harness(vec![text_reply("a"), text_reply("b")]).await;
+        let other = h.new_session("vendor/model").await;
+        call(
+            &app(&h),
+            Method::PATCH,
+            &format!("/sessions/{other}"),
+            Some(json!({ "hidden_toolsets": ["usage"], "tool_policies": { "history_search": "deny" } })),
+        )
+        .await;
+        h.say("one").await;
+        assert_eq!(h.request_tools(0).unwrap().len(), 14);
+        h.say_in(other, "two").await;
+        assert_eq!(
+            h.request_tools(1).unwrap(),
+            [
+                "history_search",
+                "history_read",
+                "wiki_list",
+                "wiki_read",
+                "wiki_search",
+                "wiki_write",
+                "wiki_edit",
+                "wiki_delete",
+                "models_pick",
+                "wake_after",
+                "context_compact",
+                "web_fetch",
+                "llm_map"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn with_every_toolset_hidden_the_request_has_no_tools_field() {
+        let h = harness(vec![text_reply("just talking")]).await;
+        call(
+            &app(&h),
+            Method::PATCH,
+            &format!("/sessions/{SESSION}"),
+            Some(json!({ "hidden_toolsets": ["usage", "history", "wake", "wiki", "context", "web", "llm", "models"] })),
+        )
+        .await;
+        h.say("hi").await;
+
+        assert!(h.fake.seen()[0].body.get("tools").is_none());
+        let prompt = h.request_messages(0)[0]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            prompt.contains("\n- Tools: none in this chat; you can only talk\n"),
+            "{prompt}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_toolset_hidden_between_turns_stays_in_the_request_and_is_refused() {
+        let h = harness(vec![
+            text_reply("a"),
+            calls_reply(&[("c1", "usage_openrouter_credits", "{}")]),
+            text_reply("couldn't"),
+        ])
+        .await;
+        h.say("one").await;
+        patch_tools(&h, SESSION, json!({ "hidden_toolsets": ["usage"] })).await;
+        let entries = h.say("two").await;
+
+        // The tools go as the first message's system entry froze them, word for word, and the
+        // model is told which is off with the message that follows the change.
+        let seen = h.fake.seen();
+        assert_eq!(seen[1].body["tools"], seen[0].body["tools"]);
+        assert_eq!(seen[2].body["tools"], seen[0].body["tools"]);
+        assert_eq!(
+            seen[1].body["messages"].as_array().unwrap().last().unwrap()["content"],
+            "The chat's context changed:\n\
+             - Tools off now, so calls to them are refused: usage_openrouter_credits\n\ntwo"
+        );
+        assert_eq!(
+            results(&entries),
+            [(
+                "c1".to_owned(),
+                "usage_openrouter_credits isn't offered in this session".to_owned(),
+                true
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_toolset_shown_again_freezes_the_tools_once_more() {
+        let h = harness(vec![text_reply("a"), text_reply("b"), text_reply("c")]).await;
+        patch_tools(&h, SESSION, json!({ "hidden_toolsets": ["usage"] })).await;
+        h.say("one").await;
+        patch_tools(&h, SESSION, json!({ "hidden_toolsets": [] })).await;
+        h.say("two").await;
+        h.say("three").await;
+
+        let history = [
+            "history_search",
+            "history_read",
+            "wiki_list",
+            "wiki_read",
+            "wiki_search",
+            "wiki_write",
+            "wiki_edit",
+            "wiki_delete",
+            "models_pick",
+            "wake_after",
+            "context_compact",
+            "web_fetch",
+            "llm_map",
+        ];
+        assert_eq!(h.request_tools(0).unwrap(), history);
+        assert_eq!(
+            h.request_tools(1).unwrap(),
+            [&["usage_openrouter_credits"][..], &history].concat()
+        );
+        {
+            let seen = h.fake.seen();
+            assert_eq!(seen[2].body["tools"], seen[1].body["tools"]);
+        }
+        let systems = h
+            .full_transcript_of(SESSION)
+            .await
+            .iter()
+            .filter(|e| matches!(e, ChatEntry::System { .. }))
+            .count();
+        assert_eq!(
+            systems, 2,
+            "the first message's, and the one that froze get_budget"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_tools_go_as_the_system_entry_froze_them_not_as_this_build_words_them() {
+        let h = harness(vec![text_reply("a"), text_reply("b")]).await;
+        h.say("one").await;
+        // As an earlier build that worded history_search differently froze it.
+        h.db.call(|conn| {
+            conn.execute(
+                "UPDATE chat_entries
+                 SET context_json = json_set(context_json, '$.tool_specs[1].description', 'Old.')
+                 WHERE kind = 'system'",
+                [],
+            )
+        })
+        .await
+        .unwrap();
+        h.say("two").await;
+
+        let seen = h.fake.seen();
+        assert_eq!(
+            seen[1].body["tools"][1]["function"]["name"],
+            "history_search"
+        );
+        assert_eq!(seen[1].body["tools"][1]["function"]["description"], "Old.");
+        assert_ne!(seen[0].body["tools"][1]["function"]["description"], "Old.");
+    }
+
+    #[tokio::test]
+    async fn a_system_entry_from_before_frozen_tools_sends_the_ones_offered_until_it_freezes() {
+        let h = harness(vec![text_reply("a"), text_reply("b")]).await;
+        h.say("one").await;
+        // As a build before frozen tools stored it.
+        h.db.call(|conn| {
+            conn.execute(
+                "UPDATE chat_entries SET context_json = json_remove(context_json, '$.tool_specs')
+                 WHERE kind = 'system'",
+                [],
+            )
+        })
+        .await
+        .unwrap();
+        patch_tools(&h, SESSION, json!({ "hidden_toolsets": ["usage"] })).await;
+        let uri = format!("/sessions/{SESSION}/request");
+        let (_, view) = call(&app(&h), Method::GET, &uri, None).await;
+        let names: Vec<&str> = view["body"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap())
+            .collect();
+        let offered = [
+            "history_search",
+            "history_read",
+            "wiki_list",
+            "wiki_read",
+            "wiki_search",
+            "wiki_write",
+            "wiki_edit",
+            "wiki_delete",
+            "models_pick",
+            "wake_after",
+            "context_compact",
+            "web_fetch",
+            "llm_map",
+        ];
+        assert_eq!(names, offered);
+
+        // Its next message freezes them.
+        h.say("two").await;
+        assert_eq!(h.request_tools(1).unwrap(), offered);
+        let kinds = kinds(&h.full_transcript_of(SESSION).await);
+        assert_eq!(
+            kinds,
+            ["user", "system", "assistant", "user", "system", "assistant"]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_system_prompt_is_the_same_on_every_call_of_every_turn() {
+        let h = harness(vec![
+            calls_reply(&[("c1", "history_search", SEARCH)]),
+            text_reply("two"),
+            text_reply("again"),
+        ])
+        .await;
+        h.say("add").await;
+        h.say("more").await;
+
+        let frozen = h.system_prompt().await.unwrap();
+        for n in 0..3 {
+            assert_eq!(
+                h.request_messages(n)[0]["content"],
+                frozen.as_str(),
+                "call {n}"
+            );
+        }
+        // One system entry, right after the first message; nothing changed later.
+        let kinds = kinds(&h.full_transcript_of(SESSION).await);
+        assert_eq!(&kinds[..2], ["user", "system"]);
+        assert_eq!(kinds.iter().filter(|kind| **kind == "system").count(), 1);
+        assert!(!kinds.contains(&"context"));
+    }
+
+    #[tokio::test]
+    async fn a_folder_change_reaches_the_model_with_the_next_message_and_the_prompt_stays() {
+        let h = harness(vec![text_reply("one"), text_reply("two")]).await;
+        let ws = give_folder(&h).await;
+        h.say("first").await;
+        // A second folder turns on no tool: only the change is told.
+        let other = h.files.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        let other = dunce::canonicalize(other).unwrap();
+        let other = other.to_str().unwrap().to_owned();
+        let folders = json!([ws, other]).to_string();
+        h.db.call(move |conn| {
+            conn.execute(
+                "UPDATE chat_sessions SET folders = ?1 WHERE id = ?2",
+                rusqlite::params![folders, SESSION],
+            )
+        })
+        .await
+        .unwrap();
+        h.say("second").await;
+
+        let second = h.request_messages(1);
+        assert_eq!(
+            second[0],
+            h.request_messages(0)[0],
+            "the prompt stays as it was"
+        );
+        {
+            let seen = h.fake.seen();
+            assert_eq!(seen[1].body["tools"], seen[0].body["tools"]);
+        }
+        let change = format!(
+            "The chat's context changed:\n- Folders: {ws} (shell commands start here), {other}\
+             \n\nsecond"
+        );
+        assert_eq!(second.last().unwrap()["content"], change.as_str());
+        // The transcript shows the change after the message it came with.
+        assert_eq!(
+            kinds(&h.full_transcript_of(SESSION).await),
+            [
+                "user",
+                "system",
+                "assistant",
+                "user",
+                "context",
+                "assistant"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_chats_first_folder_freezes_the_file_tools_in_a_fresh_system_prompt() {
+        let h = harness(vec![text_reply("one"), text_reply("two")]).await;
+        h.say("first").await;
+        let ws = give_folder(&h).await;
+        h.say("second").await;
+
+        let (first, second) = (h.request_messages(0), h.request_messages(1));
+        assert_ne!(second[0], first[0]);
+        let folders = format!("\n- Folders: {ws} (shell commands start here)\n");
+        assert!(second[0]["content"].as_str().unwrap().contains(&folders));
+        // The prompt holds the change, so the message comes as it was written.
+        assert_eq!(second.last().unwrap()["content"], "second");
+        assert_eq!(
+            h.request_tools(1).unwrap()[9..],
+            [
+                "files_list",
+                "files_read",
+                "files_search",
+                "files_write",
+                "files_edit",
+                "shell_run",
+                "shell_start",
+                "shell_stop",
+                "models_pick",
+                "wake_after",
+                "context_compact",
+                "web_fetch",
+                "llm_map",
+                "python_run",
+                "terminal_send"
+            ]
+        );
+        assert_eq!(
+            kinds(&h.full_transcript_of(SESSION).await),
+            ["user", "system", "assistant", "user", "system", "assistant"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_folders_instructions_and_skills_are_in_the_prompt_and_a_change_comes_later() {
+        let h = harness(vec![text_reply("one"), text_reply("two")]).await;
+        let ws = give_folder(&h).await;
+        let agents = std::path::Path::new(&ws).join("AGENTS.md");
+        std::fs::write(&agents, "Use tabs.").unwrap();
+        let skill = std::path::Path::new(&ws)
+            .join(".agents")
+            .join("skills")
+            .join("release");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: release\ndescription: How to cut a release.\n---\nSteps.",
+        )
+        .unwrap();
+        h.say("first").await;
+
+        let prompt = h.system_prompt().await.unwrap();
+        let agents = agents.display().to_string();
+        assert!(
+            prompt.contains(&format!(
+                "<instructions path=\"{agents}\">\nUse tabs.\n</instructions>"
+            )),
+            "{prompt}"
+        );
+        let skill_md = skill.join("SKILL.md").display().to_string();
+        assert!(
+            prompt.ends_with(&format!(
+                "<skill name=\"release\" path=\"{skill_md}\">How to cut a release.</skill>"
+            )),
+            "{prompt}"
+        );
+        assert_eq!(h.request_messages(0)[0]["content"], prompt.as_str());
+
+        // The file changes: the next message brings its new text, and the prompt stays.
+        std::fs::write(&agents, "Use spaces.").unwrap();
+        h.say("second").await;
+        let second = h.request_messages(1);
+        assert_eq!(second[0]["content"], prompt.as_str());
+        assert_eq!(
+            second.last().unwrap()["content"],
+            format!(
+                "The chat's context changed:\n<instructions path=\"{agents}\">\nUse spaces.\n\
+                 </instructions>\n\nsecond"
+            )
+            .as_str()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_from_before_system_prompts_gets_one_with_its_next_message() {
+        let h = harness(vec![text_reply("now")]).await;
+        h.db.call(|conn| {
+            chat_store::insert_user(conn, SESSION, "before", None)?;
+            conn.execute(
+                "INSERT INTO chat_entries (session_id, kind, text, model, tool_calls, provider,
+                                           parent_id)
+                 VALUES (?1, 'assistant', 'old', 'm', '[]', 'openrouter',
+                         (SELECT head_id FROM chat_sessions WHERE id = ?1))",
+                [SESSION],
+            )
+        })
+        .await
+        .unwrap();
+        h.say("after").await;
+
+        assert_eq!(
+            kinds(&h.full_transcript_of(SESSION).await),
+            ["user", "assistant", "user", "system", "assistant"]
+        );
+        let messages = h.request_messages(0);
+        assert_eq!(
+            messages[0]["content"],
+            h.system_prompt().await.unwrap().as_str()
+        );
+        assert_eq!(messages.len(), 4, "the prompt, before, old, after");
+    }
+
+    /// A chat offered the wiki is told its team's index in its system prompt, and a new revision
+    /// of it with its next message; one with the wiki hidden isn't told.
+    #[tokio::test]
+    async fn a_chat_is_told_its_teams_wiki_index_and_its_changes() {
+        let h = harness(vec![text_reply("a"), text_reply("b"), text_reply("c")]).await;
+        let (team, user) = (team_of(&h.db, h.user).id, h.user);
+        let index = move |text: &'static str| {
+            let by = wiki::Author::Person(user);
+            move |conn: &mut rusqlite::Connection| {
+                wiki::write(conn, team, wiki::INDEX, Some(text), by, None).map(|_| ())
+            }
+        };
+        h.db.call(index("- how/build: building")).await.unwrap();
+        h.say("one").await;
+        let prompt = h.request_messages(0)[0]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            prompt.ends_with("<wiki_index revision=\"1\">\n- how/build: building\n</wiki_index>"),
+            "{prompt}"
+        );
+
+        h.db.call(index("- how/build: building\n- how/release: releasing"))
+            .await
+            .unwrap();
+        h.say("two").await;
+        let told = h.request_messages(1).last().unwrap()["content"].clone();
+        let told = told.as_str().unwrap();
+        assert!(
+            told.starts_with("The chat's context changed:\n")
+                && told.ends_with(
+                    "<wiki_index revision=\"2\">\n- how/build: building\n- how/release: \
+                 releasing\n</wiki_index>\n\ntwo"
+                ),
+            "{told}"
+        );
+
+        let other = h.new_session("vendor/model").await;
+        patch_tools(&h, other, json!({ "hidden_toolsets": ["wiki"] })).await;
+        h.say_in(other, "three").await;
+        let prompt = h.request_messages(2)[0]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(!prompt.contains("wiki_index"), "{prompt}");
+    }
+
+    /// Writes `h.user`'s note `note` as they would in its editor.
+    async fn write_note(h: &Harness, note: notes::Note, text: &'static str) {
+        let user = h.user;
+        h.db.call(move |conn| {
+            let team = teams::personal(conn, user)?.expect("a personal team").id;
+            let by = wiki::Author::Person(user);
+            wiki::write(conn, team, &note.path(), Some(text), by, None).map(|_| ())
+        })
+        .await
+        .unwrap();
+    }
+
+    /// `h.user`'s note `note` as it is now, if it has any text.
+    async fn note_of(h: &Harness, note: notes::Note) -> Option<String> {
+        let user = h.user;
+        h.db.call(move |conn| {
+            let team = teams::personal(conn, user)?.expect("a personal team").id;
+            Ok(wiki::read(conn, team, &note.path())?.map(|page| page.text))
+        })
+        .await
+        .unwrap()
+    }
+
+    /// The system prompt `session`'s branch froze.
+    async fn frozen_prompt(h: &Harness, session: i64) -> String {
+        h.db.call(move |conn| chat_store::frozen(conn, session))
+            .await
+            .unwrap()
+            .expect("a system entry")
+            .system
+    }
+
+    /// A note is in a new chat's prompt; another chat's change to it reaches that chat as a
+    /// change with its next message.
+    #[tokio::test]
+    async fn a_note_is_in_every_chats_prompt_and_its_change_reaches_each_at_its_next_message() {
+        let edit = json!({ "name": "memory", "old_text": "Fridays", "new_text": "Thursdays" });
+        let h = priced_harness(
+            vendor_model_prices(),
+            vec![
+                text_reply("Noted."),
+                calls_reply(&[("n1", "notes_edit", &edit.to_string())]),
+                text_reply("Changed."),
+                text_reply("Seen."),
+            ],
+        )
+        .await;
+        write_note(&h, notes::Note::Memory, "Ships Fridays.").await;
+        let new = || async {
+            let body = json!({ "text": "hi" });
+            let (status, reply) = call(&app(&h), Method::POST, "/sessions", Some(body)).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+            let id = reply["session"]["id"].as_i64().unwrap();
+            h.chat.wait_for_turn(id).await;
+            id
+        };
+        let first = new().await;
+        assert!(
+            frozen_prompt(&h, first)
+                .await
+                .contains("<note name=\"memory\" revision=\"1\">\nShips Fridays.\n</note>")
+        );
+        let second = new().await;
+        assert_eq!(
+            note_of(&h, notes::Note::Memory).await.as_deref(),
+            Some("Ships Thursdays.")
+        );
+        assert!(!h.full_transcript_of(second).await.is_empty());
+
+        h.say_in(first, "and now?").await;
+        let changes: Vec<String> = h
+            .full_transcript_of(first)
+            .await
+            .into_iter()
+            .filter_map(|entry| match entry {
+                ChatEntry::Context { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            changes.iter().any(|text| text
+                .contains("<note name=\"memory\" revision=\"2\">\nShips Thursdays.\n</note>")),
+            "{changes:?}"
+        );
+    }
+
+    /// A chat that keeps the notes is told all five; a No memory chat, the user's own; a hire,
+    /// the user's rules and setup.
+    #[tokio::test]
+    async fn each_chat_is_told_the_notes_its_kind_is_told() {
+        let h = priced_harness(
+            vendor_model_prices(),
+            vec![
+                text_reply("With."),
+                text_reply("Without."),
+                text_reply("Hired."),
+                text_reply("Reported."),
+            ],
+        )
+        .await;
+        for note in notes::Note::ALL {
+            write_note(&h, note, "Something.").await;
+        }
+        let mut chats = Vec::new();
+        for memory in [true, false] {
+            let body = json!({ "text": "hi", "memory": memory });
+            let (_, reply) = call(&app(&h), Method::POST, "/sessions", Some(body)).await;
+            let id = reply["session"]["id"].as_i64().unwrap();
+            h.chat.wait_for_turn(id).await;
+            chats.push(id);
+        }
+        let worker = hire(&h, chats[0], "worker", 1_000_000).await;
+        brief_by_hand(&h, worker, chats[0]).await;
+        h.chat.wait_for_turn(worker).await;
+        h.chat.wait_idle().await;
+
+        let told = |prompt: String| -> Vec<&'static str> {
+            notes::Note::ALL
+                .into_iter()
+                .map(notes::Note::name)
+                .filter(|name| prompt.contains(&format!("<note name=\"{name}\"")))
+                .collect()
+        };
+        assert_eq!(
+            told(frozen_prompt(&h, chats[0]).await),
+            ["agents", "soul", "user", "environment", "memory"]
+        );
+        assert_eq!(told(frozen_prompt(&h, chats[1]).await), ["agents", "soul"]);
+        assert_eq!(
+            told(frozen_prompt(&h, worker).await),
+            ["agents", "environment"]
+        );
+    }
+
+    /// The Director's change to the user's own notes waits for the user, whatever its policy. A
+    /// chat in another team keeps them in the personal team's wiki still.
+    #[tokio::test]
+    async fn a_change_to_the_users_own_notes_waits_for_their_decision() {
+        let write = json!({ "name": "agents", "text": "Answer in French." });
+        let h = priced_harness(
+            vendor_model_prices(),
+            vec![
+                calls_reply(&[("n1", "notes_write", &write.to_string())]),
+                text_reply("Saved."),
+            ],
+        )
+        .await;
+        let second = second_team(&h).await;
+        let body = json!({ "text": "Always answer in French.", "team_id": second });
+        let (_, reply) = call(&app(&h), Method::POST, "/sessions", Some(body)).await;
+        let id = reply["session"]["id"].as_i64().unwrap();
+        h.chat.wait_for_turn(id).await;
+        let (_, state) = call(&app(&h), Method::GET, &format!("/sessions/{id}"), None).await;
+        assert_eq!(state["session"]["awaiting_approval"], "n1");
+        assert_eq!(note_of(&h, notes::Note::Agents).await, None);
+
+        let allow = Decision {
+            call_id: "n1".into(),
+            allow: true,
+        };
+        h.chat.decide(h.user, id, allow).await.unwrap();
+        h.chat.wait_for_turn(id).await;
+        assert_eq!(
+            note_of(&h, notes::Note::Agents).await.as_deref(),
+            Some("Answer in French.")
+        );
+    }
+
+    /// A chat from before every chat was the Director's: its next message writes it a fresh
+    /// system prompt that says so, even when no new tool would.
+    #[tokio::test]
+    async fn a_plain_chat_made_the_directors_is_told_so_at_its_next_message() {
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            text_reply("Plain."),
+            text_reply("Director."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        h.say("first").await;
+        // What migration 41 does to it; the Director's agents and notes hidden, so no tool is new.
+        make_foreman(&h, SESSION, 100_000_000).await;
+        set_director_tools(&h, r#"["agents","notes"]"#, "{}").await;
+        h.say("second").await;
+
+        let systems: Vec<String> = h
+            .full_transcript_of(SESSION)
+            .await
+            .into_iter()
+            .filter_map(|entry| match entry {
+                ChatEntry::System { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(systems.len(), 2, "{systems:?}");
+        assert!(!systems[0].contains(context::FOREMAN_PROMPT));
+        assert!(
+            systems[1].contains(context::FOREMAN_PROMPT),
+            "{}",
+            systems[1]
+        );
+        assert_eq!(h.request_tools(1), h.request_tools(2));
+    }
+}

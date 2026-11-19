@@ -674,3 +674,752 @@ fn unseen(conn: &rusqlite::Connection, session: i64, provider: &str) -> rusqlite
     }
     Ok(parts.join("\n\n"))
 }
+
+#[cfg(test)]
+mod tests {
+    use director_machine::harness_runs::{ClaudeSession, Launch};
+    use serde_json::Value;
+
+    use super::super::*;
+    use crate::chat::test_support::{
+        Harness, assert_valid, harness, kinds, notice_text, screen_reply,
+    };
+    use crate::sessions::tests::owner;
+
+    /// Sends `text` to `SESSION` while its turn runs, expecting it queued.
+    /// A fake Codex behind `Machines::serve_fake_harness`: it answers the handshake, and in each
+    /// turn asks to run `command`, then runs it if accepted, skips it if declined, and stops if
+    /// cancelled. What it was sent goes in `heard`.
+    fn fake_codex(command: &'static str, heard: Arc<Mutex<Vec<Value>>>) -> machines::FakeCli {
+        fake_codex_holding(FakeCall::Command(command), heard, None)
+    }
+
+    /// What a fake Codex asks to do in each turn.
+    #[derive(Clone, Copy)]
+    enum FakeCall {
+        Command(&'static str),
+        /// A file change that adds this path.
+        Change(&'static str),
+    }
+
+    /// `fake_codex`, asking for `call`, whose turns, once it is decided, wait for `hold` before
+    /// they end, or end interrupted on a `turn/interrupt`.
+    fn fake_codex_holding(
+        call: FakeCall,
+        heard: Arc<Mutex<Vec<Value>>>,
+        hold: Option<Arc<tokio::sync::Notify>>,
+    ) -> machines::FakeCli {
+        Arc::new(move |_launch, mut input, output| {
+            let (heard, hold) = (Arc::clone(&heard), hold.clone());
+            Box::pin(async move {
+                let send = |value: Value| {
+                    let _ = output.send(value.to_string());
+                };
+                let item =
+                    |method: &str, item: Value| json!({"method": method, "params": {"item": item}});
+                let mut runs = 0;
+                while let Some(Some(line)) = input.recv().await {
+                    let message: Value = serde_json::from_str(&line).unwrap();
+                    heard.lock().unwrap().push(message.clone());
+                    let id = message["id"].clone();
+                    match message["method"].as_str() {
+                        Some("initialize") => {
+                            send(json!({"id": id, "result": {"userAgent": "director/0.153.4"}}));
+                        }
+                        Some("thread/start" | "thread/resume") => {
+                            send(json!({"id": id, "result": {"thread": {"id": "thread-1"}}}));
+                        }
+                        Some("turn/start") => {
+                            runs += 1;
+                            let exec = format!("exec-{runs}");
+                            send(
+                                json!({"id": id, "result": {"turn": {"id": format!("turn-{runs}")}}}),
+                            );
+                            let (started, asked) = match call {
+                                FakeCall::Command(command) => (
+                                    json!({"type": "commandExecution", "id": exec,
+                                        "command": command, "cwd": "C:\\work", "status": "inProgress"}),
+                                    json!({"id": 100 + runs,
+                                        "method": "item/commandExecution/requestApproval",
+                                        "params": {"itemId": exec, "command": command, "cwd": "C:\\work"}}),
+                                ),
+                                FakeCall::Change(path) => (
+                                    json!({"type": "fileChange", "id": exec, "status": "inProgress",
+                                        "changes": [{"path": path, "kind": {"type": "add"}}]}),
+                                    json!({"id": 100 + runs, "method": "item/fileChange/requestApproval",
+                                        "params": {"itemId": exec}}),
+                                ),
+                            };
+                            send(item("item/started", started.clone()));
+                            send(asked);
+                            let Some(Some(answer)) = input.recv().await else {
+                                return None;
+                            };
+                            let answer: Value = serde_json::from_str(&answer).unwrap();
+                            heard.lock().unwrap().push(answer.clone());
+                            let decision =
+                                answer["result"]["decision"].as_str().unwrap().to_owned();
+                            let mut done = started;
+                            let status = if decision == "accept" {
+                                "completed"
+                            } else {
+                                "declined"
+                            };
+                            done["status"] = json!(status);
+                            done["exitCode"] = json!(0);
+                            done["aggregatedOutput"] = json!("ran\n");
+                            send(item("item/completed", done));
+                            if decision != "cancel" {
+                                let said = json!({"type": "agentMessage", "id": format!("msg-{runs}"),
+                                    "text": format!("{decision}ed")});
+                                send(item("item/completed", said));
+                            }
+                            send(
+                                json!({"method": "thread/tokenUsage/updated", "params": {"tokenUsage": {
+                                "total": {"inputTokens": 1000 * runs, "outputTokens": 10 * runs,
+                                          "cachedInputTokens": 500 * runs}}}}),
+                            );
+                            let mut interrupted = decision == "cancel";
+                            if let Some(hold) = &hold {
+                                tokio::select! {
+                                    () = hold.notified() => {}
+                                    Some(Some(line)) = input.recv() => {
+                                        let message: Value = serde_json::from_str(&line).unwrap();
+                                        interrupted = message["method"] == "turn/interrupt";
+                                        heard.lock().unwrap().push(message);
+                                    }
+                                }
+                            }
+                            let status = if interrupted {
+                                "interrupted"
+                            } else {
+                                "completed"
+                            };
+                            send(
+                                json!({"method": "turn/completed", "params": {"turn": {"status": status}}}),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                None
+            })
+        })
+    }
+
+    /// A worker on Codex in `C:\work` on machine TOWER, which offers it, with shell_run's policy
+    /// `policy`: its session and machine.
+    async fn codex_worker(h: &Harness, policy: &'static str) -> (i64, i64) {
+        harness_worker(h, "codex", policy).await
+    }
+
+    /// A worker on `provider`'s harness in `C:\work` on machine TOWER, which offers it, with
+    /// shell_run's policy `policy`: its session and machine.
+    async fn harness_worker(
+        h: &Harness,
+        provider: &'static str,
+        policy: &'static str,
+    ) -> (i64, i64) {
+        let user = h.user;
+        let (kind, model) = match provider {
+            "codex" => ("codex", "gpt-5.6-luna"),
+            _ => ("claude", "haiku"),
+        };
+        h.db.call(move |conn| {
+            let report = format!(
+                r#"[{{"kind":"{kind}","version":"1","models":[],"problems":[],"warnings":[]}}]"#
+            );
+            let machine: i64 = conn.query_row(
+                "INSERT INTO machines (user_id, name, os, token_hash, harnesses_json)
+                 VALUES (?1, 'TOWER', 'windows', 'hash', ?2) RETURNING id",
+                rusqlite::params![user.0, report],
+                |row| row.get(0),
+            )?;
+            let session = sessions::create(
+                conn,
+                owner(conn, user),
+                "worker",
+                model,
+                &Default::default(),
+                provider,
+                CallOptions::default(),
+            )?;
+            let policies = format!(r#"{{"shell_run":"{policy}"}}"#);
+            conn.execute(
+                r#"UPDATE chat_sessions SET machine_id = ?2, folders = '["C:\\work"]',
+                       tool_policies = ?3 WHERE id = ?1"#,
+                rusqlite::params![session.id, machine, policies],
+            )?;
+            Ok((session.id, machine))
+        })
+        .await
+        .unwrap()
+    }
+
+    /// A Claude Code conversation the fake one no longer has.
+    const GONE_CONVERSATION: &str = "00000000-0000-4000-8000-000000000000";
+
+    /// A fake Claude Code behind `Machines::serve_fake_harness`, as the recordings show the real
+    /// one: on each message it asks to run `command`; allowed, it runs it and reports; denied with
+    /// an interrupt, its turn ends as an error, and it exits 1 once its input closes. Resuming
+    /// `GONE_CONVERSATION`, it ends at once saying so. Its launches and what it was sent go in
+    /// `heard`.
+    fn fake_claude(command: &'static str, heard: Arc<Mutex<Vec<Value>>>) -> machines::FakeCli {
+        Arc::new(move |launch, mut input, output| {
+            let heard = Arc::clone(&heard);
+            Box::pin(async move {
+                heard
+                    .lock()
+                    .unwrap()
+                    .push(serde_json::to_value(&launch).unwrap());
+                let send = |value: Value| {
+                    let _ = output.send(value.to_string());
+                };
+                let Launch::Claude { session, .. } = launch else {
+                    panic!("{launch:?}")
+                };
+                let id = match session {
+                    ClaudeSession::Resume(id) if id == GONE_CONVERSATION => {
+                        send(
+                            json!({"type": "result", "subtype": "error_during_execution",
+                            "is_error": true, "num_turns": 0,
+                            "usage": {"input_tokens": 0, "cache_creation_input_tokens": 0,
+                                      "cache_read_input_tokens": 0, "output_tokens": 0},
+                            "errors": [format!("No conversation found with session ID: {id}")]}),
+                        );
+                        return Some("it exited (exit code: 1)".to_owned());
+                    }
+                    ClaudeSession::New(id) | ClaudeSession::Resume(id) => id,
+                };
+                let (mut runs, mut failed) = (0, false);
+                while let Some(Some(line)) = input.recv().await {
+                    let message: Value = serde_json::from_str(&line).unwrap();
+                    heard.lock().unwrap().push(message.clone());
+                    if message["type"] != "user" {
+                        continue;
+                    }
+                    runs += 1;
+                    send(json!({"type": "system", "subtype": "init", "session_id": id}));
+                    let call = format!("toolu_{runs}");
+                    let bash = json!({"command": command, "description": "Run it"});
+                    send(
+                        json!({"type": "assistant", "message": {"id": format!("msg_{runs}a"),
+                        "content": [{"type": "tool_use", "id": call, "name": "Bash", "input": bash}]}}),
+                    );
+                    send(
+                        json!({"type": "control_request", "request_id": format!("req-{runs}"),
+                        "request": {"subtype": "can_use_tool", "tool_name": "Bash", "input": bash,
+                                    "tool_use_id": call}}),
+                    );
+                    let Some(Some(answer)) = input.recv().await else {
+                        return None;
+                    };
+                    let answer: Value = serde_json::from_str(&answer).unwrap();
+                    heard.lock().unwrap().push(answer.clone());
+                    let decided = &answer["response"]["response"];
+                    let usage = json!({"input_tokens": 10 * runs, "cache_creation_input_tokens": 0,
+                        "cache_read_input_tokens": 1000 * runs, "output_tokens": 5 * runs});
+                    let result = |output: &str, is_error: bool| {
+                        json!({"type": "user", "message": {"role": "user", "content": [
+                            {"type": "tool_result", "tool_use_id": call, "content": output,
+                             "is_error": is_error}]}})
+                    };
+                    failed = decided["interrupt"] == true;
+                    if failed {
+                        send(result(
+                            "The user doesn't want to proceed with this tool use.",
+                            true,
+                        ));
+                        send(
+                            json!({"type": "user", "message": {"role": "user", "content": [
+                            {"type": "text", "text": "[Request interrupted by user for tool use]"}]}}),
+                        );
+                        send(
+                            json!({"type": "result", "subtype": "error_during_execution",
+                            "is_error": true, "errors": ["[ede_diagnostic] stop_reason=tool_use"],
+                            "usage": usage}),
+                        );
+                        continue;
+                    }
+                    let (output, said) = match decided["behavior"].as_str() {
+                        Some("allow") => ("ran".to_owned(), "It ran."),
+                        _ => (
+                            decided["message"].as_str().unwrap().to_owned(),
+                            "It didn't run.",
+                        ),
+                    };
+                    send(result(&output, decided["behavior"] != "allow"));
+                    send(
+                        json!({"type": "assistant", "message": {"id": format!("msg_{runs}b"),
+                        "content": [{"type": "text", "text": said}]}}),
+                    );
+                    send(
+                        json!({"type": "result", "subtype": "success", "is_error": false,
+                        "result": said, "usage": usage}),
+                    );
+                }
+                failed.then(|| "it exited (exit code: 1)".to_owned())
+            })
+        })
+    }
+
+    /// A worker on Claude Code: its message starts a new conversation on its machine; a command
+    /// its policy asks about waits for the user, with Claude Code denied and interrupted, and its
+    /// exit 1 after that adds nothing; allowing it resumes the same conversation, which makes the
+    /// call again, once, without review; the turn's tokens go on its last reply.
+    #[tokio::test]
+    async fn a_claude_code_worker_asks_through_director_and_runs_what_the_user_allows() {
+        let h = harness(vec![]).await;
+        let (session, machine) = harness_worker(&h, "claude-code", "ask").await;
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let machines = Arc::clone(&h.chat.env.machines);
+        let cli = fake_claude("npm test", Arc::clone(&heard));
+        let _machine = tokio::spawn(async move { machines.serve_fake_harness(machine, cli).await });
+
+        let entries = h.say_in(session, "Run the tests.").await;
+        assert_eq!(kinds(&entries), ["user", "assistant"], "{entries:?}");
+        let ChatEntry::Assistant { tool_calls, .. } = &entries[1] else {
+            panic!()
+        };
+        assert_eq!(tool_calls[0].name, "Bash");
+        let awaiting = h
+            .chat
+            .owned(h.user, session)
+            .await
+            .unwrap()
+            .awaiting_approval;
+        assert_eq!(awaiting.as_deref(), Some("toolu_1"));
+        let sent = heard.lock().unwrap().clone();
+        let conversation = sent[0]["session"]["new"].as_str().unwrap().to_owned();
+        assert_eq!(sent[0]["kind"], "claude");
+        assert_eq!(sent[0]["model"], "haiku");
+        let message = sent.iter().find(|line| line["type"] == "user").unwrap();
+        assert_eq!(message["message"]["content"], "Run the tests.");
+        assert_eq!(
+            sent.last().unwrap()["response"]["response"],
+            json!({"behavior": "deny", "message": "Waiting for the user's approval.",
+                   "interrupt": true})
+        );
+
+        h.chat
+            .decide(
+                h.user,
+                session,
+                Decision {
+                    call_id: "toolu_1".to_owned(),
+                    allow: true,
+                },
+            )
+            .await
+            .unwrap();
+        h.chat.wait_for_turn(session).await;
+        let entries = h.transcript_of(session).await;
+        assert_eq!(
+            kinds(&entries),
+            [
+                "user",
+                "assistant",
+                "tool_result",
+                "assistant",
+                "tool_result",
+                "assistant"
+            ],
+            "{entries:?}"
+        );
+        assert_valid(&entries);
+        let sent = heard.lock().unwrap().clone();
+        let launches: Vec<&Value> = sent
+            .iter()
+            .filter(|line| line["kind"] == "claude")
+            .collect();
+        assert_eq!(launches[1]["session"]["resume"], conversation.as_str());
+        let again = sent
+            .iter()
+            .filter(|line| line["type"] == "user")
+            .nth(1)
+            .unwrap();
+        // Not naming the folder it runs in anyway: told it, Claude Code changes into it first, and
+        // the command no longer matches the one allowed.
+        assert_eq!(
+            again["message"]["content"],
+            "Your call waited for a decision. Allowed by the user.\nMake it again now, exactly as \
+             it was: `npm test`."
+        );
+        // Made again once, with no review: the one call the user allowed.
+        assert_eq!(
+            sent.last().unwrap()["response"]["response"]["behavior"],
+            "allow"
+        );
+        let ChatEntry::Assistant {
+            text,
+            cost,
+            prompt_tokens,
+            completion_tokens,
+            ..
+        } = &entries[5]
+        else {
+            panic!()
+        };
+        assert_eq!(text.as_deref(), Some("It ran."));
+        assert_eq!(*cost, Some(UsdNanos::ZERO));
+        // The second process's turn: 10 new and 1000 cached prompt tokens.
+        assert_eq!((*prompt_tokens, *completion_tokens), (Some(1010), Some(5)));
+    }
+
+    /// A conversation Claude Code no longer has is said so, and the turn starts a new one in its
+    /// place, which is kept for the next turn.
+    #[tokio::test]
+    async fn a_claude_code_conversation_that_is_gone_starts_anew_and_says_so() {
+        let h = harness(vec![]).await;
+        let (session, machine) = harness_worker(&h, "claude-code", "ask").await;
+        h.db.call(move |conn| sessions::set_harness_session(conn, session, GONE_CONVERSATION))
+            .await
+            .unwrap();
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let machines = Arc::clone(&h.chat.env.machines);
+        let cli = fake_claude("npm test", Arc::clone(&heard));
+        let _machine = tokio::spawn(async move { machines.serve_fake_harness(machine, cli).await });
+
+        let entries = h.say_in(session, "Run the tests.").await;
+        assert_eq!(
+            kinds(&entries),
+            ["user", "notice", "assistant"],
+            "{entries:?}"
+        );
+        assert_eq!(
+            notice_text(&entries[1]),
+            format!(
+                "Claude Code couldn't resume this chat's conversation (No conversation found \
+                 with session ID: {GONE_CONVERSATION}), so it starts a new one: it doesn't \
+                 remember what came before."
+            )
+        );
+        let sent = heard.lock().unwrap().clone();
+        let launches: Vec<&Value> = sent
+            .iter()
+            .filter(|line| line["kind"] == "claude")
+            .collect();
+        assert_eq!(launches.len(), 2);
+        assert_eq!(launches[0]["session"]["resume"], GONE_CONVERSATION);
+        let new = launches[1]["session"]["new"].as_str().unwrap().to_owned();
+        // The new one's message is the same.
+        let message = sent.iter().find(|line| line["type"] == "user").unwrap();
+        assert_eq!(message["message"]["content"], "Run the tests.");
+        let stored =
+            h.db.call(move |conn| sessions::harness_session(conn, session))
+                .await
+                .unwrap();
+        assert_eq!(stored, Some(new));
+    }
+
+    /// Waits until the fake CLI has heard Director's answer `decision`, at most 10 s.
+    async fn heard_decision(heard: &Mutex<Vec<Value>>, decision: &str) {
+        let heard_it = async {
+            while !heard
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|line| line["result"]["decision"] == decision)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), heard_it)
+            .await
+            .expect("decided within 10 s");
+    }
+
+    /// A command the sentinel denies is declined with its reason, the CLI's turn goes on, and
+    /// nothing waits for the user.
+    #[tokio::test]
+    async fn a_codex_command_the_sentinel_denies_is_declined_and_its_turn_goes_on() {
+        let h = harness(vec![]).await;
+        let (session, machine) = codex_worker(&h, "allow").await;
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let machines = Arc::clone(&h.chat.env.machines);
+        let cli = fake_codex("rm -rf /", Arc::clone(&heard));
+        let _machine = tokio::spawn(async move { machines.serve_fake_harness(machine, cli).await });
+
+        let entries = h.say_in(session, "Clean up.").await;
+        assert_eq!(
+            kinds(&entries),
+            ["user", "assistant", "tool_result", "assistant"],
+            "{entries:?}"
+        );
+        let ChatEntry::ToolResult {
+            output, is_error, ..
+        } = &entries[2]
+        else {
+            panic!()
+        };
+        assert_eq!((output.as_str(), *is_error), ("declined", true));
+        assert_eq!(
+            heard.lock().unwrap().last().unwrap()["result"]["decision"],
+            "decline"
+        );
+        let awaiting = h
+            .chat
+            .owned(h.user, session)
+            .await
+            .unwrap()
+            .awaiting_approval;
+        assert_eq!(awaiting, None);
+    }
+
+    /// Where its policy lets a worker change files, a change inside its folders runs; one outside
+    /// them, or to a protected name, waits for the user. TOWER runs Windows, so its paths read
+    /// by Windows rules on any server.
+    #[tokio::test]
+    async fn a_codex_change_outside_its_folders_or_to_a_protected_name_waits_for_the_user() {
+        for (path, asks) in [
+            (r"C:\work\notes.md", false),
+            (r"C:\elsewhere\notes.md", true),
+            (r"C:\work\.env", true),
+        ] {
+            let h = harness(vec![]).await;
+            let (session, machine) = codex_worker(&h, "allow").await;
+            let heard = Arc::new(Mutex::new(Vec::new()));
+            let machines = Arc::clone(&h.chat.env.machines);
+            let cli = fake_codex_holding(FakeCall::Change(path), Arc::clone(&heard), None);
+            let _machine =
+                tokio::spawn(async move { machines.serve_fake_harness(machine, cli).await });
+
+            h.say_in(session, "Write the notes.").await;
+            let decision = heard.lock().unwrap().last().unwrap()["result"]["decision"].clone();
+            assert_eq!(decision, if asks { "cancel" } else { "accept" }, "{path}");
+            let awaiting = h
+                .chat
+                .owned(h.user, session)
+                .await
+                .unwrap()
+                .awaiting_approval;
+            assert_eq!(awaiting.is_some(), asks, "{path}");
+        }
+    }
+
+    /// A message sent while Codex works goes in after its turn, in the same process; Stop then
+    /// interrupts the next turn, which ends saying so.
+    #[tokio::test]
+    async fn a_message_sent_meanwhile_reaches_the_same_codex_and_stop_interrupts_it() {
+        // The cheap stage passes each command.
+        let h = harness(vec![screen_reply(0.0), screen_reply(0.0)]).await;
+        let (session, machine) = codex_worker(&h, "allow").await;
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let hold = Arc::new(tokio::sync::Notify::new());
+        let machines = Arc::clone(&h.chat.env.machines);
+        let cli = fake_codex_holding(
+            FakeCall::Command("npm test"),
+            Arc::clone(&heard),
+            Some(Arc::clone(&hold)),
+        );
+        let _machine = tokio::spawn(async move { machines.serve_fake_harness(machine, cli).await });
+
+        h.chat
+            .send(h.user, session, "Run the tests.".into(), None)
+            .await
+            .unwrap();
+        heard_decision(&heard, "accept").await;
+        h.chat
+            .send(h.user, session, "And the docs.".into(), None)
+            .await
+            .unwrap();
+        hold.notify_one();
+        // Its second turn, on the queued message, asks and is allowed; Stop interrupts it.
+        let second = async {
+            while heard
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|line| line["result"]["decision"] == "accept")
+                .count()
+                < 2
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), second)
+            .await
+            .unwrap();
+        h.chat.stop(h.user, session).await.unwrap();
+        h.chat.wait_for_turn(session).await;
+
+        let heard = heard.lock().unwrap().clone();
+        let methods: Vec<&str> = heard
+            .iter()
+            .filter_map(|line| line["method"].as_str())
+            .collect();
+        assert_eq!(
+            methods
+                .iter()
+                .filter(|method| **method == "initialize")
+                .count(),
+            1,
+            "{methods:?}"
+        );
+        let turns: Vec<&Value> = heard
+            .iter()
+            .filter(|line| line["method"] == "turn/start")
+            .collect();
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[1]["params"]["input"][0]["text"], "And the docs.");
+        assert!(methods.contains(&"turn/interrupt"), "{methods:?}");
+        let entries = h.transcript_of(session).await;
+        assert_valid(&entries);
+        assert_eq!(notice_text(entries.last().unwrap()), "Stopped.");
+    }
+
+    /// A worker on Codex: its message starts the CLI on its machine; a command its policy asks
+    /// about waits for the user with the CLI told no, and nothing of it stored as run; allowing
+    /// it starts a turn that makes it again, once, without review; every reply costs nothing and
+    /// the turn's tokens go on its last.
+    #[tokio::test]
+    async fn a_codex_worker_asks_through_director_and_runs_what_the_user_allows() {
+        let h = harness(vec![]).await;
+        let user = h.user;
+        let session = h
+            .db
+            .call(move |conn| {
+                let report = r#"[{"kind":"codex","version":"0.153.4","models":[],"problems":[],"warnings":[]}]"#;
+                let machine: i64 = conn.query_row(
+                    "INSERT INTO machines (user_id, name, os, token_hash, harnesses_json)
+                     VALUES (?1, 'TOWER', 'windows', 'hash', ?2) RETURNING id",
+                    rusqlite::params![user.0, report],
+                    |row| row.get(0),
+                )?;
+                let session = sessions::create(
+                    conn,
+                    owner(conn, user),
+                    "worker",
+                    "gpt-5.6-luna",
+                    &Default::default(),
+                    "codex",
+                    CallOptions::default(),
+                )?;
+                conn.execute(
+                    r#"UPDATE chat_sessions SET machine_id = ?2, folders = '["C:\\work"]',
+                           tool_policies = '{"shell_run":"ask"}' WHERE id = ?1"#,
+                    rusqlite::params![session.id, machine],
+                )?;
+                Ok((session.id, machine))
+            })
+            .await
+            .unwrap();
+        let (session, machine) = session;
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let machines = Arc::clone(&h.chat.env.machines);
+        let cli = fake_codex("npm test", Arc::clone(&heard));
+        let _machine = tokio::spawn(async move { machines.serve_fake_harness(machine, cli).await });
+
+        let entries = h.say_in(session, "Run the tests.").await;
+        assert_eq!(kinds(&entries), ["user", "assistant"], "{entries:?}");
+        let ChatEntry::Assistant { tool_calls, .. } = &entries[1] else {
+            panic!()
+        };
+        assert_eq!(tool_calls[0].name, "shell");
+        assert_eq!(tool_calls[0].id, "exec-1");
+        let awaiting = h.chat.owned(user, session).await.unwrap().awaiting_approval;
+        assert_eq!(awaiting.as_deref(), Some("exec-1"));
+        let sent = heard.lock().unwrap().clone();
+        let turn = sent
+            .iter()
+            .find(|line| line["method"] == "turn/start")
+            .unwrap();
+        assert_eq!(turn["params"]["input"][0]["text"], "Run the tests.");
+        assert_eq!(sent.last().unwrap()["result"]["decision"], "cancel");
+
+        h.chat
+            .decide(
+                user,
+                session,
+                Decision {
+                    call_id: "exec-1".to_owned(),
+                    allow: true,
+                },
+            )
+            .await
+            .unwrap();
+        h.chat.wait_for_turn(session).await;
+        let entries = h.transcript_of(session).await;
+        assert_eq!(
+            kinds(&entries),
+            [
+                "user",
+                "assistant",
+                "tool_result",
+                "assistant",
+                "tool_result",
+                "assistant"
+            ]
+        );
+        assert_valid(&entries);
+        let sent = heard.lock().unwrap().clone();
+        let again = sent
+            .iter()
+            .filter(|line| line["method"] == "turn/start")
+            .nth(1)
+            .unwrap();
+        assert_eq!(
+            again["params"]["input"][0]["text"],
+            "Your call waited for a decision. Allowed by the user.\nMake it again now, exactly as \
+             it was: `npm test`."
+        );
+        // Made again once, with no review: the one call the user allowed.
+        assert_eq!(sent.last().unwrap()["result"]["decision"], "accept");
+        let ChatEntry::ToolResult {
+            output, is_error, ..
+        } = &entries[4]
+        else {
+            panic!()
+        };
+        assert_eq!((output.as_str(), *is_error), ("ran\n", false));
+        let ChatEntry::Assistant {
+            text,
+            cost,
+            prompt_tokens,
+            ..
+        } = &entries[5]
+        else {
+            panic!()
+        };
+        assert_eq!(text.as_deref(), Some("accepted"));
+        assert_eq!(*cost, Some(UsdNanos::ZERO));
+        // The second process's own count: its turn's tokens.
+        assert_eq!(*prompt_tokens, Some(1000));
+        let (provider, on): (String, Option<i64>) =
+            h.db.call(move |conn| {
+                conn.query_row(
+                    "SELECT provider, model_machine_id FROM chat_entries
+                     WHERE session_id = ?1 AND kind = 'assistant' ORDER BY id DESC LIMIT 1",
+                    [session],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+            })
+            .await
+            .unwrap();
+        // Its machine is its chat's, which the ledger reads: the column is the `machine`
+        // provider's alone.
+        assert_eq!((provider.as_str(), on), ("codex", None));
+
+        // Its history is the CLI's: nothing here to compact, show, edit or branch, and it stays
+        // on its harness.
+        let invalid = |result: Result<(), SessionError>| match result {
+            Err(SessionError::Invalid(why)) => why,
+            other => panic!("{other:?}"),
+        };
+        let why = invalid(h.chat.compact(user, session, None).await);
+        assert!(why.starts_with("Codex keeps its own history"), "{why}");
+        invalid(h.chat.next_request(user, session).await.map(|_| ()));
+        invalid(
+            h.chat
+                .send(user, session, "again".into(), Some(1))
+                .await
+                .map(|_| ()),
+        );
+        invalid(h.chat.show_branch(user, session, 1).await.map(|_| ()));
+        let elsewhere: SessionUpdate =
+            serde_json::from_value(json!({"provider": "openrouter", "model": "vendor/model"}))
+                .unwrap();
+        let why = invalid(h.chat.update(user, session, elsewhere).await.map(|_| ()));
+        assert!(why.contains("stays on its harness"), "{why}");
+    }
+}
