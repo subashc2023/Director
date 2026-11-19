@@ -1,12 +1,16 @@
 //! Compaction: when a branch's conversation passes its account's share of its model's window
 //! (`ContextLimits`) or would outgrow it, or the model or the user asks, the older part is
-//! summarized by the session's own model into a `compaction` entry, and from
-//! then on the model is sent that summary in its place (`chat_store::history`). Nothing goes
-//! silently: every entry stays in the transcript, the summary is an entry anyone can read, and
-//! the current request is kept word for word. Modeled on pi's (`plans/harness-core.md`).
+//! summarized into a `compaction` entry, and from then on the model is sent that summary in its
+//! place (`chat_store::history`). By the account's `Compactor`, the session's own model writes
+//! it from its own request, mostly read from the provider's cache (`CACHED_PROMPT`), or the fast
+//! tier from the transcript (`Transcript`), which is never cut: too long for one call, its long
+//! tool results are shortened first, then it goes in parts (`plans/cheap-compaction.md`).
+//! Nothing goes silently: every entry stays in the transcript, the summary is an entry anyone can
+//! read, and the current request is kept word for word. Modeled on pi's
+//! (`plans/harness-core.md`).
 //!
 //! This module holds the rules and the text; `chat_store` reads and writes the entries, and the
-//! turn makes the call (`chat::compact`).
+//! turn makes the calls (`chat::compact`).
 
 use std::collections::BTreeSet;
 use std::ops::RangeInclusive;

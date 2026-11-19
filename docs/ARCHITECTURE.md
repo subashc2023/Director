@@ -411,17 +411,32 @@ turned on at the computer, so a stolen login or a compromised server can't open 
 - **Compaction** (`compaction.rs`, as in pi). Nothing is cut silently: every call sends the whole
   branch since its last compaction. Before a call past the account's share of the model's window
   (`compaction::ContextLimits`, 75% by default) or within the reply limit (at least 16,384 tokens)
-  of it, and once a turn when a provider refuses a call as too long, the session's own model
-  summarizes all but the newest ~20,000 tokens (never parting a tool result from its call) into a
-  `compaction` entry, followed by a fresh system entry with the tools offered now. A conversation
-  compacting can't bring under the share still goes, up to the reply's room. From then on the model is sent the summary, the user message the cut fell
-  inside of (word for word), and the entries kept. `POST /api/sessions/:id/compact` does it by hand,
-  with an optional focus, and the model asks for it with `context_compact` (in Tools and approvals).
-  The window is the provider's (Anthropic's list, OpenRouter's catalog, the catalog entry OpenAI's
-  model is priced as), else assumed to be 128,000 tokens; Ollama cuts long prompts itself at its own
-  `num_ctx`, unseen. The estimate is the newest call's reported tokens since the last compaction
-  plus characters ÷ 4 of what came after. Summary calls count in the spend, and one that writes no
-  summary is stored as an empty reply, which no request sends, so it counts too.
+  of it, and once a turn when a provider refuses a call as too long, all but the newest ~20,000
+  tokens (never parting a tool result from its call) are summarized into a `compaction` entry,
+  followed by a fresh system entry with the tools offered now. How is the account's
+  (`compaction::Compactor`, `director_settings.compaction`, `plans/cheap-compaction.md`):
+  - **cached** (the default): the session's own model is sent the turn's next request, tools and
+    options included, plus `CACHED_PROMPT`, so the provider reads all but the newest step from its
+    cache. A reply that calls a tool is no summary. A request past the reply's room, or refused as
+    too long, is summarized from the transcript instead, on the same model.
+  - **fast**: the account's fast tier is sent the transcript; with no fast tier it can call now, a
+    notice says why and it goes cached.
+  - **The transcript** goes whole when it fits the summarizer. Else its longest tool results (over
+    2,000 tokens) are summarized on their own first, 8 at a time, only as many as it takes; if it
+    still doesn't fit, it goes in parts, each updating the last part's summary. Nothing is cut,
+    and the entry says how it was made.
+
+  A conversation compacting can't bring under the share still goes, up to the reply's room. From
+  then on the model is sent the summary, the user message the cut fell inside of (word for word),
+  and the entries kept. `POST /api/sessions/:id/compact` does it by hand, with an optional focus,
+  and the model asks for it with `context_compact` (in Tools and approvals). The window is the
+  provider's (Anthropic's list, OpenRouter's catalog, the catalog entry OpenAI's model is priced
+  as), else assumed to be 128,000 tokens; Ollama cuts long prompts itself at its own `num_ctx`,
+  unseen. The estimate is the newest call's reported tokens since the last compaction plus
+  characters ÷ 4 of what came after. Every call a compaction makes counts in the spend and is held
+  against the budget first: the summary call on the entry, the calls before it as a tool's paid
+  work (`tool_spend`, `compaction-<first kept>`); a summary call that writes no summary is stored
+  as an empty reply, which no request sends, so it counts too.
 - **Recall after compaction** (`tools.rs`, `chat_store.rs`). Compaction removes nothing from
   the store, so when the `history` toolset is offered, the summary ends with a note saying the
   words before it can be found again. `history_search` runs a regex over the branch's user
@@ -862,8 +877,8 @@ Config changes its own.
   (`conversation.tsx`, `composer.tsx`). The Config tab shows a chat's allowance per message
   (editable) and what's spent since your message, or a hire's role, hirer and budget, and the agents
   it hired; its Tools are the Director's in a chat with it, for every chat (`right-sidebar.tsx`).
-  Settings → Director sets the allowance, who answers asks, the turns without you and the context
-  limits (Compaction, in The chat), and lists the notes, each opening in the wiki's editor. An
+  Settings → Director sets the allowance, who answers asks, the turns without you, the context
+  limits and what compacts (Compaction, in The chat), and lists the notes, each opening in the wiki's editor. An
   open chat starts following its events when the list says a turn started there.
 - **Needs you.** The count of asks the user holds (`awaiting_approval` with `awaiting_with` null)
   plus paused chats, computed in the browser from the session list stream with no request of its
