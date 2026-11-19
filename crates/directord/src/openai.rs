@@ -227,6 +227,15 @@ pub(crate) fn request_body(
         }
     }
 
+    // The system prompt leads `input` as a developer message, not the `instructions` field: from
+    // GPT-6.2 on, OpenAI appends `instructions` after `input` and bills them uncached on every call.
+    if !instructions.is_empty() {
+        input.insert(
+            0,
+            json!({ "role": "developer", "content": instructions.join("\n\n") }),
+        );
+    }
+
     let mut body = json!({
         "model": model,
         "input": input,
@@ -238,9 +247,6 @@ pub(crate) fn request_body(
     // Caching is automatic; the key routes a conversation's calls to where its prefix is cached.
     if let Some(id) = options.conversation {
         body["prompt_cache_key"] = conversation_key(id).into();
-    }
-    if !instructions.is_empty() {
-        body["instructions"] = instructions.join("\n\n").into();
     }
     if summaries {
         // The most detailed summary the model has.
@@ -599,7 +605,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sends_instructions_input_level_flat_tools_and_the_bearer_key() {
+    async fn sends_a_leading_developer_message_flat_tools_and_the_bearer_key() {
         let fake = FakeEndpoint::start(vec![done()]).await;
         let history = vec![
             Message::System("be brief".into()),
@@ -643,9 +649,9 @@ mod tests {
                 "stream": true,
                 "max_output_tokens": 16_384,
                 "prompt_cache_key": "director-session-7",
-                "instructions": "be brief",
                 "reasoning": { "summary": "auto", "effort": "low" },
                 "input": [
+                    { "role": "developer", "content": "be brief" },
                     { "role": "user", "content": "hi" },
                     reasoning("rs_1"),
                     function_call("fc_1", "call_1", "{}"),
