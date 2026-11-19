@@ -870,6 +870,28 @@ pub fn begin_turn(conn: &Connection, session: i64, kind: TurnKind) -> rusqlite::
     Ok(())
 }
 
+/// Starts a turn on a message the user sent into an existing chat: stores `text` (as a version of
+/// `version_of` when given, `insert_user`), records the context the model should know
+/// (`refresh_context`), touches the session, counts the user as attending it, and marks a turn
+/// running. Call it in the transaction that starts the turn, after `repair`, and after
+/// `deliver_queued` when the message isn't an edit: the caller owns those two, since what is
+/// queued must be stored ahead of the message and `run_anyway` stores none.
+pub fn begin_message_turn(
+    conn: &Connection,
+    session: i64,
+    text: &str,
+    version_of: Option<i64>,
+    context: ChatContext,
+    unread: Option<String>,
+) -> rusqlite::Result<ChatEntry> {
+    let entry = insert_user(conn, session, text, version_of)?;
+    refresh_context(conn, session, context, unread)?;
+    sessions::touch(conn, session)?;
+    sessions::attended(conn, session)?;
+    begin_turn(conn, session, TurnKind::Messages)?;
+    Ok(entry)
+}
+
 /// Queues `text` for the session's turn when that turn takes messages; `None` when no turn does.
 /// One statement, so a message can't be queued after the turn's last look (`deliver_or_end`).
 pub fn queue(

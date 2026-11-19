@@ -130,11 +130,8 @@ impl Chat {
                 if version_of.is_none() {
                     chat_store::deliver_queued(&tx, id)?;
                 }
-                let entry = chat_store::insert_user(&tx, id, &text, version_of)?;
-                chat_store::refresh_context(&tx, id, context, unread)?;
-                sessions::touch(&tx, id)?;
-                sessions::attended(&tx, id)?;
-                chat_store::begin_turn(&tx, id, TurnKind::Messages)?;
+                let entry =
+                    chat_store::begin_message_turn(&tx, id, &text, version_of, context, unread)?;
                 tx.commit()?;
                 Ok(entry)
             })
@@ -276,11 +273,7 @@ impl Chat {
                     "Run anyway: I allow the {tool} call you were denied. Make it again, exactly \
                      as before."
                 );
-                let entry = chat_store::insert_user(&tx, id, &text, None)?;
-                chat_store::refresh_context(&tx, id, context, unread)?;
-                sessions::touch(&tx, id)?;
-                sessions::attended(&tx, id)?;
-                chat_store::begin_turn(&tx, id, TurnKind::Messages)?;
+                let entry = chat_store::begin_message_turn(&tx, id, &text, None, context, unread)?;
                 tx.commit()?;
                 Ok(Ok(entry))
             })
