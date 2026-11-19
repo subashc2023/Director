@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use director_machine::Outcome;
 use director_machine::harness::HarnessKind;
-use director_machine::harness_runs::{ClaudeSession, Launch};
+use director_machine::harness_runs::{ClaudeSession, Launch, MAX_PROMPT_CHARS};
 use director_machine::protocol::{Answer, Op};
 use serde_json::json;
 use tokio::sync::watch;
@@ -21,16 +21,20 @@ use super::{
     Chat, DENIED_BY_USER, Live, NEXT_CALL, NO_HARNESS_MACHINE, NOT_IN_TEAM, Start, StopReason,
     TurnStats, notice, stop_asked,
 };
+use crate::agent_types::HiredAs;
 use crate::chat_completions::{Completion, FinishReason, ToolCall};
 use crate::chat_store;
+use crate::context::{self, ChatContext};
 use crate::harness::claude::{self, Claude};
 use crate::harness::codex::Codex;
 use crate::harness::{self, Ask, Asked, Cli, Decision, Event, Opening, Usage};
 use crate::machines;
 use crate::money::UsdNanos;
+use crate::notes;
 use crate::providers;
 use crate::sentinel::{self, Verdict};
-use crate::sessions::{self, Settings};
+use crate::sessions::{self, Role, Settings};
+use crate::teams;
 use crate::tools::Policy;
 
 /// How long a CLI has to end its turn once interrupted (Stop, the turn's limits) before it is
@@ -126,6 +130,22 @@ pub(super) async fn drive_turn(
     if input.is_empty() {
         return notice(db, session, format!("Nothing new for {label}.")).await;
     }
+    let user = settings.user;
+    let yours = db
+        .call(move |conn| {
+            // What a hire is told of the account (`context::system_parts`): the user's standing
+            // instructions, their machines and the environment note, as they are at this launch.
+            let mut told = ChatContext::default();
+            if let Some(user) = user {
+                if let Some(personal) = teams::personal(conn, user)? {
+                    let which = notes::told(Some(Role::Worker), false);
+                    told.set_notes(notes::load(conn, personal.id, which)?);
+                }
+                told.set_machines(&machines::prompt_facts(conn, user)?);
+            }
+            Ok(context::system_parts(&told).yours)
+        })
+        .await?;
     let mut opening = Opening {
         folders: settings.folders.clone(),
         model: settings.model.clone(),
@@ -133,7 +153,7 @@ pub(super) async fn drive_turn(
             .options
             .effort
             .map(|effort| effort.as_str().to_owned()),
-        instructions: instructions(&settings),
+        instructions: instructions(settings.parent, settings.agent_type.as_ref(), &yours),
         session: stored,
         input,
     };
@@ -173,7 +193,7 @@ pub(super) async fn drive_turn(
                     model: opening.model.clone(),
                     effort: opening.effort.clone(),
                     session: conversation,
-                    prompt: opening.instructions.clone(),
+                    prompt: fit_prompt(&opening.instructions),
                 };
                 (launch, Box::new(Claude::new(opening.clone())))
             }
@@ -616,18 +636,42 @@ impl Turn<'_> {
     }
 }
 
-/// What Director tells a harness worker beyond the CLI's own prompt.
-fn instructions(settings: &Settings) -> String {
-    let hirer = match settings.parent {
+/// What Director tells a harness worker beyond the CLI's own prompt: its job, hired by `parent`;
+/// its type's text (`kind`); and `yours`, the account's part of every agent's prompt
+/// (`context::SystemParts::yours`).
+fn instructions(parent: Option<i64>, kind: Option<&HiredAs>, yours: &str) -> String {
+    let hirer = match parent {
         Some(parent) => format!("chat {parent}"),
         None => "the user".to_owned(),
     };
-    format!(
+    let mut text = format!(
         "You are a worker that Director hired, from {hirer}, to do the task in your first \
          message. Work in your folders, and finish with a message that reports what you did and \
          what's left: that message is your report. Director decides what you may run; a call it \
          denies says why."
-    )
+    );
+    for more in [kind.map_or("", |kind| kind.prompt.as_str()), yours] {
+        if !more.trim().is_empty() {
+            text.push_str("\n\n");
+            text.push_str(more.trim_end());
+        }
+    }
+    text
+}
+
+/// `instructions` as Claude Code's appended prompt takes them: on a command line, at most the
+/// machine's `MAX_PROMPT_CHARS`, so a longer one (long notes, many machines) is cut, saying so.
+fn fit_prompt(instructions: &str) -> String {
+    const CUT: &str = "\n[cut: longer than Claude Code's appended prompt can be]";
+    if instructions.chars().count() <= MAX_PROMPT_CHARS {
+        return instructions.to_owned();
+    }
+    let keep = MAX_PROMPT_CHARS - CUT.chars().count();
+    let end = instructions
+        .char_indices()
+        .nth(keep)
+        .map_or(instructions.len(), |(at, _)| at);
+    format!("{}{CUT}", &instructions[..end])
 }
 
 /// How the input names `call`, as `asked`. A command's folder is named only when it isn't
@@ -677,10 +721,11 @@ fn unseen(conn: &rusqlite::Connection, session: i64, provider: &str) -> rusqlite
 
 #[cfg(test)]
 mod tests {
-    use director_machine::harness_runs::{ClaudeSession, Launch};
+    use director_machine::harness_runs::{ClaudeSession, Launch, MAX_PROMPT_CHARS};
     use serde_json::Value;
 
     use super::super::*;
+    use super::{fit_prompt, instructions};
     use crate::chat::test_support::{
         Harness, assert_valid, harness, kinds, notice_text, screen_reply,
     };
@@ -856,6 +901,26 @@ mod tests {
         .unwrap()
     }
 
+    /// A CLI worker is told its job, then its type's text, then the account's part; Claude Code's
+    /// copy is cut to what its command line takes, saying so.
+    #[test]
+    fn a_cli_worker_is_told_its_job_its_type_and_the_accounts_part_cut_to_fit() {
+        let committer = crate::agent_types::built_ins().swap_remove(3).hired_as();
+        let told = instructions(Some(3), Some(&committer), "Yours.\n\n");
+        assert!(told.starts_with("You are a worker that Director hired, from chat 3,"));
+        assert!(told.ends_with(&format!(
+            "says why.\n\n{}\n\nYours.",
+            committer.prompt.trim_end()
+        )));
+        assert!(instructions(None, None, "").ends_with("a call it denies says why."));
+
+        assert_eq!(fit_prompt(&told), told);
+        let long = "é".repeat(MAX_PROMPT_CHARS + 1);
+        let fitted = fit_prompt(&long);
+        assert_eq!(fitted.chars().count(), MAX_PROMPT_CHARS);
+        assert!(fitted.ends_with("\n[cut: longer than Claude Code's appended prompt can be]"));
+    }
+
     /// A Claude Code conversation the fake one no longer has.
     const GONE_CONVERSATION: &str = "00000000-0000-4000-8000-000000000000";
 
@@ -971,6 +1036,25 @@ mod tests {
     async fn a_claude_code_worker_asks_through_director_and_runs_what_the_user_allows() {
         let h = harness(vec![]).await;
         let (session, machine) = harness_worker(&h, "claude-code", "ask").await;
+        // The user's rules, their setup and what their machine is for.
+        let user = h.user;
+        h.db.call(move |conn| {
+            let team = teams::personal(conn, user)?.expect("a personal team").id;
+            let by = || crate::wiki::Author::Person(user);
+            for (note, text) in [
+                (notes::Note::Agents, "Answer briefly."),
+                (notes::Note::Environment, "C:\\work holds the app."),
+                (notes::Note::Memory, "Not for workers."),
+            ] {
+                assert!(
+                    crate::wiki::write(conn, team, &note.path(), Some(text), by(), None)?.is_ok()
+                );
+            }
+            conn.execute("UPDATE machines SET about = 'Builds.'", [])
+                .map(|_| ())
+        })
+        .await
+        .unwrap();
         let heard = Arc::new(Mutex::new(Vec::new()));
         let machines = Arc::clone(&h.chat.env.machines);
         let cli = fake_claude("npm test", Arc::clone(&heard));
@@ -993,6 +1077,17 @@ mod tests {
         let conversation = sent[0]["session"]["new"].as_str().unwrap().to_owned();
         assert_eq!(sent[0]["kind"], "claude");
         assert_eq!(sent[0]["model"], "haiku");
+        // Its prompt is its job, then what every hire is told of the account.
+        let prompt = sent[0]["prompt"].as_str().unwrap();
+        for told in [
+            "You are a worker that Director hired",
+            "<note name=\"agents\" revision=\"1\">\nAnswer briefly.\n</note>",
+            "- TOWER (windows; Claude Code): Builds.",
+            "<note name=\"environment\" revision=\"1\">\nC:\\work holds the app.\n</note>",
+        ] {
+            assert!(prompt.contains(told), "{told}\n{prompt}");
+        }
+        assert!(!prompt.contains("Not for workers."), "{prompt}");
         let message = sent.iter().find(|line| line["type"] == "user").unwrap();
         assert_eq!(message["message"]["content"], "Run the tests.");
         assert_eq!(

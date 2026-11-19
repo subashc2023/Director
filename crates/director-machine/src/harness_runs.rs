@@ -25,8 +25,8 @@ use crate::protocol::{Answer, FromMachine, Reply, SHELL_OFF, Sent, Shared};
 /// Most harnesses running on one machine at once.
 pub const MAX_RUNNING: usize = 4;
 /// Longest prompt appended to Claude Code's, in characters: it goes on a command line, which
-/// Windows limits to 32,767 characters in all.
-const MAX_PROMPT_CHARS: usize = 16_000;
+/// Windows limits to 32,767 characters in all. The server cuts what it sends to fit.
+pub const MAX_PROMPT_CHARS: usize = 16_000;
 /// How much of a CLI's error output an `End` carries when it fails: its last bytes.
 const ERROR_TAIL_BYTES: usize = 2_000;
 /// Lines written to a harness's input that it hasn't taken yet: more are refused.
