@@ -1,11 +1,10 @@
 import { Lock, LockOpen } from "lucide-react";
-import { useState } from "react";
 import { api, json } from "./api";
 import type { LockState } from "./bindings/LockState";
 import type { Machine } from "./bindings/Machine";
 import type { UnlockMachine } from "./bindings/UnlockMachine";
 import type { Unlocking } from "./bindings/Unlocking";
-import { errorText } from "./load";
+import { useAction } from "./load";
 import { getPasskey } from "./passkey";
 
 /**
@@ -37,26 +36,17 @@ export function LockButton({
   className?: string;
   onChange: () => void;
 }) {
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const { pending: busy, error, run } = useAction(onChange);
   const state = machine.lock.state;
   if (state === "off") return null;
-  async function act() {
-    setBusy(true);
-    setError(null);
-    try {
-      if (state === "locked") await unlockMachine(machine.id);
-      else await api<LockState>(`/machines/${machine.id}/lock`, { method: "POST" });
-      onChange();
-    } catch (cause) {
-      setError(errorText(cause));
-    } finally {
-      setBusy(false);
-    }
+  function act() {
+    void run(() =>
+      state === "locked" ? unlockMachine(machine.id) : api<LockState>(`/machines/${machine.id}/lock`, { method: "POST" }),
+    );
   }
   return (
     <>
-      <button type="button" className={className} onClick={() => void act()} disabled={busy}>
+      <button type="button" className={className} onClick={act} disabled={busy}>
         {state === "locked" ? <LockOpen size={14} aria-hidden="true" /> : <Lock size={14} aria-hidden="true" />}
         {state === "locked" ? (busy ? "Unlocking…" : "Unlock") : busy ? "Locking…" : "Lock now"}
       </button>

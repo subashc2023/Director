@@ -3,7 +3,7 @@ import { api } from "./api";
 import type { ResetLink } from "./bindings/ResetLink";
 import type { User } from "./bindings/User";
 import { CopyField } from "./copy";
-import { errorText, useLoad } from "./load";
+import { useAction, useLoad } from "./load";
 import { formatDateTime } from "./usage";
 
 /**
@@ -14,19 +14,12 @@ import { formatDateTime } from "./usage";
 export function AccountsSettings({ user }: { user: User }) {
   const [accounts] = useLoad<User[]>("/accounts");
   const [made, setMade] = useState<{ account: User; link: ResetLink } | null>(null);
-  const [pending, setPending] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const action = useAction();
 
-  async function makeLink(account: User) {
-    setPending(true);
-    setError(null);
-    try {
-      setMade({ account, link: await api<ResetLink>(`/accounts/${account.id}/reset-link`, { method: "POST" }) });
-    } catch (cause) {
-      setError(errorText(cause));
-    } finally {
-      setPending(false);
-    }
+  function makeLink(account: User) {
+    void action.run(async () =>
+      setMade({ account, link: await api<ResetLink>(`/accounts/${account.id}/reset-link`, { method: "POST" }) }),
+    );
   }
 
   // The token stays in the fragment, which browsers never send to the server.
@@ -60,7 +53,7 @@ export function AccountsSettings({ user }: { user: User }) {
                   <td>{formatDateTime(account.created_at)}</td>
                   <td>
                     {account.id !== user.id && (
-                      <button type="button" disabled={pending} onClick={() => void makeLink(account)}>
+                      <button type="button" disabled={action.pending} onClick={() => makeLink(account)}>
                         Reset link
                       </button>
                     )}
@@ -71,9 +64,9 @@ export function AccountsSettings({ user }: { user: User }) {
           </table>
         </div>
       )}
-      {error !== null && (
+      {action.error !== null && (
         <p role="alert" className="error">
-          {error}
+          {action.error}
         </p>
       )}
       {made !== null && url !== null && (

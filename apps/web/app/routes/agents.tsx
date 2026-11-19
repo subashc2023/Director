@@ -10,7 +10,7 @@ import type { Paused } from "../bindings/Paused";
 import type { WikiPages } from "../bindings/WikiPages";
 import { reviewLabel } from "../entry-view";
 import { timeAgo } from "../format";
-import { errorText, useLoad } from "../load";
+import { useAction, useLoad } from "../load";
 import { formatUsd } from "../money";
 import { ROLE_NAMES } from "../config-tab";
 import { useShell } from "../shell-state";
@@ -133,22 +133,13 @@ function TeamPapercuts({ team, named, tick }: { team: UsableTeam; named: boolean
 
 /** An ask you hold: the call, the sentinel's review, who passed it up and why, and Allow and Deny. */
 function AskCard({ ask, decided }: { ask: HeldAsk; decided: () => void }) {
-  const [deciding, setDeciding] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const action = useAction();
 
   async function decide(allow: boolean) {
-    setDeciding(true);
-    setError(null);
-    try {
-      const decision: Decision = { call_id: ask.call_id, allow };
-      await api<void>(`/sessions/${ask.session}/decision`, json("POST", decision));
-    } catch (cause) {
-      // Most likely answered already, elsewhere: the reload shows how it stands.
-      setError(errorText(cause));
-    } finally {
-      setDeciding(false);
-      decided();
-    }
+    const decision: Decision = { call_id: ask.call_id, allow };
+    // A refusal is most likely an ask answered already, elsewhere: the reload shows how it stands.
+    await action.run(() => api<void>(`/sessions/${ask.session}/decision`, json("POST", decision)));
+    decided();
   }
 
   return (
@@ -175,16 +166,16 @@ function AskCard({ ask, decided }: { ask: HeldAsk; decided: () => void }) {
           ))}
         </ul>
       )}
-      {error && (
+      {action.error && (
         <p role="alert" className="error">
-          {error}
+          {action.error}
         </p>
       )}
       <div className="approve">
-        <button type="button" className="primary" disabled={deciding} onClick={() => void decide(true)}>
+        <button type="button" className="primary" disabled={action.pending} onClick={() => void decide(true)}>
           Allow
         </button>
-        <button type="button" disabled={deciding} onClick={() => void decide(false)}>
+        <button type="button" disabled={action.pending} onClick={() => void decide(false)}>
           Deny
         </button>
       </div>

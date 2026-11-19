@@ -3,7 +3,7 @@ import { api, json } from "./api";
 import type { KeyInfo } from "./bindings/KeyInfo";
 import type { ProviderInfo } from "./bindings/ProviderInfo";
 import type { ServiceInfo } from "./bindings/ServiceInfo";
-import { errorText, useLoad } from "./load";
+import { useAction, useLoad } from "./load";
 import { OpenRouterPanel } from "./openrouter-panel";
 import { useShell } from "./shell-state";
 import { useSubmit, value } from "./form";
@@ -134,24 +134,14 @@ function KeyForm({
     onChange();
     return null;
   });
-  const [removing, setRemoving] = useState(false);
-  const [removeError, setRemoveError] = useState<string | null>(null);
-  async function remove() {
+  const removal = useAction(onChange);
+  function remove() {
     const after = info.in_environment ? ` ${info.name} will be used again.` : "";
     if (!window.confirm(`Remove the ${provider} ${info.label}?${after}`)) return;
-    setRemoving(true);
-    setRemoveError(null);
-    try {
-      await api<KeyInfo>(path, { method: "DELETE" });
-      onChange();
-    } catch (cause) {
-      setRemoveError(errorText(cause));
-    } finally {
-      setRemoving(false);
-    }
+    void removal.run(() => api<KeyInfo>(path, { method: "DELETE" }));
   }
   const saved = info.source === "saved" || info.source === "unreadable";
-  const error = save.error ?? removeError;
+  const error = save.error ?? removal.error;
   return (
     <form className="stack key-form" onSubmit={(event) => void save.onSubmit(event)}>
       <div>
@@ -172,7 +162,7 @@ function KeyForm({
           Save
         </button>
         {saved && (
-          <button type="button" disabled={removing} onClick={() => void remove()}>
+          <button type="button" disabled={removal.pending} onClick={remove}>
             Remove
           </button>
         )}

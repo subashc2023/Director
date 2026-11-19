@@ -11,7 +11,7 @@ import { CopyField } from "./copy";
 import { downloadPath, guessTarget, joinLines, TARGET_LABELS } from "./machine-downloads";
 import { LockButton, timeLeft } from "./machine-lock";
 import { HARNESS_LABELS } from "./harnesses";
-import { errorText } from "./load";
+import { errorText, useAction } from "./load";
 import { useShell } from "./shell-state";
 import { formatDateTime } from "./usage";
 
@@ -343,23 +343,13 @@ function MachineRow({
  */
 function ModelTeams({ machine, onChange }: { machine: Machine; onChange: () => void }) {
   const { teams } = useShell();
-  const [pending, setPending] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const action = useAction(onChange);
   const choices = teams.status === "ready" ? teams.data.filter((team) => !team.personal) : [];
   const shared = choices.some((team) => machine.model_teams.includes(team.id));
   if (choices.length === 0 || !(machine.offers_models || shared)) return null;
 
-  async function toggle(team: number, share: boolean) {
-    setPending(true);
-    setError(null);
-    try {
-      await api<void>(`/machines/${machine.id}/model-teams/${team}`, { method: share ? "PUT" : "DELETE" });
-      onChange();
-    } catch (cause) {
-      setError(errorText(cause));
-    } finally {
-      setPending(false);
-    }
+  function toggle(team: number, share: boolean) {
+    void action.run(() => api<void>(`/machines/${machine.id}/model-teams/${team}`, { method: share ? "PUT" : "DELETE" }));
   }
 
   return (
@@ -370,15 +360,15 @@ function ModelTeams({ machine, onChange }: { machine: Machine; onChange: () => v
           <input
             type="checkbox"
             checked={machine.model_teams.includes(team.id)}
-            disabled={pending}
-            onChange={(event) => void toggle(team.id, event.target.checked)}
+            disabled={action.pending}
+            onChange={(event) => toggle(team.id, event.target.checked)}
           />{" "}
           {team.label}
         </label>
       ))}
-      {error && (
+      {action.error && (
         <p role="alert" className="error">
-          {error}
+          {action.error}
         </p>
       )}
     </fieldset>
@@ -392,24 +382,15 @@ function ModelTeams({ machine, onChange }: { machine: Machine; onChange: () => v
  */
 function JoinCommand({ downloads }: { downloads: DownloadTarget[] }) {
   const [code, setCode] = useState<JoinCode | null>(null);
-  const [pending, setPending] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const action = useAction();
   // What's picked under For; until something is, the guess.
   const [choice, setChoice] = useState<DownloadTarget | "installed" | null>(null);
   const guessed = guessTarget(navigator.userAgent, downloads);
   const target = choice === "installed" ? null : choice !== null && downloads.includes(choice) ? choice : guessed;
   const links = guessed === null ? downloads : [guessed, ...downloads.filter((offered) => offered !== guessed)];
 
-  async function make() {
-    setPending(true);
-    setError(null);
-    try {
-      setCode(await api<JoinCode>("/machines/join-codes", { method: "POST" }));
-    } catch (cause) {
-      setError(errorText(cause));
-    } finally {
-      setPending(false);
-    }
+  function make() {
+    void action.run(async () => setCode(await api<JoinCode>("/machines/join-codes", { method: "POST" })));
   }
 
   // The server's address as this page reaches it; the machine refuses plain http to another computer.
@@ -464,13 +445,13 @@ function JoinCommand({ downloads }: { downloads: DownloadTarget[] }) {
         </>
       )}
       <div className="row">
-        <button type="button" onClick={() => void make()} disabled={pending}>
+        <button type="button" onClick={make} disabled={action.pending}>
           {code === null ? "Get join command" : "Get another"}
         </button>
       </div>
-      {error && (
+      {action.error && (
         <p role="alert" className="error">
-          {error}
+          {action.error}
         </p>
       )}
     </div>

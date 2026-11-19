@@ -104,3 +104,27 @@ export function useSaved<Body, T>(spec: SavedSpec<Body, T>) {
     return { value, save, error, reload };
   }, [saved, loaded, save, error, reload, spec]);
 }
+
+/**
+ * A call's pending flag and last error, for the buttons that make one. `run` resolves to whether
+ * the call worked; `onDone` runs after each one that did.
+ */
+export function useAction(onDone?: () => void) {
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  async function run(call: () => Promise<unknown>): Promise<boolean> {
+    setPending(true);
+    setError(null);
+    try {
+      await call();
+      onDone?.();
+      return true;
+    } catch (cause) {
+      setError(errorText(cause));
+      return false;
+    } finally {
+      setPending(false);
+    }
+  }
+  return { pending, error, run };
+}

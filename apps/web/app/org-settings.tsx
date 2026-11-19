@@ -12,7 +12,7 @@ import type { TeamMachine } from "./bindings/TeamMachine";
 import type { TeamName } from "./bindings/TeamName";
 import type { User } from "./bindings/User";
 import { CopyField } from "./copy";
-import { errorText, useLoad } from "./load";
+import { useAction, useLoad } from "./load";
 import { useShell } from "./shell-state";
 import { formatDateTime } from "./usage";
 
@@ -65,25 +65,6 @@ export function OrgSettings({ user }: { user: User }) {
   );
 }
 
-/** A call's pending flag and last error, for the buttons that make one. */
-function useAction(onDone: () => void) {
-  const [pending, setPending] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  async function run(call: () => Promise<unknown>) {
-    setPending(true);
-    setError(null);
-    try {
-      await call();
-      onDone();
-    } catch (cause) {
-      setError(errorText(cause));
-    } finally {
-      setPending(false);
-    }
-  }
-  return { pending, error, run };
-}
-
 function Problem({ error }: { error: string | null }) {
   return error === null ? null : (
     <p role="alert" className="error">
@@ -106,34 +87,27 @@ function NameForm({
   onSave: (name: string) => Promise<void>;
   resetOnSave?: boolean;
 }) {
-  const [pending, setPending] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  async function save(event: FormEvent<HTMLFormElement>) {
+  const action = useAction();
+  function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = event.currentTarget;
     const field = form.elements.namedItem("name");
     const name = field instanceof HTMLInputElement ? field.value : "";
     if (name.trim() === initial) return;
-    setPending(true);
-    setError(null);
-    try {
+    void action.run(async () => {
       await onSave(name);
       if (resetOnSave) form.reset();
-    } catch (cause) {
-      setError(errorText(cause));
-    } finally {
-      setPending(false);
-    }
+    });
   }
   return (
-    <form className="stack" onSubmit={(event) => void save(event)}>
+    <form className="stack" onSubmit={save}>
       <div className="row">
         <input name="name" aria-label={label} placeholder={label} defaultValue={initial} maxLength={NAME_MAX} required />
-        <button type="submit" disabled={pending}>
+        <button type="submit" disabled={action.pending}>
           {submit}
         </button>
       </div>
-      <Problem error={error} />
+      <Problem error={action.error} />
     </form>
   );
 }
