@@ -516,5 +516,21 @@ checkpoint after each phase, with Progress filled in.
   now checks that a `Run` carrying it still reads, for a rollback. Checks: clippy clean,
   directord 885 and director-machine 160 tests pass. `a_cli_that_never_answers…` failed once
   under the other tracks' load (a 10 s bound) and passed alone in 2 s.
-- **C1 is bigger than planned:** about 30 chat tests use `usage_openrouter_credits` as their
-  stand-in tool, so they move to another read-only tool.
+- **The worktrees shared one cargo target.** `C:\dev\Director-wt\.cargo\config.toml` (the
+  self-fix loop's warm build) points every worktree at one `target`, so the tracks could run each
+  other's test binaries. From then on, each track runs with its own `CARGO_TARGET_DIR`, and
+  reruns what it had checked before.
+- **Docs track** (`cleanup-docs`, 6 commits): `plans/README.md` and 14 Status lines; the README
+  fixed and split (move count +27 −21 against 466 moved); ARCHITECTURE in 14 sections by a
+  verbatim script, then its fixes. Its sentence script lists 59 of 669 old sentences not found
+  verbatim, each accounted for. File names for the split modules are checked after the merges.
+- **Chat track, round 1:** B2 (`4c27ec5`; its test failed with 204 against 503 before the fix)
+  and `cancel_running` (`15984a0`).
+  - **C1 stopped: it needs a migration.** Removing the `usage` toolset makes every later
+    hide or unhide fail with 400 for an account, chat or hire that has hidden it. The page
+    sends the whole hidden list back, and `tools::parse_hidden` refuses unknown ids. Past
+    toolset removals stripped such ids in a migration (`db.rs` about :186 and :741). Also,
+    about 74 test references in `chat.rs` and 38 in `tools.rs` would move to another tool.
+    On hold for your call.
+  - **C3's `context.rs` default stays:** `#[serde(default)]` on `ContextSnapshot.agent_types`
+    reads snapshots that builds from before agent types wrote, and real chats have them.
