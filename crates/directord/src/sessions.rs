@@ -22,6 +22,7 @@ use crate::chat_store::{self, ChatEntry};
 use crate::compaction;
 use crate::director;
 use crate::jobs::{self, Job};
+use crate::ledger::SPEND;
 use crate::machines::{self, ModelAccess, OnMachine};
 use crate::money::UsdNanos;
 use crate::providers::NotReady;
@@ -881,18 +882,34 @@ pub fn with_folders(conn: &Connection, ids: &[i64]) -> rusqlite::Result<Vec<(i64
     Ok(found)
 }
 
+/// Session `?1` and every chat above it, as a CTE named `up`. Write it after `WITH RECURSIVE`, as
+/// `ledger::SPEND` goes after `WITH`; `ancestors` is the list.
+const UP: &str = "up(id) AS (
+        SELECT ?1
+        UNION ALL
+        SELECT s.parent_id FROM chat_sessions s JOIN up ON s.id = up.id
+        WHERE s.parent_id IS NOT NULL
+    )";
+
+/// Session `?1` and every agent below it, as a CTE named `down`; written as `UP` is.
+pub(crate) const DOWN: &str = "down(id) AS (
+        SELECT ?1
+        UNION ALL
+        SELECT s.id FROM chat_sessions s JOIN down ON s.parent_id = down.id
+    )";
+
+/// Session `id` and every chat above it: its hirers, up to the Director's.
+pub fn ancestors(conn: &Connection, id: i64) -> rusqlite::Result<Vec<i64>> {
+    conn.prepare_cached(&format!("WITH RECURSIVE {UP} SELECT id FROM up"))?
+        .query_map([id], |row| row.get(0))?
+        .collect()
+}
+
 /// Session `id` and every agent below it.
 pub fn tree(conn: &Connection, id: i64) -> rusqlite::Result<Vec<i64>> {
-    conn.prepare(
-        "WITH RECURSIVE down(id) AS (
-             SELECT ?1
-             UNION ALL
-             SELECT s.id FROM chat_sessions s JOIN down ON s.parent_id = down.id
-         )
-         SELECT id FROM down",
-    )?
-    .query_map([id], |row| row.get(0))?
-    .collect()
+    conn.prepare_cached(&format!("WITH RECURSIVE {DOWN} SELECT id FROM down"))?
+        .query_map([id], |row| row.get(0))?
+        .collect()
 }
 
 /// A brief from the agent that hired session `id` resumes it.
@@ -1007,30 +1024,17 @@ pub fn delete(conn: &Connection, user: UserId, id: i64) -> rusqlite::Result<bool
         return Ok(false);
     }
     conn.execute(
-        "WITH RECURSIVE tree(id) AS (
-             SELECT ?1
-             UNION ALL
-             SELECT s.id FROM chat_sessions s JOIN tree ON s.parent_id = tree.id
-         )
-         INSERT INTO deleted_spend (team_id, user_id, day, review, provider, machine_id, model,
-                                    calls, unpriced_calls, cost_nanos, prompt_tokens,
-                                    cached_tokens, completion_tokens)
-         SELECT team_id, ?2, date(created_at), 0, provider, model_machine_id, model, COUNT(*),
-                SUM(cost_nanos IS NULL), COALESCE(SUM(cost_nanos), 0), SUM(prompt_tokens),
-                SUM(cached_tokens), SUM(completion_tokens)
-         FROM chat_entries WHERE session_id IN tree AND kind IN ('assistant', 'compaction')
-         GROUP BY team_id, date(created_at), provider, model_machine_id, model
-         UNION ALL
-         SELECT team_id, ?2, date(created_at), 1, NULL, NULL, NULL, SUM(model_calls),
-                SUM(unpriced_calls), SUM(cost_nanos), NULL, NULL, NULL
-         FROM tool_reviews WHERE session_id IN tree AND model_calls > 0
-         GROUP BY team_id, date(created_at)
-         UNION ALL
-         SELECT team_id, ?2, date(created_at), 0, provider, machine_id, model, SUM(calls),
-                SUM(unpriced_calls), SUM(cost_nanos), SUM(prompt_tokens), NULL,
-                SUM(completion_tokens)
-         FROM tool_spend WHERE session_id IN tree
-         GROUP BY team_id, date(created_at), provider, machine_id, model",
+        &format!(
+            "WITH RECURSIVE {DOWN}, {SPEND}
+             INSERT INTO deleted_spend (team_id, user_id, day, review, provider, machine_id,
+                                        model, calls, unpriced_calls, cost_nanos, prompt_tokens,
+                                        cached_tokens, completion_tokens)
+             SELECT team_id, ?2, date(at), review, provider, machine_id, model, SUM(calls),
+                    SUM(unpriced), COALESCE(SUM(cost), 0), SUM(prompt), SUM(cached),
+                    SUM(completion)
+             FROM spend WHERE session_id IN down AND calls > 0
+             GROUP BY team_id, date(at), review, provider, machine_id, model"
+        ),
         params![id, user.0],
     )?;
     conn.execute(
@@ -1416,26 +1420,13 @@ fn last_call(conn: &Connection, id: i64) -> rusqlite::Result<Option<CallTokens>>
 fn spend(conn: &Connection, id: i64) -> rusqlite::Result<SessionSpend> {
     let (total, calls, unpriced, prompt, completion, cached): (i64, i64, i64, i64, i64, i64) = conn
         .query_row(
-            "SELECT c.total + r.total + t.total, c.calls + r.calls + t.calls,
-                    c.unpriced + r.unpriced + t.unpriced, c.prompt + t.prompt,
-                    c.completion + t.completion, c.cached
-             FROM (SELECT COALESCE(SUM(cost_nanos), 0) AS total, COUNT(*) AS calls,
-                          COALESCE(SUM(cost_nanos IS NULL), 0) AS unpriced,
-                          COALESCE(SUM(prompt_tokens), 0) AS prompt,
-                          COALESCE(SUM(completion_tokens), 0) AS completion,
-                          COALESCE(SUM(cached_tokens), 0) AS cached
-                   FROM chat_entries
-                   WHERE session_id = ?1 AND kind IN ('assistant', 'compaction')) c,
-                  (SELECT COALESCE(SUM(cost_nanos), 0) AS total,
-                          COALESCE(SUM(model_calls), 0) AS calls,
-                          COALESCE(SUM(unpriced_calls), 0) AS unpriced
-                   FROM tool_reviews WHERE session_id = ?1) r,
-                  (SELECT COALESCE(SUM(cost_nanos), 0) AS total,
-                          COALESCE(SUM(calls), 0) AS calls,
-                          COALESCE(SUM(unpriced_calls), 0) AS unpriced,
-                          COALESCE(SUM(prompt_tokens), 0) AS prompt,
-                          COALESCE(SUM(completion_tokens), 0) AS completion
-                   FROM tool_spend WHERE session_id = ?1) t",
+            &format!(
+                "WITH {SPEND}
+                 SELECT COALESCE(SUM(cost), 0), COALESCE(SUM(calls), 0),
+                        COALESCE(SUM(unpriced), 0), COALESCE(SUM(prompt), 0),
+                        COALESCE(SUM(completion), 0), COALESCE(SUM(cached), 0)
+                 FROM spend WHERE session_id = ?1"
+            ),
             [id],
             |row| {
                 Ok((

@@ -11,9 +11,11 @@ use ts_rs::TS;
 use crate::auth::UserId;
 use crate::chat_completions::ToolCall;
 use crate::chat_store::{self, PATH};
+use crate::ledger::SPEND;
 use crate::machines::{self, OnMachine, SharedMachine};
 use crate::money::UsdNanos;
-use crate::sessions::{AgentRef, Paused, Role};
+use crate::sentinel::cut;
+use crate::sessions::{self, AgentRef, Paused, Role};
 
 /// Most levels of agents below a foreman: managers on the first five, workers on any of the six.
 /// Budgets roll up the tree and are checked before every call, so depth doesn't widen spend.
@@ -47,17 +49,9 @@ pub fn check_depth(depth: u32, role: Role) -> Result<(), String> {
 
 /// How many agents are above session `id`: 0 for a foreman or a plain chat.
 pub fn depth(conn: &Connection, id: i64) -> rusqlite::Result<u32> {
-    conn.query_row(
-        "WITH RECURSIVE up(id, depth) AS (
-             SELECT parent_id, 1 FROM chat_sessions WHERE id = ?1 AND parent_id IS NOT NULL
-             UNION ALL
-             SELECT s.parent_id, up.depth + 1 FROM chat_sessions s JOIN up ON s.id = up.id
-             WHERE s.parent_id IS NOT NULL
-         )
-         SELECT COALESCE(MAX(depth), 0) FROM up",
-        [id],
-        |row| row.get(0),
-    )
+    // `ancestors` counts the session itself.
+    let above = sessions::ancestors(conn, id)?.len() - 1;
+    Ok(u32::try_from(above).unwrap_or(u32::MAX))
 }
 
 /// `user`'s machine called `name`, as `agents_overview` lists it.
@@ -884,8 +878,11 @@ pub struct TrackRecord {
 
 /// `user`'s agents hired in the last `TRACK_DAYS` days, by type and model, most hired first. A
 /// report is a user entry, or a queued message, from the agent in its hirer's chat.
+///
+/// `paid` filters `spend` by `IN hired` rather than by a correlated `session_id = h.id`, which
+/// SQLite doesn't push into the view: it would scan every entry.
 pub fn track_record(conn: &Connection, user: UserId) -> rusqlite::Result<Vec<TrackRecord>> {
-    conn.prepare_cached(
+    conn.prepare_cached(&format!(
         "WITH hired AS (
              SELECT id, parent_id, provider, model,
                     COALESCE(json_extract(agent_type, '$.name'),
@@ -900,21 +897,20 @@ pub fn track_record(conn: &Connection, user: UserId) -> rusqlite::Result<Vec<Tra
              UNION ALL
              SELECT q.from_session_id, q.text FROM chat_queue q
              JOIN hired h ON h.id = q.from_session_id AND q.session_id = h.parent_id
-             WHERE q.text NOT LIKE ?4 || '%')
+             WHERE q.text NOT LIKE ?4 || '%'),
+         {SPEND},
+         paid AS (
+             SELECT session_id, SUM(cost) AS cost FROM spend
+             WHERE session_id IN (SELECT id FROM hired) GROUP BY session_id)
          SELECT kind, provider, model, COUNT(*) AS hired,
                 SUM((SELECT COUNT(*) FROM reports r WHERE r.agent = h.id)) AS reports,
                 SUM((SELECT COUNT(*) FROM reports r
                      WHERE r.agent = h.id AND r.text NOT LIKE ?3 || '%')) AS short,
-                SUM((SELECT COALESCE(SUM(cost_nanos), 0) FROM chat_entries
-                     WHERE session_id = h.id)
-                    + (SELECT COALESCE(SUM(cost_nanos), 0) FROM tool_reviews
-                       WHERE session_id = h.id)
-                    + (SELECT COALESCE(SUM(cost_nanos), 0) FROM tool_spend
-                       WHERE session_id = h.id)) AS spent
+                SUM(COALESCE((SELECT cost FROM paid WHERE session_id = h.id), 0)) AS spent
          FROM hired h
          GROUP BY kind, provider, model
-         ORDER BY hired DESC, kind, provider, model",
-    )?
+         ORDER BY hired DESC, kind, provider, model"
+    ))?
     .query_map(
         params![user.0, format!("-{TRACK_DAYS} days"), REPORT, ASK],
         |row| {
@@ -946,18 +942,6 @@ fn capitalized(agent: &AgentRef) -> String {
     match chars.next() {
         Some(first) => first.to_uppercase().chain(chars).collect(),
         None => named,
-    }
-}
-
-/// `text`, or its first `max` characters and how many were left out.
-fn cut(text: &str, max: usize) -> String {
-    match text.char_indices().nth(max) {
-        Some((end, _)) => format!(
-            "{}… ({} more characters)",
-            &text[..end],
-            text[end..].chars().count()
-        ),
-        None => text.to_owned(),
     }
 }
 

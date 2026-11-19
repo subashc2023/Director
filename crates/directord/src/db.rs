@@ -946,6 +946,58 @@ const MIGRATIONS: &[&str] = &[
 /// The schema version this build writes: the number of migrations.
 const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
+/// An account's preference kept as JSON in `column` of `table` (one row per `user_id`, with an
+/// `updated_at`): `None` until it saves one. `table` and `column` are the caller's constants, never
+/// input. A stored value that doesn't parse is an error, not a default.
+pub(crate) fn load_json<T: serde::de::DeserializeOwned>(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    user_id: i64,
+) -> rusqlite::Result<Option<T>> {
+    use rusqlite::OptionalExtension;
+    let stored: Option<String> = conn
+        .query_row(
+            &format!("SELECT {column} FROM {table} WHERE user_id = ?1"),
+            [user_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    stored
+        .map(|json| {
+            serde_json::from_str(&json).map_err(|err| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Text,
+                    err.into(),
+                )
+            })
+        })
+        .transpose()
+}
+
+/// Saves `value` as `load_json` reads it, replacing the account's earlier one.
+pub(crate) fn store_json<T: serde::Serialize>(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    user_id: i64,
+    value: &T,
+) -> rusqlite::Result<()> {
+    let json = serde_json::to_string(value)
+        .map_err(|err| rusqlite::Error::ToSqlConversionFailure(err.into()))?;
+    conn.execute(
+        &format!(
+            "INSERT INTO {table} (user_id, {column}) VALUES (?1, ?2)
+             ON CONFLICT (user_id) DO UPDATE
+             SET {column} = excluded.{column},
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')"
+        ),
+        rusqlite::params![user_id, json],
+    )?;
+    Ok(())
+}
+
 /// Shared handle to the database. Clones are cheap and all use the same connection.
 ///
 /// One connection serializes every query. That is plenty for one box running a few dozen

@@ -22,7 +22,7 @@ const REFRESH_MS = 5000;
 const PROGRAM_LABELS: Record<Exclude<Program, "no_build">, string> = {
   same: "Up to date",
   differs: "Out of date",
-  too_old: "Update by hand once",
+  unknown: "Can't tell its build",
 };
 
 /** Past the daemon's own wait for an update (5 minutes: the download, the check), so its 504 shows. */

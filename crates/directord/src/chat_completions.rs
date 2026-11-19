@@ -578,15 +578,13 @@ pub(crate) async fn read_completion(
     let mut assembly = Assembly::default();
     let (status, answer) =
         read_answer(incoming, |event| assembly.add(&event.data, call.on_delta)).await?;
-    match answer {
-        Answer::Streamed => assembly.finish(call.model, dialect, key),
-        Answer::Whole { body, .. } if (200..300).contains(&status) => {
-            parse_completion(&body, call.model, dialect, key)
-        }
-        Answer::Whole { body, retry_after } => {
-            Err(error_for_answer(status, &body, retry_after, key))
-        }
-    }
+    finish_answer(
+        status,
+        answer,
+        key,
+        || assembly.finish(call.model, dialect, key),
+        |body| parse_completion(body, call.model, dialect, key),
+    )
 }
 
 /// The request body. No `tools` field is sent when the call offers none.
@@ -660,9 +658,7 @@ pub(crate) async fn read_model_list(
     }
     let status = incoming.status();
     let bytes = read_capped(&mut incoming).await?;
-    if !(200..300).contains(&status) {
-        return Err(error_for_status(status, error_message(&bytes), key));
-    }
+    check_ok(status, &bytes, key)?;
     let list: List = serde_json::from_slice(&bytes)
         .map_err(|err| ChatError::BadResponse(format!("not a model list: {err}")))?;
     Ok(list.data.into_iter().map(|entry| entry.id).collect())
@@ -708,13 +704,7 @@ pub async fn structured(
         .header(header::CONTENT_TYPE, "application/json")
         .body(body.to_string());
     let (status, bytes) = send(endpoint.bearer(request)?, question.timeout).await?;
-    if !(200..300).contains(&status) {
-        return Err(error_for_status(
-            status,
-            error_message(&bytes),
-            endpoint.slot(),
-        ));
-    }
+    check_ok(status, &bytes, endpoint.slot())?;
     parse_completion(&bytes, question.model, Dialect::OpenRouter, endpoint.slot())
 }
 
@@ -863,28 +853,93 @@ fn retry_after(headers: &HeaderMap) -> Option<Duration> {
 
 /// Reads the body, failing once it exceeds `MAX_BODY_BYTES`.
 async fn read_capped(incoming: &mut impl Incoming) -> Result<Vec<u8>, ChatError> {
-    let too_big = || ChatError::BadResponse(format!("body over {MAX_BODY_BYTES} bytes"));
-    if incoming
-        .content_length()
-        .is_some_and(|len| len > MAX_BODY_BYTES as u64)
-    {
-        return Err(too_big());
-    }
-    let mut body = Vec::new();
+    let too_big = |_| ChatError::BadResponse(format!("body over {MAX_BODY_BYTES} bytes"));
+    let mut body = CappedBody::new(incoming.content_length(), MAX_BODY_BYTES).map_err(too_big)?;
     while let Some(chunk) = incoming.chunk().await? {
-        if body.len() + chunk.len() > MAX_BODY_BYTES {
-            return Err(too_big());
-        }
-        body.extend_from_slice(&chunk);
+        body.push(&chunk).map_err(too_big)?;
     }
-    Ok(body)
+    Ok(body.into_bytes())
+}
+
+/// A body past its cap. Each reader words that in its own error type.
+pub(crate) struct TooLarge;
+
+/// A response body read in pieces, up to `max` bytes: the size rule the three modules that read a
+/// response (`openrouter`, `arena` and this one) share. A length announced over the cap is
+/// refused before any of the body is read.
+pub(crate) struct CappedBody {
+    bytes: Vec<u8>,
+    max: usize,
+}
+
+impl CappedBody {
+    pub(crate) fn new(content_length: Option<u64>, max: usize) -> Result<Self, TooLarge> {
+        if content_length.is_some_and(|len| len > max as u64) {
+            return Err(TooLarge);
+        }
+        Ok(Self {
+            bytes: Vec::new(),
+            max,
+        })
+    }
+
+    pub(crate) fn push(&mut self, chunk: &[u8]) -> Result<(), TooLarge> {
+        if self.bytes.len() + chunk.len() > self.max {
+            return Err(TooLarge);
+        }
+        self.bytes.extend_from_slice(chunk);
+        Ok(())
+    }
+
+    pub(crate) fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+}
+
+/// Whether `err` is a connection not made within `CONNECT_TIMEOUT`, which reqwest counts as a
+/// timeout too. That is a network failure, not the request's timeout: nothing was sent, so it is
+/// unavailable (and tried again), not a call that ran out of time.
+pub(crate) fn connect_timed_out(err: &reqwest::Error) -> bool {
+    err.is_connect() && err.is_timeout()
+}
+
+/// Whether `status` is a 2xx answer; else the endpoint's error for it, from `body`. `key`: the
+/// slot of the key the request carried.
+pub(crate) fn check_ok(
+    status: u16,
+    body: &[u8],
+    key: Option<&'static str>,
+) -> Result<(), ChatError> {
+    if (200..300).contains(&status) {
+        return Ok(());
+    }
+    Err(error_for_status(status, error_message(body), key))
+}
+
+/// The reply to a streaming call from its answer: the stream put back together (`from_stream`), a
+/// 2xx reply in one piece (`parse`), or the endpoint's error with its `Retry-After`. The three
+/// wire modules end their calls with this.
+pub(crate) fn finish_answer(
+    status: u16,
+    answer: Answer,
+    key: Option<&'static str>,
+    from_stream: impl FnOnce() -> Result<Completion, ChatError>,
+    parse: impl FnOnce(&[u8]) -> Result<Completion, ChatError>,
+) -> Result<Completion, ChatError> {
+    match answer {
+        Answer::Streamed => from_stream(),
+        Answer::Whole { body, .. } if (200..300).contains(&status) => parse(&body),
+        Answer::Whole { body, retry_after } => {
+            Err(error_for_answer(status, &body, retry_after, key))
+        }
+    }
 }
 
 /// `timeout`: the request's, which is what a timeout means it passed. reqwest counts a connection
 /// not made within `CONNECT_TIMEOUT` as a timeout too; that one is a network failure: nothing was
 /// sent, so it's tried again, and its message names its own limit.
 fn transport_error(err: reqwest::Error, timeout: Duration) -> ChatError {
-    if err.is_connect() && err.is_timeout() {
+    if connect_timed_out(&err) {
         ChatError::Unavailable(format!(
             "couldn't connect within {} seconds",
             CONNECT_TIMEOUT.as_secs()

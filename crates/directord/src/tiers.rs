@@ -7,12 +7,11 @@
 use axum::extract::State;
 use axum::routing::get;
 use axum::{Extension, Json, Router};
-use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::auth::UserId;
-use crate::db::Db;
+use crate::db::{self, Db};
 use crate::http::ApiError;
 use crate::providers::{self, Base};
 use crate::tools::ModelChoice;
@@ -85,19 +84,7 @@ async fn replace(
 
 /// `user`'s tiers; none chosen until they save some.
 pub fn load(conn: &rusqlite::Connection, user: UserId) -> rusqlite::Result<ModelTiers> {
-    let stored: Option<String> = conn
-        .query_row(
-            "SELECT tiers FROM model_tiers WHERE user_id = ?1",
-            [user.0],
-            |row| row.get(0),
-        )
-        .optional()?;
-    match stored {
-        None => Ok(ModelTiers::default()),
-        Some(json) => serde_json::from_str(&json).map_err(|err| {
-            rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, err.into())
-        }),
-    }
+    Ok(db::load_json(conn, "model_tiers", "tiers", user.0)?.unwrap_or_default())
 }
 
 fn store(
@@ -105,14 +92,7 @@ fn store(
     user: UserId,
     tiers: ModelTiers,
 ) -> rusqlite::Result<ModelTiers> {
-    let json = serde_json::to_string(&tiers)
-        .map_err(|err| rusqlite::Error::ToSqlConversionFailure(err.into()))?;
-    conn.execute(
-        "INSERT INTO model_tiers (user_id, tiers) VALUES (?1, ?2)
-         ON CONFLICT (user_id) DO UPDATE
-         SET tiers = excluded.tiers, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
-        params![user.0, json],
-    )?;
+    db::store_json(conn, "model_tiers", "tiers", user.0, &tiers)?;
     Ok(tiers)
 }
 

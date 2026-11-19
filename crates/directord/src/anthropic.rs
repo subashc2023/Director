@@ -31,9 +31,8 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::chat_completions::{
-    self, Answer, Call, ChatError, Completion, Delta, Effort, Endpoint, FinishReason, LIST_TIMEOUT,
-    Message, Native, OnDelta, ToolCall, arguments_object, error_for_answer, error_for_status,
-    error_message, tokens, truncate_chars,
+    self, Call, ChatError, Completion, Delta, Effort, Endpoint, FinishReason, LIST_TIMEOUT,
+    Message, Native, OnDelta, ToolCall, arguments_object, tokens, truncate_chars,
 };
 
 /// Anthropic's API root.
@@ -130,13 +129,7 @@ pub async fn list_models(
         }
         let request = with_headers(http.get(url), endpoint)?;
         let (status, bytes) = chat_completions::send(request, LIST_TIMEOUT).await?;
-        if !(200..300).contains(&status) {
-            return Err(error_for_status(
-                status,
-                error_message(&bytes),
-                endpoint.slot(),
-            ));
-        }
+        chat_completions::check_ok(status, &bytes, endpoint.slot())?;
         let page: Page = serde_json::from_slice(&bytes)
             .map_err(|err| ChatError::BadResponse(format!("not a model list: {err}")))?;
         models.extend(page.data.into_iter().map(|entry| {
@@ -196,18 +189,13 @@ async fn post_message(
             assembly.add(&event.data, call.on_delta)
         })
         .await?;
-    match answer {
-        Answer::Streamed => assembly.finish(call.model),
-        Answer::Whole { body, .. } if (200..300).contains(&status) => {
-            parse_message(&body, call.model)
-        }
-        Answer::Whole { body, retry_after } => Err(error_for_answer(
-            status,
-            &body,
-            retry_after,
-            endpoint.slot(),
-        )),
-    }
+    chat_completions::finish_answer(
+        status,
+        answer,
+        endpoint.slot(),
+        || assembly.finish(call.model),
+        |body| parse_message(body, call.model),
+    )
 }
 
 /// A streamed message so far, put back together as the message it stands for. Each block's

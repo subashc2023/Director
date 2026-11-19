@@ -194,9 +194,9 @@ pub enum Program {
     Same,
     /// It runs another, older or newer: the server's is the one to run.
     Differs,
-    /// Its program doesn't say which build it is, so it can't update itself: update it by hand
-    /// once.
-    TooOld,
+    /// Its program doesn't say which build it is, so this server can't update it. Either it
+    /// predates self-update, or it couldn't read its own file (it logs why).
+    Unknown,
     /// This server offers no build for it: macOS, Linux on ARM, or a server without downloads.
     NoBuild,
 }
@@ -216,7 +216,7 @@ fn program_of(os: &str, build: Option<&Build>, offered: &[Download]) -> Program 
     let Some(build) = build else {
         // Its architecture is unknown: whether updating it by hand would help goes by its OS.
         return if offered.iter().any(|download| download.target.os() == os) {
-            Program::TooOld
+            Program::Unknown
         } else {
             Program::NoBuild
         };
@@ -1661,7 +1661,7 @@ async fn ask_lock(machines: &Machines, machine: &OnMachine, op: Op) -> Result<An
 /// this server's build for it, which the machine fetches, checks and restarts on (`Op::Update`).
 /// 202 once the new program is in place, the machine then restarting; 409 saying what it would
 /// stop, while that runs and `force` isn't given; 400 with why when it runs this build already,
-/// can't update itself (update it by hand once), this server offers no build for it, or it
+/// doesn't say its build (so can't be updated from here), this server offers no build for it, or it
 /// refused (the shell off, a folder only an administrator may write to, a failed download or
 /// check); 423 while it's locked; 404 when it isn't theirs; 503 while it's offline or busy; 504
 /// when it doesn't answer within 5 minutes, when it may or may not have updated.
@@ -1691,10 +1691,11 @@ async fn update_program(
             let why = format!("{name} runs this server's build already");
             return Err(ApiError::bad_request(why));
         }
-        (Program::TooOld, ..) => {
+        (Program::Unknown, ..) => {
             let why = format!(
-                "{name}'s program can't update itself: update it by hand once (Add a machine \
-                 has the command)"
+                "{name} didn't say which build it runs, so it can't be updated from here: if \
+                 it's an old director-machine, update it by hand once (Add a machine has the \
+                 command); otherwise see why its log says it can't read its own file"
             );
             return Err(ApiError::bad_request(why));
         }
@@ -2758,8 +2759,8 @@ mod tests {
                 Some(build("windows-x86_64", "aa")),
                 Program::Differs,
             ),
-            ("linux", None, Program::TooOld),
-            ("windows", None, Program::TooOld),
+            ("linux", None, Program::Unknown),
+            ("windows", None, Program::Unknown),
             // Nothing offered for its target, however it reports.
             (
                 "macos",
@@ -2886,7 +2887,7 @@ mod tests {
                 Some(("linux-x86_64", &"cd".repeat(32)[..])),
                 Program::Differs,
             ),
-            (None, Program::TooOld),
+            (None, Program::Unknown),
         ] {
             let build = build.map(|(target, sha256)| Build {
                 target: target.to_owned(),

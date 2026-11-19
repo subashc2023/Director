@@ -131,47 +131,67 @@ async fn show(
 /// The demand row of every deleted chat's calls.
 pub const DELETED_CHATS: &str = "Deleted chats";
 
-/// Every model call made in account ?1's chats since day ?2, as table `calls`: one row per
-/// assistant or compaction entry, one per review that made any (each its own count of them), and
-/// one per tool's paid work (`tool_spend`: a search's provider is its service), with the chat's
-/// tree root (`root`), the team that paid, and where the call went (`provider`, `machine_id` and
-/// `model`; all null for a review); then deleted chats' calls, a row per group `sessions::delete`
-/// kept, with no root. A harness's replies name no machine
+/// What counts as spend, once: the CTE `spend`, one row per model call (an assistant or compaction
+/// entry), per review that made any (`tool_reviews`, with its own count of them) and per tool's
+/// paid work (`tool_spend`: a search's provider is its service). Every reader of spend (a
+/// budget, a team, the ledger, a session, `sessions::delete`) filters it, so a new paid source is
+/// added here and nowhere else. Write it after `WITH` (or `WITH RECURSIVE`) and any CTEs before.
+///
+/// `entry_id` is the entry's id, null for the others. `provider`, `machine_id` and `model` are
+/// where a call went (null for a review); the entry's machine is its own `model_machine_id`. No
+/// other kind of entry holds a cost (`chat_entries`' CHECK). A review that made no calls
+/// (`calls` 0: it was decided by a rule) still counts for its cost, but isn't a call to list, so
+/// the readers that list calls (`calls_cte`, `sessions::delete`) take `calls > 0`.
+pub(crate) const SPEND: &str = "spend(session_id, team_id, entry_id, at, review, provider,
+          machine_id, model, calls, unpriced, cost, prompt, cached, completion) AS (
+        SELECT session_id, team_id, id, created_at, 0, provider, model_machine_id, model, 1,
+               cost_nanos IS NULL, cost_nanos, prompt_tokens, cached_tokens, completion_tokens
+        FROM chat_entries WHERE kind IN ('assistant', 'compaction')
+        UNION ALL
+        SELECT session_id, team_id, NULL, created_at, 1, NULL, NULL, NULL, model_calls,
+               unpriced_calls, cost_nanos, NULL, NULL, NULL
+        FROM tool_reviews
+        UNION ALL
+        SELECT session_id, team_id, NULL, created_at, 0, provider, machine_id, model, calls,
+               unpriced_calls, cost_nanos, prompt_tokens, NULL, completion_tokens
+        FROM tool_spend
+    )";
+
+/// Every model call made in account ?1's chats since day ?2, as table `calls`: a row of `spend`
+/// each, with the chat's tree root (`root`), the team that paid, and where the call went
+/// (`provider`, `machine_id` and `model`; all null for a review); then deleted chats' calls, a row
+/// per group `sessions::delete` kept, with no root. A harness's replies name no machine
 /// (`chat_store::insert_assistant`): theirs is their chat's, which a harness worker can't move.
 ///
-/// It reads every entry of the account's chats through `chat_entries_by_session`: there is no
-/// index by time. Fine to about a million entries an account; past that, index `created_at`.
-const CALLS: &str = "WITH RECURSIVE
+/// It reads every entry of the account's chats through each table's index by session (`p.session_id
+/// IN (SELECT id FROM mine)` is there so SQLite pushes the account's sessions into `spend`'s
+/// searches, as `EXPLAIN QUERY PLAN` shows; the join alone would scan every account's rows): there
+/// is no index by time. Fine to about a million entries an account; past that, index `created_at`.
+fn calls_cte() -> String {
+    format!(
+        "WITH RECURSIVE
     mine(id, root) AS (
         SELECT id, id FROM chat_sessions WHERE user_id = ?1 AND parent_id IS NULL
         UNION ALL
         SELECT s.id, mine.root FROM chat_sessions s JOIN mine ON s.parent_id = mine.id
     ),
+    {SPEND},
     calls(root, team_id, review, provider, machine_id, model, calls, unpriced, cost, prompt,
           cached, completion) AS (
-        SELECT mine.root, e.team_id, 0, e.provider,
-               CASE WHEN e.provider IN ('claude-code', 'codex') THEN s.machine_id
-                    ELSE e.model_machine_id END,
-               e.model, 1, e.cost_nanos IS NULL, e.cost_nanos, e.prompt_tokens, e.cached_tokens,
-               e.completion_tokens
-        FROM mine JOIN chat_entries e ON e.session_id = mine.id
+        SELECT mine.root, p.team_id, p.review, p.provider,
+               CASE WHEN p.entry_id IS NOT NULL AND p.provider IN ('claude-code', 'codex')
+                    THEN s.machine_id ELSE p.machine_id END,
+               p.model, p.calls, p.unpriced, p.cost, p.prompt, p.cached, p.completion
+        FROM mine JOIN spend p ON p.session_id = mine.id
              JOIN chat_sessions s ON s.id = mine.id
-        WHERE e.kind IN ('assistant', 'compaction') AND e.created_at >= ?2
-        UNION ALL
-        SELECT mine.root, r.team_id, 1, NULL, NULL, NULL, r.model_calls, r.unpriced_calls,
-               r.cost_nanos, NULL, NULL, NULL
-        FROM mine JOIN tool_reviews r ON r.session_id = mine.id
-        WHERE r.model_calls > 0 AND r.created_at >= ?2
-        UNION ALL
-        SELECT mine.root, t.team_id, 0, t.provider, t.machine_id, t.model, t.calls,
-               t.unpriced_calls, t.cost_nanos, t.prompt_tokens, NULL, t.completion_tokens
-        FROM mine JOIN tool_spend t ON t.session_id = mine.id
-        WHERE t.created_at >= ?2
+        WHERE p.session_id IN (SELECT id FROM mine) AND p.calls > 0 AND p.at >= ?2
         UNION ALL
         SELECT NULL, team_id, review, provider, machine_id, model, calls, unpriced_calls,
                cost_nanos, prompt_tokens, cached_tokens, completion_tokens
         FROM deleted_spend WHERE user_id = ?1 AND day >= ?2
-    )";
+    )"
+    )
+}
 
 /// `user`'s ledger as of now.
 pub fn ledger(conn: &Connection, user: UserId) -> rusqlite::Result<Ledger> {
@@ -180,9 +200,10 @@ pub fn ledger(conn: &Connection, user: UserId) -> rusqlite::Result<Ledger> {
         [],
         |row| row.get(0),
     )?;
+    let calls = calls_cte();
     let supply = conn
         .prepare(&format!(
-            "{CALLS}
+            "{calls}
              SELECT o.personal_of IS NOT NULL, o.name, t.name, c.review, c.provider,
                     c.machine_id, m.name, SUM(c.calls), SUM(c.unpriced),
                     COALESCE(SUM(c.cost), 0), SUM(c.prompt), SUM(c.completion)
@@ -198,7 +219,7 @@ pub fn ledger(conn: &Connection, user: UserId) -> rusqlite::Result<Ledger> {
     // Deleted chats' calls have no root, so they group together.
     let demand = conn
         .prepare(&format!(
-            "{CALLS}
+            "{calls}
              SELECT c.root, s.title, s.role IS NOT NULL, SUM(c.calls), SUM(c.unpriced),
                     COALESCE(SUM(c.cost), 0)
              FROM calls c LEFT JOIN chat_sessions s ON s.id = c.root
@@ -222,7 +243,7 @@ pub fn ledger(conn: &Connection, user: UserId) -> rusqlite::Result<Ledger> {
         .collect::<Result<_, _>>()?;
     let models = conn
         .prepare(&format!(
-            "{CALLS}
+            "{calls}
              SELECT c.review, c.provider, c.machine_id, m.name, c.model, SUM(c.calls),
                     SUM(c.unpriced), COALESCE(SUM(c.cost), 0), SUM(c.prompt), SUM(c.cached),
                     SUM(c.completion)

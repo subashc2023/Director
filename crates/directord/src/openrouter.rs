@@ -22,7 +22,7 @@ use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::chat_completions::Effort;
+use crate::chat_completions::{CappedBody, Effort};
 use crate::http::ApiError;
 use crate::keys::Keys;
 use crate::money::UsdNanos;
@@ -573,7 +573,7 @@ impl OpenRouter {
 /// reqwest counts a connection not made within `CONNECT_TIMEOUT` as a timeout too; that one is a
 /// network failure, named by its own limit rather than the request's.
 fn transport_error(err: reqwest::Error) -> OpenRouterError {
-    if err.is_connect() && err.is_timeout() {
+    if crate::chat_completions::connect_timed_out(&err) {
         OpenRouterError::Unavailable(format!(
             "couldn't connect within {} seconds",
             CONNECT_TIMEOUT.as_secs()
@@ -590,18 +590,12 @@ async fn read_capped(
     mut response: reqwest::Response,
     max: usize,
 ) -> Result<Vec<u8>, OpenRouterError> {
-    let too_large = || OpenRouterError::BadResponse(format!("body is larger than {max} bytes"));
-    if response.content_length().is_some_and(|n| n > max as u64) {
-        return Err(too_large());
-    }
-    let mut body = Vec::new();
+    let too_large = |_| OpenRouterError::BadResponse(format!("body is larger than {max} bytes"));
+    let mut body = CappedBody::new(response.content_length(), max).map_err(too_large)?;
     while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
-        if body.len() + chunk.len() > max {
-            return Err(too_large());
-        }
-        body.extend_from_slice(&chunk);
+        body.push(&chunk).map_err(too_large)?;
     }
-    Ok(body)
+    Ok(body.into_bytes())
 }
 
 /// OpenRouter's own error text, for diagnosis: `error.message` when the body has one, else the

@@ -44,7 +44,7 @@ use crate::inference::Inference;
 use crate::money::UsdNanos;
 use crate::openrouter::INFERENCE_KEY_VAR;
 use crate::providers;
-use crate::sessions::Settings;
+use crate::sessions::{self, Settings};
 use crate::tools;
 
 /// The reasoning model that judges a call.
@@ -477,8 +477,8 @@ fn cut_strings(value: Value) -> Value {
     }
 }
 
-/// `text`, or its first `max` characters and how many were left out.
-fn cut(text: &str, max: usize) -> String {
+/// `text`, or its first `max` characters and how many were left out. Also `agents`' asks.
+pub(crate) fn cut(text: &str, max: usize) -> String {
     match text.char_indices().nth(max) {
         Some((end, _)) => format!(
             "{}… ({} more characters)",
@@ -678,13 +678,7 @@ pub async fn screen_with_jev(
         .header(header::CONTENT_TYPE, "application/json")
         .body(body.to_string());
     let (status, bytes) = chat_completions::send(endpoint.bearer(request)?, SCREEN_TIMEOUT).await?;
-    if !(200..300).contains(&status) {
-        return Err(chat_completions::error_for_status(
-            status,
-            chat_completions::error_message(&bytes),
-            endpoint.slot(),
-        ));
-    }
+    chat_completions::check_ok(status, &bytes, endpoint.slot())?;
     let reply: Reply = serde_json::from_slice(&bytes)
         .map_err(|err| ChatError::BadResponse(format!("not a decision: {err}")))?;
     let p_risky = match (reply.answers.risky.kind.as_str(), reply.answers.risky.noul) {
@@ -1008,18 +1002,7 @@ fn review_input(
     folders: Vec<String>,
     machine: Option<i64>,
 ) -> rusqlite::Result<ReviewInput> {
-    let chats: Vec<i64> = conn
-        .prepare_cached(
-            "WITH RECURSIVE up(id) AS (
-                 SELECT ?1
-                 UNION ALL
-                 SELECT s.parent_id FROM chat_sessions s JOIN up ON s.id = up.id
-                 WHERE s.parent_id IS NOT NULL
-             )
-             SELECT id FROM up",
-        )?
-        .query_map([session], |row| row.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
+    let chats = sessions::ancestors(conn, session)?;
     // Newest first across the chats: entry ids grow with time, whichever chat they are in.
     let mut newest: Vec<(i64, String)> = Vec::new();
     for chat in chats {
