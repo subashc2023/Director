@@ -454,8 +454,10 @@ checkpoint after each phase, with Progress filled in.
   - **Review volume.** The moves shift about 28,000 lines, tests included. Each is a move-only
     commit with its count of non-move lines, so a review reads the count, not the whole diff.
   - **The deploy order.** Between the server's deploy and Update all, a machine on today's build
-    answers `NeedsApproval` for an agent's policy ask, so the ask goes to you instead of the
-    hirer. It's safe, and it lasts until Update.
+    answers `NeedsApproval` for an agent's policy ask (MCP's too), so the ask goes to you instead
+    of the hirer. It also refuses Python and terminal calls, since today's build requires
+    `policy_asks_apart` on those two ops. Both are safe, and they last until Update. A rollback
+    of the server is fine: an older server sends the field, and a new machine ignores it.
   - **`SPEND`.** If the track record's every-kind sum differs from the others in real data,
     unifying changes a number. The step checks that first and reports it, rather than choosing
     silently.
@@ -504,5 +506,15 @@ checkpoint after each phase, with Progress filled in.
   - `docs`: README, ARCHITECTURE, `plans/README.md`.
 
   `policy_asks_apart` goes first, on `cleanup` itself, since it touches all three Rust tracks.
-  The cross-cutting sweeps (`column_error`, the compat comments, `SoftPasskey::enroll`) run after
-  the tracks merge, so no two tracks edit the same lines.
+  The cross-cutting sweeps (`column_error`, `money_from_nanos`, the compat comments,
+  `SoftPasskey::enroll`) run after the tracks merge, so no two tracks edit the same lines.
+- **C3, `policy_asks_apart`** (on `cleanup`). The plan was wrong on one point: an MCP call's
+  policy ask answered `NeedsApproval` (`mcp_servers.rs:565`), and only the server's special case
+  sent it to the hirer. So MCP now answers `PolicyAsks` too, and the special case goes. Three
+  machine tests changed their expected answer from `NeedsApproval` to `PolicyAsks` (a Run's,
+  `shell_start`'s and an MCP call's policy ask), as the agreed change. The old test of the flag
+  now checks that a `Run` carrying it still reads, for a rollback. Checks: clippy clean,
+  directord 885 and director-machine 160 tests pass. `a_cli_that_never_answers…` failed once
+  under the other tracks' load (a 10 s bound) and passed alone in 2 s.
+- **C1 is bigger than planned:** about 30 chat tests use `usage_openrouter_credits` as their
+  stand-in tool, so they move to another read-only tool.

@@ -2793,7 +2793,6 @@ mod tests {
                 arguments: r#"{"command":"echo ran"}"#.to_owned(),
                 ask: false,
                 approved: true,
-                policy_asks_apart: false,
             };
             protocol::serve(op, &shared)
         };
@@ -2900,7 +2899,6 @@ mod tests {
                     arguments: r#"{"path":"a.txt","content":"x"}"#.to_owned(),
                     ask: false,
                     approved: true,
-                    policy_asks_apart: false,
                 },
                 &shared,
             )

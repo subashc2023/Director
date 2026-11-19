@@ -2715,7 +2715,6 @@ mod tests {
             arguments: serde_json::json!({ "path": "a.txt", "content": "x" }).to_string(),
             ask: false,
             approved: true,
-            policy_asks_apart: false,
         };
         for op in [
             write,

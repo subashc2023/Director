@@ -532,8 +532,9 @@ impl Servers {
 
     /// Answers `Op::McpCall`, as `protocol::serve` answers a `Run`: refused while the config
     /// doesn't parse, `NeedsUnlock` while the machine is locked, refused for a tool this machine
-    /// doesn't offer now or arguments that aren't a JSON object, `NeedsApproval` when `ask` and
-    /// not `approved`; else the call runs until it ends or `Op::Cancel` or the lock stops it.
+    /// doesn't offer now or arguments that aren't a JSON object, `PolicyAsks` when `ask` and not
+    /// `approved` (an MCP tool has no protected paths); else the call runs until it ends or
+    /// `Op::Cancel` or the lock stops it.
     pub async fn serve_call(
         &self,
         shared: &Shared,
@@ -562,7 +563,7 @@ impl Servers {
             Err(err) => return Answer::Refused(format!("invalid arguments for {tool}: {err}")),
         };
         if ask && !approved {
-            return Answer::NeedsApproval;
+            return Answer::PolicyAsks;
         }
         let stop = match shared.mcp_calls.start(call_id) {
             Ok(stop) => stop,
@@ -994,7 +995,7 @@ mod tests {
             true,
             false,
         );
-        assert!(matches!(within(asking).await, Answer::NeedsApproval));
+        assert!(matches!(within(asking).await, Answer::PolicyAsks));
         let approved = servers.serve_call(
             &shared,
             "c3",

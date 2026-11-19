@@ -4518,7 +4518,6 @@ async fn run_tool(
                 timeout_secs: python.timeout.as_secs(),
                 ask: policy == Policy::Ask,
                 approved,
-                policy_asks_apart: true,
             },
             (None, None, Some(sent)) => Op::Terminal {
                 call_id: call.id.clone(),
@@ -4528,7 +4527,6 @@ async fn run_tool(
                 wait_ms: u64::try_from(sent.wait.as_millis()).unwrap_or(u64::MAX),
                 ask: policy == Policy::Ask,
                 approved,
-                policy_asks_apart: true,
             },
             (None, None, None) => Op::Run {
                 call_id: call.id.clone(),
@@ -4539,7 +4537,6 @@ async fn run_tool(
                 arguments: call.arguments.clone(),
                 ask: policy == Policy::Ask,
                 approved,
-                policy_asks_apart: true,
             },
         };
         let started = Instant::now();
@@ -4591,13 +4588,8 @@ async fn run_tool(
                 // A file write its policy allows asks because its name is protected. The
                 // sentinel reviews it first, for the summary the user is asked with.
                 if !(file_writes && policy == Policy::Allow && !approved) {
-                    // To a `Run`, which tells a policy ask apart (`PolicyAsks`), the path is
-                    // protected, or an older machine didn't say: the user's. An MCP tool has no
-                    // protected paths.
-                    return Ok(CallStep::Waiting(match mcp_arguments.is_some() {
-                        true => agents::Ask::Policy,
-                        false => agents::Ask::Protected,
-                    }));
+                    // The path is protected: the user's.
+                    return Ok(CallStep::Waiting(agents::Ask::Protected));
                 }
                 let reviewed = env
                     .sentinel

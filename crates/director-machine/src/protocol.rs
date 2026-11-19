@@ -227,11 +227,12 @@ pub enum Op {
     /// Before a chat's folders are stored: each as the OS resolves it, or why they can't be.
     CheckFolders { folders: Vec<String> },
     /// A file tool, `shell` or `shell_start` call as the model wrote it, in the chat's `folders`
-    /// (stored resolved). It answers `NeedsApproval` instead of running unless the user
-    /// `approved` it, when `ask` (the tool's policy on the server is ask) or when its path (a
-    /// shell's `cwd`) is protected (a name that usually holds secrets, or inside `.git`); with
-    /// `policy_asks_apart`, `PolicyAsks` when only `ask` stops it. The path is checked first, so
-    /// a call that can't run is refused without asking anyone.
+    /// (stored resolved). Unless `approved`, it answers `NeedsApproval` instead of running when
+    /// its path (a shell's `cwd`) is protected (a name that usually holds secrets, or inside
+    /// `.git`), else `PolicyAsks` when `ask` (the tool's policy on the server is ask): the server
+    /// lets an agent's hirer decide a policy ask, and only the user a protected path
+    /// (`plans/the-company.md`). The path is checked first, so a call that can't run is refused
+    /// without asking anyone.
     /// `call_id` is the tool call's, which `Cancel` names; for `shell_start`, the server's job
     /// (`job-<id>`), which `Jobs` reports and `Forget` names, and starting it answers at once.
     Run {
@@ -241,13 +242,6 @@ pub enum Op {
         arguments: String,
         ask: bool,
         approved: bool,
-        /// The server lets an agent's hirer decide a call only its policy stops, and only the
-        /// user a protected one (`plans/the-company.md`), so it asks for `PolicyAsks` to tell
-        /// them apart. An older server leaves it out, and an older machine ignores it (nothing
-        /// here denies unknown fields) and answers `NeedsApproval` for both, which the server
-        /// then leaves to the user. Left out when false, so such a `Run` reads as it always did.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        policy_asks_apart: bool,
     },
     /// Stop: kills the shell or background command running for this tool call, with everything
     /// it started, or tells the MCP server running it to cancel it. Its `Run` or `McpCall` then
@@ -257,8 +251,8 @@ pub enum Op {
     /// reported any more. Answered `Forgot`. An older machine refuses it, having no jobs.
     Forget { call_ids: Vec<String> },
     /// A call to a tool an MCP server on this machine offers (`FromMachine::Mcp`), by the name
-    /// it is offered under, with the model's arguments. Answered `Ran`, `NeedsApproval` (when
-    /// `ask` and not `approved`), `NeedsUnlock`, or `Refused` when the machine doesn't list that
+    /// it is offered under, with the model's arguments. Answered `Ran`, `PolicyAsks` (when `ask`
+    /// and not `approved`), `NeedsUnlock`, or `Refused` when the machine doesn't list that
     /// tool now or the arguments aren't a JSON object. Only the `director-machine` program runs
     /// MCP servers: `serve` refuses it.
     McpCall {
@@ -306,11 +300,10 @@ pub enum Op {
     /// as a request it can't read.
     ReadText { folders: Vec<String>, path: String },
     /// A `python_run` cell: `code`, in chat `owner`'s kernel (`sessions`), which starts on first
-    /// use in the first of `folders` (stored resolved), for at most `timeout_secs`. `ask`,
-    /// `approved` and `policy_asks_apart` as for `Run`. Answered `Ran`, `NeedsApproval` or
-    /// `PolicyAsks`, `NeedsUnlock`, or `Refused`: the shell is off, a folder isn't shared, or the
-    /// code or timeout is out of bounds. `Cancel { call_id }` interrupts it. An older machine
-    /// refuses it as a request it can't read.
+    /// use in the first of `folders` (stored resolved), for at most `timeout_secs`. `ask` and
+    /// `approved` as for `Run`. Answered `Ran`, `PolicyAsks`, `NeedsUnlock`, or `Refused`: the
+    /// shell is off, a folder isn't shared, or the code or timeout is out of bounds.
+    /// `Cancel { call_id }` interrupts it. An older machine refuses it as a request it can't read.
     Python {
         call_id: String,
         owner: String,
@@ -319,18 +312,17 @@ pub enum Op {
         timeout_secs: u64,
         ask: bool,
         approved: bool,
-        policy_asks_apart: bool,
     },
     /// Ends chat `owner`'s kernel and terminal, because the chat was archived or deleted.
     /// Answered `Forgot`.
     EndSessions { owner: String },
     /// A `terminal_send`: `keys` typed into chat `owner`'s terminal (`terminal`), which opens on
     /// first use in the first of `folders`, then its screen once it has settled or `wait_ms` is
-    /// up. `ask`, `approved` and `policy_asks_apart` as for `Run`. Answered `Ran`,
-    /// `NeedsApproval` or `PolicyAsks`, `NeedsUnlock`, or `Refused`: the shell is off, a folder
-    /// isn't shared, the keys are out of bounds, or an Enter would submit a line typed in an
-    /// earlier call (`terminal::typed`). `Cancel { call_id }` ends the wait; the terminal keeps
-    /// running. An older machine refuses it as a request it can't read.
+    /// up. `ask` and `approved` as for `Run`. Answered `Ran`, `PolicyAsks`, `NeedsUnlock`, or
+    /// `Refused`: the shell is off, a folder isn't shared, the keys are out of bounds, or an
+    /// Enter would submit a line typed in an earlier call (`terminal::typed`).
+    /// `Cancel { call_id }` ends the wait; the terminal keeps running. An older machine refuses
+    /// it as a request it can't read.
     Terminal {
         call_id: String,
         owner: String,
@@ -339,7 +331,6 @@ pub enum Op {
         wait_ms: u64,
         ask: bool,
         approved: bool,
-        policy_asks_apart: bool,
     },
     /// Replace this program with the server's build for its target, whose SHA-256 is `sha256`,
     /// and restart (`update`). `force`: even if something is running. Answered `Updated`, `Busy`,
@@ -375,11 +366,10 @@ pub enum Answer {
     Checked(Result<Vec<String>, String>),
     /// To `Run` and `McpCall`: what the tool produced.
     Ran(Outcome),
-    /// To `Run` and `McpCall`: nothing ran; the user must allow the call first. To a `Run` with
-    /// `policy_asks_apart`, only for a protected path.
+    /// To `Run`: nothing ran, because the path is protected; the user must allow the call first.
     NeedsApproval,
-    /// To a `Run` with `policy_asks_apart`: nothing ran, because the tool's policy asks; the path
-    /// isn't protected, so whoever decides the agent's asks may allow it.
+    /// To `Run`, `Python`, `Terminal` and `McpCall`: nothing ran, because the tool's policy asks;
+    /// the path isn't protected, so whoever decides the agent's asks may allow it.
     PolicyAsks,
     /// To `Run` and `McpCall`: nothing ran, and why (a message for the model): the call isn't one
     /// this machine can parse, or its path isn't allowed.
@@ -632,7 +622,6 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
             arguments,
             ask,
             approved,
-            policy_asks_apart,
         } => {
             let call = match parse_call(&tool, &arguments) {
                 Ok(call) => call,
@@ -666,10 +655,7 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
                 return Answer::NeedsApproval;
             }
             if ask && !approved {
-                return match policy_asks_apart {
-                    true => Answer::PolicyAsks,
-                    false => Answer::NeedsApproval,
-                };
+                return Answer::PolicyAsks;
             }
             Answer::Ran(match call {
                 Call::File(file) => file.run(&scoped, data_dir),
@@ -700,7 +686,6 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
             timeout_secs,
             ask,
             approved,
-            policy_asks_apart,
         } => {
             if !serving.limits.shell {
                 return Answer::Refused(SHELL_OFF.to_owned());
@@ -731,10 +716,7 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
                 Err(why) => return Answer::Refused(why),
             };
             if ask && !approved {
-                return match policy_asks_apart {
-                    true => Answer::PolicyAsks,
-                    false => Answer::NeedsApproval,
-                };
+                return Answer::PolicyAsks;
             }
             let timeout = Duration::from_secs(timeout_secs);
             Answer::Ran(
@@ -751,7 +733,6 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
             wait_ms,
             ask,
             approved,
-            policy_asks_apart,
         } => {
             if !serving.limits.shell {
                 return Answer::Refused(SHELL_OFF.to_owned());
@@ -779,10 +760,7 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
                 Err(why) => return Answer::Refused(why),
             };
             if ask && !approved {
-                return match policy_asks_apart {
-                    true => Answer::PolicyAsks,
-                    false => Answer::NeedsApproval,
-                };
+                return Answer::PolicyAsks;
             }
             let wait = Duration::from_millis(wait_ms);
             match shared
@@ -1016,7 +994,6 @@ pub(crate) mod tests {
             timeout_secs: 30,
             ask,
             approved: false,
-            policy_asks_apart: true,
         }
     }
 
@@ -1030,7 +1007,6 @@ pub(crate) mod tests {
             wait_ms: 15_000,
             ask,
             approved: false,
-            policy_asks_apart: true,
         }
     }
 
@@ -1159,7 +1135,6 @@ pub(crate) mod tests {
             arguments: serde_json::json!({ "path": path, "content": "x" }).to_string(),
             ask,
             approved,
-            policy_asks_apart: false,
         }
     }
 
@@ -1202,46 +1177,29 @@ pub(crate) mod tests {
         }
     }
 
-    /// Asked to (`policy_asks_apart`), a machine answers `PolicyAsks` when only the policy stops
-    /// a call and `NeedsApproval` for a protected path, asked or not; otherwise `NeedsApproval`
-    /// for both, as before. An older server's `Run` has no such field.
+    /// A machine answers `PolicyAsks` when only the policy stops a call and `NeedsApproval` for a
+    /// protected path, asked or not. A server from before that, which asked for the difference
+    /// with `policy_asks_apart`, still reads: a rollback keeps working.
     #[test]
-    fn a_policy_ask_is_told_apart_from_a_protected_path_when_the_server_asks() {
+    fn a_policy_ask_is_told_apart_from_a_protected_path() {
         let (_root, ws, data) = tree();
-        let apart = |path: &str, ask: bool| {
-            let mut op = write(&ws, path, ask, false);
-            if let Op::Run {
-                policy_asks_apart, ..
-            } = &mut op
-            {
-                *policy_asks_apart = true;
-            }
-            serve(op, &data)
-        };
-        assert!(matches!(apart("a.txt", true), Answer::PolicyAsks));
+        let asked = serve(write(&ws, "a.txt", true, false), &data);
+        assert!(matches!(asked, Answer::PolicyAsks), "{asked:?}");
         for (path, ask) in [(".env", true), (".env", false), (".git/config", true)] {
-            let answer = apart(path, ask);
+            let answer = serve(write(&ws, path, ask, false), &data);
             assert!(
                 matches!(answer, Answer::NeedsApproval),
                 "{path}: {answer:?}"
             );
         }
-        let untold = serve(write(&ws, "a.txt", true, false), &data);
-        assert!(matches!(untold, Answer::NeedsApproval), "{untold:?}");
         assert!(!ws.join("a.txt").exists() && !ws.join(".env").exists());
 
         let older: Op = serde_json::from_value(serde_json::json!({
             "op": "run", "call_id": "c1", "folders": [], "tool": "write_file",
-            "arguments": "{}", "ask": true, "approved": false,
+            "arguments": "{}", "ask": true, "approved": false, "policy_asks_apart": true,
         }))
         .unwrap();
-        assert!(matches!(
-            older,
-            Op::Run {
-                policy_asks_apart: false,
-                ..
-            }
-        ));
+        assert!(matches!(older, Op::Run { ask: true, .. }));
     }
 
     #[test]
@@ -1257,10 +1215,17 @@ pub(crate) mod tests {
         assert!(why.contains("outside the chat's folders"), "{why}");
 
         // Asking, by the server's policy or for a protected name, runs nothing.
-        for (path, ask) in [("a.txt", true), (".env", false), (".git/config", false)] {
+        for (path, ask, protected) in [
+            ("a.txt", true, false),
+            (".env", false, true),
+            (".git/config", false, true),
+        ] {
             let answer = serve(write(&ws, path, ask, false), &data);
             assert!(
-                matches!(answer, Answer::NeedsApproval),
+                match protected {
+                    true => matches!(answer, Answer::NeedsApproval),
+                    false => matches!(answer, Answer::PolicyAsks),
+                },
                 "{path}: {answer:?}"
             );
             assert!(!ws.join(path).exists(), "{path}");
@@ -1323,7 +1288,6 @@ pub(crate) mod tests {
                 arguments: r#"{"path":"a"}"#.to_owned(),
                 ask: false,
                 approved: true,
-                policy_asks_apart: false,
             },
         };
         assert_eq!(
@@ -1369,7 +1333,6 @@ pub(crate) mod tests {
                 timeout_secs: 120,
                 ask: false,
                 approved: false,
-                policy_asks_apart: true,
             },
             Op::EndSessions {
                 owner: "chat-1".to_owned(),
@@ -1382,7 +1345,6 @@ pub(crate) mod tests {
                 wait_ms: 2_000,
                 ask: false,
                 approved: false,
-                policy_asks_apart: true,
             },
             Op::UnlockStart,
             Op::Lock,
@@ -1586,7 +1548,6 @@ pub(crate) mod tests {
             arguments: arguments.to_string(),
             ask: false,
             approved: true,
-            policy_asks_apart: false,
         };
         let shell = || run("shell", serde_json::json!({ "command": "echo ran" }));
         let read = || run("read_file", serde_json::json!({ "path": "a.txt" }));
@@ -1686,7 +1647,6 @@ pub(crate) mod tests {
                     arguments: r#"{"command":"echo ran"}"#.to_owned(),
                     ask: false,
                     approved: true,
-                    policy_asks_apart: false,
                 },
                 Op::McpCall {
                     call_id: "c3".to_owned(),
@@ -1811,7 +1771,6 @@ pub(crate) mod tests {
             arguments: serde_json::json!({ "command": command }).to_string(),
             ask: false,
             approved: true,
-            policy_asks_apart: false,
         };
         for lock_now in [true, false] {
             let _ = fs::remove_file(ws.join("started.txt"));
@@ -1871,7 +1830,6 @@ pub(crate) mod tests {
             arguments: serde_json::json!({ "command": sleep }).to_string(),
             ask,
             approved,
-            policy_asks_apart: false,
         }
     }
 
@@ -1885,7 +1843,7 @@ pub(crate) mod tests {
         let (_root, ws, data) = tree();
         assert!(matches!(
             serve(start_job(&ws, "job-1", true, false), &data),
-            Answer::NeedsApproval
+            Answer::PolicyAsks
         ));
         let started = Instant::now();
         assert!(matches!(

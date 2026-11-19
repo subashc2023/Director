@@ -332,7 +332,6 @@ impl Chat {
             arguments,
             ask: false,
             approved: false,
-            policy_asks_apart: true,
         };
         let machine = settings.machine.as_ref().map(|machine| machine.id);
         let why = match self
