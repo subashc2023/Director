@@ -280,10 +280,15 @@ turned on at the computer, so a stolen login or a compromised server can't open 
     arrive. A stream that ends before its reply does is an error, not a short reply. The call
     timeout still covers the whole stream; there is no limit on silence between chunks.
   - **Prompt caching.** Claude caches the conversation up to its last block: a top-level
-    `cache_control`, on Anthropic's API and on OpenRouter's `anthropic/` models. The others
-    cache on their own. Each call names its session (`director-session-<id>`): OpenRouter's
-    `session_id` keeps a conversation on one upstream provider and so on its cache, OpenAI's
-    `prompt_cache_key` routes it to where its prefix is cached.
+    `cache_control`, on Anthropic's API and on OpenRouter's `anthropic/` models. The system
+    prompt goes to Claude as its parts (below), each but the last a text block cached at its
+    end, so a new chat whose tools and leading parts match another's from the last few minutes
+    reads them from the cache; the others get the parts joined and cache on their own. OpenAI
+    gets the system prompt as the first `developer` message of `input`, not `instructions`,
+    which from GPT-6.2 on it appends after `input` and bills uncached on every call. Each call
+    names its session (`director-session-<id>`): OpenRouter's `session_id` keeps a conversation
+    on one upstream provider and so on its cache, OpenAI's `prompt_cache_key` routes it to
+    where its prefix is cached.
   - **Anthropic workspace.** A key that isn't scoped to one workspace needs every request to
     name one; `ANTHROPIC_WORKSPACE_ID` (or Settings) goes in `anthropic-workspace-id`.
   - `GET /api/providers/:id/models` lists every model the provider has: OpenRouter's public
@@ -384,8 +389,15 @@ turned on at the computer, so a stolen login or a compromised server can't open 
 - **Thinking.** A reply's reasoning text, when the provider returns one, is stored and shown
   with it; it is never sent back as text (the provider's own form is, see above).
 - **The system prompt is an entry** (`context.rs`, `plans/harness-core.md`). With a branch's
-  first message comes a `system` entry: a short base prompt, then the chat's computer, OS,
-  folders and the date, the folders' instruction files and its skills. It also freezes the
+  first message comes a `system` entry: three parts, most stable first
+  (`context::system_parts`, `plans/prompt-layers.md`). Director's: the base rules (held to a
+  size by a test), the role (a hire's type text, then Director's lines, which don't name the
+  hirer) and the papercuts line, the same for every chat of its kind. The account's: the
+  user's standing instructions (the agents note), their machines (the stored facts and each
+  one's About line, `context::machines_block`) and the other notes the chat is told. The
+  chat's: its computer, OS, folders, hirer and the date, the folders' instruction files, the
+  wiki's index, its skills and the types it can hire. The entry records where each part
+  begins (`breaks`), which the calls send apart (above). It also freezes the
   tools offered then, word for word. Every call sends both as they were written, so the request
   only grows: the provider's cached prefix holds, and so does Claude's thinking
   (`plans/append-only-requests.md`). When any of those differ at a later message, a `context`
@@ -728,7 +740,7 @@ Config changes its own.
   (`Op::MakeFolder`, the folder menu's New folder) after every other check, and is its folder
   in place of the hirer's. The hire, its brief (its first message) and the call's result are
   one transaction, and its turn starts after. It returns at once. Each agent's prompt says
-  its role and who hired it. Managers go at most five levels below the Director, workers six.
+  its role, and its chat's part who hired it. Managers go at most five levels below the Director, workers six.
   `agents_overview` shows the hirer's budget, the account's machines and those shared with its
   team (for models only, named `gufo (Ana)`, which `agents_delegate`'s `on` takes), the models
   it may hire with (its own, the tiers' and the account's pinned ones, each once, with list
@@ -757,7 +769,7 @@ Config changes its own.
   team by writing a page (which asks the user). The hire reads the types again, so it gets
   a file's or page's newest text, and stores the type as it is then
   (`chat_sessions.agent_type`), and the agent's prompt says the type's text in place of the
-  plain role's, then Director's own lines: who hired it and the report. A type's tools only
+  plain role's, then Director's own lines: its job and the report. A type's tools only
   take away from the hirer's: a toolset with none of them is hidden, and the rest of a shown
   one are denied, an MCP server on the hire's machine counting as a toolset. Its model comes
   after the call's `model` or `tier`, and a tier left unset is the hirer's model.
@@ -806,11 +818,15 @@ Config changes its own.
   search; the `notes` toolset reaches them from a chat in any team. A write over 6,000
   characters is refused, so the Director condenses; a change to `agents` or `soul`, the
   user's own, asks first whatever its policy, from a `notes` tool or a wiki tool. A chat
-  with the `notes` tools is told every note after its role, with how to keep them; a No
-  memory chat, `agents` and `soul`; a hire, `agents` and `environment`
-  (`notes::told`). The `agents` note sits beside the folders' instruction files, which win
-  where they differ. A changed note comes as a context entry, found by its SHA-256 as an
-  instruction file's change is.
+  with the `notes` tools is told every note in its prompt's account part, with how to keep
+  them; a No memory chat, `agents` and `soul`; a hire, `agents` and `environment`
+  (`notes::told`), and so is a Claude Code or Codex worker, with its type's text and the
+  machines, appended to its CLI's own prompt at each launch (cut to fit Claude Code's command
+  line). The `agents` note comes first, and the folders' instruction files win where they
+  differ. A changed note, or a machine's changed About line, comes as a context entry, found
+  by its SHA-256 as an instruction file's change is. `GET /api/prompt?kind=&team=` shows what
+  every new chat of a kind is told, built as its prompt is, for the web app's Prompt tab,
+  where the notes, the types' pages and the machines' About lines are edited.
 - **Briefs and reports** are user entries naming the agent that wrote them
   (`from_session_id`), and their text begins by naming it. When a manager's or a worker's
   turn ends and none of its own agents still works, its final answer, or how it stopped

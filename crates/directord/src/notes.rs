@@ -2,7 +2,9 @@
 //! with it, as current agents keep AGENTS.md, SOUL.md and the like. They are pages of the account's
 //! personal team's wiki under `notes/`, so they have its revisions, editor and search; the `notes`
 //! toolset reaches them from a chat in any team, and every chat with the Director is told them
-//! (`context::ChatContext::set_notes`).
+//! (`context::ChatContext::set_notes`), in its prompt's account part (`context::system_parts`),
+//! which a hire and a Claude Code or Codex worker get too, with the notes `told` gives them. The
+//! web app's Prompt tab edits them (`GET /api/prompt`).
 
 use director_machine::Outcome;
 use director_machine::file_tools;

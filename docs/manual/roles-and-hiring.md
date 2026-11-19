@@ -39,6 +39,8 @@ To give an agent you hired more work, name it with `agent`, as agents_overview l
 
 A hired agent's tools are never wider than its hirer's: a type that names tools hides the toolsets it names none of and denies the rest, and every call keeps the hirer's policies (director/tools).
 
+What every agent is told comes in three parts, most stable first. Director's: the base rules and its role (a hire's type text, then its job and the report). The user's: the agents note, their machines with what each is for, and the notes its kind is told (a hire, the environment note). Its chat's: its computer, folders, who hired it and the date, its folders' instruction files, the wiki's index, its skills and the types it can hire. The user sees the first two in the Prompt tab, where they edit their part and the types' text.
+
 ### On Claude Code or Codex
 
 agents_overview lists the harnesses each of the user's machines offers: Codex or Claude Code, signed in there to the user's own subscription, so they spend no budget. A worker hired on one runs its turns in that CLI, with the CLI's own tools, in folders on that machine. Name its provider and model in `model`, and its `machine` and `folders` when they aren't yours:
@@ -50,6 +52,7 @@ agents_overview lists the harnesses each of the user's machines offers: Codex or
 - Only workers, and only on the user's own machines: never a machine a team shares.
 - It works by running commands: each goes through its shell_run policy and the sentinel, so a type that hides or denies shell_run can't be hired on one.
 - It has none of your tools (no wiki, notes, timers or hiring): put what it needs in the brief. Its final message is its report.
+- Its CLI's own prompt is followed by its type's text, the agents and environment notes and the user's machines, read at each launch.
 - A problem agents_overview lists for a harness (not signed in, no sandbox) stops a hire on it.
 
 ## Picking a model
