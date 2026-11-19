@@ -88,15 +88,14 @@ How accounts work:
   it is in with its role and the teams it is in, then each of its chats as that chat's own export
   writes it. No secret is in it: no password hash, login, saved key, token or machine.
 - **Public requests** that cost a hash or test a secret (sign-up, sign-in, a reset, an invite's
-  lookup, a machine's join) get 10 a minute per client address, one more every 6 s, checked before the
-  body is read (`public_limit.rs`). That refusal, like any answer given before its request's body
-  is read to the end (a 401, a body the route doesn't take), says `Connection: close` and ends
+  lookup, a machine's join) get 10 a minute per client address, one more every 6 s, checked before
+  the body is read (`public_limit.rs`). That refusal, like any answer given before its request's
+  body is read to the end (a 401, a body the route doesn't take), says `Connection: close` and ends
   the connection, so no client or proxy sends its next request on one being dropped
-  (`close_unless_body_read`). The address is the last `X-Forwarded-For` entry when there is a
-  public URL (the one the proxy saw), with an IPv6 client counted by its /64; without one, every
-  request is this computer's. At most 10,000 addresses are tracked: those back to 10 are
-  forgotten first, and when none is, a new address is refused. At most four hashes run and 32
-  wait; past that, a 503.
+  (`close_unless_body_read`). The address is the last `X-Forwarded-For` entry when there is a public
+  URL (the one the proxy saw), with an IPv6 client counted by its /64; without one, every request is
+  this computer's. At most 10,000 addresses are tracked: those back to 10 are forgotten first, and
+  when none is, a new address is refused. At most four hashes run and 32 wait; past that, a 503.
 - **A login** expires 30 days after it was last used.
 - **The served UI** gets a strict Content-Security-Policy. The hashes of React Router's inline
   scripts are computed from `index.html` at startup.
@@ -174,9 +173,12 @@ With them, the cookie would have to be third-party, and webviews block or partit
 A machine is a computer running `director-machine`. Setting one up, what it shares, its lock and
 its updates are in [machines.md](machines.md).
 
-In `directord` the machines are `machines/`: `link`, `folders`, `lock`, `update` and `sharing`. In
-`director-machine`, the program is `config`, `account` (join, lock, passkeys), `share`, `setup` (models,
-shell, MCP, harness), `status`, `link` (with `link/update`) and `service`.
+In `directord` the machines are `machines.rs` and `machines/`: `link`, `folders`, `lock`,
+`update`, `sharing` and `testing` (test helpers). In `director-machine`, the program is `config`,
+`account` (join, lock, passkeys), `share`, `setup` (models, shell, MCP, harness), `status`, `link`
+(with `link/update`) and `service`; what it serves leans on `calls` (the calls running, for Stop),
+`lines` (bounded line reads), `owned` (the table behind kernels and terminals), `process` (how
+programs start and are killed) and `kernels`.
 
 ### The link
 
@@ -187,31 +189,31 @@ shell, MCP, harness), `status`, `link` (with `link/update`) and `service`.
   servers (`plans/mcp-on-machines.md`) and its harnesses (below).
 - Its hello says which build it runs, and Update on the Machines page has it fetch the server's
   build on its token, check it, and restart in place (`Op::Update`,
-  `director-machine/src/link/update.rs`, `plans/machine-self-update.md`). A program whose hello names
-  no build, one from before updates or one that can't read its own file, is `Program::Unknown`:
-  the page says "Can't tell its build".
+  `director-machine/src/link/update.rs`, `plans/machine-self-update.md`). A program whose hello
+  names no build, one from before updates or one that can't read its own file, is
+  `Program::Unknown`: the page says "Can't tell its build".
 
-### Sessions
+### Kernels and terminals
 
 A chat's Python kernel and terminal run on its machine. The machine keeps them per chat
-(`sessions.rs` with `kernel.py`; `terminal.rs` over `pty.rs`, ConPTY or openpty, its screen
-read by `vt100`): at most 4 of each, ended after a day unused, with their chat
-(`Op::EndSessions` on archive and delete), on a lock, when its shell is turned off, and
-with the program. Stop interrupts a cell; for a send it ends only the wait.
+(`kernels.rs` with `kernel.py`; `terminal.rs` over `pty.rs`, ConPTY or openpty, its screen
+read by `vt100`; both in the `owned.rs` table): at most 4 of each, ended after a day unused,
+with their chat (`Op::EndSessions` on archive and delete; the op keeps its name from before
+`sessions.rs` became `kernels.rs`), on a lock, when its shell is turned off, and with the
+program. Stop interrupts a cell; for a send it ends only the wait.
 
 ### MCP servers
 
-- `mcp__<server>`: the tools of an MCP server on the chat's machine
-  (`plans/mcp-on-machines.md`). The owner sets servers up there (`director-machine mcp add`),
-  and `director-machine` runs each over stdio (`mcp_servers.rs`, with a client for both the
-  2026-07-28 spec and older, handshake-based servers in `mcp.rs`). The machine reports what
-  they offer (`FromMachine::Mcp`, held to its limits again on receipt by
-  `mcp_servers::checked`), which the daemon keeps (`machines.mcp_json`, migration 40), so a
-  machine offline keeps its tools offered. A chat on that machine is offered them after the
-  built-in tools (`tools::mcp_specs`), names and toolsets taken by their syntax, since what a
-  machine offers changes; a call goes as `Op::McpCall` through the machine-tool path in
-  `run_tool` (`chat/tool_calls.rs`): marked running, cut by Stop, refused while locked. The daemon's own disk runs
-  none.
+- `mcp__<server>`: the tools of an MCP server on the chat's machine (`plans/mcp-on-machines.md`).
+  The owner sets servers up there (`director-machine mcp add`), and `director-machine` runs each
+  over stdio (`mcp_servers.rs`, with a client for both the 2026-07-28 spec and older,
+  handshake-based servers in `mcp.rs`). The machine reports what they offer (`FromMachine::Mcp`,
+  held to its limits again on receipt by `mcp_servers::checked`), which the daemon keeps
+  (`machines.mcp_json`, migration 40), so a machine offline keeps its tools offered. A chat on that
+  machine is offered them after the built-in tools (`tools::mcp_specs`), names and toolsets taken by
+  their syntax, since what a machine offers changes; a call goes as `Op::McpCall` through the
+  machine-tool path in `run_tool` (`chat/tool_calls.rs`): marked running, cut by Stop, refused while
+  locked. The daemon's own disk runs none.
 
 ### Harness workers
 
@@ -243,9 +245,9 @@ turned on at the computer, so a stolen login or a compromised server can't open 
   can share its models with a team of an org they may use (`PUT` and `DELETE
   /api/machines/:id/model-teams/:team`). That team's chats may then run their models on it,
   over its link and free; its folders, shell and lock stay the owner's.
-  - `machines::model_access` (`machines/sharing.rs`) alone decides who may run a model on a machine, and every model
-    call asks it again (`sessions::settings`). So stopping a share, moving a chat to another
-    team, the owner leaving the team, and deleting the team all apply from the chat's next
+  - `machines::model_access` (`machines/sharing.rs`) alone decides who may run a model on a machine,
+    and every model call asks it again (`sessions::settings`). So stopping a share, moving a chat to
+    another team, the owner leaving the team, and deleting the team all apply from the chat's next
     call; the chat keeps naming the machine, and goes on if the share counts again.
   - The owner and the team's managers stop a share.
   - Members list the team's shared machines (`GET /api/teams/:id/machines`: name, owner,
@@ -260,12 +262,12 @@ turned on at the computer, so a stolen login or a compromised server can't open 
 
 - **Provider and model.** Each session has its own, and can change both mid-conversation.
   - The provider (`providers.rs`, a static registry) is where calls go and whose key pays:
-    OpenRouter, Anthropic, OpenAI, Ollama, a machine's model server (`machine`) or, for workers,
-    a harness on a machine (`codex`, `claude-code`; see Machines). Ollama is any OpenAI-compatible model server the
-    server's owner points `DIRECTOR_OLLAMA_URL` at (Ollama, llama.cpp, vLLM; it may sit on their
-    tailnet). Unset, it is off: no team lists it, and no session can pick it. Set, only the owner's
-    teams (`Team::deployment_keys`) list or use it; another team is told it is the owner's
-    (`Inference::base_for`). Its calls carry no key and cost the team nothing.
+    OpenRouter, Anthropic, OpenAI, Ollama, a machine's model server (`machine`) or, for workers, a
+    harness on a machine (`codex`, `claude-code`; see Machines). Ollama is any OpenAI-compatible
+    model server the server's owner points `DIRECTOR_OLLAMA_URL` at (Ollama, llama.cpp, vLLM; it may
+    sit on their tailnet). Unset, it is off: no team lists it, and no session can pick it. Set, only
+    the owner's teams (`Team::deployment_keys`) list or use it; another team is told it is the
+    owner's (`Inference::base_for`). Its calls carry no key and cost the team nothing.
   - `inference.rs` makes each call over its provider's API: `chat_completions.rs`
     (OpenAI-compatible, in OpenRouter's or Ollama's dialect), `openai.rs` (OpenAI's Responses
     API, stateless) or `anthropic.rs` (Messages API). Each reply's provider-specific content
@@ -406,20 +408,19 @@ turned on at the computer, so a stolen login or a compromised server can't open 
   from the database, no machine needed. When the folders can't be read (an offline or older
   machine), the branch keeps the files, skills and types it had, the team's as they were then,
   and the system entry shows why.
-- **Compaction** (`compaction.rs`, as in pi). Nothing is cut silently: every call sends the
-  whole branch since its last compaction. Before a call whose context would come within the
-  reply limit (at least 16,384 tokens) of the model's window, and once a turn when a provider
-  refuses a call as too long, the session's own model summarizes all but the newest ~20,000
-  tokens (never parting a tool result from its call) into a `compaction` entry, followed by a
-  fresh system entry with the tools offered now. From then on the model is sent the summary,
-  the user message the cut fell inside of (word for word), and the entries kept.
-  `POST /api/sessions/:id/compact` does it by hand, with an optional focus, and the model asks
-  for it with `context_compact` (in Tools and approvals). The window is the provider's (Anthropic's list, OpenRouter's
-  catalog, the catalog entry OpenAI's model is priced as), else assumed to be 128,000 tokens;
-  Ollama cuts long prompts itself at its own `num_ctx`, unseen. The estimate is the newest
-  call's reported tokens since the last compaction plus characters ÷ 4 of what came after.
-  Summary calls count in the spend, and one that writes no summary is stored as an empty reply,
-  which no request sends, so it counts too.
+- **Compaction** (`compaction.rs`, as in pi). Nothing is cut silently: every call sends the whole
+  branch since its last compaction. Before a call whose context would come within the reply limit
+  (at least 16,384 tokens) of the model's window, and once a turn when a provider refuses a call as
+  too long, the session's own model summarizes all but the newest ~20,000 tokens (never parting a
+  tool result from its call) into a `compaction` entry, followed by a fresh system entry with the
+  tools offered now. From then on the model is sent the summary, the user message the cut fell
+  inside of (word for word), and the entries kept. `POST /api/sessions/:id/compact` does it by hand,
+  with an optional focus, and the model asks for it with `context_compact` (in Tools and approvals).
+  The window is the provider's (Anthropic's list, OpenRouter's catalog, the catalog entry OpenAI's
+  model is priced as), else assumed to be 128,000 tokens; Ollama cuts long prompts itself at its own
+  `num_ctx`, unseen. The estimate is the newest call's reported tokens since the last compaction
+  plus characters ÷ 4 of what came after. Summary calls count in the spend, and one that writes no
+  summary is stored as an empty reply, which no request sends, so it counts too.
 - **Recall after compaction** (`tools.rs`, `chat_store.rs`). Compaction removes nothing from
   the store, so when the `history` toolset is offered, the summary ends with a note saying the
   words before it can be found again. `history_search` runs a regex over the branch's user
@@ -501,8 +502,8 @@ turned on at the computer, so a stolen login or a compromised server can't open 
 
 **8. An agent turn is a durable log, not a request.**
 
-- **Steps.** `POST /api/sessions/:id/messages` starts the turn and returns at once. Each model reply and tool
-  result is committed as it happens.
+- **Steps.** `POST /api/sessions/:id/messages` starts the turn and returns at once. Each model reply
+  and tool result is committed as it happens.
 - **Exactly once, or said to be unknown.** A file write or a shell command can't share a
   transaction with the disk, so the session marks it running before its machine runs it and
   clears the mark with its result. The repair at the next startup (and before each new turn)
@@ -591,11 +592,16 @@ lowercase letters, and `mcp` is left for MCP servers' tools, `mcp__<server>__<to
   the chat's machine (`Op::Python`, `Op::Terminal`); the machine keeps them (see Machines).
 - `mcp__<server>`: the tools of an MCP server on the chat's machine (see Machines).
 
-- **Old tool names** (before `plans/superagent.md` Phase 2: `read_file`, `shell`, `delegate`…) still reach their tool (`tools::canonical`), for good: chats under way froze
-  them, stored calls keep them, and machines' messages use them. Policies are looked up by the
-  name now (migration 36 moved stored ones). A machine is sent its own name for each of its
-  tools (`tools::machine_name`), so installed `director-machine`s need no update, and the
-  sentinel is shown that name too, as its prompt and evaluation use.
+Every call of a chat carries its tools' definitions, so a test (`chat/prompt.rs`) holds the
+Director's, with every built-in toolset on, to 29,000 characters. A new tool or a longer
+description that passes it raises the number in the same change, with the reason.
+
+- **Old tool names** (before `plans/superagent.md` Phase 2: `read_file`, `shell`, `delegate`…) still
+  reach their tool (`tools::canonical`), for good: chats under way froze them, stored calls keep
+  them, and machines' messages use them. Policies are looked up by the name now (migration 36 moved
+  stored ones). A machine is sent its own name for each of its tools (`tools::machine_name`), so
+  installed `director-machine`s need no update, and the sentinel is shown that name too, as its
+  prompt and evaluation use.
 
 - **Tool settings** are the Director's for every chat with it (`director.rs`,
   `GET/PATCH /api/director`, migration 41): `sessions::settings` gives such a chat the
@@ -612,46 +618,44 @@ lowercase letters, and `mcp` is left for MCP servers' tools, `mcp__<server>__<to
   - **Ask** ends the turn and stores the waiting call on the session. Nothing waits in memory.
   - The user's decision goes to `POST /api/sessions/:id/decision`. Allow resumes the turn with
     that call. Deny answers it and ends the turn. A new message instead answers it "not run".
-  - **Asks go up** (`plans/the-company.md`, migration 48). A hired agent's ask goes first to
-    the nearest hirer above it that may decide (offered `agents_decide`, not denied it:
-    `agents::wait` and `decider_from`), held in `awaiting_with` (NULL is the user), and is
-    queued in that hirer's chat as a message naming the call and why it asks, which wakes it.
-    The hirer answers with `agents_decide`: allow runs the call in the agent's turn, deny gives
-    it the note as its error, pass moves the ask up, from a chat with the Director to the
-    user. Each answer is a compare-and-set on the waiting call and its holder, so a stale or
-    second answer changes nothing, and the user may answer any ask first. A hirer whose hire's
-    ask is held above it reports nothing meanwhile (`agents::waits_above`). The reason a call
-    waits is named (`agents::Ask`): a protected one (a file tool's protected name, the protected folder a
-    shell command, Python cell or terminal line runs in, a harness worker's file outside its folders, the wiki's `index`,
-    `agents/` and `skills/` pages, the agents and soul notes) always goes to the user, and so
-    does every ask when the account says so (`director_settings.asks_go_to`). A machine tells
-    a policy ask from a protected path: it answers `PolicyAsks` for a policy ask (an MCP call's
-    too) and `NeedsApproval` only for a protected path. An agent's
-    allow counts as one of the tree's turns without the user, and past them the ask goes to
-    the user instead.
+  - **Asks go up** (`plans/the-company.md`, migration 48). A hired agent's ask goes first to the
+    nearest hirer above it that may decide (offered `agents_decide`, not denied it: `agents::wait`
+    and `decider_from`), held in `awaiting_with` (NULL is the user), and is queued in that hirer's
+    chat as a message naming the call and why it asks, which wakes it. The hirer answers with
+    `agents_decide`: allow runs the call in the agent's turn, deny gives it the note as its error,
+    pass moves the ask up, from a chat with the Director to the user. Each answer is a
+    compare-and-set on the waiting call and its holder, so a stale or second answer changes nothing,
+    and the user may answer any ask first. A hirer whose hire's ask is held above it reports nothing
+    meanwhile (`agents::waits_above`). The reason a call waits is named (`agents::Ask`): a protected
+    one (a file tool's protected name, the protected folder a shell command runs in, a harness
+    worker's file outside its folders, the wiki's `index`, `agents/` and `skills/` pages, the agents
+    and soul notes) always goes to the user, and so does every ask when the account says so
+    (`director_settings.asks_go_to`). A machine tells a policy ask from a protected path: it answers
+    `PolicyAsks` for a policy ask (an MCP call's too) and `NeedsApproval` only for a protected path.
+    An agent's allow counts as one of the tree's turns without the user, and past them the ask goes
+    to the user instead.
 
 ### The sentinel
 
 - **A shell call is reviewed before it runs** (`sentinel.rs`), and so are a Python cell and a
   terminal send that presses Enter. Hardline rules deny the worst outright: over a cell, with its
-  quotes read as spaces and each string in it on its own; over the text a send types, as a cell.
-  A send whose keys may edit or recall the line (Tab, the arrows, Up) skips the cheap stage, and
-  one without Enter runs nothing in a shell, so it isn't reviewed. Two models on OpenRouter follow, each shown only the user's messages, the call, the
-  chat's folders and the OS (never tool output or the agent's text). For a hired agent, the
-  user's messages are the ones the user wrote in its chat and in every chat above it, never a
-  brief or a report: an agent misled into a harmful brief can't grant its worker anything, and
-  the worker's folders are the ones its parent chose. First a cheap stage (Jev, on
-  the Decisions API) rates the call; below 0.3 it runs. A call rated at or above that, one the
-  rules mark as possibly dumping secrets or reaching the network, and one the cheap stage
-  failed on go to the reviewer. The reviewer allows the call, denies it (the model gets the
+  quotes read as spaces and each string in it on its own; over the text a send types, as a cell. A
+  send whose keys may edit or recall the line (Tab, the arrows, Up) skips the cheap stage, and one
+  without Enter runs nothing in a shell, so it isn't reviewed. Two models on OpenRouter follow, each
+  shown only the user's messages, the call, the chat's folders and the OS (never tool output or the
+  agent's text). For a hired agent, the user's messages are the ones the user wrote in its chat and
+  in every chat above it, never a brief or a report: an agent misled into a harmful brief can't
+  grant its worker anything, and the worker's folders are the ones its parent chose. First a cheap
+  stage (Jev, on the Decisions API) rates the call; below 0.3 it runs. A call rated at or above
+  that, one the rules mark as possibly dumping secrets or reaching the network, and one the cheap
+  stage failed on go to the reviewer. The reviewer allows the call, denies it (the model gets the
   reason; the user can Run anyway, once), or leaves it to the user. No key, a failed review and a
-  critical risk all leave it to the user, and three denials in a row end the turn. Each review
-  is a row (`tool_reviews`) counted in the spend. `directord sentinel-eval` measures both models
-  on a labelled set (`plans/workspaces-and-tools.md`, step 9; cells and sends since
-  `plans/robust-tools.md`). A write to a protected name (a
-  `.env` file, a key, anything inside `.git`) always asks the user. The machine says so when
-  asked to run it, and the reviewer then sees it, skipping the cheap stage, so the question
-  carries a summary; a denial stands.
+  critical risk all leave it to the user, and three denials in a row end the turn. Each review is a
+  row (`tool_reviews`) counted in the spend. `directord sentinel-eval` measures both models on a
+  labelled set (`plans/workspaces-and-tools.md`, step 9; cells and sends since
+  `plans/robust-tools.md`). A write to a protected name (a `.env` file, a key, anything inside
+  `.git`) always asks the user. The machine says so when asked to run it, and the reviewer then sees
+  it, skipping the cheap stage, so the question carries a summary; a denial stands.
 
 ## Agents
 
@@ -737,44 +741,39 @@ Config changes its own.
   take away from the hirer's: a toolset with none of them is hidden, and the rest of a shown
   one are denied, an MCP server on the hire's machine counting as a toolset. Its model comes
   after the call's `model` or `tier`, and a tier left unset is the hirer's model.
-- **The team wiki** (`wiki.rs`, migration 39). Pages a team's people and agents share, in
-  the database so every member reaches them whatever machine they use: a path (lowercase
-  segments of `a-z0-9._-` joined by `/`, at most 200 characters) and its text (at most 64,000
-  characters; 2,000 pages a team), with every revision (the newest 200) and who made it, a
-  person or an agent's chat. The `wiki` toolset, in the chat's team, has `wiki_list`,
-  `wiki_read`, `wiki_search`, `wiki_write`, `wiki_edit` and `wiki_delete`, which read and edit
-  as the file tools do (`wiki_edit` matches by `director_machine::file_tools::replace_text`;
-  `wiki_delete` deletes from the revision it read, as a person's `DELETE` does); a change
-  and its result are one transaction. A model's change (a delete included) to `index`,
-  `agents/*` or `skills/*`, which shape what every agent in the team is told, asks the user
-  first whatever its policy, as a write to a protected file name does; people edit them
-  freely. For people:
-  `GET /api/teams/:id/wiki?prefix=`, `GET/PUT/DELETE /api/teams/:id/wiki/page?path=` and
-  `GET .../wiki/revisions?path=`; a
-  `PUT` or `DELETE` names the revision it was made from, and another one now is a 409, so
-  two people's changes never overwrite each other unseen. Only the team's members reach it;
-  anyone else gets a 404. A chat offered the wiki tools is told its team's `index` page in
-  its system entry (8,000 characters at most, cut with a marker), labelled as the team's
-  shared knowledge to consult and keep current; a new revision of it comes as a context
-  entry, found by its SHA-256 as instruction files' changes are. The web app's Wiki page
-  (`routes/wiki.tsx`, from the left strip) lists a team's pages, shows one rendered as markdown
-  (as replies are) with an editor, and its history, where a past revision shows as written and
-  an agent's change links to its chat.
-  Every team's wiki also has Director's own manual under `director/`: `docs/manual/*.md`,
-  built into the binary, which `wiki::read` and `wiki::list` serve beside the team's pages,
-  so the tools, the API and the web app reach it as any page (`wiki_list`'s description
-  points to it), and `wiki::write` refuses to change (a 400 to a person; the web app shows
-  it read only). It covers roles and hiring, agent types and skills, the wiki, tools, limits,
-  compaction and recall, and papercuts: every chat offered `wiki_write` is told to file what
-  gets in its way as a page under `papercuts/` (`context::PAPERCUTS_PROMPT`), which the
-  Agents page counts per team. `director/self-fix` turns them into draft pull requests: it
-  holds the one-time setup (a folder beside the user's clone with a `fix` worktree and a
-  shared build folder) and the `papercut-fixer` type the Director installs in the team's
-  `agents/`, which has a worker change the source, runs the checks, has a reviewer review
-  it, then pushes a `fix/<name>` branch and opens the pull request. A test holds it to the code: each fenced example parses with
-  the parser its info string names (`agent-type`, `skill`, or a tool's name for its
-  arguments), each tool it names is one and the tools page names them all, and each limit
-  it states is the constant's.
+- **The team wiki** (`wiki.rs`, migration 39). Pages a team's people and agents share, in the
+  database so every member reaches them whatever machine they use: a path (lowercase segments of
+  `a-z0-9._-` joined by `/`, at most 200 characters) and its text (at most 64,000 characters; 2,000
+  pages a team), with every revision (the newest 200) and who made it, a person or an agent's chat.
+  The `wiki` toolset, in the chat's team, has `wiki_list`, `wiki_read`, `wiki_search`, `wiki_write`,
+  `wiki_edit` and `wiki_delete`, which read and edit as the file tools do (`wiki_edit` matches by
+  `director_machine::file_tools::replace_text`; `wiki_delete` deletes from the revision it read, as
+  a person's `DELETE` does); a change and its result are one transaction. A model's change (a delete
+  included) to `index`, `agents/*` or `skills/*`, which shape what every agent in the team is told,
+  asks the user first whatever its policy, as a write to a protected file name does; people edit
+  them freely. For people: `GET /api/teams/:id/wiki?prefix=`, `GET/PUT/DELETE
+  /api/teams/:id/wiki/page?path=` and `GET .../wiki/revisions?path=`; a `PUT` or `DELETE` names the
+  revision it was made from, and another one now is a 409, so two people's changes never overwrite
+  each other unseen. Only the team's members reach it; anyone else gets a 404. A chat offered the
+  wiki tools is told its team's `index` page in its system entry (8,000 characters at most, cut with
+  a marker), labelled as the team's shared knowledge to consult and keep current; a new revision of
+  it comes as a context entry, found by its SHA-256 as instruction files' changes are. The web app's
+  Wiki page (`routes/wiki.tsx`, from the left strip) lists a team's pages, shows one rendered as
+  markdown (as replies are) with an editor, and its history, where a past revision shows as written
+  and an agent's change links to its chat. Every team's wiki also has Director's own manual under
+  `director/`: `docs/manual/*.md`, built into the binary, which `wiki::read` and `wiki::list` serve
+  beside the team's pages, so the tools, the API and the web app reach it as any page (`wiki_list`'s
+  description points to it), and `wiki::write` refuses to change (a 400 to a person; the web app
+  shows it read only). It covers roles and hiring, agent types and skills, the wiki, tools, limits,
+  compaction and recall, and papercuts: every chat offered `wiki_write` is told to file what gets in
+  its way as a page under `papercuts/` (`context::PAPERCUTS_PROMPT`), which the Agents page counts
+  per team. `director/self-fix` turns them into draft pull requests: it holds the one-time setup (a
+  folder beside the user's clone with a `fix` worktree and a shared build folder) and the
+  `papercut-fixer` type the Director installs in the team's `agents/`, which has a worker change the
+  source, runs the checks, has a reviewer review it, then pushes a `fix/<name>` branch and opens the
+  pull request. A test holds it to the code: each fenced example parses with the parser its info
+  string names (`agent-type`, `skill`, or a tool's name for its arguments), each tool it names is
+  one and the tools page names them all, and each limit it states is the constant's.
 - **Model tiers** (`tiers.rs`, migration 37). Each account may name a model for `fast`,
   `standard` and `strong` (`GET`/`PUT /api/models/tiers`, Settings → Models: a pinned model or
   a machine's). A hire names a caliber with `agents_delegate`'s `tier` instead of a `model`;
@@ -812,58 +811,54 @@ Config changes its own.
   0: past the account's limit (`director_settings.unattended_turns`, 100 by default, 10 to
   10,000 in Settings → Director), the woken chat pauses with a notice (`unattended`), so free
   models can't loop unwatched.
-- **Waking later** (`plans/wake-timers.md`). `wake_after` sets a chat's one timer
-  (`chat_timers`, migration 45), and `shell_start` runs a command in the background on the
-  chat's machine (`shell_jobs`, migration 46). When the timer is due (`Chat::run_timers`, `chat/wake.rs`), or
-  the command ends, its message is queued from the chat itself (`from_session_id` its own id)
-  and wakes it as a report does, so it is never the user's word: it renews no allowance, the
-  sentinel never hears it as the user, and it counts as an unattended turn. A machine reports
-  its jobs in a snapshot (`FromMachine::Jobs`) after `Hello` and on every change, and keeps
-  each end until told to forget it (`Op::Forget`), so no end is lost to a dropped link or a
-  restart; `jobs::reconcile` takes each once, and a new link's first report loses the jobs
-  the machine had said started that it no longer names. A hire that waits on a timer or a
-  job doesn't report, and its hirer counts it as working, until the turn its wake starts ends
-  with nothing to wait for. Stop, archive and delete cancel the tree's timers and stop its
-  jobs; this computer's jobs end with the server, and startup reports them lost. A session
-  lists its timer and running jobs (`Session::timer`, `Session::jobs`); `DELETE
-  /api/sessions/:id/timer` and `POST /api/sessions/:id/jobs/:job/stop` cancel one.
+- **Waking later** (`plans/wake-timers.md`). `wake_after` sets a chat's one timer (`chat_timers`,
+  migration 45), and `shell_start` runs a command in the background on the chat's machine
+  (`shell_jobs`, migration 46). When the timer is due (`Chat::run_timers`, `chat/wake.rs`), or the
+  command ends, its message is queued from the chat itself (`from_session_id` its own id) and wakes
+  it as a report does, so it is never the user's word: it renews no allowance, the sentinel never
+  hears it as the user, and it counts as an unattended turn. A machine reports its jobs in a
+  snapshot (`FromMachine::Jobs`) after `Hello` and on every change, and keeps each end until told to
+  forget it (`Op::Forget`), so no end is lost to a dropped link or a restart; `jobs::reconcile`
+  takes each once, and a new link's first report loses the jobs the machine had said started that it
+  no longer names. A hire that waits on a timer or a job doesn't report, and its hirer counts it as
+  working, until the turn its wake starts ends with nothing to wait for. Stop, archive and delete
+  cancel the tree's timers and stop its jobs; this computer's jobs end with the server, and startup
+  reports them lost. A session lists its timer and running jobs (`Session::timer`, `Session::jobs`);
+  `DELETE /api/sessions/:id/timer` and `POST /api/sessions/:id/jobs/:job/stop` cancel one.
 
 ## Ledger
 
-- **The ledger** (`ledger.rs`, `GET /api/ledger`, `plans/foreman.md`). Where the model calls of
-  the account's chats went over the last 30 UTC days, and which chats made them. Supply is each
-  paying team and where its calls went: a provider's API, a machine's model server (each reply
-  records the machine that made it, `chat_entries.model_machine_id`, migration 32), the
-  sentinel's reviews, or a service a tool paid (`tool_spend`, migration 49: Tavily's searches);
-  each row has calls, tokens, cost and unpriced calls. Demand is each chat's
-  tree, by the chat with the Director at its top, and one row ("Deleted chats", no session) for
-  what deleted chats spent (`deleted_spend`, in The chat). Models is each model by where it ran, with
-  cached tokens too; the sentinel's reviews are one row there, as a review keeps only its
-  deciding model and no tokens. All three count the same calls, so their totals match.
-  It reads every entry of the account's chats, as there is no index by time. The web app's
-  Settings → Usage shows it, below each managed team's spend (`GET /api/teams/:id/spend`).
+- **The ledger** (`ledger.rs`, `GET /api/ledger`, `plans/foreman.md`). Where the model calls of the
+  account's chats went over the last 30 UTC days, and which chats made them. Supply is each paying
+  team and where its calls went: a provider's API, a machine's model server (each reply records the
+  machine that made it, `chat_entries.model_machine_id`, migration 32), the sentinel's reviews, or a
+  service a tool paid (`tool_spend`, migration 49: Tavily's searches); each row has calls, tokens,
+  cost and unpriced calls. Demand is each chat's tree, by the chat with the Director at its top, and
+  one row ("Deleted chats", no session) for what deleted chats spent (`deleted_spend`, in The chat).
+  Models is each model by where it ran, with cached tokens too; the sentinel's reviews are one row
+  there, as a review keeps only its deciding model and no tokens. All three count the same calls, so
+  their totals match. It reads every entry of the account's chats, as there is no index by time. The
+  web app's Settings → Usage shows it, below each managed team's spend (`GET /api/teams/:id/spend`).
 
 ## The web app
 
-- **In the web app,** the chat list comes from the session list stream: starred chats, then
-  the rest, then Archived, folded, each with its tree below it and a dot for each agent
-  working, asking, paused or waiting (a timer or a background command), and a menu to star,
-  archive or delete it (`left-sidebar.tsx`). A
-  new chat's draft has a No memory switch under its card. Replies, stored and streaming, and
-  what a brief or a report says, render as markdown: `markdown.ts` parses with marked's lexer into a closed tree of its own,
-  where raw HTML stays text, an image becomes a link and a link goes only to an `https:`,
-  `http:` or `mailto:` URL, and `markdown-view.tsx` renders the tree; no text becomes HTML.
-  The user's own messages, thinking, tool rows and the context rows stay plain text. Briefs and
-  reports show as cards linking to their sender, an `agents_delegate` result links to its
-  agent, a paused chat says why above the composer, as a chat's timer (with ×) and running
-  background commands (each with Stop) show there, a wake's card heading isn't a link, and
+- **In the web app,** the chat list comes from the session list stream: starred chats, then the
+  rest, then Archived, folded, each with its tree below it and a dot for each agent working, asking,
+  paused or waiting (a timer or a background command), and a menu to star, archive or delete it
+  (`left-sidebar.tsx`). A new chat's draft has a No memory switch under its card. Replies, stored
+  and streaming, and what a brief or a report says, render as markdown: `markdown.ts` parses with
+  marked's lexer into a closed tree of its own, where raw HTML stays text, an image becomes a link
+  and a link goes only to an `https:`, `http:` or `mailto:` URL, and `markdown-view.tsx` renders the
+  tree; no text becomes HTML. The user's own messages, thinking, tool rows and the context rows stay
+  plain text. Briefs and reports show as cards linking to their sender, an `agents_delegate` result
+  links to its agent, a paused chat says why above the composer, as a chat's timer (with ×) and
+  running background commands (each with Stop) show there, a wake's card heading isn't a link, and
   Stop on an agent with agents is "Stop all", shown beside Send while only its agents work
-  (`conversation.tsx`, `composer.tsx`). The
-  Config tab shows a chat's allowance per message (editable) and what's spent since your
-  message, or a hire's role, hirer and budget, and the agents it hired; its Tools are the
-  Director's in a chat with it, for every chat (`right-sidebar.tsx`). Settings → Director
-  sets the allowance and lists the notes, each opening in the wiki's editor. An open chat
-  starts following its events when the list says a turn started there.
+  (`conversation.tsx`, `composer.tsx`). The Config tab shows a chat's allowance per message
+  (editable) and what's spent since your message, or a hire's role, hirer and budget, and the agents
+  it hired; its Tools are the Director's in a chat with it, for every chat (`right-sidebar.tsx`).
+  Settings → Director sets the allowance and lists the notes, each opening in the wiki's editor. An
+  open chat starts following its events when the list says a turn started there.
 - **Needs you.** The count of asks the user holds (`awaiting_approval` with `awaiting_with` null)
   plus paused chats, computed in the browser from the session list stream with no request of its
   own (`needsYou(sessions)`). It shows on the Agents item in the left strip, in the tab's title
@@ -881,5 +876,11 @@ it), with its tables in `db.rs` migrations and its types in `bindings/`.
 
 ## Retired
 
-**5. The desktop app shows the daemon's own UI.** *Retired 2026-11-17 with the app itself (`plans/polish-run.md`): the web UI installed as an app (PWA) does the same, on phones too. Kept as the record of why a client must share the daemon's origin.* **How it starts.** The packaged app bundles only a "connecting" page. It polls `http://127.0.0.1:7777/api/health`, then navigates the window to the daemon's origin. **Version skew is gone.** **Offline.** It shows "connecting…" until the daemon answers. If the daemon stops while the app is open, the UI says it can't reach directord and offers Retry. **No IPC.** The window has no Tauri IPC permissions because nothing uses them.
+**5. The desktop app shows the daemon's own UI.** *Retired 2026-11-17 with the app itself
+(`plans/polish-run.md`): the web UI installed as an app (PWA) does the same, on phones too. Kept as
+the record of why a client must share the daemon's origin.* **How it starts.** The packaged app
+bundles only a "connecting" page. It polls `http://127.0.0.1:7777/api/health`, then navigates the
+window to the daemon's origin. **Version skew is gone.** **Offline.** It shows "connecting…" until
+the daemon answers. If the daemon stops while the app is open, the UI says it can't reach directord
+and offers Retry. **No IPC.** The window has no Tauri IPC permissions because nothing uses them.
 

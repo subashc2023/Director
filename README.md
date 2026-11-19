@@ -14,25 +14,26 @@ that runs on each computer, wired together end to end. They support these featur
   its own saved keys and spend. A chat stays private to whoever started it and runs in
   one team, whose keys pay for it.
 - **Chat with the Director:** many sessions, each with its own provider (OpenRouter, Anthropic,
-  OpenAI or the owner's Ollama), model (any the provider lists), thinking level (whichever levels the
-  model has), replies as long as the model allows, context and spend. Each one is an agent loop with tools (allow, ask or deny per tool), a persisted transcript, and the
-  cost of every call. Replies stream in, thinking first. Any message can be copied (a reply's
-  answer, or with its thinking too); editing or retrying a message keeps the earlier versions,
-  with arrows to switch between them. Every chat is a chat with your one Director: they share its
-  tool settings, the notes it keeps (your standing instructions, what it knows of you and your
-  setup, what it has learned) and the team wiki. It hires managers and workers that report back
-  to it, and each of your messages lets a chat and its agents spend up to its allowance ($5 by
-  default, Settings → Director) before it pauses for your next one. Managers hire managers and
-  workers, down to six levels below the Director. An agent's tool call that needs a decision goes to the agent that hired it, which
-  allows it, denies it or passes it up; what reaches you waits on the Agents page, beside every
-  agent of yours and what each is doing (Settings → Director can send every ask to you). The count
-  of asks you hold plus paused chats shows on the Agents item in the left strip, in the tab's title
-  ("(2) Director") and, where the browser supports it, on the installed app's icon. Agents
-  file what gets in their way as papercuts/ pages in the wiki. Stop on an agent stops and
-  pauses everything below it too. Chats can be starred, archived and deleted; a deleted chat's
-  spend still counts. Agents can also search and read the web (search with a Tavily key), run one
-  prompt over many items on a cheap model, keep a Python session and drive a terminal on your
-  machines, and compact their own context.
+  OpenAI or the owner's Ollama), model (any the provider lists), thinking level (whichever levels
+  the model has), replies as long as the model allows, context and spend. Each one is an agent loop
+  with tools (allow, ask or deny per tool), a persisted transcript, and the cost of every call.
+  Replies stream in, thinking first. Any message can be copied (a reply's answer, or with its
+  thinking too); editing or retrying a message keeps the earlier versions, with arrows to switch
+  between them. Every chat is a chat with your one Director: they share its tool settings, the notes
+  it keeps (your standing instructions, what it knows of you and your setup, what it has learned)
+  and the team wiki. It hires managers and workers that report back to it, and each of your messages
+  lets a chat and its agents spend up to its allowance ($5 by default, Settings → Director) before
+  it pauses for your next one. Managers hire managers and workers, down to six levels below the
+  Director. An agent's tool call that needs a decision goes to the agent that hired it, which allows
+  it, denies it or passes it up; what reaches you waits on the Agents page, beside every agent of
+  yours and what each is doing (Settings → Director can send every ask to you). The count of asks
+  you hold plus paused chats shows on the Agents item in the left strip, in the tab's title ("(2)
+  Director") and, where the browser supports it, on the installed app's icon. Agents file what gets
+  in their way as papercuts/ pages in the wiki. Stop on an agent stops and pauses everything below
+  it too. Chats can be starred, archived and deleted; a deleted chat's spend still counts. Agents
+  can also search and read the web (search with a Tavily key), run one prompt over many items on a
+  cheap model, keep a Python session and drive a terminal on your machines, and compact their own
+  context.
 - **Usage** (Settings → Usage, or Usage in the account menu): what each team you manage spent,
   then the ledger, your chats' model calls over the last 30 days, by the team that paid and where
   each went (a provider, a machine, the sentinel), then by model (input, cached and output tokens,
@@ -50,7 +51,7 @@ that runs on each computer, wired together end to end. They support these featur
 | Path                     | What it is                                                                   |
 | ------------------------ | ---------------------------------------------------------------------------- |
 | `crates/directord`       | The daemon (Rust, axum, SQLite). Owns all state; serves the API and web UI. |
-| `crates/director-machine`| What touches a computer's disk (file tools, folder checks, Python sessions, terminals), the model calls a machine forwards to its model server, and the `director-machine` program that serves both to a daemon elsewhere. |
+| `crates/director-machine`| What touches a computer's disk (file tools, folder checks, Python kernels, terminals), the model calls a machine forwards to its model server, and the `director-machine` program that serves both to a daemon elsewhere. |
 | `apps/web`               | The UI (React Router 8 in SPA mode, React 19, TypeScript).                   |
 | `apps/web/app/bindings`  | TypeScript types generated from the daemon's Rust API types. Don't edit.     |
 | `deploy/`                | Running the daemon as a service on a Debian server: units, Caddy, backups, install and upgrade (see [docs/hosting.md](docs/hosting.md)). |
@@ -83,17 +84,16 @@ Then pick a client:
   compressed copies the build writes beside each file. Installed as an app from the browser, it
   opens in its own window.
 
-The first time you open the UI it asks you to create the owner account, with a password of 15 to
-256 characters. After that, accounts are made with an invite: in Settings → Organizations, make
-an organization, then an invite link, and send it yourself (nothing is emailed). With
-`DIRECTOR_SIGNUP=open`, anyone can also make an account from the sign-in page, with a personal
-team of its own; it isn't in any organization until invited, and never uses the deployment's keys. It works once,
-for 7 days. When someone loses their password, the owner makes them a reset link in Settings →
-Accounts and hands it over; it works once, for 24 hours, and signs out their other devices. In
-Settings → Account, anyone can export their account and chats as one file, and anyone but the
-owner can delete their account. If the
-owner loses theirs, stop the daemon and delete the `users` row in `data/director.db`; when no
-account is left, the next visit offers sign-up again.
+The first time you open the UI it asks you to create the owner account, with a password of 15 to 256
+characters. After that, accounts are made with an invite: in Settings → Organizations, make an
+organization, then an invite link, and send it yourself (nothing is emailed). With
+`DIRECTOR_SIGNUP=open`, anyone can also make an account from the sign-in page, with a personal team
+of its own; it isn't in any organization until invited, and never uses the deployment's keys. It
+works once, for 7 days. When someone loses their password, the owner makes them a reset link in
+Settings → Accounts and hands it over; it works once, for 24 hours, and signs out their other
+devices. In Settings → Account, anyone can export their account and chats as one file, and anyone
+but the owner can delete their account. If the owner loses theirs, stop the daemon and delete the
+`users` row in `data/director.db`; when no account is left, the next visit offers sign-up again.
 
 **Passkeys.** In Settings → Account, anyone can add a passkey (Windows Hello, Face ID, a phone, a
 security key), after their password. Signing in then takes the password and then the passkey.
@@ -150,22 +150,22 @@ doesn't have is unpriced, never counted as free. Ollama calls cost nothing.
   it. A key that is set but empty, or a malformed `.env`, stops startup. OpenRouter's model
   catalog needs no key; Anthropic's and OpenAI's model lists need theirs.
 
-Saved keys are encrypted (AES-256-GCM) in `director.db`, with a master key in
-`<data dir>/secret.key`, created at first start. Keep a copy of both, but store them apart, since
-together they open every saved key. A copy of `director.db` alone has no usable keys, and without
-the original `secret.key` a saved key shows as unreadable and must be entered again. Clients only ever see where a key comes from and its last
-four characters.
+Saved keys are encrypted (AES-256-GCM) in `director.db`, with a master key in `<data
+dir>/secret.key`, created at first start. Keep a copy of both, but store them apart, since together
+they open every saved key. A copy of `director.db` alone has no usable keys, and without the
+original `secret.key` a saved key shows as unreadable and must be entered again. Clients only ever
+see where a key comes from and its last four characters.
 
 The daemon computes the UI's Content-Security-Policy from the `index.html` it finds at startup, so
 restart it after rebuilding the UI.
 
 ## Hosting and machines
 
-[docs/hosting.md](docs/hosting.md) covers reaching the daemon from other computers (the public URL, a
-proxy, limits, health and logs), running it as a service on a Linux server, and backups.
-[docs/machines.md](docs/machines.md) covers `director-machine`: joining a computer, what it
-shares and runs for your chats, its model server, MCP servers, Claude Code and Codex, the lock, and
-running it as its own user.
+[docs/hosting.md](docs/hosting.md) covers reaching the daemon from other computers (the public URL,
+a proxy, limits, health and logs), running it as a service on a Linux server, and backups.
+[docs/machines.md](docs/machines.md) covers `director-machine`: joining a computer, what it shares
+and runs for your chats, its model server, MCP servers, Claude Code and Codex, the lock, and running
+it as its own user.
 
 ## Check
 
