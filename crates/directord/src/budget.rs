@@ -19,7 +19,7 @@ use serde::Serialize;
 use ts_rs::TS;
 
 use crate::ledger::SPEND;
-use crate::money::UsdNanos;
+use crate::money::{UsdNanos, money_from_nanos};
 use crate::sessions::{self, AgentRef, DOWN};
 
 /// A budget a call is checked against: whose it is, and what its tree has spent and holds.
@@ -86,7 +86,7 @@ pub fn reserve(conn: &Connection, id: i64, worst: UsdNanos) -> rusqlite::Result<
     }
     // The call takes the place of what the chat held, in every tree the chat is in: a chat has
     // one call in flight at most.
-    let held = sessions::money_from_nanos(conn.query_row(
+    let held = money_from_nanos(conn.query_row(
         "SELECT reserved_nanos FROM chat_sessions WHERE id = ?1",
         [id],
         |row| row.get(0),
@@ -291,9 +291,9 @@ fn cap(
     )?;
     Ok(Cap {
         agent,
-        budget: sessions::money_from_nanos(budget)?,
-        spent: sessions::money_from_nanos(spent)?,
-        reserved: sessions::money_from_nanos(reserved)?,
+        budget: money_from_nanos(budget)?,
+        spent: money_from_nanos(spent)?,
+        reserved: money_from_nanos(reserved)?,
     })
 }
 

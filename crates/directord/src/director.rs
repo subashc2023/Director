@@ -17,7 +17,7 @@ use ts_rs::TS;
 use crate::auth::UserId;
 use crate::db::Db;
 use crate::http::ApiError;
-use crate::money::UsdNanos;
+use crate::money::{UsdNanos, money_from_nanos};
 use crate::sessions;
 use crate::tools::{self, Policy, ToolSettings};
 
@@ -216,7 +216,7 @@ async fn update(
 pub fn load(conn: &Connection, user: UserId) -> rusqlite::Result<DirectorSettings> {
     let (allowance, tools) = stored(conn, user)?;
     Ok(DirectorSettings {
-        allowance: sessions::money_from_nanos(allowance)?,
+        allowance: money_from_nanos(allowance)?,
         tool_policies: tools.all_policies(),
         hidden_toolsets: tools.hidden_toolsets,
         asks_go_to: asks_go_to(conn, user)?,

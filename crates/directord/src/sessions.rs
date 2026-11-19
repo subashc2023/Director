@@ -24,7 +24,7 @@ use crate::director;
 use crate::jobs::{self, Job};
 use crate::ledger::SPEND;
 use crate::machines::{self, ModelAccess, OnMachine};
-use crate::money::UsdNanos;
+use crate::money::{UsdNanos, money_from_nanos};
 use crate::providers::NotReady;
 use crate::sentinel::ToolReview;
 use crate::teams::{self, Team};
@@ -612,12 +612,6 @@ pub(crate) fn paused_from_row(row: &rusqlite::Row) -> rusqlite::Result<Option<Pa
 fn money_from_row(row: &rusqlite::Row, column: &str) -> rusqlite::Result<Option<UsdNanos>> {
     let nanos: Option<i64> = row.get(column)?;
     nanos.map(money_from_nanos).transpose()
-}
-
-/// `nanos` read from the database, which this build only writes in range.
-pub fn money_from_nanos(nanos: i64) -> rusqlite::Result<UsdNanos> {
-    UsdNanos::from_nanos(nanos)
-        .map_err(|err| crate::db::column_error(0, rusqlite::types::Type::Integer, err))
 }
 
 /// The column's CHECK keeps it to `Effort`'s names.
@@ -1374,13 +1368,7 @@ fn calls(conn: &Connection, id: i64) -> rusqlite::Result<Vec<ModelCall>> {
             completion_tokens: row.get("completion_tokens")?,
             cached_tokens: row.get("cached_tokens")?,
             cache_write_tokens: row.get("cache_write_tokens")?,
-            cost: cost
-                .map(|nanos| {
-                    UsdNanos::from_nanos(nanos).map_err(|err| {
-                        crate::db::column_error(0, rusqlite::types::Type::Integer, err)
-                    })
-                })
-                .transpose()?,
+            cost: cost.map(money_from_nanos).transpose()?,
             tools: chat_store::tool_names(tool_calls.as_deref().unwrap_or("[]"))?,
             summary: row.get("summary")?,
         })
@@ -1437,8 +1425,7 @@ fn spend(conn: &Connection, id: i64) -> rusqlite::Result<SessionSpend> {
     // Token and call counts past u32 are far beyond any real session; they stop at the maximum.
     let count = |n: i64| u32::try_from(n).unwrap_or(u32::MAX);
     Ok(SessionSpend {
-        total: UsdNanos::from_nanos(total)
-            .map_err(|err| crate::db::column_error(0, rusqlite::types::Type::Integer, err))?,
+        total: money_from_nanos(total)?,
         model_calls: count(calls),
         unpriced_calls: count(unpriced),
         prompt_tokens: count(prompt),
