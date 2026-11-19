@@ -1,7 +1,7 @@
 # Machines that update themselves
 
 Status: **approved 2026-11-19 (UTC) as written; built, pushed and deployed the same day (see
-Progress); TOWER updated by hand. fedora still needs its last by-hand update.**
+Progress); TOWER and fedora updated by hand to it, so both update from the Machines page now.**
 
 ## Goal
 
@@ -392,4 +392,17 @@ no 5xx since. `hashed_ms=22` for the two downloads (11.8 MB Windows, 16.2 MB Lin
 `version` line matching), then Ctrl+C in its Terminal tab and `run` again in a new one. Offline
 9 s; it relinked with `build` set, and `/api/machines` reports it `same`.
 
-**Next, with your OK:** one last by-hand update of fedora. From the next deploy on, Update all.
+**fedora updated by hand** 2026-11-19 04:30 UTC, through a Director chat using fedora's shell. The
+message finds the running program through `$PPID`, downloads with the machine's own token from
+`/api/machine/download/linux-x86_64`, checks the SHA-256 and `version`, keeps `.old` and
+restarts. It was first run in the restart-gap image against a stand-in machine with the release's
+real Linux build: 28 checks covering a systemd user unit, a program started by hand, and a unit
+under another name, which step 1 refuses. The box logged "machine downloading its update" at
+04:30:27, then the link closed at 04:30:46.008 and relinked at 04:30:46.602 with `build`
+000a8772…, so fedora was offline 0.6 s. `/api/machines` reports both machines online and `same`.
+Which restart line step 1 printed wasn't seen here. The 0.6 s gap fits the systemd unit; the
+detached restart waits at least 2 s. An earlier attempt in that chat left a spare download in
+fedora's `~/dev` that nothing uses.
+
+**Next:** from the next deploy on, Update all on the Machines page. No machine needs a by-hand
+update.
