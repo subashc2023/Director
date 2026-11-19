@@ -1229,13 +1229,22 @@ fn run() -> Result<(), String> {
         config.limits()?,
     ));
     let watch = ConfigWatch::new(path, stamp, &config);
+    let started = Started { link, offer };
     runtime()?.block_on(async {
         let servers = Servers::new(mcp::PROBE_WAIT, mcp_servers::RESTART_EVERY);
         servers.apply(&config.mcp);
         let harnesses = Harnesses::new();
         harnesses.apply(&config.harnesses);
-        serve_server(config, &link, shared, offer, watch, servers, harnesses).await
+        serve_server(config, &started, shared, watch, servers, harnesses).await
     })
+}
+
+/// What `run` starts with that stays the same until the program restarts.
+struct Started {
+    /// The link's address (`link_url`).
+    link: String,
+    /// The model server this machine offers, if any.
+    offer: Option<Offer>,
 }
 
 /// A running program's view of `machine.json`. It notices a change (the file's modified time
@@ -1359,9 +1368,8 @@ enum LinkError {
 
 async fn serve_server(
     config: Config,
-    link: &str,
+    started: &Started,
     shared: Arc<Shared>,
-    offer: Option<Offer>,
     mut watch: ConfigWatch,
     servers: Arc<Servers>,
     harnesses: Arc<Harnesses>,
@@ -1383,7 +1391,7 @@ async fn serve_server(
     let mut reachable = true;
     let stopped = loop {
         let opened = tokio::select! {
-            opened = open_link(link, &config.token) => opened,
+            opened = open_link(&started.link, &config.token) => opened,
             _ = tokio::signal::ctrl_c() => break Ok(()),
         };
         match opened {
@@ -1394,7 +1402,7 @@ async fn serve_server(
                 let served = serve_link(
                     socket,
                     &shared,
-                    offer.as_ref(),
+                    started,
                     &servers,
                     &harnesses,
                     &mut answering,
@@ -1506,12 +1514,13 @@ async fn open_link(url: &str, token: &str) -> Result<Socket, LinkError> {
 async fn serve_link(
     socket: Socket,
     shared: &Arc<Shared>,
-    offer: Option<&Offer>,
+    started: &Started,
     servers: &Arc<Servers>,
     harnesses: &Arc<Harnesses>,
     answering: &mut JoinSet<()>,
     watch: &mut ConfigWatch,
 ) -> Ended {
+    let offer = started.offer.as_ref();
     let (mut sink, mut stream) = socket.split();
     let (out, mut outgoing) = mpsc::channel::<Sent>(OUTGOING);
     // Ends when every sender is gone: `out`, and each answering task's copy.
