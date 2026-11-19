@@ -2,7 +2,7 @@ import type { ReactNode } from "react";
 import type { Policy } from "./bindings/Policy";
 import type { ToolsetInfo } from "./bindings/ToolsetInfo";
 import { MCP_PREFIX, policyOf, useShell, type ChatView } from "./shell-state";
-import { Pending } from "./pending";
+import { Loaded } from "./load";
 
 const POLICIES: { id: Policy; label: string }[] = [
   { id: "allow", label: "Allow" },
@@ -20,7 +20,7 @@ const POLICIES: { id: Policy; label: string }[] = [
  */
 export function ToolsTab({ view }: { view: ChatView }) {
   const { tools, reloadTools, machines } = useShell();
-  if (tools.status !== "ready") return <Pending what="the tools" state={tools} retry={reloadTools} />;
+  if (tools.status !== "ready") return <Loaded what="the tools" state={tools} retry={reloadTools} />;
   const machine =
     machines.status === "ready" ? machines.data.machines.find((m) => m.id === view.machineId) : undefined;
   const mcp: ToolsetInfo[] = (machine?.mcp ?? [])

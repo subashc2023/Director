@@ -10,7 +10,7 @@ import type { Paused } from "../bindings/Paused";
 import type { WikiPages } from "../bindings/WikiPages";
 import { reviewLabel } from "../entry-view";
 import { timeAgo } from "../format";
-import { useAction, useLoad } from "../load";
+import { Loaded, useAction, useLoad } from "../load";
 import { formatUsd } from "../money";
 import { ROLE_NAMES } from "../config-tab";
 import { useShell } from "../shell-state";
@@ -44,14 +44,7 @@ export default function Agents() {
   }, [sessions, reload]);
   const usable = teams.status === "ready" ? teams.data : [];
 
-  if (page.status === "loading") return <p className="muted">Loading…</p>;
-  if (page.status === "error") {
-    return (
-      <p role="alert" className="error">
-        Couldn't load the agents: {page.message}
-      </p>
-    );
-  }
+  if (page.status !== "ready") return <Loaded what="the agents" state={page} retry={reload} />;
   const { board, asks } = page.data;
   const titles = new Map(board.agents.map((agent) => [agent.id, agent.title]));
   const paused = board.agents.flatMap((agent) => (agent.state.kind === "paused" ? [{ agent, why: agent.state.why }] : []));

@@ -3,7 +3,7 @@ import { api, json } from "./api";
 import type { KeyInfo } from "./bindings/KeyInfo";
 import type { ProviderInfo } from "./bindings/ProviderInfo";
 import type { ServiceInfo } from "./bindings/ServiceInfo";
-import { useAction, useLoad } from "./load";
+import { Loaded, useAction, useLoad } from "./load";
 import { OpenRouterPanel } from "./openrouter-panel";
 import { useShell } from "./shell-state";
 import { useSubmit, value } from "./form";
@@ -31,30 +31,8 @@ export function ProviderSettings() {
     reloadServices();
     reloadProviders();
   };
-  if (teams.status === "error") {
-    return (
-      <div>
-        <p role="alert" className="error">
-          Couldn't load your teams: {teams.message}
-        </p>
-        <button type="button" onClick={reloadOrgs}>
-          Retry
-        </button>
-      </div>
-    );
-  }
-  if (providers.status === "error") {
-    return (
-      <div>
-        <p role="alert" className="error">
-          Couldn't load the providers: {providers.message}
-        </p>
-        <button type="button" onClick={reload}>
-          Retry
-        </button>
-      </div>
-    );
-  }
+  if (teams.status === "error") return <Loaded what="your teams" state={teams} retry={reloadOrgs} />;
+  if (providers.status === "error") return <Loaded what="the providers" state={providers} retry={reload} />;
   if (providers.status === "loading" || team === null) return <p className="muted">Loading…</p>;
   return (
     <>
@@ -84,11 +62,7 @@ export function ProviderSettings() {
           ))}
         </section>
       ))}
-      {services.status === "error" && (
-        <p role="alert" className="error">
-          Couldn't load the services: {services.message}
-        </p>
-      )}
+      <Loaded what="the services" state={services} retry={reloadServices} />
       {services.status === "ready" &&
         services.data.map((service) => (
           <section key={service.id}>

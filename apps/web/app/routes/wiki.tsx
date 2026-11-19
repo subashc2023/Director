@@ -4,7 +4,7 @@ import { api, json } from "../api";
 import type { WikiPage } from "../bindings/WikiPage";
 import type { WikiRevisions } from "../bindings/WikiRevisions";
 import { formatDateTime } from "../usage";
-import { errorText, useLoad } from "../load";
+import { errorText, Loaded, useLoad } from "../load";
 import { Markdown } from "../markdown-view";
 import { openLeft, usePrefs } from "../prefs";
 import { useShell } from "../shell-state";
@@ -70,13 +70,8 @@ function PageView({ team, path }: { team: number; path: string }) {
   const [history, setHistory] = useState(false);
   const navigate = useNavigate();
   const missing = page.status === "error" && page.message.startsWith("there is no page");
-  if (page.status === "loading") return <p className="muted">Loading…</p>;
-  if (page.status === "error" && !missing) {
-    return (
-      <p role="alert" className="error">
-        {page.message}
-      </p>
-    );
+  if (page.status === "loading" || (page.status === "error" && !missing)) {
+    return <Loaded what="the page" state={page} retry={reload} />;
   }
   const current = page.status === "ready" ? page.data : null;
   const editing = draft ?? (current === null ? "" : null);
@@ -165,16 +160,9 @@ function PageView({ team, path }: { team: number; path: string }) {
 }
 
 function History({ url }: { url: string }) {
-  const [revisions] = useLoad<WikiRevisions>(url);
+  const [revisions, reload] = useLoad<WikiRevisions>(url);
   const [shown, setShown] = useState<number | null>(null);
-  if (revisions.status === "loading") return <p className="muted">Loading…</p>;
-  if (revisions.status === "error") {
-    return (
-      <p role="alert" className="error">
-        {revisions.message}
-      </p>
-    );
-  }
+  if (revisions.status !== "ready") return <Loaded what="the history" state={revisions} retry={reload} />;
   return (
     <ol className="wiki-history" aria-label="History">
       {revisions.data.revisions.map((done) => (

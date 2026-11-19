@@ -7,7 +7,7 @@ import type { ProviderModels } from "./bindings/ProviderModels";
 import type { Tier } from "./bindings/Tier";
 import type { VisibilityRule } from "./bindings/VisibilityRule";
 import { EstimateInfo } from "./estimate-info";
-import { useLoad, useSaved, type SavedSpec } from "./load";
+import { Loaded, useLoad, useSaved, type SavedSpec } from "./load";
 import { MACHINE_PROVIDER, modelSource, sameChoice, tierChoices } from "./model-picker";
 import { isShown, setScope, tri, type Scope, type Tri } from "./model-visibility";
 import { formatPrice } from "./usage";
@@ -20,18 +20,8 @@ import { providerReady, useShell } from "./shell-state";
  */
 export function ModelSettings() {
   const { providers, reloadProviders, setSettings, visibility } = useShell();
-  if (providers.status === "loading") return <p className="muted">Loading…</p>;
-  if (providers.status === "error") {
-    return (
-      <div>
-        <p role="alert" className="error">
-          Couldn't load the providers: {providers.message}
-        </p>
-        <button type="button" onClick={reloadProviders}>
-          Retry
-        </button>
-      </div>
-    );
+  if (providers.status !== "ready") {
+    return <Loaded what="the providers" state={providers} retry={reloadProviders} />;
   }
   const { rules } = visibility;
   return (
@@ -43,12 +33,7 @@ export function ModelSettings() {
           Couldn't save: {visibility.error}
         </p>
       )}
-      {rules.status === "loading" && <p className="muted">Loading…</p>}
-      {rules.status === "error" && (
-        <p role="alert" className="error">
-          Couldn't load your choices: {rules.message}
-        </p>
-      )}
+      <Loaded what="your choices" state={rules} retry={visibility.reload} />
       {rules.status === "ready" &&
         providers.data.map((provider) => (
           <section key={provider.id}>
@@ -88,21 +73,13 @@ const SAVED_TIERS: SavedSpec<ModelTiers, ModelTiers> = {
  */
 function TierSettings() {
   const { pins, providers, modelMachines, modelLists } = useShell();
-  const { value: loaded, save: saveTiers, error } = useSaved(SAVED_TIERS);
+  const { value: loaded, save: saveTiers, error, reload } = useSaved(SAVED_TIERS);
   const id = useId();
   const { wantAll } = modelLists;
   // The machines' model lists, which the model dropdown only asks for when it opens.
   useEffect(() => wantAll(), [wantAll]);
 
-  if (loaded.status !== "ready") {
-    return loaded.status === "error" ? (
-      <p role="alert" className="error">
-        Couldn't load your tiers: {loaded.message}
-      </p>
-    ) : (
-      <p className="muted">Loading…</p>
-    );
-  }
+  if (loaded.status !== "ready") return <Loaded what="your tiers" state={loaded} retry={reload} />;
   const tiers = loaded.data;
   const known = providers.status === "ready" ? providers.data : [];
   const labelOf = (provider: string) => known.find((p) => p.id === provider)?.label ?? provider;
@@ -211,19 +188,7 @@ function ProviderTree({
       ),
     [models, rules, provider.id],
   );
-  if (list.status === "loading") return <p className="muted">Loading…</p>;
-  if (list.status === "error") {
-    return (
-      <div>
-        <p role="alert" className="error">
-          Couldn't load the models: {list.message}
-        </p>
-        <button type="button" onClick={reload}>
-          Retry
-        </button>
-      </div>
-    );
-  }
+  if (list.status !== "ready") return <Loaded what="the models" state={list} retry={reload} />;
   if (models === null || models.length === 0) return <p className="muted small">No models.</p>;
 
   const count = (members: ProviderModel[]) => members.filter((m) => shown.has(m.id)).length;

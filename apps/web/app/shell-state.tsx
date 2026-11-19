@@ -162,6 +162,8 @@ export interface Director {
   save: (update: DirectorUpdate) => void;
   /** Why the last save was refused, if it was; the settings are then the daemon's. */
   error: string | null;
+  /** Reads the settings again. */
+  reload: () => void;
 }
 
 /** As `useVisibility`, for the Director's settings, which a save changes in part. */
@@ -199,8 +201,8 @@ function useDirector(): Director {
   );
   return useMemo(() => {
     const settings: Loadable<DirectorSettings> = saved !== null ? { status: "ready", data: saved } : loaded;
-    return { settings, save, error };
-  }, [saved, loaded, save, error]);
+    return { settings, save, error, reload };
+  }, [saved, loaded, save, error, reload]);
 }
 
 /**
@@ -348,6 +350,7 @@ interface ShellState {
   director: Director;
   /** The open session's context numbers; loading on a draft. */
   context: Loadable<SessionContext>;
+  reloadContext: () => void;
   /** The open settings tab, null while the dialog is closed. */
   settings: SettingsTab | null;
   setSettings: (tab: SettingsTab | null) => void;
@@ -427,7 +430,7 @@ export function ShellProvider({ user, children }: { user: User; children: ReactN
   const sessionId = view?.session?.id ?? null;
   const watching = prefs.rightOpen && prefs.rightTab === "config";
   const directorHides = director.settings.status === "ready" ? director.settings.data.hidden_toolsets.join() : "";
-  const [context] = useLoad<SessionContext>(
+  const [context, reloadContext] = useLoad<SessionContext>(
     sessionId === null ? null : `/sessions/${sessionId}/context`,
     `${view?.running ?? false}:${view?.lastEntryId ?? 0}:${view?.session?.updated_at ?? ""}:${directorHides}:${watching}`,
   );
@@ -457,6 +460,7 @@ export function ShellProvider({ user, children }: { user: User; children: ReactN
       visibility,
       director,
       context,
+      reloadContext,
       settings,
       setSettings,
       bottomSlot,
@@ -487,6 +491,7 @@ export function ShellProvider({ user, children }: { user: User; children: ReactN
       visibility,
       director,
       context,
+      reloadContext,
       settings,
       bottomSlot,
       wikiChanged,

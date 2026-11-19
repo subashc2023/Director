@@ -8,7 +8,7 @@ import { formatUsd } from "./money";
 import { formatPrice, formatTokens } from "./usage";
 import { useShell, type ChatView } from "./shell-state";
 import { ContextSections } from "./context-tab";
-import { Pending } from "./pending";
+import { Loaded } from "./load";
 
 /**
  * The chat's model, then its context window and calls. The model and thinking level are changed
@@ -43,7 +43,7 @@ export function ConfigTab({ view }: { view: ChatView }) {
           {view.model} isn't in {providerLabel}'s model list.
         </p>
       ) : (
-        <Pending what="the model list" state={models} retry={reloadModels} />
+        <Loaded what="the model list" state={models} retry={reloadModels} />
       )}
       {listed?.prices_error != null && <p className="muted small">Prices unavailable: {listed.prices_error}</p>}
       <ContextSections view={view} />

@@ -11,11 +11,11 @@ import { formatCost } from "./money";
 import { formatDateTime } from "./usage";
 import { useShell, type ChatView } from "./shell-state";
 import { HARNESS_LABELS, harnessOf } from "./harnesses";
-import { Pending } from "./pending";
+import { Loaded } from "./load";
 
 /** The context window the next call would use, and the session's model calls. */
 export function ContextSections({ view }: { view: ChatView }) {
-  const { context } = useShell();
+  const { context, reloadContext } = useShell();
   if (view.session === null) {
     return (
       <>
@@ -33,7 +33,7 @@ export function ContextSections({ view }: { view: ChatView }) {
       </>
     );
   }
-  if (context.status !== "ready") return <Pending what="the context" state={context} />;
+  if (context.status !== "ready") return <Loaded what="the context" state={context} retry={reloadContext} />;
   return (
     <>
       <Window context={context.data} running={view.running} onCompact={view.compact} />

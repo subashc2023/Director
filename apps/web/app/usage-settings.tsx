@@ -8,7 +8,7 @@ import type { SupplySource } from "./bindings/SupplySource";
 import type { TeamSpend } from "./bindings/TeamSpend";
 import { formatUsd } from "./money";
 import { useShell } from "./shell-state";
-import { useLoad } from "./load";
+import { Loaded, useLoad } from "./load";
 import type { UsableTeam } from "./teams";
 import { SpendCells } from "./usage";
 
@@ -27,8 +27,7 @@ export function UsageSettings() {
     <>
       <section>
         <h3>Team spend</h3>
-        {teams.status === "loading" && <p className="muted">Loading…</p>}
-        {teams.status === "error" && <Failed message={teams.message} onRetry={reloadOrgs} />}
+        <Loaded what="your teams" state={teams} retry={reloadOrgs} />
         {teams.status === "ready" && (
           <div className="table-scroll">
             <table>
@@ -52,8 +51,7 @@ export function UsageSettings() {
       </section>
       <section>
         <h3>Your chats, last 30 days</h3>
-        {ledger.status === "loading" && <p className="muted">Loading…</p>}
-        {ledger.status === "error" && <Failed message={ledger.message} onRetry={reload} />}
+        <Loaded what="your chats" state={ledger} retry={reload} />
         {ledger.status === "ready" &&
           (ledger.data.demand.length === 0 ? (
             <p className="muted">No model calls.</p>
@@ -65,19 +63,6 @@ export function UsageSettings() {
           ))}
       </section>
     </>
-  );
-}
-
-function Failed({ message, onRetry }: { message: string; onRetry: () => void }) {
-  return (
-    <div className="row">
-      <p role="alert" className="error">
-        {message}
-      </p>
-      <button type="button" onClick={onRetry}>
-        Retry
-      </button>
-    </div>
   );
 }
 
@@ -93,14 +78,9 @@ function TeamSpendRow({ team }: { team: UsableTeam }) {
         )}
       </th>
       {spent.status === "ready" && <SpendCells spend={spent.data.spend} />}
-      {spent.status === "loading" && (
-        <td colSpan={4} className="muted">
-          Loading…
-        </td>
-      )}
-      {spent.status === "error" && (
+      {spent.status !== "ready" && (
         <td colSpan={4}>
-          <Failed message={spent.message} onRetry={reload} />
+          <Loaded what="the spend" state={spent} retry={reload} />
         </td>
       )}
     </tr>

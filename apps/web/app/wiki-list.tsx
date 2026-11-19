@@ -2,7 +2,7 @@ import { useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router";
 import type { WikiPages } from "./bindings/WikiPages";
 import { useShell } from "./shell-state";
-import { useLoad } from "./load";
+import { Loaded, useLoad } from "./load";
 
 /** The wiki of `team`, with `page` open (`null`: none). */
 export function wikiHref(team: number, page: string | null): string {
@@ -28,7 +28,7 @@ export function useWikiPlace(): { team: number | null; page: string | null } {
 export function WikiList() {
   const { team, page: open } = useWikiPlace();
   const { wikiChanged } = useShell();
-  const [list] = useLoad<WikiPages>(team === null ? null : `/teams/${team}/wiki`, `${open ?? ""}:${wikiChanged}`);
+  const [list, reloadList] = useLoad<WikiPages>(team === null ? null : `/teams/${team}/wiki`, `${open ?? ""}:${wikiChanged}`);
   const [filter, setFilter] = useState("");
   const [path, setPath] = useState("");
   const navigate = useNavigate();
@@ -48,12 +48,7 @@ export function WikiList() {
         <button type="submit">New page</button>
       </form>
       <input type="search" aria-label="Filter pages" placeholder="Filter" value={filter} onChange={(event) => setFilter(event.target.value)} />
-      {list.status === "loading" && <p className="muted">Loading…</p>}
-      {list.status === "error" && (
-        <p role="alert" className="error">
-          {list.message}
-        </p>
-      )}
+      <Loaded what="the pages" state={list} retry={reloadList} />
       {list.status === "ready" && (
         <ul className="nav-list">
           {list.data.pages

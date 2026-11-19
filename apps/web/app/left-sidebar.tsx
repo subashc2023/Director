@@ -22,7 +22,7 @@ import type { Session } from "./bindings/Session";
 import type { SessionUpdate } from "./bindings/SessionUpdate";
 import type { User } from "./bindings/User";
 import { timeAgo } from "./format";
-import { errorText } from "./load";
+import { errorText, Loaded } from "./load";
 import { openLeft, setPrefs, usePrefs } from "./prefs";
 import type { SettingsTab } from "./settings-dialog";
 import { WikiList } from "./wiki-list";
@@ -144,17 +144,7 @@ function ChatList() {
         <Plus size={16} aria-hidden="true" />
         New chat
       </Link>
-      {sessions.status === "loading" && <p className="muted">Loading…</p>}
-      {sessions.status === "error" && (
-        <div>
-          <p role="alert" className="error">
-            Couldn't load chats: {sessions.message}
-          </p>
-          <button type="button" onClick={refreshSessions}>
-            Retry
-          </button>
-        </div>
-      )}
+      <Loaded what="chats" state={sessions} retry={refreshSessions} />
       {shown}
     </>
   );

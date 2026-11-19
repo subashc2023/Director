@@ -3,7 +3,7 @@ import type { Balance } from "./bindings/Balance";
 import type { Budget } from "./bindings/Budget";
 import type { KeyStatus } from "./bindings/KeyStatus";
 import { formatUsd } from "./money";
-import { useLoad, type Loadable } from "./load";
+import { Loaded, useLoad, type Loadable } from "./load";
 import { formatDateTime, SpendCells } from "./usage";
 
 /**
@@ -16,7 +16,7 @@ export function OpenRouterPanel({ team }: { team: number }) {
   const [key, reloadKey] = useLoad<KeyStatus>(`/openrouter/key?team=${team}`);
   return (
     <div className="stack">
-      <Part title="Balance" result={balance} reload={reloadBalance}>
+      <Part title="Balance" what="the balance" result={balance} reload={reloadBalance}>
         {(data) => (
           <dl className="facts">
             <Fact label="Remaining" value={formatUsd(data.remaining)} strong />
@@ -25,7 +25,7 @@ export function OpenRouterPanel({ team }: { team: number }) {
           </dl>
         )}
       </Part>
-      <Part title="This key" result={key} reload={reloadKey}>
+      <Part title="This key" what="this key" result={key} reload={reloadKey}>
         {(data) => (
           <>
             <p>
@@ -92,11 +92,13 @@ export function OpenRouterPanel({ team }: { team: number }) {
 /** One live part of the panel: its heading, then its data, or its error with a Retry. */
 function Part<T>({
   title,
+  what,
   result,
   reload,
   children,
 }: {
   title: string;
+  what: string;
   result: Loadable<T>;
   reload: () => void;
   children: (data: T) => ReactNode;
@@ -106,17 +108,7 @@ function Part<T>({
       <p>
         <strong>{title}</strong>
       </p>
-      {result.status === "loading" && <p className="muted">Loading…</p>}
-      {result.status === "error" && (
-        <div className="row">
-          <p role="alert" className="error">
-            {result.message}
-          </p>
-          <button type="button" onClick={reload}>
-            Retry
-          </button>
-        </div>
-      )}
+      <Loaded what={what} state={result} retry={reload} />
       {result.status === "ready" && children(result.data)}
     </div>
   );

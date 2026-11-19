@@ -11,7 +11,7 @@ import { CopyField } from "./copy";
 import { downloadPath, guessTarget, joinLines, TARGET_LABELS } from "./machine-downloads";
 import { LockButton, timeLeft } from "./machine-lock";
 import { HARNESS_LABELS } from "./harnesses";
-import { errorText, useAction } from "./load";
+import { errorText, Loaded, useAction } from "./load";
 import { useShell } from "./shell-state";
 import { formatDateTime } from "./usage";
 
@@ -108,17 +108,7 @@ export function MachineSettings() {
     <>
       <section>
         <h3>Machines</h3>
-        {machines.status === "loading" && <p className="muted">Loading…</p>}
-        {machines.status === "error" && (
-          <div>
-            <p role="alert" className="error">
-              Couldn't load your machines: {machines.message}
-            </p>
-            <button type="button" onClick={reloadMachines}>
-              Retry
-            </button>
-          </div>
-        )}
+        <Loaded what="your machines" state={machines} retry={reloadMachines} />
         {machines.status === "ready" && machines.data.machines.length === 0 && (
           <p className="muted">No machines yet.</p>
         )}

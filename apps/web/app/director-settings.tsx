@@ -4,7 +4,7 @@ import type { AsksGoTo } from "./bindings/AsksGoTo";
 import type { Note } from "./bindings/Note";
 import type { WikiPages } from "./bindings/WikiPages";
 import { useShell } from "./shell-state";
-import { useLoad } from "./load";
+import { Loaded, useLoad } from "./load";
 import { wikiHref } from "./wiki-list";
 
 /** Longest note the Director writes (notes.rs `MAX_NOTE_CHARS`); a longer one is cut in prompts. */
@@ -42,17 +42,11 @@ export function DirectorSettings() {
   const [typedTurns, setTypedTurns] = useState<string | null>(null);
   const id = useId();
   const personal = teams.status === "ready" ? (teams.data.find((team) => team.personal)?.id ?? null) : null;
-  const [pages] = useLoad<WikiPages>(personal === null ? null : `/teams/${personal}/wiki?prefix=notes/`);
+  const [pages, reloadPages] = useLoad<WikiPages>(personal === null ? null : `/teams/${personal}/wiki?prefix=notes/`);
 
   const { settings } = director;
   if (settings.status !== "ready") {
-    return settings.status === "error" ? (
-      <p role="alert" className="error">
-        Couldn't load your Director's settings: {settings.message}
-      </p>
-    ) : (
-      <p className="muted">Loading…</p>
-    );
+    return <Loaded what="your Director's settings" state={settings} retry={director.reload} />;
   }
   const usd = typed === null ? null : Number(typed);
   const nanos = usd === null || !Number.isFinite(usd) ? null : Math.round(usd * 1e9);
@@ -144,11 +138,7 @@ export function DirectorSettings() {
       <section>
         <h3>Notes</h3>
         <p className="muted small">Every chat with it is told them. Agents and soul are yours.</p>
-        {pages.status === "error" && (
-          <p role="alert" className="error">
-            Couldn't load your notes: {pages.message}
-          </p>
-        )}
+        <Loaded what="your notes" state={pages} retry={reloadPages} />
         {personal !== null && (
           <ul className="note-list">
             {NOTES.map((note) => {

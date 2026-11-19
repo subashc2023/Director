@@ -128,3 +128,22 @@ export function useAction(onDone?: () => void) {
   }
   return { pending, error, run };
 }
+
+/**
+ * The loading line, or the error with a Retry, of a call (`what`: "the models"); nothing once the
+ * call has answered.
+ */
+export function Loaded({ state, what, retry }: { state: Loadable<unknown>; what: string; retry: () => void }) {
+  if (state.status === "loading") return <p className="muted">Loading…</p>;
+  if (state.status !== "error") return null;
+  return (
+    <div>
+      <p role="alert" className="error">
+        Couldn't load {what}: {state.message}
+      </p>
+      <button type="button" onClick={retry}>
+        Retry
+      </button>
+    </div>
+  );
+}

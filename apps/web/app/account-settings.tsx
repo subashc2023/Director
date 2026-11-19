@@ -12,7 +12,7 @@ import type { PasskeyInfo } from "./bindings/PasskeyInfo";
 import type { RemovePasskey } from "./bindings/RemovePasskey";
 import type { UpdateProfile } from "./bindings/UpdateProfile";
 import type { User } from "./bindings/User";
-import { errorText, useLoad } from "./load";
+import { errorText, Loaded, useLoad } from "./load";
 import { createPasskey } from "./passkey";
 import { formatDateTime } from "./usage";
 import { useSubmit, value } from "./form";
@@ -212,17 +212,7 @@ function Passkeys({ domain }: { domain: string | null }) {
   return (
     <div className="stack">
       <p className="muted small">A second sign-in step after your password.</p>
-      {passkeys.status === "loading" && <p className="muted">Loading…</p>}
-      {passkeys.status === "error" && (
-        <div>
-          <p role="alert" className="error">
-            Couldn't load passkeys: {passkeys.message}
-          </p>
-          <button type="button" onClick={reload}>
-            Retry
-          </button>
-        </div>
-      )}
+      <Loaded what="passkeys" state={passkeys} retry={reload} />
       {passkeys.status === "ready" && passkeys.data.length > 0 && (
         <div className="table-scroll">
           <table>
@@ -322,19 +312,7 @@ function PasskeyRow({ passkey, onRemoved }: { passkey: PasskeyInfo; onRemoved: (
 
 function Logins() {
   const [logins, reload] = useLoad<Login[]>("/me/logins");
-  if (logins.status === "loading") return <p className="muted">Loading…</p>;
-  if (logins.status === "error") {
-    return (
-      <div>
-        <p role="alert" className="error">
-          Couldn't load sign-ins: {logins.message}
-        </p>
-        <button type="button" onClick={reload}>
-          Retry
-        </button>
-      </div>
-    );
-  }
+  if (logins.status !== "ready") return <Loaded what="sign-ins" state={logins} retry={reload} />;
   return (
     <div className="table-scroll">
       <table>

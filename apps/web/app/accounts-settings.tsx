@@ -3,7 +3,7 @@ import { api } from "./api";
 import type { ResetLink } from "./bindings/ResetLink";
 import type { User } from "./bindings/User";
 import { CopyField } from "./copy";
-import { useAction, useLoad } from "./load";
+import { Loaded, useAction, useLoad } from "./load";
 import { formatDateTime } from "./usage";
 
 /**
@@ -12,7 +12,7 @@ import { formatDateTime } from "./usage";
  * change under Account.
  */
 export function AccountsSettings({ user }: { user: User }) {
-  const [accounts] = useLoad<User[]>("/accounts");
+  const [accounts, reloadAccounts] = useLoad<User[]>("/accounts");
   const [made, setMade] = useState<{ account: User; link: ResetLink } | null>(null);
   const action = useAction();
 
@@ -27,11 +27,7 @@ export function AccountsSettings({ user }: { user: User }) {
   return (
     <section>
       <h3>Accounts</h3>
-      {accounts.status === "error" && (
-        <p role="alert" className="error">
-          Couldn't load the accounts: {accounts.message}
-        </p>
-      )}
+      <Loaded what="the accounts" state={accounts} retry={reloadAccounts} />
       {accounts.status === "ready" && (
         <div className="table-scroll">
           <table>
