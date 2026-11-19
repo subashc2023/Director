@@ -1,0 +1,27 @@
+# Director
+
+Facts for agents working on this repository; the standing rules are in your global instructions.
+
+- **What it is:** a self-hosted server and web app that pools a team's AI token sources and runs a
+  tree of agents on the user's machines.
+- **Map:** docs/ARCHITECTURE.md. `crates/directord`: the server (`chat.rs` the agent loop,
+  `tools.rs` the tools, `db.rs` the schema). `crates/director-machine`: the program each machine
+  runs. `apps/web`: the web app. `docs/manual`: the agents' manual, compiled into the server.
+  `plans/`: one plan per significant change, with its Progress.
+- **Setup:** `pnpm install`.
+- **Fast checks:** `cargo test -p directord <test name>`, `cargo test -p director-machine <test
+  name>`, `pnpm --filter @director/web typecheck`.
+- **Full checks** (before reporting done): `pnpm check` (format, clippy with warnings as errors,
+  every test, the web checks and its build).
+- **Run locally:** `cargo run -p directord` on 127.0.0.1:7777 (`DIRECTOR_ADDR`, `DIRECTOR_DATA_DIR`).
+  Try a change on another port with its own data folder, never the real one.
+- **Tests:** in the file they test (`mod tests`). Every behavior change in `crates/` gets one, and
+  every wait in a test has a time limit.
+- **Change size:** one goal per commit, about 200 lines of diff. Anything bigger, or that changes
+  a schema, public interface, dependency or security boundary, starts as a plan in `plans/`.
+- **Don't touch:** the migrations already in `db.rs` (add new ones); `apps/web/app/bindings` by
+  hand (`cargo test` writes them); `data/`; `plans/shared-machine-models.md`.
+
+## Local rules
+
+- UI text is a few words. Never reuse a tool's description as UI copy.
