@@ -2,3 +2,6 @@
 # core.autocrlf says, so bash and systemd read them.
 deploy/** text eol=lf
 scripts/*.sh text eol=lf
+# `cargo test` writes the TypeScript bindings with LF (ts-rs): a checkout with CRLF would show
+# every one as changed after the tests, though nothing in them is.
+apps/web/app/bindings/*.ts text eol=lf
