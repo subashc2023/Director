@@ -5,7 +5,7 @@ import type { NextRequest } from "./bindings/NextRequest";
 import type { SessionContext } from "./bindings/SessionContext";
 import { contextUsage, meterRows, usageLabel } from "./context-usage";
 import { ESTIMATE_NOTE } from "./estimate-info";
-import { compactTokens, formatDateTime } from "./format";
+import { compactionLabel, compactTokens, formatDateTime } from "./format";
 import { errorText } from "./load";
 import { formatCost } from "./money";
 import { useShell, type ChatView } from "./shell-state";
@@ -166,7 +166,7 @@ function Window({
         </tbody>
       </table>
       <p className="compact-row">
-        <span className="muted">Compacts at {compactTokens(context.compact_at_tokens)}</span>
+        <span className="muted">{compactionLabel(context.warn_at_tokens, context.compact_at_tokens)}</span>
         <button type="button" disabled={running} onClick={onCompact}>
           Compact now
         </button>

@@ -28,11 +28,70 @@ const ASKS_GO_TO: { to: AsksGoTo; label: string }[] = [
 /** The turns without you an account may set (director.rs `UNATTENDED_TURNS`). */
 const TURNS = { min: 10, max: 10000 };
 
+/** The context limits an account may set (compaction.rs `WARN_TOKENS` and the rest). */
+const WARN_TOKENS_K = { min: 10, max: 10000 };
+const WARN_PERCENT = { min: 10, max: 90 };
+const WARN_EVERY_PERCENT = { min: 5, max: 50 };
+const COMPACT_PERCENT = { min: 50, max: 100 };
+
+/**
+ * A whole number from `min` to `max` in its field, saved on its own: `save` gets it times
+ * `scale` (1000 for a field in thousands of tokens), as the setting holds it.
+ */
+function NumberSetting({
+  label,
+  value,
+  range,
+  scale = 1,
+  save,
+}: {
+  label: string;
+  value: number;
+  range: { min: number; max: number };
+  scale?: number;
+  save: (value: number) => void;
+}) {
+  const id = useId();
+  /** What is being typed; null while the field shows the saved value. */
+  const [typed, setTyped] = useState<string | null>(null);
+  const number = typed === null ? null : Number(typed);
+  const ok = number !== null && Number.isInteger(number) && number >= range.min && number <= range.max;
+  return (
+    <form
+      className="budget-form"
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (number === null || !ok) return;
+        save(number * scale);
+        setTyped(null);
+      }}
+    >
+      <label htmlFor={id}>{label}</label>
+      <input
+        id={id}
+        type="number"
+        min={range.min}
+        max={range.max}
+        step="1"
+        inputMode="numeric"
+        value={typed ?? String(value / scale)}
+        onChange={(event) => setTyped(event.target.value)}
+      />
+      {typed !== null && (
+        <button type="submit" disabled={!ok}>
+          Save
+        </button>
+      )}
+    </form>
+  );
+}
+
 /**
  * Settings → Director: what every chat with it shares (`/api/director`): the allowance a new chat
- * starts with, who answers its agents' asks and how many turns they run without you, and its
- * notes, pages of your personal team's wiki under `notes/`, which open in the wiki's editor. Its
- * tools are set in any chat's Config → Tools.
+ * starts with, who answers its agents' asks and how many turns they run without you, when chats
+ * are warned that their context is filling up and compact by themselves, and its notes, pages of
+ * your personal team's wiki under `notes/`, which open in the wiki's editor. Its tools are set in
+ * any chat's Config → Tools.
  */
 export function DirectorSettings() {
   const { director, teams, setSettings } = useShell();
@@ -134,6 +193,35 @@ export function DirectorSettings() {
             </button>
           )}
         </form>
+      </section>
+      <section>
+        <h3>Context</h3>
+        <p className="muted small">The first warning comes at whichever is reached first.</p>
+        <NumberSetting
+          label="Warn at k tokens"
+          value={settings.data.context_warn_tokens}
+          range={WARN_TOKENS_K}
+          scale={1000}
+          save={(tokens) => director.save({ context_warn_tokens: tokens })}
+        />
+        <NumberSetting
+          label="or % of window"
+          value={settings.data.context_warn_percent}
+          range={WARN_PERCENT}
+          save={(percent) => director.save({ context_warn_percent: percent })}
+        />
+        <NumberSetting
+          label="Then every %"
+          value={settings.data.context_warn_every_percent}
+          range={WARN_EVERY_PERCENT}
+          save={(percent) => director.save({ context_warn_every_percent: percent })}
+        />
+        <NumberSetting
+          label="Compact at %"
+          value={settings.data.context_compact_percent}
+          range={COMPACT_PERCENT}
+          save={(percent) => director.save({ context_compact_percent: percent })}
+        />
       </section>
       <section>
         <h3>Notes</h3>

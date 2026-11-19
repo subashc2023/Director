@@ -13,6 +13,21 @@ export function compactTokens(count: number): string {
   return String(count);
 }
 
+/**
+ * "Warns from 64k, every 12.8k · Compacts at 96k": when a chat is warned that its context is
+ * filling up (`warnAt`, lowest first, as `SessionContext::warn_at_tokens`) and when it compacts.
+ */
+export function compactionLabel(warnAt: readonly number[], compactAt: number): string {
+  const compacts = `Compacts at ${compactTokens(compactAt)}`;
+  const [first, second] = warnAt;
+  if (first === undefined) return compacts;
+  const warns =
+    second === undefined
+      ? `Warns at ${compactTokens(first)}`
+      : `Warns from ${compactTokens(first)}, every ${compactTokens(second - first)}`;
+  return `${warns} · ${compacts}`;
+}
+
 /** The date and time on this device's clock, or "–" for none. */
 export function formatDateTime(iso: string | null): string {
   return iso === null ? "–" : new Date(iso).toLocaleString();
