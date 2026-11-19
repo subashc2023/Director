@@ -1,6 +1,6 @@
 # A new folder for a hire
 
-Status: **approved as planned, step 1 built and checked** (2026-11-19 UTC; see Progress). This plan
+Status: **approved as planned, built, pushed and deployed** (2026-11-19 UTC; see Progress). This plan
 follows from chat 12's papercut
 `papercuts/hire-folder-discovery`. The papercut's first ask, `agents_overview` listing the folders each
 machine shares, is already built on branch `chat-12-fixes` (3d62d07). This plan covers its other two asks.
@@ -271,7 +271,26 @@ list. After a rollback, using it gets "unknown field `new_folder`", which is har
   - with the machine stopped, the call says it's offline.
 
   The QA folder is deleted.
-- Left: step 3 (merge, push and deploy), which waits for your OK.
+- Step 3, on your "Merge push and deploy", with the chat-12 fixes alone (model picking's eight
+  local commits stay local):
+  - **Merged** as 39c9a2f onto `origin/direct-providers` (6d06c9a), not into the local branch,
+    whose checkout holds another session's uncommitted work.
+  - **Two budget tests failed on the merge.** Model picking step 1's tool text (on origin) and
+    this branch's text together put a first call just over the foreman's $0.01. Model picking's
+    own fix, fc0aee0 (test helpers only: an 800-token reply limit), is cherry-picked as 7593775.
+    With it, `pnpm check` exit 0 in 94 s (871 directord tests).
+  - **Pushed** `6d06c9a..7593775` to `direct-providers`.
+  - **Deployed** 08:24:26 UTC as director-0.1.0-7593775392 by `upgrade.sh` (snapshot
+    pre-upgrade-20261119T082426Z.db; rollback: `upgrade.sh` with director-0.1.0-3932658ab7, no
+    migrations in between). It also ships what origin held undeployed: model picking step 1
+    (8fada0c) and the web rail (6d06c9a).
+  - **Checked after deploy:**
+    - The new daemon listened 0.17 s after the old one stopped, on the socket.
+    - No errors or 5xx in the log.
+    - The page, its 10 assets, `/chats`, `/agents`, `/settings` and health answer 200.
+    - TOWER and fedora relinked within 1.7 s on their old builds.
+  - **Machine builds:** the release's director-machine builds differ from theirs, so the Machines
+    page offers an update. It isn't needed: their "already exists" answer is the same text.
 
 ## Not in this plan
 
