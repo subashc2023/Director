@@ -174,9 +174,12 @@ With them, the cookie would have to be third-party, and webviews block or partit
 A machine is a computer running `director-machine`. Setting one up, what it shares, its lock and
 its updates are in [machines.md](machines.md).
 
-In `directord` the machines are `machines/`: `link`, `folders`, `lock`, `update` and `sharing`. In
-`director-machine`, the program is `config`, `account` (join, lock, passkeys), `share`, `setup` (models,
-shell, MCP, harness), `status`, `link` (with `link/update`) and `service`.
+In `directord` the machines are `machines.rs` and `machines/`: `link`, `folders`, `lock`,
+`update`, `sharing` and `testing` (test helpers). In `director-machine`, the program is `config`,
+`account` (join, lock, passkeys), `share`, `setup` (models, shell, MCP, harness), `status`, `link`
+(with `link/update`) and `service`; what it serves leans on `calls` (the calls running, for Stop),
+`lines` (bounded line reads), `owned` (the table behind kernels and terminals), `process` (how
+programs start and are killed) and `kernels`.
 
 ### The link
 
@@ -191,13 +194,14 @@ shell, MCP, harness), `status`, `link` (with `link/update`) and `service`.
   no build, one from before updates or one that can't read its own file, is `Program::Unknown`:
   the page says "Can't tell its build".
 
-### Sessions
+### Kernels and terminals
 
 A chat's Python kernel and terminal run on its machine. The machine keeps them per chat
-(`sessions.rs` with `kernel.py`; `terminal.rs` over `pty.rs`, ConPTY or openpty, its screen
-read by `vt100`): at most 4 of each, ended after a day unused, with their chat
-(`Op::EndSessions` on archive and delete), on a lock, when its shell is turned off, and
-with the program. Stop interrupts a cell; for a send it ends only the wait.
+(`kernels.rs` with `kernel.py`; `terminal.rs` over `pty.rs`, ConPTY or openpty, its screen
+read by `vt100`; both in the `owned.rs` table): at most 4 of each, ended after a day unused,
+with their chat (`Op::EndSessions` on archive and delete; the op keeps its name from before
+`sessions.rs` became `kernels.rs`), on a lock, when its shell is turned off, and with the
+program. Stop interrupts a cell; for a send it ends only the wait.
 
 ### MCP servers
 
@@ -591,6 +595,10 @@ lowercase letters, and `mcp` is left for MCP servers' tools, `mcp__<server>__<to
   the chat's machine (`Op::Python`, `Op::Terminal`); the machine keeps them (see Machines).
 - `mcp__<server>`: the tools of an MCP server on the chat's machine (see Machines).
 
+Every call of a chat carries its tools' definitions, so a test (`chat/prompt.rs`) holds the
+Director's, with every built-in toolset on, to 29,000 characters. A new tool or a longer
+description that passes it raises the number in the same change, with the reason.
+
 - **Old tool names** (before `plans/superagent.md` Phase 2: `read_file`, `shell`, `delegate`…) still reach their tool (`tools::canonical`), for good: chats under way froze
   them, stored calls keep them, and machines' messages use them. Policies are looked up by the
   name now (migration 36 moved stored ones). A machine is sent its own name for each of its
@@ -621,8 +629,8 @@ lowercase letters, and `mcp` is left for MCP servers' tools, `mcp__<server>__<to
     user. Each answer is a compare-and-set on the waiting call and its holder, so a stale or
     second answer changes nothing, and the user may answer any ask first. A hirer whose hire's
     ask is held above it reports nothing meanwhile (`agents::waits_above`). The reason a call
-    waits is named (`agents::Ask`): a protected one (a file tool's protected name, the protected folder a
-    shell command, Python cell or terminal line runs in, a harness worker's file outside its folders, the wiki's `index`,
+    waits is named (`agents::Ask`): a protected one (a file tool's protected name, the protected
+    folder a shell command runs in, a harness worker's file outside its folders, the wiki's `index`,
     `agents/` and `skills/` pages, the agents and soul notes) always goes to the user, and so
     does every ask when the account says so (`director_settings.asks_go_to`). A machine tells
     a policy ask from a protected path: it answers `PolicyAsks` for a policy ask (an MCP call's

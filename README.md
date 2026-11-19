@@ -50,7 +50,7 @@ that runs on each computer, wired together end to end. They support these featur
 | Path                     | What it is                                                                   |
 | ------------------------ | ---------------------------------------------------------------------------- |
 | `crates/directord`       | The daemon (Rust, axum, SQLite). Owns all state; serves the API and web UI. |
-| `crates/director-machine`| What touches a computer's disk (file tools, folder checks, Python sessions, terminals), the model calls a machine forwards to its model server, and the `director-machine` program that serves both to a daemon elsewhere. |
+| `crates/director-machine`| What touches a computer's disk (file tools, folder checks, Python kernels, terminals), the model calls a machine forwards to its model server, and the `director-machine` program that serves both to a daemon elsewhere. |
 | `apps/web`               | The UI (React Router 8 in SPA mode, React 19, TypeScript).                   |
 | `apps/web/app/bindings`  | TypeScript types generated from the daemon's Rust API types. Don't edit.     |
 | `deploy/`                | Running the daemon as a service on a Debian server: units, Caddy, backups, install and upgrade (see [docs/hosting.md](docs/hosting.md)). |
