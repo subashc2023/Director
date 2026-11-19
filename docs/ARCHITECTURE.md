@@ -342,7 +342,11 @@ features:
       it read only). It covers roles and hiring, agent types and skills, the wiki, tools, limits,
       compaction and recall, and papercuts: every chat offered `wiki_write` is told to file what
       gets in its way as a page under `papercuts/` (`context::PAPERCUTS_PROMPT`), which the
-      Agents page counts per team. A test holds it to the code: each fenced example parses with
+      Agents page counts per team. `director/self-fix` turns them into draft pull requests: it
+      holds the one-time setup (a folder beside the user's clone with a `fix` worktree and a
+      shared build folder) and the `papercut-fixer` type the Director installs in the team's
+      `agents/`, which has a worker change the source, runs the checks, has a reviewer review
+      it, then pushes a `fix/<name>` branch and opens the pull request. A test holds it to the code: each fenced example parses with
       the parser its info string names (`agent-type`, `skill`, or a tool's name for its
       arguments), each tool it names is one and the tools page names them all, and each limit
       it states is the constant's.
