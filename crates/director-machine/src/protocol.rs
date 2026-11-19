@@ -62,44 +62,38 @@ pub enum ToMachine {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FromMachine {
-    /// The first message on each link: what the machine shares and offers. `shares` is empty
-    /// from a program too old to report them; it is for display only, since the machine checks
-    /// every path itself.
+    /// The first message on each link: what the machine shares and offers. `shares` is for
+    /// display only, since the machine checks every path itself.
     Hello {
         models: Option<Offered>,
         #[serde(default)]
         shares: Vec<SharedFolder>,
-        /// `Off` from a program too old to have a lock.
         #[serde(default)]
         lock: LockState,
-        /// The program's own build; `None` from a program too old to say, which can't update
-        /// itself, or one that couldn't read its own file. An older server ignores it.
+        /// The program's own build; `None` when it couldn't read its own file.
         #[serde(default)]
         build: Option<Build>,
     },
     /// What the machine shares now, and how its lock stands, after its config changed under it
     /// (`share`, `unshare`, `shell`, `lock`, or an edit); no shares while the config doesn't
-    /// parse. An older server skips it, as it skips any message it can't read.
+    /// parse.
     Changed {
         shares: Vec<SharedFolder>,
         lock: LockState,
     },
     /// The MCP servers this machine runs and the tools they offer (`mcp_servers`): sent after
-    /// `Hello` once every server has started, and again whenever that changes. An older server
-    /// skips it, as it skips any message it can't read.
+    /// `Hello` once every server has started, and again whenever that changes.
     Mcp {
         servers: Vec<McpServer>,
     },
     /// The background commands this machine runs, and those that ended which the server hasn't
     /// forgotten (`Op::Forget`): sent after `Hello`, and again whenever a job starts, ends or is
-    /// forgotten (`Jobs::snapshot`). An older server skips it, as it skips any message it can't
-    /// read.
+    /// forgotten (`Jobs::snapshot`).
     Jobs {
         jobs: Vec<Job>,
     },
     /// The coding CLIs this machine offers (`harness`): sent after `Hello` once each has been
-    /// asked what it offers, and again whenever that changes. An older server skips it, as it
-    /// skips any message it can't read.
+    /// asked what it offers, and again whenever that changes.
     Harnesses {
         harnesses: Vec<HarnessReport>,
     },
@@ -250,7 +244,7 @@ pub enum Op {
     /// started yet doesn't start when it comes (a `Cancel` can arrive first).
     Cancel { call_id: String },
     /// The server has taken how these background commands ended (`Jobs`): they aren't kept or
-    /// reported any more. Answered `Forgot`. An older machine refuses it, having no jobs.
+    /// reported any more. Answered `Forgot`.
     Forget { call_ids: Vec<String> },
     /// A call to a tool an MCP server on this machine offers (`FromMachine::Mcp`), by the name
     /// it is offered under, with the model's arguments. Answered `Ran`, `PolicyAsks` (when `ask`
@@ -298,15 +292,14 @@ pub enum Op {
     Lock,
     /// A text file in the chat's `folders` (stored resolved), whole: `llm_map`'s input. Answered
     /// `Ran` with its text, or `Refused`: outside the folders, a name that usually holds secrets,
-    /// over `MAX_READ_TEXT_BYTES`, binary, or not UTF-8 (`read_text`). An older machine refuses it
-    /// as a request it can't read.
+    /// over `MAX_READ_TEXT_BYTES`, binary, or not UTF-8 (`read_text`).
     ReadText { folders: Vec<String>, path: String },
     /// A `python_run` cell: `code`, in chat `owner`'s kernel (`sessions`), which starts on first
     /// use in the first of `folders` (stored resolved), for at most `timeout_secs`. `ask` as for
     /// `Run`; no protected path is possible here (it runs at the chat's folder, never one), so
     /// `approved` only lets a policy ask through. Answered `Ran`, `PolicyAsks`, `NeedsUnlock`, or
     /// `Refused`: the shell is off, a folder isn't shared, or the code or timeout is out of bounds.
-    /// `Cancel { call_id }` interrupts it. An older machine refuses it as a request it can't read.
+    /// `Cancel { call_id }` interrupts it.
     Python {
         call_id: String,
         owner: String,
@@ -325,8 +318,7 @@ pub enum Op {
     /// never one), so `approved` only lets a policy ask through. Answered `Ran`, `PolicyAsks`,
     /// `NeedsUnlock`, or `Refused`: the shell is off, a folder isn't shared, the keys are out of
     /// bounds, or an Enter would submit a line typed in an earlier call (`terminal::typed`).
-    /// `Cancel { call_id }` ends the wait; the terminal keeps running. An older machine refuses
-    /// it as a request it can't read.
+    /// `Cancel { call_id }` ends the wait; the terminal keeps running.
     Terminal {
         call_id: String,
         owner: String,
@@ -340,8 +332,7 @@ pub enum Op {
     /// and restart (`update`). `force`: even if something is running. Answered `Updated`, `Busy`,
     /// `NeedsUnlock`, or `Refused` with why: the shell is off, the program's folder isn't
     /// writable, or the download or its check failed. Only the `director-machine` program
-    /// updates itself: `serve` refuses it. An older machine refuses it as a request it can't
-    /// read.
+    /// updates itself: `serve` refuses it.
     Update { sha256: String, force: bool },
 }
 
@@ -1518,7 +1509,7 @@ pub(crate) mod tests {
             let back: FromMachine = serde_json::from_str(&json).unwrap();
             assert_eq!(serde_json::to_string(&back).unwrap(), json);
         }
-        // An older program's hello reports no shares, and no build.
+        // A hello without shares, lock or build reads with their defaults.
         let old = serde_json::json!({ "type": "hello", "models": null });
         assert!(matches!(
             serde_json::from_value(old).unwrap(),

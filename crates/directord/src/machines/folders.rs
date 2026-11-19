@@ -129,7 +129,6 @@ async fn make_folder(
         Ok(Answer::Made(made)) => made
             .map(|path| (StatusCode::CREATED, Json(MadeFolder { path })))
             .map_err(ApiError::bad_request),
-        // An older director-machine can't read the op, and says to update it.
         Ok(Answer::Refused(why)) => Err(ApiError::bad_request(why)),
         Ok(Answer::NeedsUnlock) => Err(locked(machine)),
         Ok(_) => Err(ApiError::new(

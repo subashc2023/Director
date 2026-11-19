@@ -129,7 +129,7 @@ struct Line {
     /// `NeedsUnlock`), and when that was. For display, and to refuse a turn up front: the machine
     /// enforces it.
     lock: (LockState, Instant),
-    /// The program it runs, as its hello said; `None` from a program too old to say.
+    /// The program it runs, as its hello said; `None` when it couldn't read its own file.
     build: Option<Build>,
     /// Not taken yet, oldest first.
     queued: VecDeque<(Request, Waiter)>,
@@ -515,7 +515,7 @@ impl Relay {
     }
 
     /// The program `machine` runs, as its hello said, while its link is open; `None` otherwise,
-    /// or from a program too old to say.
+    /// or when it couldn't read its own file.
     pub fn build(&self, machine: i64) -> Option<Build> {
         self.lock().lines.get(&machine)?.build.clone()
     }

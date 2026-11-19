@@ -19,8 +19,8 @@ pub enum Program {
     Same,
     /// It runs another, older or newer: the server's is the one to run.
     Differs,
-    /// Its program doesn't say which build it is, so this server can't update it. Either it
-    /// predates self-update, or it couldn't read its own file (it logs why).
+    /// Its program doesn't say which build it is, so this server can't update it: it couldn't
+    /// read its own file (it logs why).
     Unknown,
     /// This server offers no build for it: macOS, Linux on ARM, or a server without downloads.
     NoBuild,

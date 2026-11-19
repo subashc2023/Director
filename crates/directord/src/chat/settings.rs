@@ -186,7 +186,6 @@ impl Chat {
             {
                 Err(format!("{why}; give it in folders instead"))
             }
-            // An older director-machine can't read the op, and says to update it.
             Ok(Answer::Made(Err(why)) | Answer::Refused(why)) => Err(why),
             Ok(Answer::NeedsUnlock) => Err(machines::NOT_RUN_LOCKED.to_owned()),
             Ok(_) => Err(format!("{name}'s answer isn't a new folder")),

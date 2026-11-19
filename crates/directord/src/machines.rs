@@ -148,23 +148,21 @@ pub struct Machine {
     /// Whether it is online and offers a model server (`director-machine models`), whose models
     /// `GET /api/machines/:id/models` lists.
     pub offers_models: bool,
-    /// What it shares, as it last said while online (at most 100); none while it's offline, or
-    /// from a program too old to say. For display: the machine checks every path itself.
+    /// What it shares, as it last said while online (at most 100); none while it's offline. For
+    /// display: the machine checks every path itself.
     pub shares: Vec<SharedFolder>,
     /// Its lock, by its last report while online (an unlock's seconds counted down since);
-    /// `Off` while it's offline, or for a program too old to have one. For display: the machine
-    /// enforces it.
+    /// `Off` while it's offline. For display: the machine enforces it.
     pub lock: LockState,
     /// The teams (`GET /api/orgs`) its models are shared with, by id, ascending
     /// (`PUT /api/machines/:id/model-teams/:team`): their members' chats in that team may run
     /// their models on it, while its owner may still use the team. Only its owner gets `Machine`.
     pub model_teams: Vec<i64>,
     /// The MCP servers it runs (`director-machine mcp add`), by name, as it last reported them,
-    /// online or not; none from a program too old to report them.
+    /// online or not.
     pub mcp: Vec<McpServerInfo>,
     /// The coding CLIs it offers (`director-machine harness add`), as it last reported them,
-    /// online or not: each one's version, models, problems and warnings. None from a program too
-    /// old to report them.
+    /// online or not: each one's version, models, problems and warnings.
     pub harnesses: Vec<HarnessReport>,
     /// How its program compares with the build this server offers for it; `None` while it's
     /// offline.

@@ -20,14 +20,13 @@ online: boolean,
  */
 offers_models: boolean, 
 /**
- * What it shares, as it last said while online (at most 100); none while it's offline, or
- * from a program too old to say. For display: the machine checks every path itself.
+ * What it shares, as it last said while online (at most 100); none while it's offline. For
+ * display: the machine checks every path itself.
  */
 shares: Array<SharedFolder>, 
 /**
  * Its lock, by its last report while online (an unlock's seconds counted down since);
- * `Off` while it's offline, or for a program too old to have one. For display: the machine
- * enforces it.
+ * `Off` while it's offline. For display: the machine enforces it.
  */
 lock: LockState, 
 /**
@@ -38,13 +37,12 @@ lock: LockState,
 model_teams: Array<number>, 
 /**
  * The MCP servers it runs (`director-machine mcp add`), by name, as it last reported them,
- * online or not; none from a program too old to report them.
+ * online or not.
  */
 mcp: Array<McpServerInfo>, 
 /**
  * The coding CLIs it offers (`director-machine harness add`), as it last reported them,
- * online or not: each one's version, models, problems and warnings. None from a program too
- * old to report them.
+ * online or not: each one's version, models, problems and warnings.
  */
 harnesses: Array<HarnessReport>, 
 /**
