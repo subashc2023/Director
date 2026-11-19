@@ -8,8 +8,7 @@
 //! Only the `director-machine` program uses it, so what a server writes to its stderr goes to
 //! that program's log, which stays on the machine.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::io;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,9 +21,10 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::sync::{Notify, Semaphore, watch};
 
 use crate::Outcome;
+use crate::calls::{CallTable, STOPPED_BEFORE_START};
 use crate::mcp::{Client, Era, Listed, ListedTool, MODERN};
+use crate::process::{self, Tree};
 use crate::protocol::{Answer, McpServer, McpTool, Shared};
-use crate::shell::{self, Tree};
 
 /// Most servers a machine runs.
 pub const MAX_SERVERS: usize = 16;
@@ -53,8 +53,6 @@ pub const RESTART_EVERY: Duration = Duration::from_secs(30);
 const STOP_WAIT: Duration = Duration::from_secs(2);
 /// Longest line of a server's stderr logged as one; a longer one is logged in pieces.
 const MAX_LOG_LINE_BYTES: u64 = 2_000;
-/// Most cancels kept for calls that haven't started (`Calls::cancel`).
-const MAX_EARLY_CANCELS: usize = 64;
 
 /// One server as `mcp add` stores it in `machine.json`. Its `env` may hold secrets: it is never
 /// printed or sent anywhere, which is why this has no `Debug`.
@@ -64,7 +62,7 @@ pub struct McpConfig {
     pub command: PathBuf,
     #[serde(default)]
     pub args: Vec<String>,
-    /// Added to the minimal environment shell commands get (`shell::allowed_env`).
+    /// Added to the minimal environment shell commands get (`process::allowed_env`).
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     /// Where it runs; the home folder when absent.
@@ -134,19 +132,11 @@ fn runnable(path: &Path) -> bool {
 /// them, as `shell::Shells` does for shells.
 #[derive(Debug, Default)]
 pub struct Calls {
-    state: Mutex<CallsState>,
-}
-
-#[derive(Debug, Default)]
-struct CallsState {
-    running: HashMap<String, Arc<Notify>>,
-    /// Calls cancelled before they started, newest last: a Stop's `Cancel` can be read before
-    /// its `McpCall`.
-    early: VecDeque<String>,
+    state: Mutex<CallTable<Arc<Notify>>>,
 }
 
 impl Calls {
-    fn lock(&self) -> MutexGuard<'_, CallsState> {
+    fn lock(&self) -> MutexGuard<'_, CallTable<Arc<Notify>>> {
         // Nothing that could panic runs while it is held.
         self.state
             .lock()
@@ -157,16 +147,10 @@ impl Calls {
     /// it answers that it was stopped. False when none runs; then the call, if it comes later,
     /// doesn't start (the last 64 such calls are remembered).
     pub fn cancel(&self, call_id: &str) -> bool {
-        let mut state = self.lock();
-        if let Some(stop) = state.running.get(call_id) {
+        self.lock().cancel(call_id, |stop| {
             stop.notify_one();
-            return true;
-        }
-        if state.early.len() == MAX_EARLY_CANCELS {
-            state.early.pop_front();
-        }
-        state.early.push_back(call_id.to_owned());
-        false
+            true
+        })
     }
 
     /// Stops every running MCP call: the program is stopping, or its lock closed.
@@ -180,11 +164,8 @@ impl Calls {
     /// was stopped before it started, or runs already.
     fn start(&self, call_id: &str) -> Result<Arc<Notify>, Outcome> {
         let mut state = self.lock();
-        if let Some(at) = state.early.iter().position(|id| id == call_id) {
-            state.early.remove(at);
-            return Err(Outcome::error(
-                "not run: stopped by the user before it started",
-            ));
+        if state.take_early(call_id) {
+            return Err(Outcome::error(STOPPED_BEFORE_START));
         }
         if state.running.contains_key(call_id) {
             return Err(Outcome::error("not run: this call is running already"));
@@ -774,28 +755,20 @@ async fn launch(name: &str, config: &McpConfig, probe_wait: Duration) -> Result<
         Some(cwd) => cwd.clone(),
         None => std::env::home_dir().ok_or("there is no home folder to run it in")?,
     };
-    let mut command = tokio::process::Command::new(&config.command);
+    let mut command = tokio::process::Command::from(process::sandboxed(&config.command));
     command
         .args(&config.args)
         .current_dir(&cwd)
-        .env_clear()
-        .envs(shell::allowed_env())
         .envs(&config.env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         // Should this task be dropped mid-start, the process goes with it.
         .kill_on_drop(true);
-    // No console window pops up on the machine; elsewhere, its own process group, which the kill
-    // takes whole.
-    #[cfg(windows)]
-    command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
-    #[cfg(unix)]
-    command.process_group(0);
     let mut child = command
         .spawn()
         .map_err(|err| format!("couldn't start {}: {err}", config.command.display()))?;
-    let tree = match tree_of(&child) {
+    let tree = match Tree::of_async(&child) {
         Ok(tree) => tree,
         Err(err) => {
             // Without its tree it couldn't be stopped: don't let it run.
@@ -822,22 +795,6 @@ async fn launch(name: &str, config: &McpConfig, probe_wait: Duration) -> Result<
             Err(why)
         }
     }
-}
-
-#[cfg(windows)]
-pub(crate) fn tree_of(child: &tokio::process::Child) -> io::Result<Tree> {
-    let process = child
-        .raw_handle()
-        .ok_or_else(|| io::Error::other("it exited at once"))?;
-    Tree::holding(process)
-}
-
-#[cfg(unix)]
-pub(crate) fn tree_of(child: &tokio::process::Child) -> io::Result<Tree> {
-    let pid = child
-        .id()
-        .ok_or_else(|| io::Error::other("it exited at once"))?;
-    Tree::led_by(pid)
 }
 
 /// Writes what server `name` writes to its stderr to this program's log, line by line.

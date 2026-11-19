@@ -10,25 +10,26 @@
 //! the calling thread, its kernel taken out of the table meanwhile; `cancel` and `end` reach it
 //! through its wake channel and its process tree.
 
-use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
 use crate::Outcome;
-use crate::shell::{self, Tree};
+use crate::calls::STOPPED_BEFORE_START;
+use crate::owned::{Begun, Handle, Owned, Refusal};
+use crate::process::{self, Tree};
+
+pub use crate::owned::IDLE_FOR;
 
 const KERNEL: &str = include_str!("kernel.py");
 
 /// Most kernels running on a machine.
 pub const MAX_KERNELS: usize = 4;
-/// How long a kernel may sit unused before it is ended.
-pub const IDLE_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 /// A cell's time limit, by default and at most.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
 pub const MAX_TIMEOUT_SECS: u64 = 600;
@@ -45,15 +46,27 @@ const KEPT_ERROR_BYTES: usize = 4_096;
 /// How long finding Python may take.
 const FIND_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Why a cell that came as its chat was ended doesn't run: for the model.
+const ENDED_AS_IT_STARTED: &str = "not run: the chat was archived or deleted, or the machine \
+                                   locked or its shell was turned off, as the cell started";
+
 /// What the first cell of a kernel that replaced a lost one starts with.
 const FRESH: &str = "(A new Python session: the last one ended, so its variables are gone.)";
 
 /// The chats' kernels here.
-#[derive(Default)]
 pub struct Sessions {
-    state: Mutex<State>,
+    kernels: Owned<Kernel, Running>,
     /// The Python found to run kernels with, once one is.
     python: Mutex<Option<Python>>,
+}
+
+impl Default for Sessions {
+    fn default() -> Self {
+        Self {
+            kernels: Owned::new(MAX_KERNELS),
+            python: Mutex::new(None),
+        }
+    }
 }
 
 impl std::fmt::Debug for Sessions {
@@ -64,21 +77,21 @@ impl std::fmt::Debug for Sessions {
     }
 }
 
-#[derive(Default)]
-struct State {
-    /// Kernels between cells, by owner.
-    idle: HashMap<String, Kernel>,
-    /// Cells running, by call id.
-    running: HashMap<String, Running>,
-    /// Owners whose kernel ended with its variables: the next cell says they're gone.
-    lost: HashSet<String>,
-}
-
 /// A running cell, as `cancel` and `end` reach it.
 struct Running {
-    owner: String,
     wake: Sender<Line>,
     tree: Arc<Tree>,
+}
+
+impl Handle for Running {
+    fn stop(&self) -> bool {
+        self.wake.send(Line::Cancel).is_ok()
+    }
+
+    fn end(&self) {
+        self.tree.kill();
+        let _ = self.wake.send(Line::End);
+    }
 }
 
 /// What a waiting cell hears.
@@ -110,7 +123,6 @@ struct Kernel {
     /// What it wrote to stderr before taking it over, for when it dies early.
     errors: Arc<Mutex<Vec<u8>>>,
     next_id: u64,
-    used: Instant,
 }
 
 impl Drop for Kernel {
@@ -149,34 +161,37 @@ impl Sessions {
         now: Instant,
     ) -> Outcome {
         self.reap(now);
-        let (mut kernel, fresh) = match self.take_or_start(owner, dir) {
-            Ok(taken) => taken,
-            Err(why) => return Outcome::error(why),
-        };
-        self.lock().running.insert(
-            call_id.to_owned(),
-            Running {
-                owner: owner.to_owned(),
-                wake: kernel.wake.clone(),
-                tree: Arc::clone(&kernel.tree),
+        let (mut kernel, fresh) = match self.kernels.begin(owner, call_id) {
+            Ok(Begun::Taken(kernel)) => (kernel, false),
+            Ok(Begun::New { fresh }) => match self.start(dir) {
+                Ok(kernel) => (kernel, fresh),
+                Err(why) => {
+                    self.kernels.release(call_id);
+                    return Outcome::error(why);
+                }
             },
-        );
-        let (outcome, after) = kernel.run(code, timeout);
-        let mut state = self.lock();
-        let ended = state
-            .running
-            .remove(call_id)
-            .is_none_or(|running| running.owner != owner);
-        match after {
-            After::Kept if !ended => {
-                kernel.used = Instant::now();
-                state.idle.insert(owner.to_owned(), kernel);
+            Err(Refusal::Full) => {
+                return Outcome::error(format!(
+                    "not run: {MAX_KERNELS} Python sessions run on this machine already; they \
+                     end when their chats are archived, or after a day unused"
+                ));
             }
-            _ => {
-                state.lost.insert(owner.to_owned());
-            }
+            Err(_) => return Outcome::error(STOPPED_BEFORE_START),
+        };
+        let running = Running {
+            wake: kernel.wake.clone(),
+            tree: Arc::clone(&kernel.tree),
+        };
+        if let Err(refusal) = self.kernels.attach(call_id, running) {
+            self.kernels.finish(call_id, Some(kernel));
+            return Outcome::error(match refusal {
+                Refusal::Ended => ENDED_AS_IT_STARTED,
+                _ => STOPPED_BEFORE_START,
+            });
         }
-        drop(state);
+        let (outcome, after) = kernel.run(code, timeout);
+        self.kernels
+            .finish(call_id, matches!(after, After::Kept).then_some(kernel));
         match fresh {
             true => Outcome {
                 output: format!("{FRESH}\n{}", outcome.output),
@@ -186,104 +201,35 @@ impl Sessions {
         }
     }
 
-    /// Interrupts the cell running for `call_id`; whether one was.
+    /// Interrupts the cell running for `call_id`; whether one was. Otherwise the cell, if it comes
+    /// later, doesn't start, since a Stop's `Cancel` can come before the cell it stops.
     pub fn cancel(&self, call_id: &str) -> bool {
-        match self.lock().running.get(call_id) {
-            Some(running) => running.wake.send(Line::Cancel).is_ok(),
-            None => false,
-        }
+        self.kernels.cancel(call_id)
     }
 
     /// Ends `owner`'s kernel, running or not: its chat was archived or deleted.
     pub fn end(&self, owner: &str) {
-        let mut state = self.lock();
-        let idle = state.idle.remove(owner);
-        for running in state
-            .running
-            .values()
-            .filter(|running| running.owner == owner)
-        {
-            running.tree.kill();
-            let _ = running.wake.send(Line::End);
-        }
-        state.lost.insert(owner.to_owned());
-        drop(state);
-        drop(idle);
+        self.kernels.end(owner);
     }
 
     /// Ends every kernel: the machine locked, or its shell was turned off.
     pub fn end_all(&self) {
-        let mut state = self.lock();
-        let idle: Vec<(String, Kernel)> = state.idle.drain().collect();
-        for running in state.running.values() {
-            running.tree.kill();
-            let _ = running.wake.send(Line::End);
-        }
-        let owners: Vec<String> = idle
-            .iter()
-            .map(|(owner, _)| owner.clone())
-            .chain(state.running.values().map(|running| running.owner.clone()))
-            .collect();
-        state.lost.extend(owners);
-        drop(state);
-        drop(idle);
+        self.kernels.end_all();
     }
 
     /// Ends the kernels unused for `IDLE_FOR` by `now`.
     pub fn reap(&self, now: Instant) {
-        let mut state = self.lock();
-        let stale: Vec<String> = state
-            .idle
-            .iter()
-            .filter(|(_, kernel)| now.saturating_duration_since(kernel.used) >= IDLE_FOR)
-            .map(|(owner, _)| owner.clone())
-            .collect();
-        let mut ended = Vec::new();
-        for owner in stale {
-            ended.extend(state.idle.remove(&owner));
-            state.lost.insert(owner);
-        }
-        drop(state);
-        drop(ended);
+        self.kernels.reap(now);
     }
 
     /// The owners with a kernel now, idle or running, sorted: for tests and the log.
     pub fn owners(&self) -> Vec<String> {
-        let state = self.lock();
-        let mut owners: Vec<String> = state
-            .idle
-            .keys()
-            .cloned()
-            .chain(state.running.values().map(|running| running.owner.clone()))
-            .collect();
-        owners.sort();
-        owners
+        self.kernels.owners()
     }
 
-    fn lock(&self) -> MutexGuard<'_, State> {
-        self.state
-            .lock()
-            .expect("no session panics holding the table")
-    }
-
-    /// `owner`'s idle kernel, or a new one in `dir` when there is room, and whether that one
-    /// replaced a lost one. Starting holds the table: it takes a moment, and a second start
-    /// meanwhile mustn't pass the limit.
-    fn take_or_start(&self, owner: &str, dir: &Path) -> Result<(Kernel, bool), String> {
-        let mut state = self.lock();
-        if let Some(kernel) = state.idle.remove(owner) {
-            return Ok((kernel, false));
-        }
-        if state.idle.len() + state.running.len() >= MAX_KERNELS {
-            return Err(format!(
-                "not run: {MAX_KERNELS} Python sessions run on this machine already; they end \
-                 when their chats are archived, or after a day unused"
-            ));
-        }
-        let python = self.find_python()?;
-        let kernel = Kernel::start(&python, dir)?;
-        let fresh = state.lost.remove(owner);
-        Ok((kernel, fresh))
+    /// A new kernel in `dir`.
+    fn start(&self, dir: &Path) -> Result<Kernel, String> {
+        Kernel::start(&self.find_python()?, dir)
     }
 
     /// Python 3.9 or later from the PATH: `python3`, `python`, then `py -3` on Windows. Found
@@ -329,17 +275,8 @@ impl Sessions {
 
 impl Python {
     fn command(&self) -> Command {
-        let mut command = Command::new(self.program);
-        command
-            .args(self.args)
-            .env_clear()
-            .envs(shell::allowed_env());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            // No console window pops up on the machine.
-            command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
-        }
+        let mut command = process::sandboxed(self.program);
+        command.args(self.args);
         command
     }
 
@@ -395,12 +332,6 @@ impl Kernel {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            // Its own process group, which the kill takes whole.
-            command.process_group(0);
-        }
         let mut child = command
             .spawn()
             .map_err(|err| format!("couldn't start Python: {err}"))?;
@@ -456,7 +387,6 @@ impl Kernel {
             wake,
             errors,
             next_id: 0,
-            used: Instant::now(),
         })
     }
 
@@ -713,9 +643,13 @@ mod tests {
         run(&sessions, "chat-1", dir.path(), "kept = 'yes'");
         let stopper = Arc::clone(&sessions);
         let stopping = std::thread::spawn(move || {
-            while !stopper.cancel("loop") {
+            // A Stop before the cell starts stops it before it starts; this one comes once it runs.
+            let deadline = Instant::now() + 10 * SECOND;
+            while !stopper.kernels.is_reachable("loop") {
+                assert!(Instant::now() < deadline, "the cell didn't start in 10 s");
                 std::thread::sleep(Duration::from_millis(20));
             }
+            assert!(stopper.cancel("loop"));
         });
         let started = Instant::now();
         let looped = sessions.python(

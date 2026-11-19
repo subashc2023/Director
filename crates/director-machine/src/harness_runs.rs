@@ -19,6 +19,7 @@ use tokio::sync::{Notify, mpsc};
 use crate::folders;
 use crate::fs_scope::{self, PROTECTED_DIRS, PROTECTED_NAMES};
 use crate::harness::{self, HarnessKind, Harnesses, Runnable};
+use crate::process::{KillOnDrop, Tree};
 use crate::protocol::{Answer, FromMachine, Reply, SHELL_OFF, Sent, Shared};
 
 /// Most harnesses running on one machine at once.
@@ -395,23 +396,8 @@ pub async fn serve_run(
 
 struct Started<'a> {
     child: tokio::process::Child,
-    tree: crate::shell::Tree,
+    tree: Tree,
     admitted: Admitted<'a>,
-}
-
-/// A process tree, killed when dropped.
-struct KillOnDrop(crate::shell::Tree);
-
-impl KillOnDrop {
-    fn kill(&self) {
-        self.0.kill();
-    }
-}
-
-impl Drop for KillOnDrop {
-    fn drop(&mut self) {
-        self.0.kill();
-    }
 }
 
 /// Why `start` didn't: the machine is locked, or this.
@@ -481,7 +467,7 @@ fn start<'a>(
             runnable.program.display()
         ))
     })?;
-    let tree = match crate::mcp_servers::tree_of(&child) {
+    let tree = match Tree::of_async(&child) {
         Ok(tree) => tree,
         Err(err) => {
             // Without its tree it couldn't be stopped: don't let it run.

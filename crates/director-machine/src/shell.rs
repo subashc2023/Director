@@ -1,7 +1,8 @@
 //! The `shell` tool: runs a command in one of the chat's folders.
 //!
-//! - **Environment:** it starts from an empty environment plus an allowlist (`ALLOWED_VARS`), so
-//!   the serving program's secrets, such as a server's API keys, never reach it.
+//! - **Environment:** it starts from an empty environment plus an allowlist
+//!   (`process::ALLOWED_VARS`), so the serving program's secrets, such as a server's API keys,
+//!   never reach it.
 //! - **Process tree:** a timeout or Stop (`Shells::cancel`) kills the command and everything it
 //!   started, through a Job Object on Windows and a process group elsewhere. So does the command
 //!   ending: nothing it left running in the background outlives it.
@@ -12,10 +13,9 @@
 //! reused by then for the final kill after the command exits, which needs the PIDs to wrap around
 //! within microseconds.
 
-use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -23,6 +23,8 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 
 use crate::Outcome;
+use crate::calls::{CallTable, STOPPED_BEFORE_START};
+use crate::process::{self, Tree};
 
 /// A command's timeout when the model gives none, and the longest it may give, in seconds.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
@@ -43,46 +45,6 @@ const READ_AFTER_KILL: Duration = Duration::from_secs(2);
 /// Ends the output when something still held the pipes open then.
 const HELD: &str = "(Something it started still runs and holds its output open; what that \
                     writes now isn't read.)";
-
-/// The environment variables a command gets, from the serving program's own; names are matched
-/// ignoring case on Windows. Paths and locale only: nothing that holds a secret.
-const ALLOWED_VARS: &[&str] = if cfg!(windows) {
-    &[
-        "PATH",
-        "PATHEXT",
-        "SystemRoot",
-        "SystemDrive",
-        "windir",
-        "ComSpec",
-        "TEMP",
-        "TMP",
-        "USERPROFILE",
-        "HOMEDRIVE",
-        "HOMEPATH",
-        "APPDATA",
-        "LOCALAPPDATA",
-        "ProgramData",
-        "ProgramFiles",
-        "ProgramFiles(x86)",
-        "ProgramW6432",
-        "CommonProgramFiles",
-        "CommonProgramFiles(x86)",
-        "CommonProgramW6432",
-        "USERNAME",
-        "USERDOMAIN",
-        "COMPUTERNAME",
-        "OS",
-        "PROCESSOR_ARCHITECTURE",
-        "NUMBER_OF_PROCESSORS",
-        "LANG",
-        "TERM",
-    ]
-} else {
-    &[
-        "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TERM",
-        "TZ",
-    ]
-};
 
 /// A `shell` call, checked when parsed.
 #[derive(Debug, Clone, PartialEq)]
@@ -136,25 +98,14 @@ pub(crate) fn check_command(command: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Most cancels kept for calls that haven't started (see `Shells::cancel`).
-const MAX_EARLY_CANCELS: usize = 64;
-
 /// The shells running on a machine, by their tool call's id, so Stop can reach them.
 #[derive(Debug, Default)]
 pub struct Shells {
-    state: Mutex<ShellsState>,
-}
-
-#[derive(Debug, Default)]
-struct ShellsState {
-    running: HashMap<String, Arc<AtomicBool>>,
-    /// Calls cancelled before they started, newest last: a machine serves one poll's requests at
-    /// once, so a Stop's `Cancel` can come before its `Run`.
-    early: VecDeque<String>,
+    state: Mutex<CallTable<Arc<AtomicBool>>>,
 }
 
 impl Shells {
-    fn lock(&self) -> MutexGuard<'_, ShellsState> {
+    fn lock(&self) -> MutexGuard<'_, CallTable<Arc<AtomicBool>>> {
         // Nothing that could panic runs while the lock is held.
         self.state
             .lock()
@@ -165,25 +116,17 @@ impl Shells {
     /// false when none is. Then the call, if it comes later, doesn't start (the last 64 such
     /// calls are remembered).
     pub fn cancel(&self, call_id: &str) -> bool {
-        let mut state = self.lock();
-        if let Some(stopped) = state.running.get(call_id) {
+        self.lock().cancel(call_id, |stopped| {
             stopped.store(true, Ordering::SeqCst);
-            return true;
-        }
-        if state.early.len() == MAX_EARLY_CANCELS {
-            state.early.pop_front();
-        }
-        state.early.push_back(call_id.to_owned());
-        false
+            true
+        })
     }
 
     /// Whether a Stop came for tool call `call_id` before it started (`cancel`), using it up: a
     /// background command (`jobs`) checks this once it holds its place, so a Stop is never lost
     /// between the two.
     pub(crate) fn take_early(&self, call_id: &str) -> bool {
-        let mut state = self.lock();
-        let at = state.early.iter().position(|id| id == call_id);
-        at.and_then(|at| state.early.remove(at)).is_some()
+        self.lock().take_early(call_id)
     }
 
     /// How many shells are running.
@@ -205,9 +148,8 @@ pub(crate) fn run(call: &ShellCall, dir: &Path, shells: &Shells, call_id: &str) 
     let stopped = Arc::new(AtomicBool::new(false));
     {
         let mut state = shells.lock();
-        if let Some(at) = state.early.iter().position(|id| id == call_id) {
-            state.early.remove(at);
-            return Outcome::error("not run: stopped by the user before it started");
+        if state.take_early(call_id) {
+            return Outcome::error(STOPPED_BEFORE_START);
         }
         let running = &mut state.running;
         if running.len() >= MAX_RUNNING {
@@ -303,27 +245,13 @@ pub(crate) struct Ran {
 /// environment and no input, in a process tree that can be killed whole. Why not, for the model.
 pub(crate) fn spawn(command_line: &str, dir: &Path) -> Result<Spawned, String> {
     let (program, label, args) = shell_for(command_line);
-    let mut command = Command::new(&program);
+    let mut command = process::sandboxed(&program);
     command
         .args(args)
         .current_dir(dir)
-        .env_clear()
-        .envs(allowed_env())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // No console window pops up on the machine.
-        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // Its own process group, which the kill takes whole.
-        command.process_group(0);
-    }
     let started = Instant::now();
     let mut child = command
         .spawn()
@@ -456,22 +384,6 @@ fn shell_for(command: &str) -> (PathBuf, &'static str, Vec<String>) {
     }
 }
 
-/// The serving program's environment variables that `ALLOWED_VARS` names.
-pub(crate) fn allowed_env() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
-    std::env::vars_os()
-        .filter(|(name, _)| {
-            let name = name.to_string_lossy();
-            ALLOWED_VARS.iter().any(|allowed| {
-                if cfg!(windows) {
-                    allowed.eq_ignore_ascii_case(&name)
-                } else {
-                    *allowed == name
-                }
-            })
-        })
-        .collect()
-}
-
 fn format_seconds(elapsed: Duration) -> String {
     format!("{:.1} s", elapsed.as_secs_f64())
 }
@@ -552,105 +464,6 @@ fn capture(pipe: Option<impl Read + Send + 'static>) -> Reader {
     Reader { captured, thread }
 }
 
-/// A command's process tree, killed whole.
-#[cfg(windows)]
-pub(crate) struct Tree {
-    job: windows_sys::Win32::Foundation::HANDLE,
-}
-
-// SAFETY: a job's handle is a kernel object's, usable from any thread, and only `Tree` holds it.
-#[cfg(windows)]
-unsafe impl Send for Tree {}
-// SAFETY: as above; `kill` (TerminateJobObject) may run on several threads at once, and closing
-// the handle needs `&mut` (`drop`).
-#[cfg(windows)]
-unsafe impl Sync for Tree {}
-
-#[cfg(windows)]
-impl Tree {
-    /// A Job Object holding `child`. Closing it kills whatever is still in it.
-    pub(crate) fn of(child: &Child) -> io::Result<Tree> {
-        use std::os::windows::io::AsRawHandle;
-        Self::holding(child.as_raw_handle())
-    }
-
-    /// A Job Object holding the process `process` is a handle to.
-    pub(crate) fn holding(process: std::os::windows::io::RawHandle) -> io::Result<Tree> {
-        use windows_sys::Win32::System::JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-            SetInformationJobObject,
-        };
-        // SAFETY: plain Win32 calls on a job this function creates and a process handle its
-        // caller's child owns for the duration of the call; the limits struct outlives the call
-        // that reads it.
-        unsafe {
-            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-            if job.is_null() {
-                return Err(io::Error::last_os_error());
-            }
-            // Dropped on every error below, which closes the job.
-            let tree = Tree { job };
-            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            let set = SetInformationJobObject(
-                job,
-                JobObjectExtendedLimitInformation,
-                (&raw const limits).cast(),
-                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            );
-            if set == 0 || AssignProcessToJobObject(job, process) == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(tree)
-        }
-    }
-
-    pub(crate) fn kill(&self) {
-        // SAFETY: `job` is a live job handle until `drop`. A failure (the job is empty) is fine.
-        unsafe {
-            windows_sys::Win32::System::JobObjects::TerminateJobObject(self.job, 1);
-        }
-    }
-}
-
-#[cfg(windows)]
-impl Drop for Tree {
-    fn drop(&mut self) {
-        // SAFETY: `job` was created by `of` and is closed only here.
-        unsafe {
-            windows_sys::Win32::Foundation::CloseHandle(self.job);
-        }
-    }
-}
-
-#[cfg(unix)]
-pub(crate) struct Tree {
-    group: libc::pid_t,
-}
-
-#[cfg(unix)]
-impl Tree {
-    /// `child`'s process group, which it leads (`process_group(0)`).
-    pub(crate) fn of(child: &Child) -> io::Result<Tree> {
-        Self::led_by(child.id())
-    }
-
-    /// The process group the process `pid` leads (`process_group(0)`).
-    pub(crate) fn led_by(pid: u32) -> io::Result<Tree> {
-        let group = libc::pid_t::try_from(pid)
-            .map_err(|_| io::Error::other("the process id doesn't fit a pid_t"))?;
-        Ok(Tree { group })
-    }
-
-    pub(crate) fn kill(&self) {
-        // SAFETY: signals the group this command leads. A failure (the group is gone) is fine.
-        unsafe {
-            libc::kill(-self.group, libc::SIGKILL);
-        }
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -725,7 +538,11 @@ pub(crate) mod tests {
         // The shells set these themselves, whatever they're given.
         let own = ["PSModulePath", "PWD", "OLDPWD", "SHLVL", "_"];
         let leaked: Vec<String> = names()
-            .filter(|name| !ALLOWED_VARS.iter().any(|a| a.eq_ignore_ascii_case(name)))
+            .filter(|name| {
+                !process::ALLOWED_VARS
+                    .iter()
+                    .any(|a| a.eq_ignore_ascii_case(name))
+            })
             .filter(|name| !own.contains(&name.as_str()))
             .filter(|name| ran.output.lines().any(|line| line == format!("{name}=")))
             .collect();

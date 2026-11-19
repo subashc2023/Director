@@ -8,17 +8,17 @@
 //! line typed in one send can't be submitted by a bare Enter in a later one (`typed`): the
 //! sentinel reviews a send that presses Enter, so it must see the whole line.
 
-use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Mutex, MutexGuard};
+
 use std::time::{Duration, Instant};
 
 use crate::Outcome;
+use crate::calls::STOPPED_BEFORE_START;
+use crate::owned::{Begun, Handle, Owned, Refusal};
+use crate::process;
 use crate::pty::{Pty, Read};
-use crate::sessions::IDLE_FOR;
-use crate::shell;
 
 /// Most terminals running on a machine.
 pub const MAX_TERMINALS: usize = 4;
@@ -193,9 +193,16 @@ pub fn check_keys(keys: &[String]) -> Result<(), String> {
 }
 
 /// The chats' terminals here.
-#[derive(Default)]
 pub struct Terminals {
-    state: Mutex<State>,
+    terminals: Owned<Terminal, Stop>,
+}
+
+impl Default for Terminals {
+    fn default() -> Self {
+        Self {
+            terminals: Owned::new(MAX_TERMINALS),
+        }
+    }
 }
 
 impl std::fmt::Debug for Terminals {
@@ -206,14 +213,17 @@ impl std::fmt::Debug for Terminals {
     }
 }
 
-#[derive(Default)]
-struct State {
-    /// Terminals between sends, by owner.
-    idle: HashMap<String, Terminal>,
-    /// Sends waiting on their screen, by call id: their owner, and how to end the wait.
-    waiting: HashMap<String, (String, Sender<()>)>,
-    /// Owners whose terminal was ended while a send waited on it: it goes when the send ends.
-    ended: HashSet<String>,
+/// How a waiting send is reached: by Stop, and by its chat ending, which both end the wait.
+struct Stop(Sender<()>);
+
+impl Handle for Stop {
+    fn stop(&self) -> bool {
+        self.0.send(()).is_ok()
+    }
+
+    fn end(&self) {
+        let _ = self.0.send(());
+    }
 }
 
 /// A shell in a pseudo-terminal, and its screen.
@@ -224,7 +234,6 @@ struct Terminal {
     shell: String,
     /// Text typed in an earlier send is still on the line (`typed`).
     pending: bool,
-    used: Instant,
 }
 
 /// How a send's wait ended.
@@ -251,149 +260,95 @@ impl Terminals {
         now: Instant,
     ) -> Result<Outcome, String> {
         self.reap(now);
-        let (mut terminal, opened) = self.take_or_open(owner, dir)?;
-        let (bytes, pending) = match typed(keys, terminal.pending) {
-            Ok(typed) => typed,
-            Err(why) => {
-                self.lock().idle.insert(owner.to_owned(), terminal);
-                return Err(why);
-            }
-        };
-        let (stop, stopped) = mpsc::channel();
-        self.lock()
-            .waiting
-            .insert(call_id.to_owned(), (owner.to_owned(), stop));
-        let waited = match terminal.pty.write(&bytes) {
-            Ok(()) => terminal.wait(wait, &stopped),
-            Err(_) => Waited::Exited(terminal.pty.exited().unwrap_or(-1)),
-        };
-        terminal.pending = pending;
-        terminal.used = Instant::now();
-        let mut text = String::new();
-        if opened {
-            text.push_str(&format!("(A new terminal, in {}.)\n", dir.display()));
-        }
-        text.push_str(&terminal.shown());
-        let mut state = self.lock();
-        state.waiting.remove(call_id);
-        let ended = state.ended.remove(owner);
-        match waited {
-            Waited::Exited(code) => {
-                text.push_str(&format!(
-                    "\n(The shell exited with code {code}; the next call opens a new terminal.)"
-                ));
-            }
-            Waited::Stopped => {
-                text.push_str("\n(Stopped waiting; the terminal keeps running.)");
-                if !ended {
-                    state.idle.insert(owner.to_owned(), terminal);
+        let (mut terminal, opened) = match self.terminals.begin(owner, call_id) {
+            Ok(Begun::Taken(terminal)) => (terminal, false),
+            Ok(Begun::New { .. }) => match Terminal::open(dir) {
+                Ok(terminal) => (terminal, true),
+                Err(why) => {
+                    self.terminals.release(call_id);
+                    return Err(why);
                 }
-            }
-            Waited::Done if !ended => {
-                state.idle.insert(owner.to_owned(), terminal);
-            }
-            Waited::Done => {}
-        }
-        Ok(Outcome::ok(text))
-    }
-
-    /// Ends the wait of the send for `call_id`; whether one was waiting.
-    pub fn cancel(&self, call_id: &str) -> bool {
-        match self.lock().waiting.get(call_id) {
-            Some((_, stop)) => stop.send(()).is_ok(),
-            None => false,
-        }
-    }
-
-    /// Ends `owner`'s terminal: its chat was archived or deleted.
-    pub fn end(&self, owner: &str) {
-        let mut state = self.lock();
-        let idle = state.idle.remove(owner);
-        let waiting: Vec<Sender<()>> = state
-            .waiting
-            .values()
-            .filter(|(waiter, _)| waiter == owner)
-            .map(|(_, stop)| stop.clone())
-            .collect();
-        if !waiting.is_empty() {
-            state.ended.insert(owner.to_owned());
-        }
-        drop(state);
-        for stop in waiting {
-            let _ = stop.send(());
-        }
-        drop(idle);
-    }
-
-    /// Ends every terminal: the machine locked, or its shell was turned off.
-    pub fn end_all(&self) {
-        let mut state = self.lock();
-        let idle: Vec<Terminal> = state.idle.drain().map(|(_, terminal)| terminal).collect();
-        let waiting: Vec<(String, Sender<()>)> = state.waiting.values().cloned().collect();
-        for (owner, _) in &waiting {
-            state.ended.insert(owner.clone());
-        }
-        drop(state);
-        for (_, stop) in waiting {
-            let _ = stop.send(());
-        }
-        drop(idle);
-    }
-
-    /// Ends the terminals unused for `IDLE_FOR` by `now`.
-    pub fn reap(&self, now: Instant) {
-        let mut state = self.lock();
-        let stale: Vec<String> = state
-            .idle
-            .iter()
-            .filter(|(_, terminal)| now.saturating_duration_since(terminal.used) >= IDLE_FOR)
-            .map(|(owner, _)| owner.clone())
-            .collect();
-        let ended: Vec<Terminal> = stale
-            .iter()
-            .filter_map(|owner| state.idle.remove(owner))
-            .collect();
-        drop(state);
-        drop(ended);
-    }
-
-    /// The owners with a terminal now, sorted.
-    pub fn owners(&self) -> Vec<String> {
-        let state = self.lock();
-        let mut owners: Vec<String> = state
-            .idle
-            .keys()
-            .cloned()
-            .chain(state.waiting.values().map(|(owner, _)| owner.clone()))
-            .collect();
-        owners.sort();
-        owners.dedup();
-        owners
-    }
-
-    fn lock(&self) -> MutexGuard<'_, State> {
-        self.state
-            .lock()
-            .expect("no terminal panics holding the table")
-    }
-
-    /// `owner`'s terminal, or a new one in `dir` when there is room, and whether it is new.
-    fn take_or_open(&self, owner: &str, dir: &Path) -> Result<(Terminal, bool), String> {
-        {
-            let mut state = self.lock();
-            if let Some(terminal) = state.idle.remove(owner) {
-                return Ok((terminal, false));
-            }
-            if state.idle.len() + state.waiting.len() >= MAX_TERMINALS {
+            },
+            Err(Refusal::Full) => {
                 return Err(format!(
                     "not run: {MAX_TERMINALS} terminals run on this machine already; they end \
                      when their chats are archived, or after a day unused"
                 ));
             }
+            Err(_) => return Err(STOPPED_BEFORE_START.to_owned()),
+        };
+        let (bytes, pending) = match typed(keys, terminal.pending) {
+            Ok(typed) => typed,
+            Err(why) => {
+                self.terminals.finish(call_id, Some(terminal));
+                return Err(why);
+            }
+        };
+        let (stop, stopped) = mpsc::channel();
+        if let Err(refusal) = self.terminals.attach(call_id, Stop(stop)) {
+            self.terminals.finish(call_id, Some(terminal));
+            return Err(match refusal {
+                Refusal::Ended => ENDED_AS_IT_STARTED.to_owned(),
+                _ => STOPPED_BEFORE_START.to_owned(),
+            });
         }
-        Ok((Terminal::open(dir)?, true))
+        let waited = match terminal.pty.write(&bytes) {
+            Ok(()) => terminal.wait(wait, &stopped),
+            Err(_) => Waited::Exited(terminal.pty.exited().unwrap_or(-1)),
+        };
+        terminal.pending = pending;
+        let mut text = String::new();
+        if opened {
+            text.push_str(&format!("(A new terminal, in {}.)\n", dir.display()));
+        }
+        text.push_str(&terminal.shown());
+        match waited {
+            Waited::Exited(code) => {
+                text.push_str(&format!(
+                    "\n(The shell exited with code {code}; the next call opens a new terminal.)"
+                ));
+                self.terminals.finish(call_id, None);
+            }
+            Waited::Stopped => {
+                text.push_str("\n(Stopped waiting; the terminal keeps running.)");
+                self.terminals.finish(call_id, Some(terminal));
+            }
+            Waited::Done => self.terminals.finish(call_id, Some(terminal)),
+        }
+        Ok(Outcome::ok(text))
+    }
+
+    /// Ends the wait of the send for `call_id`; whether one was waiting. Otherwise the send, if it
+    /// comes later, doesn't start, since a Stop's `Cancel` can come before the send it stops.
+    pub fn cancel(&self, call_id: &str) -> bool {
+        self.terminals.cancel(call_id)
+    }
+
+    /// Ends `owner`'s terminal: its chat was archived or deleted.
+    pub fn end(&self, owner: &str) {
+        self.terminals.end(owner);
+    }
+
+    /// Ends every terminal: the machine locked, or its shell was turned off.
+    pub fn end_all(&self) {
+        self.terminals.end_all();
+    }
+
+    /// Ends the terminals unused for `IDLE_FOR` by `now`.
+    pub fn reap(&self, now: Instant) {
+        self.terminals.reap(now);
+    }
+
+    /// The owners with a terminal now, sorted.
+    pub fn owners(&self) -> Vec<String> {
+        self.terminals.owners()
     }
 }
+
+/// Why a send whose chat was ended as it started doesn't run: for the model.
+const ENDED_AS_IT_STARTED: &str = "not run: the terminal was ended as the send started (its chat \
+                                   was archived or deleted, or the machine locked or its shell \
+                                   was turned off)";
 
 /// The machine's interactive shell: `pwsh` on Windows, else Windows PowerShell; `$SHELL`
 /// elsewhere, else `/bin/bash`, else `/bin/sh`. Its program, its arguments and its name.
@@ -439,7 +394,7 @@ impl Terminal {
     /// type `vt100` draws, and waits for its first prompt.
     fn open(dir: &Path) -> Result<Terminal, String> {
         let (program, args, shell) = shell_program();
-        let mut env: Vec<(OsString, OsString)> = shell::allowed_env()
+        let mut env: Vec<(OsString, OsString)> = process::allowed_env()
             .into_iter()
             .filter(|(name, _)| !name.eq_ignore_ascii_case("TERM"))
             .collect();
@@ -457,7 +412,6 @@ impl Terminal {
             screen,
             shell,
             pending: false,
-            used: Instant::now(),
         };
         terminal.settle(OPENING, OPENED);
         Ok(terminal)
@@ -741,9 +695,14 @@ mod tests {
         // Stop ends a long wait; the terminal stays.
         let stopper = std::sync::Arc::clone(&terminals);
         let stopping = std::thread::spawn(move || {
-            while !stopper.cancel("waiting") {
+            // A Stop before the send starts stops it before it starts; this one comes once it
+            // waits.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !stopper.terminals.is_reachable("waiting") {
+                assert!(Instant::now() < deadline, "the send didn't wait in 10 s");
                 std::thread::sleep(Duration::from_millis(20));
             }
+            assert!(stopper.cancel("waiting"));
         });
         let started = Instant::now();
         let waited = terminals
@@ -764,6 +723,77 @@ mod tests {
         );
         assert_eq!(terminals.owners(), ["chat-1"]);
         terminals.end("chat-1");
+        assert!(terminals.owners().is_empty());
+    }
+
+    /// Opening takes a moment (up to `OPENING`): the slot is held meanwhile, so first sends at
+    /// once from five chats open four terminals and refuse one.
+    #[test]
+    fn five_first_sends_at_once_open_four_terminals_and_refuse_one() {
+        let terminals = std::sync::Arc::new(Terminals::default());
+        let dir = tempfile::tempdir().unwrap();
+        let sends: Vec<_> = (1..=MAX_TERMINALS + 1)
+            .map(|chat| {
+                let (terminals, dir) =
+                    (std::sync::Arc::clone(&terminals), dir.path().to_path_buf());
+                std::thread::spawn(move || {
+                    terminals.send(
+                        (&format!("chat-{chat}"), &format!("call-{chat}")),
+                        &dir,
+                        &[],
+                        Duration::ZERO,
+                        Instant::now(),
+                    )
+                })
+            })
+            .collect();
+        let answers: Vec<_> = sends.into_iter().map(|send| send.join().unwrap()).collect();
+        let refused: Vec<_> = answers.iter().filter_map(|a| a.as_ref().err()).collect();
+        assert_eq!(answers.len() - refused.len(), MAX_TERMINALS, "{answers:?}");
+        assert!(
+            refused.len() == 1 && refused[0].contains("4 terminals run"),
+            "{refused:?}"
+        );
+        assert_eq!(terminals.owners().len(), MAX_TERMINALS);
+    }
+
+    /// A chat deleted while its first send is still opening its terminal: the terminal goes as it
+    /// opens, and the keys aren't typed into it.
+    #[test]
+    fn ending_a_chat_during_its_terminals_opening_ends_that_terminal() {
+        let terminals = std::sync::Arc::new(Terminals::default());
+        let dir = tempfile::tempdir().unwrap();
+        let sending = {
+            let (terminals, dir) = (std::sync::Arc::clone(&terminals), dir.path().to_path_buf());
+            std::thread::spawn(move || {
+                terminals.send(
+                    ("chat-1", "c"),
+                    &dir,
+                    &keys(&["echo typed-too-late", "Enter"]),
+                    Duration::from_secs(5),
+                    Instant::now(),
+                )
+            })
+        };
+        // The open holds its slot, so the chat shows among the owners while it runs.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while terminals.owners().is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "the terminal wasn't opening within 10 s"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !sending.is_finished(),
+            "its owner showed only once it was open"
+        );
+        terminals.end("chat-1");
+        let answer = sending.join().unwrap();
+        assert!(
+            answer.as_ref().is_err_and(|why| why.contains("ended")),
+            "{answer:?}"
+        );
         assert!(terminals.owners().is_empty());
     }
 

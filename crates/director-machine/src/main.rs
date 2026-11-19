@@ -1506,24 +1506,12 @@ async fn serve_server(
     // them. The rest finish, and their answers go nowhere: the server has reported each as
     // possibly run. Background commands stop too, and are waited for: on Unix nothing else would
     // kill what they started. The server finds them gone from the next link's first report.
-    stop_running(&shared);
+    shared.stop_all();
     let jobs = Arc::clone(&shared.jobs);
     let _ = tokio::task::spawn_blocking(move || jobs.stop_all()).await;
     while answering.join_next().await.is_some() {}
     servers.stop_all().await;
     after
-}
-
-/// Stops what runs for the server's chats here, short of background commands: the program is
-/// stopping. Harnesses, kernels and terminals are ended outright too: an exit would end them
-/// anyway, but a restart (`exec`) keeps the process and its children, and the new program
-/// wouldn't know them.
-fn stop_running(shared: &Shared) {
-    shared.shells.cancel_all();
-    shared.mcp_calls.cancel_all();
-    shared.harness_runs.cancel_all();
-    shared.sessions.end_all();
-    shared.terminals.end_all();
 }
 
 /// How serving a link ended.
@@ -1583,7 +1571,7 @@ async fn open_link(url: &str, token: &str) -> Result<Socket, LinkError> {
 /// for a change to the config (`watch`), and tells the server what it shares after one
 /// (`Changed`). An update (`Op::Update`) runs on a task of its own (`start_update`). On Ctrl+C,
 /// or once an update is in place, it reads no more, ends the model calls, stops the shells, MCP
-/// calls, harnesses, kernels and terminals running (`stop_running`), and closes the link once
+/// calls, harnesses, kernels and terminals running (`Shared::stop_all`), and closes the link once
 /// every answer is written.
 async fn serve_link(
     socket: Socket,
@@ -1851,7 +1839,7 @@ async fn serve_link(
     }
     // Before the answers are flushed: a cell or a terminal's wait would hold its answer, and so
     // the link, for as long as it runs.
-    stop_running(shared);
+    shared.stop_all();
     drop(out);
     // If writing fails now, what is left finishes in `serve_server`, its answers going nowhere.
     let _ = write.await;

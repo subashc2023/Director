@@ -18,7 +18,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::watch;
 use ts_rs::TS;
 
-use crate::shell;
+use crate::lines::{self, LineError};
+use crate::process::{self, KillOnDrop, Tree};
 
 /// How long a probe may take, all its steps together.
 pub const PROBE_WAIT: Duration = Duration::from_secs(30);
@@ -283,16 +284,14 @@ impl Harnesses {
     }
 }
 
-/// The environment a harness gets: a shell command's (`shell::allowed_env`), and where its CLI
-/// keeps its config and sign-in when the owner moved it: the names of folders, not secrets.
-pub fn harness_env() -> Vec<(OsString, OsString)> {
-    let mut env = shell::allowed_env();
-    for name in ["CLAUDE_CONFIG_DIR", "CODEX_HOME"] {
-        if let Some(value) = std::env::var_os(name) {
-            env.push((name.into(), value));
-        }
-    }
-    env
+/// Where a harness's CLI keeps its config and sign-in when the owner moved it, which it gets on
+/// top of the environment every program does (`process::sandboxed`): the names of folders, not
+/// secrets.
+fn config_env() -> Vec<(&'static str, OsString)> {
+    ["CLAUDE_CONFIG_DIR", "CODEX_HOME"]
+        .into_iter()
+        .filter_map(|name| Some((name, std::env::var_os(name)?)))
+        .collect()
 }
 
 /// What a probe found: the report, and for Codex the MCP servers its own config names, which
@@ -570,7 +569,7 @@ fn strings(value: &Value) -> Vec<String> {
 /// A CLI run for a probe: JSON lines in and out, its whole tree killed when it stops.
 struct Converse {
     child: tokio::process::Child,
-    tree: shell::Tree,
+    tree: KillOnDrop,
     input: Option<tokio::process::ChildStdin>,
     output: BufReader<tokio::process::ChildStdout>,
 }
@@ -594,8 +593,8 @@ impl Converse {
         let mut child = command
             .spawn()
             .map_err(|err| format!("couldn't start {}: {err}", program.display()))?;
-        let tree = match crate::mcp_servers::tree_of(&child) {
-            Ok(tree) => tree,
+        let tree = match Tree::of_async(&child) {
+            Ok(tree) => KillOnDrop(tree),
             Err(err) => {
                 let _ = child.start_kill();
                 let _ = child.wait().await;
@@ -674,31 +673,18 @@ impl Converse {
     }
 }
 
-/// A probe given up on (its time ran out) leaves nothing running: on Unix, killing the child
-/// alone would leave what it started.
-impl Drop for Converse {
-    fn drop(&mut self) {
-        self.tree.kill();
-    }
-}
-
-/// `program` with `arguments`, ready to spawn in `cwd`: piped, the harness environment only, no
-/// console window on Windows, its own process group elsewhere, killed if dropped.
+/// `program` with `arguments`, ready to spawn in `cwd`: piped, the harness environment only
+/// (`process::sandboxed` and `config_env`), killed if dropped.
 pub fn spawnable(program: &Path, arguments: &[String], cwd: &Path) -> tokio::process::Command {
-    let mut command = tokio::process::Command::new(program);
+    let mut command = tokio::process::Command::from(process::sandboxed(program));
     command
         .args(arguments)
         .current_dir(cwd)
-        .env_clear()
-        .envs(harness_env())
+        .envs(config_env())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    #[cfg(windows)]
-    command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
-    #[cfg(unix)]
-    command.process_group(0);
     command
 }
 
@@ -707,32 +693,12 @@ pub fn spawnable(program: &Path, arguments: &[String], cwd: &Path) -> tokio::pro
 pub async fn read_line(
     reader: &mut (impl AsyncBufReadExt + Unpin),
 ) -> Result<Option<Vec<u8>>, String> {
-    let mut line = Vec::new();
-    loop {
-        let buffer = reader
-            .fill_buf()
-            .await
-            .map_err(|err| format!("reading its output failed: {err}"))?;
-        if buffer.is_empty() {
-            return Ok((!line.is_empty()).then_some(line));
-        }
-        let (taken, ended) = match buffer.iter().position(|byte| *byte == b'\n') {
-            Some(at) => (at + 1, true),
-            None => (buffer.len(), false),
-        };
-        line.extend_from_slice(&buffer[..taken]);
-        reader.consume(taken);
-        if line.len() > MAX_LINE_BYTES + 1 {
-            return Err("it wrote a line longer than 8 MiB".to_owned());
-        }
-        if ended {
-            line.pop();
-            if line.last() == Some(&b'\r') {
-                line.pop();
-            }
-            return Ok(Some(line));
-        }
-    }
+    lines::read_line(reader, MAX_LINE_BYTES)
+        .await
+        .map_err(|err| match err {
+            LineError::TooLong => "it wrote a line longer than 8 MiB".to_owned(),
+            LineError::Read(why) => why,
+        })
 }
 
 /// Every line `reader` holds, as `read_line` reads them.

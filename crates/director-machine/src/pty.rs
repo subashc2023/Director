@@ -12,7 +12,7 @@ use std::path::Path;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::Duration;
 
-use crate::shell::Tree;
+use crate::process::Tree;
 
 /// What reading a terminal found.
 #[derive(Debug, PartialEq, Eq)]
@@ -500,7 +500,7 @@ mod tests {
 
     fn start(dir: &Path) -> Pty {
         let (program, args) = shell();
-        Pty::spawn(program, &args, dir, &crate::shell::allowed_env(), SIZE).unwrap()
+        Pty::spawn(program, &args, dir, &crate::process::allowed_env(), SIZE).unwrap()
     }
 
     /// What the terminal wrote until `pattern` shows up in it, at most 15 s.

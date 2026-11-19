@@ -15,6 +15,7 @@
 //! The server, `directord`, calls `serve` in process for its own disk. The `director-machine`
 //! program calls it for requests from a server elsewhere, so both run the same code.
 
+mod calls;
 pub mod context;
 pub mod file_tools;
 pub mod folders;
@@ -22,10 +23,13 @@ mod fs_scope;
 pub mod harness;
 pub mod harness_runs;
 pub mod jobs;
+mod lines;
 pub mod lock;
 pub mod mcp;
 pub mod mcp_servers;
 pub mod models;
+mod owned;
+mod process;
 pub mod protocol;
 pub mod pty;
 pub mod sessions;
