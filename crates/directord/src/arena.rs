@@ -813,7 +813,7 @@ pub(crate) mod tests {
 
     /// An agent board of `(name, score, cost, output tokens)` rows, published 2026-11-18 but for
     /// the first row, a week before.
-    fn agent_file(rows: &[(&str, f64, Option<f64>, Option<f64>)]) -> Vec<u8> {
+    pub(crate) fn agent_file(rows: &[(&str, f64, Option<f64>, Option<f64>)]) -> Vec<u8> {
         let dates: Vec<&str> = (0..rows.len())
             .map(|i| if i == 0 { "2026-11-11" } else { "2026-11-18" })
             .collect();

@@ -4339,7 +4339,7 @@ async fn run_tool(
         Tool::LlmMap(map) => return chat.llm_map(session, settings, call, map, stop).await,
         Tool::Pick(task) => {
             let started = Instant::now();
-            let outcome = chat.pick_models(settings, task).await;
+            let outcome = chat.pick_models(settings, task).await?;
             let ran_for = started.elapsed();
             store_result(db, session, call, outcome, Some(ran_for)).await?;
             return Ok(CallStep::Answered);
@@ -14565,6 +14565,13 @@ mod tests {
 
     const PICK_AGENT: &str = r#"{"task":"agent"}"#;
 
+    /// The owner's Ollama listing `models`, as a pick asks it after the call that picks: the
+    /// harness's account is the operator, whose teams may use it.
+    fn ollama_models(models: &[&str]) -> Reply {
+        let data: Vec<Value> = models.iter().map(|id| json!({ "id": id })).collect();
+        Reply::json(200, json!({ "data": data }))
+    }
+
     #[tokio::test]
     async fn models_pick_lists_the_frontier_of_the_models_the_team_can_hire() {
         let board = arena::tests::board_reply(arena::tests::two_models());
@@ -14585,6 +14592,7 @@ mod tests {
         ]);
         let script = vec![
             calls_reply(&[("c1", "models_pick", PICK_AGENT)]),
+            ollama_models(&[]),
             text_reply("Picked."),
         ];
         let h = picking_harness(catalog, script, &arena).await;
@@ -14636,6 +14644,109 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn models_pick_returns_the_frontier_and_your_tiers() {
+        let board = arena::tests::agent_file(&[
+            ("Claude Fable 5.2 (Max)", 0.245, None, None),
+            ("Claude Opus 5.5 (High)", 0.126, None, None),
+            ("GPT-6.1 Terra (Medium)", 0.040, None, None),
+            ("Hy4 preview", -0.012, None, None),
+            ("Qwen3.6-27B", -0.05, None, None),
+        ]);
+        let arena = FakeEndpoint::start(vec![arena::tests::board_reply(board)]).await;
+        let catalog = catalog_of(&[
+            ("vendor/model", "Vendor: Model", "0.000001", true),
+            (
+                "anthropic/claude-fable-5.2",
+                "Anthropic: Claude Fable 5.2",
+                "0.000015",
+                true,
+            ),
+            ("tencent/hy4", "Tencent: Hy4", "0.0000001", true),
+        ]);
+        let script = vec![
+            calls_reply(&[("c1", "models_pick", PICK_AGENT)]),
+            ollama_models(&["qwen3.6:27b"]),
+            text_reply("Picked."),
+        ];
+        let h = picking_harness(catalog, script, &arena).await;
+        let user = h.user;
+        h.db.call(move |conn| {
+            // Claude Code lists Opus by its alias; Codex by the model's own id.
+            let reports = r#"[
+                {"kind":"claude","version":"1","problems":[],"warnings":[],
+                 "models":[{"id":"opus","label":"Opus 5.5","efforts":[]}]},
+                {"kind":"codex","version":"1","problems":[],"warnings":[],
+                 "models":[{"id":"gpt-6.1-terra","label":"GPT-6.1 Terra","efforts":[]}]}
+            ]"#;
+            conn.execute(
+                "INSERT INTO machines (user_id, name, os, token_hash, harnesses_json)
+                 VALUES (?1, 'TOWER', 'windows', 'hash', ?2)",
+                rusqlite::params![user.0, reports],
+            )?;
+            let tiers = json!({
+                "fast": { "provider": "openrouter", "model": "tencent/hy4" },
+                "standard": { "provider": "openrouter", "model": "x/gone" },
+                "strong": { "provider": "claude-code", "model": "opus", "on": "TOWER" },
+            });
+            conn.execute(
+                "INSERT INTO model_tiers (user_id, tiers) VALUES (?1, ?2)",
+                rusqlite::params![user.0, tiers.to_string()],
+            )
+        })
+        .await
+        .unwrap();
+
+        let got = results(&h.say("Which model for an agent?").await);
+        let pick: Value = serde_json::from_str(&got[0].1).unwrap();
+        let rows = |list: &Value| -> Vec<(String, Value, Value)> {
+            let rows = list.as_array().unwrap().iter();
+            let row = |r: &Value| {
+                (
+                    r["model"]["model"].as_str().unwrap().to_owned(),
+                    r["score"].clone(),
+                    r["as"].clone(),
+                )
+            };
+            rows.map(row).collect()
+        };
+        let row = |model: &str, score: Value, mark: Value| (model.to_owned(), score, mark);
+        // The owner's Ollama is free, so it comes first, and each priced model beats it.
+        assert_eq!(
+            rows(&pick["options"]),
+            [
+                row("qwen3.6:27b", json!(-0.05), Value::Null),
+                row("tencent/hy4", json!(-0.012), json!("fast tier")),
+                row("anthropic/claude-fable-5.2", json!(0.245), Value::Null),
+            ]
+        );
+        assert_eq!(pick["options"][0]["free"], true);
+        assert_eq!(pick["options"][0]["model"]["provider"], "ollama");
+        // The chat's own model isn't rated, and isn't an option, so it is listed apart.
+        assert_eq!(
+            rows(&pick["yours"]),
+            [row("vendor/model", Value::Null, json!("your model"))]
+        );
+        assert_eq!(
+            rows(&pick["workers_only"]["models"]),
+            [
+                row("opus", json!(0.126), json!("strong tier")),
+                row("gpt-6.1-terra", json!(0.04), Value::Null),
+            ]
+        );
+        assert_eq!(
+            pick["workers_only"]["models"][0]["model"],
+            json!({ "provider": "claude-code", "model": "opus", "on": "TOWER" })
+        );
+        assert_eq!(
+            pick["notes"],
+            json!([
+                "standard tier, openrouter x/gone, isn't among the models the team can call now"
+            ])
+        );
+        assert_eq!(pick["unrated"], 1);
+    }
+
+    #[tokio::test]
     async fn models_pick_scores_a_text_task_in_whole_points_and_marks_an_overall_stand_in() {
         let board = arena::tests::text_file(&[
             ("overall", "Claude Fable 5.2 (Max)", 1500.4, 9_000.0),
@@ -14656,6 +14767,7 @@ mod tests {
         ]);
         let script = vec![
             calls_reply(&[("c1", "models_pick", r#"{"task":"coding"}"#)]),
+            ollama_models(&[]),
             text_reply("Picked."),
         ];
         let h = picking_harness(catalog, script, &arena).await;
