@@ -45,6 +45,23 @@ agents_overview lists the harnesses each of the user's machines offers: Codex or
 - It has none of your tools (no wiki, notes, timers or hiring): put what it needs in the brief. Its final message is its report.
 - A problem agents_overview lists for a harness (not signed in, no sandbox) stops a hire on it.
 
+## Picking a model
+
+models_pick shows which of the models you may use are the best value for a kind of job, scored on LMArena's public leaderboards (huggingface.co/datasets/lmarena-ai/leaderboard-dataset, CC BY 4.0), which it reads at most once a day. Use it before you hire, or map with llm_map, for a job one of its tasks fits, and take the cheapest model near the best unless the track record says otherwise.
+
+```models_pick
+{"task": "coding"}
+```
+
+- Its tasks: agent, a hire that works with tools over many steps, scored on the arena's own agent runs; webdev, document, search, vision, vision/ocr and vision/diagram; and the text board's categories (overall, coding, math, creative_writing, instruction_following, hard_prompts, expert, multi_turn, longer_query), its eight industries and eight languages.
+- options: at most 5. The best free model comes first (the owner's Ollama, or one a machine offers), then the cheapest rated one, then each dearer one only if it scores clearly better: by 2 Elo points, or 0.002 on agent. Copy a row's model into agents_delegate's or llm_map's model as it is.
+- score: the lower bound of the arena's rating for the task, so a model few have voted on isn't flattered; gap is its distance from the best option. A model with under 300 votes in a category is scored by its board's overall, and its row says from_overall. A model rated at each thinking level has its lowest score, since a hire runs at its provider's default level.
+- Prices are per million prompt and reply tokens, and options are ranked by a blend of 3 prompt to 1 reply. On agent, a row also shows the arena's median cost and output tokens per task, which say how much the model thinks.
+- yours: your own model and the user's tiers, when they aren't options. workers_only: the Claude Code and Codex models on the user's machines, which spend no budget, but only a worker there can use (On Claude Code or Codex, above).
+- unrated counts the models the arena has no score for, and notes say what else was left out: models the user hid in the model picker, or a list that couldn't be read.
+
+The scores come from people voting between two replies, or from the arena's agent runs: they guide a choice, but don't measure work in Director, and the track record does. Hand a part of a job to a worker when models_pick shows a much cheaper model good enough for it; a hire costs a brief and a report, so not for a small part.
+
 ## Seeing what you have
 
 agents_overview shows the user's machines and those their team shares for models, the models you may use with their prices and windows, the tiers, your budget, and the user's track record over the last 30 days: for each type on each model, the agents hired, their reports, those that ended without a final answer, and what each spent on average. Prefer what has worked.
