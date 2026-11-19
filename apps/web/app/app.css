@@ -2087,6 +2087,25 @@ tfoot :is(th, td) {
   max-width: 8rem;
 }
 
+/* Settings → Director's context limits: each label, its field and its Save to a row, aligned. */
+.context-limits {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 8rem) max-content;
+  gap: 6px 8px;
+  align-items: center;
+}
+
+.context-limits .budget-form {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+  align-items: center;
+}
+
+.context-limits input {
+  width: 100%;
+}
+
 .agent-list,
 .note-list {
   margin: 0;

@@ -197,31 +197,33 @@ export function DirectorSettings() {
       <section>
         <h3>Context</h3>
         <p className="muted small">The first warning comes at whichever is reached first.</p>
-        <NumberSetting
-          label="Warn at k tokens"
-          value={settings.data.context_warn_tokens}
-          range={WARN_TOKENS_K}
-          scale={1000}
-          save={(tokens) => director.save({ context_warn_tokens: tokens })}
-        />
-        <NumberSetting
-          label="or % of window"
-          value={settings.data.context_warn_percent}
-          range={WARN_PERCENT}
-          save={(percent) => director.save({ context_warn_percent: percent })}
-        />
-        <NumberSetting
-          label="Then every %"
-          value={settings.data.context_warn_every_percent}
-          range={WARN_EVERY_PERCENT}
-          save={(percent) => director.save({ context_warn_every_percent: percent })}
-        />
-        <NumberSetting
-          label="Compact at %"
-          value={settings.data.context_compact_percent}
-          range={COMPACT_PERCENT}
-          save={(percent) => director.save({ context_compact_percent: percent })}
-        />
+        <div className="context-limits">
+          <NumberSetting
+            label="Warn at k tokens"
+            value={settings.data.context_warn_tokens}
+            range={WARN_TOKENS_K}
+            scale={1000}
+            save={(tokens) => director.save({ context_warn_tokens: tokens })}
+          />
+          <NumberSetting
+            label="or % of window"
+            value={settings.data.context_warn_percent}
+            range={WARN_PERCENT}
+            save={(percent) => director.save({ context_warn_percent: percent })}
+          />
+          <NumberSetting
+            label="Then every %"
+            value={settings.data.context_warn_every_percent}
+            range={WARN_EVERY_PERCENT}
+            save={(percent) => director.save({ context_warn_every_percent: percent })}
+          />
+          <NumberSetting
+            label="Compact at %"
+            value={settings.data.context_compact_percent}
+            range={COMPACT_PERCENT}
+            save={(percent) => director.save({ context_compact_percent: percent })}
+          />
+        </div>
       </section>
       <section>
         <h3>Notes</h3>
