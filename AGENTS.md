@@ -4,13 +4,15 @@ Facts for agents working on this repository; the standing rules are in your glob
 
 - **What it is:** a self-hosted server and web app that pools a team's AI token sources and runs a
   tree of agents on the user's machines.
-- **Map:** docs/ARCHITECTURE.md. `crates/directord`: the server (`chat.rs` the agent loop,
-  `tools.rs` the tools, `db.rs` the schema). `crates/director-machine`: the program each machine
-  runs. `apps/web`: the web app. `docs/manual`: the agents' manual, compiled into the server.
+- **Map:** docs/ARCHITECTURE.md. `crates/directord`: the server (`chat.rs` + `chat/` the agent loop,
+  `tools.rs` the tools, `machines.rs` + `machines/` the machines, `db.rs` the schema).
+  `crates/director-machine`: the program each machine runs (`config`, `account`, `share`, `setup`,
+  `status`, `link`, `service` the commands; `protocol.rs` the ops; `kernels`, `terminal`, `shell`
+  the processes). `apps/web`: the web app. `docs/manual`: the agents' manual, compiled into the server.
   `plans/`: one plan per significant change, with its Progress.
 - **Setup:** `pnpm install`.
 - **Fast checks:** `cargo test -p directord <test name>`, `cargo test -p director-machine <test
-  name>`, `pnpm --filter @director/web typecheck`.
+  name>`, `pnpm --filter @director/web check` (typecheck and tests).
 - **Full checks** (before reporting done): `pnpm check` (format, clippy with warnings as errors,
   every test, the web checks and its build).
 - **Run locally:** `cargo run -p directord` on 127.0.0.1:7777 (`DIRECTOR_ADDR`, `DIRECTOR_DATA_DIR`).
