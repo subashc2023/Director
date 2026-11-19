@@ -163,8 +163,10 @@ pub(crate) const SPEND: &str = "spend(session_id, team_id, entry_id, at, review,
 /// per group `sessions::delete` kept, with no root. A harness's replies name no machine
 /// (`chat_store::insert_assistant`): theirs is their chat's, which a harness worker can't move.
 ///
-/// It reads every entry of the account's chats through `chat_entries_by_session`: there is no
-/// index by time. Fine to about a million entries an account; past that, index `created_at`.
+/// It reads every entry of the account's chats through each table's index by session (`p.session_id
+/// IN (SELECT id FROM mine)` is there so SQLite pushes the account's sessions into `spend`'s
+/// searches, as `EXPLAIN QUERY PLAN` shows; the join alone would scan every account's rows): there
+/// is no index by time. Fine to about a million entries an account; past that, index `created_at`.
 fn calls_cte() -> String {
     format!(
         "WITH RECURSIVE
@@ -182,7 +184,7 @@ fn calls_cte() -> String {
                p.model, p.calls, p.unpriced, p.cost, p.prompt, p.cached, p.completion
         FROM mine JOIN spend p ON p.session_id = mine.id
              JOIN chat_sessions s ON s.id = mine.id
-        WHERE p.calls > 0 AND p.at >= ?2
+        WHERE p.session_id IN (SELECT id FROM mine) AND p.calls > 0 AND p.at >= ?2
         UNION ALL
         SELECT NULL, team_id, review, provider, machine_id, model, calls, unpriced_calls,
                cost_nanos, prompt_tokens, cached_tokens, completion_tokens
