@@ -58,6 +58,7 @@ export function LeftToggle() {
 export function LeftSidebar() {
   const { leftOpen } = usePrefs();
   const onWiki = useLocation().pathname.startsWith("/wiki");
+  const { waiting } = useShell();
   return (
     <>
       <nav className="strip" aria-label="Sections">
@@ -67,8 +68,18 @@ export function LeftSidebar() {
         <NavLink to="/wiki" className="square" aria-label="Wiki" title="Wiki">
           <BookOpen size={22} aria-hidden="true" />
         </NavLink>
-        <NavLink to="/agents" className="square" aria-label="Agents" title="Agents">
+        <NavLink
+          to="/agents"
+          className="square"
+          aria-label={waiting > 0 ? `Agents, ${waiting} need you` : "Agents"}
+          title={waiting > 0 ? `Agents · ${waiting} need you` : "Agents"}
+        >
           <Network size={22} aria-hidden="true" />
+          {waiting > 0 && (
+            <span className="count" aria-hidden="true">
+              {waiting}
+            </span>
+          )}
         </NavLink>
       </nav>
       {leftOpen && <div className="panel">{onWiki ? <WikiList /> : <ChatList />}</div>}

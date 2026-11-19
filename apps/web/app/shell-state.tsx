@@ -21,6 +21,7 @@ import type { VisibilityRule } from "./bindings/VisibilityRule";
 import { harnessModels, harnessOf } from "./harnesses";
 import { errorText, LOADING, useLoad, useSaved, type Loadable, type SavedSpec } from "./load";
 import { modelMachines, modelSource, sourceMachine, type ModelMachine } from "./model-picker";
+import { needsYou } from "./needs-you";
 import { usePrefs } from "./prefs";
 import type { SettingsTab } from "./settings-dialog";
 import { usableTeams, type UsableTeam } from "./teams";
@@ -308,6 +309,8 @@ interface ShellState {
   setView: (view: ChatView | null) => void;
   sessions: Loadable<Session[]>;
   refreshSessions: () => void;
+  /** How many asks and paused agents wait for you: the Agents page's Needs you (`needsYou`). */
+  waiting: number;
   /** What a draft's first message creates the session with unless the draft says otherwise. */
   defaults: Loadable<SessionDefaults>;
   /** The open chat's provider's models (`modelLists`' entry for it). */
@@ -379,6 +382,7 @@ export function ShellProvider({ user, children }: { user: User; children: ReactN
   const [wikiChanged, setWikiChanged] = useState(0);
   const wikiSaved = useCallback(() => setWikiChanged((count) => count + 1), []);
   const [sessions, refreshSessions] = useSessions();
+  const waiting = useMemo(() => (sessions.status === "ready" ? needsYou(sessions.data) : 0), [sessions]);
   const [defaults] = useLoad<SessionDefaults>("/sessions/defaults");
   const [tools, reloadTools] = useLoad<ToolsetInfo[]>("/tools");
   const [machines, reloadMachines] = useLoad<MachineList>("/machines");
@@ -441,6 +445,7 @@ export function ShellProvider({ user, children }: { user: User; children: ReactN
       setView,
       sessions,
       refreshSessions,
+      waiting,
       defaults,
       models,
       reloadModels,
@@ -472,6 +477,7 @@ export function ShellProvider({ user, children }: { user: User; children: ReactN
       view,
       sessions,
       refreshSessions,
+      waiting,
       defaults,
       models,
       reloadModels,

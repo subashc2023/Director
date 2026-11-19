@@ -679,6 +679,25 @@ main[data-fill] {
   background: var(--surface-2);
 }
 
+/* A count on a tab (Agents: what waits for you), over the icon's top right corner. */
+.square > * {
+  grid-area: 1 / 1;
+}
+
+.square .count {
+  align-self: start;
+  justify-self: end;
+  margin: 4px;
+  min-width: 1.1rem;
+  padding: 0 4px;
+  color: var(--on-accent);
+  background: var(--accent);
+  font-size: 0.7rem;
+  font-weight: 600;
+  line-height: 1.1rem;
+  text-align: center;
+}
+
 /* The active tab: filled, with an accent edge facing the page (or the bar, in a row). */
 .square:is(.active, [aria-current]) {
   color: var(--fg);
