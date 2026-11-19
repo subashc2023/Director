@@ -14814,14 +14814,14 @@ mod tests {
     }
 
     /// Makes `session` a chat with its account's Director, as every chat the user starts is, with
-    /// an allowance of `budget` nanodollars per message (`budget`), and a reply limit of 1000
-    /// tokens: a call to `vendor/model` with a prompt under 4000 tokens can then cost between
-    /// $0.005 and $0.009.
+    /// an allowance of `budget` nanodollars per message (`budget`), and a reply limit of 800
+    /// tokens: a call to `vendor/model` with a prompt of 1,000 to 5,000 tokens can then cost
+    /// between $0.005 and $0.009. A first call with every tool offered has about 5,000.
     async fn make_foreman(h: &Harness, session: i64, budget: i64) {
         h.db.call(move |conn| {
             conn.execute(
                 "UPDATE chat_sessions
-                 SET role = 'foreman', budget_nanos = ?2, max_output_tokens = 1000 WHERE id = ?1",
+                 SET role = 'foreman', budget_nanos = ?2, max_output_tokens = 800 WHERE id = ?1",
                 rusqlite::params![session, budget],
             )
         })
@@ -15095,7 +15095,7 @@ mod tests {
     }
 
     /// Hires an agent of `role` below `parent`, with a budget of `budget` nanodollars and a reply
-    /// limit of 1000 tokens, as `make_foreman` makes a foreman.
+    /// limit of 800 tokens, as `make_foreman` makes a foreman.
     async fn hire(h: &Harness, parent: i64, role: &'static str, budget: i64) -> i64 {
         let user = h.user;
         h.db.call(move |conn| {
@@ -15110,7 +15110,7 @@ mod tests {
             )?;
             conn.execute(
                 "UPDATE chat_sessions SET role = ?2, budget_nanos = ?3, parent_id = ?4,
-                                          max_output_tokens = 1000
+                                          max_output_tokens = 800
                  WHERE id = ?1",
                 rusqlite::params![session.id, role, budget, parent],
             )?;
@@ -17322,8 +17322,7 @@ mod tests {
         read_prices_from_the_fake(&mut h);
         make_foreman(&h, SESSION, 100_000_000).await;
         let manager = hire(&h, SESSION, "manager", 50_000_000).await;
-        // $0.02: a first call's worst case with every tool offered is just over $0.01.
-        let worker = hire(&h, manager, "worker", 20_000_000).await;
+        let worker = hire(&h, manager, "worker", 10_000_000).await;
         store_message(&h, worker, "Start with the index.", None).await;
         store_message(&h, SESSION, "Deploy the docs site.", None).await;
         store_message(&h, manager, "Run whatever the docs need.", Some(SESSION)).await;
