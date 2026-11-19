@@ -1426,6 +1426,31 @@ mod tests {
         }
     }
 
+    /// A hire's tools are never wider than its hirer's (`agent_types::narrowed`), and Director
+    /// answers a Claude Code worker's own file changes by `files_write` too. So a papercut-fixer
+    /// whose type leaves out the file-writing tools leaves no worker under it able to make the
+    /// fix, on a model or on Claude Code, as the first paid run found.
+    #[test]
+    fn the_papercut_fixers_workers_can_write_files() {
+        use crate::agent_types;
+        use crate::tools::{Policy, ToolSettings};
+
+        let text = manual_page("director/self-fix").expect("the page").text;
+        let body = text
+            .split("```agent-type\n")
+            .nth(1)
+            .and_then(|rest| rest.split("\n```").next())
+            .expect("the page holds the type");
+        let (fixer, _) = agent_types::parse(body, "director/self-fix").unwrap();
+        let fixers = agent_types::narrowed(&ToolSettings::default(), fixer.tools.as_deref(), &[]);
+        // The built-in worker type names no tools: it gets its hirer's.
+        let workers = agent_types::narrowed(&fixers, None, &[]);
+        assert!(!workers.is_hidden("files"));
+        for tool in ["files_write", "files_edit"] {
+            assert_ne!(workers.policy(tool), Policy::Deny, "{tool}");
+        }
+    }
+
     /// The manual can't drift from the code: each example in it parses with the parser Director
     /// reads its kind with, each snake_case word in it is a tool, a tool's old name or a word of a
     /// tool's parameters, its tools page names every tool, it names each built-in type, and the
