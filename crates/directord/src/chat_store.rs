@@ -542,7 +542,7 @@ pub fn tool_names(tool_calls_json: &str) -> rusqlite::Result<Vec<String>> {
 }
 
 /// What the first tool result of a step ends with (`set_step_note`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct StepNote {
     pub text: String,
     /// For a context note (`compaction::context_note`), the warning level it reports, kept as the

@@ -135,8 +135,9 @@ pub(super) async fn run_turn(
 
 /// Runs a turn from `start`. After a call the user has just allowed (see `Chat::decide`), it
 /// first answers the newest reply's calls that have no result yet, which include it, and only
-/// then calls the model. Before each call, a conversation that would outgrow the model's window
-/// is compacted (`compaction`), and so is one the provider refuses as too long, once a turn, and
+/// then calls the model. Before each call, a conversation past its account's share of the model's
+/// window, or that would outgrow it, is compacted (`compaction`), and so is one the provider
+/// refuses as too long, once a turn, and
 /// one whose model asked for it in the step just answered (`context_compact`). A step's first
 /// tool result says how full the context is when it reaches a warning level it hasn't been told
 /// (`compaction::context_note`).
@@ -251,11 +252,10 @@ pub(super) async fn drive_turn(
         // The session's model and tool settings are read before every call, so a change made
         // during a turn applies from the next call: which tools run, not which are sent. The
         // system prompt and tools are the branch's own, as its system entry froze them; the
-        // model learns of a change with the next user message.
-        // Past `compact_at` (the account's `ContextLimits`, `Settings::context`) the conversation
-        // is compacted first.
-        // One that compacting can't bring under it still goes, up to `room`, past which the reply
-        // might not fit.
+        // model learns of a change with the next user message. Past `compact_at` (the account's
+        // `ContextLimits`, `Settings::context`) the conversation is compacted first; one that
+        // compacting can't bring under it still goes, up to `room`, past which the reply might
+        // not fit.
         let (system, history, settings, route, specs, window, (estimate, compact_at)) = loop {
             let reading = Arc::clone(inference);
             let (system, specs, history, settings) = db
