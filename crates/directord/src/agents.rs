@@ -13,7 +13,7 @@ use crate::chat_completions::ToolCall;
 use crate::chat_store::{self, PATH};
 use crate::ledger::SPEND;
 use crate::machines::{self, OnMachine, SharedMachine};
-use crate::money::UsdNanos;
+use crate::money::{UsdNanos, money_from_nanos};
 use crate::sentinel::cut;
 use crate::sessions::{self, AgentRef, Paused, Role};
 
@@ -922,13 +922,7 @@ pub fn track_record(conn: &Connection, user: UserId) -> rusqlite::Result<Vec<Tra
                 hired: row.get("hired")?,
                 reports: row.get("reports")?,
                 without_an_answer: row.get("short")?,
-                spent: UsdNanos::from_nanos(spent).map_err(|err| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        0,
-                        rusqlite::types::Type::Integer,
-                        err.to_string().into(),
-                    )
-                })?,
+                spent: money_from_nanos(spent)?,
             })
         },
     )?

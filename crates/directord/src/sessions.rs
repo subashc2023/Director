@@ -24,7 +24,7 @@ use crate::director;
 use crate::jobs::{self, Job};
 use crate::ledger::SPEND;
 use crate::machines::{self, ModelAccess, OnMachine};
-use crate::money::UsdNanos;
+use crate::money::{UsdNanos, money_from_nanos};
 use crate::providers::NotReady;
 use crate::sentinel::ToolReview;
 use crate::teams::{self, Team};
@@ -127,10 +127,10 @@ impl std::fmt::Display for AgentRef {
 /// The agent a row's `id`, `title` and `role` columns name. The row must be an agent's.
 pub fn agent_from_row(row: &rusqlite::Row) -> rusqlite::Result<AgentRef> {
     let role = role_from_row(row)?.ok_or_else(|| {
-        rusqlite::Error::FromSqlConversionFailure(
+        crate::db::column_error(
             0,
             rusqlite::types::Type::Null,
-            "chat_sessions.role: not an agent".into(),
+            "chat_sessions.role: not an agent",
         )
     })?;
     Ok(AgentRef {
@@ -578,10 +578,10 @@ fn role_from_row(row: &rusqlite::Row) -> rusqlite::Result<Option<Role>> {
     let name: Option<String> = row.get("role")?;
     name.map(|name| {
         Role::parse(&name).ok_or_else(|| {
-            rusqlite::Error::FromSqlConversionFailure(
+            crate::db::column_error(
                 0,
                 rusqlite::types::Type::Text,
-                format!("chat_sessions.role: unknown role {name:?}").into(),
+                format!("chat_sessions.role: unknown role {name:?}"),
             )
         })
     })
@@ -598,10 +598,10 @@ pub(crate) fn paused_from_row(row: &rusqlite::Row) -> rusqlite::Result<Option<Pa
     let name: Option<String> = row.get("paused")?;
     name.map(|name| {
         Paused::parse(&name).ok_or_else(|| {
-            rusqlite::Error::FromSqlConversionFailure(
+            crate::db::column_error(
                 0,
                 rusqlite::types::Type::Text,
-                format!("chat_sessions.paused: unknown reason {name:?}").into(),
+                format!("chat_sessions.paused: unknown reason {name:?}"),
             )
         })
     })
@@ -614,22 +614,15 @@ fn money_from_row(row: &rusqlite::Row, column: &str) -> rusqlite::Result<Option<
     nanos.map(money_from_nanos).transpose()
 }
 
-/// `nanos` read from the database, which this build only writes in range.
-pub fn money_from_nanos(nanos: i64) -> rusqlite::Result<UsdNanos> {
-    UsdNanos::from_nanos(nanos).map_err(|err| {
-        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Integer, err.into())
-    })
-}
-
 /// The column's CHECK keeps it to `Effort`'s names.
 fn effort_from_row(row: &rusqlite::Row) -> rusqlite::Result<Option<Effort>> {
     let name: Option<String> = row.get("effort")?;
     name.map(|name| {
         Effort::parse(&name).ok_or_else(|| {
-            rusqlite::Error::FromSqlConversionFailure(
+            crate::db::column_error(
                 0,
                 rusqlite::types::Type::Text,
-                format!("chat_sessions.effort: unknown level {name:?}").into(),
+                format!("chat_sessions.effort: unknown level {name:?}"),
             )
         })
     })
@@ -653,10 +646,10 @@ fn folders_from_row(row: &rusqlite::Row) -> rusqlite::Result<Vec<String>> {
 /// A stored value that can't be what this build wrote: a bug or a hand-edited database.
 fn parse_json<T: DeserializeOwned>(column: &str, json: &str) -> rusqlite::Result<T> {
     serde_json::from_str(json).map_err(|err| {
-        rusqlite::Error::FromSqlConversionFailure(
+        crate::db::column_error(
             0,
             rusqlite::types::Type::Text,
-            format!("chat_sessions.{column}: {err}").into(),
+            format!("chat_sessions.{column}: {err}"),
         )
     })
 }
@@ -1375,17 +1368,7 @@ fn calls(conn: &Connection, id: i64) -> rusqlite::Result<Vec<ModelCall>> {
             completion_tokens: row.get("completion_tokens")?,
             cached_tokens: row.get("cached_tokens")?,
             cache_write_tokens: row.get("cache_write_tokens")?,
-            cost: cost
-                .map(|nanos| {
-                    UsdNanos::from_nanos(nanos).map_err(|err| {
-                        rusqlite::Error::FromSqlConversionFailure(
-                            0,
-                            rusqlite::types::Type::Integer,
-                            err.into(),
-                        )
-                    })
-                })
-                .transpose()?,
+            cost: cost.map(money_from_nanos).transpose()?,
             tools: chat_store::tool_names(tool_calls.as_deref().unwrap_or("[]"))?,
             summary: row.get("summary")?,
         })
@@ -1442,9 +1425,7 @@ fn spend(conn: &Connection, id: i64) -> rusqlite::Result<SessionSpend> {
     // Token and call counts past u32 are far beyond any real session; they stop at the maximum.
     let count = |n: i64| u32::try_from(n).unwrap_or(u32::MAX);
     Ok(SessionSpend {
-        total: UsdNanos::from_nanos(total).map_err(|err| {
-            rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Integer, err.into())
-        })?,
+        total: money_from_nanos(total)?,
         model_calls: count(calls),
         unpriced_calls: count(unpriced),
         prompt_tokens: count(prompt),

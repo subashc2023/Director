@@ -64,6 +64,13 @@ impl UsdNanos {
     }
 }
 
+/// `nanos` read from a database column (number 0 of the row), which this build only writes in
+/// range.
+pub fn money_from_nanos(nanos: i64) -> rusqlite::Result<UsdNanos> {
+    UsdNanos::from_nanos(nanos)
+        .map_err(|err| crate::db::column_error(0, rusqlite::types::Type::Integer, err))
+}
+
 /// Exact dollars, without a unit, with at least two decimals: `12.50`, `0.000042`, `-3.25`.
 impl fmt::Display for UsdNanos {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

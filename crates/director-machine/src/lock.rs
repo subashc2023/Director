@@ -223,24 +223,7 @@ mod tests {
     /// A passkey registered for `SERVER`, as the account would hold it, and the soft
     /// authenticator that holds its key.
     fn registered() -> (Passkey, SoftPasskey) {
-        let url = Url::parse(SERVER).unwrap();
-        let webauthn = WebauthnBuilder::new("localhost", &url)
-            .unwrap()
-            .build()
-            .unwrap();
-        let (options, state) = webauthn
-            .start_passkey_registration(
-                webauthn_rs::prelude::Uuid::new_v4(),
-                "ann@example.com",
-                "Ann",
-                None,
-            )
-            .unwrap();
-        let soft = SoftPasskey::new(SERVER);
-        let answer = soft.register(&serde_json::to_value(&options).unwrap());
-        let passkey = webauthn
-            .finish_passkey_registration(&serde_json::from_value(answer).unwrap(), &state)
-            .unwrap();
+        let (soft, passkey) = SoftPasskey::enroll(SERVER);
         (passkey, soft)
     }
 

@@ -16,7 +16,7 @@ use ts_rs::TS;
 use crate::auth::UserId;
 use crate::db::Db;
 use crate::http::ApiError;
-use crate::money::UsdNanos;
+use crate::money::{UsdNanos, money_from_nanos};
 use crate::providers;
 
 /// The days the ledger covers, in UTC: today and the 29 before it.
@@ -237,7 +237,7 @@ pub fn ledger(conn: &Connection, user: UserId) -> rusqlite::Result<Ledger> {
                 tree: row.get::<_, Option<bool>>(2)?.unwrap_or(false),
                 calls: count(row.get(3)?),
                 unpriced_calls: count(row.get(4)?),
-                cost: usd(row.get(5)?)?,
+                cost: money_from_nanos(row.get(5)?)?,
             })
         })?
         .collect::<Result<_, _>>()?;
@@ -257,7 +257,7 @@ pub fn ledger(conn: &Connection, user: UserId) -> rusqlite::Result<Ledger> {
                 model: row.get(4)?,
                 calls: count(row.get(5)?),
                 unpriced_calls: count(row.get(6)?),
-                cost: usd(row.get(7)?)?,
+                cost: money_from_nanos(row.get(7)?)?,
                 prompt_tokens: tokens(row.get(8)?)?,
                 cached_tokens: tokens(row.get(9)?)?,
                 completion_tokens: tokens(row.get(10)?)?,
@@ -312,7 +312,7 @@ fn supply_row(row: &Row) -> rusqlite::Result<SupplyRow> {
         source: call_source(row, 3)?,
         calls: count(row.get(7)?),
         unpriced_calls: count(row.get(8)?),
-        cost: usd(row.get(9)?)?,
+        cost: money_from_nanos(row.get(9)?)?,
         prompt_tokens: tokens(row.get(10)?)?,
         completion_tokens: tokens(row.get(11)?)?,
     })
@@ -321,9 +321,8 @@ fn supply_row(row: &Row) -> rusqlite::Result<SupplyRow> {
 /// A sum of token counts, which are never negative (`chat_entries`' CHECK).
 fn tokens(sum: Option<i64>) -> rusqlite::Result<Option<u64>> {
     sum.map(|n| {
-        u64::try_from(n).map_err(|err| {
-            rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Integer, err.into())
-        })
+        u64::try_from(n)
+            .map_err(|err| crate::db::column_error(0, rusqlite::types::Type::Integer, err))
     })
     .transpose()
 }
@@ -331,12 +330,6 @@ fn tokens(sum: Option<i64>) -> rusqlite::Result<Option<u64>> {
 /// Call counts past u32 are far beyond any real account; they stop at the maximum.
 fn count(n: i64) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
-}
-
-fn usd(nanos: i64) -> rusqlite::Result<UsdNanos> {
-    UsdNanos::from_nanos(nanos).map_err(|err| {
-        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Integer, err.into())
-    })
 }
 
 #[cfg(test)]

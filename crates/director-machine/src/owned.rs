@@ -1,4 +1,4 @@
-//! The table behind a chat's long-lived process on this machine: its Python kernel (`sessions`)
+//! The table behind a chat's long-lived process on this machine: its Python kernel (`kernels`)
 //! and its terminal (`terminal`), which outlive the call that starts them. Both are the same
 //! table: the process of each owner (the server's `chat-<id>`) idle between calls, at most `max`
 //! on the machine, each ended when idle for `IDLE_FOR` (`reap`), when its owner is (`end`), or

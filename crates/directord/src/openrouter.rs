@@ -24,9 +24,7 @@ use ts_rs::TS;
 use crate::chat_completions::{CappedBody, Effort};
 use crate::http::ApiError;
 use crate::keys::Keys;
-use crate::money::UsdNanos;
-// tools.rs still names it here; the chat track's import line moves to `money` and this goes.
-pub use crate::money::PeriodSpend;
+use crate::money::{PeriodSpend, UsdNanos};
 use crate::providers::missing_key_message;
 use crate::secret::Secret;
 use crate::teams::Team;

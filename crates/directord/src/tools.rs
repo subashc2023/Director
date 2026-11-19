@@ -10,9 +10,9 @@ use std::collections::BTreeMap;
 use director_machine::Outcome;
 use director_machine::file_tools::{self, FileTool, Pattern};
 use director_machine::jobs::{self, StartCall};
+use director_machine::kernels;
 use director_machine::mcp_servers;
 use director_machine::protocol::McpServer;
-use director_machine::sessions;
 use director_machine::shell::{self, ShellCall};
 use director_machine::terminal;
 use serde::{Deserialize, Serialize};
@@ -26,9 +26,9 @@ use crate::compaction;
 use crate::db::Db;
 use crate::fanout;
 use crate::machines::NewFolder;
-use crate::money::UsdNanos;
+use crate::money::{PeriodSpend, UsdNanos};
 use crate::notes::{self, NotesCall};
-use crate::openrouter::{Balance, Budget, KeyStatus, OpenRouter, OpenRouterError, PeriodSpend};
+use crate::openrouter::{Balance, Budget, KeyStatus, OpenRouter, OpenRouterError};
 use crate::sessions::Role;
 use crate::teams::Team;
 use crate::tiers::Tier;
@@ -169,19 +169,19 @@ struct PythonArguments {
 
 impl PythonArguments {
     fn check(self) -> Result<Tool, String> {
-        if self.code.trim().is_empty() || self.code.chars().count() > sessions::MAX_CODE_CHARS {
+        if self.code.trim().is_empty() || self.code.chars().count() > kernels::MAX_CODE_CHARS {
             return Err(format!(
                 "code must be 1 to {} characters",
-                sessions::MAX_CODE_CHARS
+                kernels::MAX_CODE_CHARS
             ));
         }
         let seconds = self
             .timeout_seconds
-            .unwrap_or(sessions::DEFAULT_TIMEOUT_SECS);
-        if !(1..=sessions::MAX_TIMEOUT_SECS).contains(&seconds) {
+            .unwrap_or(kernels::DEFAULT_TIMEOUT_SECS);
+        if !(1..=kernels::MAX_TIMEOUT_SECS).contains(&seconds) {
             return Err(format!(
                 "timeout_seconds must be 1 to {}",
-                sessions::MAX_TIMEOUT_SECS
+                kernels::MAX_TIMEOUT_SECS
             ));
         }
         Ok(Tool::Python(PythonCall {
@@ -1685,7 +1685,7 @@ fn python_specs() -> Vec<ToolSpec> {
                     "timeout_seconds": {
                         "type": "integer",
                         "minimum": 1,
-                        "maximum": sessions::MAX_TIMEOUT_SECS,
+                        "maximum": kernels::MAX_TIMEOUT_SECS,
                         "description": "Interrupt it after this many seconds, 1 to 600. Default 120."
                     }
                 },

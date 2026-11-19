@@ -946,6 +946,17 @@ const MIGRATIONS: &[&str] = &[
 /// The schema version this build writes: the number of migrations.
 const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
+/// The error for a stored value in column number `column` of the row being read (of SQL type
+/// `ty`) that doesn't convert to what the code expects: `err` says why. For a `row.get` or
+/// `query_map` closure to return.
+pub(crate) fn column_error(
+    column: usize,
+    ty: rusqlite::types::Type,
+    err: impl Into<Box<dyn Error + Send + Sync>>,
+) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(column, ty, err.into())
+}
+
 /// An account's preference kept as JSON in `column` of `table` (one row per `user_id`, with an
 /// `updated_at`): `None` until it saves one. `table` and `column` are the caller's constants, never
 /// input. A stored value that doesn't parse is an error, not a default.
@@ -965,13 +976,8 @@ pub(crate) fn load_json<T: serde::de::DeserializeOwned>(
         .optional()?;
     stored
         .map(|json| {
-            serde_json::from_str(&json).map_err(|err| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    0,
-                    rusqlite::types::Type::Text,
-                    err.into(),
-                )
-            })
+            serde_json::from_str(&json)
+                .map_err(|err| column_error(0, rusqlite::types::Type::Text, err))
         })
         .transpose()
 }

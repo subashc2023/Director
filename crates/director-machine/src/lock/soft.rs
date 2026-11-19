@@ -44,6 +44,28 @@ impl SoftPasskey {
         }
     }
 
+    /// A new passkey whose browser is on `origin`, enrolled with a relying party at that origin as
+    /// an account does: the passkey as webauthn-rs stores it, and the authenticator holding its
+    /// key. For a test that needs a pinned passkey, not one that tests enrollment itself.
+    pub fn enroll(origin: &str) -> (Self, webauthn_rs::prelude::Passkey) {
+        use webauthn_rs::prelude::{Url, Uuid, WebauthnBuilder};
+
+        let url = Url::parse(origin).unwrap();
+        let webauthn = WebauthnBuilder::new(url.domain().unwrap(), &url)
+            .unwrap()
+            .build()
+            .unwrap();
+        let (options, state) = webauthn
+            .start_passkey_registration(Uuid::new_v4(), "ann@example.com", "Ann", None)
+            .unwrap();
+        let soft = Self::new(origin);
+        let answer = soft.register(&serde_json::to_value(&options).unwrap());
+        let passkey = webauthn
+            .finish_passkey_registration(&serde_json::from_value(answer).unwrap(), &state)
+            .unwrap();
+        (soft, passkey)
+    }
+
     /// `navigator.credentials.create`'s answer to `options` (`AddingPasskey::options`).
     pub fn register(&self, options: &Value) -> Value {
         let public_key = &options["publicKey"];

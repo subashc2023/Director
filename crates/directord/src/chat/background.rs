@@ -95,7 +95,7 @@ impl Chat {
                 CallStep::Answered,
             ),
             Ok(Answer::PolicyAsks) => (None, CallStep::Waiting(agents::Ask::Policy)),
-            // Its folder is protected, or an older machine didn't tell a policy ask apart.
+            // Its folder is protected.
             Ok(Answer::NeedsApproval) => (None, CallStep::Waiting(agents::Ask::Protected)),
             Ok(Answer::NeedsUnlock) => (
                 Some(Outcome::error(machines::NOT_RUN_LOCKED)),

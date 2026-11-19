@@ -19,9 +19,9 @@ use crate::folders::{self, FolderListing, Roots, SharedFolder};
 use crate::harness::HarnessReport;
 use crate::harness_runs::{Launch, Runs};
 use crate::jobs::{Job, Jobs, StartCall};
+use crate::kernels::{self, Kernels};
 use crate::lock::{Challenge, Lock, LockState};
 use crate::mcp_servers::Calls;
-use crate::sessions::{self, Sessions};
 use crate::shell::{self, ShellCall, Shells};
 use crate::terminal::{self, Terminals};
 use crate::{Outcome, fs_scope};
@@ -62,44 +62,38 @@ pub enum ToMachine {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FromMachine {
-    /// The first message on each link: what the machine shares and offers. `shares` is empty
-    /// from a program too old to report them; it is for display only, since the machine checks
-    /// every path itself.
+    /// The first message on each link: what the machine shares and offers. `shares` is for
+    /// display only, since the machine checks every path itself.
     Hello {
         models: Option<Offered>,
         #[serde(default)]
         shares: Vec<SharedFolder>,
-        /// `Off` from a program too old to have a lock.
         #[serde(default)]
         lock: LockState,
-        /// The program's own build; `None` from a program too old to say, which can't update
-        /// itself, or one that couldn't read its own file. An older server ignores it.
+        /// The program's own build; `None` when it couldn't read its own file.
         #[serde(default)]
         build: Option<Build>,
     },
     /// What the machine shares now, and how its lock stands, after its config changed under it
     /// (`share`, `unshare`, `shell`, `lock`, or an edit); no shares while the config doesn't
-    /// parse. An older server skips it, as it skips any message it can't read.
+    /// parse.
     Changed {
         shares: Vec<SharedFolder>,
         lock: LockState,
     },
     /// The MCP servers this machine runs and the tools they offer (`mcp_servers`): sent after
-    /// `Hello` once every server has started, and again whenever that changes. An older server
-    /// skips it, as it skips any message it can't read.
+    /// `Hello` once every server has started, and again whenever that changes.
     Mcp {
         servers: Vec<McpServer>,
     },
     /// The background commands this machine runs, and those that ended which the server hasn't
     /// forgotten (`Op::Forget`): sent after `Hello`, and again whenever a job starts, ends or is
-    /// forgotten (`Jobs::snapshot`). An older server skips it, as it skips any message it can't
-    /// read.
+    /// forgotten (`Jobs::snapshot`).
     Jobs {
         jobs: Vec<Job>,
     },
     /// The coding CLIs this machine offers (`harness`): sent after `Hello` once each has been
-    /// asked what it offers, and again whenever that changes. An older server skips it, as it
-    /// skips any message it can't read.
+    /// asked what it offers, and again whenever that changes.
     Harnesses {
         harnesses: Vec<HarnessReport>,
     },
@@ -250,7 +244,7 @@ pub enum Op {
     /// started yet doesn't start when it comes (a `Cancel` can arrive first).
     Cancel { call_id: String },
     /// The server has taken how these background commands ended (`Jobs`): they aren't kept or
-    /// reported any more. Answered `Forgot`. An older machine refuses it, having no jobs.
+    /// reported any more. Answered `Forgot`.
     Forget { call_ids: Vec<String> },
     /// A call to a tool an MCP server on this machine offers (`FromMachine::Mcp`), by the name
     /// it is offered under, with the model's arguments. Answered `Ran`, `PolicyAsks` (when `ask`
@@ -298,15 +292,14 @@ pub enum Op {
     Lock,
     /// A text file in the chat's `folders` (stored resolved), whole: `llm_map`'s input. Answered
     /// `Ran` with its text, or `Refused`: outside the folders, a name that usually holds secrets,
-    /// over `MAX_READ_TEXT_BYTES`, binary, or not UTF-8 (`read_text`). An older machine refuses it
-    /// as a request it can't read.
+    /// over `MAX_READ_TEXT_BYTES`, binary, or not UTF-8 (`read_text`).
     ReadText { folders: Vec<String>, path: String },
-    /// A `python_run` cell: `code`, in chat `owner`'s kernel (`sessions`), which starts on first
+    /// A `python_run` cell: `code`, in chat `owner`'s kernel (`kernels`), which starts on first
     /// use in the first of `folders` (stored resolved), for at most `timeout_secs`. `ask` as for
     /// `Run`; no protected path is possible here (it runs at the chat's folder, never one), so
     /// `approved` only lets a policy ask through. Answered `Ran`, `PolicyAsks`, `NeedsUnlock`, or
     /// `Refused`: the shell is off, a folder isn't shared, or the code or timeout is out of bounds.
-    /// `Cancel { call_id }` interrupts it. An older machine refuses it as a request it can't read.
+    /// `Cancel { call_id }` interrupts it.
     Python {
         call_id: String,
         owner: String,
@@ -317,7 +310,7 @@ pub enum Op {
         approved: bool,
     },
     /// Ends chat `owner`'s kernel and terminal, because the chat was archived or deleted.
-    /// Answered `Forgot`.
+    /// Answered `Forgot`. The op keeps its wire name, from when `kernels` was `sessions`.
     EndSessions { owner: String },
     /// A `terminal_send`: `keys` typed into chat `owner`'s terminal (`terminal`), which opens on
     /// first use in the first of `folders`, then its screen once it has settled or `wait_ms` is
@@ -325,8 +318,7 @@ pub enum Op {
     /// never one), so `approved` only lets a policy ask through. Answered `Ran`, `PolicyAsks`,
     /// `NeedsUnlock`, or `Refused`: the shell is off, a folder isn't shared, the keys are out of
     /// bounds, or an Enter would submit a line typed in an earlier call (`terminal::typed`).
-    /// `Cancel { call_id }` ends the wait; the terminal keeps running. An older machine refuses
-    /// it as a request it can't read.
+    /// `Cancel { call_id }` ends the wait; the terminal keeps running.
     Terminal {
         call_id: String,
         owner: String,
@@ -340,8 +332,7 @@ pub enum Op {
     /// and restart (`update`). `force`: even if something is running. Answered `Updated`, `Busy`,
     /// `NeedsUnlock`, or `Refused` with why: the shell is off, the program's folder isn't
     /// writable, or the download or its check failed. Only the `director-machine` program
-    /// updates itself: `serve` refuses it. An older machine refuses it as a request it can't
-    /// read.
+    /// updates itself: `serve` refuses it.
     Update { sha256: String, force: bool },
 }
 
@@ -462,7 +453,7 @@ pub struct Shared {
     /// `director-machine` program runs any.
     pub harness_runs: Runs,
     /// The chats' Python kernels, which outlive a call.
-    pub sessions: Sessions,
+    pub kernels: Kernels,
     /// The chats' terminals, which outlive a call too.
     pub terminals: Terminals,
 }
@@ -482,7 +473,7 @@ impl Shared {
             jobs: Arc::default(),
             mcp_calls: Calls::default(),
             harness_runs: Runs::default(),
-            sessions: Sessions::default(),
+            kernels: Kernels::default(),
             terminals: Terminals::default(),
         }
     }
@@ -520,7 +511,7 @@ impl Shared {
         if !limits.shell {
             self.jobs.cancel_all();
             self.harness_runs.cancel_all();
-            self.sessions.end_all();
+            self.kernels.end_all();
             self.terminals.end_all();
         }
         *serving = Ok(Arc::new(Serving { roots, limits }));
@@ -535,7 +526,7 @@ impl Shared {
         self.shells.cancel_all();
         self.mcp_calls.cancel_all();
         self.harness_runs.cancel_all();
-        self.sessions.end_all();
+        self.kernels.end_all();
         self.terminals.end_all();
     }
 
@@ -600,7 +591,7 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
             return Answer::Forgot;
         }
         Op::EndSessions { owner } => {
-            shared.sessions.end(owner);
+            shared.kernels.end(owner);
             shared.terminals.end(owner);
             return Answer::Forgot;
         }
@@ -615,7 +606,7 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
     let data_dir = shared.data_dir.as_path();
     let now = Instant::now();
     // Any request is a moment to end the kernels and terminals unused for a day.
-    shared.sessions.reap(now);
+    shared.kernels.reap(now);
     shared.terminals.reap(now);
     if needs_unlock(&op)
         && serving
@@ -688,16 +679,16 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
             if !serving.limits.shell {
                 return Answer::Refused(SHELL_OFF.to_owned());
             }
-            if code.trim().is_empty() || code.chars().count() > sessions::MAX_CODE_CHARS {
+            if code.trim().is_empty() || code.chars().count() > kernels::MAX_CODE_CHARS {
                 return Answer::Refused(format!(
                     "code must be 1 to {} characters",
-                    sessions::MAX_CODE_CHARS
+                    kernels::MAX_CODE_CHARS
                 ));
             }
-            if !(1..=sessions::MAX_TIMEOUT_SECS).contains(&timeout_secs) {
+            if !(1..=kernels::MAX_TIMEOUT_SECS).contains(&timeout_secs) {
                 return Answer::Refused(format!(
                     "timeout_seconds must be 1 to {}",
-                    sessions::MAX_TIMEOUT_SECS
+                    kernels::MAX_TIMEOUT_SECS
                 ));
             }
             let dir = match gate(
@@ -713,7 +704,7 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
             let timeout = Duration::from_secs(timeout_secs);
             Answer::Ran(
                 shared
-                    .sessions
+                    .kernels
                     .python((&owner, &call_id), dir.path(), &code, timeout, now),
             )
         }
@@ -899,7 +890,7 @@ fn cancel(shared: &Shared, call_id: &str) -> bool {
     }
     let shell = shared.shells.cancel(call_id);
     let mcp = shared.mcp_calls.cancel(call_id);
-    let cell = shared.sessions.cancel(call_id);
+    let cell = shared.kernels.cancel(call_id);
     let wait = shared.terminals.cancel(call_id);
     shell || mcp || cell || wait
 }
@@ -1065,7 +1056,7 @@ pub(crate) mod tests {
                 other => panic!("{call_id}: {other:?}"),
             }
         }
-        assert!(data.sessions.owners().is_empty() && data.terminals.owners().is_empty());
+        assert!(data.kernels.owners().is_empty() && data.terminals.owners().is_empty());
     }
 
     /// Keys go to the chat's terminal in its first folder; it asks as a `Run` asks, refuses an
@@ -1155,7 +1146,7 @@ pub(crate) mod tests {
             ),
             Answer::Forgot
         ));
-        assert!(data.sessions.owners().is_empty());
+        assert!(data.kernels.owners().is_empty());
         ran(python(&ws, "y = 1", false));
         let (lock, _, _) = locked(12);
         let locking = Limits {
@@ -1164,7 +1155,7 @@ pub(crate) mod tests {
         };
         data.reload(Roots::All, locking);
         assert!(
-            data.sessions.owners().is_empty(),
+            data.kernels.owners().is_empty(),
             "a new lock, locked, ends it"
         );
 
@@ -1176,7 +1167,7 @@ pub(crate) mod tests {
         };
         data.reload(Roots::All, off);
         assert!(
-            data.sessions.owners().is_empty(),
+            data.kernels.owners().is_empty(),
             "the shell turned off ends it"
         );
         match serve(python(&ws, "1", false), &data) {
@@ -1518,7 +1509,7 @@ pub(crate) mod tests {
             let back: FromMachine = serde_json::from_str(&json).unwrap();
             assert_eq!(serde_json::to_string(&back).unwrap(), json);
         }
-        // An older program's hello reports no shares, and no build.
+        // A hello without shares, lock or build reads with their defaults.
         let old = serde_json::json!({ "type": "hello", "models": null });
         assert!(matches!(
             serde_json::from_value(old).unwrap(),
@@ -1646,22 +1637,8 @@ pub(crate) mod tests {
         crate::lock::soft::SoftPasskey,
         webauthn_rs::prelude::Passkey,
     ) {
-        use webauthn_rs::prelude::{Url, Uuid, WebauthnBuilder};
-
         let server = "http://localhost:7787";
-        let url = Url::parse(server).unwrap();
-        let webauthn = WebauthnBuilder::new("localhost", &url)
-            .unwrap()
-            .build()
-            .unwrap();
-        let (options, state) = webauthn
-            .start_passkey_registration(Uuid::new_v4(), "ann@example.com", "Ann", None)
-            .unwrap();
-        let soft = crate::lock::soft::SoftPasskey::new(server);
-        let answer = soft.register(&serde_json::to_value(&options).unwrap());
-        let passkey = webauthn
-            .finish_passkey_registration(&serde_json::from_value(answer).unwrap(), &state)
-            .unwrap();
+        let (soft, passkey) = crate::lock::soft::SoftPasskey::enroll(server);
         let lock = Lock::new(server, vec![passkey.clone()], hours, 0).unwrap();
         (Arc::new(lock), soft, passkey)
     }

@@ -23,7 +23,7 @@ use crate::db::Db;
 use crate::http::ApiError;
 use crate::keys::Keys;
 use crate::ledger::SPEND;
-use crate::money::{PeriodSpend, UsdNanos};
+use crate::money::{PeriodSpend, money_from_nanos};
 use crate::teams;
 
 /// The team a new org starts with, its maker in it.
@@ -958,19 +958,14 @@ fn spend_of(conn: &Connection, team: i64) -> rusqlite::Result<TeamSpend> {
                 ))
             },
         )?;
-    let usd = |nanos: i64| {
-        UsdNanos::from_nanos(nanos).map_err(|err| {
-            rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Integer, err.into())
-        })
-    };
     // Call counts past u32 are far beyond any real team; they stop at the maximum.
     let count = |n: i64| u32::try_from(n).unwrap_or(u32::MAX);
     Ok(TeamSpend {
         spend: PeriodSpend {
-            today: usd(today)?,
-            this_week: usd(week)?,
-            this_month: usd(month)?,
-            all_time: usd(ever)?,
+            today: money_from_nanos(today)?,
+            this_week: money_from_nanos(week)?,
+            this_month: money_from_nanos(month)?,
+            all_time: money_from_nanos(ever)?,
         },
         model_calls: count(calls),
         unpriced_calls: count(unpriced),

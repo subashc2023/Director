@@ -54,13 +54,13 @@ const ENDED_AS_IT_STARTED: &str = "not run: the chat was archived or deleted, or
 const FRESH: &str = "(A new Python session: the last one ended, so its variables are gone.)";
 
 /// The chats' kernels here.
-pub struct Sessions {
+pub struct Kernels {
     kernels: Owned<Kernel, Running>,
     /// The Python found to run kernels with, once one is.
     python: Mutex<Option<Python>>,
 }
 
-impl Default for Sessions {
+impl Default for Kernels {
     fn default() -> Self {
         Self {
             kernels: Owned::new(MAX_KERNELS),
@@ -69,9 +69,9 @@ impl Default for Sessions {
     }
 }
 
-impl std::fmt::Debug for Sessions {
+impl std::fmt::Debug for Kernels {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Sessions")
+        f.debug_struct("Kernels")
             .field("owners", &self.owners())
             .finish_non_exhaustive()
     }
@@ -148,7 +148,7 @@ enum After {
     Lost,
 }
 
-impl Sessions {
+impl Kernels {
     /// Runs `code` in `owner`'s kernel, starting one in `dir` if it has none, for at most
     /// `timeout`: then, or on `cancel` for `call_id`, the cell is interrupted, and if it hasn't
     /// stopped `INTERRUPT_GRACE` later, its kernel is killed. `now` is the time, for `reap`.
@@ -390,7 +390,7 @@ impl Kernel {
         })
     }
 
-    /// Runs `code` for at most `timeout`, as `Sessions::python` says.
+    /// Runs `code` for at most `timeout`, as `Kernels::python` says.
     fn run(&mut self, code: &str, timeout: Duration) -> (Outcome, After) {
         self.next_id += 1;
         let id = self.next_id;
@@ -534,30 +534,25 @@ mod tests {
         tempfile::tempdir().unwrap()
     }
 
-    fn run(sessions: &Sessions, owner: &str, dir: &Path, code: &str) -> Outcome {
-        sessions.python((owner, "c"), dir, code, 30 * SECOND, Instant::now())
+    fn run(kernels: &Kernels, owner: &str, dir: &Path, code: &str) -> Outcome {
+        kernels.python((owner, "c"), dir, code, 30 * SECOND, Instant::now())
     }
 
     #[test]
     fn state_lasts_between_cells_and_the_last_expression_is_shown() {
-        let (sessions, dir) = (Sessions::default(), dir());
-        let first = run(
-            &sessions,
-            "chat-1",
-            dir.path(),
-            "x = 41\nprint('hi')\nx + 1",
-        );
+        let (kernels, dir) = (Kernels::default(), dir());
+        let first = run(&kernels, "chat-1", dir.path(), "x = 41\nprint('hi')\nx + 1");
         assert_eq!(first, Outcome::ok("hi\n42".into()));
         assert_eq!(
-            run(&sessions, "chat-1", dir.path(), "x"),
+            run(&kernels, "chat-1", dir.path(), "x"),
             Outcome::ok("41".into())
         );
         assert_eq!(
-            run(&sessions, "chat-2", dir.path(), "'x' in globals()"),
+            run(&kernels, "chat-2", dir.path(), "'x' in globals()"),
             Outcome::ok("False".into()),
             "each chat has its own"
         );
-        let failed = run(&sessions, "chat-1", dir.path(), "1/0");
+        let failed = run(&kernels, "chat-1", dir.path(), "1/0");
         assert!(failed.is_error);
         assert!(
             failed
@@ -571,7 +566,7 @@ mod tests {
         let folder = serde_json::to_string(&dir.path().display().to_string()).unwrap();
         assert_eq!(
             run(
-                &sessions,
+                &kernels,
                 "chat-1",
                 dir.path(),
                 &format!("import os; os.path.samefile(os.getcwd(), {folder})")
@@ -583,15 +578,15 @@ mod tests {
 
     #[test]
     fn input_is_closed_exit_is_ignored_and_long_output_keeps_its_ends() {
-        let (sessions, dir) = (Sessions::default(), dir());
+        let (kernels, dir) = (Kernels::default(), dir());
         assert!(
-            run(&sessions, "chat-1", dir.path(), "input()")
+            run(&kernels, "chat-1", dir.path(), "input()")
                 .output
                 .ends_with("EOFError: EOF when reading a line")
         );
         assert_eq!(
             run(
-                &sessions,
+                &kernels,
                 "chat-1",
                 dir.path(),
                 "exit()\nprint('not reached')"
@@ -599,11 +594,11 @@ mod tests {
             Outcome::ok("(exit() is ignored: the Python session keeps running.)".into())
         );
         assert_eq!(
-            run(&sessions, "chat-1", dir.path(), "1 + 1"),
+            run(&kernels, "chat-1", dir.path(), "1 + 1"),
             Outcome::ok("2".into())
         );
         let long = run(
-            &sessions,
+            &kernels,
             "chat-1",
             dir.path(),
             "print('a' * 10_000 + 'b' * 10_000)",
@@ -615,7 +610,7 @@ mod tests {
         );
         assert!(long.output.ends_with(&"b".repeat(KEPT_CHARS)));
         assert_eq!(
-            run(&sessions, "chat-1", dir.path(), "len(_output)"),
+            run(&kernels, "chat-1", dir.path(), "len(_output)"),
             Outcome::ok("20001".into())
         );
     }
@@ -624,10 +619,10 @@ mod tests {
     fn a_secret_in_the_programs_environment_is_not_in_the_kernels() {
         // SAFETY: set before any kernel starts, in a variable only this test reads.
         unsafe { std::env::set_var("DIRECTOR_TEST_SECRET", "hunter2") };
-        let (sessions, dir) = (Sessions::default(), dir());
+        let (kernels, dir) = (Kernels::default(), dir());
         assert_eq!(
             run(
-                &sessions,
+                &kernels,
                 "chat-1",
                 dir.path(),
                 "import os; os.environ.get('DIRECTOR_TEST_SECRET')"
@@ -638,10 +633,10 @@ mod tests {
 
     #[test]
     fn stop_interrupts_a_loop_and_the_kernel_keeps_its_variables() {
-        let sessions = Arc::new(Sessions::default());
+        let kernels = Arc::new(Kernels::default());
         let dir = dir();
-        run(&sessions, "chat-1", dir.path(), "kept = 'yes'");
-        let stopper = Arc::clone(&sessions);
+        run(&kernels, "chat-1", dir.path(), "kept = 'yes'");
+        let stopper = Arc::clone(&kernels);
         let stopping = std::thread::spawn(move || {
             // A Stop before the cell starts stops it before it starts; this one comes once it runs.
             let deadline = Instant::now() + 10 * SECOND;
@@ -652,7 +647,7 @@ mod tests {
             assert!(stopper.cancel("loop"));
         });
         let started = Instant::now();
-        let looped = sessions.python(
+        let looped = kernels.python(
             ("chat-1", "loop"),
             dir.path(),
             "import time\nwhile True:\n    time.sleep(0.05)",
@@ -669,18 +664,18 @@ mod tests {
             "{looped:?}"
         );
         assert_eq!(
-            run(&sessions, "chat-1", dir.path(), "kept"),
+            run(&kernels, "chat-1", dir.path(), "kept"),
             Outcome::ok("'yes'".into())
         );
     }
 
     #[test]
     fn a_wait_python_cant_break_into_is_killed_and_the_next_cell_starts_fresh() {
-        let (sessions, dir) = (Sessions::default(), dir());
-        run(&sessions, "chat-1", dir.path(), "kept = 1");
+        let (kernels, dir) = (Kernels::default(), dir());
+        run(&kernels, "chat-1", dir.path(), "kept = 1");
         // A single long sleep: an interrupt waits for it to end.
         let started = Instant::now();
-        let stuck = sessions.python(
+        let stuck = kernels.python(
             ("chat-1", "c"),
             dir.path(),
             "import time\ntime.sleep(60)",
@@ -695,28 +690,28 @@ mod tests {
                     .starts_with("timed out after 1 s, and the cell didn't stop"),
             "{stuck:?}"
         );
-        let next = run(&sessions, "chat-1", dir.path(), "'kept' in globals()");
+        let next = run(&kernels, "chat-1", dir.path(), "'kept' in globals()");
         assert_eq!(next, Outcome::ok(format!("{FRESH}\nFalse")));
     }
 
     #[test]
     fn at_most_4_kernels_run_and_ending_one_makes_room() {
-        let (sessions, dir) = (Sessions::default(), dir());
+        let (kernels, dir) = (Kernels::default(), dir());
         for chat in 1..=MAX_KERNELS {
-            run(&sessions, &format!("chat-{chat}"), dir.path(), "x = 1");
+            run(&kernels, &format!("chat-{chat}"), dir.path(), "x = 1");
         }
-        let refused = run(&sessions, "chat-5", dir.path(), "x = 1");
+        let refused = run(&kernels, "chat-5", dir.path(), "x = 1");
         assert!(refused.is_error && refused.output.contains("4 Python sessions run"));
-        sessions.end("chat-1");
+        kernels.end("chat-1");
         assert_eq!(
-            run(&sessions, "chat-5", dir.path(), "1"),
+            run(&kernels, "chat-5", dir.path(), "1"),
             Outcome::ok("1".into())
         );
-        assert_eq!(sessions.owners(), ["chat-2", "chat-3", "chat-4", "chat-5"]);
-        sessions.end_all();
-        assert!(sessions.owners().is_empty());
+        assert_eq!(kernels.owners(), ["chat-2", "chat-3", "chat-4", "chat-5"]);
+        kernels.end_all();
+        assert!(kernels.owners().is_empty());
         assert_eq!(
-            run(&sessions, "chat-2", dir.path(), "1"),
+            run(&kernels, "chat-2", dir.path(), "1"),
             Outcome::ok(format!("{FRESH}\n1")),
             "ended with its variables"
         );
@@ -724,11 +719,11 @@ mod tests {
 
     #[test]
     fn a_kernel_unused_for_a_day_is_ended() {
-        let (sessions, dir) = (Sessions::default(), dir());
-        run(&sessions, "chat-1", dir.path(), "x = 1");
-        sessions.reap(Instant::now() + IDLE_FOR - SECOND);
-        assert_eq!(sessions.owners(), ["chat-1"]);
-        sessions.reap(Instant::now() + IDLE_FOR);
-        assert!(sessions.owners().is_empty());
+        let (kernels, dir) = (Kernels::default(), dir());
+        run(&kernels, "chat-1", dir.path(), "x = 1");
+        kernels.reap(Instant::now() + IDLE_FOR - SECOND);
+        assert_eq!(kernels.owners(), ["chat-1"]);
+        kernels.reap(Instant::now() + IDLE_FOR);
+        assert!(kernels.owners().is_empty());
     }
 }

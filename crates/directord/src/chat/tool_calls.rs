@@ -1724,7 +1724,7 @@ mod tests {
                 .machines
                 .this_computer()
                 .unwrap()
-                .sessions
+                .kernels
                 .owners()
         };
         assert_eq!(kernels(), ["chat-1"]);

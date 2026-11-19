@@ -1,7 +1,7 @@
 //! A chat's terminal on this machine, for `terminal_send` (`plans/robust-tools.md`, §1): the
 //! machine's shell in a pseudo-terminal (`pty`), `ROWS` by `COLS`, whose screen (`vt100`) is what
 //! a send answers with. One per chat, by owner, at most `MAX_TERMINALS` here, each ended as a
-//! kernel is (`sessions`): after a day unused, with its chat, when the machine locks or its shell
+//! kernel is (`kernels`): after a day unused, with its chat, when the machine locks or its shell
 //! is turned off, or with the program.
 //!
 //! Keys are tmux's names, which models know from Terminus; anything else is typed as written. A

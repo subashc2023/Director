@@ -189,10 +189,10 @@ pub(crate) use review_json;
 pub fn parse_review(json: Option<String>) -> rusqlite::Result<Option<ToolReview>> {
     json.map(|json| {
         serde_json::from_str(&json).map_err(|err| {
-            rusqlite::Error::FromSqlConversionFailure(
+            crate::db::column_error(
                 0,
                 rusqlite::types::Type::Text,
-                format!("tool_reviews: {err}").into(),
+                format!("tool_reviews: {err}"),
             )
         })
     })
