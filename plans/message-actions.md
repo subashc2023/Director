@@ -1,7 +1,7 @@
 # Message actions: copy, edit, retry, versions
 
-Status: built (2026-11-13) on branch `direct-providers`, after the provider work; awaiting
-review. Daemon in a549359, UI in the commit after it. The user
+Status: built (2026-11-13) on branch `direct-providers`, after the provider work; `direct-providers` is
+now the default branch. Daemon in a549359, UI in the commit after it. The user
 asked for it directly ("every message should get a copy button…", "we need an edit button on user
 messages for retries and forking, so arrows and numbers for the branches", "a retry button on user
 messages"); as with direct providers, that request is the go-ahead and this file records the

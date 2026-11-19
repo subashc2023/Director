@@ -1,6 +1,7 @@
 # Direct providers and full model lists
 
-Status: built (2026-11-13), awaiting review on branch `direct-providers`. The user asked to
+Status: built (2026-11-13) on branch `direct-providers`, which is now the default branch (the plan
+is c59135a; git history shows no later review step). The user asked to
 "begin on the direct providers now" and asked why the model picker only offers two Anthropic
 models when any model should be usable. Their instruction to start overrides waiting for plan
 approval; this file records the decisions.

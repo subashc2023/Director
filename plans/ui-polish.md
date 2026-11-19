@@ -1,6 +1,6 @@
 # UI polish: 4rem frame, settings modal, themes, per-call context
 
-Status: built, awaiting review. Branch `ui-polish`, off `workspace`. The user said "go ahead and get started",
+Status: built and merged (themes 9728eeb, per-call context d33852f, 2026-11-13). Branch `ui-polish`, off `workspace`. The user said "go ahead and get started",
 so this plan is a record rather than a proposal waiting for approval.
 
 ## Goal

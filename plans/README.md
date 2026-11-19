@@ -1,0 +1,62 @@
+# Plans
+
+One plan per significant change, written before the work and kept after it. A plan holds the
+reasoning, the options that lost and a Progress section; the facts it produced move to the docs
+once the work is done, so the docs are what to read for how Director works now.
+
+Status is **done** (built and merged, and deployed where the plan says so), **active** or
+**deferred** (proposed, never approved). It comes from each plan's own Status and Progress and
+from `git log`. A done plan's own Status line may say "pushed" or "not deployed" for the day it was
+written.
+
+"Facts now" names where the plan's result is described today. ARCHITECTURE means
+[docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md), by section; README is [README.md](../README.md);
+hosting and machines are [docs/hosting.md](../docs/hosting.md) and
+[docs/machines.md](../docs/machines.md).
+
+| Plan | Status | Facts now |
+| --- | --- | --- |
+| [append-only-requests](append-only-requests.md) | done | ARCHITECTURE: The chat (the system prompt is an entry), Providers and models (Claude's thinking) |
+| [cleanup](cleanup.md) | active, building on branch `cleanup` | Each doc as it lands; this run restructured ARCHITECTURE and split the README |
+| [direct-providers](direct-providers.md) | done | ARCHITECTURE: Providers and models |
+| [director-chat](director-chat.md) | done | ARCHITECTURE: The chat, Turns |
+| [director-chats](director-chats.md) | done | ARCHITECTURE: Agents (allowance), The chat (star, archive, delete); README |
+| [director-rename](director-rename.md) | done | ARCHITECTURE: Agents |
+| [foreman](foreman.md) | done | ARCHITECTURE: Agents, Ledger |
+| [harness-core](harness-core.md) | done | ARCHITECTURE: The chat (system entry, compaction), Turns (retries, limits) |
+| [hire-new-folder](hire-new-folder.md) | done | ARCHITECTURE: Agents (hiring); docs/machines.md (New folder) |
+| [host-load-and-tenancy](host-load-and-tenancy.md) | done | ARCHITECTURE: Turns (event streams), Security and access; docs/hosting.md (the load line) |
+| [machine-downloads](machine-downloads.md) | done | docs/machines.md (Getting the program) |
+| [machine-self-update](machine-self-update.md) | done | ARCHITECTURE: Machines; docs/machines.md (Updating it) |
+| [machine-trust](machine-trust.md) | done | ARCHITECTURE: Machines, Security and access; docs/machines.md (The lock); README (Passkeys) |
+| [machines-as-supply](machines-as-supply.md) | done | ARCHITECTURE: Machines; docs/machines.md (Models on a machine) |
+| [managed-deployment](managed-deployment.md) | done, except deploy day's item 10 (the first invite), which waits for the owner | docs/hosting.md (On a Linux server, backups); ARCHITECTURE: Turns (stopping the daemon) |
+| [markdown-rendering](markdown-rendering.md) | done | ARCHITECTURE: The web app |
+| [mcp-on-machines](mcp-on-machines.md) | done | ARCHITECTURE: Machines, Tools and approvals; docs/machines.md (MCP servers) |
+| [message-actions](message-actions.md) | done | ARCHITECTURE: The chat (versions and branches), The web app; README |
+| [model-picker](model-picker.md) | done | ARCHITECTURE: Providers and models (pins), The web app |
+| [model-picking](model-picking.md) | done | ARCHITECTURE: Tools and approvals (the `models` toolset) |
+| [model-visibility](model-visibility.md) | done | ARCHITECTURE: Providers and models |
+| [openai-responses](openai-responses.md) | done | ARCHITECTURE: Providers and models |
+| [openrouter-supply](openrouter-supply.md) | done; the cleanup run cut it to a balance and key panel in Settings → Providers | ARCHITECTURE: Providers and models |
+| [organizations-and-machines](organizations-and-machines.md) | done | ARCHITECTURE: Accounts, orgs, teams, keys; Machines; docs/hosting.md; docs/machines.md |
+| [polish-run](polish-run.md) | done | README; ARCHITECTURE: Retired (the desktop app) |
+| [providers-and-tool-policy](providers-and-tool-policy.md) | done | ARCHITECTURE: Tools and approvals, Accounts, orgs, teams, keys (keys), Providers and models |
+| [reply-length](reply-length.md) | done | ARCHITECTURE: Providers and models |
+| [restart-gap](restart-gap.md) | done | ARCHITECTURE: Turns (stopping the daemon); docs/hosting.md (upgrades) |
+| [robust-tools](robust-tools.md) | done, except the real Tavily search, which waits for the owner's OK | ARCHITECTURE: Tools and approvals, Machines; docs/machines.md |
+| [self-fix-loop](self-fix-loop.md) | done through step 5; step 7, the paid run, waits for the owner's OK | ARCHITECTURE: Agents (the team wiki's `director/self-fix`) |
+| [shared-machine-models](shared-machine-models.md) | done; deployed in the super-agent build (its own Status line, not edited, says not deployed) | ARCHITECTURE: Machines (sharing models); docs/machines.md |
+| [stop-cancels-the-call](stop-cancels-the-call.md) | done | ARCHITECTURE: Turns |
+| [streaming-and-parity](streaming-and-parity.md) | done | ARCHITECTURE: Providers and models |
+| [subscription-workers](subscription-workers.md) | done | ARCHITECTURE: Machines (harnesses); docs/machines.md (Claude Code and Codex) |
+| [summaries](summaries.md) | deferred: proposed, never approved | none; nothing is built |
+| [superagent](superagent.md) | done | ARCHITECTURE: Agents, Tools and approvals, The chat (recall) |
+| [the-company](the-company.md) | done | ARCHITECTURE: Tools and approvals (asks go up), Agents |
+| [thinking-levels](thinking-levels.md) | done | ARCHITECTURE: Providers and models |
+| [tool-call-duration](tool-call-duration.md) | done | The code (`duration_ms` on a tool result, migration 14) and the plan |
+| [ui-polish](ui-polish.md) | done | ARCHITECTURE: The web app |
+| [v1-roadmap](v1-roadmap.md) | done: phases A to E built, with deploy day's item 10 still waiting | The phase plans above |
+| [wake-timers](wake-timers.md) | done | ARCHITECTURE: Agents (waking later), Tools and approvals (`wake`) |
+| [workspace](workspace.md) | done | ARCHITECTURE: Accounts, orgs, teams, keys; The chat; The web app |
+| [workspaces-and-tools](workspaces-and-tools.md) | done | ARCHITECTURE: Tools and approvals (the sentinel), Machines |

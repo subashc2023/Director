@@ -1,6 +1,6 @@
 # Thinking levels per session
 
-Status: built (2026-11-13) on branch `direct-providers`, after message actions; awaiting review.
+Status: built (2026-11-13) on branch `direct-providers`, after message actions (3a33fae); now the default branch.
 The user asked
 "Did we remember to make the thinking levels available in the UI to change? Is that thinking level
 based on the provider? Some have 3 levels, some have 5". Nothing was missed (it was never asked

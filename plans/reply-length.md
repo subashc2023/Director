@@ -1,6 +1,6 @@
 # Reply length per session
 
-Status: built (2026-11-13) on branch `direct-providers`; awaiting review. The user asked "we can't
+Status: built (2026-11-13) on branch `direct-providers` (6dfadb5), now the default branch. The user asked "we can't
 choose model response length and stuff like that?" among UI fixes. The question is the request
 (as with thinking levels); this file records the decisions.
 

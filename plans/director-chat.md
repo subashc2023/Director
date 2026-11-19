@@ -1,6 +1,6 @@
 # Slice: Director chat (agent loop, tool calling, chat page)
 
-Status: **built, awaiting review**. The user asked on 2026-11-12 to build this in parallel with
+Status: **built and merged** (97a925e, 2026-11-12, with `plans/openrouter-supply.md`). The user asked on 2026-11-12 to build this in parallel with
 `plans/openrouter-supply.md`, so it was started without a separate approval round.
 Branch: `director-chat`, off `f692570`, merged with `openrouter-supply` at the end.
 

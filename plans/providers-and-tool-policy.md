@@ -1,6 +1,6 @@
 # Providers, keys in the app, tool policy, and the call table
 
-Status: built, awaiting review. Branch `providers`, off `ui-polish`. The user said "go ahead and get started",
+Status: built and merged (tool policy def6ff8, providers 5c14bc6, 2026-11-13). Branch `providers`, off `ui-polish`. The user said "go ahead and get started",
 so this plan is a record, not a proposal waiting for approval. One exception: multi-tenancy (point
 3) is a recommendation the user decides on; nothing of it is built here.
 

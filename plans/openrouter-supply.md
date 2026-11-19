@@ -1,6 +1,6 @@
 # Slice: OpenRouter supply (read-only)
 
-Status: **approved 2026-11-12, built, awaiting review**. Branch `openrouter-supply` (from `scaffold` at bda63fd).
+Status: **approved 2026-11-12, built and merged** (97a925e, into the Director chat's branch). Branch `openrouter-supply` (from `scaffold` at bda63fd).
 
 ## Amendments since approval
 
