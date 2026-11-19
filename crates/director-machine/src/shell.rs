@@ -578,7 +578,11 @@ pub(crate) mod tests {
     #[test]
     fn a_child_that_escapes_the_kill_with_the_output_open_doesnt_hold_the_call() {
         let dir = tempfile::tempdir().unwrap();
-        let command = "echo before; setsid sleep 30 & echo $! > pid.txt; echo after";
+        // The child writes its id once in its own session, and the command waits for that (5 s
+        // at most): a shell that exits first has its child killed before it escapes.
+        let command = "echo before; setsid sh -c 'echo $$ > pid.txt; exec sleep 30' & \
+                       for _ in $(seq 100); do [ -s pid.txt ] && break; sleep 0.05; done; \
+                       echo after";
         let started = Instant::now();
         let ran = run(&call(command, 10), dir.path(), &Shells::default(), "c1");
         assert!(
