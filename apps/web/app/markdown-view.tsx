@@ -75,7 +75,7 @@ function renderBlock(block: Block, key: number): ReactNode {
                 <tr key={index}>
                   {row.map((cell, column) => (
                     <td key={column} className={alignClass(block.align[column])}>
-                      {renderInlines(cell)}
+                      <div style={{ minWidth: `${Math.min(longestLine(cell), CELL_FLOOR)}ch` }}>{renderInlines(cell)}</div>
                     </td>
                   ))}
                 </tr>
@@ -87,6 +87,34 @@ function renderBlock(block: Block, key: number): ReactNode {
     case "rule":
       return <hr key={key} />;
   }
+}
+
+/**
+ * In characters, the narrowest a body cell gets while its text is longer: a table fits its box by
+ * narrowing columns down to their longest word, so a column of prose could end up a word per
+ * line. With this floor the table scrolls sideways instead. The header row doesn't wrap.
+ */
+const CELL_FLOOR = 20;
+
+/**
+ * The cell's longest line in characters, which on this monospace page is its width in `ch`.
+ * The floor is set on a block inside the cell: CSS 2.1 leaves `min-width` on a table cell
+ * undefined, while a block's always counts toward the cell's narrowest width.
+ */
+function longestLine(inlines: Inline[]): number {
+  let longest = 0;
+  let line = 0;
+  const walk = (nodes: Inline[]) => {
+    for (const node of nodes) {
+      if (node.kind === "text" || node.kind === "code") line += node.text.length;
+      else if (node.kind === "break") {
+        longest = Math.max(longest, line);
+        line = 0;
+      } else walk(node.children);
+    }
+  };
+  walk(inlines);
+  return Math.max(longest, line);
 }
 
 function alignClass(align: Align | undefined): string | undefined {

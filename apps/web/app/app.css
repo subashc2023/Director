@@ -2213,7 +2213,10 @@ tfoot :is(th, td) {
   overflow-wrap: normal;
 }
 
-/* Cells wrap only between words, so a wide table scrolls rather than squeezing its columns. */
+/*
+ * Cells wrap only between words, and a body cell is no narrower than its text up to 20 characters
+ * (markdown-view.tsx), so a wide table scrolls rather than squeezing its columns.
+ */
 .md table {
   width: auto;
   overflow-wrap: normal;
