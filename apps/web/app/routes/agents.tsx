@@ -12,7 +12,7 @@ import { reviewLabel } from "../entry-view";
 import { timeAgo } from "../format";
 import { errorText } from "../load";
 import { formatUsd } from "../money";
-import { ROLE_NAMES } from "../right-sidebar";
+import { ROLE_NAMES } from "../config-tab";
 import { useLoad, useShell } from "../shell-state";
 import type { UsableTeam } from "../teams";
 import { wikiHref } from "../wiki-list";
