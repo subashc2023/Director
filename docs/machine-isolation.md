@@ -18,7 +18,7 @@ may do it later.
 | Your profile: browser data, `~/.ssh`, cloud credentials | Readable by its shell | Out of reach, unless a share or a drive grant includes it |
 | Folders you didn't share | Readable by its shell | Out of reach, unless that drive's own permissions let every user in |
 | `machine.json` (the token, the shares, the shell switch) | Its shell can change it, and the change applies within 2 seconds | Read-only to it: only an administrator changes it |
-| The program itself | Its shell can replace it | Only an administrator can |
+| The program itself | Its shell can replace it, and so can Update on the Machines page | Only an administrator can: Update is refused, so update it at the computer |
 | Its machine token | Readable by its shell | Still readable: the program has to read it. Someone holding it can pose as this machine to the server: see what your chats send it and answer falsely, but not touch the computer. |
 
 **Whole drives.** You may share a whole drive. Its owner's account is then granted that drive,

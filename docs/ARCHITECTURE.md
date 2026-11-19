@@ -786,5 +786,8 @@ it), with its tables in `db.rs` migrations and its types in `bindings/`.
   75 s of silence) and runs chats' file tools and shell in the folders shared on it
   (`plans/organizations-and-machines.md`). Phase C (`plans/machines-as-supply.md`) has it offer a
   model server it reaches as supply, and it runs its owner's MCP servers
-  (`plans/mcp-on-machines.md`), and its harnesses (below).
+  (`plans/mcp-on-machines.md`), and its harnesses (below). Its hello says which build it runs,
+  and Update on the Machines page has it fetch the server's build on its token, check it, and
+  restart in place (`Op::Update`, `director-machine/src/update.rs`,
+  `plans/machine-self-update.md`).
 - **TUI.** Another HTTP client, in its own crate.

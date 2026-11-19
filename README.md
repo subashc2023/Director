@@ -438,6 +438,28 @@ that already exists. The server must be `https://`, or plain
 once, its chats lose their folders, and every chat whose model ran on it, a teammate's too,
 needs another; the program then exits saying so.
 
+**Updating it.** Each online machine's row in Settings → Machines says whether it runs this
+server's build: **Up to date**, **Out of date** with **Update**, or **Update by hand once** for a
+program from before updates, which can't update itself. **Update all** shows when two or more
+are out of date; it does them one at a time and stops at the first that fails or isn't back
+within a minute.
+- **What Update does:** the machine fetches the server's build with its own token and checks its
+  SHA-256. It runs the new file once (`director-machine version` prints a program's build), keeps
+  the old program beside it as `director-machine.old` (`director-machine.exe.old` on Windows), and
+  restarts on the new one in place. On Linux and macOS that's the same process, so a systemd
+  unit, a terminal or tmux keeps it. On Windows it starts the new program in the same window and
+  exits.
+- **Where it's refused:** wherever the server couldn't already replace the program through the
+  shell. That's with the shell off, while it's locked (unlock first), and where the program's
+  folder isn't writable by the user it runs as. An isolated install (see Running it as its own
+  user) is updated at the computer, as an administrator.
+- **What it stops:** running commands, background jobs, harness runs, Python sessions and
+  terminals. If any are running, the page says which and asks first.
+- **A machine with a lock comes back locked,** as after any restart.
+- **Going back:** put `director-machine.old` back in the program's place and restart it.
+- **For the operator:** machines fetch from `/api/machine/download/{target}` with their token.
+  The limit on public requests doesn't count those.
+
 ### Models on a machine
 
 A machine can also offer a model server it reaches to your chats: Ollama, llama.cpp's server,
@@ -572,7 +594,7 @@ at the computer, so a stolen login or a compromised server can't open it.
   without one.
 - **A removed passkey still opens** the machines that pinned it, until `lock on` runs there
   again. After removing a lost one, run it on each machine.
-- **It locks again** on a restart, on `lock on` (even with nothing changed), when its lock
+- **It locks again** on a restart (an update's too), on `lock on` (even with nothing changed), when its lock
   settings change, on Lock now, or when the window ends. The window is measured on the machine's
   own clock. Lock now, `lock on` and a settings change also stop the shells running and end the
   Python sessions and terminals.
@@ -582,8 +604,9 @@ at the computer, so a stolen login or a compromised server can't open it.
   shows the lock as off.
 - **The lock is only as good as the program enforcing it.** A program downloaded from the server
   is whatever the server sent, and a compromised server could send one that ignores the lock.
-  On a machine that must hold against its server, build the program from source, or keep a copy
-  you checked.
+  Update installs the server's build too, though only while the machine is unlocked, as its
+  shell could anyway. On a machine that must hold against its server, build the program from
+  source, or keep a copy you checked, and turn its shell off.
 
 ### Running it as its own user
 
