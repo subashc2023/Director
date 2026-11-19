@@ -2757,11 +2757,10 @@ mod tests {
             got[2].1
         );
         assert!(got.iter().all(|(_, _, is_error)| *is_error));
-        // A denied tool stays offered; a hidden one doesn't.
+        // Neither a denied tool nor a hidden one is offered.
         assert_eq!(
             h.request_tools(0).unwrap(),
             [
-                "history_search",
                 "history_read",
                 "wiki_list",
                 "wiki_read",

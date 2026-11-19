@@ -2165,20 +2165,9 @@ mod tests {
         h.chat.wait_idle().await;
 
         assert_eq!(git(&["log", "-1", "--format=%s"]), "Add notes\n");
+        // Its type's tools alone: the rest of their toolsets are denied, so not offered.
         let offered = h.request_tools(2).unwrap();
-        assert_eq!(
-            offered,
-            [
-                "files_list",
-                "files_read",
-                "files_search",
-                "files_write",
-                "files_edit",
-                "shell_run",
-                "shell_start",
-                "shell_stop"
-            ]
-        );
+        assert_eq!(offered, ["files_read", "files_search", "shell_run"]);
         let (_, listed) = call(
             &app(&h),
             Method::GET,
