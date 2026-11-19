@@ -2,6 +2,8 @@
 //! retries.
 
 use super::*;
+use crate::chat_store::CompactionSource;
+use crate::compaction::{Made, Transcript};
 
 /// What the session's next model call is made from, read as one: its branch's system prompt and
 /// tools (`request_head`), its history, and its settings. The turn and `Chat::next_request` both
@@ -215,10 +217,10 @@ impl Turn<'_> {
     }
 
     /// Compacts the branch (`compaction`): the session's model summarizes all but its newest
-    /// entries, and the summary is stored in their place with a fresh system prompt. The summary
-    /// streams like a reply. `window`: the model's, which the request must fit; `focus`: what
-    /// the user asked the summary to keep; `tokens_before`: the estimate that set it off. A
-    /// summary call that replies is counted in `stats`, and in the spend, summary or not.
+    /// entries from their transcript (`summarize_transcript`), and the summary is stored in their
+    /// place with a fresh system prompt. `window`: the model's, which each call must fit;
+    /// `focus`: what the user asked the summary to keep; `tokens_before`: the estimate that set
+    /// it off. Every call it makes is counted in `stats` and in the spend, summary or not.
     pub(super) async fn compact(
         &self,
         settings: &sessions::Settings,
@@ -232,75 +234,26 @@ impl Turn<'_> {
             .db
             .call(move |conn| chat_store::compaction_source(conn, session))
             .await?;
-        let Some(source) = source else {
+        let Some(mut source) = source else {
             return Ok(Compacted::NothingToDo);
         };
-        let output_limit = settings.options.output_limit();
-        let (request, omitted) = compaction::request(
-            source.previous.as_deref(),
-            &source.transcript,
-            focus,
+        let by = Summarizer {
+            route: route.clone(),
+            model: settings.model.clone(),
             window,
-            output_limit,
-        );
-        let prompt_chars = compaction::SUMMARY_PROMPT.chars().count() + request.chars().count();
-        let prompt_tokens = compaction::tokens(prompt_chars);
-        if let Err(why) = self
-            .reserve(
-                settings,
-                (route, &settings.model),
-                prompt_tokens,
-                output_limit,
-            )
-            .await?
-        {
-            return Ok(Compacted::Refused(why));
-        }
-        let messages = [
-            Message::System(compaction::SUMMARY_PROMPT.to_owned()),
-            Message::User(request),
-        ];
-        let on_delta = |delta: Delta<'_>| {
-            self.live.send_modify(|live| match delta {
-                Delta::Thinking(more) => live.thinking.push_str(more),
-                Delta::Text(more) => live.text.push_str(more),
-            });
+            options: call_options(session, settings),
         };
-        let call = Call {
-            model: &settings.model,
-            options: CallOptions {
-                conversation: Some(session),
-                ..settings.options
-            },
-            messages: &messages,
-            tools: &[],
-            on_delta: &on_delta,
+        let summarized = self
+            .summarize_transcript(settings, &by, &mut source, focus, stats)
+            .await?;
+        let (reply, made) = match summarized {
+            Ok(summarized) => summarized,
+            Err(ended) => return Ok(ended),
         };
-        let reply = match self.call_model(route, &call).await? {
-            Called::Replied(reply) => reply,
-            Called::Cut { .. } => {
-                let why = format!(
-                    "{} while compacting; nothing was compacted, and the summary call's cost \
-                     wasn't reported.",
-                    stop_reason(self.stop).stopped()
-                );
-                notice(self.db, session, why).await?;
-                return Ok(Compacted::Stopped);
-            }
-            Called::Stopped => return Ok(Compacted::Stopped),
-            Called::Failed(err) => {
-                return Ok(Compacted::Failed(format!("the summary call failed: {err}")));
-            }
-        };
-        stats.count(reply.cost);
+        let route = &by.route;
         let (team, provider) = (route.team.id, route.provider.id);
         let machine = route.machine.as_ref().map(|machine| machine.id);
-        let summary = reply
-            .text
-            .as_deref()
-            .map(str::trim)
-            .filter(|text| !text.is_empty());
-        let Some(summary) = summary else {
+        let Some(summary) = written(&reply) else {
             let why = format!(
                 "the model wrote no summary (finish reason: {:?})",
                 reply.finish_reason
@@ -329,7 +282,7 @@ impl Turn<'_> {
                 .await?;
             return Ok(Compacted::Failed(why));
         };
-        let mut text = compaction::entry_text(summary, &source.transcript, omitted);
+        let mut text = compaction::entry_text(summary, &source.transcript, made);
         if reply.finish_reason == FinishReason::Length {
             text.push_str("\n\n(The summary was cut off at the reply's token limit.)");
         }
@@ -364,6 +317,322 @@ impl Turn<'_> {
         self.live.send_modify(|live| live.entry = Some(id));
         Ok(Compacted::Done)
     }
+
+    /// Summarizes `source`'s transcript on `by`, leaving nothing out: in one call when it fits,
+    /// else with its longest tool results shortened first (`shorten`), else in parts, each call
+    /// updating the summary of the parts before it. The calls before the last are paid for as
+    /// they end (`pay_for`); the last one's reply is returned with how it was made, for the
+    /// compaction entry. `Err` with how the compaction ended when it couldn't be made.
+    async fn summarize_transcript(
+        &self,
+        settings: &sessions::Settings,
+        by: &Summarizer,
+        source: &mut CompactionSource,
+        focus: Option<&str>,
+        stats: &mut TurnStats,
+    ) -> rusqlite::Result<Result<(Completion, Made), Compacted>> {
+        let paid_as = format!("compaction-{}", source.first_kept);
+        let output_limit = by.options.output_limit();
+        let previous = source.previous.as_deref();
+        let previous_tokens = previous.map_or(0, |text| compaction::tokens(text.len()));
+        let whole = compaction::room(by.window, output_limit, previous_tokens, focus);
+        let mut made = Made::default();
+        let long = (source.transcript).to_shorten(whole, compaction::result_room(by.window));
+        if !long.is_empty() {
+            let shortened = self
+                .shorten(
+                    settings,
+                    by,
+                    (&mut source.transcript, &long),
+                    &paid_as,
+                    stats,
+                )
+                .await?;
+            match shortened {
+                Ok(shortened) => made.shortened = shortened,
+                Err(ended) => return Ok(Err(ended)),
+            }
+        }
+        let text = source.transcript.text();
+        let parts = if compaction::tokens(text.chars().count()) <= whole {
+            vec![text]
+        } else {
+            // Each part's summary to update is the parts' before it, as long as a reply.
+            let previous = previous_tokens.max(output_limit);
+            let room = compaction::room(by.window, output_limit, previous, focus);
+            if room < compaction::MIN_PART_TOKENS {
+                return Ok(Err(Compacted::Failed(format!(
+                    "{}'s window of {} tokens is too small to summarize this conversation in \
+                     parts",
+                    by.model, by.window
+                ))));
+            }
+            let room = usize::try_from(room).unwrap_or(usize::MAX);
+            source.transcript.parts(room.saturating_mul(4))
+        };
+        made.parts = parts.len();
+        let (last, earlier) = parts
+            .split_last()
+            .expect("a whole transcript, or one too long for one call, has a part");
+        let mut summary = previous.map(str::to_owned);
+        for (n, part) in earlier.iter().enumerate() {
+            let request = compaction::request(summary.as_deref(), part, focus);
+            let reply = match self
+                .summary_call(settings, by, request, &paid_as, stats)
+                .await?
+            {
+                Ok(reply) => reply,
+                Err(ended) => return Ok(Err(ended)),
+            };
+            self.pay_for(by, &paid_as, Spent::of(&reply)).await?;
+            let Some(text) = written(&reply) else {
+                return Ok(Err(Compacted::Failed(format!(
+                    "the model wrote no summary of part {} of {} (finish reason: {:?})",
+                    n + 1,
+                    parts.len(),
+                    reply.finish_reason
+                ))));
+            };
+            summary = Some(text.to_owned());
+        }
+        let request = compaction::request(summary.as_deref(), last, focus);
+        let reply = self
+            .summary_call(settings, by, request, &paid_as, stats)
+            .await?;
+        Ok(reply.map(|reply| (reply, made)))
+    }
+
+    /// Summarizes the long tool results at `lines` of `transcript` on their own, on `by` at its
+    /// lowest thinking level, `fanout::IN_FLIGHT` at a time (`fanout::run_calls`), holding their
+    /// worst case together first as `llm_map` does. Each that comes back with a summary is shown
+    /// by it from then on; one whose call failed stays whole, for the parts to carry. Paid for
+    /// in one row as `paid_as`. Ok with how many were shortened.
+    async fn shorten(
+        &self,
+        settings: &sessions::Settings,
+        by: &Summarizer,
+        (transcript, lines): (&mut Transcript, &[usize]),
+        paid_as: &str,
+        stats: &mut TurnStats,
+    ) -> rusqlite::Result<Result<usize, Compacted>> {
+        let (lines, items): (Vec<usize>, Vec<String>) = lines
+            .iter()
+            .filter_map(|&line| Some((line, transcript.result_request(line)?)))
+            .unzip();
+        let prompt = compaction::tokens(compaction::RESULT_PROMPT.len());
+        let prompt_tokens = items.iter().fold(0u32, |sum, item| {
+            sum.saturating_add(prompt.saturating_add(compaction::tokens(item.len())))
+        });
+        let calls = u32::try_from(items.len()).unwrap_or(u32::MAX);
+        let output_tokens = calls.saturating_mul(compaction::RESULT_SUMMARY_TOKENS);
+        let held = self
+            .reserve(
+                settings,
+                (&by.route, &by.model),
+                prompt_tokens,
+                output_tokens,
+            )
+            .await?;
+        if let Err(why) = held {
+            return Ok(Err(Compacted::Refused(why)));
+        }
+        let options = CallOptions {
+            effort: self.inference.lowest_effort(&by.route, &by.model).await,
+            max_output_tokens: Some(compaction::RESULT_SUMMARY_TOKENS),
+            conversation: Some(self.session),
+        };
+        let ran = fanout::run_calls(
+            Arc::clone(self.inference),
+            (by.route.clone(), by.model.clone(), options),
+            (Arc::from(compaction::RESULT_PROMPT), items, false),
+            self.stop.clone(),
+        )
+        .await;
+        let spent = Spent {
+            calls: ran.calls,
+            unpriced: ran.unpriced,
+            cost: ran.cost,
+            prompt_tokens: ran.prompt_tokens,
+            completion_tokens: ran.completion_tokens,
+        };
+        stats.count_many(spent.calls, spent.unpriced, spent.cost);
+        if spent.calls > 0 {
+            self.pay_for(by, paid_as, spent).await?;
+        }
+        if let Some(reason) = stop_asked(self.stop) {
+            let why = format!(
+                "{} while compacting; nothing was compacted.",
+                reason.stopped()
+            );
+            notice(self.db, self.session, why).await?;
+            return Ok(Err(Compacted::Stopped));
+        }
+        let mut shortened = 0;
+        for (line, outcome) in lines.into_iter().zip(ran.outcomes) {
+            match outcome {
+                crate::fanout::Outcome::Done(Value::String(summary))
+                    if !summary.trim().is_empty() =>
+                {
+                    transcript.shorten(line, &summary);
+                    shortened += 1;
+                }
+                other => {
+                    let session = self.session;
+                    tracing::warn!(session, ?other, "a long tool result wasn't shortened");
+                }
+            }
+        }
+        Ok(Ok(shortened))
+    }
+
+    /// A summary call of `request` on `by`, holding its worst case first. Its summary streams
+    /// like a reply. `Err` with how the compaction ended when the budget can't hold it, Stop
+    /// came (a cut call is paid for as `paid_as`), or it failed.
+    async fn summary_call(
+        &self,
+        settings: &sessions::Settings,
+        by: &Summarizer,
+        request: String,
+        paid_as: &str,
+        stats: &mut TurnStats,
+    ) -> rusqlite::Result<Result<Completion, Compacted>> {
+        let prompt_chars = compaction::SUMMARY_PROMPT.chars().count() + request.chars().count();
+        let prompt_tokens = compaction::tokens(prompt_chars);
+        let output_limit = by.options.output_limit();
+        let held = self
+            .reserve(
+                settings,
+                (&by.route, &by.model),
+                prompt_tokens,
+                output_limit,
+            )
+            .await?;
+        if let Err(why) = held {
+            return Ok(Err(Compacted::Refused(why)));
+        }
+        let messages = [
+            Message::System(compaction::SUMMARY_PROMPT.to_owned()),
+            Message::User(request),
+        ];
+        let on_delta = |delta: Delta<'_>| {
+            self.live.send_modify(|live| match delta {
+                Delta::Thinking(more) => live.thinking.push_str(more),
+                Delta::Text(more) => live.text.push_str(more),
+            });
+        };
+        let call = Call {
+            model: &by.model,
+            options: by.options,
+            messages: &messages,
+            tools: &[],
+            on_delta: &on_delta,
+        };
+        Ok(match self.call_model(&by.route, &call).await? {
+            Called::Replied(reply) => {
+                stats.count(reply.cost);
+                Ok(reply)
+            }
+            Called::Cut { cost } => {
+                stats.count(cost);
+                self.pay_for(by, paid_as, Spent::cut(cost)).await?;
+                let unreported = match cost {
+                    Some(_) => "",
+                    None => ", and the summary call's cost wasn't reported",
+                };
+                let why = format!(
+                    "{} while compacting; nothing was compacted{unreported}.",
+                    stop_reason(self.stop).stopped()
+                );
+                notice(self.db, self.session, why).await?;
+                Err(Compacted::Stopped)
+            }
+            Called::Stopped => Err(Compacted::Stopped),
+            Called::Failed(err) => {
+                Err(Compacted::Failed(format!("the summary call failed: {err}")))
+            }
+        })
+    }
+
+    /// Records `spent` on `by`'s calls for a compaction as a tool's paid work, `paid_as`
+    /// (`tool_spend`), and lets go of the hold they made.
+    async fn pay_for(&self, by: &Summarizer, paid_as: &str, spent: Spent) -> rusqlite::Result<()> {
+        let session = self.session;
+        let (call_id, model) = (paid_as.to_owned(), by.model.clone());
+        let (team, provider) = (by.route.team.id, by.route.provider.id);
+        let machine = by.route.machine.as_ref().map(|machine| machine.id);
+        self.db
+            .call(move |conn| {
+                let tx = conn.transaction()?;
+                let spend = budget::ToolSpend {
+                    call_id: &call_id,
+                    team: Some(team),
+                    provider,
+                    model: Some(&model),
+                    machine,
+                    calls: spent.calls,
+                    unpriced_calls: spent.unpriced,
+                    cost: spent.cost,
+                    prompt_tokens: Some(spent.prompt_tokens),
+                    completion_tokens: Some(spent.completion_tokens),
+                };
+                budget::record_tool_spend(&tx, session, &spend)?;
+                budget::release(&tx, session)?;
+                tx.commit()
+            })
+            .await
+    }
+}
+
+/// The model a compaction's calls go to, and how they are made.
+pub(super) struct Summarizer {
+    pub(super) route: Route,
+    pub(super) model: String,
+    /// Its window, which each call must fit.
+    pub(super) window: u32,
+    /// The summary calls'; the long results' calls take its lowest thinking level.
+    pub(super) options: CallOptions,
+}
+
+/// What some of a compaction's calls cost (`Turn::pay_for`).
+struct Spent {
+    calls: u32,
+    /// Of `calls`, those that came with no cost.
+    unpriced: u32,
+    cost: UsdNanos,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+}
+
+impl Spent {
+    fn of(reply: &Completion) -> Spent {
+        Spent {
+            calls: 1,
+            unpriced: u32::from(reply.cost.is_none()),
+            cost: reply.cost.unwrap_or(UsdNanos::ZERO),
+            prompt_tokens: reply.prompt_tokens.map_or(0, u64::from),
+            completion_tokens: reply.completion_tokens.map_or(0, u64::from),
+        }
+    }
+
+    /// A call Stop cut, which reported no tokens.
+    fn cut(cost: Option<UsdNanos>) -> Spent {
+        Spent {
+            calls: 1,
+            unpriced: u32::from(cost.is_none()),
+            cost: cost.unwrap_or(UsdNanos::ZERO),
+            prompt_tokens: 0,
+            completion_tokens: 0,
+        }
+    }
+}
+
+/// A summary call's summary: its text, trimmed; `None` when it wrote none.
+fn written(reply: &Completion) -> Option<&str> {
+    reply
+        .text
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
 }
 
 /// Where a session's calls go (its team, its provider and its model's machine), or the notice
@@ -477,10 +746,11 @@ mod tests {
     use super::*;
     use crate::budget::AgentBudget;
     use crate::chat::test_support::{
-        SEARCH, SESSION, STOPPED_UNPRICED, agent_budget, app, assert_valid, brief_by_hand, call,
-        calls_reply, delta, flagged, gated, harness, harness_limited, hire, kinds, make_foreman,
-        notice_text, paused_of, read_prices_from_the_fake, results, retrying_after, review_reply,
-        streams_then_holds, text_reply, text_reply_with_tokens, until, usd, vendor_model_prices,
+        Harness, SEARCH, SESSION, STOPPED_UNPRICED, agent_budget, app, assert_valid, brief_by_hand,
+        call, calls_reply, delta, flagged, gated, harness, harness_limited, hire, kinds,
+        make_foreman, notice_text, paused_of, prices_with_windows, read_prices_from_the_fake,
+        results, retrying_after, review_reply, streams_then_holds, text_reply,
+        text_reply_with_tokens, until, usd, vendor_model_prices,
     };
     use crate::chat_completions::fake::Reply;
     use crate::openrouter::OpenRouter;
@@ -1147,6 +1417,209 @@ mod tests {
              tokens > 200000 maximum"
         );
         assert_eq!(h.fake.seen().len(), 4);
+    }
+
+    /// Stores steps of the agent's in `SESSION` by hand: for each of `results`, a reply calling
+    /// `shell_run` and its result of that many tokens.
+    fn insert_steps(conn: &rusqlite::Connection, results: &[usize]) -> rusqlite::Result<()> {
+        for (i, &tokens) in results.iter().enumerate() {
+            let call = ToolCall {
+                id: format!("s{i}"),
+                name: "shell_run".into(),
+                arguments: "{}".into(),
+            };
+            let reply = Completion {
+                tool_calls: vec![call.clone()],
+                ..cut_reply(&Live::default(), "vendor/model", None)
+            };
+            chat_store::insert_assistant(conn, SESSION, None, "openrouter", None, &reply)?;
+            let output = Outcome::ok("r".repeat(tokens * 4));
+            chat_store::insert_tool_result(conn, SESSION, &call, &output, None)?;
+        }
+        Ok(())
+    }
+
+    /// A chat on `vendor/model` with a 40k window, past the 23,616 tokens that leave its reply
+    /// room: "Go.", answered; three steps with results of 5,000 tokens and twenty of 1,500, which
+    /// a compaction summarizes; then "next" and a reply of 21,000 tokens, which it keeps. Its
+    /// summary call fits 27,000 tokens of them, a part 19,000.
+    async fn long_steps_on_a_small_window(script: Vec<Reply>) -> Harness {
+        let mut replies = vec![
+            prices_with_windows(&[("vendor/model", 40_000)]),
+            text_reply("On it."),
+        ];
+        replies.extend(script);
+        let mut h = harness(replies).await;
+        read_prices_from_the_fake(&mut h);
+        h.say("Go.").await;
+        h.db.call(|conn| {
+            let mut results = vec![5_000; 3];
+            results.extend([1_500; 20]);
+            insert_steps(conn, &results)?;
+            chat_store::insert_user(conn, SESSION, "next", None)?;
+            let answer = cut_reply(&Live::default(), "vendor/model", None);
+            let answer = Completion {
+                text: Some("a".repeat(84_000)),
+                ..answer
+            };
+            chat_store::insert_assistant(conn, SESSION, None, "openrouter", None, &answer)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        h
+    }
+
+    /// The `tool_spend` rows of `SESSION`: call id, model, calls, unpriced calls and cost.
+    async fn compaction_spend(h: &Harness) -> Vec<(String, String, i64, i64, i64)> {
+        h.db.call(|conn| {
+            conn.prepare(
+                "SELECT call_id, model, calls, unpriced_calls, cost_nanos FROM tool_spend
+                 WHERE session_id = ?1 ORDER BY id",
+            )?
+            .query_map([SESSION], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })?
+            .collect()
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn on_a_small_window_long_results_are_shortened_first_then_summarized_in_parts() {
+        let h = long_steps_on_a_small_window(vec![
+            text_reply("Short."),
+            text_reply("Short."),
+            text_reply("Short."),
+            text_reply("Part one."),
+            text_reply("Summary."),
+        ])
+        .await;
+        h.chat.compact(h.user, SESSION, None).await.unwrap();
+        h.chat.wait_for_turn(SESSION).await;
+
+        // `seen` holds the fake's lock, which `request_messages` takes too.
+        let bodies: Vec<Value> = h.fake.seen().iter().map(|seen| seen.body.clone()).collect();
+        assert_eq!(bodies.len(), 7, "the prices, Go., three results, two parts");
+        // The three results of 5,000 tokens, each on its own, at the shortened reply's limit.
+        for body in &bodies[2..5] {
+            let messages = &body["messages"];
+            assert_eq!(messages[0]["content"], compaction::RESULT_PROMPT);
+            let item = format!(
+                "<tool-call>\nshell_run {{}}\n</tool-call>\n<tool-result>\n{}\n</tool-result>",
+                "r".repeat(20_000)
+            );
+            assert_eq!(messages[1]["content"], item.as_str());
+            assert_eq!(body["max_completion_tokens"], 1_000);
+            assert!(body.get("tools").is_none());
+        }
+        // Then two parts, the second updating the first's summary, and nothing left out.
+        assert_eq!(
+            bodies[5]["messages"][0]["content"],
+            compaction::SUMMARY_PROMPT
+        );
+        let first = bodies[5]["messages"][1]["content"].as_str().unwrap();
+        assert!(first.starts_with("<conversation>\n[User]: Go.\n[Assistant]: On it.\n"));
+        assert_eq!(
+            first
+                .matches("[Tool result, shortened; the agent saw it whole] shell_run: Short.")
+                .count(),
+            3
+        );
+        let second = bodies[6]["messages"][1]["content"].as_str().unwrap();
+        assert!(second.starts_with("<previous-summary>\nPart one.\n</previous-summary>\n\n"));
+        assert!(second.ends_with("[User]: next\n</conversation>"));
+        let whole = |part: &str| part.matches(&"r".repeat(6_000)).count();
+        assert_eq!(
+            whole(first) + whole(second),
+            20,
+            "every short result, whole"
+        );
+
+        let entries = h.full_transcript_of(SESSION).await;
+        let ChatEntry::Compaction {
+            summary,
+            first_kept_id,
+            ..
+        } = &entries[entries.len() - 2]
+        else {
+            panic!("expected the compaction");
+        };
+        assert_eq!(
+            summary,
+            &format!(
+                "Summary.\n\n(Summarized in 2 parts, with 3 long tool results shortened first, so \
+                 some detail may be missing.){}",
+                compaction::RECALL_NOTE
+            )
+        );
+        // The calls before the last are paid for as a tool's work; the last, on the entry.
+        let paid_as = format!("compaction-{first_kept_id}");
+        assert_eq!(
+            compaction_spend(&h).await,
+            [
+                (paid_as.clone(), "vendor/model".into(), 3, 0, 3 * 12_500),
+                (paid_as, "vendor/model".into(), 1, 0, 12_500),
+            ]
+        );
+        let (_, context) = call(
+            &app(&h),
+            Method::GET,
+            &format!("/sessions/{SESSION}/context"),
+            None,
+        )
+        .await;
+        assert_eq!(
+            context["spend"]["model_calls"], 30,
+            "25 replies, the compaction, and the 4 calls before it"
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_while_shortening_stores_nothing_and_pays_for_the_calls_made() {
+        let g = gated(vec![
+            text_reply("Short."),
+            text_reply("Short."),
+            text_reply("Short."),
+        ]);
+        let h = long_steps_on_a_small_window(g.replies).await;
+        h.chat.compact(h.user, SESSION, None).await.unwrap();
+        for i in 0..3 {
+            g.arrived.wait(i).await;
+        }
+        g.gates[0].notify_one();
+        // Time for the released reply to land; the others hold until they are cut.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        h.chat.stop(h.user, SESSION).await.unwrap();
+        h.ended(SESSION).await;
+
+        let entries = h.full_transcript_of(SESSION).await;
+        assert_eq!(
+            notice_text(entries.last().unwrap()),
+            "Stopped while compacting; nothing was compacted."
+        );
+        assert!(
+            !entries
+                .iter()
+                .any(|entry| matches!(entry, ChatEntry::Compaction { .. }))
+        );
+        let spent = compaction_spend(&h).await;
+        assert_eq!(
+            spent
+                .iter()
+                .map(|row| (row.2, row.3, row.4))
+                .collect::<Vec<_>>(),
+            [(3, 2, 12_500)],
+            "the finished call, and the two cut, unpriced"
+        );
+        assert_eq!(h.fake.seen().len(), 5, "no summary call");
     }
 
     #[tokio::test]

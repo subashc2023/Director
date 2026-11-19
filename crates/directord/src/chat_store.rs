@@ -1196,11 +1196,12 @@ pub fn compaction_source(
         kind: String,
         text: Option<String>,
         tool_calls: Option<String>,
+        tool_call_id: Option<String>,
         tool_name: Option<String>,
     }
     let rows: Vec<Row> = conn
         .prepare_cached(&format!(
-            "{PATH} SELECT id, kind, text, tool_calls, tool_name, {ENTRY_CHARS}
+            "{PATH} SELECT id, kind, text, tool_calls, tool_name, {ENTRY_CHARS}, tool_call_id
              FROM chat_entries WHERE id IN path AND id >= ?2 AND kind NOT IN {NOT_MESSAGES}
              ORDER BY id"
         ))?
@@ -1216,6 +1217,7 @@ pub fn compaction_source(
                 kind,
                 text: row.get(2)?,
                 tool_calls: row.get(3)?,
+                tool_call_id: row.get(6)?,
                 tool_name: row.get(4)?,
             })
         })?
@@ -1234,6 +1236,7 @@ pub fn compaction_source(
                 transcript.assistant(text, &calls);
             }
             "tool_result" => transcript.result(
+                row.tool_call_id.as_deref().unwrap_or_default(),
                 row.tool_name.as_deref().unwrap_or_default(),
                 text.unwrap_or_default(),
             ),
@@ -2833,7 +2836,7 @@ mod tests {
                 let source = compaction_source(conn, S)?.expect("something to summarize");
                 assert_eq!(source.first_kept, 5);
                 assert_eq!(source.previous, None);
-                let (request, _) = compaction::request(None, &source.transcript, None, 1 << 20, 0);
+                let request = compaction::request(None, &source.transcript.text(), None);
                 // Offered now in other words than the system entry froze: this build's go.
                 let mut calculate = spec("calculate");
                 calculate.description = "Newer words.".into();

@@ -24,6 +24,13 @@ impl TurnStats {
             None => self.unpriced_calls += 1,
         }
     }
+
+    /// Counts `calls` model calls, `unpriced` of which reported no cost, that cost `cost`.
+    pub(super) fn count_many(&mut self, calls: u32, unpriced: u32, cost: UsdNanos) {
+        self.model_calls = self.model_calls.saturating_add(calls);
+        self.unpriced_calls = self.unpriced_calls.saturating_add(unpriced);
+        self.cost = self.cost.checked_add(cost).unwrap_or(self.cost);
+    }
 }
 
 /// A call that waited for a decision and was just allowed, and by whom.

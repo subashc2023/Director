@@ -782,13 +782,19 @@ pub(super) fn vendor_model_prices() -> Reply {
 
 /// OpenRouter's catalog with `models`, each priced as `vendor/model` is.
 pub(super) fn prices_of(models: &[&str]) -> Reply {
+    let windows: Vec<(&str, u32)> = models.iter().map(|&id| (id, 200_000)).collect();
+    prices_with_windows(&windows)
+}
+
+/// `prices_of`, each model with its window.
+pub(super) fn prices_with_windows(models: &[(&str, u32)]) -> Reply {
     let data: Vec<Value> = models
         .iter()
-        .map(|id| {
+        .map(|(id, window)| {
             json!({
                 "id": id,
                 "name": "Vendor Model",
-                "context_length": 200000,
+                "context_length": window,
                 "architecture": { "input_modalities": ["text"], "output_modalities": ["text"] },
                 "pricing": { "prompt": "0.000001", "completion": "0.000005" },
                 "supported_parameters": ["tools"],
