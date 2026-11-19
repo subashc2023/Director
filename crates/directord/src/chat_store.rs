@@ -608,18 +608,7 @@ pub fn insert_tool_result(
 /// wrote it (`from_session_id`), and neither does another tool's result, which can echo what the
 /// model wrote: a command that prints its input, a file it wrote and read back.
 pub fn url_seen(conn: &Connection, session: i64, forms: &[String]) -> rusqlite::Result<bool> {
-    let chats: Vec<i64> = conn
-        .prepare_cached(
-            "WITH RECURSIVE up(id) AS (
-                 SELECT ?1
-                 UNION ALL
-                 SELECT s.parent_id FROM chat_sessions s JOIN up ON s.id = up.id
-                 WHERE s.parent_id IS NOT NULL
-             )
-             SELECT id FROM up",
-        )?
-        .query_map([session], |row| row.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
+    let chats = crate::sessions::ancestors(conn, session)?;
     let mut users = conn.prepare_cached(&format!(
         "{PATH} SELECT EXISTS (SELECT 1 FROM chat_entries
                                WHERE id IN path AND kind = 'user' AND from_session_id IS NULL

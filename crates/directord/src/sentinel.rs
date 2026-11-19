@@ -44,7 +44,7 @@ use crate::inference::Inference;
 use crate::money::UsdNanos;
 use crate::openrouter::INFERENCE_KEY_VAR;
 use crate::providers;
-use crate::sessions::Settings;
+use crate::sessions::{self, Settings};
 use crate::tools;
 
 /// The reasoning model that judges a call.
@@ -1008,18 +1008,7 @@ fn review_input(
     folders: Vec<String>,
     machine: Option<i64>,
 ) -> rusqlite::Result<ReviewInput> {
-    let chats: Vec<i64> = conn
-        .prepare_cached(
-            "WITH RECURSIVE up(id) AS (
-                 SELECT ?1
-                 UNION ALL
-                 SELECT s.parent_id FROM chat_sessions s JOIN up ON s.id = up.id
-                 WHERE s.parent_id IS NOT NULL
-             )
-             SELECT id FROM up",
-        )?
-        .query_map([session], |row| row.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
+    let chats = sessions::ancestors(conn, session)?;
     // Newest first across the chats: entry ids grow with time, whichever chat they are in.
     let mut newest: Vec<(i64, String)> = Vec::new();
     for chat in chats {

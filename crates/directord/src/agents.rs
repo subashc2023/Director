@@ -14,7 +14,7 @@ use crate::chat_store::{self, PATH};
 use crate::ledger::SPEND;
 use crate::machines::{self, OnMachine, SharedMachine};
 use crate::money::UsdNanos;
-use crate::sessions::{AgentRef, Paused, Role};
+use crate::sessions::{self, AgentRef, Paused, Role};
 
 /// Most levels of agents below a foreman: managers on the first five, workers on any of the six.
 /// Budgets roll up the tree and are checked before every call, so depth doesn't widen spend.
@@ -48,17 +48,9 @@ pub fn check_depth(depth: u32, role: Role) -> Result<(), String> {
 
 /// How many agents are above session `id`: 0 for a foreman or a plain chat.
 pub fn depth(conn: &Connection, id: i64) -> rusqlite::Result<u32> {
-    conn.query_row(
-        "WITH RECURSIVE up(id, depth) AS (
-             SELECT parent_id, 1 FROM chat_sessions WHERE id = ?1 AND parent_id IS NOT NULL
-             UNION ALL
-             SELECT s.parent_id, up.depth + 1 FROM chat_sessions s JOIN up ON s.id = up.id
-             WHERE s.parent_id IS NOT NULL
-         )
-         SELECT COALESCE(MAX(depth), 0) FROM up",
-        [id],
-        |row| row.get(0),
-    )
+    // `ancestors` counts the session itself.
+    let above = sessions::ancestors(conn, id)?.len() - 1;
+    Ok(u32::try_from(above).unwrap_or(u32::MAX))
 }
 
 /// `user`'s machine called `name`, as `agents_overview` lists it.

@@ -20,7 +20,7 @@ use ts_rs::TS;
 
 use crate::ledger::SPEND;
 use crate::money::UsdNanos;
-use crate::sessions::{self, AgentRef};
+use crate::sessions::{self, AgentRef, DOWN};
 
 /// A budget a call is checked against: whose it is, and what its tree has spent and holds.
 #[derive(Clone, Debug)]
@@ -270,25 +270,21 @@ fn cap(
     // lifetime budget counts from entry 0 and the dawn of time.
     let (spent, reserved): (i64, i64) = conn.query_row(
         &format!(
-            "WITH RECURSIVE tree(id) AS (
-                 SELECT ?1
-                 UNION ALL
-                 SELECT s.id FROM chat_sessions s JOIN tree ON s.parent_id = tree.id
-             ),
+            "WITH RECURSIVE {DOWN},
              since(id, at) AS (
                  SELECT id, created_at FROM chat_entries
-                 WHERE ?2 AND session_id IN tree AND kind = 'user'
+                 WHERE ?2 AND session_id IN down AND kind = 'user'
                    AND from_session_id IS NULL
                  UNION ALL SELECT 0, ''
                  ORDER BY 1 DESC LIMIT 1
              ),
              {SPEND}
              SELECT (SELECT COALESCE(SUM(cost), 0) FROM spend
-                     WHERE session_id IN tree
+                     WHERE session_id IN down
                        AND CASE WHEN entry_id IS NULL THEN at >= (SELECT at FROM since)
                                 ELSE entry_id > (SELECT id FROM since) END),
                     (SELECT COALESCE(SUM(reserved_nanos), 0) FROM chat_sessions
-                     WHERE id IN tree)"
+                     WHERE id IN down)"
         ),
         params![agent.id, per_message],
         |row| Ok((row.get(0)?, row.get(1)?)),

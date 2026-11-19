@@ -882,18 +882,34 @@ pub fn with_folders(conn: &Connection, ids: &[i64]) -> rusqlite::Result<Vec<(i64
     Ok(found)
 }
 
+/// Session `?1` and every chat above it, as a CTE named `up`. Write it after `WITH RECURSIVE`, as
+/// `ledger::SPEND` goes after `WITH`; `ancestors` is the list.
+const UP: &str = "up(id) AS (
+        SELECT ?1
+        UNION ALL
+        SELECT s.parent_id FROM chat_sessions s JOIN up ON s.id = up.id
+        WHERE s.parent_id IS NOT NULL
+    )";
+
+/// Session `?1` and every agent below it, as a CTE named `down`; written as `UP` is.
+pub(crate) const DOWN: &str = "down(id) AS (
+        SELECT ?1
+        UNION ALL
+        SELECT s.id FROM chat_sessions s JOIN down ON s.parent_id = down.id
+    )";
+
+/// Session `id` and every chat above it: its hirers, up to the Director's.
+pub fn ancestors(conn: &Connection, id: i64) -> rusqlite::Result<Vec<i64>> {
+    conn.prepare_cached(&format!("WITH RECURSIVE {UP} SELECT id FROM up"))?
+        .query_map([id], |row| row.get(0))?
+        .collect()
+}
+
 /// Session `id` and every agent below it.
 pub fn tree(conn: &Connection, id: i64) -> rusqlite::Result<Vec<i64>> {
-    conn.prepare(
-        "WITH RECURSIVE down(id) AS (
-             SELECT ?1
-             UNION ALL
-             SELECT s.id FROM chat_sessions s JOIN down ON s.parent_id = down.id
-         )
-         SELECT id FROM down",
-    )?
-    .query_map([id], |row| row.get(0))?
-    .collect()
+    conn.prepare_cached(&format!("WITH RECURSIVE {DOWN} SELECT id FROM down"))?
+        .query_map([id], |row| row.get(0))?
+        .collect()
 }
 
 /// A brief from the agent that hired session `id` resumes it.
@@ -1009,19 +1025,14 @@ pub fn delete(conn: &Connection, user: UserId, id: i64) -> rusqlite::Result<bool
     }
     conn.execute(
         &format!(
-            "WITH RECURSIVE tree(id) AS (
-                 SELECT ?1
-                 UNION ALL
-                 SELECT s.id FROM chat_sessions s JOIN tree ON s.parent_id = tree.id
-             ),
-             {SPEND}
+            "WITH RECURSIVE {DOWN}, {SPEND}
              INSERT INTO deleted_spend (team_id, user_id, day, review, provider, machine_id,
                                         model, calls, unpriced_calls, cost_nanos, prompt_tokens,
                                         cached_tokens, completion_tokens)
              SELECT team_id, ?2, date(at), review, provider, machine_id, model, SUM(calls),
                     SUM(unpriced), COALESCE(SUM(cost), 0), SUM(prompt), SUM(cached),
                     SUM(completion)
-             FROM spend WHERE session_id IN tree AND calls > 0
+             FROM spend WHERE session_id IN down AND calls > 0
              GROUP BY team_id, date(at), review, provider, machine_id, model"
         ),
         params![id, user.0],
