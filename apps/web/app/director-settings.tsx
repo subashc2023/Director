@@ -1,6 +1,8 @@
 import { useId, useState } from "react";
 import { Link } from "react-router";
 import type { AsksGoTo } from "./bindings/AsksGoTo";
+import type { Compactor } from "./bindings/Compactor";
+import type { ModelTiers } from "./bindings/ModelTiers";
 import type { Note } from "./bindings/Note";
 import type { WikiPages } from "./bindings/WikiPages";
 import { useShell } from "./shell-state";
@@ -23,6 +25,12 @@ const NOTES: { name: Note; holds: string }[] = [
 const ASKS_GO_TO: { to: AsksGoTo; label: string }[] = [
   { to: "hirer", label: "Their hirer" },
   { to: "user", label: "You" },
+];
+
+/** How a chat compacts, as the menu names the ways (compaction.rs `Compactor`). */
+const COMPACTORS: { by: Compactor; label: string }[] = [
+  { by: "cached", label: "Same model, cached" },
+  { by: "fast", label: "Fast tier" },
 ];
 
 /** The turns without you an account may set (director.rs `UNATTENDED_TURNS`). */
@@ -89,7 +97,7 @@ function NumberSetting({
 /**
  * Settings → Director: what every chat with it shares (`/api/director`): the allowance a new chat
  * starts with, who answers its agents' asks and how many turns they run without you, when chats
- * are warned that their context is filling up and compact by themselves, and its notes, pages of
+ * are warned that their context is filling up, when and with what they compact, and its notes, pages of
  * your personal team's wiki under `notes/`, which open in the wiki's editor. Its tools are set in
  * any chat's Config → Tools.
  */
@@ -102,6 +110,7 @@ export function DirectorSettings() {
   const id = useId();
   const personal = teams.status === "ready" ? (teams.data.find((team) => team.personal)?.id ?? null) : null;
   const [pages, reloadPages] = useLoad<WikiPages>(personal === null ? null : `/teams/${personal}/wiki?prefix=notes/`);
+  const [tiers] = useLoad<ModelTiers>("/models/tiers");
 
   const { settings } = director;
   if (settings.status !== "ready") {
@@ -223,6 +232,26 @@ export function DirectorSettings() {
             range={COMPACT_PERCENT}
             save={(percent) => director.save({ context_compact_percent: percent })}
           />
+        </div>
+        <div className="setting">
+          <label htmlFor={`${id}-compactor`}>Compact with</label>
+          <select
+            id={`${id}-compactor`}
+            value={settings.data.compaction}
+            onChange={(event) => {
+              const picked = COMPACTORS.find((option) => option.by === event.target.value);
+              if (picked) director.save({ compaction: picked.by });
+            }}
+          >
+            {COMPACTORS.map((option) => (
+              <option key={option.by} value={option.by}>
+                {option.label}
+              </option>
+            ))}
+          </select>
+          {settings.data.compaction === "fast" && tiers.status === "ready" && tiers.data.fast === null && (
+            <p className="muted small">Fast tier not set</p>
+          )}
         </div>
       </section>
       <section>
