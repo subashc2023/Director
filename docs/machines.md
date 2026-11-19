@@ -29,7 +29,8 @@ The chat's file tools, its `shell_run`, its Python and its terminal run on that 
   asks you. The reviewer sees such a write first, so you're asked with what it would do, and
   its denial stands. A shell command whose working folder is like that (inside `.ssh`, say) asks
   you too. A Python cell or terminal line runs at the chat's folder itself, so this doesn't apply.
-- **Environment:** a command gets only an allowlisted environment, so the computer's API keys don't reach it.
+- **Environment:** a command gets only an allowlisted environment, so the computer's API keys don't
+  reach it.
 - **Shell switch:** `director-machine shell off`, run on that computer, refuses every shell call
   there, whatever the server asks; the file tools still work. `shell on` undoes it, `status`
   shows it, and a running `director-machine` applies either within 2 seconds. The server still
@@ -71,12 +72,13 @@ whichever are there:
 - to a signed-in account, or, without a login, to a join code that's neither used nor expired,
   sent as `Authorization: Bearer <code>`. The download doesn't use the code up.
 
-Downloads count toward the limit on public requests (see [hosting.md](hosting.md)). A server run from source
-offers none, and its page then says to get the program from whoever runs it.
+Downloads count toward the limit on public requests (see [hosting.md](hosting.md)). A server run
+from source offers none, and its page then says to get the program from whoever runs it.
 
 Then, on that computer:
 
-1. Make a join code in Settings → Machines, which shows the whole command to run. A code works once, for 10 minutes.
+1. Make a join code in Settings → Machines, which shows the whole command to run. A code works once,
+   for 10 minutes.
 2. Run `director-machine join <server> <code>`, optionally with `--name <name>`. It lists your
    home folder and each local drive, each saying what sharing it reaches, and you pick any of
    them by number, or type folders; Enter alone shares the home folder. `--share <folder>`,
@@ -166,7 +168,8 @@ Settings → Machines shows which machines offer models.
 
 Its config, holding the machine's token, is `machine.json`:
 
-- **Where:** `%APPDATA%\Director` on Windows; `$XDG_CONFIG_HOME/director` or `~/.config/director` elsewhere; or the file `DIRECTOR_MACHINE_CONFIG` names.
+- **Where:** `%APPDATA%\Director` on Windows; `$XDG_CONFIG_HOME/director` or `~/.config/director`
+  elsewhere; or the file `DIRECTOR_MACHINE_CONFIG` names.
 - **Access:** only its owner can read it on Unix, and `%APPDATA%` is the user's own on Windows.
   Replacing it (`share`, `shell`, ...) keeps its owner and mode on Unix.
 - **Served:** the file tools never reach that folder. The shell runs as the program's user, so
@@ -257,10 +260,10 @@ at the computer, so a stolen login or a compromised server can't open it.
   without one.
 - **A removed passkey still opens** the machines that pinned it, until `lock on` runs there
   again. After removing a lost one, run it on each machine.
-- **It locks again** on a restart (an update's too), on `lock on` (even with nothing changed), when its lock
-  settings change, on Lock now, or when the window ends. The window is measured on the machine's
-  own clock. Lock now, `lock on` and a settings change also stop the shells running and end the
-  Python sessions and terminals.
+- **It locks again** on a restart (an update's too), on `lock on` (even with nothing changed), when
+  its lock settings change, on Lock now, or when the window ends. The window is measured on the
+  machine's own clock. Lock now, `lock on` and a settings change also stop the shells running and
+  end the Python sessions and terminals.
 - **It isn't a sandbox.** While unlocked, chats' tools run as they otherwise do. Without
   "Running it as its own user", a shell could also change the config to keep it open.
 - **An older `director-machine` ignores the lock,** so downgrading drops it, and the web then

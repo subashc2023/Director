@@ -16,9 +16,9 @@ It must be `https://`, with nothing after the host and port. With it set:
   Chats work on machines, which can include the server itself running `director-machine`.
 
 **Make the owner account first.** The first account made becomes the owner and uses the deployment's
-own keys. So create it before the proxy is running, for example over an SSH tunnel
-(`ssh -L 7777:127.0.0.1:7777 <server>`, then http://127.0.0.1:7777). After that, sign in at the
-public address.
+own keys. So create it before the proxy is running, for example over an SSH tunnel (`ssh -L
+7777:127.0.0.1:7777 <server>`, then http://127.0.0.1:7777). After that, sign in at the public
+address.
 
 **Caddy** gets and renews the certificate itself. It passes the browser's `Host` header on, which
 the daemon checks, streams replies as they arrive, and passes machines' links (WebSockets) on by
@@ -59,12 +59,11 @@ On a phone, open the public address and use Add to Home Screen (or Install): Dir
 in a window of its own, with its icon.
 
 Sign-up, sign-in (both steps), reset links, invite links, machine joins and downloads of
-`director-machine` share a limit of 10 a minute per client address (then a 429), and failed
-sign-ins are limited per email too. Behind a proxy the address is the last
-`X-Forwarded-For` entry, which Caddy and `tailscale serve` set to the client's; a proxy that doesn't
-set it puts every client on one shared limit. Without `DIRECTOR_PUBLIC_URL`, every request counts
-as this computer's. With `DIRECTOR_SIGNUP=open`, accounts are limited only by that, and emails
-aren't verified.
+`director-machine` share a limit of 10 a minute per client address (then a 429), and failed sign-ins
+are limited per email too. Behind a proxy the address is the last `X-Forwarded-For` entry, which
+Caddy and `tailscale serve` set to the client's; a proxy that doesn't set it puts every client on
+one shared limit. Without `DIRECTOR_PUBLIC_URL`, every request counts as this computer's. With
+`DIRECTOR_SIGNUP=open`, accounts are limited only by that, and emails aren't verified.
 
 For an uptime check, `GET /api/health` needs no login. It answers 200 with the version once the
 database answers a query, and 503 when it doesn't within 1 s.
@@ -99,8 +98,9 @@ key comes from" in the [README](../README.md)).
      with `rustup toolchain install 1.98.1 --profile minimal`. The build links in the C runtime,
      so it runs without the Visual C++ redistributable, and it goes in `downloads/` too.
    - `director-machine` is built static (musl), so it runs on any x86_64 Linux. It goes in the
-     release's `downloads/` folder, which the server hands out (see [machines.md](machines.md)). Each build fetches
-     the musl target and its C compiler (Debian's `musl-tools`) into the container.
+     release's `downloads/` folder, which the server hands out (see [machines.md](machines.md)).
+     Each build fetches the musl target and its C compiler (Debian's `musl-tools`) into the
+     container.
    - Its output is `target/release-linux/director-<version>-<commit>-linux-x86_64.tar.gz` and
      a `.sha256` beside it.
    - It refuses a checkout with changes, since the name says which commit it is.
