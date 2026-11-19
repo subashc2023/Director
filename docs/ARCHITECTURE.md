@@ -15,8 +15,9 @@
                                        server and harnesses, for the chats that use that computer)
 ```
 
-`directord` is one Rust process. Everything else is a client of its HTTP API. It has four
-features:
+`directord` is one Rust process. Everything else is a client of its HTTP API. The sections below
+take it part by part: the principles and the security model, accounts and teams, machines,
+providers and models, the chat and its turns, tools, agents, the ledger and the web app.
 
 ## Principles
 
@@ -175,15 +176,16 @@ its updates are in [machines.md](machines.md).
 
 ### The link
 
-- **More machines.** Started: `director-machine` keeps a link open to the daemon (a WebSocket it
-  opens itself, so it needs no inbound port; the daemon pings it every 30 s and closes it after
-  75 s of silence) and runs chats' file tools and shell in the folders shared on it
-  (`plans/organizations-and-machines.md`). Phase C (`plans/machines-as-supply.md`) has it offer a
-  model server it reaches as supply, and it runs its owner's MCP servers
-  (`plans/mcp-on-machines.md`), and its harnesses (below). Its hello says which build it runs,
-  and Update on the Machines page has it fetch the server's build on its token, check it, and
-  restart in place (`Op::Update`, `director-machine/src/update.rs`,
-  `plans/machine-self-update.md`).
+- `director-machine` keeps a link open to the daemon (a WebSocket it opens itself, so it needs no
+  inbound port; the daemon pings it every 30 s and closes it after 75 s of silence) and runs chats'
+  file tools and shell in the folders shared on it (`plans/organizations-and-machines.md`). It also
+  offers a model server it reaches as supply (`plans/machines-as-supply.md`), runs its owner's MCP
+  servers (`plans/mcp-on-machines.md`) and its harnesses (below).
+- Its hello says which build it runs, and Update on the Machines page has it fetch the server's
+  build on its token, check it, and restart in place (`Op::Update`,
+  `director-machine/src/update.rs`, `plans/machine-self-update.md`). A program whose hello names
+  no build, one from before updates or one that can't read its own file, is `Program::Unknown`:
+  the page says "Can't tell its build".
 
 ### Sessions
 
@@ -210,10 +212,12 @@ with the program. Stop interrupts a cell; for a send it ends only the wait.
 ### Harness workers
 
 - **Harness workers** (`chat/harness_turn.rs`, `harness.rs`, `plans/subscription-workers.md`).
-  A hire on provider `codex` (or `claude-code`, once its translator lands) runs each turn in
+  A hire on provider `codex` or `claude-code` runs each turn in
   that CLI on its machine, signed in there by its owner: the machine starts it
   (`director-machine`'s `harness_runs`, `Op::Harness`) and passes its JSON lines both ways;
-  the server speaks its protocol (`harness/codex.rs`, pure, tested on recorded runs). The turn
+  the server speaks its protocol: Codex's over `codex app-server` JSON-RPC (`harness/codex.rs`,
+  pure, tested on recorded runs) and Claude Code's over `claude -p`'s stream-json lines
+  (`harness/claude.rs`, pure). The turn
   stores what it streams as entries (cost 0, its tokens on its last reply), and decides each
   command as `shell_run` (policy, then the sentinel) and each file change as `files_write`.
   When the user must decide, the CLI is told no and the call waits as any chat's; Allow starts
@@ -252,7 +256,8 @@ turned on at the computer, so a stolen login or a compromised server can't open 
 
 - **Provider and model.** Each session has its own, and can change both mid-conversation.
   - The provider (`providers.rs`, a static registry) is where calls go and whose key pays:
-    OpenRouter, Anthropic, OpenAI or Ollama. Ollama is any OpenAI-compatible model server the
+    OpenRouter, Anthropic, OpenAI, Ollama, a machine's model server (`machine`) or, for workers,
+    a harness on a machine (`codex`, `claude-code`; see Machines). Ollama is any OpenAI-compatible model server the
     server's owner points `DIRECTOR_OLLAMA_URL` at (Ollama, llama.cpp, vLLM; it may sit on their
     tailnet). Unset, it is off: no team lists it, and no session can pick it. Set, only the owner's
     teams (`Team::deployment_keys`) list or use it; another team is told it is the owner's
@@ -324,17 +329,21 @@ turned on at the computer, so a stolen login or a compromised server can't open 
     A chat keeps the limit it has until a model is chosen. The daemon checks only that
     it is at least 1. A call's timeout grows with its limit (`plans/reply-length.md`).
 
-- **OpenRouter's own views** (`openrouter.rs`, `/providers/openrouter` pages, linked from
-  Settings → Providers; the code still calls it supply). Read-only views of OpenRouter:
-  - the credit balance;
-  - this key's spend, limit and budgets;
-  - 30-day usage by model;
-  - attached BYOK keys;
-  - the model catalog with prices;
-  - each model's providers with uptime, latency and throughput.
+- **OpenRouter's panel** (`openrouter.rs`, one panel in Settings → Providers). Read-only, and
+  read live with nothing stored:
+  - the credit balance (`GET /api/openrouter/balance`, which needs the management key);
+  - this key's spend, limit and budgets (`GET /api/openrouter/key`, which needs the inference
+    key).
 
-  Every view is read live, with nothing stored. Each is its own route, so one failure doesn't
-  blank the others.
+  Each is its own route, so one failure doesn't blank the other. OpenRouter's activity, its BYOK
+  keys, the model catalog page and the per-model provider pages are gone: the ledger has activity
+  for every supply. The catalog's parsing stays, since pricing reads it (`inference.rs`).
+- **Supply is three different things, each in its own unit.**
+  - *Metered APIs* (OpenRouter with or without BYOK, direct providers) cost money per token.
+  - *Subscription harnesses* (Claude Code, Codex) use up quota windows rather than money. Each is
+    tied to an account holder and the vendor's terms, which must allow the use; they are never
+    shared across customers.
+  - *Local models* (Ollama, llama.cpp, vLLM) are limited by capacity rather than cost.
 
 ## The chat
 
@@ -453,9 +462,8 @@ turned on at the computer, so a stolen login or a compromised server can't open 
   stream when it streams, stores its reply or the next call starts, and a stored reply goes
   out before the next call replaces its live copy; a read every second covers the rest (tool
   results, notices, the queue). It ends after the turn, and a reconnect resumes from
-  `Last-Event-ID`, the newest entry sent (`plans/host-load-and-tenancy.md`). *Replaced:* an
-  entries poll every second plus a `/live` long poll, about 21 requests a second per open
-  chat while a model streamed. `GET /api/sessions/events` streams the session list the same
+  `Last-Event-ID`, the newest entry sent (`plans/host-load-and-tenancy.md`).
+  `GET /api/sessions/events` streams the session list the same
   way, for agents that start and stop with nobody on their page: a `sessions` event (the
   whole list, as `GET /api/sessions`) at once, and again only when it changes. It reads the
   list as soon as any turn starts or ends, or a chat pauses without one, and every 5 s for
@@ -481,8 +489,9 @@ turned on at the computer, so a stolen login or a compromised server can't open 
   spend money with nobody watching. A turn stopped to ask about a tool call resumes only on the
   user's allow. What does start a turn unasked is bounded twice: an agent's report, a timer an
   agent set (`wake_after`) and a background command's end (`shell_start`) each spend from the
-  allowance since the user's last message, which they never renew, and past 100 such turns in a
-  tree since the user's last word the chat pauses.
+  allowance since the user's last message, which they never renew, and past the account's limit of
+  such turns in a tree since the user's last word (100 by default, Settings → Director) the chat
+  pauses.
 - **Stop cuts the model call in flight.** It drops the request, which closes the connection, the
   provider's cue to stop generating. What had streamed is stored as the reply: its text and
   thinking, never tool calls or native content. The cost is unknown, so the spend counts the call
@@ -523,7 +532,6 @@ outlast HTTP timeouts.
 **Tools come in toolsets,** and each tool is named `<toolset>_<verb>` (a toolset id is
 lowercase letters, and `mcp` is left for MCP servers' tools, `mcp__<server>__<tool>`):
 
-- `usage`: `usage_openrouter_credits`, which reads OpenRouter's credits and this key's spend;
 - `history`: `history_search` and `history_read`, which find and read what a compaction took
   out of the model's context (in The chat);
 - `files`: `files_list`, `files_read`, `files_search`, `files_write` and `files_edit`, and
@@ -560,8 +568,7 @@ lowercase letters, and `mcp` is left for MCP servers' tools, `mcp__<server>__<to
   the chat's machine (`Op::Python`, `Op::Terminal`); the machine keeps them (see Machines).
 - `mcp__<server>`: the tools of an MCP server on the chat's machine (see Machines).
 
-- **Old tool names** (before `plans/superagent.md` Phase 2: `read_file`, `shell`, `delegate`,
-  `get_budget`…) still reach their tool (`tools::canonical`), for good: chats under way froze
+- **Old tool names** (before `plans/superagent.md` Phase 2: `read_file`, `shell`, `delegate`…) still reach their tool (`tools::canonical`), for good: chats under way froze
   them, stored calls keep them, and machines' messages use them. Policies are looked up by the
   name now (migration 36 moved stored ones). A machine is sent its own name for each of its
   tools (`tools::machine_name`), so installed `director-machine`s need no update, and the
@@ -591,12 +598,12 @@ lowercase letters, and `mcp` is left for MCP servers' tools, `mcp__<server>__<to
     user. Each answer is a compare-and-set on the waiting call and its holder, so a stale or
     second answer changes nothing, and the user may answer any ask first. A hirer whose hire's
     ask is held above it reports nothing meanwhile (`agents::waits_above`). The reason a call
-    waits is named (`agents::Ask`): a protected one (a file tool's protected name or a shell's
-    protected folder, a harness worker's file outside its folders, the wiki's `index`,
+    waits is named (`agents::Ask`): a protected one (a file tool's protected name, the protected folder a
+    shell command, Python cell or terminal line runs in, a harness worker's file outside its folders, the wiki's `index`,
     `agents/` and `skills/` pages, the agents and soul notes) always goes to the user, and so
     does every ask when the account says so (`director_settings.asks_go_to`). A machine tells
-    a policy ask from a protected path when asked (`Op::Run`'s `policy_asks_apart`, answered
-    `PolicyAsks`); an older machine's `NeedsApproval` goes to the user, as before. An agent's
+    a policy ask from a protected path: it answers `PolicyAsks` for a policy ask (an MCP call's
+    too) and `NeedsApproval` only for a protected path. An agent's
     allow counts as one of the tree's turns without the user, and past them the ask goes to
     the user instead.
 
@@ -643,6 +650,9 @@ message, reviews from its time), so each message renews it and a report doesn't.
 gets the account's allowance (`director_settings`, $5 by default, Settings → Director); its
 Config changes its own.
 
+- **Agents are rows, runs are processes.** A manager or a worker is a row of its own (role,
+  hirer, budget, tool settings). A model runs only while an agent has work, and its turn then ends.
+  Nothing burns tokens idling.
 - **Before each model call** of an agent, compaction's included, the most the call can cost
   is worked out (`Inference::worst_case`): the prompt's estimate at the dearer of the prompt
   and cache-write prices, at the tier it falls in, plus the reply limit at the completion
@@ -831,37 +841,17 @@ Config changes its own.
   Director's in a chat with it, for every chat (`right-sidebar.tsx`). Settings → Director
   sets the allowance and lists the notes, each opening in the wiki's editor. An open chat
   starts following its events when the list says a turn started there.
+- **Needs you.** The count of asks the user holds (`awaiting_approval` with `awaiting_with` null)
+  plus paused chats, computed in the browser from the session list stream with no request of its
+  own (`needsYou(sessions)`). It shows on the Agents item in the left strip, in the tab's title
+  ("(2) Director") and, where the browser has it, as the installed app's badge
+  (`navigator.setAppBadge`).
 
 ## Not built
 
 Each item below becomes a module in `directord` (or its own crate once a second binary needs
 it), with its tables in `db.rs` migrations and its types in `bindings/`.
 
-- **Agents are rows, runs are processes.** The Director, managers and workers are persisted
-  entities (role, parent, memory scope, budget, permissions). An LLM process runs only while an
-  agent has work, then exits. Nothing burns tokens idling.
-- **Tickets and a broker.** Managers don't hold providers. They file tickets stating what's
-  needed: capability, budget ceiling, deadline, and privacy class (e.g. local-only). A broker
-  leases each ticket to a runtime that fits the available supply. On lease it reserves the
-  ticket's maximum cost, and on completion it reconciles to actual cost, so two managers can't
-  spend the same dollar.
-- **Supply is three different things, each in its own unit.**
-  - *Metered APIs* (OpenRouter with or without BYOK, direct providers) cost money per token.
-  - *Subscription harnesses* (Claude Code, Codex) use up quota windows rather than money. Each is
-    tied to an account holder and the vendor's terms, which must allow the use; they are never
-    shared across customers.
-  - *Local models* (Ollama, llama.cpp, vLLM) are limited by capacity rather than cost.
-
-  The budget shows each kind separately rather than folding them into one dollar figure.
-- **Runtime adapters, one module each:**
-  - Codex over `codex app-server` JSON-RPC, and Claude Code over `claude -p`'s stream-json lines:
-    built for workers (`harness/codex.rs`, `harness/claude.rs`, `plans/subscription-workers.md`).
-  - Plain models over OpenAI-compatible chat completions, OpenAI's Responses API or Anthropic's
-    Messages API. These exist (`chat_completions.rs`, `openai.rs`, `anthropic.rs`, behind
-    `inference.rs`) for the Director chat.
-- **Durable runs.** Every agent run appends its events in the same SQLite transaction as the
-  state changes they cause. After a crash or reboot, the daemon resumes runs from that log
-  instead of redoing paid work.
 - **Channels.** Discord, Telegram, SMS and email adapters each map an incoming message to the
   one Director conversation, after checking that the sender is an authorized user.
 - **TUI.** Another HTTP client, in its own crate.
