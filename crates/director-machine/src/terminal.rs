@@ -16,10 +16,10 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::Outcome;
+use crate::calls::MAX_EARLY_CANCELS;
 use crate::process;
 use crate::pty::{Pty, Read};
 use crate::sessions::IDLE_FOR;
-use crate::shell::MAX_EARLY_CANCELS;
 
 /// Most terminals running on a machine.
 pub const MAX_TERMINALS: usize = 4;

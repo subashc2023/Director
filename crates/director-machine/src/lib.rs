@@ -15,6 +15,7 @@
 //! The server, `directord`, calls `serve` in process for its own disk. The `director-machine`
 //! program calls it for requests from a server elsewhere, so both run the same code.
 
+mod calls;
 pub mod context;
 pub mod file_tools;
 pub mod folders;

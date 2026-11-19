@@ -21,8 +21,8 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 
 use crate::Outcome;
+use crate::calls::MAX_EARLY_CANCELS;
 use crate::process::{self, Tree};
-use crate::shell::MAX_EARLY_CANCELS;
 
 const KERNEL: &str = include_str!("kernel.py");
 

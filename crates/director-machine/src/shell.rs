@@ -13,7 +13,6 @@
 //! reused by then for the final kill after the command exits, which needs the PIDs to wrap around
 //! within microseconds.
 
-use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ExitStatus, Stdio};
@@ -24,6 +23,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 
 use crate::Outcome;
+use crate::calls::{CallTable, STOPPED_BEFORE_START};
 use crate::process::{self, Tree};
 
 /// A command's timeout when the model gives none, and the longest it may give, in seconds.
@@ -98,25 +98,14 @@ pub(crate) fn check_command(command: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Most cancels kept for calls that haven't started (see `Shells::cancel`).
-pub(crate) const MAX_EARLY_CANCELS: usize = 64;
-
 /// The shells running on a machine, by their tool call's id, so Stop can reach them.
 #[derive(Debug, Default)]
 pub struct Shells {
-    state: Mutex<ShellsState>,
-}
-
-#[derive(Debug, Default)]
-struct ShellsState {
-    running: HashMap<String, Arc<AtomicBool>>,
-    /// Calls cancelled before they started, newest last: a machine serves one poll's requests at
-    /// once, so a Stop's `Cancel` can come before its `Run`.
-    early: VecDeque<String>,
+    state: Mutex<CallTable<Arc<AtomicBool>>>,
 }
 
 impl Shells {
-    fn lock(&self) -> MutexGuard<'_, ShellsState> {
+    fn lock(&self) -> MutexGuard<'_, CallTable<Arc<AtomicBool>>> {
         // Nothing that could panic runs while the lock is held.
         self.state
             .lock()
@@ -127,25 +116,17 @@ impl Shells {
     /// false when none is. Then the call, if it comes later, doesn't start (the last 64 such
     /// calls are remembered).
     pub fn cancel(&self, call_id: &str) -> bool {
-        let mut state = self.lock();
-        if let Some(stopped) = state.running.get(call_id) {
+        self.lock().cancel(call_id, |stopped| {
             stopped.store(true, Ordering::SeqCst);
-            return true;
-        }
-        if state.early.len() == MAX_EARLY_CANCELS {
-            state.early.pop_front();
-        }
-        state.early.push_back(call_id.to_owned());
-        false
+            true
+        })
     }
 
     /// Whether a Stop came for tool call `call_id` before it started (`cancel`), using it up: a
     /// background command (`jobs`) checks this once it holds its place, so a Stop is never lost
     /// between the two.
     pub(crate) fn take_early(&self, call_id: &str) -> bool {
-        let mut state = self.lock();
-        let at = state.early.iter().position(|id| id == call_id);
-        at.and_then(|at| state.early.remove(at)).is_some()
+        self.lock().take_early(call_id)
     }
 
     /// How many shells are running.
@@ -167,9 +148,8 @@ pub(crate) fn run(call: &ShellCall, dir: &Path, shells: &Shells, call_id: &str) 
     let stopped = Arc::new(AtomicBool::new(false));
     {
         let mut state = shells.lock();
-        if let Some(at) = state.early.iter().position(|id| id == call_id) {
-            state.early.remove(at);
-            return Outcome::error("not run: stopped by the user before it started");
+        if state.take_early(call_id) {
+            return Outcome::error(STOPPED_BEFORE_START);
         }
         let running = &mut state.running;
         if running.len() >= MAX_RUNNING {
