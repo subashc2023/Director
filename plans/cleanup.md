@@ -1,8 +1,9 @@
 # The cleanup run
 
-Status: **approved 2026-11-19 with the three picks; building on branch `cleanup`.** You asked
-for an extensive cleanup: untangling, merging features that are too similar, removing ones that
-aren't needed, and adding ones that would help.
+Status: **approved 2026-11-19 with the three picks; built on branch `cleanup` but for C1 and
+the Windows `install` check; not pushed or deployed.** You asked for an extensive cleanup:
+untangling, merging features that are too similar, removing ones that aren't needed, and adding
+ones that would help.
 
 ## Goal
 
@@ -570,3 +571,32 @@ checkpoint after each phase, with Progress filled in.
     note missing) and passed 20 of 20 alone. `Spawned::finish` kills right after the shell
     exits, as before this run, so a background `setsid` that hasn't escaped yet is killed: a race
     in the test, predating the cleanup. Follow-up: have the test wait for the escape.
+- **Server round 2** (fa29da2): C2's server side (4 routes, 7 types, 8 bindings, their tests; an
+  upstream 404 on key, credits or models is now Unavailable), `PeriodSpend` to `money.rs`,
+  `machines.rs` into `machines/` (3,559 → 809 lines). A catalog entry that doesn't parse is
+  still logged as a warning.
+- **Chat round 3** (902ae2e..664b31c, cherry-picked with two subjects corrected): `specs` per
+  toolset, the serialized definitions byte-identical before and after;
+  `begin_message_turn` for `send` and `run_anyway` only (`wake`, `create` and `decide` skip
+  different steps); `store_run` for the wiki, notes and wake results only (the other sites time
+  differently or do more before the commit); the size test, 29,000 characters against 26,234
+  measured.
+- **The sweep** (a6fc65f): the pre-self-update comments (each removed sentence listed in the
+  merge's report), `db::column_error` (19 sites), `money::money_from_nanos`, `Kernels`
+  (`kernels.rs`; the wire name `EndSessions` stays), `SoftPasskey::enroll`, the `Machines` doc
+  comment.
+- **Docs round 2** (3dfce69, 8b7bd5b): module names as built, Windows `install` as built (its
+  unverified parts said so), AGENTS.md's map and fast check, `plans/README.md`, long lines
+  wrapped with the word sequence checked.
+- **The walk** (headless Edge at 375 and 1280 px, QA daemon on 7795 with every key variable
+  removed, a fake Ollama): all nine checks passed, with no console errors. The folder menu's
+  retry failed with `be652f7` reverse-applied and passed with it restored. Copy's "Copied."
+  cleared at about 1.5 s on all three fields. It found one flaw, fixed in a2dd4ee: the panel's
+  last Retry sat flush against the first key form (re-shot after: 22 px at both widths, as
+  between the forms).
+  - Not walked: a placeholder OpenRouter key (it would go to openrouter.ai), a joined machine,
+    an Agents page with a hired tree.
+  - Headless Edge on a fresh profile first synced the Windows profile's extensions; the walk
+    then ran with `--disable-extensions --disable-sync`.
+- **Still open:** C1 (your call), the Windows `install` check on TOWER (your OK), then the push
+  and the deploy (your OK at that time).
