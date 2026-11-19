@@ -165,6 +165,7 @@ pub(super) async fn drive_turn(
     };
     let mut started = Instant::now();
     let turn = Turn {
+        chat,
         db,
         inference,
         session,

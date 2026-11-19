@@ -19,7 +19,7 @@ use crate::auth::UserId;
 use crate::budget::{self, AgentBudget};
 use crate::chat_completions::{CallOptions, Effort};
 use crate::chat_store::{self, ChatEntry};
-use crate::compaction::{self, ContextLimits};
+use crate::compaction::{self, Compactor, ContextLimits};
 use crate::director;
 use crate::jobs::{self, Job};
 use crate::ledger::SPEND;
@@ -512,6 +512,8 @@ pub struct Settings {
     /// When it is warned that its context is filling up, and when it compacts by itself: its
     /// account's (`director::context_limits`), or the defaults for a session no account owns.
     pub context: ContextLimits,
+    /// How it compacts: its account's (`director::compactor`), or from the cache.
+    pub compactor: Compactor,
 }
 
 /// The context limits of a session owned by `user`.
@@ -1264,6 +1266,7 @@ pub fn settings(conn: &Connection, id: i64) -> rusqlite::Result<Settings> {
                     .map(|json| parse_json("agent_type", &json))
                     .transpose()?,
                 context: ContextLimits::DEFAULT,
+                compactor: Compactor::default(),
             };
             Ok((
                 settings,
@@ -1309,6 +1312,10 @@ pub fn settings(conn: &Connection, id: i64) -> rusqlite::Result<Settings> {
         this_computer,
         user: user.map(UserId),
         context: context_limits(conn, user)?,
+        compactor: match user {
+            Some(user) => director::compactor(conn, UserId(user))?,
+            None => Compactor::default(),
+        },
         ..settings
     })
 }

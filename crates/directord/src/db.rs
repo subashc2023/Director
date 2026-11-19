@@ -980,6 +980,11 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE chat_entries ADD COLUMN context_note_tokens INTEGER
         CHECK (context_note_tokens IS NULL
                OR (kind = 'tool_result' AND context_note_tokens BETWEEN 1 AND 4294967295));",
+    // 52: how an account's chats compact (`plans/cheap-compaction.md`, `compaction::Compactor`):
+    // 'cached', the chat's own model sent its own request, mostly from the provider's cache; or
+    // 'fast', the account's fast tier sent the transcript. Only adds.
+    "ALTER TABLE director_settings ADD COLUMN compaction TEXT NOT NULL DEFAULT 'cached'
+        CHECK (compaction IN ('cached', 'fast'));",
 ];
 
 /// The schema version this build writes: the number of migrations.
@@ -3203,6 +3208,40 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn migration_52_compacts_every_account_from_the_cache_until_it_picks_the_fast_tier() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("director.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        for sql in &MIGRATIONS[..51] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 51).unwrap();
+        conn.execute_batch(
+            "INSERT INTO users (id, email, name, password_hash) VALUES (1, 'a@x', 'A', 'x');
+             INSERT INTO director_settings (user_id, context_warn_percent) VALUES (1, 60);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let db = Db::open(&path).unwrap();
+        assert_eq!(
+            query::<String>(
+                &db,
+                "SELECT context_warn_percent || ' ' || compaction FROM director_settings"
+            ),
+            ["60 cached"]
+        );
+        let set = |to: &str| {
+            db.call_now(|conn| {
+                conn.execute_batch(&format!("UPDATE director_settings SET compaction = '{to}'"))
+            })
+        };
+        assert!(set("fast").is_ok() && set("cached").is_ok());
+        assert!(set("Fast").is_err() && set("cheap").is_err());
     }
 
     #[test]

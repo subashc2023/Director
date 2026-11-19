@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::chat_store::CompactionSource;
-use crate::compaction::{Made, Transcript};
+use crate::compaction::{Compactor, Made, Transcript};
 
 /// What the session's next model call is made from, read as one: its branch's system prompt and
 /// tools (`request_head`), its history, and its settings. The turn and `Chat::next_request` both
@@ -38,6 +38,8 @@ pub(super) fn call_options(session: i64, settings: &sessions::Settings) -> CallO
 /// What a turn's model calls work with: where they are stored, made and shown, and when they
 /// stop.
 pub(super) struct Turn<'a> {
+    /// For what the chat's calls need besides `db` and `inference`: the fast tier's model.
+    pub(super) chat: &'a Chat,
     pub(super) db: &'a Db,
     pub(super) inference: &'a Arc<Inference>,
     pub(super) session: i64,
@@ -239,19 +241,35 @@ impl Turn<'_> {
         let Some(mut source) = source else {
             return Ok(Compacted::NothingToDo);
         };
-        let by = Summarizer {
+        let own = Summarizer {
             route: route.clone(),
             model: settings.model.clone(),
             window,
             options: call_options(session, settings),
         };
+        let fast = match settings.compactor {
+            Compactor::Cached => None,
+            Compactor::Fast => match self.fast_tier(settings).await? {
+                Ok(fast) => Some(fast),
+                Err(why) => {
+                    let why = format!("Compacting with this chat's own model: {why}.");
+                    notice(self.db, session, why).await?;
+                    None
+                }
+            },
+        };
         // What its calls before the summary's cost is a tool's paid work, under this name.
         let paid_as = format!("compaction-{}", source.first_kept);
-        let summarized = match self.summarize_cached(&by, focus, &paid_as, stats).await? {
+        let cached = match fast {
+            Some(_) => None,
+            None => self.summarize_cached(&own, focus, &paid_as, stats).await?,
+        };
+        let by = fast.as_ref().unwrap_or(&own);
+        let summarized = match cached {
             Some(summarized) => summarized,
             None => {
                 let source = &mut source;
-                self.summarize_transcript(settings, &by, (source, focus), &paid_as, stats)
+                self.summarize_transcript(settings, by, (source, focus), &paid_as, stats)
                     .await?
             }
         };
@@ -411,6 +429,51 @@ impl Turn<'_> {
             Called::Failed(err) => {
                 Err(Compacted::Failed(format!("the summary call failed: {err}")))
             }
+        }))
+    }
+
+    /// The account's fast tier, to summarize a transcript with at its model's default thinking
+    /// level and reply limit; `Err` with why it can't: none is set, or its model can't be called
+    /// now (a harness never can).
+    async fn fast_tier(
+        &self,
+        settings: &sessions::Settings,
+    ) -> rusqlite::Result<Result<Summarizer, String>> {
+        let (Some(team), Some(user)) = (settings.team, settings.user) else {
+            return Ok(Err(NOT_IN_TEAM.to_owned()));
+        };
+        let tiers = self.db.call(move |conn| tiers::load(conn, user)).await?;
+        let Some(choice) = tiers.get(Tier::Fast).cloned() else {
+            return Ok(Err("no fast tier is set".to_owned()));
+        };
+        let named = format!("the fast tier, {},", choice.model);
+        let resolved = match self.chat.resolve_choice(user, team.id, choice).await? {
+            Ok(resolved) => resolved,
+            Err(why) => return Ok(Err(format!("{named} can't be used: {why}"))),
+        };
+        if let Base::Harness(_) = resolved.provider.base {
+            return Ok(Err(format!(
+                "{named} runs only as a hired worker, on {}",
+                resolved.provider.label
+            )));
+        }
+        let route = Route {
+            team,
+            provider: resolved.provider,
+            machine: resolved.machine,
+        };
+        if let Err(why) = self.inference.ready(&route) {
+            return Ok(Err(format!("{named} can't be called now: {why}")));
+        }
+        let window = window_of(self.inference, &route, &resolved.model).await;
+        Ok(Ok(Summarizer {
+            route,
+            model: resolved.model,
+            window,
+            options: CallOptions {
+                conversation: Some(self.session),
+                ..CallOptions::default()
+            },
         }))
     }
 
@@ -1995,6 +2058,106 @@ mod tests {
         assert_eq!(
             (&summary_call["summary"], &summary_call["cached_tokens"]),
             (&json!(true), &json!(100_000))
+        );
+    }
+
+    /// Makes the harness's account compact with its fast tier, set to `tier` (JSON) if given.
+    async fn compact_with_the_fast_tier(h: &Harness, tier: Option<&'static str>) {
+        let user = h.user.0;
+        h.db.call(move |conn| {
+            conn.execute(
+                "INSERT INTO director_settings (user_id, compaction) VALUES (?1, 'fast')",
+                [user],
+            )?;
+            if let Some(tier) = tier {
+                conn.execute(
+                    "INSERT INTO model_tiers (user_id, tiers) VALUES (?1, ?2)",
+                    rusqlite::params![user, format!(r#"{{"fast":{tier}}}"#)],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_fast_tier_summarizes_the_whole_transcript_when_it_fits() {
+        let h = harness(vec![
+            text_reply("ok"),
+            text_reply("Summary."),
+            text_reply("done"),
+        ])
+        .await;
+        compact_with_the_fast_tier(
+            &h,
+            Some(r#"{"provider":"openrouter","model":"vendor/fast"}"#),
+        )
+        .await;
+        h.say("first").await;
+        // A step with a result of 10,000 characters, then a reply of 100,000 tokens, which a
+        // compaction keeps: past the 96k of the assumed 128k where it compacts.
+        h.db.call(|conn| {
+            insert_steps(conn, &[2_500])?;
+            let answer = Completion {
+                text: Some("a".repeat(400_000)),
+                ..cut_reply(&Live::default(), "vendor/model", None)
+            };
+            chat_store::insert_assistant(conn, SESSION, None, "openrouter", None, &answer)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        h.say("next").await;
+
+        let entries = h.full_transcript_of(SESSION).await;
+        assert_eq!(
+            kinds(&entries)[entries.len() - 4..],
+            ["user", "compaction", "system", "assistant"]
+        );
+        let body = h.fake.seen()[1].body.clone();
+        assert_eq!(body["model"], "vendor/fast");
+        assert_eq!(body["messages"][0]["content"], compaction::SUMMARY_PROMPT);
+        let result = format!("\n[Tool result] shell_run: {}\n", "r".repeat(10_000));
+        let request = body["messages"][1]["content"].as_str().unwrap();
+        assert!(request.starts_with("<conversation>\n[User]: first\n[Assistant]: ok\n"));
+        assert!(request.contains(&result), "the result, whole");
+        assert!(body.get("tools").is_none());
+        // The tier's model at its default thinking level and reply limit.
+        assert_eq!(
+            (&body["reasoning"], &body["max_completion_tokens"]),
+            (&json!({ "enabled": true }), &json!(8_192))
+        );
+        assert_eq!(h.fake.seen().len(), 3, "one summary call");
+    }
+
+    #[tokio::test]
+    async fn with_no_fast_tier_it_compacts_cached_and_says_so() {
+        let long = "a".repeat(100_000);
+        let h = harness(vec![
+            text_reply_with_tokens(&long, 100_000, 0),
+            text_reply("Summary of it."),
+            text_reply("done"),
+        ])
+        .await;
+        compact_with_the_fast_tier(&h, None).await;
+        h.say("first").await;
+        let entries = h.full_transcript_of(SESSION).await;
+        assert_eq!(entries.len(), 3);
+        h.say("second").await;
+
+        let entries = h.full_transcript_of(SESSION).await;
+        assert_eq!(
+            kinds(&entries)[3..],
+            ["user", "notice", "compaction", "system", "assistant"]
+        );
+        assert_eq!(
+            notice_text(&entries[4]),
+            "Compacting with this chat's own model: no fast tier is set."
+        );
+        assert_eq!(
+            h.request_messages(1).last().unwrap()["content"],
+            compaction::CACHED_PROMPT
         );
     }
 

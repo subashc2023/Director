@@ -11,7 +11,9 @@
 use std::collections::BTreeSet;
 use std::ops::RangeInclusive;
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use ts_rs::TS;
 
 use crate::chat_completions::ToolCall;
 use crate::tools;
@@ -165,6 +167,31 @@ impl ContextLimits {
             level = level.saturating_add(every);
         }
         levels
+    }
+}
+
+/// How an account's chats compact (`director_settings.compaction`, migration 52).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "lowercase")]
+pub enum Compactor {
+    /// The chat's own model is sent the chat's own request and one more message, so the
+    /// provider reads all but its newest step from its cache; from the transcript when that
+    /// can't fit.
+    #[default]
+    Cached,
+    /// The account's fast tier (`tiers::Tier::Fast`) is sent the transcript; the chat's own
+    /// model, cached, when no fast tier can be called.
+    Fast,
+}
+
+impl Compactor {
+    /// The name stored in `director_settings.compaction`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Compactor::Cached => "cached",
+            Compactor::Fast => "fast",
+        }
     }
 }
 

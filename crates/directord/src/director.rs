@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::auth::UserId;
-use crate::compaction::{self, ContextLimits};
+use crate::compaction::{self, Compactor, ContextLimits};
 use crate::db::Db;
 use crate::http::ApiError;
 use crate::money::{UsdNanos, money_from_nanos};
@@ -110,6 +110,29 @@ pub fn context_limits(conn: &Connection, user: UserId) -> rusqlite::Result<Conte
     Ok(stored.unwrap_or(ContextLimits::DEFAULT))
 }
 
+/// How `user`'s chats compact, hires included: from the cache until they pick the fast tier.
+pub fn compactor(conn: &Connection, user: UserId) -> rusqlite::Result<Compactor> {
+    let stored: Option<String> = conn
+        .query_row(
+            "SELECT compaction FROM director_settings WHERE user_id = ?1",
+            [user.0],
+            |row| row.get(0),
+        )
+        .optional()?;
+    stored.map_or(Ok(Compactor::default()), |name| {
+        [Compactor::Cached, Compactor::Fast]
+            .into_iter()
+            .find(|compactor| compactor.as_str() == name)
+            .ok_or_else(|| {
+                crate::db::column_error(
+                    0,
+                    rusqlite::types::Type::Text,
+                    format!("director_settings.compaction: {name:?}"),
+                )
+            })
+    })
+}
+
 #[derive(Debug, PartialEq, Serialize, TS)]
 #[ts(export)]
 pub struct DirectorSettings {
@@ -138,6 +161,8 @@ pub struct DirectorSettings {
     pub context_warn_percent: u8,
     pub context_warn_every_percent: u8,
     pub context_compact_percent: u8,
+    /// How a chat compacts: its own model from the cache, or the account's fast tier.
+    pub compaction: Compactor,
 }
 
 /// Fields left out stay as they are. Each change applies to every chat with the Director from its
@@ -175,6 +200,9 @@ pub struct DirectorUpdate {
     /// 50 to 100.
     #[ts(optional)]
     pub context_compact_percent: Option<u8>,
+    /// Applies from each chat's next compaction.
+    #[ts(optional)]
+    pub compaction: Option<Compactor>,
 }
 
 /// A 400 naming `field`'s range when `value` is outside it.
@@ -254,6 +282,7 @@ async fn update(
     let allowance = input.allowance;
     let asks_go_to = input.asks_go_to.map(AsksGoTo::as_str);
     let turns = input.unattended_turns;
+    let compaction = input.compaction.map(Compactor::as_str);
     Ok(Json(
         db.call(move |conn| {
             let tx = conn.transaction()?;
@@ -272,7 +301,8 @@ async fn update(
                      context_warn_tokens = COALESCE(?7, context_warn_tokens),
                      context_warn_percent = COALESCE(?8, context_warn_percent),
                      context_warn_every_percent = COALESCE(?9, context_warn_every_percent),
-                     context_compact_percent = COALESCE(?10, context_compact_percent)
+                     context_compact_percent = COALESCE(?10, context_compact_percent),
+                     compaction = COALESCE(?11, compaction)
                  WHERE user_id = ?1",
                 params![
                     user.0,
@@ -284,7 +314,8 @@ async fn update(
                     warn_tokens,
                     warn_percent,
                     every_percent,
-                    compact_percent
+                    compact_percent,
+                    compaction
                 ],
             )?;
             let settings = load(&tx, user)?;
@@ -309,6 +340,7 @@ pub fn load(conn: &Connection, user: UserId) -> rusqlite::Result<DirectorSetting
         context_warn_percent: context.warn_percent,
         context_warn_every_percent: context.warn_every_percent,
         context_compact_percent: context.compact_percent,
+        compaction: compactor(conn, user)?,
     })
 }
 
@@ -644,5 +676,38 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bobs, ContextLimits::DEFAULT);
+    }
+
+    #[tokio::test]
+    async fn an_account_picks_how_its_chats_compact() {
+        let db = Db::open_in_memory().unwrap();
+        let (ada, bob) = db
+            .call(|conn| {
+                Ok((
+                    insert_user(conn, "ada@example.com"),
+                    insert_user(conn, "bob@example.com"),
+                ))
+            })
+            .await
+            .unwrap();
+        let app = routes().layer(Extension(ada)).with_state(db.clone());
+        let (_, start) = send(&app, Method::GET, None).await;
+        assert_eq!(start["compaction"], "cached");
+
+        let fast = json!({ "compaction": "fast" });
+        let (status, body) = send(&app, Method::PATCH, Some(fast)).await;
+        assert_eq!(
+            (status, &body["compaction"]),
+            (StatusCode::OK, &json!("fast"))
+        );
+        let (_, body) = send(&app, Method::PATCH, Some(json!({ "allowance": 1 }))).await;
+        assert_eq!(body["compaction"], "fast", "left out, it stays");
+        let (status, _) = send(&app, Method::PATCH, Some(json!({ "compaction": "cheap" }))).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        let stored = db
+            .call(move |conn| Ok((compactor(conn, ada)?, compactor(conn, bob)?)))
+            .await
+            .unwrap();
+        assert_eq!(stored, (Compactor::Fast, Compactor::Cached));
     }
 }
