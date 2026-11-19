@@ -1,6 +1,6 @@
 # Short summaries: chat titles and the rail's previews
 
-Status: proposed 2026-11-13, waiting for approval. Nothing here is built. The rail itself
+Status: **deferred.** Proposed 2026-11-13 and never approved. Nothing here is built. The rail itself
 (`apps/web/app/message-rail.tsx`) is built, uncommitted, and previews each message's first words.
 This plan makes the preview, and new chats' titles, a summary where the message is long.
 

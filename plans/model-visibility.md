@@ -1,6 +1,6 @@
 # Model visibility, a bigger settings dialog, price notes, tool group outlines
 
-Status: built, awaiting review on branch `worktree-agent-a5bdd57d8606b6b5d`. The user asked for
+Status: built and merged (9101d9f, 2026-11-13) from branch `worktree-agent-a5bdd57d8606b6b5d`. The user asked for
 these four things in their own words; this file records the decisions they were built on.
 
 ## Goal

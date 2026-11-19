@@ -1,7 +1,7 @@
 # One model dropdown with pins, a slimmer bottom bar, Context folded into Config
 
 Status: approved 2026-11-13, with the dropdown's layout taken from the user's screenshot (below).
-All four steps built and checked (uncommitted).
+All four steps built and checked, and committed (6c64e98).
 
 Found in the browser while building step 4: the More models panel ran above the window's top and,
 on a phone, past its right edge, and the rows' pin buttons were pushed out. Each panel is now

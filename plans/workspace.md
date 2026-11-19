@@ -1,6 +1,6 @@
 # Slice: the workspace (accounts, chat sessions, the new UI shell)
 
-Status: **built, awaiting review**. On 2026-11-13 the user specified the layout and asked to build it, plus
+Status: **built and merged** (accounts f17970b, chat sessions 2c2bdba, UI 3788405, 2026-11-13). On 2026-11-13 the user specified the layout and asked to build it, plus
 sign-up, sign-in and security, "using subagents as needed". As with `plans/director-chat.md`, the
 work started without a separate approval round. Nothing merges without the user.
 Branch: `workspace`, off `director-chat` (`76bb7cb`).

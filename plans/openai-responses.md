@@ -1,6 +1,6 @@
 # OpenAI sessions over the Responses API
 
-Status: built (2026-11-13) on branch `direct-providers`, awaiting review. The user answered "Go
+Status: built (2026-11-13) on branch `direct-providers` (5d6edbe), now the default branch. The user answered "Go
 ahead with the responses API" to the follow-up of `plans/thinking-levels.md`; their instruction
 to build overrides waiting for plan approval, and this file records the decisions for review.
 

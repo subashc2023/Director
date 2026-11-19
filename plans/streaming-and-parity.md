@@ -1,6 +1,6 @@
 # Streaming replies, thinking on OpenRouter, prompt caching
 
-Status: built, branch `direct-providers` (2026-11-13), unmerged. The user asked for this list before
+Status: built on branch `direct-providers` (2026-11-13), now the default branch. The user asked for this list before
 leaving for the day and will review afterwards; they also asked for the latest docs to be checked
 for "parity with each provider". Built here without a separate approval round, on an unmerged
 branch, each part in its own commits.
