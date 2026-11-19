@@ -6,6 +6,7 @@ import {
   folderLabel,
   folderName,
   folderParent,
+  needsListing,
   recentFolders,
   splitTyped,
   toggleFolder,
@@ -88,6 +89,13 @@ const tests = {
   "choosing a folder adds it at the end, or takes it out"() {
     assert.deepEqual(toggleFolder(["/a"], "/b"), ["/a", "/b"]);
     assert.deepEqual(toggleFolder(["/a", "/b"], "/a"), ["/b"]);
+  },
+
+  "a folder is listed when nothing is held for it, and again after a failed listing"() {
+    assert.equal(needsListing(undefined), true);
+    assert.equal(needsListing({ status: "error" }), true);
+    assert.equal(needsListing({ status: "loading" }), false);
+    assert.equal(needsListing({ status: "ready" }), false);
   },
 
   "recent folders: the chat's own first, then other chats' newest first, each once, at most 8 more"() {
