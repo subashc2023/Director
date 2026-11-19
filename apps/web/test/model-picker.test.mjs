@@ -1,5 +1,6 @@
 // Tests for what the model dropdown lists and what choosing from it sets (app/model-picker.ts).
 import assert from "node:assert/strict";
+import { test } from "node:test";
 import {
   agentMachineName,
   chipName,
@@ -197,14 +198,4 @@ const tests = {
   },
 };
 
-let failed = 0;
-for (const [name, run] of Object.entries(tests)) {
-  try {
-    run();
-  } catch (err) {
-    failed += 1;
-    console.error(`model picker: FAILED: ${name}\n${err.message}`);
-  }
-}
-if (failed > 0) process.exit(1);
-console.log(`model picker: OK (${Object.keys(tests).length} checks)`);
+for (const [name, run] of Object.entries(tests)) test(name, run);

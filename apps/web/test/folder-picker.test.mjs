@@ -1,11 +1,13 @@
 // Tests for what the folder menu lists and what choosing from it sets (app/folder-picker.ts).
 import assert from "node:assert/strict";
+import { test } from "node:test";
 import {
   childPath,
   enteredFolder,
   folderLabel,
   folderName,
   folderParent,
+  needsListing,
   recentFolders,
   splitTyped,
   toggleFolder,
@@ -90,6 +92,13 @@ const tests = {
     assert.deepEqual(toggleFolder(["/a", "/b"], "/a"), ["/b"]);
   },
 
+  "a folder is listed when nothing is held for it, and again after a failed listing"() {
+    assert.equal(needsListing(undefined), true);
+    assert.equal(needsListing({ status: "error" }), true);
+    assert.equal(needsListing({ status: "loading" }), false);
+    assert.equal(needsListing({ status: "ready" }), false);
+  },
+
   "recent folders: the chat's own first, then other chats' newest first, each once, at most 8 more"() {
     const chats = [{ folders: ["/b", "/a"] }, { folders: [] }, { folders: ["/c", "/b"] }];
     assert.deepEqual(recentFolders(["/a"], chats), ["/a", "/b", "/c"]);
@@ -101,14 +110,4 @@ const tests = {
   },
 };
 
-let failed = 0;
-for (const [name, run] of Object.entries(tests)) {
-  try {
-    run();
-  } catch (err) {
-    failed += 1;
-    console.error(`folder picker: FAILED: ${name}\n${err.message}`);
-  }
-}
-if (failed > 0) process.exit(1);
-console.log(`folder picker: OK (${Object.keys(tests).length} checks)`);
+for (const [name, run] of Object.entries(tests)) test(name, run);

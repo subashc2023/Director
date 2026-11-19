@@ -10,6 +10,7 @@ import {
   folderLabel,
   folderName,
   folderParent,
+  needsListing,
   recentFolders,
   splitTyped,
   toggleFolder,
@@ -110,9 +111,11 @@ export function FolderMenu({ view }: { view: ChatView }) {
   const dir = typed?.dir ?? null;
   /** Listings are kept by machine and folder: the same path on two machines is two folders. */
   const listedKey = dir === null ? null : `${machineId ?? ""}|${dir}`;
-  // Each folder is fetched once while the menu is open; typing a name's start filters it here.
+  // Each folder is fetched once while the menu is open; typing a name's start filters it here. A
+  // failed one is fetched again when the typed path comes back to it. `listed` isn't a dependency:
+  // storing that failure must not ask again at once.
   useEffect(() => {
-    if (dir === null || listedKey === null || listed.has(listedKey)) return;
+    if (dir === null || listedKey === null || !needsListing(listed.get(listedKey))) return;
     const at = opening.current;
     const put = (entry: Listed) => {
       if (opening.current === at) setListed((current) => new Map(current).set(listedKey, entry));
@@ -122,7 +125,7 @@ export function FolderMenu({ view }: { view: ChatView }) {
       (data) => put({ status: "ready", data }),
       (cause: unknown) => put({ status: "error", message: errorText(cause) }),
     );
-  }, [dir, listedKey, listing, listed]);
+  }, [dir, listedKey, listing]);
   const browsed = listedKey === null ? undefined : listed.get(listedKey);
   /** The folder being browsed, once it is listed: where New folder makes one. */
   const browsedPath = browsed?.status === "ready" ? browsed.data.path : null;

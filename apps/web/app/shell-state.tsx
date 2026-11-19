@@ -1,13 +1,4 @@
-import {
-  createContext,
-  useCallback,
-  useContext,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type ReactNode,
-} from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { api, json } from "./api";
 import type { DirectorSettings } from "./bindings/DirectorSettings";
 import type { DirectorUpdate } from "./bindings/DirectorUpdate";
@@ -28,105 +19,16 @@ import type { ToolsetInfo } from "./bindings/ToolsetInfo";
 import type { User } from "./bindings/User";
 import type { VisibilityRule } from "./bindings/VisibilityRule";
 import { harnessModels, harnessOf } from "./harnesses";
-import { errorText } from "./load";
+import { errorText, LOADING, useLoad, useSaved, type Loadable, type SavedSpec } from "./load";
 import { modelMachines, modelSource, sourceMachine, type ModelMachine } from "./model-picker";
+import { needsYou } from "./needs-you";
 import { usePrefs } from "./prefs";
 import type { SettingsTab } from "./settings-dialog";
 import { usableTeams, type UsableTeam } from "./teams";
+import { useSessions } from "./sessions-stream";
 
-/** A call made for the shell: in flight, answered, or failed with a message to show. */
-export type Loadable<T> =
-  | { status: "loading" }
-  | { status: "ready"; data: T }
-  | { status: "error"; message: string };
-
-const LOADING = { status: "loading" } as const;
 /** One empty list, so a hook that depends on the machines doesn't rerun for a new one each render. */
 const NO_MACHINES: readonly ModelMachine[] = [];
-
-/**
- * GET `path` when the component mounts, when `path` or `key` change, and when the returned
- * function is called. Each answer replaces the last; a reload keeps showing the old one until
- * the new one arrives, so a refresh doesn't flash. `path` null makes no call.
- */
-export function useLoad<T>(path: string | null, key = ""): [Loadable<T>, () => void] {
-  const [result, setResult] = useState<{ path: string; value: Loadable<T> } | null>(null);
-  const [tick, setTick] = useState(0);
-  useEffect(() => {
-    if (path === null) return;
-    let cancelled = false;
-    api<T>(path).then(
-      (data) => {
-        if (!cancelled) setResult({ path, value: { status: "ready", data } });
-      },
-      (cause: unknown) => {
-        if (!cancelled) setResult({ path, value: { status: "error", message: errorText(cause) } });
-      },
-    );
-    return () => {
-      cancelled = true;
-    };
-  }, [path, key, tick]);
-  const reload = useCallback(() => setTick((n) => n + 1), []);
-  return [result !== null && result.path === path ? result.value : LOADING, reload];
-}
-
-/**
- * The account's chats, from the session list stream (`GET /api/sessions/events`): the whole list
- * at once, and again whenever it changes, such as an agent's turn starting with nobody on its
- * page. EventSource reconnects by itself after a drop, and after the daemon ends the stream with
- * `renew`, as it does every so often so a sign-out ends it. When the stream is refused (signed
- * out, or a proxy whose daemon is down), a plain read says which (a 401 goes to sign in) and a
- * new stream opens a second later. `refresh` reads the list now, after this tab changed it; its
- * answer is dropped if the stream sent a list after it was asked.
- */
-function useSessions(): [Loadable<Session[]>, () => void] {
-  const [sessions, setSessions] = useState<Loadable<Session[]>>(LOADING);
-  const [reconnects, setReconnects] = useState(0);
-  /** Bumped by each list the stream sends, so an older read can't replace it. */
-  const sent = useRef(0);
-  useEffect(() => {
-    let cancelled = false;
-    let retry: ReturnType<typeof setTimeout> | undefined;
-    const source = new EventSource("/api/sessions/events");
-    source.addEventListener("sessions", (event: MessageEvent<string>) => {
-      sent.current += 1;
-      setSessions({ status: "ready", data: JSON.parse(event.data) as Session[] });
-    });
-    source.onerror = () => {
-      if (source.readyState !== EventSource.CLOSED) return;
-      api<Session[]>("/sessions")
-        .then(
-          (data) => {
-            if (!cancelled) setSessions({ status: "ready", data });
-          },
-          (cause: unknown) => {
-            if (!cancelled) setSessions({ status: "error", message: errorText(cause) });
-          },
-        )
-        .finally(() => {
-          if (!cancelled) retry = setTimeout(() => setReconnects((n) => n + 1), 1000);
-        });
-    };
-    return () => {
-      cancelled = true;
-      clearTimeout(retry);
-      source.close();
-    };
-  }, [reconnects]);
-  const refresh = useCallback(() => {
-    const asked = sent.current;
-    api<Session[]>("/sessions").then(
-      (data) => {
-        if (sent.current === asked) setSessions({ status: "ready", data });
-      },
-      (cause: unknown) => {
-        if (sent.current === asked) setSessions({ status: "error", message: errorText(cause) });
-      },
-    );
-  }, []);
-  return [sessions, refresh];
-}
 
 /**
  * The open chat as the shell's right sidebar and the composer see it. The chat page
@@ -216,38 +118,19 @@ export interface Visibility {
   save: (rules: VisibilityRule[]) => void;
   /** Why the last save was refused, if it was; the rules are then the daemon's. */
   error: string | null;
+  /** Reads the rules again. */
+  reload: () => void;
 }
 
+const VISIBILITY: SavedSpec<ModelVisibility, VisibilityRule[]> = {
+  path: "/models/visibility",
+  read: (body) => body.rules,
+  write: (rules) => ({ rules }),
+};
+
 function useVisibility(): Visibility {
-  const [loaded, reload] = useLoad<ModelVisibility>("/models/visibility");
-  const [saved, setSaved] = useState<VisibilityRule[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const queue = useRef(Promise.resolve());
-  const save = useCallback(
-    (rules: VisibilityRule[]) => {
-      setSaved(rules);
-      setError(null);
-      queue.current = queue.current.then(async () => {
-        try {
-          await api<ModelVisibility>("/models/visibility", json("PUT", { rules }));
-        } catch (cause) {
-          setError(errorText(cause));
-          setSaved(null);
-          reload();
-        }
-      });
-    },
-    [reload],
-  );
-  return useMemo(() => {
-    const rules: Loadable<VisibilityRule[]> =
-      saved !== null
-        ? { status: "ready", data: saved }
-        : loaded.status === "ready"
-          ? { status: "ready", data: loaded.data.rules }
-          : loaded;
-    return { rules, save, error };
-  }, [saved, loaded, save, error]);
+  const { value, save, error, reload } = useSaved(VISIBILITY);
+  return useMemo(() => ({ rules: value, save, error, reload }), [value, save, error, reload]);
 }
 
 /** The models the account pinned to the top of the model dropdown. */
@@ -260,37 +143,16 @@ export interface Pins {
   error: string | null;
 }
 
+const PINS: SavedSpec<ModelPins, ModelPin[]> = {
+  path: "/models/pins",
+  read: (body) => body.pins,
+  write: (pins) => ({ pins }),
+};
+
 /** As `useVisibility`, for the pins. */
 function usePins(): Pins {
-  const [loaded, reload] = useLoad<ModelPins>("/models/pins");
-  const [saved, setSaved] = useState<ModelPin[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const queue = useRef(Promise.resolve());
-  const save = useCallback(
-    (pins: ModelPin[]) => {
-      setSaved(pins);
-      setError(null);
-      queue.current = queue.current.then(async () => {
-        try {
-          await api<ModelPins>("/models/pins", json("PUT", { pins }));
-        } catch (cause) {
-          setError(errorText(cause));
-          setSaved(null);
-          reload();
-        }
-      });
-    },
-    [reload],
-  );
-  return useMemo(() => {
-    const pins: Loadable<ModelPin[]> =
-      saved !== null
-        ? { status: "ready", data: saved }
-        : loaded.status === "ready"
-          ? { status: "ready", data: loaded.data.pins }
-          : loaded;
-    return { pins, save, error };
-  }, [saved, loaded, save, error]);
+  const { value, save, error } = useSaved(PINS);
+  return useMemo(() => ({ pins: value, save, error }), [value, save, error]);
 }
 
 /** The account's Director: what every chat with it shares (`/api/director`). */
@@ -301,6 +163,8 @@ export interface Director {
   save: (update: DirectorUpdate) => void;
   /** Why the last save was refused, if it was; the settings are then the daemon's. */
   error: string | null;
+  /** Reads the settings again. */
+  reload: () => void;
 }
 
 /** As `useVisibility`, for the Director's settings, which a save changes in part. */
@@ -338,8 +202,8 @@ function useDirector(): Director {
   );
   return useMemo(() => {
     const settings: Loadable<DirectorSettings> = saved !== null ? { status: "ready", data: saved } : loaded;
-    return { settings, save, error };
-  }, [saved, loaded, save, error]);
+    return { settings, save, error, reload };
+  }, [saved, loaded, save, error, reload]);
 }
 
 /**
@@ -445,6 +309,8 @@ interface ShellState {
   setView: (view: ChatView | null) => void;
   sessions: Loadable<Session[]>;
   refreshSessions: () => void;
+  /** How many asks and paused agents wait for you: the Agents page's Needs you (`needsYou`). */
+  waiting: number;
   /** What a draft's first message creates the session with unless the draft says otherwise. */
   defaults: Loadable<SessionDefaults>;
   /** The open chat's provider's models (`modelLists`' entry for it). */
@@ -487,6 +353,7 @@ interface ShellState {
   director: Director;
   /** The open session's context numbers; loading on a draft. */
   context: Loadable<SessionContext>;
+  reloadContext: () => void;
   /** The open settings tab, null while the dialog is closed. */
   settings: SettingsTab | null;
   setSettings: (tab: SettingsTab | null) => void;
@@ -515,6 +382,7 @@ export function ShellProvider({ user, children }: { user: User; children: ReactN
   const [wikiChanged, setWikiChanged] = useState(0);
   const wikiSaved = useCallback(() => setWikiChanged((count) => count + 1), []);
   const [sessions, refreshSessions] = useSessions();
+  const waiting = useMemo(() => (sessions.status === "ready" ? needsYou(sessions.data) : 0), [sessions]);
   const [defaults] = useLoad<SessionDefaults>("/sessions/defaults");
   const [tools, reloadTools] = useLoad<ToolsetInfo[]>("/tools");
   const [machines, reloadMachines] = useLoad<MachineList>("/machines");
@@ -566,7 +434,7 @@ export function ShellProvider({ user, children }: { user: User; children: ReactN
   const sessionId = view?.session?.id ?? null;
   const watching = prefs.rightOpen && prefs.rightTab === "config";
   const directorHides = director.settings.status === "ready" ? director.settings.data.hidden_toolsets.join() : "";
-  const [context] = useLoad<SessionContext>(
+  const [context, reloadContext] = useLoad<SessionContext>(
     sessionId === null ? null : `/sessions/${sessionId}/context`,
     `${view?.running ?? false}:${view?.lastEntryId ?? 0}:${view?.session?.updated_at ?? ""}:${directorHides}:${watching}`,
   );
@@ -577,6 +445,7 @@ export function ShellProvider({ user, children }: { user: User; children: ReactN
       setView,
       sessions,
       refreshSessions,
+      waiting,
       defaults,
       models,
       reloadModels,
@@ -596,6 +465,7 @@ export function ShellProvider({ user, children }: { user: User; children: ReactN
       visibility,
       director,
       context,
+      reloadContext,
       settings,
       setSettings,
       bottomSlot,
@@ -607,6 +477,7 @@ export function ShellProvider({ user, children }: { user: User; children: ReactN
       view,
       sessions,
       refreshSessions,
+      waiting,
       defaults,
       models,
       reloadModels,
@@ -626,6 +497,7 @@ export function ShellProvider({ user, children }: { user: User; children: ReactN
       visibility,
       director,
       context,
+      reloadContext,
       settings,
       bottomSlot,
       wikiChanged,

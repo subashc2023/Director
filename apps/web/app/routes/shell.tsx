@@ -1,4 +1,4 @@
-import type { KeyboardEvent, PointerEvent } from "react";
+import { useEffect, type KeyboardEvent, type PointerEvent } from "react";
 import { Link, Outlet, redirect, useMatches } from "react-router";
 import { api } from "../api";
 import { Backdrop } from "../backdrop";
@@ -14,7 +14,7 @@ import {
 } from "../prefs";
 import { RightCorner, RightSidebar } from "../right-sidebar";
 import { SettingsDialog } from "../settings-dialog";
-import { formatDateTime } from "../usage";
+import { formatDateTime } from "../format";
 import { useShell, ShellProvider } from "../shell-state";
 import type { Route } from "./+types/shell";
 
@@ -64,6 +64,33 @@ export default function Shell({ loaderData }: Route.ComponentProps) {
 }
 
 /**
+ * Says how many things wait for you in the tab's title ("(2) Director") and on the installed
+ * app's icon, where the browser has app badges. Both go back to plain at zero and when the shell
+ * closes.
+ */
+function useAttention(waiting: number) {
+  useEffect(() => {
+    document.title = waiting > 0 ? `(${waiting}) Director` : "Director";
+    return () => {
+      document.title = "Director";
+    };
+  }, [waiting]);
+  useEffect(() => {
+    if (!("setAppBadge" in navigator)) return;
+    const done = waiting > 0 ? navigator.setAppBadge(waiting) : navigator.clearAppBadge();
+    done.catch((cause: unknown) => console.error("The app badge wasn't set", cause));
+  }, [waiting]);
+  useEffect(
+    () => () => {
+      if ("clearAppBadge" in navigator) {
+        navigator.clearAppBadge().catch((cause: unknown) => console.error("The app badge wasn't cleared", cause));
+      }
+    },
+    [],
+  );
+}
+
+/**
  * Four rem bars on all four sides and a square in each corner. The sidebars are the left and
  * right bars; expanding one widens its column, which turns its corners into rectangles, and
  * gives it an edge to drag. Behind the page, in the same grid area, is the animated backdrop.
@@ -74,10 +101,11 @@ function Grid({
   passkeys,
 }: Pick<Route.ComponentProps["loaderData"], "user" | "serverOwner" | "passkeys">) {
   const { leftOpen, rightOpen } = usePrefs();
-  const { view, setBottomSlot, settings, setSettings } = useShell();
+  const { view, setBottomSlot, settings, setSettings, waiting } = useShell();
   const matches = useMatches();
   const handle = pageHandle(matches.at(-1)?.handle);
   const title = view?.session?.title ?? handle.title ?? "Director";
+  useAttention(waiting);
 
   return (
     <div className="shell" data-left={leftOpen ? "open" : "closed"} data-right={rightOpen ? "open" : "closed"}>

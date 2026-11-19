@@ -22,7 +22,7 @@ import type { Session } from "./bindings/Session";
 import type { SessionUpdate } from "./bindings/SessionUpdate";
 import type { User } from "./bindings/User";
 import { timeAgo } from "./format";
-import { errorText } from "./load";
+import { errorText, Loaded } from "./load";
 import { openLeft, setPrefs, usePrefs } from "./prefs";
 import type { SettingsTab } from "./settings-dialog";
 import { WikiList } from "./wiki-list";
@@ -58,6 +58,7 @@ export function LeftToggle() {
 export function LeftSidebar() {
   const { leftOpen } = usePrefs();
   const onWiki = useLocation().pathname.startsWith("/wiki");
+  const { waiting } = useShell();
   return (
     <>
       <nav className="strip" aria-label="Sections">
@@ -67,8 +68,18 @@ export function LeftSidebar() {
         <NavLink to="/wiki" className="square" aria-label="Wiki" title="Wiki">
           <BookOpen size={22} aria-hidden="true" />
         </NavLink>
-        <NavLink to="/agents" className="square" aria-label="Agents" title="Agents">
+        <NavLink
+          to="/agents"
+          className="square"
+          aria-label={waiting > 0 ? `Agents, ${waiting} need you` : "Agents"}
+          title={waiting > 0 ? `Agents · ${waiting} need you` : "Agents"}
+        >
           <Network size={22} aria-hidden="true" />
+          {waiting > 0 && (
+            <span className="count" aria-hidden="true">
+              {waiting}
+            </span>
+          )}
         </NavLink>
       </nav>
       {leftOpen && <div className="panel">{onWiki ? <WikiList /> : <ChatList />}</div>}
@@ -144,17 +155,7 @@ function ChatList() {
         <Plus size={16} aria-hidden="true" />
         New chat
       </Link>
-      {sessions.status === "loading" && <p className="muted">Loading…</p>}
-      {sessions.status === "error" && (
-        <div>
-          <p role="alert" className="error">
-            Couldn't load chats: {sessions.message}
-          </p>
-          <button type="button" onClick={refreshSessions}>
-            Retry
-          </button>
-        </div>
-      )}
+      <Loaded what="chats" state={sessions} retry={refreshSessions} />
       {shown}
     </>
   );

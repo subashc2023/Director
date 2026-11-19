@@ -7,12 +7,13 @@ import type { MachineList } from "./bindings/MachineList";
 import type { MachineUpdate } from "./bindings/MachineUpdate";
 import type { Program } from "./bindings/Program";
 import type { UpdateProgram } from "./bindings/UpdateProgram";
+import { CopyField } from "./copy";
 import { downloadPath, guessTarget, joinLines, TARGET_LABELS } from "./machine-downloads";
 import { LockButton, timeLeft } from "./machine-lock";
 import { HARNESS_LABELS } from "./harnesses";
-import { errorText } from "./load";
+import { errorText, Loaded, useAction } from "./load";
 import { useShell } from "./shell-state";
-import { formatDateTime } from "./usage";
+import { formatDateTime } from "./format";
 
 /** How often the list reloads while the tab is open, so a machine that joins or stops shows. */
 const REFRESH_MS = 5000;
@@ -107,17 +108,7 @@ export function MachineSettings() {
     <>
       <section>
         <h3>Machines</h3>
-        {machines.status === "loading" && <p className="muted">Loading…</p>}
-        {machines.status === "error" && (
-          <div>
-            <p role="alert" className="error">
-              Couldn't load your machines: {machines.message}
-            </p>
-            <button type="button" onClick={reloadMachines}>
-              Retry
-            </button>
-          </div>
-        )}
+        <Loaded what="your machines" state={machines} retry={reloadMachines} />
         {machines.status === "ready" && machines.data.machines.length === 0 && (
           <p className="muted">No machines yet.</p>
         )}
@@ -342,23 +333,13 @@ function MachineRow({
  */
 function ModelTeams({ machine, onChange }: { machine: Machine; onChange: () => void }) {
   const { teams } = useShell();
-  const [pending, setPending] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const action = useAction(onChange);
   const choices = teams.status === "ready" ? teams.data.filter((team) => !team.personal) : [];
   const shared = choices.some((team) => machine.model_teams.includes(team.id));
   if (choices.length === 0 || !(machine.offers_models || shared)) return null;
 
-  async function toggle(team: number, share: boolean) {
-    setPending(true);
-    setError(null);
-    try {
-      await api<void>(`/machines/${machine.id}/model-teams/${team}`, { method: share ? "PUT" : "DELETE" });
-      onChange();
-    } catch (cause) {
-      setError(errorText(cause));
-    } finally {
-      setPending(false);
-    }
+  function toggle(team: number, share: boolean) {
+    void action.run(() => api<void>(`/machines/${machine.id}/model-teams/${team}`, { method: share ? "PUT" : "DELETE" }));
   }
 
   return (
@@ -369,15 +350,15 @@ function ModelTeams({ machine, onChange }: { machine: Machine; onChange: () => v
           <input
             type="checkbox"
             checked={machine.model_teams.includes(team.id)}
-            disabled={pending}
-            onChange={(event) => void toggle(team.id, event.target.checked)}
+            disabled={action.pending}
+            onChange={(event) => toggle(team.id, event.target.checked)}
           />{" "}
           {team.label}
         </label>
       ))}
-      {error && (
+      {action.error && (
         <p role="alert" className="error">
-          {error}
+          {action.error}
         </p>
       )}
     </fieldset>
@@ -391,26 +372,15 @@ function ModelTeams({ machine, onChange }: { machine: Machine; onChange: () => v
  */
 function JoinCommand({ downloads }: { downloads: DownloadTarget[] }) {
   const [code, setCode] = useState<JoinCode | null>(null);
-  const [pending, setPending] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [copied, setCopied] = useState<"copied" | "failed" | null>(null);
+  const action = useAction();
   // What's picked under For; until something is, the guess.
   const [choice, setChoice] = useState<DownloadTarget | "installed" | null>(null);
   const guessed = guessTarget(navigator.userAgent, downloads);
   const target = choice === "installed" ? null : choice !== null && downloads.includes(choice) ? choice : guessed;
   const links = guessed === null ? downloads : [guessed, ...downloads.filter((offered) => offered !== guessed)];
 
-  async function make() {
-    setPending(true);
-    setError(null);
-    setCopied(null);
-    try {
-      setCode(await api<JoinCode>("/machines/join-codes", { method: "POST" }));
-    } catch (cause) {
-      setError(errorText(cause));
-    } finally {
-      setPending(false);
-    }
+  function make() {
+    void action.run(async () => setCode(await api<JoinCode>("/machines/join-codes", { method: "POST" })));
   }
 
   // The server's address as this page reaches it; the machine refuses plain http to another computer.
@@ -448,7 +418,6 @@ function JoinCommand({ downloads }: { downloads: DownloadTarget[] }) {
                 onChange={(event) => {
                   const picked = event.target.value;
                   setChoice(downloads.find((offered) => offered === picked) ?? "installed");
-                  setCopied(null);
                 }}
               >
                 {links.map((offered) => (
@@ -460,33 +429,19 @@ function JoinCommand({ downloads }: { downloads: DownloadTarget[] }) {
               </select>
             </label>
           )}
-          <code className="join-command">{command}</code>
-          <div className="row">
-            <button
-              type="button"
-              onClick={() =>
-                void navigator.clipboard.writeText(command).then(
-                  () => setCopied("copied"),
-                  () => setCopied("failed"),
-                )
-              }
-            >
-              Copy
-            </button>
-            {copied === "copied" && <span role="status">Copied.</span>}
-            {copied === "failed" && <span role="status">Couldn't copy; select it instead.</span>}
+          <CopyField text={command}>
             <span className="muted small">Single use · expires {formatDateTime(code.expires_at)}</span>
-          </div>
+          </CopyField>
         </>
       )}
       <div className="row">
-        <button type="button" onClick={() => void make()} disabled={pending}>
+        <button type="button" onClick={make} disabled={action.pending}>
           {code === null ? "Get join command" : "Get another"}
         </button>
       </div>
-      {error && (
+      {action.error && (
         <p role="alert" className="error">
-          {error}
+          {action.error}
         </p>
       )}
     </div>

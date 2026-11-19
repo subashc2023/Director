@@ -2,9 +2,9 @@ import { useState } from "react";
 import { api } from "./api";
 import type { ResetLink } from "./bindings/ResetLink";
 import type { User } from "./bindings/User";
-import { errorText } from "./load";
-import { useLoad } from "./shell-state";
-import { formatDateTime } from "./usage";
+import { CopyField } from "./copy";
+import { Loaded, useAction, useLoad } from "./load";
+import { formatDateTime } from "./format";
 
 /**
  * The server's accounts, for its owner alone: a reset link for anyone who lost their password.
@@ -12,23 +12,14 @@ import { formatDateTime } from "./usage";
  * change under Account.
  */
 export function AccountsSettings({ user }: { user: User }) {
-  const [accounts] = useLoad<User[]>("/accounts");
+  const [accounts, reloadAccounts] = useLoad<User[]>("/accounts");
   const [made, setMade] = useState<{ account: User; link: ResetLink } | null>(null);
-  const [pending, setPending] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [copied, setCopied] = useState<"copied" | "failed" | null>(null);
+  const action = useAction();
 
-  async function makeLink(account: User) {
-    setPending(true);
-    setError(null);
-    setCopied(null);
-    try {
-      setMade({ account, link: await api<ResetLink>(`/accounts/${account.id}/reset-link`, { method: "POST" }) });
-    } catch (cause) {
-      setError(errorText(cause));
-    } finally {
-      setPending(false);
-    }
+  function makeLink(account: User) {
+    void action.run(async () =>
+      setMade({ account, link: await api<ResetLink>(`/accounts/${account.id}/reset-link`, { method: "POST" }) }),
+    );
   }
 
   // The token stays in the fragment, which browsers never send to the server.
@@ -36,11 +27,7 @@ export function AccountsSettings({ user }: { user: User }) {
   return (
     <section>
       <h3>Accounts</h3>
-      {accounts.status === "error" && (
-        <p role="alert" className="error">
-          Couldn't load the accounts: {accounts.message}
-        </p>
-      )}
+      <Loaded what="the accounts" state={accounts} retry={reloadAccounts} />
       {accounts.status === "ready" && (
         <div className="table-scroll">
           <table>
@@ -62,7 +49,7 @@ export function AccountsSettings({ user }: { user: User }) {
                   <td>{formatDateTime(account.created_at)}</td>
                   <td>
                     {account.id !== user.id && (
-                      <button type="button" disabled={pending} onClick={() => void makeLink(account)}>
+                      <button type="button" disabled={action.pending} onClick={() => makeLink(account)}>
                         Reset link
                       </button>
                     )}
@@ -73,29 +60,14 @@ export function AccountsSettings({ user }: { user: User }) {
           </table>
         </div>
       )}
-      {error !== null && (
+      {action.error !== null && (
         <p role="alert" className="error">
-          {error}
+          {action.error}
         </p>
       )}
       {made !== null && url !== null && (
         <div className="stack">
-          <code className="join-command">{url}</code>
-          <div className="row">
-            <button
-              type="button"
-              onClick={() =>
-                void navigator.clipboard.writeText(url).then(
-                  () => setCopied("copied"),
-                  () => setCopied("failed"),
-                )
-              }
-            >
-              Copy
-            </button>
-            {copied === "copied" && <span role="status">Copied.</span>}
-            {copied === "failed" && <span role="status">Couldn't copy; select it instead.</span>}
-          </div>
+          <CopyField text={url} />
           <p className="muted small">
             For {made.account.name}. Works once, until {formatDateTime(made.link.expires_at)}, and signs out their other
             devices. Making another replaces it. It isn't shown again.

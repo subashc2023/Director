@@ -1,5 +1,4 @@
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
-import { api, json } from "./api";
 import type { ModelChoice } from "./bindings/ModelChoice";
 import type { ModelTiers } from "./bindings/ModelTiers";
 import type { ProviderInfo } from "./bindings/ProviderInfo";
@@ -8,11 +7,11 @@ import type { ProviderModels } from "./bindings/ProviderModels";
 import type { Tier } from "./bindings/Tier";
 import type { VisibilityRule } from "./bindings/VisibilityRule";
 import { EstimateInfo } from "./estimate-info";
-import { errorText } from "./load";
+import { Loaded, useLoad, useSaved, type SavedSpec } from "./load";
 import { MACHINE_PROVIDER, modelSource, sameChoice, tierChoices } from "./model-picker";
 import { isShown, setScope, tri, type Scope, type Tri } from "./model-visibility";
-import { formatPrice } from "./usage";
-import { providerReady, useLoad, useShell } from "./shell-state";
+import { formatPrice } from "./money";
+import { providerReady, useShell } from "./shell-state";
 
 /**
  * The Models tab: which models the model picker lists, as a tree of checkboxes per provider
@@ -21,18 +20,8 @@ import { providerReady, useLoad, useShell } from "./shell-state";
  */
 export function ModelSettings() {
   const { providers, reloadProviders, setSettings, visibility } = useShell();
-  if (providers.status === "loading") return <p className="muted">Loading…</p>;
-  if (providers.status === "error") {
-    return (
-      <div>
-        <p role="alert" className="error">
-          Couldn't load the providers: {providers.message}
-        </p>
-        <button type="button" onClick={reloadProviders}>
-          Retry
-        </button>
-      </div>
-    );
+  if (providers.status !== "ready") {
+    return <Loaded what="the providers" state={providers} retry={reloadProviders} />;
   }
   const { rules } = visibility;
   return (
@@ -44,12 +33,7 @@ export function ModelSettings() {
           Couldn't save: {visibility.error}
         </p>
       )}
-      {rules.status === "loading" && <p className="muted">Loading…</p>}
-      {rules.status === "error" && (
-        <p role="alert" className="error">
-          Couldn't load your choices: {rules.message}
-        </p>
-      )}
+      <Loaded what="your choices" state={rules} retry={visibility.reload} />
       {rules.status === "ready" &&
         providers.data.map((provider) => (
           <section key={provider.id}>
@@ -77,31 +61,26 @@ const TIERS: { tier: Tier; label: string }[] = [
   { tier: "strong", label: "Strong" },
 ];
 
+const SAVED_TIERS: SavedSpec<ModelTiers, ModelTiers> = {
+  path: "/models/tiers",
+  read: (body) => body,
+  write: (tiers) => tiers,
+};
+
 /**
  * The account's model tiers (`/models/tiers`): what an agent hired by caliber runs on. Each is a
  * pinned model or a machine's; one left unset is the hirer's own model. Saved whole on each change.
  */
 function TierSettings() {
   const { pins, providers, modelMachines, modelLists } = useShell();
-  const [loaded, reload] = useLoad<ModelTiers>("/models/tiers");
-  const [saved, setSaved] = useState<ModelTiers | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const queue = useRef(Promise.resolve());
+  const { value: loaded, save: saveTiers, error, reload } = useSaved(SAVED_TIERS);
   const id = useId();
   const { wantAll } = modelLists;
   // The machines' model lists, which the model dropdown only asks for when it opens.
   useEffect(() => wantAll(), [wantAll]);
 
-  const tiers = saved ?? (loaded.status === "ready" ? loaded.data : null);
-  if (tiers === null) {
-    return loaded.status === "error" ? (
-      <p role="alert" className="error">
-        Couldn't load your tiers: {loaded.message}
-      </p>
-    ) : (
-      <p className="muted">Loading…</p>
-    );
-  }
+  if (loaded.status !== "ready") return <Loaded what="your tiers" state={loaded} retry={reload} />;
+  const tiers = loaded.data;
   const known = providers.status === "ready" ? providers.data : [];
   const labelOf = (provider: string) => known.find((p) => p.id === provider)?.label ?? provider;
   const machines = (modelMachines.status === "ready" ? modelMachines.data : [])
@@ -110,20 +89,7 @@ function TierSettings() {
       const list = modelLists.get(modelSource(MACHINE_PROVIDER, machine.id) ?? "");
       return { machine, models: list.status === "ready" ? list.data.models.map((m) => m.id) : [] };
     });
-  const save = (tier: Tier, choice: ModelChoice | null) => {
-    const next = { ...tiers, [tier]: choice };
-    setSaved(next);
-    setError(null);
-    queue.current = queue.current.then(async () => {
-      try {
-        await api<ModelTiers>("/models/tiers", json("PUT", next));
-      } catch (cause) {
-        setError(errorText(cause));
-        setSaved(null);
-        reload();
-      }
-    });
-  };
+  const save = (tier: Tier, choice: ModelChoice | null) => saveTiers({ ...tiers, [tier]: choice });
   return (
     <section>
       <h3>Tiers</h3>
@@ -222,19 +188,7 @@ function ProviderTree({
       ),
     [models, rules, provider.id],
   );
-  if (list.status === "loading") return <p className="muted">Loading…</p>;
-  if (list.status === "error") {
-    return (
-      <div>
-        <p role="alert" className="error">
-          Couldn't load the models: {list.message}
-        </p>
-        <button type="button" onClick={reload}>
-          Retry
-        </button>
-      </div>
-    );
-  }
+  if (list.status !== "ready") return <Loaded what="the models" state={list} retry={reload} />;
   if (models === null || models.length === 0) return <p className="muted small">No models.</p>;
 
   const count = (members: ProviderModel[]) => members.filter((m) => shown.has(m.id)).length;

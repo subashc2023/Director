@@ -6,11 +6,16 @@ export function cuttable(label: string): boolean {
   return Array.from(label).length > 7;
 }
 
-/** "812", "94.8k", "1M": a token count the way a context meter shows it. */
+/** "812", "94.8k", "272k", "1M": a token count, a context meter's or a model's context length. */
 export function compactTokens(count: number): string {
   if (count >= 1_000_000) return `${Number((count / 1_000_000).toFixed(2))}M`;
   if (count >= 1000) return `${Number((count / 1000).toFixed(1))}k`;
   return String(count);
+}
+
+/** The date and time on this device's clock, or "–" for none. */
+export function formatDateTime(iso: string | null): string {
+  return iso === null ? "–" : new Date(iso).toLocaleString();
 }
 
 /** "<1 ms", "15 ms", "1.4 s", "2 min 5 s": how long something ran, from whole milliseconds. */

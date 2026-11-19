@@ -11,9 +11,10 @@ import type { Role } from "./bindings/Role";
 import type { TeamMachine } from "./bindings/TeamMachine";
 import type { TeamName } from "./bindings/TeamName";
 import type { User } from "./bindings/User";
-import { errorText } from "./load";
-import { useLoad, useShell } from "./shell-state";
-import { formatDateTime } from "./usage";
+import { CopyField } from "./copy";
+import { Loaded, useAction, useLoad } from "./load";
+import { useShell } from "./shell-state";
+import { formatDateTime } from "./format";
 
 const ROLE_LABEL: Record<Role, string> = { owner: "Owner", admin: "Admin", member: "Member" };
 
@@ -27,19 +28,7 @@ const NAME_MAX = 100;
  */
 export function OrgSettings({ user }: { user: User }) {
   const { orgs, reloadOrgs } = useShell();
-  if (orgs.status === "loading") return <p className="muted">Loading…</p>;
-  if (orgs.status === "error") {
-    return (
-      <div>
-        <p role="alert" className="error">
-          Couldn't load your organizations: {orgs.message}
-        </p>
-        <button type="button" onClick={reloadOrgs}>
-          Retry
-        </button>
-      </div>
-    );
-  }
+  if (orgs.status !== "ready") return <Loaded what="your organizations" state={orgs} retry={reloadOrgs} />;
   const shared = orgs.data.filter((org) => !org.personal);
   return (
     <>
@@ -64,25 +53,6 @@ export function OrgSettings({ user }: { user: User }) {
   );
 }
 
-/** A call's pending flag and last error, for the buttons that make one. */
-function useAction(onDone: () => void) {
-  const [pending, setPending] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  async function run(call: () => Promise<unknown>) {
-    setPending(true);
-    setError(null);
-    try {
-      await call();
-      onDone();
-    } catch (cause) {
-      setError(errorText(cause));
-    } finally {
-      setPending(false);
-    }
-  }
-  return { pending, error, run };
-}
-
 function Problem({ error }: { error: string | null }) {
   return error === null ? null : (
     <p role="alert" className="error">
@@ -105,34 +75,27 @@ function NameForm({
   onSave: (name: string) => Promise<void>;
   resetOnSave?: boolean;
 }) {
-  const [pending, setPending] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  async function save(event: FormEvent<HTMLFormElement>) {
+  const action = useAction();
+  function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = event.currentTarget;
     const field = form.elements.namedItem("name");
     const name = field instanceof HTMLInputElement ? field.value : "";
     if (name.trim() === initial) return;
-    setPending(true);
-    setError(null);
-    try {
+    void action.run(async () => {
       await onSave(name);
       if (resetOnSave) form.reset();
-    } catch (cause) {
-      setError(errorText(cause));
-    } finally {
-      setPending(false);
-    }
+    });
   }
   return (
-    <form className="stack" onSubmit={(event) => void save(event)}>
+    <form className="stack" onSubmit={save}>
       <div className="row">
         <input name="name" aria-label={label} placeholder={label} defaultValue={initial} maxLength={NAME_MAX} required />
-        <button type="submit" disabled={pending}>
+        <button type="submit" disabled={action.pending}>
           {submit}
         </button>
       </div>
-      <Problem error={error} />
+      <Problem error={action.error} />
     </form>
   );
 }
@@ -399,8 +362,8 @@ function TeamRow({ org, team, me, onChange }: { org: Org; team: OrgTeam; me: num
 function TeamMachines({ team, manages }: { team: OrgTeam; manages: boolean }) {
   const [machines, reload] = useLoad<TeamMachine[]>(`/teams/${team.id}/machines`);
   const action = useAction(reload);
-  if (machines.status === "error") return <Problem error={`Couldn't load its machines: ${machines.message}`} />;
-  if (machines.status !== "ready" || machines.data.length === 0) return null;
+  if (machines.status !== "ready") return <Loaded what="its machines" state={machines} retry={reload} />;
+  if (machines.data.length === 0) return null;
   return (
     <>
       <ul className="team-members" aria-label={`Machines shared with ${team.name}`}>
@@ -434,7 +397,6 @@ function Invites({ org }: { org: Org }) {
   const base = `/orgs/${org.id}/invites`;
   const [invites, reload] = useLoad<Invite[]>(base);
   const [created, setCreated] = useState<CreatedInvite | null>(null);
-  const [copied, setCopied] = useState<"copied" | "failed" | null>(null);
   const action = useAction(reload);
   const teamName = (id: number) => org.teams.find((team) => team.id === id)?.name ?? `Team ${id}`;
 
@@ -445,7 +407,6 @@ function Invites({ org }: { org: Org }) {
       role: form.get("role") === "admin" ? "admin" : "member",
       team_ids: form.getAll("team").map(Number),
     };
-    setCopied(null);
     void action.run(async () => setCreated(await api<CreatedInvite>(base, json("POST", input))));
   }
 
@@ -478,22 +439,7 @@ function Invites({ org }: { org: Org }) {
       </form>
       {link !== null && created !== null && (
         <div className="stack">
-          <code className="join-command">{link}</code>
-          <div className="row">
-            <button
-              type="button"
-              onClick={() =>
-                void navigator.clipboard.writeText(link).then(
-                  () => setCopied("copied"),
-                  () => setCopied("failed"),
-                )
-              }
-            >
-              Copy
-            </button>
-            {copied === "copied" && <span role="status">Copied.</span>}
-            {copied === "failed" && <span role="status">Couldn't copy; select it instead.</span>}
-          </div>
+          <CopyField text={link} />
           <p className="muted small">
             Anyone with this link can join. Single use · expires {formatDateTime(created.invite.expires_at)} · shown
             once.
@@ -501,11 +447,7 @@ function Invites({ org }: { org: Org }) {
         </div>
       )}
       <Problem error={action.error} />
-      {invites.status === "error" && (
-        <p role="alert" className="error">
-          Couldn't load the invites: {invites.message}
-        </p>
-      )}
+      <Loaded what="the invites" state={invites} retry={reload} />
       {invites.status === "ready" && invites.data.length > 0 && (
         <div className="table-scroll">
           <table>

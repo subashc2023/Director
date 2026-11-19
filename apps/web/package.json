@@ -6,13 +6,7 @@
     "dev": "react-router dev",
     "build": "react-router build && node scripts/compress.mjs",
     "typecheck": "react-router typegen && tsc",
-    "check:themes": "node scripts/check-themes.mjs",
-    "check:visibility": "node scripts/check-model-visibility.mjs",
-    "check:picker": "node scripts/check-model-picker.mjs",
-    "check:folders": "node scripts/check-folder-picker.mjs",
-    "check:downloads": "node scripts/check-machine-downloads.mjs",
-    "check:api": "node scripts/check-api.mjs",
-    "check:markdown": "node scripts/check-markdown.mjs"
+    "check": "pnpm run typecheck && node --test"
   },
   "dependencies": {
     "isbot": "5.2.3",

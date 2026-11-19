@@ -13,7 +13,7 @@ import type { SignUp } from "../bindings/SignUp";
 import type { User } from "../bindings/User";
 import { errorText } from "../load";
 import { getPasskey } from "../passkey";
-import { formatDateTime } from "../usage";
+import { formatDateTime } from "../format";
 import type { Route } from "./+types/invite";
 
 /**

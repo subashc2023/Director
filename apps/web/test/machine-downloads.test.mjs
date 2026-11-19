@@ -1,5 +1,6 @@
 // Tests for the Add a machine section's download guess and command lines (app/machine-downloads.ts).
 import assert from "node:assert/strict";
+import { test } from "node:test";
 import { downloadPath, guessTarget, joinLines } from "../app/machine-downloads.ts";
 
 const BOTH = ["linux-x86_64", "windows-x86_64"];
@@ -55,14 +56,4 @@ const tests = {
   },
 };
 
-let failed = 0;
-for (const [name, run] of Object.entries(tests)) {
-  try {
-    run();
-  } catch (err) {
-    failed += 1;
-    console.error(`machine downloads: FAILED: ${name}\n${err.message}`);
-  }
-}
-if (failed > 0) process.exit(1);
-console.log(`machine downloads: OK (${Object.keys(tests).length} checks)`);
+for (const [name, run] of Object.entries(tests)) test(name, run);

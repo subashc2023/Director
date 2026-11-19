@@ -92,6 +92,14 @@ export function enteredFolder(text: string, listedDir: string | null): string | 
   return typed.prefix === "" ? listedDir : childPath(listedDir, typed.prefix);
 }
 
+/**
+ * Whether the folder menu asks the daemon for a folder, given what it holds for it (`undefined`:
+ * nothing yet). A failed listing isn't kept as the answer: coming back to that folder asks again.
+ */
+export function needsListing(held: { status: "loading" | "ready" | "error" } | undefined): boolean {
+  return held === undefined || held.status === "error";
+}
+
 /** `folders` with `path` added at the end, or removed if it is there. */
 export function toggleFolder(folders: string[], path: string): string[] {
   return folders.includes(path) ? folders.filter((folder) => folder !== path) : [...folders, path];
