@@ -149,19 +149,8 @@ pub(super) async fn drive_turn(
     } = &**chat;
     let session = stats.session;
     let limits = env.limits;
-    // Slots before anything that costs, and before the turn's time starts.
-    let Some(team) = db.call(move |conn| sessions::team(conn, session)).await? else {
-        return notice(
-            db,
-            session,
-            format!("The turn didn't start: {NOT_IN_TEAM}."),
-        )
-        .await;
-    };
-    let woken = matches!(start, Start::Woken);
-    let _slot = match env.slots.take(team.id, woken, live, stop).await {
-        Ok(slot) => slot,
-        Err(reason) => return notice(db, session, format!("{}.", reason.stopped())).await,
+    let Some(_slot) = take_slot(chat, session, &start, live, stop).await? else {
+        return Ok(());
     };
     let mut started = Instant::now();
     let turn = Turn {
@@ -172,56 +161,8 @@ pub(super) async fn drive_turn(
         live,
         first_retry_wait: limits.first_retry_wait,
     };
-    match start {
-        Start::Message | Start::Woken => {}
-        Start::Approved(allowed) => {
-            let denials = &mut stats.denials_in_a_row;
-            // The step's first result was stored before it waited, with its context note; a
-            // hire's allowed call's ends with who allowed it.
-            let told = allowed.hired.then(|| allowed.told());
-            let approved = (Some(allowed.call_id.as_str()), told);
-            if !answer_pending(chat, session, stop, approved, denials).await? {
-                return Ok(());
-            }
-        }
-        Start::Compact(focus) => {
-            let settings = db
-                .call(move |conn| sessions::settings(conn, session))
-                .await?;
-            let route = match callable(&settings) {
-                Ok(route) => route,
-                Err(why) => return notice(db, session, why).await,
-            };
-            let window = window_of(inference, &route, &settings.model).await;
-            let estimate = turn.estimate().await?;
-            let compacted = turn
-                .compact(
-                    &settings,
-                    &route,
-                    window,
-                    (focus.as_deref(), estimate),
-                    stats,
-                )
-                .await?;
-            return match compacted {
-                Compacted::Done => Ok(()),
-                Compacted::NothingToDo => {
-                    let why = "Nothing to compact yet: the conversation is no longer than what a \
-                               compaction keeps.";
-                    notice(db, session, why).await
-                }
-                Compacted::Stopped => Ok(()),
-                Compacted::Failed(why) => {
-                    notice(
-                        db,
-                        session,
-                        format!("The conversation wasn't compacted: {why}."),
-                    )
-                    .await
-                }
-                Compacted::Refused(why) => notice(db, session, why).await,
-            };
-        }
+    if !begin_turn(chat, &turn, start, stats).await? {
+        return Ok(());
     }
     // A compaction since the last reply: a second in a row can't help.
     let mut compacted = false;
@@ -492,6 +433,106 @@ pub(super) async fn drive_turn(
             return Ok(());
         }
     }
+}
+
+/// Takes the turn's slot (`Slots`), before anything that costs and before the turn's time starts.
+/// `None` when the turn ends before it begins, with a notice saying why: its chat's account left
+/// the team that pays for it, or a stop came while it waited.
+async fn take_slot(
+    chat: &Arc<Chat>,
+    session: i64,
+    start: &Start,
+    live: &watch::Sender<Live>,
+    stop: &watch::Receiver<Option<StopReason>>,
+) -> rusqlite::Result<Option<Slot>> {
+    let Chat { db, env, .. } = &**chat;
+    let Some(team) = db.call(move |conn| sessions::team(conn, session)).await? else {
+        notice(
+            db,
+            session,
+            format!("The turn didn't start: {NOT_IN_TEAM}."),
+        )
+        .await?;
+        return Ok(None);
+    };
+    let woken = matches!(start, Start::Woken);
+    match env.slots.take(team.id, woken, live, stop).await {
+        Ok(slot) => Ok(Some(slot)),
+        Err(reason) => {
+            notice(db, session, format!("{}.", reason.stopped())).await?;
+            Ok(None)
+        }
+    }
+}
+
+/// What a turn does before its first model call, by how it started: a call just allowed is answered
+/// first (`answer_pending`), and a compaction asked for by hand is the whole turn. False when the
+/// turn is over: a call waits, the compaction is made or failed, or a notice said why.
+async fn begin_turn(
+    chat: &Arc<Chat>,
+    turn: &Turn<'_>,
+    start: Start,
+    stats: &mut TurnStats,
+) -> rusqlite::Result<bool> {
+    let Chat { db, inference, .. } = &**chat;
+    let (session, stop) = (turn.session, turn.stop);
+    match start {
+        Start::Message | Start::Woken => {}
+        Start::Approved(allowed) => {
+            let denials = &mut stats.denials_in_a_row;
+            // The step's first result was stored before it waited, with its context note; a
+            // hire's allowed call's ends with who allowed it.
+            let told = allowed.hired.then(|| allowed.told());
+            let approved = (Some(allowed.call_id.as_str()), told);
+            if !answer_pending(chat, session, stop, approved, denials).await? {
+                return Ok(false);
+            }
+        }
+        Start::Compact(focus) => {
+            let settings = db
+                .call(move |conn| sessions::settings(conn, session))
+                .await?;
+            let route = match callable(&settings) {
+                Ok(route) => route,
+                Err(why) => {
+                    notice(db, session, why).await?;
+                    return Ok(false);
+                }
+            };
+            let window = window_of(inference, &route, &settings.model).await;
+            let estimate = turn.estimate().await?;
+            let compacted = turn
+                .compact(
+                    &settings,
+                    &route,
+                    window,
+                    (focus.as_deref(), estimate),
+                    stats,
+                )
+                .await?;
+            let ended = match compacted {
+                Compacted::Done => Ok(()),
+                Compacted::NothingToDo => {
+                    let why = "Nothing to compact yet: the conversation is no longer than what a \
+                               compaction keeps.";
+                    notice(db, session, why).await
+                }
+                Compacted::Stopped => Ok(()),
+                Compacted::Failed(why) => {
+                    notice(
+                        db,
+                        session,
+                        format!("The conversation wasn't compacted: {why}."),
+                    )
+                    .await
+                }
+                Compacted::Refused(why) => notice(db, session, why).await,
+            };
+            ended?;
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
