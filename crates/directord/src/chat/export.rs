@@ -512,7 +512,7 @@ mod tests {
             &app,
             Method::PATCH,
             &format!("/sessions/{SESSION}"),
-            Some(json!({ "tool_policies": { "usage_openrouter_credits": "deny" } })),
+            Some(json!({ "tool_policies": { "wiki_list": "deny" } })),
         )
         .await;
         let (_, denied) = call(&app, Method::GET, &uri, None).await;
@@ -521,7 +521,7 @@ mod tests {
             &app,
             Method::PATCH,
             &format!("/sessions/{SESSION}"),
-            Some(json!({ "hidden_toolsets": ["usage", "history", "wiki"] })),
+            Some(json!({ "hidden_toolsets": ["history", "wake", "wiki"] })),
         )
         .await;
         let (_, hidden) = call(&app, Method::GET, &uri, None).await;
@@ -546,7 +546,7 @@ mod tests {
             )
         };
         let calls = json!([
-            { "id": "a", "type": "function", "function": { "name": "usage_openrouter_credits", "arguments": "{}" } },
+            { "id": "a", "type": "function", "function": { "name": "wiki_list", "arguments": "{}" } },
             { "id": "b", "type": "function", "function": { "name": "history_search", "arguments": SEARCH } },
         ]);
         let h = harness(vec![
@@ -591,11 +591,7 @@ mod tests {
         assert_eq!(strip(&listed[0]), expect(80, Value::Null, json!([])));
         assert_eq!(
             strip(&listed[1]),
-            expect(
-                60,
-                json!(10),
-                json!(["usage_openrouter_credits", "history_search"])
-            )
+            expect(60, json!(10), json!(["wiki_list", "history_search"]))
         );
         assert!(listed[0]["created_at"].is_string());
         assert_eq!(after["spend"]["cached_tokens"], 140);

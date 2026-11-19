@@ -2834,15 +2834,15 @@ mod tests {
     async fn invalid_arguments_are_refused_before_asking_and_the_first_valid_ask_stops_the_turn() {
         let h = harness(vec![calls_reply(&[
             ("a", "history_search", "{"),
-            ("b", "usage_openrouter_credits", r#"{"x":1}"#),
+            ("b", "wiki_list", r#"{"x":1}"#),
             ("c", "history_search", SEARCH),
-            ("d", "usage_openrouter_credits", "{}"),
+            ("d", "wiki_list", "{}"),
         ])])
         .await;
         patch_tools(
             &h,
             SESSION,
-            json!({ "tool_policies": { "history_search": "ask", "usage_openrouter_credits": "ask" } }),
+            json!({ "tool_policies": { "history_search": "ask", "wiki_list": "ask" } }),
         )
         .await;
         let entries = h.say("go").await;
@@ -2895,7 +2895,7 @@ mod tests {
                 ("missing", "history_read", r#"{"from":999}"#),
                 ("bad", "history_search", "{"),
                 ("unknown", "frobnicate", "{}"),
-                ("denied", "usage_openrouter_credits", "{}"),
+                ("denied", "wiki_list", "{}"),
                 ("hidden", "files_list", r#"{"path":"."}"#),
             ]),
             text_reply("Done."),
@@ -2905,7 +2905,7 @@ mod tests {
             &h,
             SESSION,
             json!({ "hidden_toolsets": ["files"],
-                    "tool_policies": { "usage_openrouter_credits": "deny" } }),
+                    "tool_policies": { "wiki_list": "deny" } }),
         )
         .await;
         let entries = h.say("go").await;

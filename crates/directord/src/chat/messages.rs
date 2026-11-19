@@ -1158,7 +1158,7 @@ mod tests {
         let h = harness(vec![
             calls_reply(&[
                 ("a", "history_search", SEARCH),
-                ("b", "usage_openrouter_credits", "{}"),
+                ("b", "wiki_list", "{}"),
                 ("c", "history_search", r#"{"pattern":"y"}"#),
             ]),
             text_reply("Nothing compacted."),
@@ -1185,7 +1185,7 @@ mod tests {
         );
         let nothing = tools::NOTHING_COMPACTED.to_owned();
         assert_eq!(results(&entries)[0], ("a".into(), nothing.clone(), false));
-        // `b` ran (it has a time), though with no OpenRouter key its answer is an error.
+        // `b` ran (it has a time).
         assert_eq!(timed(&entries), [("a", true), ("b", true)]);
         assert_eq!(awaiting(&h).await.as_deref(), Some("c"));
         assert_eq!(h.fake.seen().len(), 1, "still no second model call");
@@ -1233,7 +1233,7 @@ mod tests {
         let mut script = vec![calls_reply(&[("ask", "history_search", SEARCH)])];
         script.extend(
             (0..=TURN_LIMITS.model_calls)
-                .map(|i| calls_reply(&[(&format!("g{i}"), "usage_openrouter_credits", "{}")])),
+                .map(|i| calls_reply(&[(&format!("g{i}"), "wiki_list", "{}")])),
         );
         let h = harness(script).await;
         patch_tools(
@@ -1281,10 +1281,7 @@ mod tests {
     #[tokio::test]
     async fn denying_a_waiting_call_answers_it_and_the_rest_without_a_model_call() {
         let h = harness(vec![
-            calls_reply(&[
-                ("a", "history_search", SEARCH),
-                ("b", "usage_openrouter_credits", "{}"),
-            ]),
+            calls_reply(&[("a", "history_search", SEARCH), ("b", "wiki_list", "{}")]),
             text_reply("Understood."),
         ])
         .await;
@@ -1360,7 +1357,7 @@ mod tests {
         let h = harness(vec![
             calls_reply(&[
                 ("a", "history_search", SEARCH),
-                ("b", "usage_openrouter_credits", "{}"),
+                ("b", "wiki_list", "{}"),
                 ("c", "history_search", SEARCH),
             ]),
             text_reply("Sure, something else."),
@@ -1369,10 +1366,10 @@ mod tests {
         patch_tools(
             &h,
             SESSION,
-            json!({ "tool_policies": { "usage_openrouter_credits": "ask" } }),
+            json!({ "tool_policies": { "wiki_list": "ask" } }),
         )
         .await;
-        h.say("check the budget").await;
+        h.say("list the wiki").await;
         assert_eq!(awaiting(&h).await.as_deref(), Some("b"));
 
         let entries = h.say("never mind").await;
@@ -1534,7 +1531,7 @@ mod tests {
                 conn.execute(
                     "INSERT INTO chat_entries (session_id, kind, model, tool_calls)
                      VALUES (1, 'assistant', 'm',
-                             '[{\"id\":\"a\",\"name\":\"get_budget\",\"arguments\":\"{}\"}]')",
+                             '[{\"id\":\"a\",\"name\":\"wiki_list\",\"arguments\":\"{}\"}]')",
                     [],
                 )?;
                 sessions::set_awaiting(conn, 1, "a", None)?;
@@ -1585,7 +1582,7 @@ mod tests {
             conn.execute(
                 "INSERT INTO chat_entries (session_id, kind, model, tool_calls)
                  VALUES (1, 'assistant', 'm',
-                         '[{\"id\":\"a\",\"name\":\"get_budget\",\"arguments\":\"{}\"}]')",
+                         '[{\"id\":\"a\",\"name\":\"wiki_list\",\"arguments\":\"{}\"}]')",
                 [],
             )
         })

@@ -564,7 +564,7 @@ mod tests {
     #[test]
     fn a_types_tools_never_widen_the_hirers() {
         let hirer = ToolSettings {
-            hidden_toolsets: vec!["usage".into()],
+            hidden_toolsets: vec!["wake".into()],
             tool_policies: BTreeMap::from([("files_write".to_owned(), Policy::Ask)]),
         };
         let server = |name: &str, tools: &[&str]| McpServer {
@@ -587,12 +587,12 @@ mod tests {
         let allowed = [
             "files_read",
             "files_write",
-            "usage_openrouter_credits",
+            "wake_after",
             "mcp__github__search",
         ]
         .map(String::from);
         let child = narrowed(&hirer, Some(&allowed), &mcp);
-        // Usage stays hidden though the type names its tool; the toolsets it names nothing of go,
+        // Wake stays hidden though the type names its tool; the toolsets it names nothing of go,
         // an MCP server's among them.
         assert_eq!(
             child.hidden_toolsets,

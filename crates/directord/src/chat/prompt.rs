@@ -403,12 +403,12 @@ mod tests {
     async fn a_toolset_hidden_between_turns_stays_in_the_request_and_is_refused() {
         let h = harness(vec![
             text_reply("a"),
-            calls_reply(&[("c1", "usage_openrouter_credits", "{}")]),
+            calls_reply(&[("c1", "wake_after", "{}")]),
             text_reply("couldn't"),
         ])
         .await;
         h.say("one").await;
-        patch_tools(&h, SESSION, json!({ "hidden_toolsets": ["usage"] })).await;
+        patch_tools(&h, SESSION, json!({ "hidden_toolsets": ["wake"] })).await;
         let entries = h.say("two").await;
 
         // The tools go as the first message's system entry froze them, word for word, and the
@@ -419,13 +419,13 @@ mod tests {
         assert_eq!(
             seen[1].body["messages"].as_array().unwrap().last().unwrap()["content"],
             "The chat's context changed:\n\
-             - Tools off now, so calls to them are refused: usage_openrouter_credits\n\ntwo"
+             - Tools off now, so calls to them are refused: wake_after\n\ntwo"
         );
         assert_eq!(
             results(&entries),
             [(
                 "c1".to_owned(),
-                "usage_openrouter_credits isn't offered in this session".to_owned(),
+                "wake_after isn't offered in this session".to_owned(),
                 true
             )]
         );

@@ -1467,9 +1467,9 @@ pub mod tests {
         }
     }
 
-    fn hide_usage() -> ToolSettings {
+    fn hide_wake() -> ToolSettings {
         ToolSettings {
-            hidden_toolsets: vec!["usage".to_owned()],
+            hidden_toolsets: vec!["wake".to_owned()],
             tool_policies: BTreeMap::new(),
         }
     }
@@ -1539,7 +1539,7 @@ pub mod tests {
                 hidden_toolsets: vec![],
                 tool_policies: policies(&[
                     ("files_write", Policy::Ask),
-                    ("usage_openrouter_credits", Policy::Allow),
+                    ("wiki_list", Policy::Allow),
                 ]),
             };
             let session = create(
@@ -1605,16 +1605,13 @@ pub mod tests {
                 ann,
                 session.id,
                 &merge(&policies(&[
-                    ("usage_openrouter_credits", Policy::Deny),
+                    ("wiki_list", Policy::Deny),
                     ("files_write", Policy::Allow),
                 ])),
             )?
             .unwrap();
-            assert_eq!(stored(conn)?, r#"{"usage_openrouter_credits":"deny"}"#);
-            assert_eq!(
-                merged.tool_policies["usage_openrouter_credits"],
-                Policy::Deny
-            );
+            assert_eq!(stored(conn)?, r#"{"wiki_list":"deny"}"#);
+            assert_eq!(merged.tool_policies["wiki_list"], Policy::Deny);
             assert_eq!(merged.tool_policies["files_write"], Policy::Allow);
             let also = update(
                 conn,
@@ -1624,7 +1621,7 @@ pub mod tests {
             )?
             .unwrap();
             assert_eq!(
-                also.tool_policies["usage_openrouter_credits"],
+                also.tool_policies["wiki_list"],
                 Policy::Deny,
                 "still denied"
             );
@@ -1717,7 +1714,7 @@ pub mod tests {
                 owner(conn, ann),
                 "second",
                 "a/b",
-                &hide_usage(),
+                &hide_wake(),
                 "openrouter",
                 CallOptions::default(),
             )?;
@@ -1730,7 +1727,7 @@ pub mod tests {
                 "openrouter",
                 CallOptions::default(),
             )?;
-            assert_eq!(second.hidden_toolsets, ["usage"]);
+            assert_eq!(second.hidden_toolsets, ["wake"]);
             assert!(!first.running);
             assert_eq!(first.awaiting_approval, None);
 
@@ -1775,7 +1772,7 @@ pub mod tests {
                 owner(conn, ann),
                 "t",
                 "a/b",
-                &hide_usage(),
+                &hide_wake(),
                 "openrouter",
                 CallOptions::default(),
             )?;
@@ -1793,7 +1790,7 @@ pub mod tests {
             )?
             .unwrap();
             assert_eq!(only_model.model, "c/d");
-            assert_eq!(only_model.hidden_toolsets, ["usage"]);
+            assert_eq!(only_model.hidden_toolsets, ["wake"]);
             assert!(only_model.updated_at.as_str() > old);
             assert_eq!(only_model.created_at, session.created_at);
 

@@ -366,13 +366,13 @@ mod tests {
             &app,
             Method::PATCH,
             Some(
-                json!({ "hidden_toolsets": ["usage", "mcp__github", "usage"],
+                json!({ "hidden_toolsets": ["wake", "mcp__github", "wake"],
                          "tool_policies": { "shell_run": "ask", "mcp__github__search": "allow" } }),
             ),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["hidden_toolsets"], json!(["mcp__github", "usage"]));
+        assert_eq!(body["hidden_toolsets"], json!(["mcp__github", "wake"]));
         assert_eq!(body["tool_policies"]["shell_run"], "ask");
         assert_eq!(body["tool_policies"]["mcp__github__search"], "allow");
         assert_eq!(body["allowance"], json!(DEFAULT_ALLOWANCE_NANOS));
@@ -383,7 +383,7 @@ mod tests {
             Some(json!({ "tool_policies": { "files_write": "deny", "shell_run": "allow" } })),
         )
         .await;
-        assert_eq!(body["hidden_toolsets"], json!(["mcp__github", "usage"]));
+        assert_eq!(body["hidden_toolsets"], json!(["mcp__github", "wake"]));
         assert_eq!(
             (
                 &body["tool_policies"]["files_write"],

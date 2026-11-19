@@ -795,11 +795,11 @@ mod tests {
             &app,
             Method::PATCH,
             &uri,
-            Some(json!({ "hidden_toolsets": ["usage", "history", "usage"] })),
+            Some(json!({ "hidden_toolsets": ["wake", "history", "wake"] })),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["hidden_toolsets"], json!(["history", "usage"]));
+        assert_eq!(body["hidden_toolsets"], json!(["history", "wake"]));
         assert_eq!(body["model"], "vendor/model", "the model stays");
         assert!(body["updated_at"].as_str().unwrap() > long_ago);
 
@@ -814,7 +814,7 @@ mod tests {
         assert_eq!(body["model"], "~anthropic/claude-sonnet-latest");
         assert_eq!(
             body["hidden_toolsets"],
-            json!(["history", "usage"]),
+            json!(["history", "wake"]),
             "the hidden toolsets stay"
         );
         let (_, body) = call(
@@ -832,7 +832,7 @@ mod tests {
             json!({ "model": "a/b/c" }),
             json!({ "model": "" }),
             json!({ "hidden_toolsets": ["history", "frobnicate"] }),
-            json!({ "tool_policies": { "usage_openrouter_credits": "ask", "frobnicate": "deny" } }),
+            json!({ "tool_policies": { "wiki_list": "ask", "frobnicate": "deny" } }),
         ] {
             let (status, reply) = call(&app, Method::PATCH, &uri, Some(bad.clone())).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
@@ -850,7 +850,7 @@ mod tests {
         assert_eq!(state["session"]["model"], "~anthropic/claude-sonnet-latest");
         assert_eq!(state["session"]["hidden_toolsets"], json!([]));
         assert_eq!(
-            state["session"]["tool_policies"]["usage_openrouter_credits"], "allow",
+            state["session"]["tool_policies"]["wiki_list"], "allow",
             "a refused PATCH applied none of its policies"
         );
     }
@@ -2358,7 +2358,7 @@ mod tests {
         );
 
         let change =
-            json!({ "hidden_toolsets": ["usage"], "tool_policies": { "shell_run": "ask" } });
+            json!({ "hidden_toolsets": ["wake"], "tool_policies": { "shell_run": "ask" } });
         let (status, _) = call(&director, Method::PATCH, "/director", Some(change)).await;
         assert_eq!(status, StatusCode::OK);
         let hired = hire(&h, with, "worker", 1_000_000).await;
@@ -2378,10 +2378,10 @@ mod tests {
             tools_of(without).await.unwrap(),
             tools_of(hired).await.unwrap(),
         );
-        assert_eq!(with.hidden_toolsets, ["usage"]);
+        assert_eq!(with.hidden_toolsets, ["wake"]);
         assert_eq!(
             without.hidden_toolsets,
-            ["history", "notes", "usage", "wiki"]
+            ["history", "notes", "wake", "wiki"]
         );
         assert_eq!(
             [with.policy("shell_run"), without.policy("shell_run")],
