@@ -321,9 +321,8 @@ fn supply_row(row: &Row) -> rusqlite::Result<SupplyRow> {
 /// A sum of token counts, which are never negative (`chat_entries`' CHECK).
 fn tokens(sum: Option<i64>) -> rusqlite::Result<Option<u64>> {
     sum.map(|n| {
-        u64::try_from(n).map_err(|err| {
-            rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Integer, err.into())
-        })
+        u64::try_from(n)
+            .map_err(|err| crate::db::column_error(0, rusqlite::types::Type::Integer, err))
     })
     .transpose()
 }
@@ -334,9 +333,8 @@ fn count(n: i64) -> u32 {
 }
 
 fn usd(nanos: i64) -> rusqlite::Result<UsdNanos> {
-    UsdNanos::from_nanos(nanos).map_err(|err| {
-        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Integer, err.into())
-    })
+    UsdNanos::from_nanos(nanos)
+        .map_err(|err| crate::db::column_error(0, rusqlite::types::Type::Integer, err))
 }
 
 #[cfg(test)]

@@ -923,11 +923,7 @@ pub fn track_record(conn: &Connection, user: UserId) -> rusqlite::Result<Vec<Tra
                 reports: row.get("reports")?,
                 without_an_answer: row.get("short")?,
                 spent: UsdNanos::from_nanos(spent).map_err(|err| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        0,
-                        rusqlite::types::Type::Integer,
-                        err.to_string().into(),
-                    )
+                    crate::db::column_error(0, rusqlite::types::Type::Integer, err.to_string())
                 })?,
             })
         },

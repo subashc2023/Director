@@ -66,10 +66,10 @@ pub fn asks_go_to(conn: &Connection, user: UserId) -> rusqlite::Result<AsksGoTo>
             .into_iter()
             .find(|to| to.as_str() == name)
             .ok_or_else(|| {
-                rusqlite::Error::FromSqlConversionFailure(
+                crate::db::column_error(
                     0,
                     rusqlite::types::Type::Text,
-                    format!("director_settings.asks_go_to: {name:?}").into(),
+                    format!("director_settings.asks_go_to: {name:?}"),
                 )
             })
     })
@@ -255,10 +255,10 @@ fn stored(conn: &Connection, user: UserId) -> rusqlite::Result<(i64, ToolSetting
 /// A stored value that can't be what this build wrote: a bug or a hand-edited database.
 fn parse<T: DeserializeOwned>(column: &str, json: &str) -> rusqlite::Result<T> {
     serde_json::from_str(json).map_err(|err| {
-        rusqlite::Error::FromSqlConversionFailure(
+        crate::db::column_error(
             0,
             rusqlite::types::Type::Text,
-            format!("director_settings.{column}: {err}").into(),
+            format!("director_settings.{column}: {err}"),
         )
     })
 }

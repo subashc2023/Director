@@ -483,13 +483,8 @@ pub fn stored(conn: &Connection, user: UserId) -> rusqlite::Result<Vec<Passkey>>
     conn.prepare_cached("SELECT passkey FROM passkeys WHERE user_id = ?1 ORDER BY id")?
         .query_map([user.0], |row| {
             let json: String = row.get(0)?;
-            serde_json::from_str(&json).map_err(|err| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    0,
-                    rusqlite::types::Type::Text,
-                    err.into(),
-                )
-            })
+            serde_json::from_str(&json)
+                .map_err(|err| crate::db::column_error(0, rusqlite::types::Type::Text, err))
         })?
         .collect()
 }
@@ -511,9 +506,8 @@ pub fn mark_used(
     let Some((id, json)) = row else {
         return Ok(false);
     };
-    let mut passkey: Passkey = serde_json::from_str(&json).map_err(|err| {
-        rusqlite::Error::FromSqlConversionFailure(1, rusqlite::types::Type::Text, err.into())
-    })?;
+    let mut passkey: Passkey = serde_json::from_str(&json)
+        .map_err(|err| crate::db::column_error(1, rusqlite::types::Type::Text, err))?;
     if passkey.update_credential(result) == Some(true) {
         let json = serde_json::to_string(&passkey).expect("a passkey always serializes");
         conn.execute(

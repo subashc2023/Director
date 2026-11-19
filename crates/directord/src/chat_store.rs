@@ -253,10 +253,10 @@ fn snapshot_from_row(row: &Row) -> rusqlite::Result<ContextSnapshot> {
 
 /// A stored value that can't be what this build wrote: a bug or a hand-edited database.
 fn corrupt(column: &str, why: impl Into<Box<dyn Error + Send + Sync>>) -> rusqlite::Error {
-    rusqlite::Error::FromSqlConversionFailure(
+    crate::db::column_error(
         0,
         rusqlite::types::Type::Text,
-        format!("chat_entries.{column}: {}", why.into()).into(),
+        format!("chat_entries.{column}: {}", why.into()),
     )
 }
 

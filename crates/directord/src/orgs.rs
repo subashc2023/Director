@@ -959,9 +959,8 @@ fn spend_of(conn: &Connection, team: i64) -> rusqlite::Result<TeamSpend> {
             },
         )?;
     let usd = |nanos: i64| {
-        UsdNanos::from_nanos(nanos).map_err(|err| {
-            rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Integer, err.into())
-        })
+        UsdNanos::from_nanos(nanos)
+            .map_err(|err| crate::db::column_error(0, rusqlite::types::Type::Integer, err))
     };
     // Call counts past u32 are far beyond any real team; they stop at the maximum.
     let count = |n: i64| u32::try_from(n).unwrap_or(u32::MAX);
