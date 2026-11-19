@@ -12,10 +12,9 @@ import type { PasskeyInfo } from "./bindings/PasskeyInfo";
 import type { RemovePasskey } from "./bindings/RemovePasskey";
 import type { UpdateProfile } from "./bindings/UpdateProfile";
 import type { User } from "./bindings/User";
-import { errorText } from "./load";
+import { errorText, useLoad } from "./load";
 import { createPasskey } from "./passkey";
 import { formatDateTime } from "./usage";
-import { useLoad } from "./shell-state";
 import { useSubmit, value } from "./form";
 
 export function AccountSettings({

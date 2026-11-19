@@ -3,9 +3,9 @@ import { api, json } from "./api";
 import type { KeyInfo } from "./bindings/KeyInfo";
 import type { ProviderInfo } from "./bindings/ProviderInfo";
 import type { ServiceInfo } from "./bindings/ServiceInfo";
-import { errorText } from "./load";
+import { errorText, useLoad } from "./load";
 import { OpenRouterPanel } from "./openrouter-panel";
-import { useLoad, useShell } from "./shell-state";
+import { useShell } from "./shell-state";
 import { useSubmit, value } from "./form";
 
 /**

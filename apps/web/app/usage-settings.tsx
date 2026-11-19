@@ -7,7 +7,8 @@ import type { SupplyRow } from "./bindings/SupplyRow";
 import type { SupplySource } from "./bindings/SupplySource";
 import type { TeamSpend } from "./bindings/TeamSpend";
 import { formatUsd } from "./money";
-import { useLoad, useShell } from "./shell-state";
+import { useShell } from "./shell-state";
+import { useLoad } from "./load";
 import type { UsableTeam } from "./teams";
 import { SpendCells } from "./usage";
 

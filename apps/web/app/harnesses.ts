@@ -5,7 +5,7 @@ import type { Effort } from "./bindings/Effort";
 import type { HarnessKind } from "./bindings/HarnessKind";
 import type { MachineList } from "./bindings/MachineList";
 import type { ProviderModels } from "./bindings/ProviderModels";
-import type { Loadable } from "./shell-state";
+import type { Loadable } from "./load";
 
 /** What each coding CLI a machine offers is called (`director-machine harness add`). */
 export const HARNESS_LABELS: Record<HarnessKind, string> = { claude: "Claude Code", codex: "Codex" };

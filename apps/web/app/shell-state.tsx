@@ -1,13 +1,4 @@
-import {
-  createContext,
-  useCallback,
-  useContext,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type ReactNode,
-} from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { api, json } from "./api";
 import type { DirectorSettings } from "./bindings/DirectorSettings";
 import type { DirectorUpdate } from "./bindings/DirectorUpdate";
@@ -28,105 +19,15 @@ import type { ToolsetInfo } from "./bindings/ToolsetInfo";
 import type { User } from "./bindings/User";
 import type { VisibilityRule } from "./bindings/VisibilityRule";
 import { harnessModels, harnessOf } from "./harnesses";
-import { errorText } from "./load";
+import { errorText, LOADING, useLoad, type Loadable } from "./load";
 import { modelMachines, modelSource, sourceMachine, type ModelMachine } from "./model-picker";
 import { usePrefs } from "./prefs";
 import type { SettingsTab } from "./settings-dialog";
 import { usableTeams, type UsableTeam } from "./teams";
+import { useSessions } from "./sessions-stream";
 
-/** A call made for the shell: in flight, answered, or failed with a message to show. */
-export type Loadable<T> =
-  | { status: "loading" }
-  | { status: "ready"; data: T }
-  | { status: "error"; message: string };
-
-const LOADING = { status: "loading" } as const;
 /** One empty list, so a hook that depends on the machines doesn't rerun for a new one each render. */
 const NO_MACHINES: readonly ModelMachine[] = [];
-
-/**
- * GET `path` when the component mounts, when `path` or `key` change, and when the returned
- * function is called. Each answer replaces the last; a reload keeps showing the old one until
- * the new one arrives, so a refresh doesn't flash. `path` null makes no call.
- */
-export function useLoad<T>(path: string | null, key = ""): [Loadable<T>, () => void] {
-  const [result, setResult] = useState<{ path: string; value: Loadable<T> } | null>(null);
-  const [tick, setTick] = useState(0);
-  useEffect(() => {
-    if (path === null) return;
-    let cancelled = false;
-    api<T>(path).then(
-      (data) => {
-        if (!cancelled) setResult({ path, value: { status: "ready", data } });
-      },
-      (cause: unknown) => {
-        if (!cancelled) setResult({ path, value: { status: "error", message: errorText(cause) } });
-      },
-    );
-    return () => {
-      cancelled = true;
-    };
-  }, [path, key, tick]);
-  const reload = useCallback(() => setTick((n) => n + 1), []);
-  return [result !== null && result.path === path ? result.value : LOADING, reload];
-}
-
-/**
- * The account's chats, from the session list stream (`GET /api/sessions/events`): the whole list
- * at once, and again whenever it changes, such as an agent's turn starting with nobody on its
- * page. EventSource reconnects by itself after a drop, and after the daemon ends the stream with
- * `renew`, as it does every so often so a sign-out ends it. When the stream is refused (signed
- * out, or a proxy whose daemon is down), a plain read says which (a 401 goes to sign in) and a
- * new stream opens a second later. `refresh` reads the list now, after this tab changed it; its
- * answer is dropped if the stream sent a list after it was asked.
- */
-function useSessions(): [Loadable<Session[]>, () => void] {
-  const [sessions, setSessions] = useState<Loadable<Session[]>>(LOADING);
-  const [reconnects, setReconnects] = useState(0);
-  /** Bumped by each list the stream sends, so an older read can't replace it. */
-  const sent = useRef(0);
-  useEffect(() => {
-    let cancelled = false;
-    let retry: ReturnType<typeof setTimeout> | undefined;
-    const source = new EventSource("/api/sessions/events");
-    source.addEventListener("sessions", (event: MessageEvent<string>) => {
-      sent.current += 1;
-      setSessions({ status: "ready", data: JSON.parse(event.data) as Session[] });
-    });
-    source.onerror = () => {
-      if (source.readyState !== EventSource.CLOSED) return;
-      api<Session[]>("/sessions")
-        .then(
-          (data) => {
-            if (!cancelled) setSessions({ status: "ready", data });
-          },
-          (cause: unknown) => {
-            if (!cancelled) setSessions({ status: "error", message: errorText(cause) });
-          },
-        )
-        .finally(() => {
-          if (!cancelled) retry = setTimeout(() => setReconnects((n) => n + 1), 1000);
-        });
-    };
-    return () => {
-      cancelled = true;
-      clearTimeout(retry);
-      source.close();
-    };
-  }, [reconnects]);
-  const refresh = useCallback(() => {
-    const asked = sent.current;
-    api<Session[]>("/sessions").then(
-      (data) => {
-        if (sent.current === asked) setSessions({ status: "ready", data });
-      },
-      (cause: unknown) => {
-        if (sent.current === asked) setSessions({ status: "error", message: errorText(cause) });
-      },
-    );
-  }, []);
-  return [sessions, refresh];
-}
 
 /**
  * The open chat as the shell's right sidebar and the composer see it. The chat page

@@ -8,11 +8,11 @@ import type { ProviderModels } from "./bindings/ProviderModels";
 import type { Tier } from "./bindings/Tier";
 import type { VisibilityRule } from "./bindings/VisibilityRule";
 import { EstimateInfo } from "./estimate-info";
-import { errorText } from "./load";
+import { errorText, useLoad } from "./load";
 import { MACHINE_PROVIDER, modelSource, sameChoice, tierChoices } from "./model-picker";
 import { isShown, setScope, tri, type Scope, type Tri } from "./model-visibility";
 import { formatPrice } from "./usage";
-import { providerReady, useLoad, useShell } from "./shell-state";
+import { providerReady, useShell } from "./shell-state";
 
 /**
  * The Models tab: which models the model picker lists, as a tree of checkboxes per provider

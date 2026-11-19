@@ -12,8 +12,8 @@ import type { TeamMachine } from "./bindings/TeamMachine";
 import type { TeamName } from "./bindings/TeamName";
 import type { User } from "./bindings/User";
 import { CopyField } from "./copy";
-import { errorText } from "./load";
-import { useLoad, useShell } from "./shell-state";
+import { errorText, useLoad } from "./load";
+import { useShell } from "./shell-state";
 import { formatDateTime } from "./usage";
 
 const ROLE_LABEL: Record<Role, string> = { owner: "Owner", admin: "Admin", member: "Member" };

@@ -4,10 +4,10 @@ import { api, json } from "../api";
 import type { WikiPage } from "../bindings/WikiPage";
 import type { WikiRevisions } from "../bindings/WikiRevisions";
 import { formatDateTime } from "../usage";
-import { errorText } from "../load";
+import { errorText, useLoad } from "../load";
 import { Markdown } from "../markdown-view";
 import { openLeft, usePrefs } from "../prefs";
-import { useLoad, useShell } from "../shell-state";
+import { useShell } from "../shell-state";
 import { useWikiPlace, wikiHref } from "../wiki-list";
 
 /**

@@ -1,7 +1,8 @@
 import { useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router";
 import type { WikiPages } from "./bindings/WikiPages";
-import { useLoad, useShell } from "./shell-state";
+import { useShell } from "./shell-state";
+import { useLoad } from "./load";
 
 /** The wiki of `team`, with `page` open (`null`: none). */
 export function wikiHref(team: number, page: string | null): string {

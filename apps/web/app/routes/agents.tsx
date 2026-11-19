@@ -10,10 +10,10 @@ import type { Paused } from "../bindings/Paused";
 import type { WikiPages } from "../bindings/WikiPages";
 import { reviewLabel } from "../entry-view";
 import { timeAgo } from "../format";
-import { errorText } from "../load";
+import { errorText, useLoad } from "../load";
 import { formatUsd } from "../money";
 import { ROLE_NAMES } from "../config-tab";
-import { useLoad, useShell } from "../shell-state";
+import { useShell } from "../shell-state";
 import type { UsableTeam } from "../teams";
 import { wikiHref } from "../wiki-list";
 

@@ -1,4 +1,4 @@
-import type { Loadable } from "./shell-state";
+import type { Loadable } from "./load";
 
 /** A loading line, or an error with a Retry, for a call the panel depends on. */
 export function Pending({ what, state, retry }: { what: string; state: Loadable<unknown>; retry?: () => void }) {

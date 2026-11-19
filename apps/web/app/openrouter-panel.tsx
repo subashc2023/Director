@@ -3,7 +3,7 @@ import type { Balance } from "./bindings/Balance";
 import type { Budget } from "./bindings/Budget";
 import type { KeyStatus } from "./bindings/KeyStatus";
 import { formatUsd } from "./money";
-import { useLoad, type Loadable } from "./shell-state";
+import { useLoad, type Loadable } from "./load";
 import { formatDateTime, SpendCells } from "./usage";
 
 /**

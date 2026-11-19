@@ -3,7 +3,8 @@ import { Link } from "react-router";
 import type { AsksGoTo } from "./bindings/AsksGoTo";
 import type { Note } from "./bindings/Note";
 import type { WikiPages } from "./bindings/WikiPages";
-import { useLoad, useShell } from "./shell-state";
+import { useShell } from "./shell-state";
+import { useLoad } from "./load";
 import { wikiHref } from "./wiki-list";
 
 /** Longest note the Director writes (notes.rs `MAX_NOTE_CHARS`); a longer one is cut in prompts. */

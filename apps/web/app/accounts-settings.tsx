@@ -3,8 +3,7 @@ import { api } from "./api";
 import type { ResetLink } from "./bindings/ResetLink";
 import type { User } from "./bindings/User";
 import { CopyField } from "./copy";
-import { errorText } from "./load";
-import { useLoad } from "./shell-state";
+import { errorText, useLoad } from "./load";
 import { formatDateTime } from "./usage";
 
 /**
