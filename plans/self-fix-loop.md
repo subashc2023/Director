@@ -1,7 +1,7 @@
 # The self-fix loop: papercuts become pull requests
 
-Status: **approved 2026-11-19 UTC with every pick; steps 1 to 5 built, the push and deploy wait
-for your OK** (Progress at the end). It follows "the self-fix loop" in the
+Status: **approved 2026-11-19 UTC with every pick; steps 1 to 5 built, pushed and deployed;
+installing the type and the paid run wait for your OK** (Progress at the end). It follows "the self-fix loop" in the
 follow-ups of `plans/the-company.md` and `plans/robust-tools.md`, and `plans/machine-self-update.md`,
 which made shipping a fix to every machine one button.
 
@@ -560,6 +560,16 @@ Each is one commit and leaves `pnpm check` green, unless marked otherwise.
   says "deleted papercuts/slow; its history keeps revision 1". Its delete of `agents/old` waited
   in Needs you with the page still there, and the user's Allow deleted it. Every request offered
   `wiki_delete`.
-- **Next:** step 6, the push and the deploy, each on your OK; then installing the type, whose
-  write to `agents/papercut-fixer` asks you. The `fix` worktree is detached at e55e443 until
-  the push; a fixer starts from `origin/direct-providers`.
+- **Pushed** 2026-11-19 on your "Push and deploy": `456e16d..3932658` to `direct-providers`.
+- **Deployed** 2026-11-19 05:59:14 UTC as director-0.1.0-3932658ab7 by `upgrade.sh` (snapshot
+  pre-upgrade-20261119T055914Z.db; rollback: `upgrade.sh` with director-0.1.0-0a1382d2ef, no
+  migrations in between). On the socket the new daemon listened 0.16 s after the old one
+  stopped; no 5xx. The release's `directord` holds `wiki_delete` and the self-fix page. Its two
+  `director-machine` builds are byte-identical to the ones TOWER (c34e1fe2…) and fedora
+  (000a8772…) run, since no machine code changed, so both relinked within 1.1 s on their own
+  builds and neither needs an update. Publicly, the page, its 10 assets, `/chats`, `/agents`,
+  `/settings` and health answer 200; the box's other sites answer as on earlier deploys.
+- **The `fix` worktree** is detached at 3932658 (`origin/direct-providers`), clean.
+- **Next:** installing the type, in a Director chat on the live server: "Install the papercut
+  fixer from director/self-fix for TOWER, C:\dev\Director-wt". Its write to
+  `agents/papercut-fixer` asks you. Then step 7, the paid run on one papercut, on your OK.
