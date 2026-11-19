@@ -997,4 +997,20 @@ mod tests {
         );
         assert_eq!(h.request_tools(1), h.request_tools(2));
     }
+
+    /// The most characters of tool definitions a chat with the Director is offered, which every
+    /// call of it carries. Measured 2026-11-19 at 26,234 characters (every built-in toolset on,
+    /// a folder held, the team able to search), plus 10%, rounded. A tool or a longer description
+    /// that passes it is a decision: raise this number in the same change, saying why.
+    const MOST_DIRECTOR_TOOL_CHARS: usize = 29_000;
+
+    #[test]
+    fn the_directors_tools_stay_within_their_size_limit() {
+        let offered = offered(&[], (true, Some(Role::Foreman)), None, &[], true);
+        let chars = tool_chars(&offered);
+        assert!(
+            chars <= MOST_DIRECTOR_TOOL_CHARS,
+            "the Director's tools are {chars} characters, past {MOST_DIRECTOR_TOOL_CHARS}"
+        );
+    }
 }
