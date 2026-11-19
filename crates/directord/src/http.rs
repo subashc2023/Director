@@ -426,9 +426,9 @@ fn is_api_path(path: &str) -> bool {
 }
 
 /// The only `/api` requests that work without a login. Anything not listed here, including
-/// paths that match no route, needs one. A machine's link checks its token instead
-/// (`machines`), and joining checks the join code, as a download of `director-machine` does when
-/// it comes without a login. An invite's preview shows its link's holder what it offers before
+/// paths that match no route, needs one. A machine's own routes (`/api/machine/...`) check its
+/// token instead (`machines`), and joining checks the join code, as a download of
+/// `director-machine` does when it comes without a login. An invite's preview shows its link's holder what it offers before
 /// they sign in or up.
 fn is_public(method: &Method, path: &str) -> bool {
     match path {
@@ -440,24 +440,29 @@ fn is_public(method: &Method, path: &str) -> bool {
         | "/api/auth/reset" => *method == Method::POST,
         "/api/machines/join" | "/api/invites/lookup" => *method == Method::POST,
         "/api/machine/link" | "/api/machine/passkeys" => *method == Method::GET,
-        _ => is_download(method, path),
+        _ => is_download(method, path) || is_one_below(method, path, "/api/machine/download/"),
     }
 }
 
-/// `GET` or `HEAD /api/machines/download/{target}`, one segment after the prefix: the
-/// `director-machine` builds (`machines::DownloadTarget`).
+/// `GET` or `HEAD /api/machines/download/{target}`: the `director-machine` builds
+/// (`machines::DownloadTarget`) for a login or a join code.
 fn is_download(method: &Method, path: &str) -> bool {
+    is_one_below(method, path, "/api/machines/download/")
+}
+
+/// `GET` or `HEAD` on `prefix` followed by one segment.
+fn is_one_below(method: &Method, path: &str, prefix: &str) -> bool {
     matches!(*method, Method::GET | Method::HEAD)
         && path
-            .strip_prefix("/api/machines/download/")
+            .strip_prefix(prefix)
             .is_some_and(|target| !target.is_empty() && !target.contains('/'))
 }
 
 /// The public requests `PublicLimit` counts: those that cost a password hash (sign-up, sign-in, a
 /// reset) or test a secret (a reset's or an invite's token, a machine's join code, a sign-in's
 /// passkey attempt), and downloads of `director-machine`, which can test a join code and each
-/// send megabytes, so the limit also caps what one address pulls. A machine's link carries its
-/// token, which is checked by a SHA-256 alone.
+/// send megabytes, so the limit also caps what one address pulls. A machine's own routes, its link
+/// and its update's download among them, carry its token, which is checked by a SHA-256 alone.
 fn is_limited(method: &Method, path: &str) -> bool {
     let posted = *method == Method::POST
         && matches!(
@@ -1800,6 +1805,90 @@ mod tests {
         let with_late = [("authorization", late.as_str())];
         let (status, _, _) = send_with(&app, Method::GET, uri, HOST, &with_late, None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "expired");
+    }
+
+    /// A machine fetches its update with its token alone, on its own route: a login or a join
+    /// code doesn't open that route, and the public limit doesn't count it, so machines behind
+    /// one address don't run into sign-ins' limit.
+    #[tokio::test]
+    async fn a_machine_downloads_its_update_with_its_token_alone() {
+        let both = both_builds();
+        let token = "cd".repeat(32);
+        let add_machine = |db: Db| {
+            let token_hash = auth::hash_token(&token);
+            async move {
+                db.call(move |conn| {
+                    let user = crate::sessions::tests::insert_user(conn, "bob@example.com");
+                    conn.execute(
+                        "INSERT INTO machines (user_id, name, os, token_hash)
+                         VALUES (?1, 'Laptop', 'linux', ?2)",
+                        rusqlite::params![user.0, token_hash],
+                    )
+                })
+                .await
+                .unwrap();
+            }
+        };
+        let bearer = format!("Bearer {token}");
+        let machine = [("authorization", bearer.as_str())];
+
+        // On a server without a public URL: the token gets each build, and nothing else does.
+        let state = state_offering(&[], None, SignUpRule::Closed, Some(both.path()));
+        let db = state.db.clone();
+        let app = router(state, None).unwrap();
+        // First: with sign-up closed, only the first account may sign up.
+        let cookie = sign_up_as(&app, EMAIL).await;
+        add_machine(db).await;
+        for (target, bytes) in [
+            ("linux-x86_64", "linux build"),
+            ("windows-x86_64", "windows build"),
+        ] {
+            let uri = format!("/api/machine/download/{target}");
+            let (status, _, body) = send_with(&app, Method::GET, &uri, HOST, &machine, None).await;
+            assert_eq!((status, body.as_str()), (StatusCode::OK, bytes), "{target}");
+        }
+        let uri = "/api/machine/download/linux-x86_64";
+        let wrong = format!("Bearer {}", "ab".repeat(32));
+        let code = {
+            let login = [("cookie", cookie.as_str())];
+            let codes = "/api/machines/join-codes";
+            let (_, _, body) = send_with(&app, Method::POST, codes, HOST, &login, None).await;
+            format!("Bearer {}", json_of(&body)["code"].as_str().unwrap())
+        };
+        for headers in [
+            vec![],
+            vec![("authorization", wrong.as_str())],
+            vec![("cookie", cookie.as_str())],
+            vec![("authorization", code.as_str())],
+        ] {
+            let (status, _, _) = send_with(&app, Method::GET, uri, HOST, &headers, None).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{headers:?}");
+        }
+        for uri in [
+            "/api/machine/download/macos-aarch64",
+            "/api/machine/download/..%2Fdirector-machine-linux-x86_64",
+        ] {
+            let (status, _, _) = send_with(&app, Method::GET, uri, HOST, &machine, None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+        }
+
+        // Behind the proxy, one address downloads past the public limit, and its sign-ins
+        // aren't held up by it.
+        let hosted = Some(PublicUrl::parse(PUBLIC_URL).unwrap());
+        let state = state_offering(&[], hosted, SignUpRule::Closed, Some(both.path()));
+        add_machine(state.db.clone()).await;
+        let app = router(state, None).unwrap();
+        let from = [
+            ("authorization", bearer.as_str()),
+            ("x-forwarded-for", "203.0.113.7"),
+        ];
+        for _ in 0..crate::public_limit::PER_MINUTE + 2 {
+            let (status, _, _) = send_with(&app, Method::GET, uri, PUBLIC_HOST, &from, None).await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        let (status, _) =
+            post_unreadable(&app, PUBLIC_HOST, "203.0.113.7", "/api/auth/signin").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     /// A server with a public URL answers to that name, through its proxy, and to loopback; its

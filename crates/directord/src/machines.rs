@@ -4,9 +4,10 @@
 //! owner's chats use it. A chat on the daemon's own disk names no machine: that is "This
 //! computer", served in process, and only on a server without a public URL.
 //!
-//! The route a machine calls (`/api/machine/link`) takes only its token, never a login; every
-//! other route here takes only a login. `/api/machines/join` takes the join code, and
-//! `/api/machines/download/{target}` a login or the join code.
+//! The routes a machine calls (`/api/machine/...`: its link, its owner's passkeys, its update's
+//! download) take only its token, never a login; every other route here takes only a login.
+//! `/api/machines/join` takes the join code, and `/api/machines/download/{target}` a login or the
+//! join code.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -1436,6 +1437,7 @@ pub fn routes() -> Router<Arc<Machines>> {
         .route("/machines/{id}/lock", post(lock_machine))
         .route("/machine/link", get(link))
         .route("/machine/passkeys", get(account_passkeys))
+        .route("/machine/download/{target}", get(machine_download))
 }
 
 /// `GET /api/folders?path=`: a folder's subfolders on this computer, to pick a chat's folders
@@ -1814,6 +1816,21 @@ async fn download(
             "sign in first, or send a live join code",
         ));
     }
+    serve_download(&machines, target, req).await
+}
+
+/// `GET /api/machine/download/{target}`: a `director-machine` build this server offers, for a
+/// machine fetching its own update (`Op::Update`) with its token (`Authorization: Bearer
+/// <token>`), as its link takes; a login or join code doesn't open it. 401 without the token, 404
+/// for a build this server doesn't offer. The public limit doesn't count it: machines behind one
+/// router shouldn't share sign-ins' limit, and the token is checked by a SHA-256 alone.
+async fn machine_download(
+    State(machines): State<Arc<Machines>>,
+    target: Result<UrlPath<DownloadTarget>, PathRejection>,
+    req: Request,
+) -> Result<Response, ApiError> {
+    let machine = machines.authenticate(req.headers()).await?;
+    tracing::info!(machine_id = machine, "machine downloading its update");
     serve_download(&machines, target, req).await
 }
 
