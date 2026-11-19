@@ -534,3 +534,39 @@ checkpoint after each phase, with Progress filled in.
     On hold for your call.
   - **C3's `context.rs` default stays:** `#[serde(default)]` on `ContextSnapshot.agent_types`
     reads snapshots that builds from before agent types wrote, and real chats have them.
+- **Merged into `cleanup`** after review, each followed by a green `pnpm check`: docs (876eabf);
+  web (0b64845, 15 commits); machine round 1 (189de37); server round 1 (19a39be); chat rounds 1-2
+  (3b739b7).
+- **Web:** everything planned, plus four helper files the plan didn't name (`form.ts`,
+  `openrouter-panel.tsx`, `needs-you.ts`, and `pending.tsx`, which `<Loaded>` then removed).
+  - The merged token formatter keeps one decimal, so 131,072 reads "131.1k".
+  - Needs you counts a paused chat as the Agents page does: only one that was hired or has hired.
+  - Nothing yet seen in a browser; that's the walk.
+- **Machine round 1:** B3 and B4 real, each with a test that failed first; merges 4-8.
+  - **B1 dropped: its premise was wrong.** Protection looks at the path inside the chat's
+    folder (`fs_scope::is_protected`), and Python and terminal calls take no path: they run at
+    the folder itself, which is never protected.
+  - To start Docker, the agent renamed `%LOCALAPPDATA%\Docker\run` and
+    `%LOCALAPPDATA%\docker-secrets-engine` to `*.stale-cleanup`.
+- **Server round 1:** `Unknown`, `SPEND`, the tree walks, `cut`, preferences, HTTP helpers.
+  - `SPEND` changes no results: `tool_spend`'s CHECK (calls > 0) means the ledger's new
+    `calls > 0` filter drops nothing, and budgets still count a review with a cost and no calls.
+  - Query plans, before and after on an empty migrated DB: the ledger scanned every account's
+    rows before this run, and does so again through the CTE. `e2e7da7` filters `spend` by the
+    account's sessions, so it now searches by session. The other five readers kept their searches.
+  - The agent once wrote a broken `ledger.rs` into the main checkout: a script passed a relative
+    path to .NET's `File.*`, which resolves against the process's directory. It was restored
+    from git; the briefs since require absolute paths.
+- **Chat round 2:** `chat.rs` into `chat/` (14 files, `chat.rs` 353 lines), all 886 tests
+  unchanged; `run_tool` into `gate`, `daemon_tool` and `machine_tool`, whose one `unreachable!`
+  arm the compiler keeps honest (no catch-all there); `drive_turn`'s slot and start handling.
+- **Machine round 2:** `main.rs` into config, account, share, setup, status, link (with
+  `link/update`) and service, moved by a line-range script (`main.rs` 191 lines); Windows
+  `install`/`uninstall` (task XML from `task_xml`, tested; `cmd /c` sets the config variable and
+  appends the log beside the config).
+  - **The TOWER check didn't run:** registering the task was blocked by this session's
+    permission check. It waits on your OK.
+  - A Linux shell test failed once under load (`a_child_that_escapes_the_kill…`, the `HELD`
+    note missing) and passed 20 of 20 alone. `Spawned::finish` kills right after the shell
+    exits, as before this run, so a background `setsid` that hasn't escaped yet is killed: a race
+    in the test, predating the cleanup. Follow-up: have the test wait for the escape.
