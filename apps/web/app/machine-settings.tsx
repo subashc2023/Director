@@ -1,10 +1,12 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { api, json } from "./api";
+import { api, ApiError, json } from "./api";
 import type { DownloadTarget } from "./bindings/DownloadTarget";
 import type { JoinCode } from "./bindings/JoinCode";
 import type { Machine } from "./bindings/Machine";
+import type { MachineList } from "./bindings/MachineList";
 import type { MachineUpdate } from "./bindings/MachineUpdate";
 import type { Program } from "./bindings/Program";
+import type { UpdateProgram } from "./bindings/UpdateProgram";
 import { downloadPath, guessTarget, joinLines, TARGET_LABELS } from "./machine-downloads";
 import { LockButton, timeLeft } from "./machine-lock";
 import { HARNESS_LABELS } from "./harnesses";
@@ -22,11 +24,47 @@ const PROGRAM_LABELS: Record<Exclude<Program, "no_build">, string> = {
   too_old: "Update by hand once",
 };
 
+/** Past the daemon's own wait for an update (5 minutes: the download, the check), so its 504 shows. */
+const UPDATE_WAIT_MS = 330_000;
+/** How long a machine has to come back on the new build once it took an update. */
+const BACK_WITHIN_MS = 60_000;
+/** How often the page looks for it meanwhile. */
+const LOOK_EVERY_MS = 1000;
+
+/**
+ * Updates `machine` to this server's build: the machine fetches it, checks it, and restarts on it
+ * (`POST /machines/:id/update`). If that would stop something running there, the user is asked
+ * first. Resolves once the machine is back online on this server's build, or `false` if the user
+ * said no; throws the daemon's error, or that it didn't come back within `BACK_WITHIN_MS`.
+ */
+async function updateProgram(machine: Machine): Promise<boolean> {
+  const path = `/machines/${machine.id}/update`;
+  const ask = (force: boolean) => {
+    const body: UpdateProgram = { force };
+    return api<void>(path, json("POST", body), UPDATE_WAIT_MS);
+  };
+  try {
+    await ask(false);
+  } catch (cause) {
+    if (!(cause instanceof ApiError && cause.status === 409)) throw cause;
+    if (!window.confirm(`${cause.message}. Update anyway?`)) return false;
+    await ask(true);
+  }
+  const deadline = Date.now() + BACK_WITHIN_MS;
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => window.setTimeout(resolve, LOOK_EVERY_MS));
+    const list = await api<MachineList>("/machines");
+    const now = list.machines.find((listed) => listed.id === machine.id);
+    if (now?.online && now.program === "same") return true;
+  }
+  throw new Error(`${machine.name} didn't come back on the new build within a minute`);
+}
+
 
 /**
  * Settings → Machines: the computers running `director-machine` whose folders chats can work in,
  * whether each is online and offers models, whether it runs the server's own build of the
- * program, what each shares (whole drives tagged), the MCP
+ * program (Update, or Update all, one at a time), what each shares (whole drives tagged), the MCP
  * servers it runs with their tool counts and problems, its lock with Unlock or Lock now, the teams
  * its models are shared with, and how to add one, with the server's own builds of the program
  * when it offers them. Shares, MCP servers and the lock itself are set on the machine. Removing one stops its token at once, its chats lose their
@@ -34,11 +72,37 @@ const PROGRAM_LABELS: Record<Exclude<Program, "no_build">, string> = {
  */
 export function MachineSettings() {
   const { machines, reloadMachines } = useShell();
+  // The machine being updated now, by id: one at a time, from its row or Update all.
+  const [updating, setUpdating] = useState<number | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
   useEffect(() => {
     reloadMachines();
     const timer = window.setInterval(reloadMachines, REFRESH_MS);
     return () => window.clearInterval(timer);
   }, [reloadMachines]);
+  const outdated =
+    machines.status === "ready"
+      ? machines.data.machines.filter((machine) => machine.online && machine.program === "differs")
+      : [];
+
+  /** Updates each of `chosen` in turn, and stops at the first that fails or doesn't come back. */
+  async function update(chosen: Machine[]) {
+    setUpdateError(null);
+    for (const [i, machine] of chosen.entries()) {
+      setUpdating(machine.id);
+      try {
+        await updateProgram(machine);
+      } catch (cause) {
+        const left = chosen.length - i - 1;
+        const why = errorText(cause);
+        setUpdateError(left > 0 ? `${why}. Stopped there: ${left} not updated.` : why);
+        break;
+      }
+    }
+    setUpdating(null);
+    reloadMachines();
+  }
+
   return (
     <>
       <section>
@@ -71,11 +135,27 @@ export function MachineSettings() {
               </thead>
               <tbody>
                 {machines.data.machines.map((machine) => (
-                  <MachineRow key={machine.id} machine={machine} onChange={reloadMachines} />
+                  <MachineRow
+                    key={machine.id}
+                    machine={machine}
+                    onChange={reloadMachines}
+                    updating={updating}
+                    onUpdate={() => void update([machine])}
+                  />
                 ))}
               </tbody>
             </table>
           </div>
+        )}
+        {updateError && (
+          <p role="alert" className="error">
+            {updateError}
+          </p>
+        )}
+        {outdated.length >= 2 && (
+          <button type="button" onClick={() => void update(outdated)} disabled={updating !== null}>
+            Update all
+          </button>
         )}
       </section>
       <section>
@@ -86,7 +166,18 @@ export function MachineSettings() {
   );
 }
 
-function MachineRow({ machine, onChange }: { machine: Machine; onChange: () => void }) {
+function MachineRow({
+  machine,
+  onChange,
+  updating,
+  onUpdate,
+}: {
+  machine: Machine;
+  onChange: () => void;
+  /** The machine being updated now, if any: this one or another. */
+  updating: number | null;
+  onUpdate: () => void;
+}) {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const path = `/machines/${machine.id}`;
@@ -160,10 +251,22 @@ function MachineRow({ machine, onChange }: { machine: Machine; onChange: () => v
             <LockButton machine={machine} onChange={onChange} />
           </div>
         )}
-        {machine.program && machine.program !== "no_build" && (
-          <div className={machine.program === "same" ? "muted small" : "small"}>
-            {PROGRAM_LABELS[machine.program]}
-          </div>
+        {updating === machine.id ? (
+          <div className="small">Updating…</div>
+        ) : (
+          machine.program &&
+          machine.program !== "no_build" && (
+            <div className="row small">
+              <span className={machine.program === "same" ? "muted" : undefined}>
+                {PROGRAM_LABELS[machine.program]}
+              </span>
+              {machine.program === "differs" && (
+                <button type="button" onClick={onUpdate} disabled={updating !== null}>
+                  Update
+                </button>
+              )}
+            </div>
+          )
         )}
         {machine.shares.length > 0 && (
           <ul className="share-list small" aria-label={`Shared on ${machine.name}`}>

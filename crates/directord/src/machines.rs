@@ -27,7 +27,7 @@ use director_machine::jobs::Job;
 use director_machine::lock::{AccountPasskey, LockState};
 use director_machine::mcp_servers;
 use director_machine::protocol::{
-    self, Answer, Build, FromMachine, Join, Joined, McpServer, Offered, Op, Sent, Shared,
+    self, Answer, Build, FromMachine, Join, Joined, McpServer, Offered, Op, Running, Sent, Shared,
 };
 use director_machine::update;
 use futures_util::stream::{SplitSink, SplitStream};
@@ -62,6 +62,9 @@ const MAX_FROM_MACHINE: usize = 8 << 20;
 const CLOSE_WAIT: Duration = Duration::from_secs(5);
 /// How long the folder menu and a folder change wait for a machine to list or check folders.
 pub const FOLDER_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long an update waits for its machine: the download (4 minutes at most), the new program's
+/// check (10 s), and putting it in place.
+const UPDATE_TIMEOUT: Duration = Duration::from_secs(300);
 /// How long a chat waits for a machine to run a file tool.
 pub const TOOL_TIMEOUT: Duration = Duration::from_secs(60);
 /// What a `terminal_send` may take beyond its wait: opening the terminal and its shell's first
@@ -346,6 +349,15 @@ impl DownloadTarget {
 pub struct MachineUpdate {
     /// 1 to 100 characters, trimmed.
     pub name: String,
+}
+
+/// `POST /api/machines/:id/update`.
+#[derive(Deserialize, TS)]
+#[ts(export)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateProgram {
+    /// Even if something is running there, which the update stops.
+    pub force: bool,
 }
 
 #[derive(Deserialize)]
@@ -1435,6 +1447,7 @@ pub fn routes() -> Router<Arc<Machines>> {
         .route("/machines/{id}/unlock", post(start_unlock))
         .route("/machines/{id}/unlock/finish", post(finish_unlock))
         .route("/machines/{id}/lock", post(lock_machine))
+        .route("/machines/{id}/update", post(update_program))
         .route("/machine/link", get(link))
         .route("/machine/passkeys", get(account_passkeys))
         .route("/machine/download/{target}", get(machine_download))
@@ -1629,6 +1642,110 @@ async fn ask_lock(machines: &Machines, machine: &OnMachine, op: Op) -> Result<An
             };
             ApiError::new(status, unavailable(&machine.name, &err))
         })
+}
+
+/// `POST /api/machines/:id/update`: replaces the program on one of the caller's machines with
+/// this server's build for it, which the machine fetches, checks and restarts on (`Op::Update`).
+/// 202 once the new program is in place, the machine then restarting; 409 saying what it would
+/// stop, while that runs and `force` isn't given; 400 with why when it runs this build already,
+/// can't update itself (update it by hand once), this server offers no build for it, or it
+/// refused (the shell off, a folder only an administrator may write to, a failed download or
+/// check); 423 while it's locked; 404 when it isn't theirs; 503 while it's offline or busy; 504
+/// when it doesn't answer within 5 minutes, when it may or may not have updated.
+async fn update_program(
+    State(machines): State<Arc<Machines>>,
+    Extension(user): Extension<UserId>,
+    UrlPath(id): UrlPath<i64>,
+    Json(input): Json<UpdateProgram>,
+) -> Result<StatusCode, ApiError> {
+    let machine = machines.find(user, id).await?.ok_or_else(no_such_machine)?;
+    let name = &machine.name;
+    if !machines.is_online(id) {
+        let offline = unavailable(name, &RelayError::Offline);
+        return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, offline));
+    }
+    let build = machines.relay.build(id);
+    let offered = build.as_ref().and_then(|build| {
+        machines
+            .downloads
+            .iter()
+            .find(|download| download.target.name() == build.target)
+    });
+    let program = program_of(&machine.os, build.as_ref(), &machines.downloads);
+    let (build, offered) = match (program, &build, offered) {
+        (Program::Differs, Some(build), Some(offered)) => (build, offered),
+        (Program::Same, ..) => {
+            let why = format!("{name} runs this server's build already");
+            return Err(ApiError::bad_request(why));
+        }
+        (Program::TooOld, ..) => {
+            let why = format!(
+                "{name}'s program can't update itself: update it by hand once (Add a machine \
+                 has the command)"
+            );
+            return Err(ApiError::bad_request(why));
+        }
+        _ => {
+            let why = format!("this server offers no build for {name}");
+            return Err(ApiError::bad_request(why));
+        }
+    };
+    tracing::info!(
+        machine_id = id,
+        from = %build.sha256,
+        to = %offered.sha256,
+        force = input.force,
+        "machine updating"
+    );
+    let op = Op::Update {
+        sha256: offered.sha256.clone(),
+        force: input.force,
+    };
+    let answer = machines
+        .ask(Some(id), op, UPDATE_TIMEOUT)
+        .await
+        .map_err(|err| {
+            let status = match err {
+                RelayError::Offline | RelayError::Busy => StatusCode::SERVICE_UNAVAILABLE,
+                RelayError::NoAnswer => StatusCode::GATEWAY_TIMEOUT,
+            };
+            ApiError::new(status, unavailable(name, &err))
+        })?;
+    match answer {
+        Answer::Updated => {
+            tracing::info!(machine_id = id, "machine updated; restarting");
+            Ok(StatusCode::ACCEPTED)
+        }
+        Answer::Busy(running) => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            format!("{name} would stop {}", would_stop(&running)),
+        )),
+        Answer::NeedsUnlock => Err(locked(Some(&machine))),
+        Answer::Refused(why) => Err(ApiError::bad_request(format!("{name} said: {why}"))),
+        _ => Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "the machine's answer isn't an update's; update director-machine there",
+        )),
+    }
+}
+
+/// What a busy machine's update would stop, for its owner: "1 background job, 2 terminals".
+fn would_stop(running: &Running) -> String {
+    [
+        (running.shells, "shell command"),
+        (running.jobs, "background job"),
+        (running.harnesses, "harness run"),
+        (running.kernels, "Python kernel"),
+        (running.terminals, "terminal"),
+    ]
+    .into_iter()
+    .filter(|(count, _)| *count > 0)
+    .map(|(count, what)| match count {
+        1 => format!("1 {what}"),
+        _ => format!("{count} {what}s"),
+    })
+    .collect::<Vec<_>>()
+    .join(", ")
 }
 
 fn not_a_lock_answer() -> ApiError {

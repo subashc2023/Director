@@ -23,18 +23,23 @@ export class ApiError extends Error {
  * always same-origin: the daemon serves this UI, or Vite proxies to it, and the login cookie
  * rides along.
  * Throws ApiError for a non-2xx response, and Error (`noResponse`) when the daemon is unreachable
- * or takes longer than `TIMEOUT_MS`. A 401 (no valid login) also sends the page to /signin; the
- * `/auth/*` calls are exempt, since there a 401 means "wrong email or password".
+ * or takes longer than `timeoutMs`: `TIMEOUT_MS` but for a call the daemon answers only once a
+ * machine has done something long (an update). A 401 (no valid login) also sends the page to
+ * /signin; the `/auth/*` calls are exempt, since there a 401 means "wrong email or password".
  */
-export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
+export async function api<T>(
+  path: string,
+  init: RequestInit = {},
+  timeoutMs: number = TIMEOUT_MS,
+): Promise<T> {
   let res: Response;
   try {
     res = await fetch(`/api${path}`, {
       ...init,
-      signal: AbortSignal.timeout(TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (cause) {
-    throw noResponse(cause, window.location.origin);
+    throw noResponse(cause, window.location.origin, timeoutMs);
   }
   if (res.status === 401 && !path.startsWith("/auth/")) goToSignIn();
   if (!res.ok) throw new ApiError(res.status, await errorMessage(res));
@@ -46,12 +51,12 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
 }
 
 /**
- * What a request that got no response says: the daemon at `origin` took too long, which is not
- * the same as being out of reach.
+ * What a request that got no response says: the daemon at `origin` took longer than `timeoutMs`,
+ * which is not the same as being out of reach.
  */
-export function noResponse(cause: unknown, origin: string): Error {
+export function noResponse(cause: unknown, origin: string, timeoutMs: number = TIMEOUT_MS): Error {
   if (cause instanceof DOMException && cause.name === "TimeoutError") {
-    return new Error(`directord didn't answer within ${TIMEOUT_MS / 1000} seconds`, { cause });
+    return new Error(`directord didn't answer within ${timeoutMs / 1000} seconds`, { cause });
   }
   const why = cause instanceof Error ? cause.message : String(cause);
   return new Error(`Can't reach directord at ${origin}: ${why}`, { cause });
