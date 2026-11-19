@@ -51,6 +51,11 @@ harnesses: Array<HarnessReport>,
  */
 program: Program | null, 
 /**
+ * What its owner says it is for, at most `MAX_ABOUT_CHARS`; every agent of theirs is told it
+ * with the machine's stored facts (`context::machines_block`). Empty when unsaid.
+ */
+about: string, 
+/**
  * When its link last opened or closed. UTC, RFC 3339 with milliseconds.
  */
 last_seen_at: string, created_at: string, };

@@ -2676,6 +2676,7 @@ mod tests {
             tool_specs: tools.iter().map(|name| spec(name)).collect(),
             index: None,
             note_texts: Vec::new(),
+            machines_text: None,
             breaks: Vec::new(),
         }
     }

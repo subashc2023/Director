@@ -2,6 +2,7 @@
 import type { AgentRole } from "./AgentRole";
 import type { HiredAs } from "./HiredAs";
 import type { InstructionFile } from "./InstructionFile";
+import type { MachinesRef } from "./MachinesRef";
 import type { NoteRef } from "./NoteRef";
 import type { Skill } from "./Skill";
 import type { TypeRef } from "./TypeRef";
@@ -44,6 +45,11 @@ wiki_index: WikiIndex | null,
  * out of entries from before notes.)
  */
 notes: Array<NoteRef>, 
+/**
+ * The account's machines as the model was told them (`machines_block`); `null` for an
+ * account without any, and on entries from before they were told.
+ */
+machines: MachinesRef | null, 
 /**
  * Where the chat's tools run: a machine's name, or the server (`THIS_COMPUTER`).
  */

@@ -2,6 +2,10 @@
 
 export type MachineUpdate = { 
 /**
- * 1 to 100 characters, trimmed.
+ * 1 to 100 characters, trimmed. Left out: unchanged.
  */
-name: string, };
+name?: string, 
+/**
+ * What it is for: at most `MAX_ABOUT_CHARS`, trimmed; empty unsays it. Left out: unchanged.
+ */
+about?: string, };

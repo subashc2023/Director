@@ -985,6 +985,10 @@ const MIGRATIONS: &[&str] = &[
     // 'fast', the account's fast tier sent the transcript. Only adds.
     "ALTER TABLE director_settings ADD COLUMN compaction TEXT NOT NULL DEFAULT 'cached'
         CHECK (compaction IN ('cached', 'fast'));",
+    // 53: what its owner says a machine is for (`plans/prompt-layers.md`), told to every agent
+    // of theirs with the machine's stored facts (`context::machines_block`). Only adds.
+    "ALTER TABLE machines ADD COLUMN about TEXT NOT NULL DEFAULT ''
+        CHECK (length(about) <= 500);",
 ];
 
 /// The schema version this build writes: the number of migrations.

@@ -39,6 +39,7 @@ use ts_rs::TS;
 use webauthn_rs::prelude::{PublicKeyCredential, RequestChallengeResponse};
 
 use crate::auth::{self, Caller, UserId};
+use crate::context::MachineFacts;
 use crate::db::Db;
 use crate::http::ApiError;
 use crate::jobs;
@@ -89,6 +90,8 @@ pub const MCP_TIMEOUT: Duration =
     Duration::from_secs(director_machine::mcp::CALL_WAIT.as_secs() + 90);
 /// Longest machine name, in characters.
 const MAX_NAME_CHARS: usize = 100;
+/// Longest About line a machine has, in characters (migration 53 holds it too).
+pub const MAX_ABOUT_CHARS: usize = 500;
 /// Longest OS name a machine reports, in characters.
 const MAX_OS_CHARS: usize = 32;
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
@@ -167,6 +170,9 @@ pub struct Machine {
     /// How its program compares with the build this server offers for it; `None` while it's
     /// offline.
     pub program: Option<Program>,
+    /// What its owner says it is for, at most `MAX_ABOUT_CHARS`; every agent of theirs is told it
+    /// with the machine's stored facts (`context::machines_block`). Empty when unsaid.
+    pub about: String,
     /// When its link last opened or closed. UTC, RFC 3339 with milliseconds.
     pub last_seen_at: String,
     pub created_at: String,
@@ -220,8 +226,12 @@ pub struct JoinCode {
 #[ts(export)]
 #[serde(deny_unknown_fields)]
 pub struct MachineUpdate {
-    /// 1 to 100 characters, trimmed.
-    pub name: String,
+    /// 1 to 100 characters, trimmed. Left out: unchanged.
+    #[ts(optional)]
+    pub name: Option<String>,
+    /// What it is for: at most `MAX_ABOUT_CHARS`, trimmed; empty unsays it. Left out: unchanged.
+    #[ts(optional)]
+    pub about: Option<String>,
 }
 
 impl Machines {
@@ -501,7 +511,7 @@ pub fn routes() -> Router<Arc<Machines>> {
         .route("/machines/join-codes", post(new_join_code))
         .route("/machines/join", post(join))
         .route("/machines/download/{target}", get(download))
-        .route("/machines/{id}", patch(rename).delete(remove))
+        .route("/machines/{id}", patch(update).delete(remove))
         .route(
             "/machines/{id}/model-teams/{team}",
             put(share_models).delete(unshare_models),
@@ -531,7 +541,7 @@ async fn list(
         .call(move |conn| {
             let mut rows = conn
                 .prepare_cached(
-                    "SELECT id, name, os, last_seen_at, created_at, mcp_json, harnesses_json
+                    "SELECT id, name, os, last_seen_at, created_at, mcp_json, harnesses_json, about
                      FROM machines
                      WHERE user_id = ?1 ORDER BY name COLLATE NOCASE, id",
                 )?
@@ -552,6 +562,7 @@ async fn list(
                             .collect(),
                         harnesses: read_harnesses(id, row.get(6)?),
                         program: None,
+                        about: row.get(7)?,
                         last_seen_at: row.get(3)?,
                         created_at: row.get(4)?,
                     })
@@ -672,22 +683,25 @@ async fn join(
     Ok((StatusCode::CREATED, Json(Joined { machine_id, token })))
 }
 
-/// `PATCH /api/machines/:id`: renames one of the caller's machines.
-async fn rename(
+/// `PATCH /api/machines/:id`: renames one of the caller's machines, or says what it is for.
+async fn update(
     State(machines): State<Arc<Machines>>,
     Extension(user): Extension<UserId>,
     UrlPath(id): UrlPath<i64>,
     Json(update): Json<MachineUpdate>,
 ) -> Result<Json<Machine>, ApiError> {
-    let name = check_name(&update.name)?;
+    let name = update.name.as_deref().map(check_name).transpose()?;
+    let about = update.about.as_deref().map(check_about).transpose()?;
     let renamed = machines
         .db
         .call(move |conn| {
             let renamed = conn
                 .query_row(
-                    "UPDATE machines SET name = ?3 WHERE id = ?1 AND user_id = ?2
-                     RETURNING id, name, os, last_seen_at, created_at, mcp_json, harnesses_json",
-                    params![id, user.0, name],
+                    "UPDATE machines SET name = coalesce(?3, name), about = coalesce(?4, about)
+                     WHERE id = ?1 AND user_id = ?2
+                     RETURNING id, name, os, last_seen_at, created_at, mcp_json, harnesses_json,
+                               about",
+                    params![id, user.0, name, about],
                     |row| {
                         let id = row.get(0)?;
                         Ok(Machine {
@@ -705,6 +719,7 @@ async fn rename(
                                 .collect(),
                             harnesses: read_harnesses(id, row.get(6)?),
                             program: None,
+                            about: row.get(7)?,
                             last_seen_at: row.get(3)?,
                             created_at: row.get(4)?,
                         })
@@ -777,6 +792,44 @@ fn check_name(name: &str) -> Result<String, ApiError> {
         )));
     }
     Ok(name.to_owned())
+}
+
+/// What every agent of `user`'s is told of their machines (`context::machines_block`), by name:
+/// what the database keeps, online or not.
+pub fn prompt_facts(conn: &Connection, user: UserId) -> rusqlite::Result<Vec<MachineFacts>> {
+    let mut rows = conn.prepare_cached(
+        "SELECT id, name, os, harnesses_json, mcp_json, about FROM machines
+         WHERE user_id = ?1 ORDER BY name COLLATE NOCASE, id",
+    )?;
+    rows.query_map([user.0], |row| {
+        let id = row.get(0)?;
+        Ok(MachineFacts {
+            name: row.get(1)?,
+            os: row.get(2)?,
+            harnesses: read_harnesses(id, row.get(3)?)
+                .into_iter()
+                .filter(|cli| cli.problems.is_empty())
+                .map(|cli| cli.kind.label().to_owned())
+                .collect(),
+            mcp: read_mcp(id, row.get(4)?)
+                .into_iter()
+                .filter(|server| !server.tools.is_empty())
+                .map(|server| server.name)
+                .collect(),
+            about: row.get(5)?,
+        })
+    })?
+    .collect()
+}
+
+fn check_about(about: &str) -> Result<String, ApiError> {
+    let about = about.trim();
+    if about.chars().count() > MAX_ABOUT_CHARS {
+        return Err(ApiError::bad_request(format!(
+            "about must be at most {MAX_ABOUT_CHARS} characters"
+        )));
+    }
+    Ok(about.to_owned())
 }
 
 fn no_such_machine() -> ApiError {

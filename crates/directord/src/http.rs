@@ -3567,8 +3567,23 @@ mod tests {
             ),
             (&json!("Work laptop"), &json!("linux"), &json!(true))
         );
+        // And say what it's for, its name left as it is: trimmed, at most 500 characters.
+        let about = json!({ "about": "  Builds and GPU work.  " });
+        let (status, body) = as_owner(&app, &cookie, Method::PATCH, &uri, Some(about)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            (&json_of(&body)["name"], &json_of(&body)["about"]),
+            (&json!("Work laptop"), &json!("Builds and GPU work."))
+        );
+        let long = json!({ "about": "x".repeat(501) });
+        let (status, body) = as_owner(&app, &cookie, Method::PATCH, &uri, Some(long)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            listed(&app, &cookie).await[0]["about"],
+            "Builds and GPU work."
+        );
 
-        // Someone else's machine is a 404 on every route. They have a chat whose model runs on
+        // Someone else's machine is a 404 on every route, the About included. They have a chat whose model runs on
         // it, and one whose model runs on this one, as a teammate's can.
         let (theirs, on_theirs, on_mine): (i64, i64, i64) = db
             .call(move |conn| {
@@ -3619,6 +3634,10 @@ mod tests {
             let (status, _) = as_owner(&app, &cookie, method.clone(), &uri, Some(body)).await;
             assert_eq!(status, StatusCode::NOT_FOUND, "{method} {uri}");
         }
+        let about = json!({ "about": "Mine now." });
+        let uri_theirs = format!("/api/machines/{theirs}");
+        let (status, _) = as_owner(&app, &cookie, Method::PATCH, &uri_theirs, Some(about)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(
             model_machine(on_theirs).await,
             ("machine".to_owned(), Some(theirs)),

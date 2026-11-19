@@ -473,6 +473,7 @@ mod tests {
                     mcp: Vec::new(),
                     harnesses: Vec::new(),
                     program: None,
+                    about: String::new(),
                     last_seen_at: String::new(),
                     created_at: String::new(),
                 })

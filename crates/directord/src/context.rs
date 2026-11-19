@@ -124,6 +124,9 @@ pub struct ChatContext {
     /// The text of each note told (`snapshot.notes`, in the same order), as sent.
     #[serde(default)]
     pub note_texts: Vec<String>,
+    /// The account's machines as sent (`machines_block`, `snapshot.machines`).
+    #[serde(default)]
+    pub machines_text: Option<String>,
     /// On a system entry: where each part of its text after the first begins
     /// (`SystemParts::breaks`), as byte offsets, so its calls can cache each part apart. Empty on a
     /// context entry, and on a system entry from before parts: its calls send it as one.
@@ -183,6 +186,16 @@ impl ChatContext {
             });
             self.note_texts.push(sent);
         }
+    }
+
+    /// Tells the chat the account's machines (`machines_block`); none, nothing.
+    pub fn set_machines(&mut self, machines: &[MachineFacts]) {
+        if machines.is_empty() {
+            return;
+        }
+        let (text, told) = machines_block(machines);
+        self.snapshot.machines = Some(told);
+        self.machines_text = Some(text);
     }
 
     /// Adds an instruction file whose text, as sent, is `text`.
@@ -299,8 +312,9 @@ fn fixed_blocks(context: &ChatContext) -> Vec<String> {
     blocks
 }
 
-/// The account's part: the user's standing instructions (the agents note), then the other notes
-/// the chat is told. A chat that keeps the notes is told how, even before there are any.
+/// The account's part: the user's standing instructions (the agents note), their machines, then
+/// the other notes the chat is told. A chat that keeps the notes is told how, even before there
+/// are any.
 fn yours_blocks(context: &ChatContext) -> Vec<String> {
     let keeps = context
         .tool_specs
@@ -320,10 +334,69 @@ fn yours_blocks(context: &ChatContext) -> Vec<String> {
             note_block(note, body)
         ));
     }
+    blocks.extend(context.machines_text.clone());
     if keeps || !kept.is_empty() {
         blocks.push(notes_block(keeps, &kept));
     }
     blocks
+}
+
+/// Most machines the prompt lists; past them, a marker says how many more.
+pub const MAX_PROMPT_MACHINES: usize = 20;
+
+/// What the prompt says of one of the account's machines: only what the database keeps while it's
+/// offline. Whether it's online, what it shares and its CLIs' versions change too often for a
+/// frozen prompt; `agents_overview` has them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MachineFacts {
+    pub name: String,
+    pub os: String,
+    /// The coding CLIs it reported able to run, by label ("Claude Code").
+    pub harnesses: Vec<String>,
+    /// The MCP servers it reported offering tools, by name.
+    pub mcp: Vec<String>,
+    /// What its owner says it is for (`Machine::about`); empty when unsaid.
+    pub about: String,
+}
+
+/// The block that lists `machines` (the account's own, by name), one line each, cut after
+/// `MAX_PROMPT_MACHINES`, and what it says, for the snapshot.
+pub fn machines_block(machines: &[MachineFacts]) -> (String, MachinesRef) {
+    let mut text = "The user's machines (agents_overview says which are online and what each \
+                    shares):"
+        .to_owned();
+    for machine in machines.iter().take(MAX_PROMPT_MACHINES) {
+        let mut facts = vec![machine.os.clone()];
+        if !machine.harnesses.is_empty() {
+            facts.push(machine.harnesses.join(", "));
+        }
+        if !machine.mcp.is_empty() {
+            facts.push(format!("MCP: {}", machine.mcp.join(", ")));
+        }
+        text.push_str(&format!("\n- {} ({})", machine.name, facts.join("; ")));
+        // One line each, whatever the owner typed.
+        let about = machine
+            .about
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !about.is_empty() {
+            text.push_str(&format!(": {about}"));
+        }
+    }
+    let more = machines.len().saturating_sub(MAX_PROMPT_MACHINES);
+    if more > 0 {
+        text.push_str(&format!(
+            "\n[cut: {more} more; agents_overview lists them all]"
+        ));
+    }
+    let told = MachinesRef {
+        count: u32::try_from(machines.len()).unwrap_or(u32::MAX),
+        chars: u32::try_from(text.chars().count()).unwrap_or(u32::MAX),
+        sha256: format!("{:x}", Sha256::digest(text.as_bytes())),
+        cut: more > 0,
+    };
+    (text, told)
 }
 
 /// The chat's part: where it works and who hired it, its folders' instruction files, the team
@@ -411,6 +484,13 @@ pub fn change_text(before: &ContextSnapshot, now: &ChatContext) -> Option<String
         if !after.notes.iter().any(|note| note.name == old.name) {
             parts.push(format!("- The {} note: empty now", old.name.name()));
         }
+    }
+    let sha = |machines: &Option<MachinesRef>| machines.as_ref().map(|told| told.sha256.clone());
+    if sha(&before.machines) != sha(&after.machines) {
+        parts.push(match &now.machines_text {
+            Some(text) => text.clone(),
+            None => "- The user's machines: none now".to_owned(),
+        });
     }
     let sha = |index: &Option<WikiIndex>| index.as_ref().map(|index| index.sha256.clone());
     if sha(&before.wiki_index) != sha(&after.wiki_index) {
@@ -579,6 +659,10 @@ pub struct ContextSnapshot {
     /// out of entries from before notes.)
     #[serde(default)]
     pub notes: Vec<NoteRef>,
+    /// The account's machines as the model was told them (`machines_block`); `null` for an
+    /// account without any, and on entries from before they were told.
+    #[serde(default)]
+    pub machines: Option<MachinesRef>,
     /// Where the chat's tools run: a machine's name, or the server (`THIS_COMPUTER`).
     pub computer: String,
     /// That computer's OS, as Rust names it (`windows`, `linux`, `macos`).
@@ -609,6 +693,20 @@ pub struct WikiIndex {
     pub chars: u32,
     pub sha256: String,
     /// Longer than `MAX_INDEX_CHARS`: the rest wasn't told.
+    pub cut: bool,
+}
+
+/// The account's machines as a chat was told them (`machines_block`), without the text (the entry
+/// has it).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct MachinesRef {
+    /// How many the account has; past `MAX_PROMPT_MACHINES`, the rest weren't listed (`cut`).
+    pub count: u32,
+    /// The block's length, in characters.
+    pub chars: u32,
+    /// The hex SHA-256 of the block, which tells a change.
+    pub sha256: String,
     pub cut: bool,
 }
 
@@ -968,6 +1066,74 @@ mod tests {
         assert!(
             chars <= MOST_DIRECTOR_FIXED_CHARS,
             "the Director's fixed part is {chars} characters, past {MOST_DIRECTOR_FIXED_CHARS}"
+        );
+    }
+
+    fn machine(name: &str, about: &str) -> MachineFacts {
+        MachineFacts {
+            name: name.into(),
+            os: "linux".into(),
+            harnesses: Vec::new(),
+            mcp: Vec::new(),
+            about: about.into(),
+        }
+    }
+
+    /// Each machine is one line: its OS, the coding CLIs and MCP servers it offers, and its About
+    /// line, whatever its spacing; past `MAX_PROMPT_MACHINES`, a marker. It sits in the account's
+    /// part, after the agents note and before the other notes, and a change is told whole.
+    #[test]
+    fn the_machines_block_lists_stored_facts_and_about_lines_in_the_accounts_part() {
+        let tower = MachineFacts {
+            name: "TOWER".into(),
+            os: "windows".into(),
+            harnesses: vec!["Claude Code".into(), "Codex".into()],
+            mcp: vec!["github".into()],
+            about: "Builds and\n  GPU work.".into(),
+        };
+        let (text, told) = machines_block(&[tower.clone(), machine("fedora", "")]);
+        assert_eq!(
+            text,
+            "The user's machines (agents_overview says which are online and what each shares):\n\
+             - TOWER (windows; Claude Code, Codex; MCP: github): Builds and GPU work.\n\
+             - fedora (linux)"
+        );
+        assert_eq!((told.count, told.cut), (2, false));
+        let many: Vec<MachineFacts> = (0..MAX_PROMPT_MACHINES + 2)
+            .map(|n| machine(&format!("m{n}"), ""))
+            .collect();
+        let (text, told) = machines_block(&many);
+        assert!(text.ends_with("\n- m19 (linux)\n[cut: 2 more; agents_overview lists them all]"));
+        assert_eq!((told.count, told.cut), (22, true));
+
+        let mut chat = keeping_notes(context(&["C:\\w"], true));
+        chat.snapshot.role = Some(Role::Foreman);
+        chat.set_notes(vec![
+            (Note::Agents, page("Answer briefly.", 3)),
+            (Note::Memory, page("Ships Fridays.", 2)),
+        ]);
+        let before = chat.clone();
+        chat.set_machines(std::slice::from_ref(&tower));
+        let yours = system_parts(&chat).yours;
+        let at = |part: &str| yours.find(part).expect(part);
+        assert!(
+            at("<note name=\"agents\"") < at("The user's machines")
+                && at("TOWER") < at("Your notes")
+        );
+        // A change is told as the block whole, no machines left as so, and no change as nothing.
+        let changed = change_text(&before.snapshot, &chat).unwrap();
+        assert!(
+            changed.ends_with(
+                "- TOWER (windows; Claude Code, Codex; MCP: github): Builds and GPU work."
+            )
+        );
+        assert_eq!(change_text(&chat.snapshot, &chat), None);
+        let mut gone = chat.clone();
+        gone.snapshot.machines = None;
+        gone.machines_text = None;
+        assert_eq!(
+            change_text(&chat.snapshot, &gone).as_deref(),
+            Some("The chat's context changed:\n- The user's machines: none now")
         );
     }
 

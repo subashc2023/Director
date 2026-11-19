@@ -44,6 +44,7 @@ fn chat_context(
         tool_specs: offered,
         index: None,
         note_texts: Vec::new(),
+        machines_text: None,
         breaks: Vec::new(),
     }
 }
@@ -164,7 +165,7 @@ impl Chat {
         let wiki = offered.iter().any(|tool| tool.name == "wiki_read");
         let told = notes::told(who.0, offered.iter().any(|tool| tool.name == "notes_read"));
         let mut context = chat_context(who, machine, folders, offered);
-        let (index, types, skills, kept) = self
+        let (index, types, skills, (kept, owned)) = self
             .db
             .call(move |conn| {
                 let (index, types, skills) = match team {
@@ -192,13 +193,18 @@ impl Chat {
                     Some(personal) => notes::load(conn, personal.id, told)?,
                     None => Vec::new(),
                 };
-                Ok((index, types, skills, kept))
+                let owned = match user {
+                    Some(user) => machines::prompt_facts(conn, user)?,
+                    None => Vec::new(),
+                };
+                Ok((index, types, skills, (kept, owned)))
             })
             .await?;
         if let Some(index) = index {
             context.set_wiki_index(index.revision, &index.text);
         }
         context.set_notes(kept);
+        context.set_machines(&owned);
         context
             .snapshot
             .problems
@@ -878,6 +884,63 @@ mod tests {
         assert!(
             changes.iter().any(|text| text
                 .contains("<note name=\"memory\" revision=\"2\">\nShips Thursdays.\n</note>")),
+            "{changes:?}"
+        );
+    }
+
+    /// Every chat is told the account's machines, with their stored facts and About lines; a
+    /// changed About reaches a chat with its next message, and its prompt stays as it was.
+    #[tokio::test]
+    async fn the_users_machines_are_in_a_chats_prompt_and_an_about_change_reaches_it() {
+        let h = priced_harness(
+            vendor_model_prices(),
+            vec![text_reply("Hi."), text_reply("Seen.")],
+        )
+        .await;
+        let about = |text: &'static str| {
+            let user = h.user;
+            h.db.call(move |conn| {
+                conn.execute(
+                    "INSERT INTO machines (user_id, name, os, token_hash, about)
+                     VALUES (?1, 'TOWER', 'windows', 'h', ?2)
+                     ON CONFLICT DO NOTHING",
+                    rusqlite::params![user.0, text],
+                )?;
+                conn.execute("UPDATE machines SET about = ?1", [text])
+                    .map(|_| ())
+            })
+        };
+        about("Builds.").await.unwrap();
+        let body = json!({ "text": "hi" });
+        let (status, reply) = call(&app(&h), Method::POST, "/sessions", Some(body)).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+        let id = reply["session"]["id"].as_i64().unwrap();
+        h.chat.wait_for_turn(id).await;
+        let prompt = frozen_prompt(&h, id).await;
+        assert!(
+            prompt.contains(
+                "The user's machines (agents_overview says which are online and what each \
+                 shares):\n- TOWER (windows): Builds."
+            ),
+            "{prompt}"
+        );
+
+        about("Builds and GPU work.").await.unwrap();
+        h.say_in(id, "and now?").await;
+        assert_eq!(frozen_prompt(&h, id).await, prompt);
+        let changes: Vec<String> = h
+            .full_transcript_of(id)
+            .await
+            .into_iter()
+            .filter_map(|entry| match entry {
+                ChatEntry::Context { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            changes
+                .iter()
+                .any(|text| text.contains("- TOWER (windows): Builds and GPU work.")),
             "{changes:?}"
         );
     }
