@@ -5,8 +5,8 @@ token source the business has (API keys, OpenRouter, subscriptions such as Claud
 local models), and a single Director agent, the only one the human talks to, starts projects,
 staffs them with manager and worker agents, and keeps spending inside budget.
 
-This repository is the start of that: the daemon, the web UI and the desktop shell, wired together
-end to end. They support three features:
+This repository is the start of that: the daemon, the web UI and `director-machine`, the program
+that runs on each computer, wired together end to end. They support these features:
 
 - **Accounts and organizations.** The first visit creates the owner account; after that you sign
   in, and others join with an invite link. Each account has a personal team. An organization
@@ -25,7 +25,9 @@ end to end. They support three features:
   default, Settings → Director) before it pauses for your next one. Managers hire managers and
   workers, down to six levels below the Director. An agent's tool call that needs a decision goes to the agent that hired it, which
   allows it, denies it or passes it up; what reaches you waits on the Agents page, beside every
-  agent of yours and what each is doing (Settings → Director can send every ask to you). Agents
+  agent of yours and what each is doing (Settings → Director can send every ask to you). The count
+  of asks you hold plus paused chats shows on the Agents item in the left strip, in the tab's title
+  ("(2) Director") and, where the browser supports it, on the installed app's icon. Agents
   file what gets in their way as papercuts/ pages in the wiki. Stop on an agent stops and
   pauses everything below it too. Chats can be starred, archived and deleted; a deleted chat's
   spend still counts. Agents can also search and read the web (search with a Tavily key), run one
@@ -35,10 +37,13 @@ end to end. They support three features:
   then the ledger, your chats' model calls over the last 30 days, by the team that paid and where
   each went (a provider, a machine, the sentinel), then by model (input, cached and output tokens,
   cost) or by agent tree or chat. Settings → Providers
-  links to OpenRouter's read-only balance, spend, usage, BYOK keys, prices and providers.
+  shows OpenRouter's credit balance and this key's spend, limit and budgets, read-only.
+- **Machines.** A chat's folders, files, shell, Python and terminal are on a computer running
+  `director-machine`, which keeps a link open to the daemon and serves only the folders shared on
+  it. A machine can also offer its model server, its MCP servers, and Claude Code or Codex to your
+  chats, and a passkey can lock it. See [Machines](#machines).
 
-[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) has the decisions behind it and where the rest of the
-product goes.
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) has how it fits together and the decisions behind it.
 
 ## Layout
 
@@ -50,7 +55,9 @@ product goes.
 | `apps/web/app/bindings`  | TypeScript types generated from the daemon's Rust API types. Don't edit.     |
 | `deploy/`                | Running the daemon as a service on a Debian server: units, Caddy, backups, install and upgrade (see Hosting). |
 | `scripts/`               | `release-linux.ps1`: the Linux release that `deploy/upgrade.sh` installs.    |
-| `docs/`                  | Architecture and decisions.                                                  |
+| `docs/`                  | Architecture and decisions, and `machine-isolation.md`.                      |
+| `docs/manual`            | The agents' manual: markdown the daemon compiles in and serves as the wiki's `director/` pages. |
+| `plans/`                 | One plan per significant change, with its progress. `plans/README.md` indexes them. |
 
 ## Prerequisites
 
@@ -107,12 +114,12 @@ Daemon settings are environment variables:
 | `DIRECTOR_ADDR`             | `127.0.0.1:7777`             | Listen address. Must be loopback: the daemon serves plain HTTP.                         |
 | `DIRECTOR_PUBLIC_URL`       | unset                        | The `https://` address a proxy serves the daemon at, for other computers (see Hosting). |
 | `DIRECTOR_SIGNUP`           | `closed`                     | `closed`: after the first account, only invites make accounts. `open`: anyone can.      |
-| `DIRECTOR_DATA_DIR`         | `data`                       | Directory for `director.db`.                                                            |
+| `DIRECTOR_DATA_DIR`         | `data`                       | Directory for `director.db` and `secret.key`.                                           |
 | `DIRECTOR_WEB_DIR`          | `apps/web/build/client`      | Built UI to serve; when unset and absent, API only.                                     |
 | `DIRECTOR_MAX_TURNS`        | `16`                         | Chat turns that run at once across all teams (1 to 1,000), four at most per team.       |
 | `RUST_LOG`                  | `info`                       | Log filter, e.g. `info,directord::http=warn` to leave out the line each request logs.   |
-| `OPENROUTER_API_KEY`        | unset                        | OpenRouter inference key: model calls and the OpenRouter page's key. Or Settings.       |
-| `OPENROUTER_MANAGEMENT_KEY` | unset                        | OpenRouter management key, read-only: balance, 30-day activity, BYOK keys. Or Settings. |
+| `OPENROUTER_API_KEY`        | unset                        | OpenRouter inference key: model calls, and the key spend in Settings → Providers. Or Settings. |
+| `OPENROUTER_MANAGEMENT_KEY` | unset                        | OpenRouter management key, read-only: the credit balance. Or Settings.                  |
 | `ANTHROPIC_API_KEY`         | unset                        | Anthropic key for sessions on Anthropic. Or Settings.                                   |
 | `ANTHROPIC_WORKSPACE_ID`    | unset                        | The workspace (`wrkspc_…`) Anthropic calls run in; needed with a key not scoped to one. |
 | `OPENAI_API_KEY`            | unset                        | OpenAI key for sessions on OpenAI. Or Settings.                                         |
@@ -231,7 +238,7 @@ how long it took; the web UI's files log as `web`. Once a minute it logs a `load
 - calls to the database that minute, with the p50 and p99 of their waits for its one
   connection, each as its bucket's upper bound in milliseconds.
 
-Phase B's bar for adding read connections is a p99 over 20 ms.
+A p99 over 20 ms is the bar for adding read connections to the database.
 
 To back up by hand, while the daemon runs:
 
@@ -345,7 +352,7 @@ program keeps a link open to the daemon (a WebSocket it opens itself), so the co
 open port, and it serves only the folders shared on it. While the link is open the machine shows
 as online; a link that drops is opened again, waiting up to 30 s between tries.
 
-The chat's file tools, its `shell`, its Python and its terminal run on that computer.
+The chat's file tools, its `shell_run`, its Python and its terminal run on that computer.
 
 - **Reviewing:** the sentinel reviews each command before it runs, and each Python cell and
   terminal line too. Rules deny the worst outright
@@ -366,12 +373,13 @@ The chat's file tools, its `shell`, its Python and its terminal run on that comp
 - **Protected names:** reading or changing a file whose name usually holds secrets (`.env` files,
   keys, `.npmrc`, anything under `.ssh`), and writing inside `.git`, whose hooks run code, always
   asks you. The reviewer sees such a write first, so you're asked with what it would do, and
-  its denial stands.
+  its denial stands. A shell command, Python cell or terminal line run in a folder like that
+  (inside `.ssh`, say) asks you too.
 - **Environment:** a command gets only an allowlisted environment, so the computer's API keys don't reach it.
 - **Shell switch:** `director-machine shell off`, run on that computer, refuses every shell call
   there, whatever the server asks; the file tools still work. `shell on` undoes it, `status`
   shows it, and a running `director-machine` applies either within 2 seconds. The server still
-  offers the shell tool to chats on that machine; its calls are refused with how to turn it on.
+  offers `shell_run` to chats on that machine; its calls are refused with how to turn it on.
 - **Stopping:** Stop, its timeout or the command ending kills it with everything it started.
 - **Python and the terminal** keep running between calls: a Python session per chat (Python 3.9
   or later on the computer's PATH) and a terminal per chat (PowerShell, or your `$SHELL`). At
@@ -439,8 +447,9 @@ once, its chats lose their folders, and every chat whose model ran on it, a team
 needs another; the program then exits saying so.
 
 **Updating it.** Each online machine's row in Settings → Machines says whether it runs this
-server's build: **Up to date**, **Out of date** with **Update**, or **Update by hand once** for a
-program from before updates, which can't update itself. **Update all** shows when two or more
+server's build: **Up to date**, **Out of date** with **Update**, or **Can't tell its build** for a
+program that reports none: one from before updates, which can't update itself and is replaced by
+hand once, or one that can't read its own file. **Update all** shows when two or more
 are out of date; it does them one at a time and stops at the first that fails or isn't back
 within a minute.
 - **What Update does:** the machine fetches the server's build with its own token and checks its
@@ -629,11 +638,12 @@ director-machine install
   once (it may need an admin).
 - **macOS:** a launchd agent, `~/Library/LaunchAgents/com.director.machine.plist`, started now and
   at each login, and again after a failure. Its log: `~/Library/Logs/director-machine.log`.
-- **Windows:** not yet; put a shortcut to `director-machine.exe run` in the Startup folder
-  (`shell:startup`).
+- **Windows:** a Task Scheduler task for your account, run at each logon. It needs no admin
+  rights, starts `director-machine.exe run` through `conhost.exe --headless` so that no console
+  window shows, restarts it after a failure, and carries `DIRECTOR_MACHINE_CONFIG`.
 
-`director-machine uninstall` stops it and removes the unit or agent. A removed machine's program
-exits without an error (0), so neither service manager starts it again.
+`director-machine uninstall` stops it and removes the unit, agent or task. A removed machine's
+program exits without an error (0), so no service manager starts it again.
 
 ## Check
 
@@ -643,16 +653,23 @@ pnpm check
 
 Runs:
 
-- `cargo fmt --check`;
-- `clippy -D warnings`;
-- `cargo test`, which also regenerates `apps/web/app/bindings`;
-- the TypeScript typecheck;
-- the theme check (`apps/web/scripts/check-themes.mjs`);
-- the web build.
+- `cargo fmt --all --check`;
+- `cargo clippy --workspace --all-targets -- -D warnings`;
+- `cargo test --workspace`, which also regenerates `apps/web/app/bindings`;
+- `pnpm --filter @director/web check`: the TypeScript typecheck, then the web app's `node --test`
+  files;
+- `pnpm --filter @director/web build`.
+
+While working, run only the part you changed:
+
+- `cargo test -p directord <test name>`;
+- `cargo test -p director-machine <test name>`;
+- `pnpm --filter @director/web typecheck`, or `pnpm --filter @director/web check` to run its tests
+  too.
 
 Changing an API type in Rust without updating the UI fails the typecheck.
 
-The theme check fails in two cases:
+The theme test fails in two cases:
 
 - **Contrast.** Some palette and accent pair in `apps/web/app/themes.ts` leaves text, controls or
   states below their contrast minimum. The rules are in `theme-check.ts`.
