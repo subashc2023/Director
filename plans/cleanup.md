@@ -1,7 +1,8 @@
 # The cleanup run
 
 Status: **approved 2026-11-19 with the three picks; C1 with a migration, as you picked later that
-day. Built on branch `cleanup` but for the Windows `install` check; not pushed or deployed.**
+day. Built on branch `cleanup`; the Windows `install` check failed on three counts (Progress),
+which waits on your pick. Not pushed or deployed.**
 You asked for an extensive cleanup: untangling, merging features that are too similar, removing
 ones that aren't needed, and adding ones that would help.
 
@@ -617,5 +618,32 @@ checkpoint after each phase, with Progress filled in.
   - **Not run on a copy of the real database.**
   - **The manual test has a gap:** it checks `<toolset>_<verb>` words only for toolsets that
     exist, so the stale manual line passed it.
-- **Still open:** the Windows `install` check on TOWER (your OK), then the push and the deploy
-  (your OK at that time). The deploy now runs migration 50 on the box's database.
+- **The Windows `install` check on TOWER** (your OK): a QA server on 7791 with its own data
+  folder, a QA machine sharing a scratch folder, copies of `cleanup`'s programs (e748a4b) in a
+  scratch folder, from an unelevated session (medium integrity).
+  - **Held:**
+    - `install` registered the task with no admin rights and started it;
+    - no window showed (none of `conhost`, `cmd`, `director-machine` had one);
+    - the log beside the config filled, and the server listed the machine online.
+  - **Failed:**
+    1. **No restart after a failure.** After `director-machine.exe` was killed, the task ended
+       with result 0x0, and no restart came within 150 s. `conhost --headless` exits 0
+       whatever its child returns: child 1 → 0, child 7 → 0, while `cmd` alone gives 7. So
+       Task Scheduler never sees a failure.
+    2. **A path with a space breaks the command.** `conhost` splits its arguments and joins
+       them again, so the `cmd` line's inner quotes don't survive. `rem "C:\a b\x.exe"` reached
+       `cmd` as `rem C:\a" "b\x.exe`, and a `\"`-escaped form reached it as `\"`, which `cmd`
+       doesn't read as quoting. It ran on TOWER only because no path there has a space; a
+       profile like `C:\Users\Jane Doe` would get a task that fails at every logon.
+    3. **`uninstall` leaves the program running.** `schtasks /end` killed only `conhost`. Its
+       `cmd` and `director-machine` survived, still linked, after "Uninstalled". An `install`
+       over an earlier one would leave two copies linked with one token.
+  - Also: on Windows, an update's restart starts the new program and exits 0
+    (`update::start_in_place`). So whatever watches the first copy doesn't watch the second.
+  - Not tried: a sign-out and sign-in (the logon trigger itself).
+  - `docs/machines.md` says the task starts again after a failure and that `uninstall` stops
+    it; neither holds.
+  - Afterwards: the task deleted, the orphans and the QA server stopped, port 7791 free.
+- **Still open:** your pick on Windows `install` (drop it from this run, or rework it), then the
+  push and the deploy (your OK at that time). The deploy now runs migration 50 on the box's
+  database.
