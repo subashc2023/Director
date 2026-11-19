@@ -1,8 +1,9 @@
 # The cleanup run
 
 Status: **approved 2026-11-19 with the three picks; C1 with a migration, as you picked later that
-day. Built on branch `cleanup`; the Windows `install` check failed on three counts (Progress),
-which waits on your pick. Not pushed or deployed.**
+day. Built on branch `cleanup`; the Windows `install` check failed on three counts, and after you
+said to try it again it was reworked and passed its second check (Progress). Not pushed or
+deployed.**
 You asked for an extensive cleanup: untangling, merging features that are too similar, removing
 ones that aren't needed, and adding ones that would help.
 
@@ -644,6 +645,53 @@ checkpoint after each phase, with Progress filled in.
   - `docs/machines.md` says the task starts again after a failure and that `uninstall` stops
     it; neither holds.
   - Afterwards: the task deleted, the orphans and the QA server stopped, port 7791 free.
-- **Still open:** your pick on Windows `install` (drop it from this run, or rework it), then the
-  push and the deploy (your OK at that time). The deploy now runs migration 50 on the box's
-  database.
+- **Windows `install` reworked** (c74f69a the script, d989ad3 the job; "Try the windows install
+  now", taken as: rework it, then check again). Probes first, under `conhost --headless` from a
+  folder named `p (1) é @x`:
+  - a script run as `cmd.exe /d /c call "<script>"` reached `cmd` with its quotes, and the paths
+    in it reached the program intact;
+  - without `chcp 65001` first, a UTF-8 script with an é in its paths ran nothing;
+  - without `call`, the folder's `@` (with its space) broke the run; parentheses alone didn't.
+  - **The shape built:**
+    - `install` writes `director-machine-task.cmd` beside the config (a folder never served). It
+      sets the config variable and `DIRECTOR_MACHINE_TASK`, then loops on `run`:
+      - after 0 (a removed machine) it ends;
+      - after 75 (`UPDATED_EXIT`) it starts the program again at once;
+      - after anything else, again in a minute (`ping -n 61`).
+    - The task runs `conhost.exe --headless cmd.exe /d /c call "<script>"`. `RestartOnFailure` is
+      gone: it could never fire.
+    - `run` under the task, before anything else, puts its `cmd` and itself in a job named
+      `Local\director-machine-task`, kill-on-close, whose one handle it hands to the task's
+      `conhost` (found through a ToolHelp snapshot: a new windows-sys feature, no new crate).
+      Ending the task kills `conhost`, which closes the job and kills all in it. A later run is in
+      the job already, and a run outside it while it exists is refused as a second copy.
+    - After an update, `run` under the task exits 75 instead of starting the new program itself.
+    - `install` and `uninstall` wait, for up to 10 s, for that job to be gone after `/end`.
+      Without the wait the second check's first two runs failed at "install over the running
+      one": `/end` returns before the task has ended, and nothing ran after the `/run`, with
+      `IgnoreNew` and with `StopExisting` alike.
+    - `uninstall` also removes the script.
+  - **The second check** (`install-check2.ps1` in the session's scratchpad: QA server on 7791 with
+    its own data folder and a `downloads` build with bytes appended; config in `cfg (Ann é) @x`,
+    program in `bin x`; every wait with a limit):
+    1. `install`: online at once; `conhost`, `cmd`, `director-machine`, none with a window; `cmd`
+       and the program in the job.
+    2. The program killed: a new one 60.9 s later, under the same `cmd`, online.
+    3. An update (202): "exiting for the task to start the new program", a new one 0.1 s later
+       under the same `cmd`, its file's hash the offered build's, `program: same`.
+    4. `install` over the running one: the earlier processes gone before it returned, one new
+       copy, online.
+    5. `uninstall` while the script waited in `ping`: `cmd` and `ping` gone at once, the task and
+       the script removed.
+    6. The machine removed (204): the program exited 0, the task ended (0x0), nothing left.
+    - Afterwards: no task, no process of it, port 7791 free.
+  - `pnpm check` passed (151 + 22 + 1 director-machine, 866 directord, 74 web), and clippy with
+    warnings as errors on the Linux build (rust:1.98-trixie in Docker). Each commit's own state
+    passed fmt, clippy and the director-machine tests.
+  - Not checked: a real sign-out and sign-in (the logon trigger), End clicked in Task Scheduler
+    (the same end as `schtasks /end`, presumably), the second-copy refusal, a macOS build, and
+    Linux tests (off Windows nothing changed but `under_task`, false there).
+  - Left as it was: `docs/machine-isolation.md` step 8 (the isolated account's task at boot)
+    still counts on `RestartCount` and starts an updated program outside the task; a follow-up.
+- **Still open:** the push and the deploy (your OK at that time). The deploy now runs migration
+  50 on the box's database.
