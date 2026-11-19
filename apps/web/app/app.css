@@ -2087,12 +2087,14 @@ tfoot :is(th, td) {
   max-width: 8rem;
 }
 
-/* Settings → Director's context limits: each label, its field and its Save to a row, aligned. */
+/* Settings → Director's context limits: each label, its field and its Save to a row, aligned;
+   then what compacts, set apart as the settings are. */
 .context-limits {
   display: grid;
   grid-template-columns: max-content minmax(0, 8rem) max-content;
   gap: 6px 8px;
   align-items: center;
+  margin-bottom: 22px;
 }
 
 .context-limits .budget-form {
