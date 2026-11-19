@@ -1,7 +1,9 @@
 # The self-fix loop: papercuts become pull requests
 
-Status: **approved 2026-11-19 UTC with every pick; steps 1 to 5 built, pushed and deployed;
-installing the type and the paid run wait for your OK** (Progress at the end). It follows "the self-fix loop" in the
+Status: **approved 2026-11-19 UTC with every pick; steps 1 to 5 built, pushed and deployed; the
+type is installed; the paid run's first try stopped on a gap in the type (no hire under the fixer
+could write files); the type now supports both harnesses and the fixer editing itself, committed and
+being deployed** (Progress at the end). It follows "the self-fix loop" in the
 follow-ups of `plans/the-company.md` and `plans/robust-tools.md`, and `plans/machine-self-update.md`,
 which made shipping a fix to every machine one button.
 
@@ -131,6 +133,11 @@ What is missing:
     the bulk of the reading and writing.
   - The fixer itself commits, pushes and opens the pull request. Three commands don't need a
     committer and a pr-writer hire, each with its own prompt and turns.
+  - **Changed 2026-11-19 after the paid run (Progress):**
+    - Director's own harness and Claude Code are both supported. A worker on Claude Code, a worker
+      on a model, or the fixer itself makes the change, as you prefer.
+    - The fixer has `files_write` and `files_edit`, since a hire's tools can't be wider than its
+      hirer's.
 - (b) Codex for the worker and reviewer. Your `~/.codex/rules/default.rules` has 49 allow rules
   that Codex applies before the sentinel sees a command (`plans/subscription-workers.md`), so
   Claude Code comes first.
@@ -570,6 +577,93 @@ Each is one commit and leaves `pnpm check` green, unless marked otherwise.
   builds and neither needs an update. Publicly, the page, its 10 assets, `/chats`, `/agents`,
   `/settings` and health answer 200; the box's other sites answer as on earlier deploys.
 - **The `fix` worktree** is detached at 3932658 (`origin/direct-providers`), clean.
-- **Next:** installing the type, in a Director chat on the live server: "Install the papercut
-  fixer from director/self-fix for TOWER, C:\dev\Director-wt". Its write to
-  `agents/papercut-fixer` asks you. Then step 7, the paid run on one papercut, on your OK.
+- **The type installed** by you on the live server: `agents/papercut-fixer` in Personal,
+  revision 1, 2026-11-19 06:11 UTC, with TOWER, `C:\dev\Director-wt` and the 20 GB cap.
+- **Step 7, the paid run, first try** (your "Do both", 2026-11-19 22:56 to about 23:00 UTC):
+  **stopped on a gap in the type; nothing committed or pushed.**
+  - Your wiki had no open papercut, so pick 6(a) couldn't apply. I filed
+    `papercuts/kernel-py-crlf` (pick 6(b)): `kernel.py`, built into director-machine with
+    `include_str!`, carries CRLF in a release built on Windows. It's the last such file after
+    48a8c97.
+  - A new Director chat (#14, the default model, Haiku 5.5 on OpenRouter): "Fix
+    papercuts/kernel-py-crlf. Push the fix branch to origin and open a draft pull request. Give
+    the papercut fixer a $2 budget."
+  - The Director checked agents_overview and read the page. It then hired papercut-fixer #15 on
+    TOWER, in `C:\dev\Director-wt`, with $2, on its own model (no tier is set).
+  - The fixer:
+    - claimed the page and found `fix` clean;
+    - fetched, and switched to `fix/kernel-py-crlf` from `origin/direct-providers`;
+    - ran `pnpm install` (0 s), and saw `kernel.py` as `i/lf w/crlf`;
+    - hired worker #16 on its own model, with $1.50. A first try at $3 was refused as more
+      than its own budget.
+
+    TOWER offers Director no Claude Code (it was never added with `director-machine harness add
+    claude`), so the type's "else on your model" ran.
+  - **The gap:** the worker's first `files_edit` was refused, "files_edit is denied in this
+    session's tool settings".
+    - A hire's tools start from its hirer's, and a type only takes tools away
+      (`agent_types::narrowed`, `chat/hiring.rs:232`).
+    - The fixer's type leaves out `files_write` and `files_edit`, so both are denied for it, and
+      so for every hire below it.
+    - So "else on your model" can never edit. Nor could a Claude Code worker, which pick 4(a)
+      assumed: Director answers a CLI's own file change by the chat's `files_write` policy, and
+      refuses it when that's denied (`chat/harness_turn.rs:608-618`). The free check never hired
+      through the type, so it didn't catch this.
+  - **Nobody worked around it.**
+    - The worker didn't write through the shell.
+    - The fixer didn't hire another worker, and didn't write the files itself.
+    - The Director asked you which way to go; its chat waits for your answer.
+  - **Also found:**
+    - A denied tool is still offered to the model: `tools::offered_specs` drops hidden toolsets
+      only. So the fixer reported "I have files_edit on this chat's folders", and the Director
+      offered you "let the manager make the edits itself". Neither is true.
+    - The fixer measured `target` inside `fix` (0 GB), not the shared `C:\dev\Director-wt\target`
+      (20.0 GB at the start). So the cap check didn't apply; the type should name the full path.
+    - The claim went on the end of the page's last line, not on a line of its own.
+    - Its first `shell_run` had no working folder, so it ran in `C:\dev\Director-wt`, which isn't
+      a repository. It also listed `C:\dev`, outside its folder. The sentinel allowed both as low
+      risk.
+    - The Director's brief asked for "the tests and build for the affected crate". The type's
+      full `pnpm check` still applied to the fixer.
+  - **Spend,** from the Agents page (rounded): Director $0.02, fixer $0.02, worker $0.0041.
+    About 4 minutes from the message to the fixer's stop.
+  - **Your checkout is untouched.** `git status` is as before: the two untracked plans, with
+    `plans/storage-limits.md` changed by its own refresh, not by the run. `target`'s newest entries
+    were the same at 22:54 and at 23:14 UTC.
+  - **Left as it is:**
+    - `C:\dev\Director-wt\fix` is on the local branch `fix/kernel-py-crlf` at 9e7a0aa: clean, not
+      pushed.
+    - The papercut page has its "Fixing" line.
+    - The Director chat waits for your answer.
+- **Pick 4 changed, on your word** (2026-11-19: "It gets a subagent on that machine with Claude
+  Code right? Or it can do it directly if it wants. Whatever the user prefers, but we should
+  support both."):
+  - **Both are supported.** Director's own harness (a model with Director's tools) and Claude Code
+    are both supported.
+  - **Who makes the change:** a worker on Claude Code, a worker on a model, or the fixer itself.
+    The user's message says which, and the Director passes that into each brief.
+  - **When it says none:** a Claude Code worker if the machine offers one, else the fixer itself.
+  - In `docs/manual/self-fix.md`:
+    - The type gains `files_write` and `files_edit`. That makes both worker kinds able to write in
+      `fix`, and lets the fixer write itself. Its tools stay scoped to its one folder,
+      `C:\dev\Director-wt`.
+    - Step 5 offers the three ways, and steps 6 and 7 send failures and findings to whoever made
+      the change.
+    - The setup section names `director-machine harness add claude`, for workers on Claude Code.
+    - The run's other findings, fixed in the type:
+      - the claim goes on a line of its own;
+      - the cap check names `<folder>/target`, beside `fix`;
+      - every command runs with `fix` as its working folder.
+    - Found while shipping it: step 1 sends a takeover to step 4 "on its branch", but step 4's
+      `git switch -c` fails when the branch exists, as `fix/kernel-py-crlf` does. A takeover now
+      runs `git switch fix/<name>`.
+  - **Risk change:** "the fixer has no tools that write files" (Risks, prompt injection) no longer
+    holds. What still limits a papercut's text:
+    - the sentinel reads only your messages;
+    - writes stay inside `C:\dev\Director-wt`;
+    - the worktree holds no secrets;
+    - you read every diff before it merges.
+- **Next:**
+  - Commit the type change, push and deploy it, so the manual has it (your "Ship it", 2026-11-19).
+  - Reinstall `agents/papercut-fixer` from it. The write asks you.
+  - Answer the Director chat, so the fixer resumes on `fix/kernel-py-crlf` from step 5.
