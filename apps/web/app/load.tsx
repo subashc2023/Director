@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { isRouteErrorResponse, useRevalidator } from "react-router";
-import { api } from "./api";
+import { api, json } from "./api";
 
 export function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -56,4 +56,51 @@ export function useLoad<T>(path: string | null, key = ""): [Loadable<T>, () => v
   }, [path, key, tick]);
   const reload = useCallback(() => setTick((n) => n + 1), []);
   return [result !== null && result.path === path ? result.value : LOADING, reload];
+}
+
+/**
+ * Where a saved value lives: `read` takes it from the `GET` body, `write` makes the `PUT` body.
+ * Define it outside the component, so the hook sees the same one on every render.
+ */
+export interface SavedSpec<Body, T> {
+  path: string;
+  read: (body: Body) => T;
+  write: (value: T) => unknown;
+}
+
+/**
+ * A value the account saves whole (`GET`, then `PUT` on each change). `save` shows the new value
+ * at once and sends it, saves going out in order; one the daemon refuses sets `error`, and the
+ * value goes back to what the daemon has. Until the first read, `value` is loading.
+ */
+export function useSaved<Body, T>(spec: SavedSpec<Body, T>) {
+  const [loaded, reload] = useLoad<Body>(spec.path);
+  const [saved, setSaved] = useState<T | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const queue = useRef(Promise.resolve());
+  const save = useCallback(
+    (value: T) => {
+      setSaved(value);
+      setError(null);
+      queue.current = queue.current.then(async () => {
+        try {
+          await api<unknown>(spec.path, json("PUT", spec.write(value)));
+        } catch (cause) {
+          setError(errorText(cause));
+          setSaved(null);
+          reload();
+        }
+      });
+    },
+    [spec, reload],
+  );
+  return useMemo(() => {
+    const value: Loadable<T> =
+      saved !== null
+        ? { status: "ready", data: saved }
+        : loaded.status === "ready"
+          ? { status: "ready", data: spec.read(loaded.data) }
+          : loaded;
+    return { value, save, error, reload };
+  }, [saved, loaded, save, error, reload, spec]);
 }

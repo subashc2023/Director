@@ -19,7 +19,7 @@ import type { ToolsetInfo } from "./bindings/ToolsetInfo";
 import type { User } from "./bindings/User";
 import type { VisibilityRule } from "./bindings/VisibilityRule";
 import { harnessModels, harnessOf } from "./harnesses";
-import { errorText, LOADING, useLoad, type Loadable } from "./load";
+import { errorText, LOADING, useLoad, useSaved, type Loadable, type SavedSpec } from "./load";
 import { modelMachines, modelSource, sourceMachine, type ModelMachine } from "./model-picker";
 import { usePrefs } from "./prefs";
 import type { SettingsTab } from "./settings-dialog";
@@ -117,38 +117,19 @@ export interface Visibility {
   save: (rules: VisibilityRule[]) => void;
   /** Why the last save was refused, if it was; the rules are then the daemon's. */
   error: string | null;
+  /** Reads the rules again. */
+  reload: () => void;
 }
 
+const VISIBILITY: SavedSpec<ModelVisibility, VisibilityRule[]> = {
+  path: "/models/visibility",
+  read: (body) => body.rules,
+  write: (rules) => ({ rules }),
+};
+
 function useVisibility(): Visibility {
-  const [loaded, reload] = useLoad<ModelVisibility>("/models/visibility");
-  const [saved, setSaved] = useState<VisibilityRule[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const queue = useRef(Promise.resolve());
-  const save = useCallback(
-    (rules: VisibilityRule[]) => {
-      setSaved(rules);
-      setError(null);
-      queue.current = queue.current.then(async () => {
-        try {
-          await api<ModelVisibility>("/models/visibility", json("PUT", { rules }));
-        } catch (cause) {
-          setError(errorText(cause));
-          setSaved(null);
-          reload();
-        }
-      });
-    },
-    [reload],
-  );
-  return useMemo(() => {
-    const rules: Loadable<VisibilityRule[]> =
-      saved !== null
-        ? { status: "ready", data: saved }
-        : loaded.status === "ready"
-          ? { status: "ready", data: loaded.data.rules }
-          : loaded;
-    return { rules, save, error };
-  }, [saved, loaded, save, error]);
+  const { value, save, error, reload } = useSaved(VISIBILITY);
+  return useMemo(() => ({ rules: value, save, error, reload }), [value, save, error, reload]);
 }
 
 /** The models the account pinned to the top of the model dropdown. */
@@ -161,37 +142,16 @@ export interface Pins {
   error: string | null;
 }
 
+const PINS: SavedSpec<ModelPins, ModelPin[]> = {
+  path: "/models/pins",
+  read: (body) => body.pins,
+  write: (pins) => ({ pins }),
+};
+
 /** As `useVisibility`, for the pins. */
 function usePins(): Pins {
-  const [loaded, reload] = useLoad<ModelPins>("/models/pins");
-  const [saved, setSaved] = useState<ModelPin[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const queue = useRef(Promise.resolve());
-  const save = useCallback(
-    (pins: ModelPin[]) => {
-      setSaved(pins);
-      setError(null);
-      queue.current = queue.current.then(async () => {
-        try {
-          await api<ModelPins>("/models/pins", json("PUT", { pins }));
-        } catch (cause) {
-          setError(errorText(cause));
-          setSaved(null);
-          reload();
-        }
-      });
-    },
-    [reload],
-  );
-  return useMemo(() => {
-    const pins: Loadable<ModelPin[]> =
-      saved !== null
-        ? { status: "ready", data: saved }
-        : loaded.status === "ready"
-          ? { status: "ready", data: loaded.data.pins }
-          : loaded;
-    return { pins, save, error };
-  }, [saved, loaded, save, error]);
+  const { value, save, error } = useSaved(PINS);
+  return useMemo(() => ({ pins: value, save, error }), [value, save, error]);
 }
 
 /** The account's Director: what every chat with it shares (`/api/director`). */

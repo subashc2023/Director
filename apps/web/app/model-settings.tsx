@@ -1,5 +1,4 @@
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
-import { api, json } from "./api";
 import type { ModelChoice } from "./bindings/ModelChoice";
 import type { ModelTiers } from "./bindings/ModelTiers";
 import type { ProviderInfo } from "./bindings/ProviderInfo";
@@ -8,7 +7,7 @@ import type { ProviderModels } from "./bindings/ProviderModels";
 import type { Tier } from "./bindings/Tier";
 import type { VisibilityRule } from "./bindings/VisibilityRule";
 import { EstimateInfo } from "./estimate-info";
-import { errorText, useLoad } from "./load";
+import { useLoad, useSaved, type SavedSpec } from "./load";
 import { MACHINE_PROVIDER, modelSource, sameChoice, tierChoices } from "./model-picker";
 import { isShown, setScope, tri, type Scope, type Tri } from "./model-visibility";
 import { formatPrice } from "./usage";
@@ -77,23 +76,25 @@ const TIERS: { tier: Tier; label: string }[] = [
   { tier: "strong", label: "Strong" },
 ];
 
+const SAVED_TIERS: SavedSpec<ModelTiers, ModelTiers> = {
+  path: "/models/tiers",
+  read: (body) => body,
+  write: (tiers) => tiers,
+};
+
 /**
  * The account's model tiers (`/models/tiers`): what an agent hired by caliber runs on. Each is a
  * pinned model or a machine's; one left unset is the hirer's own model. Saved whole on each change.
  */
 function TierSettings() {
   const { pins, providers, modelMachines, modelLists } = useShell();
-  const [loaded, reload] = useLoad<ModelTiers>("/models/tiers");
-  const [saved, setSaved] = useState<ModelTiers | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const queue = useRef(Promise.resolve());
+  const { value: loaded, save: saveTiers, error } = useSaved(SAVED_TIERS);
   const id = useId();
   const { wantAll } = modelLists;
   // The machines' model lists, which the model dropdown only asks for when it opens.
   useEffect(() => wantAll(), [wantAll]);
 
-  const tiers = saved ?? (loaded.status === "ready" ? loaded.data : null);
-  if (tiers === null) {
+  if (loaded.status !== "ready") {
     return loaded.status === "error" ? (
       <p role="alert" className="error">
         Couldn't load your tiers: {loaded.message}
@@ -102,6 +103,7 @@ function TierSettings() {
       <p className="muted">Loading…</p>
     );
   }
+  const tiers = loaded.data;
   const known = providers.status === "ready" ? providers.data : [];
   const labelOf = (provider: string) => known.find((p) => p.id === provider)?.label ?? provider;
   const machines = (modelMachines.status === "ready" ? modelMachines.data : [])
@@ -110,20 +112,7 @@ function TierSettings() {
       const list = modelLists.get(modelSource(MACHINE_PROVIDER, machine.id) ?? "");
       return { machine, models: list.status === "ready" ? list.data.models.map((m) => m.id) : [] };
     });
-  const save = (tier: Tier, choice: ModelChoice | null) => {
-    const next = { ...tiers, [tier]: choice };
-    setSaved(next);
-    setError(null);
-    queue.current = queue.current.then(async () => {
-      try {
-        await api<ModelTiers>("/models/tiers", json("PUT", next));
-      } catch (cause) {
-        setError(errorText(cause));
-        setSaved(null);
-        reload();
-      }
-    });
-  };
+  const save = (tier: Tier, choice: ModelChoice | null) => saveTiers({ ...tiers, [tier]: choice });
   return (
     <section>
       <h3>Tiers</h3>
