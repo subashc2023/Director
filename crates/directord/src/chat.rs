@@ -14747,6 +14747,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn models_pick_leaves_out_what_the_picker_hides_but_the_users_own_choices() {
+        let board = arena::tests::board_reply(arena::tests::two_models());
+        let arena = FakeEndpoint::start(vec![board]).await;
+        let catalog = catalog_of(&[
+            ("vendor/model", "Vendor: Model", "0.000001", true),
+            (
+                "anthropic/claude-fable-5.2",
+                "Anthropic: Claude Fable 5.2",
+                "0.000015",
+                true,
+            ),
+            ("tencent/hy4", "Tencent: Hy4", "0.0000001", true),
+        ]);
+        let script = vec![
+            calls_reply(&[("c1", "models_pick", PICK_AGENT)]),
+            ollama_models(&[]),
+            text_reply("Picked."),
+        ];
+        let h = picking_harness(catalog, script, &arena).await;
+        let user = h.user;
+        h.db.call(move |conn| {
+            // Anthropic's and Tencent's models on OpenRouter hidden, and one of them a tier.
+            let hidden = |group| {
+                json!({ "provider": "openrouter", "group": group, "family": null,
+                        "model": null, "shown": false })
+            };
+            let rules = json!([hidden("anthropic"), hidden("tencent")]);
+            conn.execute(
+                "INSERT INTO model_visibility (user_id, rules) VALUES (?1, ?2)",
+                rusqlite::params![user.0, rules.to_string()],
+            )?;
+            let tiers = json!({
+                "strong": { "provider": "openrouter", "model": "anthropic/claude-fable-5.2" },
+            });
+            conn.execute(
+                "INSERT INTO model_tiers (user_id, tiers) VALUES (?1, ?2)",
+                rusqlite::params![user.0, tiers.to_string()],
+            )
+        })
+        .await
+        .unwrap();
+
+        let got = results(&h.say("Which model for an agent?").await);
+        let pick: Value = serde_json::from_str(&got[0].1).unwrap();
+        let options = pick["options"].as_array().unwrap();
+        let models: Vec<&Value> = options.iter().map(|o| &o["model"]["model"]).collect();
+        assert_eq!(models, [&json!("anthropic/claude-fable-5.2")]);
+        assert_eq!(options[0]["as"], "strong tier");
+        assert_eq!(
+            pick["notes"],
+            json!(["models hidden in the model picker, not listed: 1"])
+        );
+    }
+
+    #[tokio::test]
     async fn models_pick_scores_a_text_task_in_whole_points_and_marks_an_overall_stand_in() {
         let board = arena::tests::text_file(&[
             ("overall", "Claude Fable 5.2 (Max)", 1500.4, 9_000.0),

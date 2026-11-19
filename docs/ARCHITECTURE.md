@@ -110,7 +110,8 @@ features:
     - **Model visibility** (`visibility.rs`, migration 13). Each account keeps rules that hide or
       show models in the picker, by provider, group, family or model, the most specific rule
       winning and no rule meaning shown. `GET` and `PUT /api/models/visibility` read and replace
-      the list; clients apply it, and the model list stays complete.
+      the list; clients apply it, and the model list stays complete. The daemon applies it only
+      to `models_pick` (`visibility::is_shown`, which repeats the browser's cases in its tests).
     - **Model pins** (`pins.rs`, migration 15). Each account keeps a short list of models
       (provider and model id), in the order pinned, that the web app's model dropdown lists first;
       its More models lists the rest, filtered by the visibility rules. `GET` and `PUT

@@ -11,6 +11,7 @@ use crate::openrouter::{Price, TokenPrices};
 use crate::picking::{self, Candidate, Cost, Mark};
 use crate::pricing;
 use crate::providers::{Dialect, Pricing, Wire};
+use crate::visibility;
 
 /// What a pick says of its Claude Code and Codex rows.
 const WORKERS_ONLY: &str = "Claude Code or Codex on your machine, signed in to its owner's \
@@ -41,7 +42,7 @@ impl Chat {
                 )));
             }
         };
-        let (tiers, own, shared) = self
+        let (tiers, rules, own, shared) = self
             .db
             .call(move |conn| {
                 let own: Vec<OnMachine> = conn
@@ -59,7 +60,8 @@ impl Chat {
                     .map(|machine| Ok((machines::harnesses(conn, machine.id)?, machine)))
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 let shared = agents::shared_machines(conn, user, team.id)?;
-                Ok((tiers::load(conn, user)?, own, shared))
+                let rules = visibility::load(conn, user)?.rules;
+                Ok((tiers::load(conn, user)?, rules, own, shared))
             })
             .await?;
         // Each machine a model may run on, with the name a choice gives it (`on`).
@@ -72,28 +74,6 @@ impl Chat {
                     .map(|shared| (shared.machine.clone(), agents::shared_label(shared))),
             )
             .collect();
-        let mut notes = Vec::new();
-        let mut candidates = self.provider_models(team, &scores, &mut notes).await;
-        for (machine, label) in &model_machines {
-            if self.env.machines.offered(machine.id).is_none() {
-                continue;
-            }
-            match self.inference.machine_models(machine).await {
-                Err(err) => notes.push(list_failure(label, &err)),
-                Ok(listed) => candidates.extend(listed.models.into_iter().map(|model| Candidate {
-                    score: rated_local(&scores, &model.id, &model.name),
-                    cost: Cost::Free,
-                    window: model.context_length,
-                    marks: Vec::new(),
-                    choice: tools::ModelChoice {
-                        provider: providers::MACHINE_PROVIDER.to_owned(),
-                        model: model.id,
-                        on: Some(label.clone()),
-                    },
-                })),
-            }
-        }
-        let mut workers = harness_models(&own, &scores);
         // The chat's own model, and the user's tiers.
         let own_model = match &settings.model_machine {
             Ok(machine) => Some(tools::ModelChoice {
@@ -106,21 +86,66 @@ impl Chat {
             }),
             Err(_) => None,
         };
-        let marks = own_model
+        let marks: Vec<(Mark, tools::ModelChoice)> = own_model
             .map(|choice| (Mark::Yours, choice))
             .into_iter()
             .chain(Tier::ALL.into_iter().filter_map(|tier| {
                 let choice = tiers.get(tier)?.clone();
                 Some((Mark::Tier(tier), choice))
-            }));
+            }))
+            .collect();
+        let mut notes = Vec::new();
+        let mut listed = self.provider_models(team, &scores, &mut notes).await;
+        for (machine, label) in &model_machines {
+            if self.env.machines.offered(machine.id).is_none() {
+                continue;
+            }
+            match self.inference.machine_models(machine).await {
+                Err(err) => notes.push(list_failure(label, &err)),
+                Ok(models) => listed.extend(models.models.into_iter().map(|model| Listed {
+                    candidate: Candidate {
+                        score: rated_local(&scores, &model.id, &model.name),
+                        cost: Cost::Free,
+                        window: model.context_length,
+                        marks: Vec::new(),
+                        choice: tools::ModelChoice {
+                            provider: providers::MACHINE_PROVIDER.to_owned(),
+                            model: model.id,
+                            on: Some(label.clone()),
+                        },
+                    },
+                    group: model.group,
+                    family: model.family,
+                })),
+            }
+        }
+        // What the user hid in the model picker is left out, but for their own choices. The
+        // picker hides no Claude Code or Codex model, so neither does this.
+        let mut workers = harness_models(&own, &scores);
+        let mut hidden = 0;
+        let mut candidates = Vec::new();
+        for Listed {
+            candidate,
+            group,
+            family,
+        } in listed
+        {
+            let choice = &candidate.choice;
+            let chosen = marks.iter().any(|(_, mark)| names(mark, choice));
+            let (provider, model) = (&choice.provider, &choice.model);
+            match chosen || visibility::is_shown(&rules, provider, group.as_deref(), &family, model)
+            {
+                true => candidates.push(candidate),
+                false => hidden += 1,
+            }
+        }
+        if hidden > 0 {
+            notes.push(format!(
+                "models hidden in the model picker, not listed: {hidden}"
+            ));
+        }
         for (mark, choice) in marks {
-            let same = |candidate: &&mut Candidate| {
-                candidate.choice.provider == choice.provider
-                    && candidate.choice.model == choice.model
-                    && (providers::find(&choice.provider)
-                        .is_some_and(|p| matches!(p.base, Base::Harness(_)))
-                        || candidate.choice.on == choice.on)
-            };
+            let same = |candidate: &&mut Candidate| names(&choice, &candidate.choice);
             match candidates.iter_mut().chain(workers.iter_mut()).find(same) {
                 Some(candidate) => candidate.marks.push(mark),
                 None => notes.push(format!(
@@ -233,7 +258,7 @@ impl Chat {
         team: Team,
         scores: &TaskScores,
         notes: &mut Vec<String>,
-    ) -> Vec<Candidate> {
+    ) -> Vec<Listed> {
         let mut candidates = Vec::new();
         for provider in providers::all() {
             if matches!(provider.base, Base::Machine | Base::Harness(_)) {
@@ -267,24 +292,45 @@ impl Chat {
                     (None, true) => scores.rated(&model.id, &model.name).cloned(),
                     (None, false) => rated_local(scores, &model.id, &model.name),
                 };
-                candidates.push(Candidate {
-                    score,
-                    cost: match provider.pricing {
-                        Pricing::Free => Cost::Free,
-                        _ => cost(model.prices.as_ref()),
+                candidates.push(Listed {
+                    candidate: Candidate {
+                        score,
+                        cost: match provider.pricing {
+                            Pricing::Free => Cost::Free,
+                            _ => cost(model.prices.as_ref()),
+                        },
+                        window: model.context_length,
+                        marks: Vec::new(),
+                        choice: tools::ModelChoice {
+                            provider: provider.id.to_owned(),
+                            model: model.id,
+                            on: None,
+                        },
                     },
-                    window: model.context_length,
-                    marks: Vec::new(),
-                    choice: tools::ModelChoice {
-                        provider: provider.id.to_owned(),
-                        model: model.id,
-                        on: None,
-                    },
+                    group: model.group,
+                    family: model.family,
                 });
             }
         }
         candidates
     }
+}
+
+/// A candidate and where it sits in its provider's tree: what visibility rules match.
+struct Listed {
+    candidate: Candidate,
+    group: Option<String>,
+    family: String,
+}
+
+/// Whether `choice`, a tier's or the chat's own, names `candidate`: the same provider and model,
+/// and the same machine, except for Claude Code and Codex, whose machine is the hire's.
+fn names(choice: &tools::ModelChoice, candidate: &tools::ModelChoice) -> bool {
+    let harness = providers::find(&choice.provider)
+        .is_some_and(|provider| matches!(provider.base, Base::Harness(_)));
+    candidate.provider == choice.provider
+        && candidate.model == choice.model
+        && (harness || candidate.on == choice.on)
 }
 
 /// The score of a model a model server lists, whose tag is part of its name: "qwen3.6:27b" is
