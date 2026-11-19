@@ -4,4 +4,4 @@
  * How a machine's program compares with the `director-machine` build this server offers for its
  * target (`plans/machine-self-update.md`).
  */
-export type Program = "same" | "differs" | "too_old" | "no_build";
+export type Program = "same" | "differs" | "unknown" | "no_build";

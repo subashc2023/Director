@@ -2070,7 +2070,7 @@ mod tests {
                 "same",
                 "runs this server's build already",
             ),
-            (None, "too_old", "update it by hand once"),
+            (None, "unknown", "update it by hand once"),
             (
                 Some(Build {
                     target: "linux-aarch64".to_owned(),
