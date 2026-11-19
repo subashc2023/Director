@@ -189,7 +189,8 @@ impl Chat {
                     .as_ref()
                     .filter(|kind| kind.source == agent_types::BUILT_IN)
                     .and_then(|kind| agent_types::built_in_file(&kind.name))
-                    .map(str::to_owned);
+                    // A Windows checkout's files have CRLF; a page people edit has LF.
+                    .map(|file| file.replace("\r\n", "\n"));
                 let fixed = fixed_pieces(role, kind.as_ref(), papercuts);
                 let yours = yours_pieces(told, &written, &context);
                 let chat = chat_pieces(wiki, hires);
@@ -440,6 +441,10 @@ mod tests {
         assert_eq!(labels, ["agents", "Machines", "environment"]);
         // Its file whole, for a team page to start from: its tools and model carry over.
         let file = view["type_file"].as_str().unwrap();
+        assert!(
+            file.starts_with("---\nname: committer\n") && !file.contains('\r'),
+            "{file}"
+        );
         let parsed = agent_types::parse(file, agent_types::BUILT_IN).unwrap().0;
         assert_eq!(parsed, agent_types::built_ins().swap_remove(3));
         let (_, director) = get("/prompt?kind=director".to_owned()).await;
