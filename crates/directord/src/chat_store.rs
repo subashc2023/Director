@@ -541,16 +541,29 @@ pub fn tool_names(tool_calls_json: &str) -> rusqlite::Result<Vec<String>> {
         .collect())
 }
 
+/// What the first tool result of a step ends with (`set_step_note`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StepNote {
+    pub text: String,
+    /// For a context note (`compaction::context_note`), the warning level it reports, kept as the
+    /// result's `context_note_tokens` (`context_told`); `None` for any other note.
+    pub level: Option<u32>,
+}
+
 /// Sets the note the next tool result stored in session `session` ends with, or clears it with
-/// `None`: the context note for the first result of the step about to run
-/// (`compaction::context_note`). The step's results are stored in many places, but all of them
-/// through `insert_tool_result`, which takes the note. It lives in a temporary table (`Db`), so
-/// whoever sets one clears it when the step ends, whether or not a result took it.
-pub fn set_step_note(conn: &Connection, session: i64, note: Option<&str>) -> rusqlite::Result<()> {
+/// `None`: the context note for the first result of the step about to run, or who allowed the
+/// call just approved. The step's results are stored in many places, but all of them through
+/// `insert_tool_result`, which takes the note. It lives in a temporary table (`Db`), so whoever
+/// sets one clears it when the step ends, whether or not a result took it.
+pub fn set_step_note(
+    conn: &Connection,
+    session: i64,
+    note: Option<&StepNote>,
+) -> rusqlite::Result<()> {
     match note {
         Some(note) => conn.execute(
-            "INSERT OR REPLACE INTO temp.step_notes (session_id, note) VALUES (?1, ?2)",
-            params![session, note],
+            "INSERT OR REPLACE INTO temp.step_notes (session_id, note, tokens) VALUES (?1, ?2, ?3)",
+            params![session, note.text, note.level],
         )?,
         None => conn.execute(
             "DELETE FROM temp.step_notes WHERE session_id = ?1",
@@ -561,8 +574,9 @@ pub fn set_step_note(conn: &Connection, session: i64, note: Option<&str>) -> rus
 }
 
 /// Stores `call`'s result and returns its entry's id, ending with the session's step note if one
-/// is set (`set_step_note`), which this takes. `ran_for`: how long the tool ran; `None` when it
-/// didn't. It is kept in whole milliseconds, and anything past a `u32`'s (49 days) as that.
+/// is set (`set_step_note`), which this takes, and its level. `ran_for`: how long the tool ran;
+/// `None` when it didn't. It is kept in whole milliseconds, and anything past a `u32`'s (49 days)
+/// as that.
 pub fn insert_tool_result(
     conn: &Connection,
     session: i64,
@@ -570,24 +584,24 @@ pub fn insert_tool_result(
     outcome: &Outcome,
     ran_for: Option<Duration>,
 ) -> rusqlite::Result<i64> {
-    let note: Option<String> = conn
+    let note: Option<(String, Option<u32>)> = conn
         .query_row(
-            "DELETE FROM temp.step_notes WHERE session_id = ?1 RETURNING note",
+            "DELETE FROM temp.step_notes WHERE session_id = ?1 RETURNING note, tokens",
             [session],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    let text = match note {
-        Some(note) => format!("{}\n\n{note}", outcome.output),
-        None => outcome.output.clone(),
+    let (text, level) = match note {
+        Some((note, level)) => (format!("{}\n\n{note}", outcome.output), level),
+        None => (outcome.output.clone(), None),
     };
     let duration_ms = ran_for.map(|ran_for| u32::try_from(ran_for.as_millis()).unwrap_or(u32::MAX));
     conn.execute(
         &format!(
             "INSERT INTO chat_entries
                  (session_id, kind, text, tool_call_id, tool_name, is_error, duration_ms,
-                  parent_id)
-             VALUES (?1, 'tool_result', ?2, ?3, ?4, ?5, ?6, {HEAD})"
+                  context_note_tokens, parent_id)
+             VALUES (?1, 'tool_result', ?2, ?3, ?4, ?5, ?6, ?7, {HEAD})"
         ),
         params![
             session,
@@ -595,7 +609,8 @@ pub fn insert_tool_result(
             call.id,
             call.name,
             outcome.is_error,
-            duration_ms
+            duration_ms,
+            level
         ],
     )?;
     Ok(conn.last_insert_rowid())
@@ -1692,6 +1707,48 @@ mod tests {
             .collect();
         // Whole milliseconds, rounded down; past a u32's 49 days, its most.
         assert_eq!(durations, [Some(1), None, Some(u32::MAX)]);
+    }
+
+    /// The step note goes on the next result only, with its level when it is a context note's.
+    #[tokio::test]
+    async fn the_step_note_and_its_level_go_on_the_next_result_only() {
+        let db = open().await;
+        let stored: Vec<(String, Option<u32>)> = db
+            .call(|conn| {
+                insert_user(conn, S, "go", None)?;
+                let calls = vec![call("a"), call("b"), call("c")];
+                insert_assistant(conn, S, None, "openrouter", None, &reply(None, calls))?;
+                let ok = Outcome::ok("ok".into());
+                let context = StepNote {
+                    text: "[Context]".into(),
+                    level: Some(64_000),
+                };
+                set_step_note(conn, S, Some(&context))?;
+                insert_tool_result(conn, S, &call("a"), &ok, None)?;
+                insert_tool_result(conn, S, &call("b"), &ok, None)?;
+                let allowed = StepNote {
+                    text: "(Allowed.)".into(),
+                    level: None,
+                };
+                set_step_note(conn, S, Some(&allowed))?;
+                insert_tool_result(conn, S, &call("c"), &ok, None)?;
+                conn.prepare(
+                    "SELECT text, context_note_tokens FROM chat_entries
+                     WHERE kind = 'tool_result' ORDER BY id",
+                )?
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            stored,
+            [
+                ("ok\n\n[Context]".to_owned(), Some(64_000)),
+                ("ok".to_owned(), None),
+                ("ok\n\n(Allowed.)".to_owned(), None),
+            ]
+        );
     }
 
     #[tokio::test]

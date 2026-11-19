@@ -15,7 +15,7 @@ pub(super) async fn answer_pending(
     chat: &Arc<Chat>,
     session: i64,
     stop: &watch::Receiver<Option<StopReason>>,
-    (approved, note): (Option<&str>, Option<String>),
+    (approved, note): (Option<&str>, Option<chat_store::StepNote>),
     denials: &mut u32,
 ) -> rusqlite::Result<bool> {
     let db = &chat.db;
@@ -33,7 +33,7 @@ pub(super) async fn answer_pending(
                     None => *index == 0,
                 });
             if noted {
-                chat_store::set_step_note(conn, session, note.as_deref())?;
+                chat_store::set_step_note(conn, session, note.as_ref())?;
             }
             Ok((pending, sessions::settings(conn, session)?))
         })

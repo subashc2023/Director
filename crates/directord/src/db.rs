@@ -964,6 +964,22 @@ const MIGRATIONS: &[&str] = &[
         SET tool_policies = json_remove(tool_policies, '$.usage_openrouter_credits')
         WHERE EXISTS (SELECT 1 FROM json_each(chat_sessions.tool_policies) AS p
                       WHERE p.key = 'usage_openrouter_credits');",
+    // 51: compaction warnings (`plans/compaction-warnings.md`). An account's context limits
+    // (`compaction::ContextLimits`): the first warning at the smaller of `context_warn_tokens` and
+    // `context_warn_percent` of the window, then every `context_warn_every_percent` of it, and
+    // compaction by itself at `context_compact_percent`. `context_note_tokens`: the warning level
+    // a tool result's context note reported, so each level is told once. Only adds.
+    "ALTER TABLE director_settings ADD COLUMN context_warn_tokens INTEGER NOT NULL DEFAULT 300000
+        CHECK (context_warn_tokens BETWEEN 10000 AND 10000000);
+    ALTER TABLE director_settings ADD COLUMN context_warn_percent INTEGER NOT NULL DEFAULT 50
+        CHECK (context_warn_percent BETWEEN 10 AND 90);
+    ALTER TABLE director_settings ADD COLUMN context_warn_every_percent INTEGER NOT NULL DEFAULT 10
+        CHECK (context_warn_every_percent BETWEEN 5 AND 50);
+    ALTER TABLE director_settings ADD COLUMN context_compact_percent INTEGER NOT NULL DEFAULT 75
+        CHECK (context_compact_percent BETWEEN 50 AND 100);
+    ALTER TABLE chat_entries ADD COLUMN context_note_tokens INTEGER
+        CHECK (context_note_tokens IS NULL
+               OR (kind = 'tool_result' AND context_note_tokens BETWEEN 1 AND 4294967295));",
 ];
 
 /// The schema version this build writes: the number of migrations.
@@ -1112,11 +1128,12 @@ impl Db {
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.pragma_update(None, "foreign_keys", true)?;
         migrate(&mut conn)?;
-        // The context note each running step's first tool result ends with
+        // The note each running step's first tool result ends with, and a context note's level
         // (`chat_store::set_step_note`). A temporary table is this connection's own and never on
         // disk, so a crash leaves no note behind, and no migration is needed.
         conn.execute_batch(
-            "CREATE TEMP TABLE step_notes (session_id INTEGER PRIMARY KEY, note TEXT NOT NULL)
+            "CREATE TEMP TABLE step_notes (session_id INTEGER PRIMARY KEY, note TEXT NOT NULL,
+                                           tokens INTEGER)
              STRICT;",
         )?;
         Ok(Self {
@@ -3129,6 +3146,62 @@ mod tests {
                 r#"["agents"]|{"shell_run":"ask"}"#,
                 "[]|{}"
             ]
+        );
+    }
+
+    #[test]
+    fn migration_51_gives_every_account_the_default_context_limits_and_checks_their_ranges() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("director.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        for sql in &MIGRATIONS[..50] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 50).unwrap();
+        conn.execute_batch(
+            "INSERT INTO users (id, email, name, password_hash) VALUES (1, 'a@x', 'A', 'x');
+             INSERT INTO director_settings (user_id, unattended_turns) VALUES (1, 20);
+             INSERT INTO chat_sessions (id, title, model) VALUES (1, 'Chat', 'a/b');
+             INSERT INTO chat_entries (id, session_id, kind, text) VALUES (1, 1, 'user', 'hi');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let db = Db::open(&path).unwrap();
+        assert_eq!(
+            query::<String>(
+                &db,
+                "SELECT unattended_turns || ' ' || context_warn_tokens || ' '
+                        || context_warn_percent || ' ' || context_warn_every_percent || ' '
+                        || context_compact_percent FROM director_settings"
+            ),
+            ["20 300000 50 10 75"]
+        );
+        // Each range's edges hold and the values just outside them don't, and only a tool
+        // result carries a level.
+        let set = |sql: &str| db.call_now(|conn| conn.execute_batch(sql));
+        for (column, low, high) in [
+            ("context_warn_tokens", 10_000, 10_000_000),
+            ("context_warn_percent", 10, 90),
+            ("context_warn_every_percent", 5, 50),
+            ("context_compact_percent", 50, 100),
+        ] {
+            let to = |value: i64| format!("UPDATE director_settings SET {column} = {value}");
+            assert!(set(&to(low)).is_ok() && set(&to(high)).is_ok(), "{column}");
+            assert!(
+                set(&to(low - 1)).is_err() && set(&to(high + 1)).is_err(),
+                "{column}"
+            );
+        }
+        assert!(set("UPDATE chat_entries SET context_note_tokens = 64000").is_err());
+        assert!(
+            set(
+                "INSERT INTO chat_entries (session_id, kind, text, tool_call_id, tool_name,
+                                           is_error, context_note_tokens)
+                 VALUES (1, 'tool_result', 'r', 'c', 't', 0, 64000)"
+            )
+            .is_ok()
         );
     }
 

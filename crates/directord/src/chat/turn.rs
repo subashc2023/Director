@@ -429,7 +429,8 @@ pub(super) async fn drive_turn(
             .iter()
             .any(|spec| spec.name == "context_compact")
             .then(|| compaction::context_note(estimate, limit))
-            .flatten();
+            .flatten()
+            .map(|text| chat_store::StepNote { text, level: None });
         let denials = &mut stats.denials_in_a_row;
         if !answer_pending(chat, session, stop, (None, note), denials).await? {
             return Ok(());
@@ -484,7 +485,10 @@ async fn begin_turn(
             let denials = &mut stats.denials_in_a_row;
             // The step's first result was stored before it waited, with its context note; a
             // hire's allowed call's ends with who allowed it.
-            let told = allowed.hired.then(|| allowed.told());
+            let told = allowed.hired.then(|| chat_store::StepNote {
+                text: allowed.told(),
+                level: None,
+            });
             let approved = (Some(allowed.call_id.as_str()), told);
             if !answer_pending(chat, session, stop, approved, denials).await? {
                 return Ok(false);
