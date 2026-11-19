@@ -1,6 +1,7 @@
 // Tests for how the account's model-visibility rules apply (app/model-visibility.ts), which
 // decides what the model picker lists and what the settings' Models tree shows as checked.
 import assert from "node:assert/strict";
+import { test } from "node:test";
 import { isShown, pickable, setScope, tri } from "../app/model-visibility.ts";
 
 const rule = (provider, group, family, model, shown) => ({ provider, group, family, model, shown });
@@ -121,14 +122,4 @@ const tests = {
   },
 };
 
-let failed = 0;
-for (const [name, run] of Object.entries(tests)) {
-  try {
-    run();
-  } catch (err) {
-    failed += 1;
-    console.error(`model visibility: FAILED: ${name}\n${err.message}`);
-  }
-}
-if (failed > 0) process.exit(1);
-console.log(`model visibility: OK (${Object.keys(tests).length} checks)`);
+for (const [name, run] of Object.entries(tests)) test(name, run);

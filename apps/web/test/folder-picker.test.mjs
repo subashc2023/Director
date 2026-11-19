@@ -1,5 +1,6 @@
 // Tests for what the folder menu lists and what choosing from it sets (app/folder-picker.ts).
 import assert from "node:assert/strict";
+import { test } from "node:test";
 import {
   childPath,
   enteredFolder,
@@ -109,14 +110,4 @@ const tests = {
   },
 };
 
-let failed = 0;
-for (const [name, run] of Object.entries(tests)) {
-  try {
-    run();
-  } catch (err) {
-    failed += 1;
-    console.error(`folder picker: FAILED: ${name}\n${err.message}`);
-  }
-}
-if (failed > 0) process.exit(1);
-console.log(`folder picker: OK (${Object.keys(tests).length} checks)`);
+for (const [name, run] of Object.entries(tests)) test(name, run);
