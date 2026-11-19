@@ -244,8 +244,10 @@ pub enum Op {
         approved: bool,
     },
     /// Stop: kills the shell or background command running for this tool call, with everything
-    /// it started, or tells the MCP server running it to cancel it. Its `Run` or `McpCall` then
-    /// answers that it was stopped; a background command's end says so in `Jobs`.
+    /// it started, tells the MCP server running it to cancel it, interrupts the Python cell, or
+    /// ends the terminal send's wait. Its `Run`, `McpCall`, `Python` or `Terminal` then answers
+    /// that it was stopped; a background command's end says so in `Jobs`. A call that hasn't
+    /// started yet doesn't start when it comes (a `Cancel` can arrive first).
     Cancel { call_id: String },
     /// The server has taken how these background commands ended (`Jobs`): they aren't kept or
     /// reported any more. Answered `Forgot`. An older machine refuses it, having no jobs.
@@ -374,7 +376,8 @@ pub enum Answer {
     /// To `Run` and `McpCall`: nothing ran, and why (a message for the model): the call isn't one
     /// this machine can parse, or its path isn't allowed.
     Refused(String),
-    /// To `Cancel`: whether a shell or an MCP call was running for that call (it is stopping now).
+    /// To `Cancel`: whether a shell, an MCP call, a cell or a terminal send was running for that
+    /// call (it is stopping now).
     Cancelled(bool),
     /// To `LoadContext`: what was found, or why not (a message for the client: a folder that
     /// isn't shared here).
@@ -1008,6 +1011,31 @@ pub(crate) mod tests {
             ask,
             approved: false,
         }
+    }
+
+    /// A machine serves one poll's requests at once, so a Stop's `Cancel` can come before the
+    /// cell or send it stops: that one doesn't start, and nothing is opened for it.
+    #[test]
+    fn a_cancel_before_its_cell_or_terminal_send_starts_stops_it() {
+        let (_root, ws, data) = tree();
+        for (call_id, op) in [
+            ("py", python(&ws, "1", false)),
+            ("term", terminal(&ws, &["echo hi", "Enter"], false)),
+        ] {
+            let cancel = Op::Cancel {
+                call_id: call_id.to_owned(),
+            };
+            assert!(matches!(serve(cancel, &data), Answer::Cancelled(false)));
+            match serve(op, &data) {
+                Answer::Ran(outcome) => assert!(
+                    outcome.is_error && outcome.output.contains("stopped by the user"),
+                    "{call_id}: {outcome:?}"
+                ),
+                Answer::Refused(why) => assert!(why.contains("stopped by the user"), "{why}"),
+                other => panic!("{call_id}: {other:?}"),
+            }
+        }
+        assert!(data.sessions.owners().is_empty() && data.terminals.owners().is_empty());
     }
 
     /// Keys go to the chat's terminal in its first folder; it asks as a `Run` asks, refuses an

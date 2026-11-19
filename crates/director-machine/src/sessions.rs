@@ -10,7 +10,7 @@
 //! the calling thread, its kernel taken out of the table meanwhile; `cancel` and `end` reach it
 //! through its wake channel and its process tree.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 
 use crate::Outcome;
-use crate::shell::{self, Tree};
+use crate::shell::{self, MAX_EARLY_CANCELS, Tree};
 
 const KERNEL: &str = include_str!("kernel.py");
 
@@ -72,6 +72,8 @@ struct State {
     running: HashMap<String, Running>,
     /// Owners whose kernel ended with its variables: the next cell says they're gone.
     lost: HashSet<String>,
+    /// Calls stopped before their cell started, newest last (`Sessions::cancel`).
+    early: VecDeque<String>,
 }
 
 /// A running cell, as `cancel` and `end` reach it.
@@ -149,18 +151,10 @@ impl Sessions {
         now: Instant,
     ) -> Outcome {
         self.reap(now);
-        let (mut kernel, fresh) = match self.take_or_start(owner, dir) {
+        let (mut kernel, fresh) = match self.take_or_start((owner, call_id), dir) {
             Ok(taken) => taken,
             Err(why) => return Outcome::error(why),
         };
-        self.lock().running.insert(
-            call_id.to_owned(),
-            Running {
-                owner: owner.to_owned(),
-                wake: kernel.wake.clone(),
-                tree: Arc::clone(&kernel.tree),
-            },
-        );
         let (outcome, after) = kernel.run(code, timeout);
         let mut state = self.lock();
         let ended = state
@@ -186,12 +180,19 @@ impl Sessions {
         }
     }
 
-    /// Interrupts the cell running for `call_id`; whether one was.
+    /// Interrupts the cell running for `call_id`; whether one was. Otherwise the cell, if it comes
+    /// later, doesn't start (the last `MAX_EARLY_CANCELS` such calls are remembered), since a
+    /// Stop's `Cancel` can come before the cell it stops.
     pub fn cancel(&self, call_id: &str) -> bool {
-        match self.lock().running.get(call_id) {
-            Some(running) => running.wake.send(Line::Cancel).is_ok(),
-            None => false,
+        let mut state = self.lock();
+        if let Some(running) = state.running.get(call_id) {
+            return running.wake.send(Line::Cancel).is_ok();
         }
+        if state.early.len() == MAX_EARLY_CANCELS {
+            state.early.pop_front();
+        }
+        state.early.push_back(call_id.to_owned());
+        false
     }
 
     /// Ends `owner`'s kernel, running or not: its chat was archived or deleted.
@@ -267,22 +268,42 @@ impl Sessions {
     }
 
     /// `owner`'s idle kernel, or a new one in `dir` when there is room, and whether that one
-    /// replaced a lost one. Starting holds the table: it takes a moment, and a second start
-    /// meanwhile mustn't pass the limit.
-    fn take_or_start(&self, owner: &str, dir: &Path) -> Result<(Kernel, bool), String> {
+    /// replaced a lost one; the cell for `call_id` is running on it by the time the table is
+    /// released, so a `cancel` or an `end` finds it. Starting holds the table: it takes a moment,
+    /// and a second start meanwhile mustn't pass the limit. `Err` too when the cell was stopped
+    /// before it started (`cancel`).
+    fn take_or_start(
+        &self,
+        (owner, call_id): (&str, &str),
+        dir: &Path,
+    ) -> Result<(Kernel, bool), String> {
         let mut state = self.lock();
-        if let Some(kernel) = state.idle.remove(owner) {
-            return Ok((kernel, false));
+        if let Some(at) = state.early.iter().position(|id| id == call_id) {
+            state.early.remove(at);
+            return Err("not run: stopped by the user before it started".to_owned());
         }
-        if state.idle.len() + state.running.len() >= MAX_KERNELS {
-            return Err(format!(
-                "not run: {MAX_KERNELS} Python sessions run on this machine already; they end \
-                 when their chats are archived, or after a day unused"
-            ));
-        }
-        let python = self.find_python()?;
-        let kernel = Kernel::start(&python, dir)?;
-        let fresh = state.lost.remove(owner);
+        let (kernel, fresh) = match state.idle.remove(owner) {
+            Some(kernel) => (kernel, false),
+            None => {
+                if state.idle.len() + state.running.len() >= MAX_KERNELS {
+                    return Err(format!(
+                        "not run: {MAX_KERNELS} Python sessions run on this machine already; \
+                         they end when their chats are archived, or after a day unused"
+                    ));
+                }
+                let python = self.find_python()?;
+                let kernel = Kernel::start(&python, dir)?;
+                (kernel, state.lost.remove(owner))
+            }
+        };
+        state.running.insert(
+            call_id.to_owned(),
+            Running {
+                owner: owner.to_owned(),
+                wake: kernel.wake.clone(),
+                tree: Arc::clone(&kernel.tree),
+            },
+        );
         Ok((kernel, fresh))
     }
 
@@ -713,9 +734,13 @@ mod tests {
         run(&sessions, "chat-1", dir.path(), "kept = 'yes'");
         let stopper = Arc::clone(&sessions);
         let stopping = std::thread::spawn(move || {
-            while !stopper.cancel("loop") {
+            // A Stop before the cell starts stops it before it starts; this one comes once it runs.
+            let deadline = Instant::now() + 10 * SECOND;
+            while !stopper.lock().running.contains_key("loop") {
+                assert!(Instant::now() < deadline, "the cell didn't start in 10 s");
                 std::thread::sleep(Duration::from_millis(20));
             }
+            assert!(stopper.cancel("loop"));
         });
         let started = Instant::now();
         let looped = sessions.python(

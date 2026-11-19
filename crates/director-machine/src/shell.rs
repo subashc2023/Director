@@ -137,7 +137,7 @@ pub(crate) fn check_command(command: &str) -> Result<(), String> {
 }
 
 /// Most cancels kept for calls that haven't started (see `Shells::cancel`).
-const MAX_EARLY_CANCELS: usize = 64;
+pub(crate) const MAX_EARLY_CANCELS: usize = 64;
 
 /// The shells running on a machine, by their tool call's id, so Stop can reach them.
 #[derive(Debug, Default)]
