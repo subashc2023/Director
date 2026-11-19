@@ -499,3 +499,59 @@ Each step leaves `pnpm check` green, and structural steps are separate from beha
 ## Progress
 
 - 2026-11-19: researched and drafted. Nothing built.
+- 2026-11-19, approved ("you do prompt layers") and built on branch `prompt-layers`
+  (32e4db9..bee80b1, off `direct-providers` 64119a0). Not merged, pushed or deployed.
+  - **1** (bdd39c0, by a subagent): OpenAI gets the system prompt as the first `developer` message
+    of `input`. The premise was checked first on OpenAI's prompt-caching guide
+    (developers.openai.com/api/docs/guides/prompt-caching), through a summarizing fetch.
+  - **2** (071e92c): `system_parts`, the text unchanged; the existing tests passed as they were.
+  - **3** (49a6482): the new order and `breaks` on the system entry. The chat's part opens with
+    "This chat:" (it was "Environment:"), and holds "- Hired by: agent #N"; Director's lines say
+    "the agent that hired you".
+  - **4** (c19b938): `request_head` returns the `Frozen` head; a call sends one `Message::System`
+    per part. Anthropic: text blocks, `cache_control` on all but the last, beside the top-level one.
+    Anthropic's caching docs (read 2026-11-19) say the top-level breakpoint takes one of the 4 slots
+    and composes with block markers of the same TTL. OpenRouter's `anthropic/*`: text parts, the
+    same way; everyone else, the parts joined.
+  - **5** (d2e9234): the base rules as written above. The Director's fixed part measured 3,153
+    characters; the test's limit is 4,000.
+  - **6** (b98e6a7): migration 53 (not 51), `PATCH /api/machines/:id {about}`, the machines block.
+    Two changes from the plan:
+    - The block sits after the agents note and before the other notes, not between environment and
+      memory. The account's part is one cached block, so order inside it doesn't change caching,
+      and the notes stay together.
+    - The text field on `ChatContext` is `machines_text`: `machines` clashed with the flattened
+      snapshot's key ("duplicate field", which the chat tests caught).
+  - **7** (99b8d19): CLI workers get their type's text and the account's part. Claude Code's copy is
+    cut to director-machine's `MAX_PROMPT_CHARS` (16,000, now `pub`) with a marker, since the
+    machine refuses a longer one. Codex gets it whole.
+  - **8** (280b4f3): `GET /api/prompt`, built by `chat_context` and `system_parts` as a chat's prompt
+    is. A test holds the Director's preview byte for byte to a real chat's two parts.
+  - **9, 10** (b8ce599, abcc926, by a subagent): `PageEditor` out of the wiki, and the Prompt tab.
+    - Customize (d7330b0) copies the built-in type's whole file (`PromptView.type_file`), so its
+      `tools:` and `model:` carry over; the subagent had left it out rather than drop them.
+    - bee80b1: that copy gets LF line ends. On this Windows checkout (`core.autocrlf=true`) the
+      built-in files are embedded with CRLF.
+  - **11** (fc2b6e4): ARCHITECTURE, `roles-and-hiring.md`, `notes.rs`.
+  - **Free end-to-end** (QA daemon on 7787, a fake Ollama; scripts in the session scratchpad
+    `prompt/`):
+    - A Director chat hired two committers at once. Their first requests carried the same
+      Director's and account parts byte for byte (2,229 characters), with the hirer only in each
+      chat's part.
+    - The stored entries split at their breaks into three parts.
+    - `GET /api/prompt` matched the stored parts, for the Director and for committer.
+    - An About change reached the Director chat as a context entry, and its system entry stayed.
+  - **Prompt tab walk** (headless Edge, desktop and phone):
+    - the agents note was edited in place, and an About line saved;
+    - committer was customized (the whole file, LF) and reset;
+    - Settings → Director's notes became a link;
+    - no page errors.
+  - **`pnpm check`** passed at bee80b1 (exit 0): format, clippy, 174 director-machine tests, 904
+    directord tests, 79 web tests and the build.
+  - **Paid check:** not run; it waits for its OK.
+  - **Follow-ups:**
+    - Built-in type text carries CRLF on a Windows build, in the prompt too. An `eol=lf` attribute
+      for `crates/directord/src/agent_types/*.md` would fix it, as e55e443 did for the bindings.
+    - `sentinel.rs`'s screening call still sends `instructions`, which GPT-6.2+ bills uncached if it
+      goes to OpenAI. It is short.
+    - Plus the follow-ups listed above.
