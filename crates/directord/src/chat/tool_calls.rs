@@ -380,15 +380,8 @@ async fn daemon_tool(
                 skip(db, session, call, &format!("not run: {NOT_IN_TEAM}")).await?;
                 return Ok(CallStep::Answered);
             };
-            // A change and its result land together, so a crash leaves both or neither.
-            let call = call.clone();
-            db.call(move |conn| {
-                let started = Instant::now();
-                let tx = conn.transaction()?;
-                let outcome = wiki::run(&tx, team.id, session, &wiki)?;
-                let ran_for = Some(started.elapsed());
-                chat_store::insert_tool_result(&tx, session, &call, &outcome, ran_for)?;
-                tx.commit()
+            store_run(db, session, call, move |tx| {
+                wiki::run(tx, team.id, session, &wiki)
             })
             .await?;
             Ok(CallStep::Answered)
@@ -399,31 +392,19 @@ async fn daemon_tool(
                 skip(db, session, call, "not run: this chat has no account").await?;
                 return Ok(CallStep::Answered);
             };
-            let call = call.clone();
-            db.call(move |conn| {
-                let started = Instant::now();
-                let tx = conn.transaction()?;
-                let outcome = match teams::personal(&tx, user)? {
-                    Some(personal) => notes::run(&tx, personal.id, session, &notes)?,
+            store_run(db, session, call, move |tx| {
+                Ok(match teams::personal(tx, user)? {
+                    Some(personal) => notes::run(tx, personal.id, session, &notes)?,
                     None => Outcome::error("not run: the account has no personal team"),
-                };
-                let ran_for = Some(started.elapsed());
-                chat_store::insert_tool_result(&tx, session, &call, &outcome, ran_for)?;
-                tx.commit()
+                })
             })
             .await?;
             Ok(CallStep::Answered)
         }
         Tool::Wake { minutes, note } => {
-            let call = call.clone();
-            db.call(move |conn| {
-                let started = Instant::now();
-                let tx = conn.transaction()?;
-                let set = timers::set(&tx, session, minutes, &note)?;
-                let outcome = Outcome::ok(timers::set_result(minutes, &set));
-                let ran_for = Some(started.elapsed());
-                chat_store::insert_tool_result(&tx, session, &call, &outcome, ran_for)?;
-                tx.commit()
+            store_run(db, session, call, move |tx| {
+                let set = timers::set(tx, session, minutes, &note)?;
+                Ok(Outcome::ok(timers::set_result(minutes, &set)))
             })
             .await?;
             chat.timer_set.notify_one();
@@ -890,6 +871,30 @@ pub(super) async fn store_result(
     db.call(move |conn| chat_store::insert_tool_result(conn, session, &call, &outcome, ran_for))
         .await
         .map(drop)
+}
+
+/// Runs `work` in a transaction that stores its outcome as `call`'s result, so what `work` changes
+/// and the result land together: a crash leaves both or neither. The result's time is `work`'s
+/// (from the transaction's start), not the wait for the connection.
+pub(super) async fn store_run<F>(
+    db: &Db,
+    session: i64,
+    call: &ToolCall,
+    work: F,
+) -> rusqlite::Result<()>
+where
+    F: FnOnce(&rusqlite::Transaction) -> rusqlite::Result<Outcome> + Send + 'static,
+{
+    let call = call.clone();
+    db.call(move |conn| {
+        let started = Instant::now();
+        let tx = conn.transaction()?;
+        let outcome = work(&tx)?;
+        let ran_for = Some(started.elapsed());
+        chat_store::insert_tool_result(&tx, session, &call, &outcome, ran_for)?;
+        tx.commit()
+    })
+    .await
 }
 
 /// `Invalid` for `what` in a chat on a harness, whose CLI keeps its own history on its machine:
