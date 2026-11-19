@@ -137,8 +137,9 @@ pub(super) async fn run_turn(
 /// first answers the newest reply's calls that have no result yet, which include it, and only
 /// then calls the model. Before each call, a conversation that would outgrow the model's window
 /// is compacted (`compaction`), and so is one the provider refuses as too long, once a turn, and
-/// one whose model asked for it in the step just answered (`context_compact`). Each step's first
-/// tool result says how full the context is once it passes half (`compaction::context_note`).
+/// one whose model asked for it in the step just answered (`context_compact`). A step's first
+/// tool result says how full the context is when it reaches a warning level it hasn't been told
+/// (`compaction::context_note`).
 pub(super) async fn drive_turn(
     chat: &Arc<Chat>,
     stop: &watch::Receiver<Option<StopReason>>,
@@ -170,6 +171,9 @@ pub(super) async fn drive_turn(
     let mut compacted = false;
     // A call refused as too long has been compacted for once already this turn.
     let mut overflowed = false;
+    // A compaction for being past `compact_at` failed this turn: the turn goes on without it,
+    // rather than paying for a failing summary call on every step.
+    let mut early_failed = false;
     // Model calls since the turn, or its latest round, began.
     let mut calls = 0;
     'calls: loop {
@@ -248,7 +252,10 @@ pub(super) async fn drive_turn(
         // during a turn applies from the next call: which tools run, not which are sent. The
         // system prompt and tools are the branch's own, as its system entry froze them; the
         // model learns of a change with the next user message.
-        let (system, history, settings, route, specs, window, (estimate, limit)) = loop {
+        // Past `compact_at` (the account's `ContextLimits`) the conversation is compacted first.
+        // One that compacting can't bring under it still goes, up to `room`, past which the reply
+        // might not fit.
+        let (system, history, settings, route, specs, window, (estimate, compact_at)) = loop {
             let reading = Arc::clone(inference);
             let (system, specs, history, settings) = db
                 .call(move |conn| read_request(conn, session, reading.keys()))
@@ -263,8 +270,10 @@ pub(super) async fn drive_turn(
             let estimate = db
                 .call(move |conn| chat_store::context_estimate(conn, session, fixed))
                 .await?;
-            let limit = compaction::threshold(window, settings.options.output_limit());
-            if estimate <= limit {
+            let output_limit = settings.options.output_limit();
+            let compact_at = compaction::ContextLimits::DEFAULT.compact_at(window, output_limit);
+            let room = compaction::threshold(window, output_limit);
+            if estimate <= compact_at || ((compacted || early_failed) && estimate <= room) {
                 break (
                     system,
                     history,
@@ -272,13 +281,13 @@ pub(super) async fn drive_turn(
                     route,
                     specs,
                     window,
-                    (estimate, limit),
+                    (estimate, compact_at),
                 );
             }
             if compacted {
                 let why = format!(
                     "Stopped: the conversation is still about {estimate} tokens after compacting, \
-                     past the {limit} that fit {}'s window with room for its reply. Pick a \
+                     past the {room} that fit {}'s window with room for its reply. Pick a \
                      model with a bigger window, or start a new chat.",
                     settings.model
                 );
@@ -290,9 +299,11 @@ pub(super) async fn drive_turn(
                 .await?
             {
                 Compacted::Done => {}
+                // The next pass goes on, under `room`.
+                Compacted::NothingToDo if estimate <= room => {}
                 Compacted::NothingToDo => {
                     let why = format!(
-                        "Stopped: the conversation is about {estimate} tokens, past the {limit} \
+                        "Stopped: the conversation is about {estimate} tokens, past the {room} \
                          that fit {}'s window with room for its reply, and its newest part alone \
                          is that long. Pick a model with a bigger window.",
                         settings.model
@@ -300,6 +311,13 @@ pub(super) async fn drive_turn(
                     return notice(db, session, why).await;
                 }
                 Compacted::Stopped => return Ok(()),
+                Compacted::Failed(why) if estimate <= room => {
+                    early_failed = true;
+                    let why = format!(
+                        "The conversation wasn't compacted: {why}. The turn goes on without it."
+                    );
+                    notice(db, session, why).await?;
+                }
                 Compacted::Failed(why) => {
                     let why = format!(
                         "Stopped: the conversation is too long for {}, and compacting it \
@@ -424,13 +442,24 @@ pub(super) async fn drive_turn(
             continue;
         }
 
-        // Only a chat that can compact on demand is told how full its context is.
-        let note = specs
-            .iter()
-            .any(|spec| spec.name == "context_compact")
-            .then(|| compaction::context_note(estimate, limit))
-            .flatten()
-            .map(|text| chat_store::StepNote { text, level: None });
+        // Only a chat that can compact on demand is told how full its context is: one whose
+        // calls send `context_compact` (`specs`, as its branch froze them) and may run it (its
+        // `context` toolset isn't off now).
+        let compacts = |tools: &[ToolSpec]| tools.iter().any(|spec| spec.name == "context_compact");
+        let note = if compacts(&specs) && compacts(&offered_tools(&settings, inference.keys())) {
+            let told = db
+                .call(move |conn| chat_store::context_told(conn, session))
+                .await?;
+            let levels = compaction::ContextLimits::DEFAULT.levels(window, compact_at);
+            compaction::context_note(estimate, window, compact_at, &levels, told).map(
+                |(text, level)| chat_store::StepNote {
+                    text,
+                    level: Some(level),
+                },
+            )
+        } else {
+            None
+        };
         let denials = &mut stats.denials_in_a_row;
         if !answer_pending(chat, session, stop, (None, note), denials).await? {
             return Ok(());

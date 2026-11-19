@@ -573,6 +573,21 @@ pub fn set_step_note(
     Ok(())
 }
 
+/// The highest warning level a context note told on the branch on screen since its newest
+/// compaction (`StepNote::level`), which starts the levels over; `None` when none was told.
+pub fn context_told(conn: &Connection, session: i64) -> rusqlite::Result<Option<u32>> {
+    conn.query_row(
+        &format!(
+            "{PATH} SELECT MAX(context_note_tokens) FROM chat_entries
+             WHERE id IN path
+               AND id > COALESCE((SELECT MAX(id) FROM chat_entries
+                                  WHERE id IN path AND kind = 'compaction'), 0)"
+        ),
+        [session],
+        |row| row.get(0),
+    )
+}
+
 /// Stores `call`'s result and returns its entry's id, ending with the session's step note if one
 /// is set (`set_step_note`), which this takes, and its level. `ran_for`: how long the tool ran;
 /// `None` when it didn't. It is kept in whole milliseconds, and anything past a `u32`'s (49 days)
@@ -1749,6 +1764,48 @@ mod tests {
                 ("ok\n\n(Allowed.)".to_owned(), None),
             ]
         );
+    }
+
+    /// The levels told are the branch on screen's, since its newest compaction.
+    #[tokio::test]
+    async fn the_level_told_is_the_branch_on_screens_since_its_newest_compaction() {
+        let db = open().await;
+        let told = db
+            .call(|conn| {
+                let result = |conn: &Connection, id: &str, level: u32| {
+                    let note = StepNote {
+                        text: "[Context]".into(),
+                        level: Some(level),
+                    };
+                    set_step_note(conn, S, Some(&note))?;
+                    let calling = reply(None, vec![call(id)]);
+                    insert_assistant(conn, S, None, "openrouter", None, &calling)?;
+                    insert_tool_result(conn, S, &call(id), &Outcome::ok("ok".into()), None)
+                };
+                let mut told = vec![context_told(conn, S)?];
+                insert_user(conn, S, "q1", None)?; // 1
+                result(conn, "a", 64_000)?; // 2, 3
+                result(conn, "b", 76_800)?; // 4, 5
+                told.push(context_told(conn, S)?);
+                // A version of q1 is a branch where nothing was told.
+                insert_user(conn, S, "q1, again", Some(1))?; // 6
+                told.push(context_told(conn, S)?);
+                result(conn, "c", 64_000)?; // 7, 8
+                told.push(context_told(conn, S)?);
+                let new = NewCompaction {
+                    text: "Summary.".into(),
+                    first_kept: 8,
+                    tokens_before: 90_000,
+                    tools: vec![],
+                };
+                let summary_call = reply(Some("Summary."), vec![]);
+                insert_compaction(conn, S, None, "openrouter", None, &summary_call, &new)?;
+                told.push(context_told(conn, S)?);
+                Ok(told)
+            })
+            .await
+            .unwrap();
+        assert_eq!(told, [None, Some(76_800), None, Some(64_000), None]);
     }
 
     #[tokio::test]

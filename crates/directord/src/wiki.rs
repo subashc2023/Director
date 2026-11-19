@@ -1526,6 +1526,7 @@ mod tests {
             thousands(machine::MAX_DESCRIPTION_CHARS)
         );
         let library = format!("the first {MAX_LIBRARY} by path");
+        let limits = compaction::ContextLimits::DEFAULT;
         // The limits page says a report is as long as a user message.
         assert_eq!(agents::MAX_REPORT_CHARS, chat::MAX_USER_CHARS);
         for (path, says) in [
@@ -1639,6 +1640,19 @@ mod tests {
                 format!(
                     "all but the newest {} tokens",
                     thousands(usize_of(compaction::KEEP_RECENT_TOKENS))
+                ),
+            ),
+            (
+                "director/compaction-and-recall",
+                format!("past {}% of the model's window", limits.compact_percent),
+            ),
+            (
+                "director/compaction-and-recall",
+                format!(
+                    "at {} tokens or {}% of the window, whichever comes first, then every {}%",
+                    thousands(usize_of(limits.warn_tokens)),
+                    limits.warn_percent,
+                    limits.warn_every_percent
                 ),
             ),
         ] {

@@ -64,10 +64,63 @@ pub fn tokens(chars: usize) -> u32 {
     u32::try_from(chars.div_ceil(4)).unwrap_or(u32::MAX)
 }
 
-/// The context size at which a call to a model with `window` tokens and a reply limit of
-/// `output_limit` compacts first.
+/// The most context a call to a model with `window` tokens and a reply limit of `output_limit`
+/// may send: past it, no call is made before compacting, since the reply might not fit.
 pub fn threshold(window: u32, output_limit: u32) -> u32 {
     window.saturating_sub(output_limit.max(MIN_RESERVE_TOKENS))
+}
+
+/// When a chat that can compact itself is warned that its context is filling up, and when it
+/// compacts by itself, by its model's window (`plans/compaction-warnings.md`): first at the
+/// smaller of `warn_tokens` and `warn_percent` of the window, then every `warn_every_percent` of
+/// it, each level once (`context_note`), below the point where it compacts by itself:
+/// `compact_percent` of the window, or sooner when the reply needs the room (`threshold`). A big
+/// window is warned at a size where any model's quality falls off; a small one, at a share that
+/// leaves it room to work before compacting. An account's own are in `director_settings`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContextLimits {
+    pub warn_tokens: u32,
+    pub warn_percent: u8,
+    pub warn_every_percent: u8,
+    pub compact_percent: u8,
+}
+
+impl ContextLimits {
+    /// On a 1M window: warnings at 300K and every 100K, compacting at 750K. On 128K: at 64K and
+    /// every 12.8K, compacting at 96K. Migration 51's column defaults say the same.
+    pub const DEFAULT: ContextLimits = ContextLimits {
+        warn_tokens: 300_000,
+        warn_percent: 50,
+        warn_every_percent: 10,
+        compact_percent: 75,
+    };
+
+    /// The context size at which a call to a model with `window` tokens and a reply limit of
+    /// `output_limit` compacts first. A conversation compacting can't bring under it may still
+    /// be sent up to `threshold`.
+    pub fn compact_at(self, window: u32, output_limit: u32) -> u32 {
+        share(window, self.compact_percent).min(threshold(window, output_limit))
+    }
+
+    /// The warning levels of a model with `window` tokens that compacts at `compact_at`, in
+    /// tokens, lowest first: none for a window too small for any below it. At most 20, since
+    /// each step is at least 5% of the window.
+    pub fn levels(self, window: u32, compact_at: u32) -> Vec<u32> {
+        let first = self.warn_tokens.min(share(window, self.warn_percent));
+        let every = share(window, self.warn_every_percent).max(1);
+        let mut levels = Vec::new();
+        let mut level = first;
+        while level > 0 && level < compact_at {
+            levels.push(level);
+            level = level.saturating_add(every);
+        }
+        levels
+    }
+}
+
+/// `percent` (at most 100) of `tokens`, rounded down.
+fn share(tokens: u32, percent: u8) -> u32 {
+    u32::try_from(u64::from(tokens) * u64::from(percent) / 100).unwrap_or(u32::MAX)
 }
 
 /// An entry of the branch as the cut sees it.
@@ -234,28 +287,44 @@ pub const RECALL_NOTE: &str = "\n\n(Everything before this summary is still stor
                                word: history_search finds it, and history_read reads it.)";
 
 /// The line a step's first tool result ends with (`chat_store::set_step_note`), as pi's
-/// context-guard adds one, when the request that made the step was `estimate` tokens of the
-/// `limit` that fit before compaction (`threshold`): from half of it on, and firmer from three
-/// quarters. `None` below half.
-pub fn context_note(estimate: u32, limit: u32) -> Option<String> {
-    if limit == 0 {
+/// context-guard adds one, and the warning level it reports, when the request that made the step
+/// was `estimate` tokens of a model with `window` that compacts at `compact_at`: for the highest
+/// of `levels` (`ContextLimits::levels`) at or below `estimate`, once it is above `told`, the
+/// highest told since the newest compaction. The last level's is firmer. `None` below the first
+/// level, for a level already told, and at `compact_at` or past it, where compacting didn't help.
+pub fn context_note(
+    estimate: u32,
+    window: u32,
+    compact_at: u32,
+    levels: &[u32],
+    told: Option<u32>,
+) -> Option<(String, u32)> {
+    let at = levels.iter().rposition(|&level| level <= estimate)?;
+    let level = levels[at];
+    if estimate >= compact_at || told.is_some_and(|told| told >= level) {
         return None;
     }
-    let percent = u64::from(estimate) * 100 / u64::from(limit);
-    let advice = match percent {
-        0..50 => return None,
-        50..75 => "Compact at a natural break with context_compact.",
-        _ => {
-            "Finish the step you're on, then compact with context_compact: at 100% it compacts \
-             by itself, wherever that falls."
-        }
-    };
     let k = |tokens: u32| tokens.saturating_add(500) / 1_000;
-    Some(format!(
-        "[Context: {percent}% of what fits before compaction ({}k of {}k tokens). {advice}]",
+    let percent = u64::from(estimate) * 100 / u64::from(window.max(1));
+    let (when, advice) = if at + 1 == levels.len() {
+        (
+            ", wherever that falls",
+            "Finish the step you're on, then compact with context_compact.",
+        )
+    } else {
+        (
+            "",
+            "Quality drops as it fills: compact at a natural break with context_compact.",
+        )
+    };
+    let note = format!(
+        "[Context: {}k of a {}k-token window ({percent}%); it compacts by itself at {}k{when}. \
+         {advice}]",
         k(estimate),
-        k(limit)
-    ))
+        k(window),
+        k(compact_at)
+    );
+    Some((note, level))
 }
 
 /// `context_compact`'s result when it is scheduled (`tools::Tool::Compact`).
@@ -432,26 +501,122 @@ mod tests {
         )));
     }
 
+    /// Windows and reply limits as models have them, with what the defaults make of each:
+    /// window, reply limit, where it compacts, and the warning levels.
+    const WINDOWS: [(u32, u32, u32, &[u32]); 5] = [
+        (128_000, 8_192, 96_000, &[64_000, 76_800, 89_600]),
+        // The reply's room is less than three quarters: compacting comes sooner.
+        (200_000, 64_000, 136_000, &[100_000, 120_000]),
+        (256_000, 32_000, 192_000, &[128_000, 153_600, 179_200]),
+        (400_000, 128_000, 272_000, &[200_000, 240_000]),
+        (
+            1_000_000,
+            128_000,
+            750_000,
+            &[300_000, 400_000, 500_000, 600_000, 700_000],
+        ),
+    ];
+
     #[test]
-    fn the_context_note_starts_at_half_of_what_fits_and_firms_up_at_three_quarters() {
-        assert_eq!(context_note(55_807, 111_616), None, "just under half");
+    fn the_default_limits_warn_and_compact_by_the_window() {
+        let limits = ContextLimits::DEFAULT;
+        for (window, reply, compact_at, levels) in WINDOWS {
+            assert_eq!(limits.compact_at(window, reply), compact_at, "{window}");
+            assert_eq!(limits.levels(window, compact_at), levels, "{window}");
+        }
+        // 20K compacts at 3,616 for the reply's room, below its first level at 10K.
+        assert_eq!(limits.compact_at(20_000, 8_192), 3_616);
+        assert_eq!(limits.levels(20_000, 3_616), [] as [u32; 0]);
+        assert_eq!(limits.compact_at(0, 0), 0);
+        assert_eq!(limits.levels(0, 0), [] as [u32; 0]);
+        // The largest window doesn't overflow: 300K, then every 10% up to 75%.
+        let largest = limits.compact_at(u32::MAX, 128_000);
+        assert_eq!(largest, 3_221_225_471);
+        let levels = limits.levels(u32::MAX, largest);
         assert_eq!(
-            context_note(55_808, 111_616).as_deref(),
-            Some(
-                "[Context: 50% of what fits before compaction (56k of 112k tokens). Compact at a \
-                 natural break with context_compact.]"
-            )
+            (levels.len(), levels[0], levels[1]),
+            (8, 300_000, 429_796_729)
         );
-        let firm = context_note(83_712, 111_616).unwrap();
-        assert!(
-            firm.starts_with("[Context: 75% of what fits") && firm.contains("at 100% it compacts"),
-            "{firm}"
+        // Each setting moves its part: earlier warnings, a longer step, a later compaction.
+        let set = ContextLimits {
+            warn_tokens: 50_000,
+            warn_percent: 60,
+            warn_every_percent: 20,
+            compact_percent: 100,
+        };
+        assert_eq!(
+            set.compact_at(1_000_000, 128_000),
+            872_000,
+            "the reply's room"
         );
         assert_eq!(
-            context_note(10, 0),
+            set.levels(1_000_000, 872_000),
+            [50_000, 250_000, 450_000, 650_000, 850_000]
+        );
+        assert_eq!(
+            set.levels(64_000, 47_616),
+            [38_400],
+            "60% before 50k tokens"
+        );
+    }
+
+    #[test]
+    fn the_context_note_names_the_window_and_the_compaction_and_firms_up_at_the_last_level() {
+        let levels = [64_000, 76_800, 89_600];
+        let note = |estimate, told| context_note(estimate, 128_000, 96_000, &levels, told);
+        assert_eq!(note(63_999, None), None, "below the first level");
+        assert_eq!(
+            note(64_000, None),
+            Some((
+                "[Context: 64k of a 128k-token window (50%); it compacts by itself at 96k. \
+                 Quality drops as it fills: compact at a natural break with context_compact.]"
+                    .to_owned(),
+                64_000
+            ))
+        );
+        assert_eq!(note(70_000, Some(64_000)), None, "a level already told");
+        assert_eq!(
+            note(90_000, Some(64_000)),
+            Some((
+                "[Context: 90k of a 128k-token window (70%); it compacts by itself at 96k, \
+                 wherever that falls. Finish the step you're on, then compact with \
+                 context_compact.]"
+                    .to_owned(),
+                89_600
+            )),
+            "a level passed over is not told; the highest reached is, firmly"
+        );
+        assert_eq!(
+            note(96_000, None),
             None,
-            "a window too small to hold any context"
+            "at the compaction: compacting didn't help"
         );
+        assert_eq!(context_note(10, 0, 0, &[], None), None, "no levels");
+    }
+
+    /// Fed back what it told, a conversation growing 1,000 tokens a step to its compaction is
+    /// told each level exactly once, in order, the last firmly.
+    #[test]
+    fn a_growing_conversation_is_told_each_level_once() {
+        for (window, reply, _, expected) in WINDOWS {
+            let limits = ContextLimits::DEFAULT;
+            let compact_at = limits.compact_at(window, reply);
+            let levels = limits.levels(window, compact_at);
+            let (mut told, mut reported, mut firm) = (None, Vec::new(), Vec::new());
+            for estimate in (0..=compact_at).step_by(1_000) {
+                if let Some((note, level)) =
+                    context_note(estimate, window, compact_at, &levels, told)
+                {
+                    told = Some(level);
+                    reported.push(level);
+                    firm.push(note.contains("wherever that falls"));
+                }
+            }
+            assert_eq!(reported, expected, "{window}");
+            let mut last_only = vec![false; expected.len() - 1];
+            last_only.push(true);
+            assert_eq!(firm, last_only, "{window}");
+        }
     }
 
     #[test]

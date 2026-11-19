@@ -1223,25 +1223,117 @@ mod tests {
         assert_eq!(h.fake.seen().len(), 2, "no summary call");
     }
 
+    /// A reply that calls `history_search` once per id and reports `prompt` tokens.
+    fn searches_at(ids: &[&str], prompt: u32) -> Reply {
+        let calls: Vec<Value> = ids
+            .iter()
+            .map(|id| {
+                json!({ "id": id, "type": "function",
+                        "function": { "name": "history_search", "arguments": SEARCH } })
+            })
+            .collect();
+        Reply::json(
+            200,
+            json!({
+                "model": "vendor/model-answered",
+                "choices": [{ "index": 0, "finish_reason": "tool_calls", "message": {
+                    "role": "assistant", "content": null, "tool_calls": calls } }],
+                "usage": { "prompt_tokens": prompt, "completion_tokens": 0, "cost": 0.000_012_5 },
+            }),
+        )
+    }
+
     #[tokio::test]
-    async fn past_half_of_what_fits_the_steps_first_result_ends_with_a_context_note() {
-        // The window is assumed (128k), less the 16,384 kept for the reply: 111,616 fit.
+    async fn each_warning_level_goes_once_on_the_first_result_of_the_step_that_reaches_it() {
+        // The window is assumed (128k): warnings at 64k, 76.8k and 89.6k, compacting at 96k.
         let h = harness(vec![
-            text_reply_with_tokens("ok", 60_000, 10),
-            calls_reply(&[
-                ("c1", "history_search", SEARCH),
-                ("c2", "history_search", SEARCH),
-            ]),
+            text_reply_with_tokens("ok", 64_000, 0),
+            searches_at(&["c1", "c2"], 70_000),
+            searches_at(&["c3"], 77_000),
+            searches_at(&["c4"], 80_000),
             text_reply("done"),
         ])
         .await;
         h.say("first").await;
         let got = results(&h.say("second").await);
 
-        let note = "[Context: 53% of what fits before compaction (60k of 112k tokens). Compact at \
-                    a natural break with context_compact.]";
-        assert_eq!(got[0].1, format!("{}\n\n{note}", tools::NOTHING_COMPACTED));
-        assert_eq!(got[1].1, tools::NOTHING_COMPACTED, "only the first result");
+        let noted = |at: &str, percent: u32| {
+            format!(
+                "{}\n\n[Context: {at} of a 128k-token window ({percent}%); it compacts by itself \
+                 at 96k. Quality drops as it fills: compact at a natural break with \
+                 context_compact.]",
+                tools::NOTHING_COMPACTED
+            )
+        };
+        let texts: Vec<&str> = got.iter().map(|(_, text, _)| text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                noted("64k", 50).as_str(),
+                tools::NOTHING_COMPACTED,
+                tools::NOTHING_COMPACTED,
+                noted("77k", 60).as_str(),
+            ],
+            "the step at 64k, only its first result; none at 70k, told already; the step at 77k"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_chat_whose_context_toolset_is_off_gets_no_note() {
+        let h = harness(vec![
+            text_reply_with_tokens("ok", 64_000, 0),
+            searches_at(&["c1"], 70_000),
+            text_reply("done"),
+        ])
+        .await;
+        h.say("first").await;
+        // Off after the branch froze its tools: `context_compact` is still sent, but won't run.
+        h.db.call(|conn| {
+            conn.execute(
+                "UPDATE chat_sessions SET hidden_toolsets = '[\"context\"]' WHERE id = ?1",
+                [SESSION],
+            )
+        })
+        .await
+        .unwrap();
+        let got = results(&h.say("second").await);
+        assert_eq!(got[0].1, tools::NOTHING_COMPACTED);
+    }
+
+    #[tokio::test]
+    async fn past_three_quarters_of_the_window_the_conversation_is_compacted_first() {
+        // 100,000 of the assumed 128k: past the 96k where it compacts, though the 111,616 that
+        // leave the reply room would still fit.
+        let long = "a".repeat(100_000);
+        let h = harness(vec![
+            text_reply_with_tokens(&long, 100_000, 0),
+            text_reply("Summary of it."),
+            text_reply("done"),
+        ])
+        .await;
+        h.say("first").await;
+        h.say("second").await;
+
+        assert_eq!(kinds(&h.full_transcript_of(SESSION).await), COMPACTED);
+        assert_eq!(
+            h.request_messages(1)[0]["content"],
+            compaction::SUMMARY_PROMPT
+        );
+    }
+
+    #[tokio::test]
+    async fn a_conversation_compacting_cant_bring_under_three_quarters_still_goes() {
+        // 100,000 reported, but all of it in the newest part a compaction keeps.
+        let h = harness(vec![
+            text_reply_with_tokens("ok", 100_000, 0),
+            text_reply("done"),
+        ])
+        .await;
+        h.say("first").await;
+        let entries = h.say("second").await;
+
+        assert_eq!(kinds(&entries)[2..], ["user", "assistant"], "no notice");
+        assert_eq!(h.fake.seen().len(), 2, "no summary call");
     }
 
     /// A reply that calls `history_search` once and reports costing `cost` dollars.
