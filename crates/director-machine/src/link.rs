@@ -910,21 +910,8 @@ mod tests {
     /// the authenticator that holds it.
     fn account_passkey(server: &str) -> (AccountPasskey, soft::SoftPasskey) {
         use base64::Engine as _;
-        use webauthn_rs::prelude::{Url, Uuid, WebauthnBuilder};
 
-        let url = Url::parse(server).unwrap();
-        let webauthn = WebauthnBuilder::new(url.domain().unwrap(), &url)
-            .unwrap()
-            .build()
-            .unwrap();
-        let (options, state) = webauthn
-            .start_passkey_registration(Uuid::new_v4(), "ann@example.com", "Ann", None)
-            .unwrap();
-        let soft = soft::SoftPasskey::new(server);
-        let answer = soft.register(&serde_json::to_value(&options).unwrap());
-        let passkey = webauthn
-            .finish_passkey_registration(&serde_json::from_value(answer).unwrap(), &state)
-            .unwrap();
+        let (soft, passkey) = soft::SoftPasskey::enroll(server);
         let id = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(passkey.cred_id());
         assert_eq!(id, soft.id());
         let pinned = AccountPasskey {

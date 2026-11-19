@@ -1433,7 +1433,6 @@ mod tests {
     async fn a_locked_machine_ends_the_turn_and_the_next_waits_for_an_unlock() {
         use director_machine::lock::Lock;
         use director_machine::lock::soft::SoftPasskey;
-        use webauthn_rs::prelude::{Url, Uuid, WebauthnBuilder};
 
         let h = harness(vec![
             calls_reply(&[
@@ -1462,19 +1461,7 @@ mod tests {
             .unwrap();
         // The laptop's lock, opened by one passkey.
         let server = "http://localhost:7777";
-        let url = Url::parse(server).unwrap();
-        let webauthn = WebauthnBuilder::new("localhost", &url)
-            .unwrap()
-            .build()
-            .unwrap();
-        let (options, state) = webauthn
-            .start_passkey_registration(Uuid::new_v4(), "ann@example.com", "Ann", None)
-            .unwrap();
-        let mut soft = SoftPasskey::new(server);
-        let answer = soft.register(&serde_json::to_value(&options).unwrap());
-        let passkey = webauthn
-            .finish_passkey_registration(&serde_json::from_value(answer).unwrap(), &state)
-            .unwrap();
+        let (mut soft, passkey) = SoftPasskey::enroll(server);
         let limits = director_machine::protocol::Limits {
             shell: true,
             lock: Some(Arc::new(Lock::new(server, vec![passkey], 12, 0).unwrap())),

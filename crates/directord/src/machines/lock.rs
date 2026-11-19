@@ -184,7 +184,6 @@ mod tests {
         use director_machine::lock::Lock;
         use director_machine::lock::soft::SoftPasskey;
         use director_machine::protocol::Limits;
-        use webauthn_rs::prelude::{Url, Uuid, WebauthnBuilder};
 
         let root = tempfile::tempdir().unwrap();
         for dir in ["dev", "laptop-data"] {
@@ -207,19 +206,7 @@ mod tests {
             .await
             .unwrap();
         let server = "http://localhost:7777";
-        let url = Url::parse(server).unwrap();
-        let webauthn = WebauthnBuilder::new("localhost", &url)
-            .unwrap()
-            .build()
-            .unwrap();
-        let (options, state) = webauthn
-            .start_passkey_registration(Uuid::new_v4(), "ann@example.com", "Ann", None)
-            .unwrap();
-        let mut soft = SoftPasskey::new(server);
-        let answer = soft.register(&serde_json::to_value(&options).unwrap());
-        let passkey = webauthn
-            .finish_passkey_registration(&serde_json::from_value(answer).unwrap(), &state)
-            .unwrap();
+        let (mut soft, passkey) = SoftPasskey::enroll(server);
         let shared = Shared::with_limits(
             resolved("laptop-data"),
             Roots::Under(vec![resolved("dev")]),
