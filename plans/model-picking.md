@@ -1,6 +1,8 @@
 # Model picking: the cheapest model good enough for the job
 
-Status: **approved 2026-11-19 UTC with every pick**, and the first option of each open question.
+Status: **approved 2026-11-19 UTC with every pick**, and the first option of each open question;
+**steps 1 to 5 built and checked end to end; the paid check, push and deploy wait for your OK**
+(Progress at the end).
 It is the "choosing models by graded results" item that `plans/the-company.md` and
 `plans/robust-tools.md` left for later, built on LMArena's public leaderboards as your Pi does it
 (`~/.pi/agent/extensions/python-session/quality.py`).
@@ -539,3 +541,67 @@ Steps 2 to 5 are about 200 lines each. Push and deploy are separate, each on you
 - Job size for `llm_map` picks.
 - Suggesting tiers in Settings from the agent board.
 - Scores in the model picker.
+
+## Progress
+
+- 2026-11-19 UTC: approved ("Approved"), with every pick and the first option of each open
+  question.
+- **Steps 1 to 5, built 2026-11-19** on `direct-providers`, one commit each, each with `pnpm check`
+  passing (format, clippy, every test, the web checks and build; 882 + 142 + 17 + 1 tests at the
+  end):
+
+  | Step | Commit | What |
+  |---|---|---|
+  | 1 | 8fada0c | `models_pick` on the agent board over OpenRouter's catalog; the `parquet` dependency |
+  | 2a | aa26161 | A model's release must agree with its arena row's; "+" is "plus"; keys tried in turn |
+  | | fc0aee0 | Tests: `make_foreman` and `hire` set an 800-token reply limit (below) |
+  | 2b | c760dfb | Every board and the 32 tasks; the fallback to overall under 300 votes |
+  | 3 | e607824 | Every model the team can call; the best free one first; your model and tiers; Claude Code and Codex apart |
+  | 4 | d06eaa9 | `visibility::is_shown`; picks leave hidden models out |
+  | 5 | 6de0886 | The Director's prompt, the manager type and the manual |
+
+- **Deviations, and why:**
+  - **Step 1 was about 1,800 lines, not 500:** about 900 are tests, 100 the lockfile, and 30
+    the tool lists that other tests pin.
+  - **Each board is cached on its own,** not all six as one `Leaderboards`: a pick reads only
+    its task's board, and a board that breaks doesn't stop the others.
+  - **No `CORRECTIONS` table.** On today's boards the only wrong pairs were releases
+    (mistral-large-2512 as Mistral Large (2402), deepseek-v4.1-flash-1017 as the 0910 row) and
+    "+" (Command R+ as Command R). Step 2a fixes the rule instead: a release in an id or name
+    must agree with the row's, "+" reads as "plus", and the keys are tried in turn, as Pi does.
+    A wrong match still shows on its row.
+  - **Left out of every pick:** OpenRouter's `:variant` routes (`:free` has daily limits a hire
+    runs into), and models whose catalog entry says they can't take tools.
+  - **Claude Code and Codex are listed apart** (`workers_only`), not on the frontier: a free Opus
+    on TOWER would set the bar every priced model must beat, hiding the cheap ones an `llm_map`
+    needs, and only a worker on that machine can use one.
+  - **Visibility:** the chat's own model and the user's tiers show even when hidden, since the
+    user chose them. Claude Code and Codex models aren't filtered, since the picker hides none.
+  - **Test calibration (fc0aee0):** the budget tests rest on one call fitting $0.01 and two not.
+    A first call with every tool sends about 5,000 prompt tokens, so with a 1,000-token reply
+    limit it was within $0.0002 of $0.01, and each tool's text broke them one by one.
+    `make_foreman` and `hire` now set 800 tokens, about $0.009 a call. No expected result
+    changed; step 1's one-off raise of a worker's budget was undone.
+  - **The parquet reader panics on some corrupt files:** 51 one-byte changes to a test file's
+    footer, and 2 of 3,000 random corruptions of the real agent board. Parsing off the async
+    threads with the panic caught matters, and a test pins one such byte.
+  - **Lockfile:** `const-random`, `const-random-macro` and `tiny-keccak` come in through `ahash`'s
+    wasm32 features only; nothing here builds them.
+- **Checks that ran:**
+  - Revert checks, each watched failing for the right reason and then restored: the panic
+    guard; the `:variant` and no-tools filters; the threshold; the four-digit release; the
+    release rule; "+"; the fallback (two tests); the free floor; Claude Code's display name; the
+    visibility filter; marked models kept.
+  - Today's real boards against today's catalog (a scratch test, deleted): every one of the 32
+    tasks reads its board. 60 of OpenRouter's models are rated on agent, 119 on webdev, 88 on
+    vision and 166 on text, as the Python mirror of the rules found. Languages fall back to
+    overall most (polish 55 models, japanese 52).
+  - **End to end (scratchpad `e2e-pick.mjs`, ALL PASS):** a QA daemon on 7787 with a fresh data
+    folder read the real boards from Hugging Face; a fake Ollama drove a chat with the Director
+    through `models_pick` for coding, agent, industry_legal_and_government and polish, with
+    Anthropic's OpenRouter models hidden and two tiers set. Each pick named its task, date and
+    credit; every option was a model the team can call; each dearer option scored higher; no
+    hidden model showed but the strong tier; your model and both tiers showed; every request
+    offered the tool; no board read failed. The Tools panel lists Models between Agents and
+    Wake, on, with "Find the best value models" (screenshot). Nothing was spent.
+- **Not done:** the paid check, capped at $0.15, on your OK; push and deploy, each on your OK.
