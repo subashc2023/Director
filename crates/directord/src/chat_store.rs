@@ -401,7 +401,7 @@ pub fn refresh_context(
                 None => return Ok(()),
             }
         }
-        _ => ("system", context::system_text(&now)),
+        _ => ("system", now.freeze_prompt()),
     };
     let json = serde_json::to_string(&now).expect("a context always serializes");
     conn.execute(
@@ -1416,13 +1416,14 @@ pub fn insert_compaction(
         now.snapshot.tools = !tools.is_empty();
         now.snapshot.tools_off = Vec::new();
         now.tool_specs.clone_from(tools);
+        let text = now.freeze_prompt();
         let json = serde_json::to_string(&now).expect("a context always serializes");
         conn.execute(
             &format!(
                 "INSERT INTO chat_entries (session_id, kind, text, context_json, parent_id)
                  VALUES (?1, 'system', ?2, ?3, {HEAD})"
             ),
-            params![session, context::system_text(&now), json],
+            params![session, text, json],
         )?;
     }
     Ok(id)
@@ -2628,6 +2629,7 @@ mod tests {
             tool_specs: tools.iter().map(|name| spec(name)).collect(),
             index: None,
             note_texts: Vec::new(),
+            breaks: Vec::new(),
         }
     }
 

@@ -2264,7 +2264,7 @@ mod tests {
             assert!(
                 frozen
                     .system
-                    .contains("They're empty so far.\n\nEnvironment:"),
+                    .contains("They're empty so far.\n\nThis chat:"),
                 "{}",
                 frozen.system
             );

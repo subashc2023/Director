@@ -60,21 +60,22 @@ When a tool, an instruction or a limit gets in your way, file a papercut so it g
 papercuts/<short-name> in the team's wiki saying what you were doing, what went wrong and what \
 would have helped. If one on the same thing exists, add to it.";
 
-/// Director's own lines for an agent of `role` hired by `hirer` ("agent #3"), after its type's
-/// text (`as_kind`: " as a committer", or nothing for the plain role): who hired it, and the
-/// report. A type's text can't change them.
-fn hired_lines(role: Role, hirer: &str, as_kind: &str) -> String {
+/// Director's own lines for an agent of `role`, after its type's text (`as_kind`: " as a
+/// committer", or nothing for the plain role): its job, and the report. A type's text can't change
+/// them. They don't name the hirer, so every agent of one type has the same fixed part; the chat's
+/// part does ("Hired by").
+fn hired_lines(role: Role, as_kind: &str) -> String {
     match role {
         Role::Manager => format!(
-            "You were hired by {hirer}{as_kind}, and own this chat's folders across briefs. Agents \
-             you hire may ask you to decide on a tool call: answer with agents_decide, allowing \
-             only what their brief needs and you would do yourself, and passing up to {hirer} \
+            "You were hired{as_kind} to own this chat's folders across briefs. Agents you hire may \
+             ask you to decide on a tool call: answer with agents_decide, allowing only what their \
+             brief needs and you would do yourself, and passing up to the agent that hired you \
              what is irreversible, outward-facing, spends money, touches secrets or is outside \
-             your brief. End each turn with a short report for {hirer}: what was done, how it \
-             was checked, what you filed in the team's wiki, and what is left."
+             your brief. End each turn with a short report for the agent that hired you: what was \
+             done, how it was checked, what you filed in the team's wiki, and what is left."
         ),
         Role::Worker | Role::Foreman => format!(
-            "You were hired by {hirer}{as_kind} for one job: the brief. You can't ask the user \
+            "You were hired{as_kind} for one job: the brief. You can't ask the user \
              anything; if you're blocked or need a decision, stop and say so in your report. \
              End with a short report: what you did, how you checked it, what you filed in the \
              team's wiki, and what is left."
@@ -107,6 +108,11 @@ pub struct ChatContext {
     /// The text of each note told (`snapshot.notes`, in the same order), as sent.
     #[serde(default)]
     pub note_texts: Vec<String>,
+    /// On a system entry: where each part of its text after the first begins
+    /// (`SystemParts::breaks`), as byte offsets, so its calls can cache each part apart. Empty on a
+    /// context entry, and on a system entry from before parts: its calls send it as one.
+    #[serde(default)]
+    pub breaks: Vec<u32>,
 }
 
 /// Longest the team wiki's index is told, in characters; the rest is cut, with a marker.
@@ -188,13 +194,22 @@ impl ChatContext {
         }
         self.snapshot.problems.push(why);
     }
+
+    /// The text of a system entry for this context, with where its parts begin recorded here
+    /// (`breaks`).
+    pub fn freeze_prompt(&mut self) -> String {
+        let parts = system_parts(self);
+        self.breaks = parts.breaks();
+        parts.concat()
+    }
 }
 
-/// The system prompt's three parts, most stable first (`plans/prompt-layers.md`): Director's (the
-/// base rules, the role and the papercuts line), the account's (its notes), and the chat's (where
-/// it works, its folders' files, the wiki's index, skills and types). Each part but the last ends
-/// with the "\n\n" that joins it to the next, so `concat` is the prompt exactly; an empty part is
-/// left out.
+/// The system prompt's three parts, most stable first (`plans/prompt-layers.md`), so a new chat
+/// can read from the cache what another chat sent: Director's (the base rules, the role and the
+/// papercuts line), the same for every chat of its kind; the account's (its notes), the same for
+/// its chats until a note changes; and the chat's (where it works, who hired it, its folders'
+/// files, the wiki's index, skills and types). Each part but the last ends with the "\n\n" that
+/// joins it to the next, so `concat` is the prompt exactly; an empty part is left out.
 #[derive(Debug, PartialEq, Eq)]
 pub struct SystemParts {
     pub fixed: String,
@@ -205,6 +220,17 @@ pub struct SystemParts {
 impl SystemParts {
     pub fn concat(&self) -> String {
         [self.fixed.as_str(), &self.yours, &self.chat].concat()
+    }
+
+    /// Where each part after the first begins in `concat`'s text, as byte offsets; an empty part
+    /// begins nowhere.
+    pub fn breaks(&self) -> Vec<u32> {
+        let offset = |len: usize| u32::try_from(len).expect("a system prompt is under 4 GB");
+        let mut breaks = vec![offset(self.fixed.len())];
+        if !self.yours.is_empty() {
+            breaks.push(offset(self.fixed.len() + self.yours.len()));
+        }
+        breaks
     }
 }
 
@@ -218,7 +244,7 @@ pub fn system_parts(context: &ChatContext) -> SystemParts {
     let blocks = |blocks: Vec<String>| blocks.join("\n\n");
     let (fixed, yours, chat) = (
         blocks(fixed_blocks(context)),
-        blocks(Vec::new()),
+        blocks(yours_blocks(context)),
         blocks(chat_blocks(context)),
     );
     SystemParts {
@@ -235,10 +261,6 @@ pub fn system_parts(context: &ChatContext) -> SystemParts {
 fn fixed_blocks(context: &ChatContext) -> Vec<String> {
     let snapshot = &context.snapshot;
     let mut blocks = vec![BASE_PROMPT.to_owned()];
-    let hirer = match snapshot.hired_by {
-        Some(id) => format!("agent #{id}"),
-        None => "the agent that hired you".to_owned(),
-    };
     // A hired agent's role text is its type's (an agent hired before types: the plain role's),
     // then Director's own lines.
     let role = match snapshot.role {
@@ -251,7 +273,7 @@ fn fixed_blocks(context: &ChatContext) -> Vec<String> {
                 Some(kind) => (kind.prompt.clone(), String::new()),
                 None => (agent_types::untyped_prompt(role), String::new()),
             };
-            Some(format!("{body}\n\n{}", hired_lines(role, &hirer, &as_kind)))
+            Some(format!("{body}\n\n{}", hired_lines(role, &as_kind)))
         }
         None => None,
     };
@@ -266,32 +288,20 @@ fn fixed_blocks(context: &ChatContext) -> Vec<String> {
     blocks
 }
 
-/// The chat's part: its notes, its environment, its folders' instruction files, the team wiki's
-/// index, its skills and the types it can hire.
-fn chat_blocks(context: &ChatContext) -> Vec<String> {
-    let snapshot = &context.snapshot;
-    let mut lines = vec![computer_line(snapshot), folders_line(snapshot)];
-    if !snapshot.tools {
-        lines.push(tools_line(snapshot));
-    }
-    lines.push(date_line(snapshot));
-    let mut blocks = Vec::new();
-    // The notes after the role, but the user's standing instructions (the agents note) beside
-    // the folders' instruction files, which win where they differ. A chat that keeps the notes is
-    // told how, even before there are any.
+/// The account's part: the user's standing instructions (the agents note), then the other notes
+/// the chat is told. A chat that keeps the notes is told how, even before there are any.
+fn yours_blocks(context: &ChatContext) -> Vec<String> {
     let keeps = context
         .tool_specs
         .iter()
         .any(|tool| tool.name == "notes_write");
-    let (standing, kept): (Vec<_>, Vec<_>) = snapshot
+    let (standing, kept): (Vec<_>, Vec<_>) = context
+        .snapshot
         .notes
         .iter()
         .zip(&context.note_texts)
         .partition(|(note, _)| note.name == Note::Agents);
-    if keeps || !kept.is_empty() {
-        blocks.push(notes_block(keeps, &kept));
-    }
-    blocks.push(format!("Environment:\n{}", lines.join("\n")));
+    let mut blocks = Vec::new();
     if let Some((note, body)) = standing.first() {
         blocks.push(format!(
             "The user's standing instructions, from the agents note. Where the project \
@@ -299,6 +309,25 @@ fn chat_blocks(context: &ChatContext) -> Vec<String> {
             note_block(note, body)
         ));
     }
+    if keeps || !kept.is_empty() {
+        blocks.push(notes_block(keeps, &kept));
+    }
+    blocks
+}
+
+/// The chat's part: where it works and who hired it, its folders' instruction files, the team
+/// wiki's index, its skills and the types it can hire.
+fn chat_blocks(context: &ChatContext) -> Vec<String> {
+    let snapshot = &context.snapshot;
+    let mut lines = vec![computer_line(snapshot), folders_line(snapshot)];
+    if !snapshot.tools {
+        lines.push(tools_line(snapshot));
+    }
+    if let Some(id) = snapshot.hired_by {
+        lines.push(format!("- Hired by: agent #{id}"));
+    }
+    lines.push(date_line(snapshot));
+    let mut blocks = vec![format!("This chat:\n{}", lines.join("\n"))];
     if !context.texts.is_empty() {
         let mut block = "Project instructions, from the chat's folders. Follow them:".to_owned();
         for (file, body) in snapshot.instructions.iter().zip(&context.texts) {
@@ -726,7 +755,7 @@ mod tests {
         assert_eq!(
             system_text(&both),
             format!(
-                "{BASE_PROMPT}\n\nEnvironment:\n\
+                "{BASE_PROMPT}\n\nThis chat:\n\
                  - Computer: TOWER (windows)\n\
                  - Folders: C:\\w (shell commands start here), D:\\notes\n\
                  - Date: 2026-11-14\n\n\
@@ -741,7 +770,7 @@ mod tests {
         // No folder, no tool, no file: the environment says so and nothing else follows.
         let bare = system_text(&context(&[], false));
         assert!(bare.ends_with(
-            "Environment:\n\
+            "This chat:\n\
              - Computer: TOWER (windows)\n\
              - Folders: none; without a folder you can't work on files\n\
              - Tools: none in this chat; you can only talk\n\
@@ -784,11 +813,11 @@ mod tests {
         assert!(role < papercuts, "{prompt}");
     }
 
-    /// A chat that keeps the notes is told them after its role, with how to keep them; the agents
-    /// note comes beside the folders' files, which win. An empty note isn't told; a long one is
-    /// cut.
+    /// A chat that keeps the notes is told them after its role, the agents note first, then the
+    /// others with how to keep them, all before the chat's own part, whose folders' files win over
+    /// the agents note. An empty note isn't told; a long one is cut.
     #[test]
-    fn notes_follow_the_role_and_the_agents_note_comes_before_the_folders_files() {
+    fn notes_follow_the_role_the_agents_note_first_and_the_chats_part_after() {
         let mut chat = keeping_notes(context(&["C:\\w"], true));
         chat.snapshot.role = Some(Role::Foreman);
         chat.add_instructions("C:\\w\\AGENTS.md".into(), "Use tabs.".into(), false);
@@ -802,6 +831,10 @@ mod tests {
         let prompt = system_text(&chat);
         let order = [
             FOREMAN_PROMPT.to_owned(),
+            "The user's standing instructions, from the agents note. Where the project \
+             instructions below say otherwise, those win:\n\
+             <note name=\"agents\" revision=\"3\">\nAnswer briefly.\n</note>"
+                .to_owned(),
             "Your notes, which every chat with you is told at its start.".to_owned(),
             format!(
                 "<note name=\"user\" revision=\"4\">\n{}\n[cut: the note is longer than \
@@ -809,11 +842,7 @@ mod tests {
                 "y".repeat(MAX_NOTE_CHARS)
             ),
             "<note name=\"memory\" revision=\"2\">\nShips Fridays.\n</note>".to_owned(),
-            "Environment:".to_owned(),
-            "The user's standing instructions, from the agents note. Where the project \
-             instructions below say otherwise, those win:\n\
-             <note name=\"agents\" revision=\"3\">\nAnswer briefly.\n</note>"
-                .to_owned(),
+            "This chat:".to_owned(),
             "Project instructions".to_owned(),
         ];
         let at: Vec<usize> = order
@@ -851,10 +880,55 @@ mod tests {
         // One that keeps none yet is told so; one that neither keeps nor has any, nothing.
         let mut new = keeping_notes(context(&[], true));
         new.snapshot.role = Some(Role::Foreman);
-        assert!(system_text(&new).contains("They're empty so far.\n\nEnvironment:"));
+        assert!(system_text(&new).contains("They're empty so far.\n\nThis chat:"));
         let mut quiet = context(&[], true);
         quiet.snapshot.role = Some(Role::Foreman);
         assert!(!system_text(&quiet).contains("note"));
+    }
+
+    /// Director's part, then the account's, then the chat's, with the breaks where the second and
+    /// third begin. Two workers of one type, hired by different agents into different folders, get
+    /// the same first two parts byte for byte, so the second reads them from the cache; only the
+    /// chat's part says who hired each.
+    #[test]
+    fn the_parts_go_from_most_to_least_shared_and_hires_of_a_type_share_the_first_two() {
+        let committer = agent_types::built_ins().swap_remove(3);
+        let hire = |hirer: i64, folder: &str| {
+            let mut chat = context(&[folder], true);
+            chat.snapshot.role = Some(Role::Worker);
+            chat.snapshot.hired_by = Some(hirer);
+            chat.snapshot.hired_as = Some(committer.hired_as());
+            chat.set_notes(vec![
+                (Note::Agents, page("Answer briefly.", 3)),
+                (Note::Environment, page("TOWER runs Windows.", 1)),
+            ]);
+            chat
+        };
+        let (mut first, second) = (hire(3, "C:\\a"), hire(7, "D:\\b"));
+        let (one, two) = (system_parts(&first), system_parts(&second));
+        assert_eq!((&one.fixed, &one.yours), (&two.fixed, &two.yours));
+        assert!(one.fixed.starts_with(BASE_PROMPT) && one.fixed.ends_with("\n\n"));
+        assert!(one.yours.starts_with("The user's standing instructions"));
+        assert!(
+            one.chat
+                .starts_with("This chat:\n- Computer: TOWER (windows)\n- Folders: C:\\a")
+        );
+        assert!(one.chat.contains("- Hired by: agent #3") && two.chat.contains("agent #7"));
+        assert!(!one.fixed.contains("agent #") && !one.yours.contains("agent #"));
+
+        let text = first.freeze_prompt();
+        assert_eq!(text, system_text(&first));
+        let at = |offset: usize| u32::try_from(offset).unwrap();
+        assert_eq!(
+            first.breaks,
+            [at(one.fixed.len()), at(one.fixed.len() + one.yours.len())]
+        );
+        assert!(text[first.breaks[1] as usize..].starts_with("This chat:"));
+        // With no notes, the account's part is empty, and begins nowhere.
+        let mut plain = context(&["C:\\w"], true);
+        let text = plain.freeze_prompt();
+        assert_eq!(plain.breaks, [at(BASE_PROMPT.len() + 2)]);
+        assert!(text[plain.breaks[0] as usize..].starts_with("This chat:"));
     }
 
     #[test]
@@ -896,7 +970,7 @@ mod tests {
         let prompt = system_text(&foreman);
         assert!(
             prompt.starts_with(&format!(
-                "{BASE_PROMPT}\n\n{FOREMAN_PROMPT}\n\nEnvironment:\n"
+                "{BASE_PROMPT}\n\n{FOREMAN_PROMPT}\n\nThis chat:\n"
             )),
             "{prompt}"
         );
@@ -906,23 +980,27 @@ mod tests {
         let plain = system_text(&context(&["C:\\w"], true));
         assert!(!plain.contains("Director"), "{plain}");
         // A hired agent's says its type's text (one hired before types: the plain role's), then
-        // who hired it and the report.
+        // its job and the report; the chat's part says who hired it.
         let mut worker = context(&["C:\\w"], true);
         worker.snapshot.role = Some(Role::Worker);
         worker.snapshot.hired_by = Some(3);
         let prompt = system_text(&worker);
         assert!(
             prompt.starts_with(&format!(
-                "{BASE_PROMPT}\n\n{}\n\nYou were hired by agent #3 for one job: the brief.",
+                "{BASE_PROMPT}\n\n{}\n\nYou were hired for one job: the brief.",
                 agent_types::untyped_prompt(Role::Worker)
             )),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("(shell commands start here)\n- Hired by: agent #3\n- Date:"),
             "{prompt}"
         );
         worker.snapshot.role = Some(Role::Manager);
         let prompt = system_text(&worker);
         assert!(
             prompt.contains(&format!(
-                "{}\n\nYou were hired by agent #3, and own this chat's folders across briefs.",
+                "{}\n\nYou were hired to own this chat's folders across briefs.",
                 agent_types::untyped_prompt(Role::Manager)
             )),
             "{prompt}"
@@ -933,8 +1011,8 @@ mod tests {
         let prompt = system_text(&worker);
         assert!(
             prompt.starts_with(&format!(
-                "{BASE_PROMPT}\n\n{}\n\nYou were hired by agent #3 as a committer for one job: the \
-                 brief. You can't ask the user anything;",
+                "{BASE_PROMPT}\n\n{}\n\nYou were hired as a committer for one job: the brief. You \
+                 can't ask the user anything;",
                 committer.prompt
             )),
             "{prompt}"

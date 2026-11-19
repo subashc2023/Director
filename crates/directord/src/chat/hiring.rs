@@ -1780,7 +1780,8 @@ mod tests {
         let prompt = h.db.call(move |conn| chat_store::frozen(conn, worker));
         let prompt = prompt.await.unwrap().unwrap().system;
         assert!(
-            prompt.contains("You were hired by agent #1 for one job"),
+            prompt.contains("You were hired for one job")
+                && prompt.contains("- Hired by: agent #1"),
             "{prompt}"
         );
         // The foreman's call said whom it hired, and the worker's report came back to it.
@@ -1981,7 +1982,7 @@ mod tests {
         let kind = agent_types::built_ins().swap_remove(3);
         assert!(
             prompt.contains(&format!(
-                "{}\n\nYou were hired by agent #1 as a committer for one job: the brief.",
+                "{}\n\nYou were hired as a committer for one job: the brief.",
                 kind.prompt
             )),
             "{prompt}"
@@ -2029,7 +2030,7 @@ mod tests {
         let prompt = h.db.call(move |conn| chat_store::frozen(conn, committer));
         let prompt = prompt.await.unwrap().unwrap().system;
         assert!(
-            prompt.contains("New words.\n\nYou were hired by agent #1 as a committer"),
+            prompt.contains("New words.\n\nYou were hired as a committer"),
             "{prompt}"
         );
     }
@@ -2099,7 +2100,7 @@ mod tests {
         let prompt = h.db.call(move |conn| chat_store::frozen(conn, tester));
         let prompt = prompt.await.unwrap().unwrap().system;
         assert!(
-            prompt.contains("Test what you're given.\n\nYou were hired by agent #1 as a tester"),
+            prompt.contains("Test what you're given.\n\nYou were hired as a tester"),
             "{prompt}"
         );
         // The session says which type, for the Config tab.
@@ -2195,7 +2196,7 @@ mod tests {
             .unwrap()
             .to_owned();
         assert!(
-            prompt.contains("You were hired by agent #1 as a committer for one job"),
+            prompt.contains("You were hired as a committer for one job"),
             "{prompt}"
         );
         let foreman = h.transcript().await;

@@ -44,6 +44,7 @@ fn chat_context(
         tool_specs: offered,
         index: None,
         note_texts: Vec::new(),
+        breaks: Vec::new(),
     }
 }
 
