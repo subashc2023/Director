@@ -6,6 +6,8 @@ import type { MachineList } from "../bindings/MachineList";
 import type { MachineUpdate } from "../bindings/MachineUpdate";
 import type { PromptPiece } from "../bindings/PromptPiece";
 import type { PromptView } from "../bindings/PromptView";
+import type { WikiPage } from "../bindings/WikiPage";
+import type { WikiWrite } from "../bindings/WikiWrite";
 import { Loaded, useAction, useLoad } from "../load";
 import { PageEditor } from "../page-editor";
 import { usePromptPlace } from "../prompt-list";
@@ -72,7 +74,7 @@ function PromptPage({ kind, team }: { kind: string; team: number }) {
           </summary>
           <pre className="wiki-text">{fixed.text}</pre>
         </details>
-        {typeText !== undefined && <TypeCard team={view.data.team} piece={typeText} reload={reload} />}
+        {typeText !== undefined && <TypeCard team={view.data.team} piece={typeText} file={view.data.type_file} reload={reload} />}
       </section>
 
       <section aria-labelledby="prompt-yours">
@@ -106,9 +108,11 @@ function PromptPage({ kind, team }: { kind: string; team: number }) {
 
 /**
  * A type's text: a team page (`agents/<name>`), edited here and reset by deleting it, which brings
- * back a built-in type of its name; or the built-in text, read-only.
+ * back a built-in type of its name; or the built-in text, read-only, which Customize copies whole
+ * (`file`, its frontmatter's tools and model included) to the team page that then overrides it.
  */
-function TypeCard({ team, piece, reload }: { team: number; piece: PromptPiece; reload: () => void }) {
+function TypeCard({ team, piece, file, reload }: { team: number; piece: PromptPiece; file: string | null; reload: () => void }) {
+  const customize = useAction(reload);
   return (
     <div className="prompt-card">
       <h4>
@@ -123,7 +127,27 @@ function TypeCard({ team, piece, reload }: { team: number; piece: PromptPiece; r
           onRemoved={reload}
         />
       ) : (
-        <pre className="wiki-text">{piece.text}</pre>
+        <>
+          <pre className="wiki-text">{piece.text}</pre>
+          {file !== null && piece.page !== null && (
+            <button
+              type="button"
+              disabled={customize.pending}
+              onClick={() => {
+                const write: WikiWrite = { text: file, revision: null };
+                const path = encodeURIComponent(piece.page ?? "");
+                void customize.run(() => api<WikiPage>(`/teams/${team}/wiki/page?path=${path}`, json("PUT", write)));
+              }}
+            >
+              Customize
+            </button>
+          )}
+          {customize.error && (
+            <p role="alert" className="error">
+              {customize.error}
+            </p>
+          )}
+        </>
       )}
     </div>
   );

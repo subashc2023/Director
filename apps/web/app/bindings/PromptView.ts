@@ -21,7 +21,13 @@ notes_team: number,
 /**
  * The types the team can hire: its wiki's, then the built-in ones its pages don't override.
  */
-types: Array<TypeRef>, fixed: PromptPart, yours: PromptPart, chat: PromptPart, 
+types: Array<TypeRef>, 
+/**
+ * For a built-in type: its whole file, frontmatter included, which a team page overriding it
+ * starts from, so its tools and model carry over. `null` for the Director, and for a type its
+ * team's page gives.
+ */
+type_file: string | null, fixed: PromptPart, yours: PromptPart, chat: PromptPart, 
 /**
  * Characters of the tools such a chat is offered (`tool_chars`), which every call sends
  * before the prompt.

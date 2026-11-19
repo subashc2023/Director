@@ -267,6 +267,14 @@ pub fn built_ins() -> Vec<AgentType> {
         .collect()
 }
 
+/// The built-in type `name`'s file, frontmatter included: what a team page that overrides it starts
+/// from (the Prompt tab's Customize), so its tools and model carry over.
+pub fn built_in_file(name: &str) -> Option<&'static str> {
+    BUILT_INS
+        .into_iter()
+        .find(|text| parse(text, BUILT_IN).is_ok_and(|(kind, _)| kind.name == name))
+}
+
 /// What an agent of `role` hired with no type is told of its job: the built-in type's body.
 pub fn untyped_prompt(role: Role) -> String {
     let name = match role {

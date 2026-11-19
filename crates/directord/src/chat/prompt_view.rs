@@ -71,6 +71,10 @@ pub struct PromptView {
     pub notes_team: i64,
     /// The types the team can hire: its wiki's, then the built-in ones its pages don't override.
     pub types: Vec<TypeRef>,
+    /// For a built-in type: its whole file, frontmatter included, which a team page overriding it
+    /// starts from, so its tools and model carry over. `null` for the Director, and for a type its
+    /// team's page gives.
+    pub type_file: Option<String>,
     pub fixed: PromptPart,
     pub yours: PromptPart,
     pub chat: PromptPart,
@@ -181,6 +185,11 @@ impl Chat {
                 context.set_notes(kept);
                 context.set_machines(&owned);
                 let parts = context::system_parts(&context);
+                let type_file = kind
+                    .as_ref()
+                    .filter(|kind| kind.source == agent_types::BUILT_IN)
+                    .and_then(|kind| agent_types::built_in_file(&kind.name))
+                    .map(str::to_owned);
                 let fixed = fixed_pieces(role, kind.as_ref(), papercuts);
                 let yours = yours_pieces(told, &written, &context);
                 let chat = chat_pieces(wiki, hires);
@@ -189,6 +198,7 @@ impl Chat {
                     team,
                     notes_team: personal.id,
                     types: kinds.iter().map(|kind| kind.listed()).collect(),
+                    type_file,
                     fixed: part(&parts.fixed, fixed),
                     yours: part(&parts.yours, yours),
                     chat: PromptPart {
@@ -428,6 +438,12 @@ mod tests {
             .map(|piece| piece["label"].as_str().unwrap())
             .collect();
         assert_eq!(labels, ["agents", "Machines", "environment"]);
+        // Its file whole, for a team page to start from: its tools and model carry over.
+        let file = view["type_file"].as_str().unwrap();
+        let parsed = agent_types::parse(file, agent_types::BUILT_IN).unwrap().0;
+        assert_eq!(parsed, agent_types::built_ins().swap_remove(3));
+        let (_, director) = get("/prompt?kind=director".to_owned()).await;
+        assert_eq!(director["type_file"], Value::Null);
 
         let user = h.user;
         let (team, theirs) =
@@ -447,6 +463,7 @@ mod tests {
             (&committer["source"], &committer["text"]),
             (&json!("type_page"), &json!("Commit with care."))
         );
+        assert_eq!(view["type_file"], Value::Null);
         for uri in [
             "/prompt?kind=nobody".to_owned(),
             format!("/prompt?kind=director&team={theirs}"),
