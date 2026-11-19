@@ -268,3 +268,335 @@ impl Chat {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use axum::http::Method;
+    use serde_json::Value;
+
+    use super::super::*;
+    use crate::chat::test_support::{
+        Harness, SESSION, app, app_as, brief_by_hand, call, calls_reply, give_folder, harness,
+        hire, kinds, make_foreman, message_at, on_machine, queued_of, read_prices_from_the_fake,
+        results, screen_reply, text_reply, unattended_of, until, vendor_model_prices,
+    };
+    use crate::sessions::tests::insert_user;
+
+    /// The command of a `shell_start` call these tests make: PowerShell's on Windows.
+    fn os_command<'a>(windows: &'a str, unix: &'a str) -> &'a str {
+        if cfg!(windows) { windows } else { unix }
+    }
+
+    /// Follows this computer's background commands and wakes the chats their ends queue for, as
+    /// the server does from startup (`main`).
+    fn follow_jobs(h: &Harness) {
+        tokio::spawn(Arc::clone(&h.chat.env.machines).follow_jobs_here());
+        tokio::spawn(Arc::clone(&h.chat).run_woken());
+    }
+
+    /// Whether each of `session`'s jobs has ended, by number.
+    async fn jobs_of(h: &Harness, session: i64) -> Vec<(i64, bool)> {
+        h.db.call(move |conn| {
+            conn.prepare("SELECT id, ended_at IS NOT NULL FROM shell_jobs WHERE session_id = ?1")?
+                .query_map([session], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect()
+        })
+        .await
+        .unwrap()
+    }
+
+    /// Waits until `check` holds, at most 20 s.
+    async fn eventually(what: &str, mut check: impl AsyncFnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !check().await {
+            assert!(Instant::now() < deadline, "{what} within 20 s");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// `shell_start` answers at once with its job's number, once the sentinel has seen it as a
+    /// shell command that runs in the background. Its end comes as a message from the chat
+    /// itself, with its output, and wakes the chat; this computer then forgets it.
+    #[tokio::test]
+    async fn a_background_command_answers_at_once_and_its_end_wakes_the_chat() {
+        let command = os_command("Start-Sleep 1; Write-Output built", "sleep 1; echo built");
+        let start = json!({ "command": command }).to_string();
+        let h = harness(vec![
+            calls_reply(&[("j1", "shell_start", &start)]),
+            screen_reply(0.1),
+            text_reply("Building."),
+            text_reply("It built."),
+        ])
+        .await;
+        give_folder(&h).await;
+        follow_jobs(&h);
+
+        let entries = h.say("build it").await;
+        let started = "Started job 1 on this computer. Its exit status and output will come as \
+                       a message. Use shell_stop to stop it.";
+        assert_eq!(
+            results(&entries),
+            [("j1".to_owned(), started.to_owned(), false)]
+        );
+        let shown = h.fake.seen()[1].body["state"].clone();
+        assert_eq!(shown["tool"], "shell");
+        assert_eq!(
+            shown["arguments"],
+            json!({ "command": command,
+                    "background": "it runs in the background after this call returns, for up \
+                                   to 60 minutes" })
+        );
+
+        let woken = [
+            "user",
+            "assistant",
+            "tool_result",
+            "assistant",
+            "user",
+            "assistant",
+        ];
+        until(&h, SESSION, &woken).await;
+        h.chat.wait_idle().await;
+        let (text, from) = message_at(&h, SESSION, 4).await;
+        let heading = format!("Job 1 (`{command}`) on this computer exited with 0 after ");
+        assert!(
+            text.starts_with(&heading) && text.contains(":\n\nstdout:\nbuilt"),
+            "{text}"
+        );
+        assert_eq!(from, Some(SESSION));
+        assert_eq!(unattended_of(&h, SESSION).await, 1);
+        assert_eq!(jobs_of(&h, SESSION).await, [(1, true)]);
+        let here = h.chat.env.machines.jobs_here();
+        eventually("this computer forgets it", async || {
+            here.snapshot().is_empty()
+        })
+        .await;
+    }
+
+    /// `shell_stop` stops a job and ends it with no message: its result says so. One that isn't
+    /// running in this chat is refused, listing those that are.
+    #[tokio::test]
+    async fn shell_stop_stops_a_job_quietly_and_an_unknown_one_lists_those_running() {
+        let command = os_command("Start-Sleep 60", "sleep 60");
+        let start = json!({ "command": command }).to_string();
+        let h = harness(vec![
+            calls_reply(&[("j1", "shell_start", &start)]),
+            screen_reply(0.1),
+            calls_reply(&[
+                ("s1", "shell_stop", r#"{"job":7}"#),
+                ("s2", "shell_stop", r#"{"job":1}"#),
+            ]),
+            text_reply("Stopped it."),
+        ])
+        .await;
+        give_folder(&h).await;
+        follow_jobs(&h);
+
+        let got = results(&h.say("start it, then stop it").await);
+        let (_, unknown, failed) = &got[1];
+        let running =
+            format!("No running job 7 in this chat. Running: 1 (`{command}`, on this computer, ");
+        assert!(*failed && unknown.starts_with(&running), "{unknown}");
+        let (_, stopped, failed) = &got[2];
+        let says = format!("Stopped job 1 (`{command}`) after ");
+        assert!(!failed && stopped.starts_with(&says), "{stopped}");
+        assert_eq!(jobs_of(&h, SESSION).await, [(1, true)]);
+
+        // Its end, once this computer reports it, is only forgotten: nothing wakes the chat.
+        let here = h.chat.env.machines.jobs_here();
+        eventually("this computer forgets it", async || {
+            here.snapshot().is_empty()
+        })
+        .await;
+        h.chat.wait_idle().await;
+        assert_eq!(h.fake.seen().len(), 4);
+        assert!(queued_of(&h, SESSION).await.is_empty());
+    }
+
+    /// A wake whose message another turn took meanwhile finds nothing queued: the hire's last
+    /// turn reported already, so it doesn't report again.
+    #[tokio::test]
+    async fn a_wake_that_finds_its_message_taken_reports_nothing_again() {
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            text_reply("Done."),
+            text_reply("Noted."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let worker = hire(&h, SESSION, "worker", 10_000_000).await;
+        brief_by_hand(&h, worker, SESSION).await;
+        until(&h, SESSION, &["user", "assistant"]).await;
+        h.chat.wait_idle().await;
+
+        h.chat.woken(worker).await.unwrap();
+        h.chat.wait_idle().await;
+        assert!(queued_of(&h, SESSION).await.is_empty(), "no second report");
+        assert_eq!(kinds(&h.transcript().await), ["user", "assistant"]);
+    }
+
+    /// An older director-machine, which lacks `shell_start`, refuses it: the result names the
+    /// machine to update, and the job ends unstarted.
+    #[tokio::test]
+    async fn an_older_machine_refuses_a_background_command_naming_itself() {
+        let start = json!({ "command": "make" }).to_string();
+        let h = harness(vec![
+            calls_reply(&[("j1", "shell_start", &start)]),
+            screen_reply(0.1),
+            text_reply("It can't."),
+        ])
+        .await;
+        let older: machines::StandIn = Arc::new(|op| match op {
+            Op::Run { tool, .. } if tool == "shell_start" => Ok(Box::pin(async {
+                Answer::Refused(
+                    "this machine doesn't have that tool; update director-machine".to_owned(),
+                )
+            })),
+            other => Err(other),
+        });
+        on_machine(&h, older, None).await;
+
+        let entries = h.say("build it").await;
+        let refused = "not started on Laptop: this machine doesn't have that tool; update \
+                       director-machine";
+        assert_eq!(
+            results(&entries),
+            [("j1".to_owned(), refused.to_owned(), true)]
+        );
+        assert_eq!(jobs_of(&h, SESSION).await, [(1, true)]);
+    }
+
+    /// A chat lists the jobs it runs in its state and in the list, until each ends. The Stop
+    /// beside one stops it, and its end then wakes the chat; a job that isn't running there, or
+    /// someone else's chat, is 404.
+    #[tokio::test]
+    async fn a_chat_lists_its_running_jobs_and_their_stop_stops_one() {
+        let command = os_command("Start-Sleep 60", "sleep 60");
+        let start = json!({ "command": command }).to_string();
+        let h = harness(vec![
+            calls_reply(&[("j1", "shell_start", &start)]),
+            screen_reply(0.1),
+            text_reply("Serving."),
+            text_reply("It stopped."),
+        ])
+        .await;
+        give_folder(&h).await;
+        follow_jobs(&h);
+        h.say("serve it").await;
+
+        let app = app(&h);
+        let (_, state) = call(&app, Method::GET, &format!("/sessions/{SESSION}"), None).await;
+        let jobs = &state["session"]["jobs"];
+        assert_eq!(
+            (&jobs[0]["id"], &jobs[0]["command"], &jobs[0]["machine"]),
+            (&json!(1), &json!(command), &Value::Null),
+            "{jobs}"
+        );
+        assert!(jobs[0]["started_at"].is_string() && jobs.as_array().unwrap().len() == 1);
+        let (_, list) = call(&app, Method::GET, "/sessions", None).await;
+        assert_eq!(&list[0]["jobs"], jobs);
+
+        let bob =
+            h.db.call(|conn| Ok(insert_user(conn, "bob@example.com")))
+                .await
+                .unwrap();
+        let stop = format!("/sessions/{SESSION}/jobs/1/stop");
+        let (status, _) = call(&app_as(&h, bob), Method::POST, &stop, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let unknown = format!("/sessions/{SESSION}/jobs/7/stop");
+        let (status, body) = call(&app, Method::POST, &unknown, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        let (status, _) = call(&app, Method::POST, &stop, None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        let woken = [
+            "user",
+            "assistant",
+            "tool_result",
+            "assistant",
+            "user",
+            "assistant",
+        ];
+        until(&h, SESSION, &woken).await;
+        h.chat.wait_idle().await;
+        let (text, _) = message_at(&h, SESSION, 4).await;
+        let heading = format!("Job 1 (`{command}`) on this computer was stopped after ");
+        assert!(text.starts_with(&heading), "{text}");
+        let (_, list) = call(&app, Method::GET, "/sessions", None).await;
+        assert_eq!(list[0]["jobs"], json!([]));
+    }
+
+    /// The Stop beside a job is an error when its machine refuses the cancel, as `shell_stop`'s
+    /// result is: the page must not show a job stopped that runs on.
+    #[tokio::test]
+    async fn the_stop_beside_a_job_its_machine_refuses_is_an_error() {
+        let h = harness(vec![]).await;
+        let refuses: machines::StandIn = Arc::new(|op| match op {
+            Op::Cancel { .. } => Ok(Box::pin(async {
+                Answer::Refused("this machine serves nothing".to_owned())
+            })),
+            other => Err(other),
+        });
+        let laptop = on_machine(&h, refuses, None).await;
+        let job =
+            h.db.call(move |conn| crate::jobs::insert(conn, SESSION, Some(laptop), "make"))
+                .await
+                .unwrap();
+
+        let stop = format!("/sessions/{SESSION}/jobs/{job}/stop");
+        let (status, body) = call(&app(&h), Method::POST, &stop, None).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    }
+
+    /// A hire whose job runs doesn't report. Stop ends the job on its machine; its end is queued
+    /// in the paused hire and wakes no one, and the hire then reports its last turn, which wakes
+    /// no one either.
+    #[tokio::test]
+    async fn a_hire_reports_only_once_its_job_ends_and_stop_wakes_no_one() {
+        let command = os_command("Start-Sleep 60", "sleep 60");
+        let start = json!({ "command": command }).to_string();
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            calls_reply(&[("j1", "shell_start", &start)]),
+            screen_reply(0.1),
+            text_reply("Started the server."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let worker = hire(&h, SESSION, "worker", 10_000_000).await;
+        let ws = give_folder(&h).await;
+        let folders = json!([ws]).to_string();
+        h.db.call(move |conn| {
+            conn.execute(
+                "UPDATE chat_sessions SET folders = ?1 WHERE id = ?2",
+                rusqlite::params![folders, worker],
+            )
+        })
+        .await
+        .unwrap();
+        follow_jobs(&h);
+        brief_by_hand(&h, worker, SESSION).await;
+        h.chat.wait_idle().await;
+        assert_eq!(jobs_of(&h, worker).await, [(1, false)]);
+        assert!(queued_of(&h, SESSION).await.is_empty(), "no report yet");
+
+        h.chat.stop(h.user, worker).await.unwrap();
+        eventually("the worker reports", async || {
+            !queued_of(&h, SESSION).await.is_empty()
+        })
+        .await;
+        let report = format!("Report from worker #{worker} (hired):\n\nStarted the server.");
+        assert_eq!(queued_of(&h, SESSION).await, [(report, Some(worker))]);
+        let ended = queued_of(&h, worker).await;
+        let heading = format!("Job 1 (`{command}`) on this computer was stopped after ");
+        assert!(
+            ended.len() == 1 && ended[0].0.starts_with(&heading) && ended[0].1 == Some(worker),
+            "{ended:?}"
+        );
+        assert_eq!(jobs_of(&h, worker).await, [(1, true)]);
+        h.chat.wait_idle().await;
+        assert!(h.transcript().await.is_empty(), "the foreman wasn't woken");
+    }
+}

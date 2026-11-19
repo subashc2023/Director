@@ -400,3 +400,342 @@ fn cost(prices: Option<&TokenPrices>) -> Cost {
         _ => Cost::Unpriced,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::Value;
+
+    use super::super::*;
+    use crate::chat::test_support::{
+        Harness, calls_reply, priced_harness, results, text_reply, vendor_model_prices,
+    };
+    use crate::chat_completions::fake::{FakeEndpoint, Reply};
+
+    /// OpenRouter's catalog of `(id, name, price per token, takes tools)`, each model's prompt and
+    /// reply at that price.
+    fn catalog_of(models: &[(&str, &str, &str, bool)]) -> Reply {
+        let data: Vec<Value> = models
+            .iter()
+            .map(|&(id, name, price, tools)| {
+                let parameters: &[&str] = if tools { &["tools"] } else { &[] };
+                json!({
+                    "id": id,
+                    "name": name,
+                    "context_length": 200000,
+                    "architecture": { "input_modalities": ["text"], "output_modalities": ["text"] },
+                    "pricing": { "prompt": price, "completion": price },
+                    "supported_parameters": parameters,
+                })
+            })
+            .collect();
+        Reply::json(200, json!({ "data": data }))
+    }
+
+    /// `priced_harness`, reading the leaderboards from `arena`, a fake.
+    async fn picking_harness(catalog: Reply, script: Vec<Reply>, arena: &FakeEndpoint) -> Harness {
+        let mut h = priced_harness(catalog, script).await;
+        let chat = Arc::into_inner(h.chat).expect("no turn holds the chat yet");
+        h.chat = Arc::new(chat.with_arena(Arena::new(arena.base.clone())));
+        h
+    }
+
+    const PICK_AGENT: &str = r#"{"task":"agent"}"#;
+
+    /// The owner's Ollama listing `models`, as a pick asks it after the call that picks: the
+    /// harness's account is the operator, whose teams may use it.
+    fn ollama_models(models: &[&str]) -> Reply {
+        let data: Vec<Value> = models.iter().map(|id| json!({ "id": id })).collect();
+        Reply::json(200, json!({ "data": data }))
+    }
+
+    #[tokio::test]
+    async fn models_pick_lists_the_frontier_of_the_models_the_team_can_hire() {
+        let board = arena::tests::board_reply(arena::tests::two_models());
+        let arena = FakeEndpoint::start(vec![board]).await;
+        let catalog = catalog_of(&[
+            ("vendor/model", "Vendor: Model", "0.000001", true),
+            (
+                "anthropic/claude-fable-5.2",
+                "Anthropic: Claude Fable 5.2",
+                "0.000015",
+                true,
+            ),
+            ("tencent/hy4", "Tencent: Hy4", "0.0000001", true),
+            // Rated and cheaper, but a variant's route, and a model that can't take tools.
+            ("tencent/hy4:free", "Tencent: Hy4 (free)", "0", true),
+            ("tencent/hy4-preview", "Tencent: Hy4 Preview", "0", false),
+            ("acme/router", "Acme: Router", "-1", true),
+        ]);
+        let script = vec![
+            calls_reply(&[("c1", "models_pick", PICK_AGENT)]),
+            ollama_models(&[]),
+            text_reply("Picked."),
+        ];
+        let h = picking_harness(catalog, script, &arena).await;
+
+        let got = results(&h.say("Which model for an agent?").await);
+        let (_, output, is_error) = &got[0];
+        assert!(!is_error, "{output}");
+        let pick: Value = serde_json::from_str(output).unwrap();
+        assert_eq!(pick["task"], "agent");
+        assert_eq!(pick["published"], "2026-11-18");
+        assert_eq!(pick["source"], arena::CREDIT);
+        assert_eq!(
+            pick["options"],
+            json!([
+                {
+                    "model": { "provider": "openrouter", "model": "tencent/hy4", "on": null },
+                    "arena": "Hy4 preview",
+                    "score": -0.012,
+                    "gap": -0.257,
+                    "usd_per_million_prompt_tokens": "0.10",
+                    "usd_per_million_reply_tokens": "0.10",
+                    "window_tokens": 200000,
+                },
+                {
+                    "model": {
+                        "provider": "openrouter",
+                        "model": "anthropic/claude-fable-5.2",
+                        "on": null,
+                    },
+                    "arena": "Claude Fable 5.2 (Max)",
+                    "score": 0.245,
+                    "gap": 0.0,
+                    "arena_usd_per_task": "9.160",
+                    "arena_output_tokens_per_task": 41000,
+                    "usd_per_million_prompt_tokens": "15.00",
+                    "usd_per_million_reply_tokens": "15.00",
+                    "window_tokens": 200000,
+                },
+            ])
+        );
+        // The chat's own model and the router have no row on the board.
+        assert_eq!(pick["unrated"], 2);
+        assert_eq!(arena.seen().len(), 1);
+        assert!(
+            h.request_tools(1)
+                .unwrap()
+                .contains(&"models_pick".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn models_pick_returns_the_frontier_and_your_tiers() {
+        let board = arena::tests::agent_file(&[
+            ("Claude Fable 5.2 (Max)", 0.245, None, None),
+            ("Claude Opus 5.5 (High)", 0.126, None, None),
+            ("GPT-6.1 Terra (Medium)", 0.040, None, None),
+            ("Hy4 preview", -0.012, None, None),
+            ("Qwen3.6-27B", -0.05, None, None),
+        ]);
+        let arena = FakeEndpoint::start(vec![arena::tests::board_reply(board)]).await;
+        let catalog = catalog_of(&[
+            ("vendor/model", "Vendor: Model", "0.000001", true),
+            (
+                "anthropic/claude-fable-5.2",
+                "Anthropic: Claude Fable 5.2",
+                "0.000015",
+                true,
+            ),
+            ("tencent/hy4", "Tencent: Hy4", "0.0000001", true),
+        ]);
+        let script = vec![
+            calls_reply(&[("c1", "models_pick", PICK_AGENT)]),
+            ollama_models(&["qwen3.6:27b"]),
+            text_reply("Picked."),
+        ];
+        let h = picking_harness(catalog, script, &arena).await;
+        let user = h.user;
+        h.db.call(move |conn| {
+            // Claude Code lists Opus by its alias; Codex by the model's own id.
+            let reports = r#"[
+                {"kind":"claude","version":"1","problems":[],"warnings":[],
+                 "models":[{"id":"opus","label":"Opus 5.5","efforts":[]}]},
+                {"kind":"codex","version":"1","problems":[],"warnings":[],
+                 "models":[{"id":"gpt-6.1-terra","label":"GPT-6.1 Terra","efforts":[]}]}
+            ]"#;
+            conn.execute(
+                "INSERT INTO machines (user_id, name, os, token_hash, harnesses_json)
+                 VALUES (?1, 'TOWER', 'windows', 'hash', ?2)",
+                rusqlite::params![user.0, reports],
+            )?;
+            let tiers = json!({
+                "fast": { "provider": "openrouter", "model": "tencent/hy4" },
+                "standard": { "provider": "openrouter", "model": "x/gone" },
+                "strong": { "provider": "claude-code", "model": "opus", "on": "TOWER" },
+            });
+            conn.execute(
+                "INSERT INTO model_tiers (user_id, tiers) VALUES (?1, ?2)",
+                rusqlite::params![user.0, tiers.to_string()],
+            )
+        })
+        .await
+        .unwrap();
+
+        let got = results(&h.say("Which model for an agent?").await);
+        let pick: Value = serde_json::from_str(&got[0].1).unwrap();
+        let rows = |list: &Value| -> Vec<(String, Value, Value)> {
+            let rows = list.as_array().unwrap().iter();
+            let row = |r: &Value| {
+                (
+                    r["model"]["model"].as_str().unwrap().to_owned(),
+                    r["score"].clone(),
+                    r["as"].clone(),
+                )
+            };
+            rows.map(row).collect()
+        };
+        let row = |model: &str, score: Value, mark: Value| (model.to_owned(), score, mark);
+        // The owner's Ollama is free, so it comes first, and each priced model beats it.
+        assert_eq!(
+            rows(&pick["options"]),
+            [
+                row("qwen3.6:27b", json!(-0.05), Value::Null),
+                row("tencent/hy4", json!(-0.012), json!("fast tier")),
+                row("anthropic/claude-fable-5.2", json!(0.245), Value::Null),
+            ]
+        );
+        assert_eq!(pick["options"][0]["free"], true);
+        assert_eq!(pick["options"][0]["model"]["provider"], "ollama");
+        // The chat's own model isn't rated, and isn't an option, so it is listed apart.
+        assert_eq!(
+            rows(&pick["yours"]),
+            [row("vendor/model", Value::Null, json!("your model"))]
+        );
+        assert_eq!(
+            rows(&pick["workers_only"]["models"]),
+            [
+                row("opus", json!(0.126), json!("strong tier")),
+                row("gpt-6.1-terra", json!(0.04), Value::Null),
+            ]
+        );
+        assert_eq!(
+            pick["workers_only"]["models"][0]["model"],
+            json!({ "provider": "claude-code", "model": "opus", "on": "TOWER" })
+        );
+        assert_eq!(
+            pick["notes"],
+            json!([
+                "standard tier, openrouter x/gone, isn't among the models the team can call now"
+            ])
+        );
+        assert_eq!(pick["unrated"], 1);
+    }
+
+    #[tokio::test]
+    async fn models_pick_leaves_out_what_the_picker_hides_but_the_users_own_choices() {
+        let board = arena::tests::board_reply(arena::tests::two_models());
+        let arena = FakeEndpoint::start(vec![board]).await;
+        let catalog = catalog_of(&[
+            ("vendor/model", "Vendor: Model", "0.000001", true),
+            (
+                "anthropic/claude-fable-5.2",
+                "Anthropic: Claude Fable 5.2",
+                "0.000015",
+                true,
+            ),
+            ("tencent/hy4", "Tencent: Hy4", "0.0000001", true),
+        ]);
+        let script = vec![
+            calls_reply(&[("c1", "models_pick", PICK_AGENT)]),
+            ollama_models(&[]),
+            text_reply("Picked."),
+        ];
+        let h = picking_harness(catalog, script, &arena).await;
+        let user = h.user;
+        h.db.call(move |conn| {
+            // Anthropic's and Tencent's models on OpenRouter hidden, and one of them a tier.
+            let hidden = |group| {
+                json!({ "provider": "openrouter", "group": group, "family": null,
+                        "model": null, "shown": false })
+            };
+            let rules = json!([hidden("anthropic"), hidden("tencent")]);
+            conn.execute(
+                "INSERT INTO model_visibility (user_id, rules) VALUES (?1, ?2)",
+                rusqlite::params![user.0, rules.to_string()],
+            )?;
+            let tiers = json!({
+                "strong": { "provider": "openrouter", "model": "anthropic/claude-fable-5.2" },
+            });
+            conn.execute(
+                "INSERT INTO model_tiers (user_id, tiers) VALUES (?1, ?2)",
+                rusqlite::params![user.0, tiers.to_string()],
+            )
+        })
+        .await
+        .unwrap();
+
+        let got = results(&h.say("Which model for an agent?").await);
+        let pick: Value = serde_json::from_str(&got[0].1).unwrap();
+        let options = pick["options"].as_array().unwrap();
+        let models: Vec<&Value> = options.iter().map(|o| &o["model"]["model"]).collect();
+        assert_eq!(models, [&json!("anthropic/claude-fable-5.2")]);
+        assert_eq!(options[0]["as"], "strong tier");
+        assert_eq!(
+            pick["notes"],
+            json!(["models hidden in the model picker, not listed: 1"])
+        );
+    }
+
+    #[tokio::test]
+    async fn models_pick_scores_a_text_task_in_whole_points_and_marks_an_overall_stand_in() {
+        let board = arena::tests::text_file(&[
+            ("overall", "Claude Fable 5.2 (Max)", 1500.4, 9_000.0),
+            ("overall", "Hy4 preview", 1380.6, 4_000.0),
+            ("coding", "Claude Fable 5.2 (Max)", 1520.2, 2_000.0),
+            ("coding", "Hy4 preview", 1450.0, 120.0),
+        ]);
+        let arena = FakeEndpoint::start(vec![arena::tests::board_reply(board)]).await;
+        let catalog = catalog_of(&[
+            ("vendor/model", "Vendor: Model", "0.000001", true),
+            (
+                "anthropic/claude-fable-5.2",
+                "Anthropic: Claude Fable 5.2",
+                "0.000015",
+                true,
+            ),
+            ("tencent/hy4", "Tencent: Hy4", "0.0000001", true),
+        ]);
+        let script = vec![
+            calls_reply(&[("c1", "models_pick", r#"{"task":"coding"}"#)]),
+            ollama_models(&[]),
+            text_reply("Picked."),
+        ];
+        let h = picking_harness(catalog, script, &arena).await;
+
+        let got = results(&h.say("Which model for code?").await);
+        let pick: Value = serde_json::from_str(&got[0].1).unwrap();
+        assert_eq!(pick["board"], "text, style controlled");
+        let options = &pick["options"];
+        // Its 120 coding votes are too few: the overall's 1380.6 stands in, not 1450.
+        assert_eq!(options[0]["model"]["model"], "tencent/hy4");
+        assert_eq!(options[0]["score"], 1381.0);
+        assert_eq!(options[0]["gap"], -140.0);
+        assert_eq!(options[0]["from_overall"], true);
+        assert_eq!(options[1]["model"]["model"], "anthropic/claude-fable-5.2");
+        assert_eq!(options[1]["score"], 1520.0);
+        assert_eq!(options[1].get("from_overall"), None);
+        let note = pick["notes"][0].as_str().unwrap();
+        assert!(note.starts_with("from_overall: the model has under 300 votes for coding"));
+        let path = &arena.seen()[0].path;
+        assert_eq!(path, "/text_style_control/latest-00000-of-00001.parquet");
+    }
+
+    #[tokio::test]
+    async fn models_pick_says_when_the_leaderboard_cant_be_read_and_hiring_goes_on() {
+        let arena = FakeEndpoint::start(vec![Reply::raw(503, b"busy".to_vec())]).await;
+        let script = vec![
+            calls_reply(&[("c1", "models_pick", PICK_AGENT)]),
+            text_reply("Hiring as before."),
+        ];
+        let h = picking_harness(vendor_model_prices(), script, &arena).await;
+
+        let got = results(&h.say("Which model for an agent?").await);
+        assert_eq!(
+            got[0].1,
+            "LMArena's leaderboard is unavailable: HTTP 503. Hire as you would without it: \
+             agents_overview lists your model, the tiers and pinned models."
+        );
+        assert!(got[0].2);
+    }
+}
