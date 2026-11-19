@@ -3,8 +3,8 @@
 Status: **approved 2026-11-19 with the three picks; C1 with a migration, as you picked later that
 day. Built on branch `cleanup`; the Windows `install` check failed on three counts, and after you
 said to try it again it was reworked and passed its second check (Progress). Pushed (branch
-`cleanup`) and deployed 2026-11-19 17:15 UTC as director-0.1.0-08b6b987b1; fedora's update waits
-on its unlock.**
+`cleanup`) and deployed 2026-11-19 17:15 UTC as director-0.1.0-08b6b987b1; both machines
+updated, and TOWER runs under `install`'s task. Its follow-ups are on branch `follow-ups`.**
 You asked for an extensive cleanup: untangling, merging features that are too similar, removing
 ones that aren't needed, and adding ones that would help.
 
@@ -711,3 +711,29 @@ checkpoint after each phase, with Progress filled in.
     but it's locked, and a locked machine refuses an update (`NeedsUnlock`); unlocking takes the
     account's passkey, so it waits for you. Until fedora updates, its old build refuses Python and
     terminal calls from this server and sends an agent's policy asks to you (Risks above).
+- **Both machines updated, TOWER's task installed** (your "set up tower and fix the follow ups"):
+  - fedora: you unlocked it and clicked Update; at 17:25:58 UTC it went from 000a8772… to
+    585817be…, the served Linux build, and relinked 0.6 s later.
+  - TOWER: its program (c34e1fe2…, from before this run) started by hand, then Update at 17:34:12
+    (to 1bfbbb6d…, the served Windows build; the earlier one kept as `.old`). The copy started by
+    hand stopped, then `director-machine install`. The task `director-machine` runs
+    `conhost --headless cmd.exe /d /c call "…\Roaming\Director\director-machine-task.cmd"`, with
+    `cmd` and the program under it and no window. It linked on 1bfbbb6d… at 17:34:36, and logs to
+    `%APPDATA%\Director\director-machine.log`. No server warnings or errors since the deploy.
+  - Not tried: a sign-out and sign-in (the logon trigger itself).
+- **The follow-ups** (branch `follow-ups`, d0a6415..b1d0813, not pushed; `pnpm check` passed:
+  151 + 22 + 1 director-machine, 866 directord, 74 web):
+  - The setsid shell test: under load (twice as many busy loops as CPUs, in rust:1.98-trixie),
+    40 of 100 runs failed before (no held-output note: the child was killed before it left the
+    session) and none of 100 after, from a binary holding the new command. The child now writes
+    its id from its own session, and the command waits for that. clippy on the Linux build passed.
+  - The manual test: each snake_case word in the manual must be a tool, a tool's old name, a word
+    of a tool's parameters, or one of models_pick's result fields. With `usage_openrouter_credits`
+    added to the tools page, it failed naming it; without, it passes.
+  - `docs/machine-isolation.md` step 8 uses `install`'s loop under `conhost --headless`. Under
+    isolation Update is refused (an administrator's folder), so the update half of the earlier
+    note never arose; the restart and ending the task did. Not run with nobody signed in.
+  - The old-build comments the sweep missed (config, lock, harness, context), with
+    `HarnessReport`'s binding. Left: background.rs's test of an older machine refusing
+    `shell_start` (a test of the server's handling, not a comment), protocol.rs's rollback test,
+    and db.rs (migrations).

@@ -17,7 +17,7 @@ hosting and machines are [docs/hosting.md](../docs/hosting.md) and
 | Plan | Status | Facts now |
 | --- | --- | --- |
 | [append-only-requests](append-only-requests.md) | done | ARCHITECTURE: The chat (the system prompt is an entry), Providers and models (Claude's thinking) |
-| [cleanup](cleanup.md) | approved and built on branch `cleanup`, not yet deployed | Each doc as it lands; this run restructured ARCHITECTURE and split the README |
+| [cleanup](cleanup.md) | done; deployed 2026-11-19 as director-0.1.0-08b6b987b1 | Each doc as it lands; this run restructured ARCHITECTURE and split the README |
 | [direct-providers](direct-providers.md) | done | ARCHITECTURE: Providers and models |
 | [director-chat](director-chat.md) | done | ARCHITECTURE: The chat, Turns |
 | [director-chats](director-chats.md) | done | ARCHITECTURE: Agents (allowance), The chat (star, archive, delete); README |
