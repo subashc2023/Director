@@ -2,8 +2,9 @@
 
 Status: **approved 2026-11-19 UTC with every pick; steps 1 to 5 built, pushed and deployed; the
 type is installed; the paid run's first try stopped on a gap in the type (no hire under the fixer
-could write files); the type now supports both harnesses and the fixer editing itself, committed and
-being deployed** (Progress at the end). It follows "the self-fix loop" in the
+could write files); the type now supports both harnesses and the fixer editing itself, deployed as
+director-0.1.0-21b6ce2d75; its reinstall waits for your Allow in Director chat 14** (Progress at
+the end). It follows "the self-fix loop" in the
 follow-ups of `plans/the-company.md` and `plans/robust-tools.md`, and `plans/machine-self-update.md`,
 which made shipping a fix to every machine one button.
 
@@ -663,7 +664,17 @@ Each is one commit and leaves `pnpm check` green, unless marked otherwise.
     - writes stay inside `C:\dev\Director-wt`;
     - the worktree holds no secrets;
     - you read every diff before it merges.
-- **Next:**
-  - Commit the type change, push and deploy it, so the manual has it (your "Ship it", 2026-11-19).
-  - Reinstall `agents/papercut-fixer` from it. The write asks you.
-  - Answer the Director chat, so the fixer resumes on `fix/kernel-py-crlf` from step 5.
+- **Shipped** (your "Ship it and continue to the next items", 2026-11-19):
+  - Committed 416c27e (the type and its test), 8c97db2 and 21b6ce2 (plans), and pushed
+    (9e7a0aa..21b6ce2).
+  - Deployed 23:37 UTC as director-0.1.0-21b6ce2d75, schema 53:
+    - the binary holds the new type;
+    - health answers 200, with no warnings since the start;
+    - both machines relinked within 2 seconds.
+- **Resumed** (23:38 UTC): I answered Director chat 14. It should reinstall the type with the
+  installed page's machine, folder and cap. Then it should hire a new fixer that takes
+  `fix/kernel-py-crlf` over, with a $2 budget and the push and draft pull request stated again.
+  - The Director's `wiki_write` of `agents/papercut-fixer` waits for your Allow. Its text is the
+    new type, with TOWER, `C:\dev\Director-wt` and 20 GB filled in.
+  - The message names nobody to make the change. TOWER offers no Claude Code harness, so the fixer
+    makes it itself.
