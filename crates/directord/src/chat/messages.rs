@@ -1,0 +1,1624 @@
+use super::*;
+
+#[derive(Deserialize, TS)]
+#[ts(export)]
+pub struct NewChatMessage {
+    /// 1 to 20,000 characters, not blank. Stored as written.
+    pub text: String,
+    /// Store it as a new version of this user message (an edit, or a retry with the same text)
+    /// instead of after the last entry: the conversation continues from it on a new branch, and
+    /// the message's other versions keep theirs.
+    pub version_of: Option<i64>,
+}
+
+/// Which branch to show: the one through `entry_id`, one of a user message's `versions`.
+#[derive(Deserialize, TS)]
+#[ts(export)]
+#[serde(deny_unknown_fields)]
+pub struct ShowBranch {
+    pub entry_id: i64,
+}
+
+/// Run anyway on a tool call the sentinel's reviewer denied.
+#[derive(Deserialize, TS)]
+#[ts(export)]
+#[serde(deny_unknown_fields)]
+pub struct RunAnyway {
+    /// The denied call, on the branch on screen.
+    pub call_id: String,
+}
+
+/// Compact the conversation now (`POST /api/sessions/:id/compact`).
+#[derive(Deserialize, TS)]
+#[ts(export)]
+#[serde(deny_unknown_fields)]
+pub struct CompactRequest {
+    /// What the summary should keep, at most 2,000 characters. Blank is none.
+    #[serde(default)]
+    pub focus: Option<String>,
+}
+
+/// The user's answer to a tool call that waits for approval.
+#[derive(Deserialize, TS)]
+#[ts(export)]
+#[serde(deny_unknown_fields)]
+pub struct Decision {
+    /// The session's `awaiting_approval`.
+    pub call_id: String,
+    /// Run the call and carry on (true), or answer it with an error and end the turn (false).
+    pub allow: bool,
+}
+
+/// What `POST /api/sessions/:id/messages` did with a message.
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SendReply {
+    /// Stored, and a turn started on it. Boxed: an entry is much bigger than a queued message.
+    Started { entry: Box<ChatEntry> },
+    /// A turn is running: queued for it, and stored at its next step (`SessionState::queued`).
+    Queued { message: QueuedMessage },
+}
+
+impl Chat {
+    /// Stores `text` as the user's message in the session and starts a turn on it; returns the
+    /// stored entry without waiting for the turn. An interrupted earlier turn is repaired first,
+    /// and messages queued for a turn that ended without taking them are stored ahead of it.
+    /// While a turn runs that takes messages, the message is queued for it instead
+    /// (`chat_store::queue`). With `version_of` (a user message of the session), the message is a
+    /// new version of that one, and the turn continues the conversation from there (see
+    /// `chat_store::insert_user`); an edit is never queued, since it forks what a running turn
+    /// works on.
+    pub async fn send(
+        self: &Arc<Self>,
+        user: UserId,
+        id: i64,
+        text: String,
+        version_of: Option<i64>,
+    ) -> Result<SendReply, SessionError> {
+        let session = self.owned(user, id).await?;
+        check_text(&text)?;
+        if version_of.is_some() {
+            on_harness(&session.provider, "editing or retrying an earlier message")?;
+        }
+        let text = match version_of {
+            // Only while this process runs a turn there: a session still marked as running one
+            // after a crash, or after its end couldn't be stored, starts a turn as usual.
+            None if self.lock().is_busy(id) => {
+                let queued = self
+                    .db
+                    .call(move |conn| {
+                        let tx = conn.transaction()?;
+                        let queued = chat_store::queue(&tx, id, &text)?;
+                        if queued.is_some() {
+                            sessions::attended(&tx, id)?;
+                        }
+                        tx.commit()?;
+                        Ok(queued.ok_or(text))
+                    })
+                    .await?;
+                match queued {
+                    Ok(message) => return Ok(SendReply::Queued { message }),
+                    Err(text) => text,
+                }
+            }
+            _ => text,
+        };
+        if let Some(entry) = version_of {
+            // Entries are never deleted, so this stays true until the insert below.
+            let exists = self
+                .db
+                .call(move |conn| chat_store::is_user_entry(conn, id, entry))
+                .await?;
+            if !exists {
+                return Err(no_such_message(entry));
+            }
+        }
+        self.check_ready(id, &session.provider).await?;
+        self.check_unlocked(session.machine_id)?;
+
+        let reservation = self.reserve(id)?;
+        let (context, unread) = self.session_context(id).await?;
+        let entry = self
+            .db
+            .call(move |conn| {
+                let tx = conn.transaction()?;
+                chat_store::repair(&tx, id)?;
+                if version_of.is_none() {
+                    chat_store::deliver_queued(&tx, id)?;
+                }
+                let entry = chat_store::insert_user(&tx, id, &text, version_of)?;
+                chat_store::refresh_context(&tx, id, context, unread)?;
+                sessions::touch(&tx, id)?;
+                sessions::attended(&tx, id)?;
+                chat_store::begin_turn(&tx, id, TurnKind::Messages)?;
+                tx.commit()?;
+                Ok(entry)
+            })
+            .await?;
+        self.launch(reservation, id, Start::Message);
+        Ok(SendReply::Started {
+            entry: Box::new(entry),
+        })
+    }
+
+    /// Takes queued message `queued` back before its turn stores it; `NotQueued` when it is no
+    /// longer queued.
+    pub async fn unqueue(&self, user: UserId, id: i64, queued: i64) -> Result<(), SessionError> {
+        self.owned(user, id).await?;
+        let removed = self
+            .db
+            .call(move |conn| chat_store::unqueue(conn, id, queued))
+            .await?;
+        if removed {
+            Ok(())
+        } else {
+            Err(SessionError::NotQueued)
+        }
+    }
+
+    /// The user's answer to the tool call the session's stopped turn waits on.
+    ///
+    /// Allow reserves a turn slot like `send` and starts a turn that runs the call first, then
+    /// the reply's later calls, then goes on with the model. Deny stores the error results and
+    /// ends it: no model call. Either way the wait ends in one transaction, so of two answers to
+    /// the same call only one counts.
+    pub async fn decide(
+        self: &Arc<Self>,
+        user: UserId,
+        id: i64,
+        decision: Decision,
+    ) -> Result<(), SessionError> {
+        let session = self.owned(user, id).await?;
+        let call_id = decision.call_id;
+        if session.awaiting_approval.as_deref() != Some(call_id.as_str()) {
+            return Err(SessionError::NotWaiting);
+        }
+
+        if !decision.allow {
+            // A turn sets the wait just before it ends; until it has ended, the answer must wait.
+            if self.lock().is_busy(id) {
+                return Err(SessionError::Busy);
+            }
+            let waiting = call_id.clone();
+            let denied = self
+                .db
+                .call(move |conn| {
+                    let tx = conn.transaction()?;
+                    if !sessions::clear_awaiting(&tx, id, &waiting)? {
+                        return Ok(false);
+                    }
+                    for (_, call) in chat_store::unanswered_calls(&tx, id)? {
+                        let why = if call.id == waiting {
+                            DENIED_BY_USER
+                        } else {
+                            "not run: an earlier call was denied"
+                        };
+                        chat_store::insert_tool_result(&tx, id, &call, &Outcome::error(why), None)?;
+                    }
+                    // Like "Stopped.": a transcript that ends in a tool result looks like an
+                    // interrupted turn, and the next message would say so.
+                    chat_store::insert_notice(&tx, id, "Stopped: a tool call was denied.")?;
+                    sessions::touch(&tx, id)?;
+                    sessions::attended(&tx, id)?;
+                    tx.commit()?;
+                    Ok(true)
+                })
+                .await?;
+            if !denied {
+                return Err(SessionError::NotWaiting);
+            }
+            // A denial runs no turn, and an agent reports when a turn of its ends: this is where
+            // its turn ended, on the denial, so its report goes to the agent that hired it now.
+            if let Some(hirer) = self.report(id).await? {
+                self.wake(hirer).await?;
+            }
+            return Ok(());
+        }
+
+        self.check_ready(id, &session.provider).await?;
+        let reservation = self.reserve(id)?;
+        let waiting = call_id.clone();
+        let cleared = self
+            .db
+            .call(move |conn| {
+                let tx = conn.transaction()?;
+                let cleared = sessions::clear_awaiting(&tx, id, &waiting)?;
+                if cleared {
+                    sessions::attended(&tx, id)?;
+                    chat_store::begin_turn(&tx, id, TurnKind::Messages)?;
+                }
+                tx.commit()?;
+                Ok(cleared)
+            })
+            .await?;
+        if !cleared {
+            return Err(SessionError::NotWaiting);
+        }
+        let allowed = Allowed {
+            call_id,
+            agent: None,
+            note: None,
+            hired: session.parent_id.is_some(),
+        };
+        self.launch(reservation, id, Start::Approved(allowed));
+        Ok(())
+    }
+
+    /// Run anyway on the sentinel reviewer's denial of call `call_id` (`sentinel::run_anyway`):
+    /// stores a message asking the model to make the call again, and starts a turn on it, as
+    /// `send` does; the same call then runs once without review. `Invalid` when the call has no
+    /// such denial on the branch on screen, or Run anyway was already chosen on it.
+    pub async fn run_anyway(
+        self: &Arc<Self>,
+        user: UserId,
+        id: i64,
+        call_id: String,
+    ) -> Result<ChatEntry, SessionError> {
+        let session = self.owned(user, id).await?;
+        self.check_ready(id, &session.provider).await?;
+        let reservation = self.reserve(id)?;
+        let (context, unread) = self.session_context(id).await?;
+        let entry = self
+            .db
+            .call(move |conn| {
+                let tx = conn.transaction()?;
+                let Some(tool) = sentinel::run_anyway(&tx, id, &call_id)? else {
+                    return Ok(Err(SessionError::Invalid(format!(
+                        "no denied call {call_id} to run anyway"
+                    ))));
+                };
+                chat_store::repair(&tx, id)?;
+                let text = format!(
+                    "Run anyway: I allow the {tool} call you were denied. Make it again, exactly \
+                     as before."
+                );
+                let entry = chat_store::insert_user(&tx, id, &text, None)?;
+                chat_store::refresh_context(&tx, id, context, unread)?;
+                sessions::touch(&tx, id)?;
+                sessions::attended(&tx, id)?;
+                chat_store::begin_turn(&tx, id, TurnKind::Messages)?;
+                tx.commit()?;
+                Ok(Ok(entry))
+            })
+            .await??;
+        self.launch(reservation, id, Start::Message);
+        Ok(entry)
+    }
+
+    /// Compacts the branch on screen now (`Start::Compact`): a turn that only writes the summary,
+    /// as one does when the conversation nears the model's window. `focus`: what the summary
+    /// should keep, at most `compaction::MAX_FOCUS_CHARS`. Refused while a turn runs or a call
+    /// waits for a decision; an interrupted turn is repaired first, as `send` does.
+    pub async fn compact(
+        self: &Arc<Self>,
+        user: UserId,
+        id: i64,
+        focus: Option<String>,
+    ) -> Result<(), SessionError> {
+        let session = self.owned(user, id).await?;
+        on_harness(&session.provider, "compacting by hand: it compacts itself")?;
+        let focus = focus.filter(|focus| !focus.trim().is_empty());
+        if focus
+            .as_ref()
+            .is_some_and(|focus| focus.chars().count() > compaction::MAX_FOCUS_CHARS)
+        {
+            return Err(SessionError::Invalid(format!(
+                "focus must be at most {} characters",
+                compaction::MAX_FOCUS_CHARS
+            )));
+        }
+        if session.awaiting_approval.is_some() {
+            return Err(SessionError::AwaitingDecision);
+        }
+        self.check_ready(id, &session.provider).await?;
+        let reservation = self.reserve(id)?;
+        self.db
+            .call(move |conn| {
+                let tx = conn.transaction()?;
+                chat_store::repair(&tx, id)?;
+                sessions::touch(&tx, id)?;
+                // A compaction alone takes no messages: one sent meanwhile starts its own turn
+                // after.
+                chat_store::begin_turn(&tx, id, TurnKind::Compaction)?;
+                tx.commit()
+            })
+            .await?;
+        self.launch(reservation, id, Start::Compact(focus));
+        Ok(())
+    }
+
+    /// Puts the branch through `entry` (one of a user message's versions) on screen, continuing
+    /// from its newest entry, and returns the session as it now is. Refused while a turn runs or a
+    /// tool call waits for a decision: either belongs to the branch on screen.
+    pub async fn show_branch(
+        self: &Arc<Self>,
+        user: UserId,
+        id: i64,
+        entry: i64,
+    ) -> Result<SessionState, SessionError> {
+        let session = self.owned(user, id).await?;
+        on_harness(&session.provider, "another branch")?;
+        let held = self.reserve(id)?;
+        let shown = self
+            .db
+            .call(move |conn| {
+                let tx = conn.transaction()?;
+                // Read under the hold: no turn can start and set a wait meanwhile.
+                match sessions::get(&tx, user, id)? {
+                    None => return Ok(Err(SessionError::NotFound)),
+                    Some(session) if session.awaiting_approval.is_some() => {
+                        return Ok(Err(SessionError::AwaitingDecision));
+                    }
+                    Some(_) => {}
+                }
+                if !chat_store::is_user_entry(&tx, id, entry)? {
+                    return Ok(Err(no_such_message(entry)));
+                }
+                chat_store::show_branch(&tx, id, entry)?;
+                tx.commit()?;
+                Ok(Ok(()))
+            })
+            .await?;
+        drop(held);
+        shown?;
+        self.state(user, id, None).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::Method;
+    use serde_json::Value;
+
+    use super::*;
+    use crate::chat::test_support::{
+        SEARCH, SESSION, app, app_as, assert_valid, awaiting, call, calls_reply, dangling_call,
+        decide_call, decision, decision_uri, delta, fill, gated, harness, inference_at,
+        keyless_openrouter, kinds, messages_uri, notice_text, patch_tools, priced_harness, queue,
+        results, streams_then_holds, team_of, text_reply, texts, timed, vendor_model_prices,
+        wait_on, waiting,
+    };
+    use crate::chat_completions::fake::FakeEndpoint;
+    use crate::sessions::tests::{insert_user, owner};
+
+    /// Machines for a test chat: this computer serves the system's temp folder.
+    fn temp_machines(db: &Db) -> Arc<Machines> {
+        Arc::new(Machines::new(db.clone(), Some(std::env::temp_dir().into())))
+    }
+
+    #[tokio::test]
+    async fn start_repairs_a_dangling_tool_call_before_storing_the_new_message() {
+        let h = harness(vec![text_reply("recovered")]).await;
+        h.db.call(|conn| {
+            chat_store::insert_user(conn, SESSION, "old", None)?;
+            chat_store::insert_assistant(conn, SESSION, None, "openrouter", None, &dangling_call())
+        })
+        .await
+        .unwrap();
+
+        let entries = h.say("new").await;
+        assert_eq!(
+            kinds(&entries),
+            [
+                "user",
+                "assistant",
+                "tool_result",
+                "notice",
+                "user",
+                "assistant"
+            ]
+        );
+        assert_valid(&entries);
+        // The request the API got is valid too: the dangling call is followed by its result.
+        let messages = h.request_messages(0);
+        assert_eq!(messages[2]["role"], "assistant");
+        assert_eq!(messages[3]["role"], "tool");
+        assert_eq!(messages[3]["tool_call_id"], "x");
+        assert_eq!(messages[4]["content"], "new");
+    }
+
+    // Sessions.
+
+    #[tokio::test]
+    async fn blank_and_oversized_messages_are_400_and_store_nothing() {
+        let h = harness(vec![text_reply("ok")]).await;
+        let app = app(&h);
+        for text in ["", "  \n\t", &"x".repeat(MAX_USER_CHARS + 1)] {
+            let (status, body) = call(
+                &app,
+                Method::POST,
+                &messages_uri(SESSION),
+                Some(json!({ "text": text })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(body["error"].is_string());
+        }
+        // The limit counts characters: 20,000 four-byte characters are fine.
+        let (status, _) = call(
+            &app,
+            Method::POST,
+            &messages_uri(SESSION),
+            Some(json!({ "text": "🦀".repeat(MAX_USER_CHARS) })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        h.chat.wait_for_turn(SESSION).await;
+        // The three rejected messages stored nothing: the accepted one and its reply are all
+        // there is.
+        assert_eq!(kinds(&h.transcript().await), ["user", "assistant"]);
+    }
+
+    #[tokio::test]
+    async fn without_a_key_sending_and_creating_are_503_and_store_nothing() {
+        let fake = FakeEndpoint::start(vec![]).await;
+        let db = Db::open_in_memory().unwrap();
+        let machines = temp_machines(&db);
+        let chat = Arc::new(Chat::new(
+            db.clone(),
+            inference_at(&fake, Keys::detached(&[]), Arc::clone(&machines)),
+            keyless_openrouter(),
+            machines,
+            DEFAULT_MAX_TURNS,
+        ));
+        let user = db
+            .call(|conn| {
+                let user = insert_user(conn, "ann@example.com");
+                sessions::create(
+                    conn,
+                    owner(conn, user),
+                    "t",
+                    "a/b",
+                    &Default::default(),
+                    "openrouter",
+                    CallOptions::default(),
+                )?;
+                Ok(user)
+            })
+            .await
+            .unwrap();
+        let app = routes()
+            .layer(Extension(team_of(&db, user)))
+            .layer(Extension(user))
+            .with_state(chat);
+
+        let (status, body) = call(
+            &app,
+            Method::POST,
+            &messages_uri(1),
+            Some(json!({ "text": "hi" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        // The message says where to add the key.
+        let message = body["error"].as_str().unwrap();
+        assert_eq!(
+            message,
+            "No OpenRouter API key: add one in Settings → Providers."
+        );
+        let (status, _) = call(
+            &app,
+            Method::POST,
+            "/sessions",
+            Some(json!({ "text": "hi", "model": null })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+        let (_, listed) = call(&app, Method::GET, "/sessions", None).await;
+        assert_eq!(
+            listed.as_array().unwrap().len(),
+            1,
+            "no session was created"
+        );
+        let entries = db
+            .call(|conn| chat_store::entries(conn, 1, None))
+            .await
+            .unwrap();
+        assert!(entries.is_empty());
+        assert!(fake.seen().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_second_message_while_a_turn_runs_is_queued_and_its_answer_comes_next() {
+        let g = gated(vec![text_reply("done"), text_reply("and the second")]);
+        let h = harness(g.replies).await;
+        let app = app(&h);
+        let uri = format!("/sessions/{SESSION}");
+
+        let (status, body) = call(
+            &app,
+            Method::POST,
+            &messages_uri(SESSION),
+            Some(json!({ "text": "first" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(body["kind"], "started");
+        assert_eq!(body["entry"]["kind"], "user");
+        assert_eq!(body["entry"]["text"], "first");
+
+        // Sent once the first call is under way; sent before, it would go out with that call.
+        g.arrived.wait(0).await;
+        let (status, body) = call(
+            &app,
+            Method::POST,
+            &messages_uri(SESSION),
+            Some(json!({ "text": "second" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(body["kind"], "queued");
+        assert_eq!(body["message"]["text"], "second");
+        let (_, state) = call(&app, Method::GET, &uri, None).await;
+        assert_eq!(state["session"]["running"], true);
+        assert_eq!(state["session"]["model"], "vendor/model");
+        assert_eq!(state["queued"], json!([body["message"]]));
+        assert_eq!(
+            state["entries"].as_array().unwrap().len(),
+            2,
+            "queued, not stored: there are the first message and its system prompt"
+        );
+        let (_, listed) = call(&app, Method::GET, "/sessions", None).await;
+        assert_eq!(listed[0]["running"], true);
+
+        // The first answer comes; the turn goes on with the queued message instead of ending.
+        g.gates[0].notify_one();
+        g.arrived.wait(1).await;
+        assert_eq!(
+            h.request_messages(1).last().unwrap(),
+            &json!({ "role": "user", "content": "second" })
+        );
+        g.gates[1].notify_one();
+        h.chat.wait_for_turn(SESSION).await;
+        let (_, state) = call(&app, Method::GET, &uri, None).await;
+        assert_eq!(state["session"]["running"], false);
+        assert_eq!(state["queued"], json!([]));
+        let entries = state["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 5);
+        assert_eq!(entries[3]["text"], "second");
+        assert_eq!(entries[4]["text"], "and the second");
+        // The wire shape the UI relies on. A system entry shows its snapshot, without file texts.
+        assert_eq!(entries[1]["kind"], "system");
+        assert!(entries[1]["text"].as_str().unwrap().starts_with("You are"));
+        // A plain chat on the server isn't told of any Director, its computer included.
+        assert!(!entries[1]["text"].as_str().unwrap().contains("Director"));
+        let snapshot = &entries[1]["snapshot"];
+        assert_eq!(snapshot["computer"], context::THIS_COMPUTER);
+        assert_eq!(snapshot["folders"], json!([]));
+        assert_eq!(snapshot["tools"], true);
+        assert_eq!(snapshot["date"].as_str().unwrap().len(), 10);
+        assert!(snapshot.get("texts").is_none());
+        assert_eq!(entries[2]["kind"], "assistant");
+        assert_eq!(entries[2]["cost"], 12_500);
+        assert_eq!(entries[2]["tool_calls"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn a_message_queued_mid_turn_reaches_the_model_after_the_tool_results() {
+        let g = gated(vec![
+            calls_reply(&[("c1", "history_search", SEARCH)]),
+            text_reply("Noted, and done."),
+        ]);
+        let h = harness(g.replies).await;
+        h.chat
+            .send(h.user, SESSION, "work it out".into(), None)
+            .await
+            .unwrap();
+        g.arrived.wait(0).await;
+        queue(&h, "and say how many").await;
+        g.gates[0].notify_one();
+        g.arrived.wait(1).await;
+        g.gates[1].notify_one();
+        h.chat.wait_for_turn(SESSION).await;
+
+        let second = h.request_messages(1);
+        let tail: Vec<&str> = second[second.len() - 2..]
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(tail, ["tool", "user"]);
+        assert_eq!(second.last().unwrap()["content"], "and say how many");
+        assert_eq!(
+            kinds(&h.transcript().await),
+            ["user", "assistant", "tool_result", "user", "assistant"]
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_leaves_queued_messages_for_the_next_one_which_stores_them_first() {
+        let h = harness(vec![
+            streams_then_holds(&[delta(json!({ "content": "Wor" }))]),
+            text_reply("Both, then."),
+        ])
+        .await;
+        h.chat
+            .send(h.user, SESSION, "first".into(), None)
+            .await
+            .unwrap();
+        h.streamed(SESSION, "Wor").await;
+        queue(&h, "later").await;
+        h.chat.stop(h.user, SESSION).await.unwrap();
+        h.ended(SESSION).await;
+
+        let state = h.chat.state(h.user, SESSION, None).await.unwrap();
+        let queued: Vec<&str> = state.queued.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(queued, ["later"]);
+        h.say("next").await;
+
+        let messages = h.request_messages(1);
+        let users: Vec<&str> = messages
+            .iter()
+            .filter(|m| m["role"] == "user")
+            .map(|m| m["content"].as_str().unwrap())
+            .collect();
+        assert_eq!(users, ["first", "later", "next"]);
+        let state = h.chat.state(h.user, SESSION, None).await.unwrap();
+        assert!(state.queued.is_empty());
+    }
+
+    /// The queue is stored: a message queued for a turn the process died in (its task aborted, so
+    /// nothing marked the turn ended) is there after a restart, a new `Chat` on the same database,
+    /// and goes to the model ahead of the next message, which starts a turn though the session is
+    /// still marked as running one.
+    #[tokio::test]
+    async fn a_message_queued_before_a_crash_reaches_the_model_with_the_next_message() {
+        let mut h = harness(vec![
+            streams_then_holds(&[delta(json!({ "content": "Wor" }))]),
+            text_reply("Both, then."),
+        ])
+        .await;
+        h.chat
+            .send(h.user, SESSION, "first".into(), None)
+            .await
+            .unwrap();
+        h.streamed(SESSION, "Wor").await;
+        queue(&h, "later").await;
+        let Some(TurnState::Running { task, .. }) = h.chat.lock().sessions.remove(&SESSION) else {
+            panic!("the turn is running");
+        };
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+
+        h.chat = Arc::new(
+            Chat::new(
+                h.db.clone(),
+                Arc::clone(&h.chat.inference),
+                keyless_openrouter(),
+                Arc::clone(&h.chat.env.machines),
+                DEFAULT_MAX_TURNS,
+            )
+            .with_limits(h.chat.env.limits),
+        );
+        let state = h.chat.state(h.user, SESSION, None).await.unwrap();
+        let queued: Vec<&str> = state.queued.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(queued, ["later"]);
+        let entries = h.say("next").await;
+
+        let messages = h.request_messages(1);
+        let users: Vec<&str> = messages
+            .iter()
+            .filter(|m| m["role"] == "user")
+            .map(|m| m["content"].as_str().unwrap())
+            .collect();
+        assert_eq!(users, ["first", "later", "next"]);
+        assert_eq!(
+            kinds(&entries),
+            ["user", "notice", "user", "user", "assistant"]
+        );
+        let state = h.chat.state(h.user, SESSION, None).await.unwrap();
+        assert!(state.queued.is_empty());
+    }
+
+    /// A compaction asked for by hand takes no messages: one sent while it runs is refused as a
+    /// busy chat, not queued where nothing would take it.
+    #[tokio::test]
+    async fn a_message_during_a_compaction_by_hand_is_not_queued_for_it() {
+        let long = "a".repeat(100_000);
+        let g = gated(vec![
+            text_reply(&long),
+            text_reply("ok"),
+            text_reply("Summary."),
+        ]);
+        g.gates[0].notify_one();
+        g.gates[1].notify_one();
+        let h = harness(g.replies).await;
+        h.say("first").await;
+        h.say("second").await;
+        h.chat.compact(h.user, SESSION, None).await.unwrap();
+        g.arrived.wait(2).await;
+
+        let sent = h.chat.send(h.user, SESSION, "meanwhile".into(), None).await;
+        assert!(matches!(sent, Err(SessionError::Busy)), "{sent:?}");
+        // "This chat": every chat is the Director's.
+        assert_eq!(
+            sent.unwrap_err().status_and_message().unwrap(),
+            (
+                StatusCode::CONFLICT,
+                "this chat is still working on the previous message".to_owned()
+            )
+        );
+        g.gates[2].notify_one();
+        h.chat.wait_for_turn(SESSION).await;
+        let state = h.chat.state(h.user, SESSION, None).await.unwrap();
+        assert!(state.queued.is_empty());
+        // Its end is stored, so the next start doesn't repair a turn that finished.
+        let turn: Option<String> =
+            h.db.call(|conn| {
+                conn.query_row("SELECT turn FROM chat_sessions WHERE id = 1", [], |row| {
+                    row.get(0)
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(turn, None);
+    }
+
+    /// A new chat's first turn and a turn that runs an allowed call each take the messages sent
+    /// while they run, as a turn started by a message does: every start marks its turn.
+    #[tokio::test]
+    async fn a_new_chats_first_turn_and_an_allowed_calls_turn_take_queued_messages() {
+        let g = gated(vec![
+            text_reply("hi"),
+            text_reply("and hi again"),
+            calls_reply(&[("a", "history_search", SEARCH)]),
+            text_reply("Made."),
+            text_reply("Said so."),
+        ]);
+        for i in [1, 2, 4] {
+            g.gates[i].notify_one();
+        }
+        let h = priced_harness(vendor_model_prices(), g.replies).await;
+        let queued = |id: i64, text: &'static str| {
+            let chat = Arc::clone(&h.chat);
+            let user = h.user;
+            async move {
+                match chat.send(user, id, text.into(), None).await {
+                    Ok(SendReply::Queued { .. }) => {}
+                    other => panic!("expected {text:?} queued, got {other:?}"),
+                }
+            }
+        };
+
+        let body = json!({ "text": "hello", "model": null });
+        let (status, reply) = call(&app(&h), Method::POST, "/sessions", Some(body)).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+        let new = reply["session"]["id"].as_i64().unwrap();
+        g.arrived.wait(0).await;
+        queued(new, "hello again").await;
+        g.gates[0].notify_one();
+        h.chat.wait_for_turn(new).await;
+        assert_eq!(
+            texts(&h.transcript_of(new).await),
+            ["hello", "hi", "hello again", "and hi again"]
+        );
+
+        patch_tools(
+            &h,
+            SESSION,
+            json!({ "tool_policies": { "history_search": "ask" } }),
+        )
+        .await;
+        h.say("make one").await;
+        let allow = Decision {
+            call_id: "a".into(),
+            allow: true,
+        };
+        h.chat.decide(h.user, SESSION, allow).await.unwrap();
+        g.arrived.wait(3).await;
+        queued(SESSION, "and say so").await;
+        g.gates[3].notify_one();
+        h.chat.wait_for_turn(SESSION).await;
+        // Request 0 is the price list.
+        assert_eq!(
+            h.request_messages(5).last().unwrap(),
+            &json!({ "role": "user", "content": "and say so" })
+        );
+    }
+
+    /// A queued message is taken back only through its own session.
+    #[tokio::test]
+    async fn a_queued_message_is_taken_back_only_through_its_own_session() {
+        let g = gated(vec![text_reply("one"), text_reply("two")]);
+        let h = harness(g.replies).await;
+        let other = h.new_session("vendor/model").await;
+        h.chat
+            .send(h.user, SESSION, "first".into(), None)
+            .await
+            .unwrap();
+        g.arrived.wait(0).await;
+        let message = queue(&h, "then this").await;
+        let uri = format!("/sessions/{other}/queue/{}", message.id);
+        let (status, _) = call(&app(&h), Method::DELETE, &uri, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        g.gates[0].notify_one();
+        g.gates[1].notify_one();
+        h.chat.wait_for_turn(SESSION).await;
+
+        assert_eq!(
+            texts(&h.transcript().await),
+            ["first", "one", "then this", "two"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_queued_message_taken_back_is_never_sent() {
+        let g = gated(vec![text_reply("one")]);
+        let h = harness(g.replies).await;
+        h.chat
+            .send(h.user, SESSION, "first".into(), None)
+            .await
+            .unwrap();
+        // Queued once the first call is under way; sent before, it would go out with that call.
+        g.arrived.wait(0).await;
+        let message = queue(&h, "never mind").await;
+        let uri = format!("/sessions/{SESSION}/queue/{}", message.id);
+        let (status, _) = call(&app(&h), Method::DELETE, &uri, None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = call(&app(&h), Method::DELETE, &uri, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        g.gates[0].notify_one();
+        h.chat.wait_for_turn(SESSION).await;
+
+        assert_eq!(h.fake.seen().len(), 1);
+        assert_eq!(texts(&h.transcript().await), ["first", "one"]);
+    }
+
+    /// `texts` of the entries in an API response.
+    fn json_texts(entries: &Value) -> Vec<String> {
+        entries
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry["kind"] == "user" || entry["kind"] == "assistant")
+            .map(|entry| entry["text"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn an_edit_or_a_retry_answers_on_a_new_branch_and_each_version_keeps_its_own() {
+        let h = harness(vec![
+            text_reply("one"),
+            text_reply("two"),
+            text_reply("two, again"),
+            text_reply("edited"),
+        ])
+        .await;
+        let app = app(&h);
+        h.say("first").await; // user 1, its system prompt 2, reply 3
+        h.say("second").await; // user 4, reply 5
+
+        // A retry is the same text as a new version; an edit, new text. Both fork below the
+        // system prompt, so they share it.
+        for (body, versions) in [
+            (json!({ "text": "second", "version_of": 4 }), json!([4, 6])),
+            (
+                json!({ "text": "second, edited", "version_of": 6 }),
+                json!([4, 6, 8]),
+            ),
+        ] {
+            let (status, reply) =
+                call(&app, Method::POST, &messages_uri(SESSION), Some(body)).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+            assert_eq!(reply["entry"]["versions"], versions);
+            h.chat.wait_for_turn(SESSION).await;
+        }
+
+        // The model saw the conversation up to the fork, then the new version.
+        for (n, last) in [(2, "second"), (3, "second, edited")] {
+            let messages = h.request_messages(n);
+            assert_eq!(messages.len(), 4, "system, first, one, the version");
+            assert_eq!(messages[2]["content"], "one");
+            assert_eq!(messages[3]["content"], last);
+        }
+        assert_eq!(
+            texts(&h.transcript().await),
+            ["first", "one", "second, edited", "edited"]
+        );
+
+        // Each version shows its own branch.
+        let branch_uri = format!("/sessions/{SESSION}/branch");
+        for (version, expected) in [(4, "two"), (6, "two, again"), (8, "edited")] {
+            let (status, state) = call(
+                &app,
+                Method::POST,
+                &branch_uri,
+                Some(json!({ "entry_id": version })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{state}");
+            let shown = json_texts(&state["entries"]);
+            assert_eq!(shown[3], expected);
+            assert_eq!(state["entries"][3]["versions"], json!([4, 6, 8]));
+            assert_eq!(state["session"]["running"], false);
+        }
+    }
+
+    #[tokio::test]
+    async fn versions_are_refused_while_a_turn_runs_or_a_call_waits_and_for_other_entries() {
+        let g = gated(vec![text_reply("one")]);
+        let h = harness(g.replies).await;
+        let app = app(&h);
+        let branch_uri = format!("/sessions/{SESSION}/branch");
+        let refused = |status: StatusCode, body: &Value| {
+            (
+                status,
+                body["error"].as_str().unwrap_or_default().to_owned(),
+            )
+        };
+
+        let (status, body) = call(
+            &app,
+            Method::POST,
+            &messages_uri(SESSION),
+            Some(json!({ "text": "x", "version_of": 99 })),
+        )
+        .await;
+        assert_eq!(
+            refused(status, &body),
+            (
+                StatusCode::BAD_REQUEST,
+                "no user message 99 in this session".to_owned()
+            )
+        );
+
+        h.chat
+            .send(h.user, SESSION, "first".into(), None)
+            .await
+            .unwrap();
+        g.arrived.wait(0).await;
+        for (uri, body) in [
+            (branch_uri.clone(), json!({ "entry_id": 1 })),
+            (
+                messages_uri(SESSION),
+                json!({ "text": "y", "version_of": 1 }),
+            ),
+        ] {
+            let (status, _) = call(&app, Method::POST, &uri, Some(body)).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{uri} while running");
+        }
+        g.gates[0].notify_one();
+        h.chat.wait_for_turn(SESSION).await;
+
+        // A reply is not a message with versions.
+        let (status, _) = call(
+            &app,
+            Method::POST,
+            &branch_uri,
+            Some(json!({ "entry_id": 2 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        h.db.call(|conn| sessions::set_awaiting(conn, SESSION, "c", None))
+            .await
+            .unwrap();
+        let (status, body) = call(
+            &app,
+            Method::POST,
+            &branch_uri,
+            Some(json!({ "entry_id": 1 })),
+        )
+        .await;
+        assert_eq!(
+            refused(status, &body),
+            (
+                StatusCode::CONFLICT,
+                "a tool call is waiting for your decision; allow or deny it first".to_owned()
+            )
+        );
+        assert_eq!(texts(&h.transcript().await), ["first", "one"]);
+    }
+
+    #[tokio::test]
+    async fn an_edit_while_a_call_waits_answers_it_on_the_old_branch() {
+        let h = harness(vec![
+            calls_reply(&[("a", "history_search", SEARCH)]),
+            text_reply("fresh"),
+        ])
+        .await;
+        patch_tools(
+            &h,
+            SESSION,
+            json!({ "tool_policies": { "history_search": "ask" } }),
+        )
+        .await;
+        h.say("work it out").await;
+        assert_eq!(awaiting(&h).await.as_deref(), Some("a"));
+
+        h.chat
+            .send(h.user, SESSION, "never mind".into(), Some(1))
+            .await
+            .unwrap();
+        h.chat.wait_for_turn(SESSION).await;
+        assert_eq!(awaiting(&h).await, None);
+        assert_eq!(texts(&h.transcript().await), ["never mind", "fresh"]);
+        // The new branch starts afresh: the model saw only the edit.
+        assert_eq!(h.request_messages(1).len(), 2);
+
+        // The old branch's call was answered, the way a new message answers it.
+        let old = h.chat.show_branch(h.user, SESSION, 1).await.unwrap();
+        assert_eq!(
+            results(&old.entries),
+            [(
+                "a".to_owned(),
+                "not run: the user sent a message instead of approving it".to_owned(),
+                true
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn compact_by_hand_summarizes_with_the_focus_asked_for() {
+        let long = "a".repeat(100_000);
+        let h = harness(vec![
+            text_reply(&long),
+            text_reply("ok"),
+            text_reply("Summary."),
+        ])
+        .await;
+        h.say("first").await;
+        h.say("second").await;
+        let app = app(&h);
+        let uri = format!("/sessions/{SESSION}/compact");
+
+        let too_much = json!({ "focus": "x".repeat(compaction::MAX_FOCUS_CHARS + 1) });
+        let (status, _) = call(&app, Method::POST, &uri, Some(too_much)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let focus = json!({ "focus": "the plan" });
+        let (status, _) = call(&app, Method::POST, &uri, Some(focus)).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        h.chat.wait_for_turn(SESSION).await;
+
+        let request = h.request_messages(2);
+        assert!(
+            request[1]["content"]
+                .as_str()
+                .unwrap()
+                .ends_with("</conversation>\n\nAdditional focus: the plan")
+        );
+        let kinds = kinds(&h.full_transcript_of(SESSION).await);
+        assert_eq!(kinds[kinds.len() - 2..], ["compaction", "system"]);
+    }
+
+    #[tokio::test]
+    async fn a_message_after_compacting_by_hand_is_no_interruption() {
+        let long = "a".repeat(100_000);
+        let h = harness(vec![
+            text_reply(&long),
+            text_reply("ok"),
+            text_reply("Summary."),
+            text_reply("done"),
+        ])
+        .await;
+        h.say("first").await;
+        h.say("second").await;
+        let uri = format!("/sessions/{SESSION}/compact");
+        let (status, _) = call(&app(&h), Method::POST, &uri, Some(json!({}))).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        h.chat.wait_for_turn(SESSION).await;
+        h.say("third").await;
+
+        let kinds = kinds(&h.full_transcript_of(SESSION).await);
+        assert_eq!(
+            kinds[kinds.len() - 4..],
+            ["compaction", "system", "user", "assistant"]
+        );
+    }
+
+    #[tokio::test]
+    async fn compacting_a_short_chat_says_there_is_nothing_to_compact() {
+        let h = harness(vec![text_reply("hi")]).await;
+        h.say("hello").await;
+        let uri = format!("/sessions/{SESSION}/compact");
+        let (status, _) = call(&app(&h), Method::POST, &uri, Some(json!({}))).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        h.chat.wait_for_turn(SESSION).await;
+
+        let entries = h.transcript().await;
+        assert!(
+            notice_text(entries.last().unwrap()).starts_with("Nothing to compact yet"),
+            "{entries:?}"
+        );
+        assert_eq!(h.fake.seen().len(), 1, "no summary call");
+    }
+
+    #[tokio::test]
+    async fn sending_moves_updated_at_and_the_list_is_newest_first() {
+        let h = harness(vec![text_reply("x")]).await;
+        let other = h.new_session("vendor/model").await;
+        let app = app(&h);
+        h.db.call(|conn| {
+            conn.execute(
+                "UPDATE chat_sessions SET updated_at = '2020-01-01T00:00:00.000Z'",
+                [],
+            )?;
+            conn.execute(
+                "UPDATE chat_sessions SET updated_at = '2021-01-01T00:00:00.000Z' WHERE id = 2",
+                [],
+            )
+        })
+        .await
+        .unwrap();
+        let (_, listed) = call(&app, Method::GET, "/sessions", None).await;
+        let ids: Vec<i64> = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(ids, [other, SESSION]);
+
+        h.say("hello").await;
+        let (_, listed) = call(&app, Method::GET, "/sessions", None).await;
+        assert_eq!(listed[0]["id"], SESSION);
+        assert!(listed[0]["updated_at"].as_str().unwrap() > "2022");
+        assert_eq!(listed[1]["updated_at"], "2021-01-01T00:00:00.000Z");
+    }
+
+    #[tokio::test]
+    async fn allowing_a_waiting_call_runs_it_and_the_rest_and_a_second_ask_stops_again() {
+        let h = harness(vec![
+            calls_reply(&[
+                ("a", "history_search", SEARCH),
+                ("b", "usage_openrouter_credits", "{}"),
+                ("c", "history_search", r#"{"pattern":"y"}"#),
+            ]),
+            text_reply("Nothing compacted."),
+        ])
+        .await;
+        patch_tools(
+            &h,
+            SESSION,
+            json!({ "tool_policies": { "history_search": "ask" } }),
+        )
+        .await;
+
+        // The first ask stops the turn before anything ran.
+        let entries = h.say("work them out").await;
+        assert_eq!(kinds(&entries), ["user", "assistant"]);
+        assert_eq!(awaiting(&h).await.as_deref(), Some("a"));
+
+        // Allowing `a` runs it, then `b` (allowed by its policy), then `c` asks.
+        decide_call(&h, "a", true).await;
+        let entries = h.transcript().await;
+        assert_eq!(
+            kinds(&entries),
+            ["user", "assistant", "tool_result", "tool_result"]
+        );
+        let nothing = tools::NOTHING_COMPACTED.to_owned();
+        assert_eq!(results(&entries)[0], ("a".into(), nothing.clone(), false));
+        // `b` ran (it has a time), though with no OpenRouter key its answer is an error.
+        assert_eq!(timed(&entries), [("a", true), ("b", true)]);
+        assert_eq!(awaiting(&h).await.as_deref(), Some("c"));
+        assert_eq!(h.fake.seen().len(), 1, "still no second model call");
+
+        // Allowing `c` runs it and the model goes on, seeing all three results in order.
+        decide_call(&h, "c", true).await;
+        let entries = h.transcript().await;
+        assert_eq!(
+            kinds(&entries),
+            [
+                "user",
+                "assistant",
+                "tool_result",
+                "tool_result",
+                "tool_result",
+                "assistant"
+            ]
+        );
+        assert_valid(&entries);
+        assert_eq!(awaiting(&h).await, None);
+        assert_eq!(results(&entries)[2], ("c".into(), nothing, false));
+        let second = h.request_messages(1);
+        let tool_ids: Vec<&str> = second
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .map(|m| m["tool_call_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(tool_ids, ["a", "b", "c"]);
+        assert_eq!(second.last().unwrap()["role"], "tool");
+        assert_eq!(h.fake.seen().len(), 2);
+
+        // An answered decision can't be given again.
+        let again = Decision {
+            call_id: "c".into(),
+            allow: true,
+        };
+        assert!(matches!(
+            h.chat.decide(h.user, SESSION, again).await,
+            Err(SessionError::NotWaiting)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_resumed_turn_gets_a_fresh_model_call_budget() {
+        let mut script = vec![calls_reply(&[("ask", "history_search", SEARCH)])];
+        script.extend(
+            (0..=TURN_LIMITS.model_calls)
+                .map(|i| calls_reply(&[(&format!("g{i}"), "usage_openrouter_credits", "{}")])),
+        );
+        let h = harness(script).await;
+        patch_tools(
+            &h,
+            SESSION,
+            json!({ "tool_policies": { "history_search": "ask" } }),
+        )
+        .await;
+        h.say("go").await;
+        assert_eq!(h.fake.seen().len(), 1);
+
+        decide_call(&h, "ask", true).await;
+        // The resumed turn made its own 200 model calls before it gave up.
+        assert_eq!(h.fake.seen().len(), 1 + TURN_LIMITS.model_calls);
+        let entries = h.transcript().await;
+        assert!(notice_text(entries.last().unwrap()).contains("200 model calls"));
+        assert_valid(&entries);
+    }
+
+    #[tokio::test]
+    async fn an_approved_call_is_still_refused_if_its_toolset_was_hidden_meanwhile() {
+        let h = harness(vec![
+            calls_reply(&[("a", "history_search", SEARCH)]),
+            text_reply("Couldn't."),
+        ])
+        .await;
+        patch_tools(
+            &h,
+            SESSION,
+            json!({ "tool_policies": { "history_search": "ask" } }),
+        )
+        .await;
+        h.say("go").await;
+        patch_tools(&h, SESSION, json!({ "hidden_toolsets": ["history"] })).await;
+        decide_call(&h, "a", true).await;
+
+        let entries = h.transcript().await;
+        assert_eq!(
+            results(&entries)[0].1,
+            "history_search isn't offered in this session"
+        );
+        assert_valid(&entries);
+    }
+
+    #[tokio::test]
+    async fn denying_a_waiting_call_answers_it_and_the_rest_without_a_model_call() {
+        let h = harness(vec![
+            calls_reply(&[
+                ("a", "history_search", SEARCH),
+                ("b", "usage_openrouter_credits", "{}"),
+            ]),
+            text_reply("Understood."),
+        ])
+        .await;
+        patch_tools(
+            &h,
+            SESSION,
+            json!({ "tool_policies": { "history_search": "ask" } }),
+        )
+        .await;
+        h.say("work it out").await;
+
+        let status = call(
+            &app(&h),
+            Method::POST,
+            &format!("/sessions/{SESSION}/decision"),
+            Some(json!({ "call_id": "a", "allow": false })),
+        )
+        .await
+        .0;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        let entries = h.transcript().await;
+        assert_eq!(
+            kinds(&entries),
+            ["user", "assistant", "tool_result", "tool_result", "notice"]
+        );
+        assert_eq!(notice_text(&entries[4]), "Stopped: a tool call was denied.");
+        let got = results(&entries);
+        assert_eq!(got[0], ("a".into(), "Denied by the user.".into(), true));
+        assert_eq!(
+            got[1],
+            (
+                "b".into(),
+                "not run: an earlier call was denied".into(),
+                true
+            )
+        );
+        assert_eq!(timed(&entries), [("a", false), ("b", false)]);
+        assert_valid(&entries);
+        assert_eq!(awaiting(&h).await, None);
+        assert_eq!(h.chat.running_turns(), 0);
+        assert_eq!(h.fake.seen().len(), 1, "a denial makes no model call");
+
+        // The user's next message goes on from there, and the model sees the denial. The denial
+        // is a clean end, so the message doesn't add an "interrupted" notice.
+        let entries = h.say("do something else").await;
+        assert_eq!(
+            kinds(&entries),
+            [
+                "user",
+                "assistant",
+                "tool_result",
+                "tool_result",
+                "notice",
+                "user",
+                "assistant"
+            ]
+        );
+        let sent = h.request_messages(1);
+        let tool_messages: Vec<&str> = sent
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .map(|m| m["content"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            tool_messages,
+            ["Denied by the user.", "not run: an earlier call was denied"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_message_while_waiting_answers_the_waiting_calls_as_not_approved() {
+        let h = harness(vec![
+            calls_reply(&[
+                ("a", "history_search", SEARCH),
+                ("b", "usage_openrouter_credits", "{}"),
+                ("c", "history_search", SEARCH),
+            ]),
+            text_reply("Sure, something else."),
+        ])
+        .await;
+        patch_tools(
+            &h,
+            SESSION,
+            json!({ "tool_policies": { "usage_openrouter_credits": "ask" } }),
+        )
+        .await;
+        h.say("check the budget").await;
+        assert_eq!(awaiting(&h).await.as_deref(), Some("b"));
+
+        let entries = h.say("never mind").await;
+        // `a` ran before the ask; `b` and `c` are "not approved"; no "interrupted" notice.
+        assert_eq!(
+            kinds(&entries),
+            [
+                "user",
+                "assistant",
+                "tool_result",
+                "tool_result",
+                "tool_result",
+                "user",
+                "assistant"
+            ]
+        );
+        let got = results(&entries);
+        assert!(!got[0].2);
+        for (_, output, is_error) in &got[1..] {
+            assert!(*is_error);
+            assert_eq!(
+                output,
+                "not run: the user sent a message instead of approving it"
+            );
+        }
+        assert_valid(&entries);
+        assert_eq!(awaiting(&h).await, None);
+        let roles: Vec<String> = h
+            .request_messages(1)
+            .iter()
+            .map(|m| m["role"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            roles,
+            [
+                "system",
+                "user",
+                "assistant",
+                "tool",
+                "tool",
+                "tool",
+                "user"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_decision_on_a_missing_or_foreign_session_is_404() {
+        let h = harness(vec![]).await;
+        wait_on(&h, SESSION, "a").await;
+        let bob =
+            h.db.call(|conn| Ok(insert_user(conn, "bob@example.com")))
+                .await
+                .unwrap();
+        for (app, session) in [(app_as(&h, bob), SESSION), (app(&h), 999)] {
+            for allow in [true, false] {
+                let (status, body) = call(
+                    &app,
+                    Method::POST,
+                    &decision_uri(session),
+                    decision("a", allow),
+                )
+                .await;
+                assert_eq!(status, StatusCode::NOT_FOUND);
+                assert_eq!(body["error"], "no such session");
+            }
+        }
+        assert_eq!(awaiting(&h).await.as_deref(), Some("a"), "nothing changed");
+        assert!(h.fake.seen().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_decision_for_another_call_or_a_session_that_isnt_waiting_is_409_and_changes_nothing()
+    {
+        let h = harness(vec![]).await;
+        let app = app(&h);
+        // Not waiting at all.
+        for allow in [true, false] {
+            let (status, _) = call(
+                &app,
+                Method::POST,
+                &decision_uri(SESSION),
+                decision("a", allow),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT);
+        }
+        // Waiting on `a`, answered for `b`.
+        wait_on(&h, SESSION, "a").await;
+        for allow in [true, false] {
+            let (status, body) = call(
+                &app,
+                Method::POST,
+                &decision_uri(SESSION),
+                decision("b", allow),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert!(body["error"].as_str().unwrap().contains("isn't waiting"));
+        }
+        assert_eq!(awaiting(&h).await.as_deref(), Some("a"));
+        assert!(h.transcript().await.is_empty());
+        assert_eq!(h.chat.running_turns(), 0);
+        assert!(h.fake.seen().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_decision_while_a_turn_runs_is_409_and_leaves_the_wait_alone() {
+        let g = gated(vec![text_reply("done")]);
+        let h = harness(g.replies).await;
+        let app = app(&h);
+        h.chat
+            .send(h.user, SESSION, "go".into(), None)
+            .await
+            .unwrap();
+        g.arrived.wait(0).await;
+        // A turn sets the wait just before it ends; an answer in that gap must wait its turn.
+        wait_on(&h, SESSION, "a").await;
+        for allow in [true, false] {
+            let (status, _) = call(
+                &app,
+                Method::POST,
+                &decision_uri(SESSION),
+                decision("a", allow),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT);
+        }
+        assert_eq!(awaiting(&h).await.as_deref(), Some("a"));
+        g.gates[0].notify_one();
+        h.chat.wait_idle().await;
+    }
+
+    #[tokio::test]
+    async fn allowing_without_a_key_is_503_but_denying_needs_none() {
+        let fake = FakeEndpoint::start(vec![]).await;
+        let db = Db::open_in_memory().unwrap();
+        let machines = temp_machines(&db);
+        let chat = Arc::new(Chat::new(
+            db.clone(),
+            inference_at(&fake, Keys::detached(&[]), Arc::clone(&machines)),
+            keyless_openrouter(),
+            machines,
+            DEFAULT_MAX_TURNS,
+        ));
+        let user = db
+            .call(|conn| {
+                let user = insert_user(conn, "ann@example.com");
+                sessions::create(
+                    conn,
+                    owner(conn, user),
+                    "t",
+                    "a/b",
+                    &Default::default(),
+                    "openrouter",
+                    CallOptions::default(),
+                )?;
+                chat_store::insert_user(conn, 1, "go", None)?;
+                conn.execute(
+                    "INSERT INTO chat_entries (session_id, kind, model, tool_calls)
+                     VALUES (1, 'assistant', 'm',
+                             '[{\"id\":\"a\",\"name\":\"get_budget\",\"arguments\":\"{}\"}]')",
+                    [],
+                )?;
+                sessions::set_awaiting(conn, 1, "a", None)?;
+                Ok(user)
+            })
+            .await
+            .unwrap();
+        let app = routes()
+            .layer(Extension(team_of(&db, user)))
+            .layer(Extension(user))
+            .with_state(chat);
+
+        let (status, body) = call(&app, Method::POST, &decision_uri(1), decision("a", true)).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap()
+                .contains("No OpenRouter API key")
+        );
+        let waiting: Option<String> = db
+            .call(|conn| {
+                conn.query_row("SELECT awaiting_call_id FROM chat_sessions", [], |r| {
+                    r.get(0)
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(waiting.as_deref(), Some("a"), "the refusal kept the wait");
+
+        let (status, _) = call(&app, Method::POST, &decision_uri(1), decision("a", false)).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(fake.seen().is_empty());
+    }
+
+    #[tokio::test]
+    async fn allowing_when_the_team_is_full_runs_the_call_once_a_slot_frees() {
+        let g = gated((0..5).map(|n| text_reply(&format!("t{n}"))).collect());
+        let h = harness(g.replies).await;
+        let app = app(&h);
+        let mut team = Vec::new();
+        for _ in 0..4 {
+            team.push(h.new_session("vendor/model").await);
+        }
+        fill(&h, &g.arrived, &team).await;
+        h.db.call(|conn| {
+            chat_store::insert_user(conn, SESSION, "go", None)?;
+            conn.execute(
+                "INSERT INTO chat_entries (session_id, kind, model, tool_calls)
+                 VALUES (1, 'assistant', 'm',
+                         '[{\"id\":\"a\",\"name\":\"get_budget\",\"arguments\":\"{}\"}]')",
+                [],
+            )
+        })
+        .await
+        .unwrap();
+        wait_on(&h, SESSION, "a").await;
+
+        let (status, _) = call(
+            &app,
+            Method::POST,
+            &decision_uri(SESSION),
+            decision("a", true),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        waiting(&h, SESSION).await;
+        let before = kinds(&h.transcript().await);
+        assert!(
+            !before.contains(&"tool_result"),
+            "the allowed call waits with its turn: {before:?}"
+        );
+
+        g.gates[0].notify_one();
+        g.arrived.wait(4).await;
+        let after = kinds(&h.transcript().await);
+        assert_eq!(after.last(), Some(&"tool_result"), "{after:?}");
+        for gate in &g.gates {
+            gate.notify_one();
+        }
+        h.chat.wait_idle().await;
+    }
+}
