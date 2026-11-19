@@ -1413,14 +1413,42 @@ mod tests {
     }
 
     /// The manual can't drift from the code: each example in it parses with the parser Director
-    /// reads its kind with, each tool it names is one and its tools page names them all, it names
-    /// each built-in type, and the limits it states are the constants'.
+    /// reads its kind with, each snake_case word in it is a tool, a tool's old name or a word of a
+    /// tool's parameters, its tools page names every tool, it names each built-in type, and the
+    /// limits it states are the constants'.
     #[test]
     fn the_manual_holds_to_the_code() {
         use director_machine::context as machine;
 
         use crate::tools::{self, Tool};
         use crate::{agent_types, agents, chat, compaction, context, director};
+
+        // The words a snake_case word in the manual may be besides a tool's name, so a tool that
+        // is gone fails below whatever its toolset was: each tool's parameter names and the
+        // values its lists hold (an enum's), and models_pick's result fields, which no schema has.
+        fn words_of(value: &serde_json::Value, words: &mut Vec<String>) {
+            match value {
+                serde_json::Value::Object(fields) => {
+                    for (name, value) in fields {
+                        words.push(name.clone());
+                        words_of(value, words);
+                    }
+                }
+                serde_json::Value::Array(items) => {
+                    for item in items {
+                        match item {
+                            serde_json::Value::String(text) => words.push(text.clone()),
+                            other => words_of(other, words),
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut parameter_words = vec!["from_overall".to_owned(), "workers_only".to_owned()];
+        for spec in tools::specs() {
+            words_of(&spec.parameters, &mut parameter_words);
+        }
 
         for (path, text) in MANUAL_PAGES {
             // Every fenced block is an example, its info string naming what reads it.
@@ -1446,14 +1474,15 @@ mod tests {
                 };
                 assert_eq!(parsed, Ok(()), "{path}:\n{body}");
             }
-            let toolsets: Vec<String> = tools::toolsets().into_iter().map(|set| set.id).collect();
             for word in text.split(|c: char| !(c.is_ascii_lowercase() || c == '_')) {
-                if let Some((set, _)) = word.split_once('_')
-                    && toolsets.iter().any(|id| id == set)
-                {
+                let word = word.trim_matches('_');
+                if word.contains('_') {
                     assert!(
-                        tools::toolset_of(word).is_some(),
-                        "{path} names {word}, which isn't a tool"
+                        tools::toolset_of(word).is_some()
+                            || tools::canonical(word) != word
+                            || parameter_words.iter().any(|known| known == word),
+                        "{path} names {word}, which isn't a tool, a tool's old name or a word of \
+                         a tool's parameters"
                     );
                 }
             }
