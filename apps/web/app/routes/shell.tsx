@@ -12,7 +12,7 @@ import {
   setPrefs,
   usePrefs,
 } from "../prefs";
-import { RightCorner, RightSidebar } from "../right-sidebar";
+import { RightBottomCorner, RightCorner, RightSidebar } from "../right-sidebar";
 import { SettingsDialog } from "../settings-dialog";
 import { formatDateTime } from "../format";
 import { useShell, ShellProvider } from "../shell-state";
@@ -99,6 +99,9 @@ function useAttention(waiting: number) {
  * Four rem bars on all four sides and a square in each corner. The sidebars are the left and
  * right bars; expanding one widens its column, which turns its corners into rectangles, and
  * gives it an edge to drag. Behind the page, in the same grid area, is the animated backdrop.
+ * The grid places each part by its area, so the order here is only the keyboard's: after the
+ * page come its bottom bar (a docked composer's controls) and the chat's switches in the corner,
+ * then the session sidebar, then the account corner.
  */
 function Grid({
   user,
@@ -141,24 +144,25 @@ function Grid({
       <aside id="left-sidebar" className="side left" aria-label="Navigation">
         <LeftSidebar />
       </aside>
+      {leftOpen && <SidebarEdge side="left" />}
       <Backdrop />
       <main data-fill={handle.fill ? "" : undefined}>
         <Outlet />
       </main>
-      <aside id="right-sidebar" className="side right" aria-label="Session">
-        <RightSidebar />
-      </aside>
-      {leftOpen && <SidebarEdge side="left" />}
-      {rightOpen && <SidebarEdge side="right" />}
-
-      <div className="corner bl">
-        <UserCorner user={user} storage={storage} onSettings={setSettings} />
-      </div>
       <footer className="bottombar">
         {/* A docked composer portals its config line in here. */}
         <div className="dock-slot" ref={setBottomSlot} />
       </footer>
-      <div className="corner br" />
+      <div className="corner br">
+        <RightBottomCorner />
+      </div>
+      <aside id="right-sidebar" className="side right" aria-label="Session">
+        <RightSidebar />
+      </aside>
+      {rightOpen && <SidebarEdge side="right" />}
+      <div className="corner bl">
+        <UserCorner user={user} storage={storage} onSettings={setSettings} />
+      </div>
 
       <SettingsDialog
         user={user}

@@ -1,7 +1,7 @@
 import type { Policy } from "./bindings/Policy";
 import type { ToolsetInfo } from "./bindings/ToolsetInfo";
 import { MCP_PREFIX, policyOf, useShell, type ChatView } from "./shell-state";
-import { Loaded } from "./load";
+import { Loaded, type Loadable } from "./load";
 import { Switch } from "./switch";
 
 const POLICIES: { id: Policy; label: string }[] = [
@@ -10,17 +10,10 @@ const POLICIES: { id: Policy; label: string }[] = [
   { id: "deny", label: "Deny" },
 ];
 
-/**
- * Which toolsets the model is offered, and what each tool may do when called: the built-in ones,
- * then the MCP servers' on the chat's machine, as it last reported them. The "All tools" row and
- * each toolset's row set everything below them at once; their policy shows no choice while the
- * tools below differ. A toolset of one tool has its picker on the toolset's row only. In a chat
- * with the Director they're the Director's, for every chat; a No memory chat's memory toolsets
- * stay off.
- */
-export function ToolsTab({ view }: { view: ChatView }) {
-  const { tools, reloadTools, machines } = useShell();
-  if (tools.status !== "ready") return <Loaded what="the tools" state={tools} retry={reloadTools} />;
+/** The chat's toolsets: the built-in ones, then its machine's MCP servers as last reported. */
+export function useToolsets(view: ChatView): Loadable<ToolsetInfo[]> {
+  const { tools, machines } = useShell();
+  if (tools.status !== "ready") return tools;
   const machine =
     machines.status === "ready" ? machines.data.machines.find((m) => m.id === view.machineId) : undefined;
   const mcp: ToolsetInfo[] = (machine?.mcp ?? [])
@@ -34,17 +27,42 @@ export function ToolsTab({ view }: { view: ChatView }) {
       // An MCP tool may do anything; the model's description of it isn't UI copy.
       tools: server.tools.map((name) => ({ name, summary: "", writes: true })),
     }));
-  const toolsets = [...tools.data, ...mcp];
+  return { status: "ready", data: [...tools.data, ...mcp] };
+}
+
+/** Shows or hides the toolsets `ids`, leaving the others as they are. */
+function setShown(view: ChatView, ids: readonly string[], shown: boolean) {
+  const next = new Set(view.hiddenToolsets);
+  for (const id of ids) {
+    if (shown) next.delete(id);
+    else next.add(id);
+  }
+  view.setConfig({ hiddenToolsets: [...next].sort() });
+}
+
+/** Shows (on) or hides every toolset, as the corner's Tools switch does. */
+export function setAllToolsets(view: ChatView, toolsets: readonly ToolsetInfo[], on: boolean) {
+  setShown(
+    view,
+    toolsets.map((toolset) => toolset.id),
+    on,
+  );
+}
+
+/**
+ * Which toolsets the model is offered, and what each tool may do when called (`useToolsets`).
+ * The "All tools" row and each toolset's row set everything below them at once; their policy
+ * shows no choice while the tools below differ. A toolset of one tool has its picker on the
+ * toolset's row only. In a chat with the Director they're the Director's, for every chat; a No
+ * memory chat's memory toolsets stay off. Showing or hiding them all is the corner's Tools switch.
+ */
+export function ToolsTab({ view }: { view: ChatView }) {
+  const { reloadTools } = useShell();
+  const loaded = useToolsets(view);
+  if (loaded.status !== "ready") return <Loaded what="the tools" state={loaded} retry={reloadTools} />;
+  const toolsets = loaded.data;
   const hidden = new Set(view.hiddenToolsets);
   const locked = new Set(view.lockedToolsets);
-  const setShown = (ids: string[], shown: boolean) => {
-    const next = new Set(hidden);
-    for (const id of ids) {
-      if (shown) next.delete(id);
-      else next.add(id);
-    }
-    view.setConfig({ hiddenToolsets: [...next].sort() });
-  };
   const setPolicy = (names: string[], policy: Policy) =>
     view.setConfig({ toolPolicies: Object.fromEntries(names.map((name) => [name, policy])) });
   const shared = (names: string[]): Policy | null => {
@@ -61,9 +79,7 @@ export function ToolsTab({ view }: { view: ChatView }) {
       )}
       {view.sharedTools && <p className="muted small">For every chat with the Director.</p>}
       <div className="tool-head all">
-        <Switch checked={hidden.size === 0} onChange={(on) => setShown(toolsets.map((t) => t.id), on)}>
-          <strong>All tools</strong>
-        </Switch>
+        <strong>All tools</strong>
         <PolicyPicker name="policy-all" label="All tools" value={shared(allNames)} onChange={(p) => setPolicy(allNames, p)} />
       </div>
       {toolsets.map((toolset) => {
@@ -74,7 +90,7 @@ export function ToolsTab({ view }: { view: ChatView }) {
               <Switch
                 checked={!hidden.has(toolset.id) && !locked.has(toolset.id)}
                 disabled={locked.has(toolset.id)}
-                onChange={(on) => setShown([toolset.id], on)}
+                onChange={(on) => setShown(view, [toolset.id], on)}
               >
                 <strong>{toolset.label}</strong>
                 {toolset.id.startsWith(MCP_PREFIX) && <span className="tag">MCP</span>}

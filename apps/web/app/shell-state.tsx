@@ -59,6 +59,10 @@ export interface ChatView {
    * chat with the Director.
    */
   sharedTools: boolean;
+  /** Whether the chat reaches past itself (other chats, the wiki, the notes). A draft's is its switch. */
+  memory: boolean;
+  /** Sets a draft's memory; null once the chat exists, which keeps the memory it started with. */
+  setMemory: ((on: boolean) => void) | null;
   /** Toolsets it never has, whatever the settings say: a No memory chat's (`MEMORY`). */
   lockedToolsets: string[];
   /** The folders its file tools work in; on a draft, the ones picked so far. */

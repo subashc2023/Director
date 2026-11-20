@@ -1,8 +1,10 @@
-import { PanelRightClose, PanelRightOpen, SlidersHorizontal, Wrench } from "lucide-react";
+import { Brain, BrainOff, PanelRightClose, PanelRightOpen, SlidersHorizontal, Wrench, WrenchOff } from "lucide-react";
+import { useId } from "react";
 import { openRight, setPrefs, usePrefs, type RightTab } from "./prefs";
-import { useShell } from "./shell-state";
+import { useShell, type ChatView } from "./shell-state";
 import { ConfigTab } from "./config-tab";
-import { ToolsTab } from "./tools-tab";
+import { Switch } from "./switch";
+import { setAllToolsets, ToolsTab, useToolsets } from "./tools-tab";
 import { ICON_SIZE } from "./icons";
 
 const TABS: { id: RightTab; label: string; icon: typeof Wrench }[] = [
@@ -83,3 +85,61 @@ function RightPanel({ tab }: { tab: RightTab }) {
   );
 }
 
+
+/**
+ * The bottom-right corner: what the open chat can reach, its memory and its tools, as two
+ * switches; nothing without a chat. Collapsed, the corner is one square whose glyphs show both,
+ * and which opens the switches above it, as the account corner opens its menu on the left.
+ */
+export function RightBottomCorner() {
+  const { view } = useShell();
+  const { rightOpen } = usePrefs();
+  if (view === null) return null;
+  return rightOpen ? <ReachSwitches view={view} /> : <ReachButton view={view} />;
+}
+
+/** Memory: a draft's to set; a chat keeps the one it started with. Tools: show or hide them all. */
+function ReachSwitches({ view }: { view: ChatView }) {
+  const toolsets = useToolsets(view);
+  const ready = toolsets.status === "ready" ? toolsets.data : null;
+  const setMemory = view.setMemory;
+  return (
+    <div className="reach">
+      <Switch
+        checked={view.memory}
+        disabled={setMemory === null}
+        onChange={(on) => setMemory?.(on)}
+        title={setMemory === null ? "Set when it starts" : "Past chats, the wiki and notes"}
+      >
+        Memory
+      </Switch>
+      <Switch
+        checked={view.hiddenToolsets.length === 0}
+        disabled={ready === null}
+        onChange={(on) => ready !== null && setAllToolsets(view, ready, on)}
+        title={view.sharedTools ? "For every chat with the Director" : undefined}
+      >
+        Tools
+      </Switch>
+    </div>
+  );
+}
+
+function ReachButton({ view }: { view: ChatView }) {
+  const id = useId();
+  const tools = view.hiddenToolsets.length === 0;
+  const label = `Memory ${view.memory ? "on" : "off"}, tools ${tools ? "on" : "off"}`;
+  const MemoryGlyph = view.memory ? Brain : BrainOff;
+  const ToolsGlyph = tools ? Wrench : WrenchOff;
+  return (
+    <>
+      <button type="button" className="square reach-button" popoverTarget={id} aria-label={label} title={label}>
+        <MemoryGlyph size={ICON_SIZE.menu} aria-hidden="true" data-off={view.memory ? undefined : ""} />
+        <ToolsGlyph size={ICON_SIZE.menu} aria-hidden="true" data-off={tools ? undefined : ""} />
+      </button>
+      <div id={id} popover="auto" className="menu reach-menu" aria-label="Memory and tools">
+        <ReachSwitches view={view} />
+      </div>
+    </>
+  );
+}

@@ -22,7 +22,6 @@ import { errorText } from "./load";
 import { MessageRail } from "./message-rail";
 import { formatUsd } from "./money";
 import { useShell, type ChatView, type ConfigPatch, type ToolPolicies } from "./shell-state";
-import { Switch } from "./switch";
 import { HARNESS_LABELS, harnessOf } from "./harnesses";
 import {
   AgentMessage,
@@ -131,7 +130,7 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
   const end = useRef<HTMLDivElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
   const sessionId = session?.id ?? null;
-  /** A draft's No memory switch, off: its chat starts without past chats or the wiki. */
+  /** A draft's Memory switch (in the bottom-right corner); off, its chat starts without past chats or the wiki. */
   const [draftMemory, setDraftMemory] = useState(true);
   // A chat with the Director (one nobody hired), or a draft of one, has the Director's tool
   // settings; a hire has its own copy.
@@ -348,6 +347,8 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
       hiddenToolsets,
       toolPolicies,
       sharedTools,
+      memory,
+      setMemory: session === null ? setDraftMemory : null,
       lockedToolsets,
       folders,
       machineId,
@@ -367,6 +368,7 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
       hiddenToolsets,
       toolPolicies,
       sharedTools,
+      memory,
       lockedToolsets,
       folders,
       machineId,
@@ -653,19 +655,10 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
     />
   );
 
-  // A draft has no transcript yet: the composer floats in the middle of the page, with the No
-  // memory switch under it. Every chat is a chat with the Director; No memory is its own.
+  // A draft has no transcript yet: the composer floats in the middle of the page. Its Memory
+  // switch is in the bottom-right corner (RightBottomCorner).
   if (session === null) {
-    return (
-      <div className="chat chat-draft">
-        {composer}
-        <div className="draft-kind">
-          <Switch checked={!draftMemory} onChange={(on) => setDraftMemory(!on)} title="Without past chats or the wiki">
-            No memory
-          </Switch>
-        </div>
-      </div>
-    );
+    return <div className="chat chat-draft">{composer}</div>;
   }
 
   return (
