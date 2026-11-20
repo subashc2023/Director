@@ -34,6 +34,7 @@ use crate::notes;
 use crate::providers;
 use crate::sentinel::{self, Verdict};
 use crate::sessions::{self, Role, Settings};
+use crate::storage;
 use crate::teams;
 use crate::tools::Policy;
 
@@ -53,8 +54,21 @@ pub(super) async fn drive_turn(
     start: Start,
     stats: &mut TurnStats,
 ) -> rusqlite::Result<()> {
-    let Chat { db, env, .. } = &**chat;
+    let Chat {
+        db,
+        env,
+        storage: limits,
+        ..
+    } = &**chat;
     let session = stats.session;
+    let limits = *limits;
+    // The CLI makes its model calls itself, so this is the one check: one already running ends.
+    let used = db
+        .call(move |conn| storage::chats_of(conn, limits, session))
+        .await?;
+    if let Some(why) = storage::chats_stopped(used) {
+        return notice(db, session, why).await;
+    }
     let settings = db
         .call(move |conn| sessions::settings(conn, session))
         .await?;
@@ -727,7 +741,8 @@ mod tests {
     use super::super::*;
     use super::{fit_prompt, instructions};
     use crate::chat::test_support::{
-        Harness, assert_valid, harness, kinds, notice_text, screen_reply,
+        Harness, SESSION, assert_valid, brief_by_hand, harness, harness_with_storage, kinds,
+        notice_text, screen_reply,
     };
     use crate::sessions::tests::owner;
 
@@ -1516,5 +1531,27 @@ mod tests {
                 .unwrap();
         let why = invalid(h.chat.update(user, session, elsewhere).await.map(|_| ()));
         assert!(why.contains("stays on its harness"), "{why}");
+    }
+
+    #[tokio::test]
+    async fn a_harness_worker_at_its_accounts_storage_limit_never_starts_its_cli() {
+        let h = harness_with_storage(vec![], 10_000_000).await;
+        let (session, machine) = codex_worker(&h, "allow").await;
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let machines = Arc::clone(&h.chat.env.machines);
+        let cli = fake_codex("ls", Arc::clone(&heard));
+        let _machine = tokio::spawn(async move { machines.serve_fake_harness(machine, cli).await });
+        h.fill_storage(10_000_000);
+
+        // An agent's message wakes it, past the check a message from the user gets.
+        brief_by_hand(&h, session, SESSION).await;
+        h.chat.wait_for_turn(session).await;
+        let entries = h.transcript_of(session).await;
+        assert_eq!(kinds(&entries), ["user", "notice"]);
+        assert!(
+            notice_text(&entries[1]).starts_with("Stopped: your chats hold 10.0 MB;"),
+            "{entries:?}"
+        );
+        assert!(heard.lock().unwrap().is_empty(), "the CLI never started");
     }
 }

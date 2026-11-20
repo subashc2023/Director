@@ -70,6 +70,7 @@ pub(super) async fn harness_with(
             inference_at(&fake, keys, Arc::clone(&machines)),
             machines,
             max_turns,
+            crate::storage::Limits::DEFAULT,
         )
         .with_limits(limits)
         .with_web(Web::allowing_loopback(web::FETCH_TIMEOUT)),
@@ -97,6 +98,89 @@ pub(super) async fn harness_with(
         fake,
         user,
         files,
+    }
+}
+
+/// `harness`, with its user's chats limited to `chats` bytes: the user is the server's second
+/// account, since its owner (`UserId(1)`) is never limited, so its team saves its own OpenRouter
+/// key (only the owner's teams use the deployment's).
+pub(super) async fn harness_with_storage(script: Vec<Reply>, chats: u64) -> Harness {
+    let fake = FakeEndpoint::start(script).await;
+    let db = Db::open_in_memory().unwrap();
+    let keys = Arc::new(Keys::for_test(
+        db.clone(),
+        &[(INFERENCE_KEY_VAR, "sk-test")],
+    ));
+    let files = tempfile::tempdir().unwrap();
+    for dir in ["data", "ws"] {
+        std::fs::create_dir(files.path().join(dir)).unwrap();
+    }
+    let machines = Arc::new(Machines::new(db.clone(), None));
+    let storage = crate::storage::Limits {
+        chats,
+        ..crate::storage::Limits::DEFAULT
+    };
+    let chat = Arc::new(
+        Chat::new(
+            db.clone(),
+            inference_at(&fake, Arc::clone(&keys), Arc::clone(&machines)),
+            machines,
+            DEFAULT_MAX_TURNS,
+            storage,
+        )
+        .with_limits(retrying_after(Duration::ZERO)),
+    );
+    let user = db
+        .call(|conn| {
+            insert_user(conn, "owner@example.com");
+            let user = insert_user(conn, "ann@example.com");
+            let session = sessions::create(
+                conn,
+                owner(conn, user),
+                "test",
+                "vendor/model",
+                &Default::default(),
+                "openrouter",
+                CallOptions::default(),
+            )?;
+            assert_eq!(session.id, SESSION);
+            Ok(user)
+        })
+        .await
+        .unwrap();
+    keys.save(team_of(&db, user), INFERENCE_KEY_VAR, "sk-test")
+        .await
+        .unwrap();
+    Harness {
+        chat,
+        db,
+        fake,
+        user,
+        files,
+    }
+}
+
+impl Harness {
+    /// Fills the user's account with `bytes` more of stored chat, in a chat of its own, which
+    /// deleting frees again; returns that chat.
+    pub(super) fn fill_storage(&self, bytes: usize) -> i64 {
+        let user = self.user;
+        self.db
+            .call_now(|conn| {
+                let team = teams::personal(conn, user)?.unwrap().id;
+                let id: i64 = conn.query_row(
+                    "INSERT INTO chat_sessions (user_id, team_id, title, model, role, budget_nanos)
+                     VALUES (?1, ?2, 'Filler', 'vendor/model', 'foreman', 1) RETURNING id",
+                    rusqlite::params![user.0, team],
+                    |row| row.get(0),
+                )?;
+                conn.execute(
+                    "INSERT INTO chat_entries (session_id, kind, text) VALUES (?1, 'notice', ?2)",
+                    rusqlite::params![id, "x".repeat(bytes)],
+                )?;
+                Ok(id)
+            })
+            .unwrap()
     }
 }
 
@@ -840,6 +924,7 @@ pub(super) fn read_prices_from_the_fake_limited(h: &mut Harness, limits: TurnLim
             Arc::new(inference),
             machines,
             DEFAULT_MAX_TURNS,
+            crate::storage::Limits::DEFAULT,
         )
         .with_limits(limits),
     );

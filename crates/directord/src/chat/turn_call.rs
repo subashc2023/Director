@@ -139,10 +139,12 @@ impl Turn<'_> {
     /// Holds the most the next model call can cost against the session's budget, when it has
     /// one (`budget::reserve`): a call to `model` on `route` with a prompt of about
     /// `prompt_tokens` and a reply of up to `output_tokens`. Storing the call's reply, or the
-    /// turn's end, lets go of it. `Err` with the notice when the call can't be made: what it
-    /// could cost isn't known, or doesn't fit what is left. The session is then paused
-    /// (`Paused::Budget`), so no agent's message starts its next turn, unless only what other
-    /// calls in flight hold is short: their agents' reports, once they land, start it again.
+    /// turn's end, lets go of it. `Err` with the notice when the call can't be made: the
+    /// account's chats are full (`storage::chats_stopped`; nothing is paused, so each turn an
+    /// agent's message starts ends here at once), or what it could cost isn't known, or doesn't
+    /// fit what is left. The session is then paused (`Paused::Budget`), so no agent's message
+    /// starts its next turn, unless only what other calls in flight hold is short: their agents'
+    /// reports, once they land, start it again.
     pub(super) async fn reserve(
         &self,
         settings: &sessions::Settings,
@@ -150,6 +152,16 @@ impl Turn<'_> {
         prompt_tokens: u32,
         output_tokens: u32,
     ) -> rusqlite::Result<Result<(), String>> {
+        // Every call, a plain chat's and a compaction's included, stops while the account's chats
+        // are full: after the step's results are stored, so nothing is left running.
+        let (limits, session) = (self.chat.storage, self.session);
+        let used = self
+            .db
+            .call(move |conn| storage::chats_of(conn, limits, session))
+            .await?;
+        if let Some(why) = storage::chats_stopped(used) {
+            return Ok(Err(why));
+        }
         if settings.budget.is_none() {
             return Ok(Ok(()));
         }
@@ -918,10 +930,10 @@ mod tests {
     use crate::budget::AgentBudget;
     use crate::chat::test_support::{
         Harness, SEARCH, SESSION, STOPPED_UNPRICED, agent_budget, app, assert_valid, brief_by_hand,
-        call, calls_reply, delta, flagged, gated, harness, harness_limited, hire, kinds,
-        make_foreman, notice_text, paused_of, prices_with_windows, read_prices_from_the_fake,
-        results, retrying_after, review_reply, streams_then_holds, text_reply,
-        text_reply_with_tokens, until, usd, vendor_model_prices,
+        call, calls_reply, delta, flagged, gated, harness, harness_limited, harness_with_storage,
+        hire, kinds, make_foreman, notice_text, paused_of, prices_with_windows,
+        read_prices_from_the_fake, results, retrying_after, review_reply, streams_then_holds,
+        text_reply, text_reply_with_tokens, until, usd, vendor_model_prices,
     };
     use crate::chat_completions::fake::Reply;
     use crate::openrouter::OpenRouter;
@@ -1253,6 +1265,7 @@ mod tests {
             Arc::new(inference),
             Arc::clone(&h.chat.env.machines),
             DEFAULT_MAX_TURNS,
+            crate::storage::Limits::DEFAULT,
         ));
         slot.set(Arc::clone(&h.chat)).ok().unwrap();
         let fields = json!({ "provider": "anthropic", "model": "claude-haiku-5-5" });
@@ -2551,5 +2564,128 @@ mod tests {
             (foreman.spent, foreman.reserved),
             (usd(25_000), UsdNanos::ZERO)
         );
+    }
+
+    /// Fails unless `entry` is the notice a turn stops with at a 10 MB limit.
+    fn assert_storage_stop(entry: &ChatEntry) {
+        let notice = notice_text(entry);
+        assert!(
+            notice.starts_with("Stopped: your chats hold 10."),
+            "{notice}"
+        );
+        assert!(
+            notice.ends_with(
+                " MB; this server's limit for an account is 10.0 MB. Delete chats in Settings → \
+                 Usage, then send a message to go on."
+            ),
+            "{notice}"
+        );
+    }
+
+    /// Whether `session` has a call running, a call waiting for a decision, or a turn marked
+    /// running.
+    async fn left_running(h: &Harness, session: i64) -> (Option<String>, Option<String>, bool) {
+        h.db.call(move |conn| {
+            conn.query_row(
+                "SELECT running_call_id, awaiting_call_id, turn IS NOT NULL
+                 FROM chat_sessions WHERE id = ?1",
+                [session],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+        })
+        .await
+        .unwrap()
+    }
+
+    /// Sends "go" to `SESSION` of `h`, whose replies `g` holds back from the `gate`th on, fills
+    /// its account past its 10 MB while that reply is held, and waits for the turn to end.
+    async fn fill_during_reply(h: &Harness, (gates, arrived): Held<'_>, gate: usize) {
+        for earlier in &gates[..gate] {
+            earlier.notify_one();
+        }
+        h.chat
+            .send(h.user, SESSION, "go".into(), None)
+            .await
+            .unwrap();
+        arrived.wait(gate).await;
+        h.fill_storage(10_000_000);
+        gates[gate].notify_one();
+        h.chat.wait_for_turn(SESSION).await;
+    }
+
+    /// A `Gated`'s gates and arrivals, once its replies went to the harness.
+    type Held<'a> = (&'a [Arc<Notify>], &'a crate::chat::test_support::Arrivals);
+
+    #[tokio::test]
+    async fn a_turn_stops_before_its_next_call_once_the_accounts_chats_are_full() {
+        let g = gated(vec![calls_reply(&[("c1", "history_search", SEARCH)])]);
+        let h = harness_with_storage(g.replies, 10_000_000).await;
+        fill_during_reply(&h, (&g.gates, &g.arrived), 0).await;
+
+        // The step's result is stored, then the turn ends without a call: nothing runs.
+        let entries = h.transcript().await;
+        assert_eq!(
+            kinds(&entries),
+            ["user", "assistant", "tool_result", "notice"]
+        );
+        assert_storage_stop(&entries[3]);
+        assert_eq!(h.fake.seen().len(), 1);
+        assert_eq!(left_running(&h, SESSION).await, (None, None, false));
+        assert_eq!(
+            paused_of(&h, SESSION).await,
+            None,
+            "a plain chat never pauses"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_compactions_summary_call_stops_too_from_the_cache_or_the_fast_tier() {
+        for fast in [false, true] {
+            let long = "a".repeat(100_000);
+            let g = gated(vec![
+                text_reply(&long),
+                calls_reply(&[("c1", "context_compact", "{}")]),
+            ]);
+            let h = harness_with_storage(g.replies, 10_000_000).await;
+            if fast {
+                compact_with_the_fast_tier(
+                    &h,
+                    Some(r#"{"provider":"openrouter","model":"vendor/fast"}"#),
+                )
+                .await;
+            }
+            g.gates[0].notify_one();
+            h.say("first").await;
+            fill_during_reply(&h, (&g.gates, &g.arrived), 1).await;
+
+            let entries = h.transcript().await;
+            assert_eq!(
+                kinds(&entries)[entries.len() - 3..],
+                ["assistant", "tool_result", "notice"],
+                "fast: {fast}"
+            );
+            assert_storage_stop(entries.last().unwrap());
+            assert_eq!(h.fake.seen().len(), 2, "no summary call; fast: {fast}");
+            assert_eq!(left_running(&h, SESSION).await, (None, None, false));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_woken_agent_stops_at_its_first_call_and_its_report_reaches_its_hirer() {
+        let h = harness_with_storage(vec![], 10_000_000).await;
+        make_foreman(&h, SESSION, 10_000_000).await;
+        let worker = hire(&h, SESSION, "worker", 10_000_000).await;
+        h.fill_storage(10_000_000);
+
+        brief_by_hand(&h, worker, SESSION).await;
+        h.chat.wait_for_turn(worker).await;
+        let entries = h.transcript_of(worker).await;
+        assert_eq!(kinds(&entries), ["user", "notice"]);
+        assert_storage_stop(&entries[1]);
+        // Its report wakes the Director, whose turn stops the same way: the tree winds down.
+        until(&h, SESSION, &["user", "notice"]).await;
+        h.chat.wait_idle().await;
+        assert_eq!(h.fake.seen().len(), 0);
+        assert_eq!(paused_of(&h, worker).await, None);
     }
 }

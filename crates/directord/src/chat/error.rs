@@ -35,6 +35,9 @@ pub enum SessionError {
     /// The session's machine is locked, as it last reported: no turn starts until its owner
     /// unlocks it.
     Locked,
+    /// The account's chats hold its storage limit or more (`storage::chats_refused`, whose text
+    /// it carries): nothing new starts until it deletes some.
+    StorageFull(String),
     Db(rusqlite::Error),
 }
 
@@ -102,6 +105,8 @@ impl SessionError {
                 "this chat's machine is locked; unlock it with your passkey, then send again"
                     .to_owned(),
             ),
+            // Not 507: the account's to fix, and the `load` line counts 5xx as the server's.
+            SessionError::StorageFull(message) => (StatusCode::CONFLICT, message),
             SessionError::Db(err) => return Err(err),
         })
     }

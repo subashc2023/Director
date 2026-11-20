@@ -84,6 +84,8 @@ impl Chat {
         if version_of.is_some() {
             on_harness(&session.provider, "editing or retrying an earlier message")?;
         }
+        // Before queueing, which `check_ready` comes after: a queued message is stored too.
+        self.check_storage(id).await?;
         let text = match version_of {
             // Only while this process runs a turn there: a session still marked as running one
             // after a crash, or after its end couldn't be stored, starts a turn as usual.
@@ -369,10 +371,11 @@ mod tests {
 
     use super::*;
     use crate::chat::test_support::{
-        SEARCH, SESSION, app, app_as, assert_valid, awaiting, call, calls_reply, dangling_call,
-        decide_call, decision, decision_uri, delta, fill, gated, harness, inference_at, kinds,
-        messages_uri, notice_text, patch_tools, priced_harness, queue, results, streams_then_holds,
-        team_of, text_reply, texts, timed, vendor_model_prices, wait_on, waiting,
+        Harness, SEARCH, SESSION, app, app_as, assert_valid, awaiting, call, calls_reply,
+        dangling_call, decide_call, decision, decision_uri, delta, fill, gated, harness,
+        harness_with_storage, inference_at, kinds, messages_uri, notice_text, patch_tools,
+        priced_harness, queue, results, streams_then_holds, team_of, text_reply, texts, timed,
+        vendor_model_prices, wait_on, waiting,
     };
     use crate::chat_completions::fake::FakeEndpoint;
     use crate::sessions::tests::{insert_user, owner};
@@ -455,6 +458,7 @@ mod tests {
             inference_at(&fake, Keys::detached(&[]), Arc::clone(&machines)),
             machines,
             DEFAULT_MAX_TURNS,
+            crate::storage::Limits::DEFAULT,
         ));
         let user = db
             .call(|conn| {
@@ -681,6 +685,7 @@ mod tests {
                 Arc::clone(&h.chat.inference),
                 Arc::clone(&h.chat.env.machines),
                 DEFAULT_MAX_TURNS,
+                crate::storage::Limits::DEFAULT,
             )
             .with_limits(h.chat.env.limits),
         );
@@ -1509,6 +1514,7 @@ mod tests {
             inference_at(&fake, Keys::detached(&[]), Arc::clone(&machines)),
             machines,
             DEFAULT_MAX_TURNS,
+            crate::storage::Limits::DEFAULT,
         ));
         let user = db
             .call(|conn| {
@@ -1608,5 +1614,178 @@ mod tests {
             gate.notify_one();
         }
         h.chat.wait_idle().await;
+    }
+
+    /// The rows a refused request must not have added to: entries, chats and queued messages.
+    async fn stored_rows(h: &Harness) -> (i64, i64, i64) {
+        h.db.call(|conn| {
+            conn.query_row(
+                "SELECT (SELECT COUNT(*) FROM chat_entries), (SELECT COUNT(*) FROM chat_sessions),
+                        (SELECT COUNT(*) FROM chat_queue)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+        })
+        .await
+        .unwrap()
+    }
+
+    /// The 409 a request gets at a 10 MB limit, whose account holds `held`.
+    fn storage_full(held: &str) -> String {
+        format!(
+            "Your chats hold {held}; this server's limit for an account is 10.0 MB. Delete some \
+             in Settings → Usage."
+        )
+    }
+
+    #[tokio::test]
+    async fn at_its_storage_limit_an_account_starts_nothing_until_it_deletes_a_chat() {
+        let h = harness_with_storage(
+            vec![
+                calls_reply(&[("c1", "history_search", SEARCH)]),
+                text_reply("Done."),
+            ],
+            10_000_000,
+        )
+        .await;
+        patch_tools(
+            &h,
+            SESSION,
+            json!({ "tool_policies": { "history_search": "ask" } }),
+        )
+        .await;
+        h.say("first").await;
+        assert_eq!(awaiting(&h).await.as_deref(), Some("c1"));
+        let first: i64 =
+            h.db.call(|conn| {
+                conn.query_row(
+                    "SELECT id FROM chat_entries WHERE session_id = ?1 AND kind = 'user'",
+                    [SESSION],
+                    |row| row.get(0),
+                )
+            })
+            .await
+            .unwrap();
+        let filler = h.fill_storage(10_000_000);
+        let before = stored_rows(&h).await;
+
+        // A message, an edit, an Allow, Run anyway and a new chat: refused, as what they'd store.
+        let app = app(&h);
+        for (uri, body) in [
+            (messages_uri(SESSION), json!({ "text": "more" })),
+            (
+                messages_uri(SESSION),
+                json!({ "text": "again", "version_of": first }),
+            ),
+            (decision_uri(SESSION), decision("c1", true).unwrap()),
+            (
+                format!("/sessions/{SESSION}/run-anyway"),
+                json!({ "call_id": "c1" }),
+            ),
+            ("/sessions".to_owned(), json!({ "text": "new" })),
+        ] {
+            let (status, body) = call(&app, Method::POST, &uri, Some(body.clone())).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{uri}");
+            assert_eq!(body["error"], storage_full("10.0 MB").as_str(), "{uri}");
+        }
+        assert_eq!(stored_rows(&h).await, before);
+
+        // Deny and export still work; then compacting by hand is refused as well.
+        decide_call(&h, "c1", false).await;
+        let (status, _) = call(
+            &app,
+            Method::GET,
+            &format!("/sessions/{SESSION}/export"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let before = stored_rows(&h).await;
+        let uri = format!("/sessions/{SESSION}/compact");
+        let (status, body) = call(&app, Method::POST, &uri, Some(json!({}))).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("Your chats hold 10.0 MB;")
+        );
+        assert_eq!(stored_rows(&h).await, before);
+
+        // Deleting a chat makes room, and the next message goes through.
+        let (status, _) = call(&app, Method::DELETE, &format!("/sessions/{filler}"), None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let entries = h.say("after").await;
+        assert_eq!(texts(&entries).last().unwrap(), "Done.");
+    }
+
+    #[tokio::test]
+    async fn a_message_sent_while_a_turn_runs_isnt_queued_at_the_limit_and_the_turn_ends() {
+        let g = gated(vec![text_reply("Slow.")]);
+        let h = harness_with_storage(g.replies, 10_000_000).await;
+        h.chat
+            .send(h.user, SESSION, "first".into(), None)
+            .await
+            .unwrap();
+        g.arrived.wait(0).await;
+        h.fill_storage(10_000_000);
+
+        let (status, body) = call(
+            &app(&h),
+            Method::POST,
+            &messages_uri(SESSION),
+            Some(json!({ "text": "queued?" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("Your chats hold 10.0 MB;")
+        );
+        assert_eq!(stored_rows(&h).await.2, 0, "nothing queued");
+        // The reply in flight is kept: the limit is checked before a call, not after.
+        g.gates[0].notify_one();
+        h.chat.wait_for_turn(SESSION).await;
+        assert_eq!(kinds(&h.transcript().await), ["user", "assistant"]);
+    }
+
+    #[tokio::test]
+    async fn the_servers_owner_is_never_held_to_the_storage_limit() {
+        let h = harness_with_storage(vec![text_reply("Fine.")], 10_000_000).await;
+        let owner_id = UserId(1);
+        let chat =
+            h.db.call(move |conn| {
+                let session = sessions::create(
+                    conn,
+                    owner(conn, owner_id),
+                    "owner's",
+                    "vendor/model",
+                    &Default::default(),
+                    "openrouter",
+                    CallOptions::default(),
+                )?;
+                conn.execute(
+                    "INSERT INTO chat_entries (session_id, kind, text) VALUES (?1, 'notice', ?2)",
+                    rusqlite::params![session.id, "x".repeat(20_000_000)],
+                )?;
+                Ok(session.id)
+            })
+            .await
+            .unwrap();
+        h.chat
+            .send(owner_id, chat, "still fine?".into(), None)
+            .await
+            .expect("the owner is never refused");
+        h.chat.wait_for_turn(chat).await;
+        assert_eq!(texts(&h.transcript_of(chat).await).last().unwrap(), "Fine.");
+        // The owner's 20 MB isn't the second account's: its first message still goes.
+        let ann = h.user;
+        let held =
+            h.db.call(move |conn| storage::chats(conn, storage::Limits::DEFAULT, ann))
+                .await
+                .unwrap();
+        assert!(held.bytes < 1_000_000, "{held:?}");
     }
 }

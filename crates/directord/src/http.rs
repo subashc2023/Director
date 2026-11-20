@@ -786,6 +786,7 @@ mod tests {
                 Arc::clone(&inference),
                 Arc::clone(&machines),
                 crate::chat::DEFAULT_MAX_TURNS,
+                crate::storage::Limits::DEFAULT,
             )),
             auth: Arc::new(Auth::new(
                 db.clone(),

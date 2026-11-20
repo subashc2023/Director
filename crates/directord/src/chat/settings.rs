@@ -17,7 +17,21 @@ impl Chat {
         }
     }
 
+    /// `StorageFull` when the chats of session `id`'s account hold its limit or more
+    /// (`storage::chats_of`): nothing new starts there until it deletes some.
+    pub(super) async fn check_storage(&self, id: i64) -> Result<(), SessionError> {
+        let limits = self.storage;
+        let used = self
+            .db
+            .call(move |conn| storage::chats_of(conn, limits, id))
+            .await?;
+        storage::chats_refused(used).map_or(Ok(()), |why| Err(SessionError::StorageFull(why)))
+    }
+
+    /// Whether session `id` may start a turn on `provider` now: `check_storage`, then what its
+    /// provider needs.
     pub(super) async fn check_ready(&self, id: i64, provider: &str) -> Result<(), SessionError> {
+        self.check_storage(id).await?;
         let settings = self
             .db
             .call(move |conn| sessions::settings(conn, id))
@@ -235,6 +249,14 @@ impl Chat {
         input: NewSession,
     ) -> Result<NewSessionReply, SessionError> {
         check_text(&input.text)?;
+        let limits = self.storage;
+        let used = self
+            .db
+            .call(move |conn| storage::chats(conn, limits, user))
+            .await?;
+        if let Some(why) = storage::chats_refused(used) {
+            return Err(SessionError::StorageFull(why));
+        }
         let provider = providers::check_provider(
             input
                 .provider

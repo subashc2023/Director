@@ -594,6 +594,17 @@ couldn't work without it. Migration 55 adds a partial index for each of the nine
 `every_reference_a_chats_delete_looks_up_has_an_index` fails if a reference to a row a chat's
 delete removes has none.
 
+**Step 2, chats at the limit.** As planned. `Use::full()` stands in for `Room`: the server only
+needs "at the limit or past it"; the web works out 80% from the bytes. The texts are
+`storage::chats_refused` (the 409) and `chats_stopped` (the notice), which name what the chats
+hold and the limit. Tests (a second account, since the owner is exempt, with its own key): each
+of send, edit, Allow, Run anyway, a new chat and compacting is a 409 with nothing stored; a send
+while a turn runs isn't queued; Deny and export work; deleting a chat lets the next message
+through; the turn's own next call, a compaction's summary call (from the cache and from the fast
+tier) and a woken agent's first call stop with the notice and nothing left running, and the
+agent's report wakes its hirer, which stops the same way; a harness worker's CLI never starts;
+the owner is never refused.
+
 Refreshed 2026-11-19 against 9e7a0aa (the draft was written before migrations 51 to 53):
 
 - Migration number 51 is now 54 (schema 53 today), in the interfaces, tests, steps and rollback.

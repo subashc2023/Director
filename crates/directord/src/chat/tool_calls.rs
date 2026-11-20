@@ -2928,6 +2928,7 @@ mod tests {
                 Arc::new(inference),
                 machines,
                 DEFAULT_MAX_TURNS,
+                crate::storage::Limits::DEFAULT,
             )
             .with_limits(retrying_after(Duration::ZERO))
             .with_web(web),

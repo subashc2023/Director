@@ -5,13 +5,153 @@
 //! with their history; an org's wiki is its teams' sum). A row counts its stored text in UTF-8
 //! bytes, plus 200 for an entry's or a review's row and indexes and 100 for a wiki page's or
 //! revision's.
+//!
+//! At its limit, an account starts nothing new in its chats, and its running turns stop at their
+//! next model call (`chat`). The server's owner (the first account) is measured but never
+//! limited: it is their disk.
+
+use rusqlite::Connection;
+
+use crate::auth::UserId;
+use crate::db::column_error;
+
+/// The limits the server's owner set, in bytes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Limits {
+    /// What one account's chats may hold, its hires' included (`DIRECTOR_CHAT_STORAGE_MB`).
+    pub chats: u64,
+    /// What one org's wiki may hold, every team's pages with their history
+    /// (`DIRECTOR_WIKI_STORAGE_MB`).
+    pub wiki: u64,
+}
+
+impl Limits {
+    pub const DEFAULT: Limits = Limits {
+        chats: 2_000_000_000,
+        wiki: 128_000_000,
+    };
+
+    /// `DIRECTOR_CHAT_STORAGE_MB` and `DIRECTOR_WIKI_STORAGE_MB` as set, in decimal megabytes, at
+    /// least 10 and 1. Empty is unset: the default. The error names the variable.
+    pub fn parse(chats_mb: &str, wiki_mb: &str) -> Result<Limits, String> {
+        Ok(Limits {
+            chats: megabytes(
+                "DIRECTOR_CHAT_STORAGE_MB",
+                chats_mb,
+                10,
+                Self::DEFAULT.chats,
+            )?,
+            wiki: megabytes("DIRECTOR_WIKI_STORAGE_MB", wiki_mb, 1, Self::DEFAULT.wiki)?,
+        })
+    }
+}
+
+/// Variable `name`'s value `raw` in bytes: a whole number of megabytes from `least` to
+/// `u32::MAX` (4 PB, which keeps the bytes far inside SQLite's integers), or `default` when empty.
+fn megabytes(name: &str, raw: &str, least: u32, default: u64) -> Result<u64, String> {
+    if raw.is_empty() {
+        return Ok(default);
+    }
+    match raw.parse::<u32>() {
+        Ok(mb) if mb >= least => Ok(u64::from(mb) * 1_000_000),
+        _ => Err(format!(
+            "{name} must be a whole number of megabytes from {least} to {}, not {raw:?}",
+            u32::MAX
+        )),
+    }
+}
+
+/// What part of a limit is used. `limit` is `None` for the server's owner.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Use {
+    pub bytes: u64,
+    pub limit: Option<u64>,
+}
+
+impl Use {
+    /// The limit, when this is at it or past it.
+    pub fn full(self) -> Option<u64> {
+        self.limit.filter(|&limit| self.bytes >= limit)
+    }
+}
+
+/// The chats of `user`'s account against `limits`. One read.
+pub fn chats(conn: &Connection, limits: Limits, user: UserId) -> rusqlite::Result<Use> {
+    conn.query_row(
+        "SELECT chat_bytes,
+                EXISTS (SELECT 1 FROM orgs WHERE operator = 1 AND personal_of = users.id)
+         FROM users WHERE id = ?1",
+        [user.0],
+        |row| use_of(row, limits.chats),
+    )
+}
+
+/// The same, for the account chat `session` is in: what each model call checks. The chat from
+/// before accounts has none until the first sign-up adopts it, and no limit meanwhile.
+pub fn chats_of(conn: &Connection, limits: Limits, session: i64) -> rusqlite::Result<Use> {
+    conn.query_row(
+        "SELECT COALESCE(u.chat_bytes, 0),
+                u.id IS NULL
+                OR EXISTS (SELECT 1 FROM orgs WHERE operator = 1 AND personal_of = u.id)
+         FROM chat_sessions s LEFT JOIN users u ON u.id = s.user_id WHERE s.id = ?1",
+        [session],
+        |row| use_of(row, limits.chats),
+    )
+}
+
+/// A row of bytes and whether its owner is exempt, against `limit`.
+fn use_of(row: &rusqlite::Row, limit: u64) -> rusqlite::Result<Use> {
+    let bytes: i64 = row.get(0)?;
+    let exempt: bool = row.get(1)?;
+    Ok(Use {
+        // Never below 0, by the columns' CHECKs.
+        bytes: u64::try_from(bytes)
+            .map_err(|err| column_error(0, rusqlite::types::Type::Integer, err))?,
+        limit: (!exempt).then_some(limit),
+    })
+}
+
+/// Why something the user starts in their chats is refused, while those are full.
+pub fn chats_refused(used: Use) -> Option<String> {
+    used.full().map(|limit| {
+        format!(
+            "Your chats hold {}; this server's limit for an account is {}. Delete some in \
+             Settings → Usage.",
+            size(used.bytes),
+            size(limit)
+        )
+    })
+}
+
+/// The notice a turn stops with before a model call, while its account's chats are full.
+pub fn chats_stopped(used: Use) -> Option<String> {
+    used.full().map(|limit| {
+        format!(
+            "Stopped: your chats hold {}; this server's limit for an account is {}. Delete chats \
+             in Settings → Usage, then send a message to go on.",
+            size(used.bytes),
+            size(limit)
+        )
+    })
+}
+
+/// `bytes` for people, in decimal units: "2.0 GB", "1.5 KB", "900 bytes".
+pub fn size(bytes: u64) -> String {
+    for (unit, name) in [(1_000_000_000, "GB"), (1_000_000, "MB"), (1_000, "KB")] {
+        if bytes >= unit {
+            return format!("{:.1} {name}", bytes as f64 / unit as f64);
+        }
+    }
+    format!("{bytes} bytes")
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::collections::BTreeMap;
 
     use rusqlite::{Connection, params};
 
-    use crate::auth::UserId;
+    use super::*;
     use crate::chat_store;
     use crate::db::Db;
     use crate::sessions;
@@ -526,5 +666,84 @@ pub(crate) mod tests {
                 "nothing noticed {name} was gone"
             );
         }
+    }
+
+    #[test]
+    fn limits_are_whole_megabytes_from_their_least_and_the_default_when_empty() {
+        assert_eq!(Limits::parse("", ""), Ok(Limits::DEFAULT));
+        assert_eq!(
+            Limits::parse("10", "1"),
+            Ok(Limits {
+                chats: 10_000_000,
+                wiki: 1_000_000
+            })
+        );
+        assert_eq!(
+            Limits::parse("4294967295", "").map(|limits| limits.chats),
+            Ok(4_294_967_295_000_000)
+        );
+        for bad in ["9", "-10", "1.5", "2GB", " 10", "4294967296"] {
+            let err = Limits::parse(bad, "").unwrap_err();
+            assert!(
+                err.starts_with("DIRECTOR_CHAT_STORAGE_MB must be"),
+                "{bad:?}"
+            );
+        }
+        let err = Limits::parse("", "0").unwrap_err();
+        assert!(
+            err.starts_with("DIRECTOR_WIKI_STORAGE_MB must be a whole number of megabytes from 1")
+        );
+    }
+
+    #[test]
+    fn a_size_is_in_decimal_units_and_a_use_is_full_at_its_limit() {
+        let sizes = [0, 999, 1_000, 1_550, 2_000_000_000, 128_000_000].map(size);
+        assert_eq!(
+            sizes,
+            [
+                "0 bytes",
+                "999 bytes",
+                "1.0 KB",
+                "1.6 KB",
+                "2.0 GB",
+                "128.0 MB"
+            ]
+        );
+        let used = |bytes, limit| Use { bytes, limit };
+        assert_eq!(used(9, Some(10)).full(), None);
+        assert_eq!(used(10, Some(10)).full(), Some(10));
+        assert_eq!(used(11, Some(10)).full(), Some(10));
+        assert_eq!(used(u64::MAX, None).full(), None, "the owner is never full");
+        assert_eq!(
+            chats_refused(used(2_100_000_000, Some(2_000_000_000))).unwrap(),
+            "Your chats hold 2.1 GB; this server's limit for an account is 2.0 GB. Delete some \
+             in Settings → Usage."
+        );
+    }
+
+    #[test]
+    fn an_account_is_limited_unless_it_owns_the_server_and_a_chat_with_none_never_is() {
+        let db = Db::open_in_memory().unwrap();
+        db.call_now(|conn| {
+            let limits = Limits {
+                chats: 10_000_000,
+                wiki: 1_000_000,
+            };
+            let ann = insert_user(conn, "ann@example.com");
+            let bob = insert_user(conn, "bob@example.com");
+            let bobs = new_chat(conn, bob, None)?;
+            chat_store::insert_user(conn, bobs, "hi", None)?;
+            let used = |bytes, limit| Use { bytes, limit };
+            assert_eq!(chats(conn, limits, ann)?, used(0, None));
+            assert_eq!(chats(conn, limits, bob)?, used(202, Some(10_000_000)));
+            assert_eq!(chats_of(conn, limits, bobs)?, used(202, Some(10_000_000)));
+            conn.execute(
+                "INSERT INTO chat_sessions (id, title, model) VALUES (90, 'Earlier', 'a/b')",
+                [],
+            )?;
+            assert_eq!(chats_of(conn, limits, 90)?, used(0, None));
+            Ok(())
+        })
+        .unwrap();
     }
 }

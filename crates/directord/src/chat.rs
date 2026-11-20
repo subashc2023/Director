@@ -76,6 +76,7 @@ use crate::sessions::{
     self, AgentRef, NewSession, NewSessionReply, Paused, QueuedMessage, Role, Session,
     SessionContext, SessionDefaults, SessionState, SessionUpdate,
 };
+use crate::storage;
 use crate::teams::{self, Team};
 use crate::tiers::{self, Tier};
 use crate::timers;
@@ -203,6 +204,9 @@ pub struct Chat {
     db: Db,
     inference: Arc<Inference>,
     env: ToolEnv,
+    /// What an account's chats may hold: nothing new starts past it, and a turn stops at its
+    /// next model call.
+    storage: storage::Limits,
     turns: Mutex<Turns>,
     /// Sent when a turn starts or ends and when chats pause without one (`list_changed`): the
     /// session list streams read the list again (`SessionsFollow`).
@@ -242,9 +246,11 @@ impl Chat {
         inference: Arc<Inference>,
         machines: Arc<Machines>,
         max_turns: usize,
+        storage: storage::Limits,
     ) -> Self {
         Self {
             db,
+            storage,
             env: ToolEnv {
                 machines,
                 sentinel: Sentinel::new(Arc::clone(&inference)),

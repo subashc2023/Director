@@ -248,11 +248,21 @@ async fn run() -> Result<(), BoxError> {
     ));
     let max_turns = max_turns(&env_or("DIRECTOR_MAX_TURNS", "")?)?;
     tracing::info!(max_turns, "chat turns that run at once, across all teams");
+    let storage = storage::Limits::parse(
+        &env_or("DIRECTOR_CHAT_STORAGE_MB", "")?,
+        &env_or("DIRECTOR_WIKI_STORAGE_MB", "")?,
+    )?;
+    tracing::info!(
+        chats = storage.chats,
+        wiki = storage.wiki,
+        "storage limits in bytes: an account's chats, an organization's wiki"
+    );
     let chat = Arc::new(chat::Chat::new(
         db.clone(),
         Arc::clone(&inference),
         Arc::clone(&machines),
         max_turns,
+        storage,
     ));
 
     let web_dir = web_dir()?;
@@ -745,6 +755,7 @@ mod tests {
             Arc::clone(&inference),
             Arc::clone(&machines),
             chat::DEFAULT_MAX_TURNS,
+            crate::storage::Limits::DEFAULT,
         ));
         let accounts = auth::Config {
             secure_cookies: false,
