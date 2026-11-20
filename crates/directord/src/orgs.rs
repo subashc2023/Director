@@ -30,6 +30,12 @@ use crate::teams;
 const EVERYONE: &str = "Everyone";
 /// Most unused invites an org may have at once, so their list stays short.
 const MAX_PENDING_INVITES: i64 = 100;
+/// Most orgs an account owns besides its personal one: with each org's wiki limit, it bounds
+/// what an account can make the server keep (`plans/storage-limits.md`). The server's owner has
+/// no such cap, and an org it made for others follows its limits like anyone's.
+const MAX_OWNED_ORGS: i64 = 5;
+/// Most teams an org has, which share its wiki limit. An org already over it keeps its teams.
+const MAX_TEAMS: i64 = 20;
 
 /// SQLite expressions for "now" and an invite's lifetime, in the format the tables store.
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
@@ -266,6 +272,11 @@ async fn create_org(
 ) -> Result<(StatusCode, Json<Org>), ApiError> {
     let name = auth::parse_name(&input.name).map_err(ApiError::bad_request)?;
     let org = in_tx(&orgs.db, move |tx| {
+        if owns_most(tx, user)? {
+            return Err(ApiError::bad_request(format!(
+                "you own {MAX_OWNED_ORGS} organizations, the most an account may; delete one first"
+            )));
+        }
         let id: i64 = tx.query_row(
             "INSERT INTO orgs (name) VALUES (?1) RETURNING id",
             [&name],
@@ -335,8 +346,23 @@ async fn delete_org(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Whether `user` owns `MAX_OWNED_ORGS` orgs besides their personal one, so may own no more;
+/// never for the server's owner.
+fn owns_most(conn: &Connection, user: UserId) -> rusqlite::Result<bool> {
+    if teams::is_operator(conn, user)? {
+        return Ok(false);
+    }
+    let owned: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM org_members m JOIN orgs o ON o.id = m.org_id
+         WHERE m.user_id = ?1 AND m.role = 'owner' AND o.personal_of IS NULL",
+        [user.0],
+        |row| row.get(0),
+    )?;
+    Ok(owned >= MAX_OWNED_ORGS)
+}
+
 /// Changes a member's role. Making or unmaking an owner needs an owner, and the last owner
-/// stays one.
+/// stays one; nobody is made the owner of more than `MAX_OWNED_ORGS` orgs.
 async fn set_role(
     State(orgs): State<Arc<Orgs>>,
     Extension(user): Extension<UserId>,
@@ -351,6 +377,11 @@ async fn set_role(
         }
         if current == Role::Owner && input.role != Role::Owner {
             keep_an_owner(tx, org.id)?;
+        }
+        if current != Role::Owner && input.role == Role::Owner && owns_most(tx, UserId(member))? {
+            return Err(ApiError::bad_request(format!(
+                "that account owns {MAX_OWNED_ORGS} organizations, the most an account may"
+            )));
         }
         tx.execute(
             "UPDATE org_members SET role = ?3 WHERE org_id = ?1 AND user_id = ?2",
@@ -411,6 +442,16 @@ async fn create_team(
     let name = auth::parse_name(&input.name).map_err(ApiError::bad_request)?;
     in_tx(&orgs.db, move |tx| {
         let org = require(tx, user, id)?.manage()?;
+        let teams: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM teams WHERE org_id = ?1",
+            [org.id],
+            |row| row.get(0),
+        )?;
+        if teams >= MAX_TEAMS && !teams::is_operator(tx, user)? {
+            return Err(ApiError::bad_request(format!(
+                "this organization has {MAX_TEAMS} teams, the most it may have; delete one first"
+            )));
+        }
         let made = tx
             .query_row(
                 "INSERT INTO teams (org_id, name) VALUES (?1, ?2) ON CONFLICT DO NOTHING

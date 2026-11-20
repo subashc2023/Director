@@ -613,6 +613,13 @@ through and frees only the page's own copy; a member's purge is a 403, a stale o
 manager's frees the page and its history, and the counters still equal a recount; the owner's
 own wiki is never refused.
 
+**Step 4, org and team caps.** As planned, with the errors in the API's usual lower case: "you own
+5 organizations, the most an account may; delete one first", "that account owns 5 organizations,
+…" for `set_role`, and "this organization has 20 teams, the most it may have; delete one first".
+Personal orgs don't count toward the 5. Test: the 6th org and a 6th ownership are refused, the
+21st team is refused, an org already past 20 renames and deletes its teams but adds none, and the
+server's owner makes orgs and teams past both.
+
 Refreshed 2026-11-19 against 9e7a0aa (the draft was written before migrations 51 to 53):
 
 - Migration number 51 is now 54 (schema 53 today), in the interfaces, tests, steps and rollback.

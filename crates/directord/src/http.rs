@@ -5614,4 +5614,134 @@ mod tests {
             assert!(!is_loopback_host(host), "{host}");
         }
     }
+
+    #[tokio::test]
+    async fn an_account_owns_at_most_five_orgs_and_an_org_has_at_most_twenty_teams() {
+        let state = test_state();
+        let db = state.db.clone();
+        let app = router(state, None).unwrap();
+        // Ada owns the server; Bob joins her Acme as an admin.
+        let ada = sign_up_as(&app, EMAIL).await;
+        let (acme, _, token) = acme_with_invite(&app, &ada, "admin").await;
+        let (status, bob_user, bob) = sign_up_invited(&app, "bob@example.com", &token).await;
+        assert_eq!(status, StatusCode::CREATED, "{bob_user}");
+        let bob_id = bob_user["id"].as_i64().unwrap();
+        let new_org = |name: String| Some(json!({ "name": name }));
+
+        // Five orgs of his own, besides his personal one; the sixth is refused.
+        let mut first = None;
+        for n in 1..=5 {
+            let (status, org) = as_account(
+                &app,
+                &bob,
+                Method::POST,
+                "/api/orgs",
+                new_org(format!("Bob {n}")),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{org}");
+            first = first.or(org["id"].as_i64());
+        }
+        let (status, body) = as_account(
+            &app,
+            &bob,
+            Method::POST,
+            "/api/orgs",
+            new_org("Bob 6".into()),
+        )
+        .await;
+        assert_eq!(
+            (status, &body["error"]),
+            (
+                StatusCode::BAD_REQUEST,
+                &json!("you own 5 organizations, the most an account may; delete one first")
+            )
+        );
+        // Nor can he be made the owner of a sixth.
+        let member = format!("/api/orgs/{acme}/members/{bob_id}");
+        let (status, body) = as_account(
+            &app,
+            &ada,
+            Method::PATCH,
+            &member,
+            Some(json!({ "role": "owner" })),
+        )
+        .await;
+        assert_eq!(
+            (status, &body["error"]),
+            (
+                StatusCode::BAD_REQUEST,
+                &json!("that account owns 5 organizations, the most an account may")
+            )
+        );
+        // The server's owner has no such cap.
+        for n in 1..=6 {
+            let (status, _) = as_account(
+                &app,
+                &ada,
+                Method::POST,
+                "/api/orgs",
+                new_org(format!("Ada {n}")),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED);
+        }
+
+        // Twenty teams an org: Everyone and 19 more; the 21st is refused.
+        let first = first.unwrap();
+        let teams = format!("/api/orgs/{first}/teams");
+        let team = |name: String| Some(json!({ "name": name }));
+        for n in 2..=20 {
+            let (status, body) =
+                as_account(&app, &bob, Method::POST, &teams, team(format!("T{n}"))).await;
+            assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        }
+        let (status, body) = as_account(&app, &bob, Method::POST, &teams, team("T21".into())).await;
+        assert_eq!(
+            (status, &body["error"]),
+            (
+                StatusCode::BAD_REQUEST,
+                &json!("this organization has 20 teams, the most it may have; delete one first")
+            )
+        );
+        // An org already past it, as one made before the cap, keeps working and doesn't grow.
+        let old: i64 = db
+            .call(move |conn| {
+                conn.query_row(
+                    "INSERT INTO teams (org_id, name) VALUES (?1, 'Old') RETURNING id",
+                    [first],
+                    |row| row.get(0),
+                )
+            })
+            .await
+            .unwrap();
+        let renamed = Some(json!({ "name": "Older" }));
+        let (status, _) = as_account(
+            &app,
+            &bob,
+            Method::PATCH,
+            &format!("/api/teams/{old}"),
+            renamed,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = as_account(&app, &bob, Method::POST, &teams, team("T22".into())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = as_account(
+            &app,
+            &bob,
+            Method::DELETE,
+            &format!("/api/teams/{old}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        // In an org of hers, the server's owner adds teams past it.
+        let acme_teams = format!("/api/orgs/{acme}/teams");
+        for n in 3..=21 {
+            let (status, _) =
+                as_account(&app, &ada, Method::POST, &acme_teams, team(format!("A{n}"))).await;
+            assert_eq!(status, StatusCode::NO_CONTENT, "A{n}");
+        }
+    }
 }
