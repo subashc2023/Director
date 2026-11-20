@@ -5,9 +5,22 @@
  * the page uses the browser's own Canvas colours.
  *
  * The look is plain and square: no rounded corners anywhere (so no border-radius), and one
- * monospace font for everything. The font is the JetBrains Mono Nerd Font where it is installed
- * (under either of its family names), else the system's monospace. It isn't bundled.
+ * monospace font for everything: JetBrains Mono, bundled below, so it looks the same on every
+ * device.
  */
+
+/*
+ * JetBrains Mono 2.305 under the SIL OFL 1.1 (fonts/OFL.txt), from JetBrains/JetBrainsMono at
+ * 02bb50b: one variable file for every weight. Italic is the browser's slant of it.
+ */
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("./fonts/JetBrainsMono.woff2") format("woff2");
+  font-weight: 100 800;
+  font-style: normal;
+  font-display: swap;
+}
+
 :root {
   color-scheme: light dark;
   --bar: 4rem;
@@ -35,7 +48,9 @@
   --text-lg: 1.15rem;
   --text-xl: 1.3rem;
   --text-2xl: 1.6rem;
-  font: 15px/1.5 "JetBrainsMono Nerd Font", "JetBrainsMono NF", ui-monospace, "Cascadia Mono", Consolas, monospace;
+  /* Until the file loads (swap), an installed copy of the same face keeps the text where it is. */
+  font: 15px/1.5 "JetBrains Mono", "JetBrainsMono Nerd Font", "JetBrainsMono NF", ui-monospace, "Cascadia Mono",
+    Consolas, monospace;
 }
 
 /* The browser gives these the generic monospace; here they use the page's font. */

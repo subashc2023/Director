@@ -582,6 +582,14 @@ folder, no keys; headless Edge over CDP; 24+ screens' screenshots and layout dum
    Allow/Ask/Deny takes 7 → 6 px, not 8: at 8 `history_search` wrapped beside it; at 6 the names
    that wrapped in step 7 fit on one line. `cssProblems` now names any other length in a spacing or
    type property; on the pre-snap file it reports 54.
+9. **The font** (9A): JetBrains Mono 2.305, `JetBrainsMono[wght].woff2` from JetBrains/JetBrainsMono
+   at 02bb50b (master's "Built fonts"; the v2.304 tag has no variable woff2), its git blob hash
+   checked against GitHub's: 113,672 bytes, weights 100-800, the OFL in its name table. 111 KB on
+   top of the build's 207 KB brotli, fetched once. Deviation: it sits in `app/fonts/` (with
+   `OFL.txt`), not `public/fonts/`: `url()` from app.css makes Vite name it by content under
+   `/assets/`, which the server caches for a year, while `public/` files are `no-cache`. Italic is
+   the browser's slant (the italic file would be another 123 KB). The installed Nerd Font names
+   stay as fallbacks, so where it exists the swap moves nothing.
 
 QA harness lessons: headless Edge needs `--disable-features=BackForwardCache` (cached pages kept
 their event streams open and new navigations stalled after about 15 pages); its launcher exits,
