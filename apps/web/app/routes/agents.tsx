@@ -24,7 +24,6 @@ import { wikiHref } from "../wiki-list";
  */
 export const handle = { title: "Agents" };
 
-
 export default function Agents() {
   const { sessions, teams } = useShell();
   /** Bumped by each list the stream sends after the first, and by an answer: the page reads again. */

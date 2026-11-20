@@ -274,7 +274,6 @@ function ChatMenu({ chat, all }: { chat: Session; all: Session[] }) {
   );
 }
 
-
 function initials(name: string): string {
   const letters = name
     .split(/\s+/)

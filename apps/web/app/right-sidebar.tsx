@@ -4,7 +4,7 @@ import { openRight, setPrefs, usePrefs, type RightTab } from "./prefs";
 import { useShell, type ChatView } from "./shell-state";
 import { ConfigTab } from "./config-tab";
 import { Switch } from "./switch";
-import { setAllToolsets, ToolsTab, useToolsets } from "./tools-tab";
+import { allShown, setAllToolsets, ToolsTab, useToolsets } from "./tools-tab";
 import { ICON_SIZE } from "./icons";
 
 const TABS: { id: RightTab; label: string; icon: typeof Wrench }[] = [
@@ -85,7 +85,6 @@ function RightPanel({ tab }: { tab: RightTab }) {
   );
 }
 
-
 /**
  * The bottom-right corner: what the open chat can reach, its memory and its tools, as two
  * switches; nothing without a chat. Collapsed, the corner is one square whose glyphs show both,
@@ -114,7 +113,7 @@ function ReachSwitches({ view }: { view: ChatView }) {
         Memory
       </Switch>
       <Switch
-        checked={view.hiddenToolsets.length === 0}
+        checked={ready !== null && allShown(view, ready)}
         disabled={ready === null}
         onChange={(on) => ready !== null && setAllToolsets(view, ready, on)}
         title={view.sharedTools ? "For every chat with the Director" : undefined}
@@ -127,7 +126,8 @@ function ReachSwitches({ view }: { view: ChatView }) {
 
 function ReachButton({ view }: { view: ChatView }) {
   const id = useId();
-  const tools = view.hiddenToolsets.length === 0;
+  const toolsets = useToolsets(view);
+  const tools = toolsets.status === "ready" && allShown(view, toolsets.data);
   const label = `Memory ${view.memory ? "on" : "off"}, tools ${tools ? "on" : "off"}`;
   const MemoryGlyph = view.memory ? Brain : BrainOff;
   const ToolsGlyph = tools ? Wrench : WrenchOff;

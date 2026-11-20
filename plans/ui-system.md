@@ -590,6 +590,11 @@ folder, no keys; headless Edge over CDP; 24+ screens' screenshots and layout dum
    `/assets/`, which the server caches for a year, while `public/` files are `no-cache`. Italic is
    the browser's slant (the italic file would be another 123 KB). The installed Nerd Font names
    stay as fallbacks, so where it exists the swap moves nothing.
+10. **Found reading the branch's diff:** the corner's Tools switch read "on" only with no hidden
+    toolsets at all. The Director's settings are shared by chats on every machine, so an MCP server
+    hidden in a chat on another machine kept it off in a chat that doesn't have that server, and
+    turning it on couldn't clear it (the old All tools switch had the same flaw). It now reads the
+    chat's own toolsets (`allShown`).
 
 QA harness lessons: headless Edge needs `--disable-features=BackForwardCache` (cached pages kept
 their event streams open and new navigations stalled after about 15 pages); its launcher exits,

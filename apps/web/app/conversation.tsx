@@ -741,7 +741,6 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
   );
 }
 
-
 const FIRST_RUN: Record<FirstRunStep, { label: string; tab: SettingsTab }> = {
   key: { label: "Add a key", tab: "providers" },
   machine: { label: "Add a machine (optional)", tab: "machines" },

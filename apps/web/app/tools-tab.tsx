@@ -43,6 +43,15 @@ function setShown(view: ChatView, ids: readonly string[], shown: boolean) {
   view.setConfig({ hiddenToolsets: [...next].sort() });
 }
 
+/**
+ * Whether every one of the chat's toolsets is shown. A hidden id it doesn't have doesn't count:
+ * the Director's settings are shared by chats on other machines, with other MCP servers.
+ */
+export function allShown(view: ChatView, toolsets: readonly ToolsetInfo[]): boolean {
+  const hidden = new Set(view.hiddenToolsets);
+  return toolsets.every((toolset) => !hidden.has(toolset.id));
+}
+
 /** Shows (on) or hides every toolset, as the corner's Tools switch does. */
 export function setAllToolsets(view: ChatView, toolsets: readonly ToolsetInfo[], on: boolean) {
   setShown(
