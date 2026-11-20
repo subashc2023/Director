@@ -4,10 +4,12 @@
 //!
 //! A system prompt is three parts, most stable first (`system_parts`): Director's (`BASE_PROMPT`
 //! and the role), the account's (the Director's notes), and the chat's own context: where it
-//! works, its folders' instruction files and its skills. A change appends
-//! what changed (`change_text`), which the model gets with the user message it follows; the
-//! prompt itself stays as it was until a compaction writes a fresh one. The tools are frozen with
-//! it (`ChatContext::tool_specs`): only a tool turned on that they lack writes a fresh one sooner.
+//! works, its folders' instruction files and its skills. Its prompt data (the files, notes, the
+//! wiki's index, the machines, skills and types) is read only at a checkpoint, which writes a
+//! fresh prompt (`chat_store::is_checkpoint`, a compaction), naming what it reloaded
+//! (`reloaded`). Between checkpoints only the date and the tools turned off change, each told as
+//! a line with the user message it follows (`change_text`). The tools are frozen with the prompt
+//! (`ChatContext::tool_specs`): a tool turned on that they lack is a checkpoint.
 
 use director_machine::context::{SkillRef, frontmatter_name_and_description};
 use serde::{Deserialize, Serialize};
@@ -471,80 +473,71 @@ fn plain_name(role: Role) -> &'static str {
     }
 }
 
-/// What changed from `before` to `now`, as the model is told it; `None` when nothing it is told
-/// did (the problems are only shown to the user).
-pub fn change_text(before: &ContextSnapshot, now: &ChatContext) -> Option<String> {
-    let after = &now.snapshot;
+/// What changed from `before` to `now` between checkpoints, as the model is told it: the tools
+/// that are off, and the date (`chat_store::refresh_context`); `None` when neither did. The rest
+/// changes only at a checkpoint, which writes a fresh prompt instead.
+pub fn change_text(before: &ContextSnapshot, now: &ContextSnapshot) -> Option<String> {
     let mut parts = Vec::new();
-    if (&before.computer, &before.os) != (&after.computer, &after.os) {
-        parts.push(computer_line(after));
+    if (before.tools, &before.tools_off) != (now.tools, &now.tools_off) {
+        parts.push(tools_line(now));
     }
-    if before.folders != after.folders {
-        parts.push(folders_line(after));
+    if before.date != now.date {
+        parts.push(date_line(now));
     }
-    if (before.tools, &before.tools_off) != (after.tools, &after.tools_off) {
-        parts.push(tools_line(after));
-    }
-    if before.date != after.date {
-        parts.push(date_line(after));
-    }
-    for (file, body) in after.instructions.iter().zip(&now.texts) {
+    (!parts.is_empty()).then(|| format!("The chat's context changed:\n{}", parts.join("\n")))
+}
+
+/// What `now`'s prompt data has that `before`'s didn't, by name, for the transcript
+/// (`ContextSnapshot::reloaded`): each instruction file that is new, changed or gone, each note
+/// written or emptied, the machines, the wiki's index, the skills and the agent types.
+pub fn reloaded(before: &ContextSnapshot, now: &ContextSnapshot) -> Vec<String> {
+    let mut names = Vec::new();
+    for file in &now.instructions {
         let unchanged = before
             .instructions
             .iter()
             .any(|old| old.path == file.path && old.sha256 == file.sha256);
         if !unchanged {
-            parts.push(instructions_block(&file.path, body));
+            names.push(file_name(&file.path));
         }
     }
     for old in &before.instructions {
-        if !after.instructions.iter().any(|file| file.path == old.path) {
-            parts.push(format!("- Instructions removed: {}", old.path));
+        if !now.instructions.iter().any(|file| file.path == old.path) {
+            names.push(format!("{} (gone)", file_name(&old.path)));
         }
     }
-    for (note, body) in after.notes.iter().zip(&now.note_texts) {
-        let unchanged = before
-            .notes
-            .iter()
-            .any(|old| old.name == note.name && old.sha256 == note.sha256);
-        if !unchanged {
-            parts.push(note_block(note, body));
-        }
-    }
-    for old in &before.notes {
-        if !after.notes.iter().any(|note| note.name == old.name) {
-            parts.push(format!("- The {} note: empty now", old.name.name()));
+    for note in Note::ALL {
+        let sha = |snapshot: &ContextSnapshot| {
+            let told = snapshot.notes.iter().find(|told| told.name == note);
+            told.map(|told| told.sha256.clone())
+        };
+        if sha(before) != sha(now) {
+            names.push(format!("the {} note", note.name()));
         }
     }
     let sha = |machines: &Option<MachinesRef>| machines.as_ref().map(|told| told.sha256.clone());
-    if sha(&before.machines) != sha(&after.machines) {
-        parts.push(match &now.machines_text {
-            Some(text) => text.clone(),
-            None => "- The user's machines: none now".to_owned(),
-        });
+    if sha(&before.machines) != sha(&now.machines) {
+        names.push("the machines".to_owned());
     }
     let sha = |index: &Option<WikiIndex>| index.as_ref().map(|index| index.sha256.clone());
-    if sha(&before.wiki_index) != sha(&after.wiki_index) {
-        parts.push(match (&after.wiki_index, &now.index) {
-            (Some(index), Some(sent)) => index_block(index.revision, sent),
-            _ => "- The team wiki's index: none now".to_owned(),
-        });
+    if sha(&before.wiki_index) != sha(&now.wiki_index) {
+        names.push("the wiki's index".to_owned());
     }
-    if before.skills != after.skills {
-        parts.push(if after.skills.is_empty() {
-            "- Skills: none now".to_owned()
-        } else {
-            skills_block(&after.skills)
-        });
+    if before.skills != now.skills {
+        names.push("skills".to_owned());
     }
-    if before.agent_types != after.agent_types {
-        parts.push(if after.agent_types.is_empty() {
-            "- Agent types: none now".to_owned()
-        } else {
-            types_block(&after.agent_types)
-        });
+    if before.agent_types != now.agent_types {
+        names.push("agent types".to_owned());
     }
-    (!parts.is_empty()).then(|| format!("The chat's context changed:\n{}", parts.join("\n")))
+    names
+}
+
+/// "AGENTS.md in C:\w" for `C:\w\AGENTS.md`, whichever separator its computer uses.
+fn file_name(path: &str) -> String {
+    match path.rsplit_once(['\\', '/']) {
+        Some((folder, name)) => format!("{name} in {folder}"),
+        None => path.to_owned(),
+    }
 }
 
 fn computer_line(snapshot: &ContextSnapshot) -> String {
@@ -713,6 +706,12 @@ pub struct ContextSnapshot {
     pub skills: Vec<Skill>,
     /// What couldn't be read, and why: shown to the user, never sent to the model.
     pub problems: Vec<String>,
+    /// On a system entry: what its prompt data has that the branch's previous system or context
+    /// entry's didn't (`reloaded`), by name ("AGENTS.md in C:\w", "the memory note"), shown to the
+    /// user, never sent to the model. Empty on a branch's first. (Left out of entries from before
+    /// checkpoints.)
+    #[serde(default)]
+    pub reloaded: Vec<String>,
 }
 
 /// The team wiki's index as a chat was told it, without its text (the entry has it).
@@ -1112,7 +1111,7 @@ mod tests {
 
     /// Each machine is one line: its OS, the coding CLIs and MCP servers it offers, and its About
     /// line, whatever its spacing; past `MAX_PROMPT_MACHINES`, a marker. It sits in the account's
-    /// part, after the agents note and before the other notes, and a change is told whole.
+    /// part, after the agents note and before the other notes, and a change is named reloaded.
     #[test]
     fn the_machines_block_lists_stored_facts_and_about_lines_in_the_accounts_part() {
         let tower = MachineFacts {
@@ -1151,25 +1150,17 @@ mod tests {
             at("<note name=\"agents\"") < at("The user's machines")
                 && at("TOWER") < at("Your notes")
         );
-        // A change is told as the block whole, no machines left as so, and no change as nothing.
-        let changed = change_text(&before.snapshot, &chat).unwrap();
-        assert!(
-            changed.ends_with(
-                "- TOWER (windows; Claude Code, Codex; MCP: github): Builds and GPU work."
-            )
-        );
-        assert_eq!(change_text(&chat.snapshot, &chat), None);
+        // A change, machines added or all gone, is named; no change, nothing.
+        assert_eq!(reloaded(&before.snapshot, &chat.snapshot), ["the machines"]);
+        assert!(reloaded(&chat.snapshot, &chat.snapshot).is_empty());
         let mut gone = chat.clone();
         gone.snapshot.machines = None;
         gone.machines_text = None;
-        assert_eq!(
-            change_text(&chat.snapshot, &gone).as_deref(),
-            Some("The chat's context changed:\n- The user's machines: none now")
-        );
+        assert_eq!(reloaded(&chat.snapshot, &gone.snapshot), ["the machines"]);
     }
 
     #[test]
-    fn a_changed_note_is_told_whole_and_an_emptied_one_named() {
+    fn a_written_or_emptied_note_is_named_reloaded() {
         let told = |notes: Vec<(Note, Page)>| {
             let mut chat = context(&[], true);
             chat.set_notes(notes);
@@ -1185,19 +1176,15 @@ mod tests {
             (Note::Memory, page("M2", 2)),
         ]);
         assert_eq!(
-            change_text(&before.snapshot, &after).as_deref(),
-            Some(
-                "The chat's context changed:\n\
-                 <note name=\"user\" revision=\"1\">\nU\n</note>\n\
-                 <note name=\"memory\" revision=\"2\">\nM2\n</note>"
-            )
+            reloaded(&before.snapshot, &after.snapshot),
+            ["the user note", "the memory note"]
         );
         let emptied = told(vec![(Note::Agents, page("A", 1))]);
         assert_eq!(
-            change_text(&before.snapshot, &emptied).as_deref(),
-            Some("The chat's context changed:\n- The memory note: empty now")
+            reloaded(&before.snapshot, &emptied.snapshot),
+            ["the memory note"]
         );
-        assert_eq!(change_text(&before.snapshot, &before), None);
+        assert!(reloaded(&before.snapshot, &before.snapshot).is_empty());
     }
 
     #[test]
@@ -1272,31 +1259,32 @@ mod tests {
         assert_eq!(old.role, None);
     }
 
+    /// Between checkpoints only the tools that are off and the date are told; the rest waits for
+    /// one (`chat_store::refresh_context`).
     #[test]
-    fn a_change_names_only_what_changed() {
+    fn a_change_names_only_the_tools_and_the_date() {
         let before = context(&["C:\\w"], true);
-        assert_eq!(change_text(&before.snapshot, &before), None);
+        assert_eq!(change_text(&before.snapshot, &before.snapshot), None);
         // Problems are only shown to the user.
         let mut noisy = before.clone();
         noisy
             .snapshot
             .problems
             .push("C:\\w\\AGENTS.md: unreadable".into());
-        assert_eq!(change_text(&before.snapshot, &noisy), None);
+        assert_eq!(change_text(&before.snapshot, &noisy.snapshot), None);
 
-        let mut later = context(&["C:\\w", "D:\\notes"], false);
+        let mut later = context(&["C:\\w"], false);
         later.snapshot.date = "2026-11-15".into();
         assert_eq!(
-            change_text(&before.snapshot, &later).unwrap(),
+            change_text(&before.snapshot, &later.snapshot).unwrap(),
             "The chat's context changed:\n\
-             - Folders: C:\\w (shell commands start here), D:\\notes\n\
              - Tools: none in this chat; you can only talk\n\
              - Date: 2026-11-15"
         );
     }
 
     #[test]
-    fn a_changed_or_new_file_is_sent_whole_and_a_removed_one_is_named() {
+    fn a_changed_new_or_gone_file_is_named_reloaded() {
         let mut before = context(&["C:\\w"], true);
         before.add_instructions("C:\\AGENTS.md".into(), "Be kind.".into(), false);
         before.add_instructions("C:\\w\\AGENTS.md".into(), "Use tabs.".into(), false);
@@ -1306,17 +1294,18 @@ mod tests {
         after.add_instructions("C:\\w\\AGENTS.md".into(), "Use spaces.".into(), false);
         after.add_instructions("C:\\w\\CLAUDE.md".into(), "New.".into(), true);
         assert_eq!(
-            change_text(&before.snapshot, &after).unwrap(),
-            "The chat's context changed:\n\
-             <instructions path=\"C:\\w\\AGENTS.md\">\nUse spaces.\n</instructions>\n\
-             <instructions path=\"C:\\w\\CLAUDE.md\">\nNew.\n</instructions>\n\
-             - Instructions removed: C:\\AGENTS.md\n\
-             - Skills: none now"
+            reloaded(&before.snapshot, &after.snapshot),
+            [
+                "AGENTS.md in C:\\w",
+                "CLAUDE.md in C:\\w",
+                "AGENTS.md in C: (gone)",
+                "skills"
+            ]
         );
         // The same text under the same path is no change, whatever else is recorded about it.
         let mut same = before.clone();
         same.snapshot.instructions[0].cut = true;
-        assert_eq!(change_text(&before.snapshot, &same), None);
+        assert!(reloaded(&before.snapshot, &same.snapshot).is_empty());
     }
 
     #[test]
@@ -1327,7 +1316,7 @@ mod tests {
         let mut all_off = context(&["C:\\w"], false);
         all_off.snapshot.tools_off = vec!["calculate".into()];
         let told = |before: &ChatContext, after: &ChatContext| {
-            change_text(&before.snapshot, after).map(|text| {
+            change_text(&before.snapshot, &after.snapshot).map(|text| {
                 text.strip_prefix("The chat's context changed:\n")
                     .unwrap()
                     .to_owned()

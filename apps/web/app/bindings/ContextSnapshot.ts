@@ -82,4 +82,11 @@ instructions: Array<InstructionFile>, skills: Array<Skill>,
 /**
  * What couldn't be read, and why: shown to the user, never sent to the model.
  */
-problems: Array<string>, };
+problems: Array<string>, 
+/**
+ * On a system entry: what its prompt data has that the branch's previous system or context
+ * entry's didn't (`reloaded`), by name ("AGENTS.md in C:\w", "the memory note"), shown to the
+ * user, never sent to the model. Empty on a branch's first. (Left out of entries from before
+ * checkpoints.)
+ */
+reloaded: Array<string>, };

@@ -342,7 +342,9 @@ impl Turn<'_> {
         if reply.finish_reason == FinishReason::Length {
             text.push_str("\n\n(The summary was cut off at the reply's token limit.)");
         }
-        let tools = offered_tools(settings, self.inference.keys());
+        // A checkpoint: the fresh prompt takes the prompt data as it is now.
+        let (context, unread) = self.chat.settings_context(settings).await?;
+        let tools = &context.tool_specs;
         if tools.iter().any(|tool| tool.name == "history_search") {
             text.push_str(compaction::RECALL_NOTE);
         }
@@ -350,7 +352,8 @@ impl Turn<'_> {
             text,
             first_kept: source.first_kept,
             tokens_before,
-            tools,
+            context,
+            unread,
         };
         let id = self
             .db

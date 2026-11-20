@@ -421,14 +421,19 @@ turned on at the computer, so a stolen login or a compromised server can't open 
   begins (`breaks`), which the calls send apart (above). It also freezes the
   tools offered then, word for word. Every call sends both as they were written, so the request
   only grows: the provider's cached prefix holds, and so does Claude's thinking
-  (`plans/append-only-requests.md`). When any of those differ at a later message, a `context`
-  entry saying what changed comes with that message, and the model gets it ahead of the
-  message's text. A tool offered that the system entry didn't freeze (a toolset shown again, a
-  tool no longer denied, a chat's first folder, a tool a new build adds) writes a fresh system
-  entry instead, as a compaction does; a build's new wording of a tool waits for that. Both
-  kinds show in the transcript, folded. A branch from before system entries, or from before
-  frozen tools, gets them with its next message.
-- **Instruction files and skills** are read when a message is stored, in one round trip to the
+  (`plans/append-only-requests.md`).
+- **Checkpoints** (`chat_store::is_checkpoint`, `plans/unified-director.md`). The prompt data
+  (instruction files, skills, types, the notes, the wiki's index and the machines) is read only
+  at a checkpoint, which writes a fresh system entry: a branch's first message, a compaction,
+  or a change the user made to the chat's role, computer or folders, or a tool offered that the
+  system entry didn't freeze (a toolset shown again, a tool no longer denied, a tool a new build
+  adds; a build's new wording of a tool waits for one). Its `reloaded` names what changed since
+  the branch's last, shown on its folded row. Between checkpoints a message or a wake reads
+  nothing (no machine round trip): only a new date or frozen tools turned off come, as a
+  `context` entry the model gets ahead of the message's text; an edited `AGENTS.md`, note or
+  About line waits, and Compact loads it now. A branch from before system entries, or from
+  before frozen tools, gets them with its next message.
+- **Instruction files and skills** are read at a checkpoint, in one round trip to the
   computer holding the folders (`Op::LoadContext`, `director-machine/src/context.rs`): the
   first of `AGENTS.md` or `CLAUDE.md` in each folder and its parents within what that computer
   shares (32,000 characters each, 64,000 in all, cuts marked; never one that is, or links to,
@@ -446,7 +451,8 @@ turned on at the computer, so a stolen login or a compromised server can't open 
   (`compaction::ContextLimits`, 75% by default) or within the reply limit (at least 16,384 tokens)
   of it, and once a turn when a provider refuses a call as too long, all but the newest ~20,000
   tokens (never parting a tool result from its call) are summarized into a `compaction` entry,
-  followed by a fresh system entry with the tools offered now. How is the account's
+  followed by a fresh system entry with the tools offered now and the prompt data read again (a
+  checkpoint, above). How is the account's
   (`compaction::Compactor`, `director_settings.compaction`, `plans/cheap-compaction.md`):
   - **cached** (the default): the session's own model is sent the turn's next request, tools and
     options included, plus `CACHED_PROMPT`, so the provider reads all but the newest step from its
@@ -827,7 +833,8 @@ Config changes its own.
   each other unseen. Only the team's members reach it; anyone else gets a 404. A chat offered the
   wiki tools is told its team's `index` page in its system entry (8,000 characters at most, cut with
   a marker), labelled as the team's shared knowledge to consult and keep current; a new revision of
-  it comes as a context entry, found by its SHA-256 as instruction files' changes are. The web app's
+  it comes with the chat's next checkpoint, found by its SHA-256 as instruction files' changes are.
+  The web app's
   Wiki page (`routes/wiki.tsx`, from the left strip) lists a team's pages, shows one rendered as
   markdown (as replies are) with an editor, and its history, where a past revision shows as written
   and an agent's change links to its chat. Every team's wiki also has Director's own manual under
@@ -861,8 +868,8 @@ Config changes its own.
   (`notes::told`), and so is a Claude Code or Codex worker, with its type's text and the
   machines, appended to its CLI's own prompt at each launch (cut to fit Claude Code's command
   line). The `agents` note comes first, and the folders' instruction files win where they
-  differ. A changed note, or a machine's changed About line, comes as a context entry, found
-  by its SHA-256 as an instruction file's change is. `GET /api/prompt?kind=&team=` shows what
+  differ. A changed note, or a machine's changed About line, comes with the chat's next
+  checkpoint, found by its SHA-256 as an instruction file's change is. `GET /api/prompt?kind=&team=` shows what
   every new chat of a kind is told, built as its prompt is, for the web app's Prompt tab,
   where the notes, the types' pages and the machines' About lines are edited.
 - **Briefs and reports** are user entries naming the agent that wrote them

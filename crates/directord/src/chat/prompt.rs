@@ -281,7 +281,7 @@ impl Chat {
     }
 
     /// `read_context` for a session with `settings`.
-    async fn settings_context(
+    pub(super) async fn settings_context(
         &self,
         settings: &sessions::Settings,
     ) -> rusqlite::Result<(ChatContext, Option<String>)> {
@@ -758,9 +758,18 @@ mod tests {
         );
     }
 
+    /// A folder's instruction files and skills are in the prompt; an edit waits for a checkpoint,
+    /// and a compaction reloads it, naming the file on its fresh system entry.
     #[tokio::test]
-    async fn a_folders_instructions_and_skills_are_in_the_prompt_and_a_change_waits() {
-        let h = harness(vec![text_reply("one"), text_reply("two")]).await;
+    async fn a_folders_instructions_and_skills_are_in_the_prompt_and_an_edit_waits_for_a_compaction()
+     {
+        let long = "a".repeat(100_000);
+        let h = harness(vec![
+            text_reply(&long),
+            text_reply("two"),
+            text_reply("Summary."),
+        ])
+        .await;
         let ws = give_folder(&h).await;
         let agents = std::path::Path::new(&ws).join("AGENTS.md");
         std::fs::write(&agents, "Use tabs.").unwrap();
@@ -801,6 +810,134 @@ mod tests {
         assert_eq!(second[0]["content"], prompt.as_str());
         assert_eq!(second.last().unwrap()["content"], "second");
         assert!(!kinds(&h.full_transcript_of(SESSION).await).contains(&"context"));
+
+        h.chat.compact(h.user, SESSION, None).await.unwrap();
+        h.chat.wait_for_turn(SESSION).await;
+        let Some(ChatEntry::System { text, snapshot, .. }) =
+            h.full_transcript_of(SESSION).await.pop()
+        else {
+            panic!("a fresh system entry follows the compaction");
+        };
+        assert!(
+            text.contains(&format!(
+                "<instructions path=\"{agents}\">\nUse spaces.\n</instructions>"
+            )),
+            "{text}"
+        );
+        assert_eq!(snapshot.reloaded, [format!("AGENTS.md in {ws}")]);
+    }
+
+    /// A compaction reloads the notes, the wiki's index and the machines' About lines, which
+    /// waited since the chat's last checkpoint, and names each.
+    #[tokio::test]
+    async fn a_compaction_reloads_the_notes_the_wiki_index_and_the_machines() {
+        let long = "a".repeat(100_000);
+        let h = priced_harness(
+            vendor_model_prices(),
+            vec![text_reply(&long), text_reply("ok"), text_reply("Summary.")],
+        )
+        .await;
+        let (team, user) = (team_of(&h.db, h.user).id, h.user);
+        let set = |memory: &'static str, index: &'static str, about: &'static str| {
+            h.db.call(move |conn| {
+                let by = wiki::Author::Person(user);
+                let limits = crate::storage::Limits::DEFAULT;
+                let personal = teams::personal(conn, user)?.expect("a personal team").id;
+                let memory_path = notes::Note::Memory.path();
+                wiki::write(conn, limits, personal, &memory_path, Some(memory), by, None)?
+                    .expect("the note is written");
+                wiki::write(conn, limits, team, wiki::INDEX, Some(index), by, None)?
+                    .expect("the index is written");
+                conn.execute(
+                    "INSERT INTO machines (user_id, name, os, token_hash, about)
+                     VALUES (?1, 'TOWER', 'windows', 'h', ?2)
+                     ON CONFLICT DO NOTHING",
+                    rusqlite::params![user.0, about],
+                )?;
+                conn.execute("UPDATE machines SET about = ?1", [about])
+                    .map(|_| ())
+            })
+        };
+        set("Ships Fridays.", "- how/build", "Builds.")
+            .await
+            .unwrap();
+        let body = json!({ "text": "hi" });
+        let (status, reply) = call(&app(&h), Method::POST, "/sessions", Some(body)).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+        let id = reply["session"]["id"].as_i64().unwrap();
+        h.chat.wait_for_turn(id).await;
+        set("Ships Thursdays.", "- how/release", "GPU work.")
+            .await
+            .unwrap();
+        h.say_in(id, "and now?").await;
+        let prompt = frozen_prompt(&h, id).await;
+        assert!(prompt.contains("Ships Fridays.") && !prompt.contains("Thursdays"));
+
+        h.chat.compact(h.user, id, None).await.unwrap();
+        h.chat.wait_for_turn(id).await;
+        let Some(ChatEntry::System { text, snapshot, .. }) = h.full_transcript_of(id).await.pop()
+        else {
+            panic!("a fresh system entry follows the compaction");
+        };
+        for now in [
+            "Ships Thursdays.",
+            "- how/release",
+            "- TOWER (windows): GPU work.",
+        ] {
+            assert!(text.contains(now), "{now}: {text}");
+        }
+        assert_eq!(
+            snapshot.reloaded,
+            ["the memory note", "the machines", "the wiki's index"]
+        );
+    }
+
+    /// A compaction whose machine can't read the folders keeps the files the chat had, and its
+    /// fresh system entry says why.
+    #[tokio::test]
+    async fn a_compaction_on_an_offline_machine_keeps_the_files_and_says_why() {
+        let long = "a".repeat(100_000);
+        let h = harness(vec![
+            text_reply(&long),
+            text_reply("ok"),
+            text_reply("Summary."),
+        ])
+        .await;
+        let ws = give_folder(&h).await;
+        std::fs::write(std::path::Path::new(&ws).join("AGENTS.md"), "Use tabs.").unwrap();
+        h.say("first").await;
+        h.say("second").await;
+        // Moved to a machine that never links.
+        let user = h.user;
+        h.db.call(move |conn| {
+            let desk: i64 = conn.query_row(
+                "INSERT INTO machines (user_id, name, os, token_hash)
+                 VALUES (?1, 'Desk', 'linux', 'h') RETURNING id",
+                [user.0],
+                |row| row.get(0),
+            )?;
+            conn.execute(
+                "UPDATE chat_sessions SET machine_id = ?1 WHERE id = ?2",
+                rusqlite::params![desk, SESSION],
+            )
+            .map(|_| ())
+        })
+        .await
+        .unwrap();
+
+        h.chat.compact(h.user, SESSION, None).await.unwrap();
+        h.chat.wait_for_turn(SESSION).await;
+        let Some(ChatEntry::System { text, snapshot, .. }) =
+            h.full_transcript_of(SESSION).await.pop()
+        else {
+            panic!("a fresh system entry follows the compaction");
+        };
+        assert!(text.contains("Use tabs."), "{text}");
+        assert!(
+            snapshot.problems.iter().any(|why| why.contains("Desk")),
+            "{:?}",
+            snapshot.problems
+        );
     }
 
     #[tokio::test]

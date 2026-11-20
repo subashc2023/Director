@@ -389,13 +389,11 @@ pub fn is_checkpoint(conn: &Connection, session: i64, now: &ChatContext) -> rusq
 /// Records what the model should know of the chat's context `now` (the date is filled in here;
 /// `now.tool_specs` are the tools offered now), right after the transcript's newest entry, the
 /// user message it goes with. At a checkpoint (a branch with no system entry yet, or
-/// `checkpoint`): a system entry, the whole prompt from `now` with the tools frozen. Between
-/// checkpoints, the prompt data is the branch's newest entry's whatever was read
-/// (`ChatContext::carry_from`), and only a change to the date or to the frozen tools that are off
-/// (`ContextSnapshot::tools_off`) is told, as a context entry. Never between a message and its
-/// parent, so a message's versions stay siblings. A checkpoint with only the settings `read` (a
-/// change to them since the caller's `is_checkpoint`) carries the branch's prompt data into the
-/// fresh prompt too; the next checkpoint reads it.
+/// `checkpoint`): a system entry from `now` (`insert_system`). Between checkpoints, the prompt
+/// data is the branch's newest entry's whatever was read (`ChatContext::carry_from`), and only a
+/// change to the date or to the frozen tools that are off (`ContextSnapshot::tools_off`) is told,
+/// as a context entry. Never between a message and its parent, so a message's versions stay
+/// siblings.
 pub fn refresh_context(
     conn: &Connection,
     session: i64,
@@ -403,36 +401,59 @@ pub fn refresh_context(
     read: Read,
 ) -> rusqlite::Result<()> {
     now.snapshot.date = today(conn)?;
-    let told = told(conn, session)?;
-    let fresh = match &told {
-        Some((before, frozen)) => checkpoint(before, frozen, &now),
-        None => true,
-    };
-    match (read, &told) {
-        (_, Some((before, _))) if !fresh => now.carry_from(before.clone()),
-        (Read::Settings, Some((before, _))) => now.carry_from(before.clone()),
-        (Read::All { unread: Some(why) }, Some((before, _))) => {
-            now.keep_files_of(before.clone(), why);
-        }
-        (Read::All { unread: Some(why) }, None) => now.snapshot.problems.push(why),
-        (Read::All { unread: None }, _) | (Read::Settings, None) => {}
-    }
-    let (kind, text) = match told {
-        Some((before, frozen)) if !fresh => {
+    match told(conn, session)? {
+        Some((before, frozen)) if !checkpoint(&before, &frozen, &now) => {
+            now.carry_from(before.clone());
             now.snapshot.tools_off = frozen
                 .iter()
                 .filter(|old| !now.tool_specs.iter().any(|tool| tool.name == old.name))
                 .map(|old| old.name.clone())
                 .collect();
             now.tool_specs = Vec::new();
-            match context::change_text(&before.snapshot, &now) {
-                Some(text) => ("context", text),
-                None => return Ok(()),
+            match context::change_text(&before.snapshot, &now.snapshot) {
+                Some(text) => insert_context_entry(conn, session, "context", &text, &now),
+                None => Ok(()),
             }
         }
-        _ => ("system", now.freeze_prompt()),
-    };
-    let json = serde_json::to_string(&now).expect("a context always serializes");
+        told => insert_system(conn, session, now, read, told.map(|(before, _)| before)),
+    }
+}
+
+/// Writes a system entry at a checkpoint: the whole prompt from `now`, the chat's context read as
+/// far as `read` says, with its tools frozen. `before`: the branch's newest system or context
+/// entry's context, if it has one, whose prompt data stands in for what wasn't read (only the
+/// settings: they changed since the caller's `is_checkpoint`, and the next checkpoint reads it;
+/// or the folders' files), and against which it names what was reloaded
+/// (`ContextSnapshot::reloaded`).
+fn insert_system(
+    conn: &Connection,
+    session: i64,
+    mut now: ChatContext,
+    read: Read,
+    before: Option<ChatContext>,
+) -> rusqlite::Result<()> {
+    match (read, &before) {
+        (Read::Settings, Some(before)) => now.carry_from(before.clone()),
+        (Read::All { unread: Some(why) }, Some(before)) => now.keep_files_of(before.clone(), why),
+        (Read::All { unread: Some(why) }, None) => now.snapshot.problems.push(why),
+        (Read::All { unread: None }, _) | (Read::Settings, None) => {}
+    }
+    if let Some(before) = &before {
+        now.snapshot.reloaded = context::reloaded(&before.snapshot, &now.snapshot);
+    }
+    let text = now.freeze_prompt();
+    insert_context_entry(conn, session, "system", &text, &now)
+}
+
+/// Stores a system or context entry (`kind`) of `text`, recording `context`, at the head.
+fn insert_context_entry(
+    conn: &Connection,
+    session: i64,
+    kind: &str,
+    text: &str,
+    context: &ChatContext,
+) -> rusqlite::Result<()> {
+    let json = serde_json::to_string(context).expect("a context always serializes");
     conn.execute(
         &format!(
             "INSERT INTO chat_entries (session_id, kind, text, context_json, parent_id)
@@ -1449,14 +1470,19 @@ pub struct NewCompaction {
     pub first_kept: i64,
     /// The estimate that set it off, in tokens.
     pub tokens_before: u32,
-    /// The tools offered now, in this build's words, which the fresh system entry freezes.
-    pub tools: Vec<ToolSpec>,
+    /// The chat's context read now, for the fresh system entry: a compaction is a checkpoint,
+    /// where the prompt data is read again. Its tools, offered now in this build's words, are
+    /// frozen.
+    pub context: ChatContext,
+    /// Why its folders' files, skills and types couldn't be read, if they couldn't: the branch
+    /// keeps the ones it had.
+    pub unread: Option<String>,
 }
 
 /// Stores a compaction of the branch, written by `completion`'s call to `provider` (on `machine`,
-/// as `insert_assistant`'s) and paid by `team`. Then a fresh system prompt from the branch's
-/// newest context, which holds every change since the last one (`history` leaves out the
-/// context entries it supersedes), with `new.tools` frozen. Returns the compaction's id.
+/// as `insert_assistant`'s) and paid by `team`. Then a fresh system prompt from `new.context`
+/// (`insert_system`), which holds every change since the last one (`history` leaves out the
+/// context entries it supersedes). Returns the compaction's id.
 pub fn insert_compaction(
     conn: &Connection,
     session: i64,
@@ -1470,7 +1496,8 @@ pub fn insert_compaction(
         text,
         first_kept,
         tokens_before,
-        tools,
+        context,
+        unread,
     } = new;
     conn.execute(
         &format!(
@@ -1497,20 +1524,13 @@ pub fn insert_compaction(
         ],
     )?;
     let id = conn.last_insert_rowid();
-    if let Some(mut now) = newest_context(conn, session, "('system', 'context')")? {
-        now.snapshot.tools = !tools.is_empty();
-        now.snapshot.tools_off = Vec::new();
-        now.tool_specs.clone_from(tools);
-        let text = now.freeze_prompt();
-        let json = serde_json::to_string(&now).expect("a context always serializes");
-        conn.execute(
-            &format!(
-                "INSERT INTO chat_entries (session_id, kind, text, context_json, parent_id)
-                 VALUES (?1, 'system', ?2, ?3, {HEAD})"
-            ),
-            params![session, text, json],
-        )?;
-    }
+    let mut now = context.clone();
+    now.snapshot.date = today(conn)?;
+    let before = newest_context(conn, session, "('system', 'context')")?;
+    let read = Read::All {
+        unread: unread.clone(),
+    };
+    insert_system(conn, session, now, read, before)?;
     Ok(id)
 }
 
@@ -1909,7 +1929,8 @@ mod tests {
                     text: "Summary.".into(),
                     first_kept: 8,
                     tokens_before: 90_000,
-                    tools: vec![],
+                    context: with_tools(&[], &[]),
+                    unread: None,
                 };
                 let summary_call = reply(Some("Summary."), vec![]);
                 insert_compaction(conn, S, None, "openrouter", None, &summary_call, &new)?;
@@ -2600,7 +2621,8 @@ mod tests {
                         text: "Summary.".into(),
                         first_kept,
                         tokens_before: 1,
-                        tools: Vec::new(),
+                        context: with_tools(&["/w"], &[]),
+                        unread: None,
                     };
                     let summary = reply(Some("Summary."), vec![]);
                     insert_compaction(conn, S, None, "openrouter", None, &summary, &new)
@@ -2970,13 +2992,14 @@ mod tests {
                 assert_eq!(source.previous, None);
                 let request = compaction::request(None, &source.transcript.text(), None);
                 // Offered now in other words than the system entry froze: this build's go.
-                let mut calculate = spec("calculate");
-                calculate.description = "Newer words.".into();
+                let mut fresh = chat_context(&["/w"]);
+                fresh.tool_specs[0].description = "Newer words.".into();
                 let new = NewCompaction {
                     text: "Summary.".into(),
                     first_kept: 5,
                     tokens_before: 60_000,
-                    tools: vec![calculate],
+                    context: fresh,
+                    unread: None,
                 };
                 let summary_call = reply(Some("Summary."), vec![]);
                 insert_compaction(conn, S, None, "openrouter", None, &summary_call, &new)?; // 7, 8
@@ -3067,7 +3090,8 @@ mod tests {
                     text: "Summary.".into(),
                     first_kept: 3,
                     tokens_before: 1,
-                    tools: vec![spec("calculate")],
+                    context: chat_context(&["/w"]),
+                    unread: None,
                 };
                 insert_compaction(conn, S, None, "anthropic", None, &reply(None, vec![]), &new)?; // 5, 6
                 let answered = Completion {
@@ -3169,6 +3193,56 @@ mod tests {
         assert_eq!(thinking(&on.messages), [false, false, true]);
     }
 
+    /// A compaction is a checkpoint: its fresh prompt takes the prompt data read for it and names
+    /// what changed since the branch's last one; one whose folders couldn't be read keeps the
+    /// files and says why.
+    #[tokio::test]
+    async fn a_compaction_writes_the_prompt_data_read_for_it_and_names_what_changed() {
+        let db = open().await;
+        let with_file = |text: &str| {
+            let mut context = chat_context(&["/w"]);
+            context.add_instructions("/w/AGENTS.md".into(), text.into(), false);
+            context
+        };
+        let entries = db
+            .call(move |conn| {
+                let compact = |first_kept, context, unread| {
+                    let new = NewCompaction {
+                        text: "Summary.".into(),
+                        first_kept,
+                        tokens_before: 1,
+                        context,
+                        unread,
+                    };
+                    let summary = reply(Some("Summary."), vec![]);
+                    insert_compaction(conn, S, None, "openrouter", None, &summary, &new)
+                };
+                insert_user(conn, S, "q1", None)?; // 1
+                refresh_context(conn, S, with_file("Use tabs."), ALL)?; // 2: system
+                insert_assistant(conn, S, None, "openrouter", None, &reply(Some("a"), vec![]))?; // 3
+                compact(3, with_file("Use spaces."), None)?; // 4, 5
+                insert_user(conn, S, "q2", None)?; // 6
+                let offline = Some("TOWER is offline".to_owned());
+                compact(6, chat_context(&["/w"]), offline)?; // 7, 8
+                entries(conn, S, None)
+            })
+            .await
+            .unwrap();
+        let systems: Vec<(&String, &ContextSnapshot)> = entries
+            .iter()
+            .filter_map(|entry| match entry {
+                ChatEntry::System { text, snapshot, .. } => Some((text, snapshot)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(systems.len(), 3);
+        assert!(systems[1].0.contains("Use spaces.") && !systems[1].0.contains("Use tabs."));
+        assert_eq!(systems[1].1.reloaded, ["AGENTS.md in /w"]);
+        assert!(systems[2].0.contains("Use spaces."), "kept");
+        assert_eq!(systems[2].1.problems, ["TOWER is offline"]);
+        assert!(systems[2].1.reloaded.is_empty());
+    }
+
     #[tokio::test]
     async fn a_compaction_freezes_only_the_tools_on_and_nothing_is_told_after_it() {
         let db = open().await;
@@ -3183,7 +3257,8 @@ mod tests {
                     text: "Summary.".into(),
                     first_kept: 3,
                     tokens_before: 1,
-                    tools: vec![spec("calculate")],
+                    context: chat_context(&["/w"]),
+                    unread: None,
                 };
                 insert_compaction(
                     conn,

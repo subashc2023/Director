@@ -146,7 +146,15 @@ export function EntryView({
       );
     case "system":
       return (
-        <ContextRow title="System prompt" detail={snapshotDetail(entry.snapshot)} text={entry.text}>
+        <ContextRow
+          title="System prompt"
+          detail={
+            entry.snapshot.reloaded.length > 0
+              ? `Reloaded: ${entry.snapshot.reloaded.join(", ")}`
+              : snapshotDetail(entry.snapshot)
+          }
+          text={entry.text}
+        >
           {entry.snapshot.problems.map((problem) => (
             <div key={problem} className="problem">
               {problem}
