@@ -2873,6 +2873,17 @@ dialog.sheet::backdrop {
   overflow: auto;
 }
 
+/* Under an empty draft, while the account has no chats: what's left to set up (first-run.ts). */
+.first-run {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-4) var(--space-8);
+  width: min(var(--chat-width), 100%);
+  margin: var(--space-6) 0 0;
+  padding: 0;
+  list-style: none;
+}
+
 .composer.card {
   width: min(var(--chat-width), 100%);
   padding: var(--space-7);

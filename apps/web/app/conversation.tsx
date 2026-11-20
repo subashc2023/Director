@@ -21,7 +21,9 @@ import { Composer } from "./composer";
 import { errorText } from "./load";
 import { MessageRail } from "./message-rail";
 import { formatUsd } from "./money";
-import { useShell, type ChatView, type ConfigPatch, type ToolPolicies } from "./shell-state";
+import { providerReady, useShell, type ChatView, type ConfigPatch, type ToolPolicies } from "./shell-state";
+import { firstRunSteps, type FirstRunStep } from "./first-run";
+import type { SettingsTab } from "./settings-dialog";
 import { HARNESS_LABELS, harnessOf } from "./harnesses";
 import {
   AgentMessage,
@@ -655,10 +657,15 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
     />
   );
 
-  // A draft has no transcript yet: the composer floats in the middle of the page. Its Memory
-  // switch is in the bottom-right corner (RightBottomCorner).
+  // A draft has no transcript yet: the composer floats in the middle of the page, with the first
+  // run's checklist under it. Its Memory switch is in the bottom-right corner (RightBottomCorner).
   if (session === null) {
-    return <div className="chat chat-draft">{composer}</div>;
+    return (
+      <div className="chat chat-draft">
+        {composer}
+        <FirstRun />
+      </div>
+    );
   }
 
   return (
@@ -734,3 +741,31 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
   );
 }
 
+
+const FIRST_RUN: Record<FirstRunStep, { label: string; tab: SettingsTab }> = {
+  key: { label: "Add a key", tab: "providers" },
+  machine: { label: "Add a machine (optional)", tab: "machines" },
+};
+
+/** Under an empty draft, while the account has no chats: what's left to set up, each opening its Settings tab. */
+function FirstRun() {
+  const { sessions, providers, machines, setSettings } = useShell();
+  if (sessions.status !== "ready" || providers.status !== "ready" || machines.status !== "ready") return null;
+  const steps = firstRunSteps({
+    chats: sessions.data.length,
+    providerReady: providers.data.some(providerReady),
+    machines: machines.data.machines.length,
+  });
+  if (steps.length === 0) return null;
+  return (
+    <ul className="first-run" aria-label="Set up">
+      {steps.map((step) => (
+        <li key={step}>
+          <button type="button" className="link" onClick={() => setSettings(FIRST_RUN[step].tab)}>
+            {FIRST_RUN[step].label}
+          </button>
+        </li>
+      ))}
+    </ul>
+  );
+}

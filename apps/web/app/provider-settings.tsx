@@ -53,7 +53,7 @@ export function ProviderSettings() {
       {providers.data.map((provider) => (
         <section key={provider.id}>
           <h3>{provider.label}</h3>
-          {provider.id === "openrouter" && <OpenRouterPanel team={team} />}
+          {provider.id === "openrouter" && <OpenRouterPanel team={team} keys={provider.keys} />}
           {provider.keys.length === 0 && (
             <p className="muted small">
               No key needed · <code>{provider.base_url}</code>

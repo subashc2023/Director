@@ -50,7 +50,7 @@ export default function Agents() {
     <div className="agents-page">
       <section>
         <h2>Needs you</h2>
-        {asks.length === 0 && paused.length === 0 && <p className="muted">Nothing.</p>}
+        {asks.length === 0 && paused.length === 0 && <p className="muted">Nothing waits for you.</p>}
         {asks.map((ask) => (
           <AskCard key={`${ask.session}:${ask.call_id}`} ask={ask} decided={reload} />
         ))}
@@ -70,7 +70,7 @@ export default function Agents() {
       <section>
         <h2>Company</h2>
         {board.agents.length === 0 ? (
-          <p className="muted">No agents yet.</p>
+          <p className="muted">No agents yet. The Director hires them as it works.</p>
         ) : (
           <ul className="board">
             {board.agents.map((agent) => (
@@ -83,11 +83,9 @@ export default function Agents() {
       </section>
       <section>
         <h2>Papercuts</h2>
-        <ul className="paused-list">
-          {usable.map((team) => (
-            <TeamPapercuts key={team.id} team={team} named={usable.length > 1} tick={tick} />
-          ))}
-        </ul>
+        {usable.map((team) => (
+          <TeamPapercuts key={team.id} team={team} named={usable.length > 1} tick={tick} />
+        ))}
       </section>
     </div>
   );
@@ -95,7 +93,7 @@ export default function Agents() {
 
 /**
  * How many papercuts a team's wiki holds (pages under `papercuts/`, director/papercuts), linking
- * to the first; the wiki's page list shows the rest.
+ * to the first, in a line of its own; the wiki's page list shows the rest.
  */
 function TeamPapercuts({ team, named, tick }: { team: UsableTeam; named: boolean; tick: number }) {
   const [pages] = useLoad<WikiPages>(`/teams/${team.id}/wiki?prefix=papercuts/`, String(tick));
@@ -103,22 +101,19 @@ function TeamPapercuts({ team, named, tick }: { team: UsableTeam; named: boolean
   if (pages.status === "loading") return null;
   if (pages.status === "error") {
     return (
-      <li role="alert" className="error">
+      <p role="alert" className="error">
         Couldn't count the papercuts{where}: {pages.message}
-      </li>
+      </p>
     );
   }
   const [first] = pages.data.pages;
+  if (first === undefined) return <p className="muted">No papercuts{where}.</p>;
   return (
-    <li>
-      {first === undefined ? (
-        `None${where}`
-      ) : (
-        <Link to={wikiHref(team.id, first.path)}>
-          {pages.data.pages.length} open{where}
-        </Link>
-      )}
-    </li>
+    <p>
+      <Link to={wikiHref(team.id, first.path)}>
+        {pages.data.pages.length} open{where}
+      </Link>
+    </p>
   );
 }
 

@@ -1,91 +1,109 @@
 import type { ReactNode } from "react";
 import type { Balance } from "./bindings/Balance";
 import type { Budget } from "./bindings/Budget";
+import type { KeyInfo } from "./bindings/KeyInfo";
 import type { KeyStatus } from "./bindings/KeyStatus";
 import { formatUsd } from "./money";
 import { Loaded, useLoad, type Loadable } from "./load";
 import { SpendCells } from "./usage";
 import { formatDateTime } from "./format";
 
+/** The keys each part reads with (`openrouter.rs`'s MANAGEMENT_KEY_VAR and INFERENCE_KEY_VAR). */
+const MANAGEMENT_KEY = "OPENROUTER_MANAGEMENT_KEY";
+const API_KEY = "OPENROUTER_API_KEY";
+
+/** Whether `keys` has the key `name`, saved or from the environment (unreadable counts: its call says why). */
+function isSet(keys: readonly KeyInfo[], name: string): boolean {
+  return keys.some((key) => key.name === name && key.source !== "missing");
+}
+
 /**
  * What OpenRouter lets `team` spend with its keys, read live: the credit balance and this key's
- * spend, limit and budgets. Each part is its own call and shows its own error, e.g. "Set
- * OPENROUTER_MANAGEMENT_KEY and restart directord", with a Retry.
+ * spend, limit and budgets. Each part is its own call, made only once its key is set, and shows
+ * its own error with a Retry. Without the management key, one line says the balance needs it;
+ * without the API key, the key form below says Not set.
  */
-export function OpenRouterPanel({ team }: { team: number }) {
-  const [balance, reloadBalance] = useLoad<Balance>(`/openrouter/balance?team=${team}`);
-  const [key, reloadKey] = useLoad<KeyStatus>(`/openrouter/key?team=${team}`);
+export function OpenRouterPanel({ team, keys }: { team: number; keys: readonly KeyInfo[] }) {
+  const management = isSet(keys, MANAGEMENT_KEY);
+  const inference = isSet(keys, API_KEY);
+  const [balance, reloadBalance] = useLoad<Balance>(management ? `/openrouter/balance?team=${team}` : null);
+  const [key, reloadKey] = useLoad<KeyStatus>(inference ? `/openrouter/key?team=${team}` : null);
   return (
     <div className="stack openrouter-panel">
-      <Part title="Balance" what="the balance" result={balance} reload={reloadBalance}>
-        {(data) => (
-          <dl className="facts">
-            <Fact label="Remaining" value={formatUsd(data.remaining)} strong />
-            <Fact label="Purchased" value={formatUsd(data.purchased)} />
-            <Fact label="Used" value={formatUsd(data.used)} />
-          </dl>
-        )}
-      </Part>
-      <Part title="This key" what="this key" result={key} reload={reloadKey}>
-        {(data) => (
-          <>
-            <p>
-              <code>{data.label}</code>
-              {data.is_free_tier && <span className="tag">free tier</span>}
-            </p>
-            <div className="table-scroll">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Spend</th>
-                    <th className="num">Today</th>
-                    <th className="num">This week</th>
-                    <th className="num">This month</th>
-                    <th className="num">All time</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <tr>
-                    <th scope="row">OpenRouter credits</th>
-                    <SpendCells spend={data.spend} />
-                  </tr>
-                  <tr>
-                    <th scope="row">Your own provider keys (BYOK)</th>
-                    <SpendCells spend={data.byok_spend} />
-                  </tr>
-                </tbody>
-              </table>
-            </div>
+      {!management && <p className="muted">Balance needs the management key.</p>}
+      {management && (
+        <Part title="Balance" what="the balance" result={balance} reload={reloadBalance}>
+          {(data) => (
             <dl className="facts">
-              <Fact
-                label="Key limit"
-                value={
-                  data.limit === null
-                    ? "none"
-                    : `${formatUsd(data.limit.remaining)} left of ${formatUsd(data.limit.limit)}` +
-                      (data.limit.reset ? `, resets ${data.limit.reset}` : "") +
-                      (data.limit.includes_byok ? ", counts BYOK" : "")
-                }
-              />
-              <Fact
-                label="Free-model requests today"
-                value={`${data.free_model_requests_today.used} of ${data.free_model_requests_today.limit}`}
-              />
+              <Fact label="Remaining" value={formatUsd(data.remaining)} strong />
+              <Fact label="Purchased" value={formatUsd(data.purchased)} />
+              <Fact label="Used" value={formatUsd(data.used)} />
             </dl>
-            <p>
-              <strong>Budgets</strong>
-            </p>
-            {data.budgets.length === 0 ? (
-              <p className="muted small">Nothing is budgeted.</p>
-            ) : (
-              <>
-                <p className="muted small">In the order OpenRouter enforces them.</p>
-                <BudgetTable budgets={data.budgets} blocking={data.effective_budget} />
-              </>
-            )}
-          </>
-        )}
-      </Part>
+          )}
+        </Part>
+      )}
+      {inference && (
+        <Part title="This key" what="this key" result={key} reload={reloadKey}>
+          {(data) => (
+            <>
+              <p>
+                <code>{data.label}</code>
+                {data.is_free_tier && <span className="tag">free tier</span>}
+              </p>
+              <div className="table-scroll">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Spend</th>
+                      <th className="num">Today</th>
+                      <th className="num">This week</th>
+                      <th className="num">This month</th>
+                      <th className="num">All time</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <th scope="row">OpenRouter credits</th>
+                      <SpendCells spend={data.spend} />
+                    </tr>
+                    <tr>
+                      <th scope="row">Your own provider keys (BYOK)</th>
+                      <SpendCells spend={data.byok_spend} />
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <dl className="facts">
+                <Fact
+                  label="Key limit"
+                  value={
+                    data.limit === null
+                      ? "none"
+                      : `${formatUsd(data.limit.remaining)} left of ${formatUsd(data.limit.limit)}` +
+                        (data.limit.reset ? `, resets ${data.limit.reset}` : "") +
+                        (data.limit.includes_byok ? ", counts BYOK" : "")
+                  }
+                />
+                <Fact
+                  label="Free-model requests today"
+                  value={`${data.free_model_requests_today.used} of ${data.free_model_requests_today.limit}`}
+                />
+              </dl>
+              <p>
+                <strong>Budgets</strong>
+              </p>
+              {data.budgets.length === 0 ? (
+                <p className="muted small">Nothing is budgeted.</p>
+              ) : (
+                <>
+                  <p className="muted small">In the order OpenRouter enforces them.</p>
+                  <BudgetTable budgets={data.budgets} blocking={data.effective_budget} />
+                </>
+              )}
+            </>
+          )}
+        </Part>
+      )}
     </div>
   );
 }
