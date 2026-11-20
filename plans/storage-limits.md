@@ -3,7 +3,8 @@
 Status: approved 2026-11-20 ("begin on storage limits", with the first pick of each open
 question); built and checked end to end, merged into direct-providers (c33f4a8), pushed, and
 deployed 2026-11-20 07:42 UTC as director-0.1.0-c33f4a8b45 (schema 53 → 55). Migration 55
-(indexes, found while building) kept. Progress at the end.
+(indexes, found while building) kept. Its Usage fixes and deleted pages' purge deployed 08:15 UTC
+as director-0.1.0-c413242976. Progress at the end.
 
 ## Goal
 
@@ -546,7 +547,7 @@ Each step leaves `pnpm check` green and is about 200 lines with its tests.
   - purging a page that's already deleted from the UI: the purge route takes one, but a deleted
     page 404s in the wiki, so a manager can't reach its history. Agents' `wiki_delete` leaves
     pages like that. A list of deleted pages with history, for managers, would do it. Done
-    2026-11-20 on branch storage-ui (Progress, "After the deploy").
+    2026-11-20 and deployed as director-0.1.0-c413242976 (Progress, "After the deploy").
 
 ## Progress
 
@@ -715,8 +716,8 @@ Machines need no update: director-machine didn't change. Rollback: `restore.sh` 
 snapshot and director-0.1.0-868a02ce87 (still in releases).
 
 **After the deploy** (2026-11-20, asked as "purge the wiki page history, fix the size column's
-wrap", and By model being the only table in Settings that scrolls sideways), on branch
-storage-ui, not merged:
+wrap", and By model being the only table in Settings that scrolls sideways), built on branch
+storage-ui (93e3bf5..c413242):
 - Sizes never split from their unit: `formatBytes` joins them with a no-break space, which also
   covers Settings → Accounts' Size column.
 - The ledger's tables: token counts as "52.96k" and "2.432M" (2 decimals of k, 3 of M and B, the
@@ -735,6 +736,15 @@ storage-ui, not merged:
   (scratchpad `storage-ui/qa.mjs`, 22 checks, light and dark), with no table scrolling sideways,
   no number wrapping, and a purge from the page freeing what its row said with every wiki counter
   equal to a recount.
+
+**Deployed.** On "Go ahead and merge and deploy" (2026-11-20): direct-providers fast-forwarded to
+c413242 and pushed; `release-linux.ps1` built director-0.1.0-c413242976; `upgrade.sh` installed
+it at 08:15:52 UTC (snapshot `pre-upgrade-20261120T081552Z.db`), with both machines relinked
+within two seconds. On director.subash.us afterwards, in Settings → Usage: every table fits its
+721 px panel with none scrolling sideways and no number wrapping, By model reads "2.432M" over
+"2.088M | 86%", and the Personal org lists its 3 deleted pages biggest first (3.3 KB, 3.0 KB,
+520 bytes) with Delete history; none was purged. No schema change; machines need no update.
+Rollback: `upgrade.sh /root/director-0.1.0-c33f4a8b45-linux-x86_64.tar.gz` (same schema).
 
 Refreshed 2026-11-19 against 9e7a0aa (the draft was written before migrations 51 to 53):
 
