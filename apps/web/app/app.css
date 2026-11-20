@@ -1474,6 +1474,44 @@ dialog.settings::backdrop {
   margin: 18px 0 8px;
 }
 
+/* Settings → Usage's storage: a part's name and figures on a line, its bar under them. */
+.storage-use {
+  margin: 8px 0;
+}
+
+.storage-figures {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px 12px;
+}
+
+.storage-bar {
+  height: 8px;
+  margin-top: 4px;
+  overflow: hidden;
+  background: var(--surface-2);
+}
+
+.storage-bar > span {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+}
+
+/* From 80% of the limit. */
+.storage-bar.near > span {
+  background: var(--danger);
+}
+
+/* The account menu's Usage item, from 80% of the chats' limit. */
+.storage-warning {
+  margin-left: auto;
+  padding-left: 12px;
+  font-size: 0.8rem;
+  color: var(--danger);
+}
+
 .team {
   display: flex;
   flex-direction: column;

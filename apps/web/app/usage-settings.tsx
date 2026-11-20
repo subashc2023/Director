@@ -1,23 +1,32 @@
 import { useState } from "react";
-import { Link } from "react-router";
+import { Link, useLocation, useNavigate } from "react-router";
+import { api } from "./api";
+import type { ChatSize } from "./bindings/ChatSize";
 import type { DemandRow } from "./bindings/DemandRow";
 import type { Ledger } from "./bindings/Ledger";
 import type { ModelRow } from "./bindings/ModelRow";
+import type { Storage } from "./bindings/Storage";
 import type { SupplyRow } from "./bindings/SupplyRow";
 import type { SupplySource } from "./bindings/SupplySource";
 import type { TeamSpend } from "./bindings/TeamSpend";
+import type { Use } from "./bindings/Use";
+import { timeAgo } from "./format";
+import { deleteQuestion, tree } from "./left-sidebar";
 import { formatUsd } from "./money";
 import { useShell } from "./shell-state";
-import { Loaded, useLoad } from "./load";
+import { Loaded, useAction, useLoad } from "./load";
+import { formatBytes, percentFull, useText, WARN_FROM } from "./storage";
 import type { UsableTeam } from "./teams";
 import { SpendCells } from "./usage";
 
 /**
- * Settings → Usage. First what each team the account manages paid for in chats, by period
- * (`GET /api/teams/:id/spend`), its members' chats included. Then the ledger (`GET /api/ledger`):
- * the account's own chats' model calls over the last 30 days, by the team that paid and where
- * each call went (supply), then by model or by the agent tree or chat that made it (demand). The
- * ledger's tables count the same calls, so their totals match.
+ * Settings → Usage. First what the account's chats and its orgs' wikis hold against this server's
+ * limits (`GET /api/me/storage`), with its biggest chats to delete. Then what each team the
+ * account manages paid for in chats, by period (`GET /api/teams/:id/spend`), its members' chats
+ * included. Then the ledger (`GET /api/ledger`): the account's own chats' model calls over the
+ * last 30 days, by the team that paid and where each call went (supply), then by model or by the
+ * agent tree or chat that made it (demand). The ledger's tables count the same calls, so their
+ * totals match.
  */
 export function UsageSettings() {
   const { teams, reloadOrgs } = useShell();
@@ -25,6 +34,7 @@ export function UsageSettings() {
   const managed = teams.status === "ready" ? teams.data.filter((team) => team.manages) : [];
   return (
     <>
+      <StorageSection />
       <section>
         <h3>Team spend</h3>
         <Loaded what="your teams" state={teams} retry={reloadOrgs} />
@@ -62,6 +72,122 @@ export function UsageSettings() {
             </>
           ))}
       </section>
+    </>
+  );
+}
+
+/** Your chats and each org's wiki against their limits, and your biggest chats. */
+function StorageSection() {
+  const [storage, reload] = useLoad<Storage>("/me/storage");
+  return (
+    <section>
+      <h3>Storage</h3>
+      <Loaded what="the storage" state={storage} retry={reload} />
+      {storage.status === "ready" && (
+        <>
+          <UseLine label="Your chats" use={storage.data.chats} />
+          {storage.data.biggest.length > 0 && <BiggestChats rows={storage.data.biggest} onDeleted={reload} />}
+          <h4>Wikis</h4>
+          {storage.data.wikis.map((org) => (
+            <div key={org.org_id}>
+              <UseLine label={org.name} use={org.wiki} />
+              {org.teams.length > 1 && (
+                <p className="muted small">
+                  {org.teams.map((team) => `${team.name} ${formatBytes(team.bytes)}`).join(" · ")}
+                </p>
+              )}
+            </div>
+          ))}
+        </>
+      )}
+    </section>
+  );
+}
+
+/** What `use` holds against its limit, and a bar, red from `WARN_FROM`%; no limit, no bar. */
+function UseLine({ label, use }: { label: string; use: Use }) {
+  const percent = percentFull(use);
+  return (
+    <div className="storage-use">
+      <div className="storage-figures">
+        <span>{label}</span>
+        <span className="muted">{useText(use)}</span>
+      </div>
+      {percent !== null && (
+        <div className={percent >= WARN_FROM ? "storage-bar near" : "storage-bar"} aria-hidden="true">
+          <span style={{ width: `${Math.min(percent, 100)}%` }} />
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** The chats holding the most, each with its hires: to open, or to delete for room. */
+function BiggestChats({ rows, onDeleted }: { rows: ChatSize[]; onDeleted: () => void }) {
+  // A chat opens behind the dialog, so the dialog closes.
+  const { sessions, refreshSessions, setSettings } = useShell();
+  const navigate = useNavigate();
+  const { pathname } = useLocation();
+  const action = useAction(() => {
+    refreshSessions();
+    onDeleted();
+  });
+  const all = sessions.status === "ready" ? sessions.data : [];
+
+  function remove(row: ChatSize) {
+    const chat = all.find((session) => session.id === row.session_id);
+    const question = chat === undefined ? `Delete "${row.title}"? This can't be undone.` : deleteQuestion(chat, all);
+    if (!window.confirm(question)) return;
+    void action.run(async () => {
+      await api<void>(`/sessions/${row.session_id}`, { method: "DELETE" });
+      // The open chat went with it: show a new one instead.
+      if (chat !== undefined && tree(all, chat).some(({ session }) => pathname === `/chat/${session.id}`)) {
+        void navigate("/chat");
+      }
+    });
+  }
+
+  return (
+    <>
+      <h4>Biggest chats</h4>
+      <div className="table-scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>Chat</th>
+              <th className="num">Size</th>
+              <th>Updated</th>
+              <th>
+                <span className="visually-hidden">Delete</span>
+              </th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((row) => (
+              <tr key={row.session_id}>
+                <td>
+                  <Link to={`/chat/${row.session_id}`} onClick={() => setSettings(null)}>
+                    {row.title}
+                  </Link>
+                  {row.archived && <small className="muted"> archived</small>}
+                </td>
+                <td className="num">{formatBytes(row.bytes)}</td>
+                <td>{timeAgo(row.updated_at)}</td>
+                <td>
+                  <button type="button" className="danger" disabled={action.pending} onClick={() => remove(row)}>
+                    Delete
+                  </button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {action.error !== null && (
+        <p role="alert" className="error">
+          {action.error}
+        </p>
+      )}
     </>
   );
 }

@@ -44,7 +44,7 @@ export async function clientLoader({ request }: Route.ClientLoaderArgs) {
     const { pathname, search } = new URL(request.url);
     throw redirect(`/signin?next=${encodeURIComponent(pathname + search)}`);
   }
-  return { user: auth.user, serverOwner: auth.server_owner, passkeys: auth.passkeys };
+  return { user: auth.user, serverOwner: auth.server_owner, passkeys: auth.passkeys, storage: auth.storage };
 }
 
 /**
@@ -58,7 +58,12 @@ export function shouldRevalidate() {
 export default function Shell({ loaderData }: Route.ComponentProps) {
   return (
     <ShellProvider user={loaderData.user}>
-      <Grid user={loaderData.user} serverOwner={loaderData.serverOwner} passkeys={loaderData.passkeys} />
+      <Grid
+        user={loaderData.user}
+        serverOwner={loaderData.serverOwner}
+        passkeys={loaderData.passkeys}
+        storage={loaderData.storage}
+      />
     </ShellProvider>
   );
 }
@@ -99,7 +104,8 @@ function Grid({
   user,
   serverOwner,
   passkeys,
-}: Pick<Route.ComponentProps["loaderData"], "user" | "serverOwner" | "passkeys">) {
+  storage,
+}: Pick<Route.ComponentProps["loaderData"], "user" | "serverOwner" | "passkeys" | "storage">) {
   const { leftOpen, rightOpen } = usePrefs();
   const { view, setBottomSlot, settings, setSettings, waiting } = useShell();
   const matches = useMatches();
@@ -146,7 +152,7 @@ function Grid({
       {rightOpen && <SidebarEdge side="right" />}
 
       <div className="corner bl">
-        <UserCorner user={user} onSettings={setSettings} />
+        <UserCorner user={user} storage={storage} onSettings={setSettings} />
       </div>
       <footer className="bottombar">
         {/* A docked composer portals its config line in here. */}

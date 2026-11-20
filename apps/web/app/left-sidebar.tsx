@@ -21,11 +21,13 @@ import { Link, NavLink, useLocation, useNavigate } from "react-router";
 import { api, json } from "./api";
 import type { Session } from "./bindings/Session";
 import type { SessionUpdate } from "./bindings/SessionUpdate";
+import type { Use } from "./bindings/Use";
 import type { User } from "./bindings/User";
 import { timeAgo } from "./format";
 import { errorText, Loaded } from "./load";
 import { openLeft, setPrefs, usePrefs } from "./prefs";
 import type { SettingsTab } from "./settings-dialog";
+import { storageWarning } from "./storage";
 import { PromptList } from "./prompt-list";
 import { WikiList } from "./wiki-list";
 import { useShell } from "./shell-state";
@@ -98,7 +100,7 @@ export function LeftSidebar() {
 type Row = { session: Session; depth: number };
 
 /** `chat` and its tree: depth first, with each agent's agents in the order hired. */
-function tree(sessions: Session[], chat: Session): Row[] {
+export function tree(sessions: Session[], chat: Session): Row[] {
   const rows: Row[] = [];
   const add = (session: Session, depth: number) => {
     rows.push({ session, depth });
@@ -109,6 +111,13 @@ function tree(sessions: Session[], chat: Session): Row[] {
   };
   add(chat, 0);
   return rows;
+}
+
+/** What deleting `chat` asks first, naming the agents it hired, which go with it. */
+export function deleteQuestion(chat: Session, all: Session[]): string {
+  const hires = tree(all, chat).length - 1;
+  const also = hires === 0 ? "" : hires === 1 ? " and the agent it hired" : ` and the ${hires} agents it hired`;
+  return `Delete "${chat.title}"${also}? This can't be undone.`;
 }
 
 /**
@@ -223,9 +232,7 @@ function ChatMenu({ chat, all }: { chat: Session; all: Session[] }) {
     return act(() => api<Session>(`/sessions/${chat.id}`, json("PATCH", update)));
   };
   const remove = () => {
-    const hires = tree(all, chat).length - 1;
-    const also = hires === 0 ? "" : hires === 1 ? " and the agent it hired" : ` and the ${hires} agents it hired`;
-    if (!window.confirm(`Delete "${chat.title}"${also}? This can't be undone.`)) return;
+    if (!window.confirm(deleteQuestion(chat, all))) return;
     void act(async () => {
       await api<void>(`/sessions/${chat.id}`, { method: "DELETE" });
       // The open chat went with it: show a new one instead.
@@ -283,12 +290,24 @@ function initials(name: string): string {
 
 const MENU_ID = "user-menu";
 
-/** The bottom-left corner: your circle (and name when open), which opens the user menu. */
-export function UserCorner({ user, onSettings }: { user: User; onSettings: (tab: SettingsTab) => void }) {
+/**
+ * The bottom-left corner: your circle (and name when open), which opens the user menu. From 80%
+ * of your chats' limit (`storage`, `AuthState::storage`), its Usage item says how full they are.
+ */
+export function UserCorner({
+  user,
+  storage,
+  onSettings,
+}: {
+  user: User;
+  storage: Use | null;
+  onSettings: (tab: SettingsTab) => void;
+}) {
   const { leftOpen } = usePrefs();
   const navigate = useNavigate();
   const menu = useRef<HTMLDivElement>(null);
   const [error, setError] = useState<string | null>(null);
+  const warning = storageWarning(storage);
 
   async function signOut() {
     try {
@@ -343,6 +362,7 @@ export function UserCorner({ user, onSettings }: { user: User; onSettings: (tab:
         >
           <ChartColumn size={16} aria-hidden="true" />
           Usage
+          {warning !== null && <span className="storage-warning">{warning}</span>}
         </button>
         <button type="button" onClick={() => void signOut()}>
           <LogOut size={16} aria-hidden="true" />

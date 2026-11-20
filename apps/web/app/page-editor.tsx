@@ -18,19 +18,22 @@ export interface PageRemoval {
  * One wiki page of `team`: its text as markdown (`Markdown`, never as HTML), an editor, and its
  * history. A page that doesn't exist yet opens in the editor. A save is made against the revision
  * loaded, so one made over another's change is refused, not lost. `onSaved` runs after a save,
- * `onRemoved` after `remove` deleted the page (history stays); without `remove` the page can't be
- * deleted from here. The wiki's page and the Prompt tab's notes and types use it.
+ * `onRemoved` after `remove` deleted the page (history stays) or `purge` deleted it with its
+ * history (the team's managers'); without them the page can't be deleted from here. The wiki's
+ * page and the Prompt tab's notes and types use it.
  */
 export function PageEditor({
   team,
   path,
   remove,
+  purge,
   onSaved,
   onRemoved,
 }: {
   team: number;
   path: string;
   remove?: PageRemoval;
+  purge?: PageRemoval;
   onSaved?: () => void;
   onRemoved?: () => void;
 }) {
@@ -59,10 +62,11 @@ export function PageEditor({
       setError(errorText(cause));
     }
   };
-  const removePage = async () => {
-    if (current === null || remove === undefined || !window.confirm(remove.confirm)) return;
+  const removePage = async (how: PageRemoval, withHistory: boolean) => {
+    if (current === null || !window.confirm(how.confirm)) return;
     try {
-      await api(`${base}/page?${query}&revision=${current.revision}`, { method: "DELETE" });
+      const purging = withHistory ? "&purge=true" : "";
+      await api(`${base}/page?${query}&revision=${current.revision}${purging}`, { method: "DELETE" });
       wikiSaved();
       onRemoved?.();
     } catch (cause) {
@@ -103,8 +107,13 @@ export function PageEditor({
                 History
               </button>
               {remove !== undefined && (
-                <button type="button" className="danger" onClick={() => void removePage()}>
+                <button type="button" className="danger" onClick={() => void removePage(remove, false)}>
                   {remove.label}
+                </button>
+              )}
+              {purge !== undefined && (
+                <button type="button" className="danger" onClick={() => void removePage(purge, true)}>
+                  {purge.label}
                 </button>
               )}
             </div>

@@ -628,6 +628,20 @@ server's owner). `GET /api/accounts` returns `Account` rows: the user's fields f
 and the accounts test checks the three fields. Three tests that compare the whole `AuthState`
 gained `"storage": null` (an agreed change of shape).
 
+**Step 6, the web.** As planned, with two changes:
+
+- The account menu doesn't get a second Usage item. From 80%, its Usage item itself reads
+  "Usage  Storage 82%", in the danger colour, so there's no duplicate control.
+- The wiki page's "Delete with history" is a button beside Delete, for the team's managers, since
+  the page has a row of buttons rather than a menu.
+
+Settings → Usage's Storage section shows your chats as a line ("8.4 MB of 10.0 MB · 84%") over
+a bar that turns red from 80%, then the 20 biggest chats with Delete (asked first, naming the
+agents that go with it, as the chat list's menu does), then each org's wiki, its teams listed
+when it has more than one. The owner's lines read "· no limit", with no bar. Accounts gains a
+Storage column. `app/storage.ts` holds the figures (`formatBytes` as the daemon's `size`,
+`percentFull`, `useText`, `storageWarning`), with tests.
+
 Refreshed 2026-11-19 against 9e7a0aa (the draft was written before migrations 51 to 53):
 
 - Migration number 51 is now 54 (schema 53 today), in the interfaces, tests, steps and rollback.

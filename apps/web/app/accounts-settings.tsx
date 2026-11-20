@@ -1,18 +1,20 @@
 import { useState } from "react";
 import { api } from "./api";
+import type { Account } from "./bindings/Account";
 import type { ResetLink } from "./bindings/ResetLink";
 import type { User } from "./bindings/User";
 import { CopyField } from "./copy";
 import { Loaded, useAction, useLoad } from "./load";
 import { formatDateTime } from "./format";
+import { formatBytes } from "./storage";
 
 /**
- * The server's accounts, for its owner alone: a reset link for anyone who lost their password.
- * Nothing is emailed, so the owner hands the link over, as with invites. Their own password they
- * change under Account.
+ * The server's accounts, for its owner alone: what each one's chats hold, and a reset link for
+ * anyone who lost their password. Nothing is emailed, so the owner hands the link over, as with
+ * invites. Their own password they change under Account.
  */
 export function AccountsSettings({ user }: { user: User }) {
-  const [accounts, reloadAccounts] = useLoad<User[]>("/accounts");
+  const [accounts, reloadAccounts] = useLoad<Account[]>("/accounts");
   const [made, setMade] = useState<{ account: User; link: ResetLink } | null>(null);
   const action = useAction();
 
@@ -36,6 +38,7 @@ export function AccountsSettings({ user }: { user: User }) {
                 <th>Name</th>
                 <th>Email</th>
                 <th>Since</th>
+                <th className="num">Storage</th>
                 <th>
                   <span className="visually-hidden">Reset link</span>
                 </th>
@@ -47,6 +50,7 @@ export function AccountsSettings({ user }: { user: User }) {
                   <td>{account.name}</td>
                   <td>{account.email}</td>
                   <td>{formatDateTime(account.created_at)}</td>
+                  <td className="num">{formatBytes(account.chat_bytes)}</td>
                   <td>
                     {account.id !== user.id && (
                       <button type="button" disabled={action.pending} onClick={() => makeLink(account)}>

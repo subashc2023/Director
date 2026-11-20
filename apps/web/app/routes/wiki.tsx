@@ -53,9 +53,14 @@ export default function Wiki() {
   );
 }
 
-/** One page under its path. A page that doesn't exist yet opens in the editor. */
+/**
+ * One page under its path. A page that doesn't exist yet opens in the editor. The team's managers
+ * may also delete it with its history, which frees what it held of the org's wiki limit.
+ */
 function PageView({ team, path }: { team: number; path: string }) {
   const navigate = useNavigate();
+  const { teams } = useShell();
+  const manages = teams.status === "ready" && teams.data.some((usable) => usable.id === team && usable.manages);
   return (
     <article className="wiki-page">
       <h2>{path}</h2>
@@ -63,6 +68,11 @@ function PageView({ team, path }: { team: number; path: string }) {
         team={team}
         path={path}
         remove={{ label: "Delete", confirm: `Delete ${path}? Its history stays.` }}
+        purge={
+          manages
+            ? { label: "Delete with history", confirm: `Delete ${path} and its history? This can't be undone.` }
+            : undefined
+        }
         onRemoved={() => void navigate(wikiHref(team, null))}
       />
     </article>
