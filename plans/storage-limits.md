@@ -1,8 +1,9 @@
 # Storage limits
 
 Status: approved 2026-11-20 ("begin on storage limits", with the first pick of each open
-question); built and checked end to end on branch `storage-limits`, not merged, pushed or
-deployed. Migration 55 (indexes, found while building) kept 2026-11-20. Progress at the end.
+question); built and checked end to end, merged into direct-providers (c33f4a8), pushed, and
+deployed 2026-11-20 07:42 UTC as director-0.1.0-c33f4a8b45 (schema 53 → 55). Migration 55
+(indexes, found while building) kept. Progress at the end.
 
 ## Goal
 
@@ -698,6 +699,19 @@ Found while running it, all in the test harness and none in the app:
 - **Long words.** A 60,000-character word with no spaces is slow for Edge to lay out, so the
   test pages use ordinary words. A probe shows the wiki page renders a 60,000-character page of
   words in about 125 ms.
+
+**Deployed.** On "Merge and deploy" (2026-11-20): direct-providers fast-forwarded to c33f4a8
+and pushed; `release-linux.ps1` built director-0.1.0-c33f4a8b45; `upgrade.sh` installed it at
+07:42:04 UTC (snapshot `pre-upgrade-20261120T074204Z.db`), with the daemon down about 0.3 s on
+the socket and both machines relinked within a second. On the box afterwards:
+- schema 55, the log line "storage limits in bytes … chats=2000000000 wiki=128000000";
+- all 31 counters (chats, the account, pages, teams) equal a read-only recount from the rows,
+  and the nine partial indexes are there;
+- the owner's chats hold 1.2 MB; Settings → Usage on director.subash.us shows them with no
+  limit and the 13 chats biggest first. The Size column wraps "737.6 KB" onto two lines.
+
+Machines need no update: director-machine didn't change. Rollback: `restore.sh` with that
+snapshot and director-0.1.0-868a02ce87 (still in releases).
 
 Refreshed 2026-11-19 against 9e7a0aa (the draft was written before migrations 51 to 53):
 
