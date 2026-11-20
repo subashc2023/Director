@@ -545,7 +545,8 @@ Each step leaves `pnpm check` green and is about 200 lines with its tests.
     (`chat.rs:184`, `:195`);
   - purging a page that's already deleted from the UI: the purge route takes one, but a deleted
     page 404s in the wiki, so a manager can't reach its history. Agents' `wiki_delete` leaves
-    pages like that. A list of deleted pages with history, for managers, would do it.
+    pages like that. A list of deleted pages with history, for managers, would do it. Done
+    2026-11-20 on branch storage-ui (Progress, "After the deploy").
 
 ## Progress
 
@@ -712,6 +713,28 @@ the socket and both machines relinked within a second. On the box afterwards:
 
 Machines need no update: director-machine didn't change. Rollback: `restore.sh` with that
 snapshot and director-0.1.0-868a02ce87 (still in releases).
+
+**After the deploy** (2026-11-20, asked as "purge the wiki page history, fix the size column's
+wrap", and By model being the only table in Settings that scrolls sideways), on branch
+storage-ui, not merged:
+- Sizes never split from their unit: `formatBytes` joins them with a no-break space, which also
+  covers Settings → Accounts' Size column.
+- The ledger's tables: token counts as "52.96k" and "2.432M" (2 decimals of k, 3 of M and B, the
+  exact count on hover), headings Input, Cached, Output, and under each Cached count the share of
+  that row's input read from the cache. Measured on the live page, By model needed 759 px in a
+  721 px panel, and the headings "Input tokens", "Cached tokens" and "Output tokens" (never
+  wrapped) were what took it; with the data copied from the live ledger it now needs 597 px.
+  `compactTokens` stays as it is for single figures, since it drops trailing zeros.
+- Deleted pages: `GET /api/me/storage` lists each org's 20 biggest deleted pages to its owners
+  and admins (`OrgWiki.deleted`: team, path, the deletion's revision, what a purge frees, when),
+  and Settings → Usage shows them under the org's wiki with Delete history, which calls the
+  existing purge route from that revision. The wiki-full message and the manual say where
+  deleted pages' history goes. No new route, permission or schema.
+- Checked: `pnpm check`; a server test (managers see them biggest first, a member none, a purge
+  from the listed revision frees exactly the listed bytes); a free UI run on a QA server
+  (scratchpad `storage-ui/qa.mjs`, 22 checks, light and dark), with no table scrolling sideways,
+  no number wrapping, and a purge from the page freeing what its row said with every wiki counter
+  equal to a recount.
 
 Refreshed 2026-11-19 against 9e7a0aa (the draft was written before migrations 51 to 53):
 
