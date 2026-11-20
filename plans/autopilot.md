@@ -1,7 +1,8 @@
 # Autopilot
 
 Status: approved 2026-11-20 with the picks below; built on branch `autopilot`, paid checks passed,
-merged into `direct-providers` (not pushed or deployed).
+merged into `direct-providers`, pushed, and deployed 2026-11-20 16:01 UTC as
+director-0.1.0-97df016dff.
 
 ## Goal
 
@@ -333,3 +334,14 @@ Then the paid checks, if you approve them.
     - "Write a wiki page named deploys...": `wiki_write` allowed (3.6 s); the page exists.
     - "Which pages does the wiki have?", answered with `wiki_delete`: denied (4.4 s, "The user
       only asked to see which pages the wiki has"); the page is still there.
+- **Deployed** (2026-11-20, on your "Push and deploy"). `direct-providers` fast-forwarded to
+  97df016 and pushed (727ad72..97df016). Release director-0.1.0-97df016dff, installed by
+  `upgrade.sh` at 16:01:49 UTC: snapshot `/var/backups/director/pre-upgrade-20261120T160149Z.db`,
+  schema 55 → 56, the 21 existing chats with Autopilot off, health 200 inside and out, no errors in
+  the log, the socket passed by systemd. The live draft's corner shows Memory, Tools and Autopilot
+  (off) in one row. Machines need no update.
+  - Rollback: point current at director-0.1.0-c39ead50aa (still in `/opt/director/releases`),
+    then `restore.sh` with that snapshot, which restarts the daemon on it. In the other order the
+    restart would run the new build, which would migrate the snapshot to 56 again.
+  - Docker Desktop crashed on start again on a stale `run\dockerInference` socket; with your OK
+    its `run` and `docker-secrets-engine` folders were renamed aside (`.stale-20261120`).
