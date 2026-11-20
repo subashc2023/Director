@@ -8,24 +8,29 @@ import type { UsdNanos } from "./UsdNanos";
  */
 export type BoardAgent = { id: number, 
 /**
- * The agent that hired it; `null` for a chat with the Director, a tree's top.
+ * The agent that hired it; `null` for a chat the user started (the Director or a project's
+ * manager), a tree's top.
  */
 hired_by: number | null, 
 /**
- * How many agents are above it: 0 for a chat with the Director.
+ * How many agents are above it: 0 for a chat the user started.
  */
 level: number, role: AgentRole, 
 /**
- * The type it was hired as; `null` for a chat with the Director and an agent hired before
+ * The type it was hired as; `null` for a chat the user started and an agent hired before
  * types.
  */
 agent_type: string | null, title: string, provider: string, model: string, 
 /**
  * The machine its folders are on, by name; `null`: this computer, or no folders.
  */
-machine: string | null, state: BoardState, 
+machine: string | null, 
 /**
- * Its budget, a chat with the Director's allowance per message; `null` without one.
+ * Its folders, as stored; the first is its project, for a manager.
+ */
+folders: Array<string>, state: BoardState, 
+/**
+ * Its budget, or for a chat the user started, its allowance per message; `null` without one.
  */
 budget: UsdNanos | null, 
 /**

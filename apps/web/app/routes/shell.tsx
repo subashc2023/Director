@@ -15,6 +15,7 @@ import {
 import { RightBottomCorner, RightCorner, RightSidebar } from "../right-sidebar";
 import { SettingsDialog } from "../settings-dialog";
 import { formatDateTime, timeAgo } from "../format";
+import { projectName } from "../labels";
 import { useShell, ShellProvider } from "../shell-state";
 import type { Route } from "./+types/shell";
 
@@ -115,6 +116,7 @@ function Grid({
   const matches = useMatches();
   const handle = pageHandle(matches.at(-1)?.handle);
   const title = view?.session?.title ?? handle.title ?? "Director";
+  const project = view?.session ? projectName(view.session) : null;
   useAttention(waiting);
 
   return (
@@ -134,6 +136,11 @@ function Grid({
       <LeftToggle />
       <div className="topbar">
         <h1>{title}</h1>
+        {project !== null && (
+          <span className="tag" title={view?.session?.folders[0]}>
+            Manager · {project}
+          </span>
+        )}
         {view?.session && (
           <time dateTime={view.session.created_at} title={formatDateTime(view.session.created_at)}>
             Created {timeAgo(view.session.created_at)}

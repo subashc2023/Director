@@ -468,12 +468,13 @@ pub enum BoardState {
 #[ts(export)]
 pub struct BoardAgent {
     pub id: i64,
-    /// The agent that hired it; `null` for a chat with the Director, a tree's top.
+    /// The agent that hired it; `null` for a chat the user started (the Director or a project's
+    /// manager), a tree's top.
     pub hired_by: Option<i64>,
-    /// How many agents are above it: 0 for a chat with the Director.
+    /// How many agents are above it: 0 for a chat the user started.
     pub level: u32,
     pub role: Role,
-    /// The type it was hired as; `null` for a chat with the Director and an agent hired before
+    /// The type it was hired as; `null` for a chat the user started and an agent hired before
     /// types.
     pub agent_type: Option<String>,
     pub title: String,
@@ -481,8 +482,10 @@ pub struct BoardAgent {
     pub model: String,
     /// The machine its folders are on, by name; `null`: this computer, or no folders.
     pub machine: Option<String>,
+    /// Its folders, as stored; the first is its project, for a manager.
+    pub folders: Vec<String>,
     pub state: BoardState,
-    /// Its budget, a chat with the Director's allowance per message; `null` without one.
+    /// Its budget, or for a chat the user started, its allowance per message; `null` without one.
     pub budget: Option<UsdNanos>,
     /// What it and every agent below it spent against `budget`.
     pub spent: Option<UsdNanos>,
@@ -518,8 +521,8 @@ struct Found {
 /// turns know. Reads at most `BOARD_ROWS` agents' budgets and reports.
 pub fn board(conn: &Connection, scope: Scope, busy: &HashSet<i64>) -> rusqlite::Result<Board> {
     const SELECT: &str = "SELECT s.id, s.parent_id, s.role, s.title, s.agent_type, s.provider,
-               s.model, m.name AS machine, s.paused, s.awaiting_call_id, s.awaiting_with,
-               s.created_at,
+               s.model, m.name AS machine, s.folders, s.paused, s.awaiting_call_id,
+               s.awaiting_with, s.created_at,
                (SELECT created_at FROM chat_entries WHERE session_id = s.id
                 ORDER BY id DESC LIMIT 1) AS newest,
                EXISTS (SELECT 1 FROM chat_timers WHERE session_id = s.id)
@@ -584,6 +587,7 @@ pub fn board(conn: &Connection, scope: Scope, busy: &HashSet<i64>) -> rusqlite::
                     provider: row.get("provider")?,
                     model: row.get("model")?,
                     machine: row.get("machine")?,
+                    folders: crate::sessions::folders_from_row(row)?,
                     state,
                     budget: None,
                     spent: None,

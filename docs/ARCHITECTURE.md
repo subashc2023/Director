@@ -734,11 +734,18 @@ description that passes it raises the number in the same change, with the reason
 
 ## Agents
 
-**The Director and budgets** (`budget.rs`, migrations 29, 30 and 41, `plans/foreman.md`,
-`plans/director-chats.md`). A chat with a role is an agent, and has a budget in nanodollars.
-Every chat the user starts is a chat with their one Director (`role` `foreman`, as many as
-they like): what makes each the same Director is what they share, its prompt and notes, its
-tool settings and the team wiki. Its system prompt says what it is after the base prompt. Its
+**The Director and budgets** (`budget.rs`, migrations 29, 30, 41, 57 and 58, `plans/foreman.md`,
+`plans/director-chats.md`, `plans/unified-director.md`). A chat with a role is an agent, and has
+a budget in nanodollars. Every chat the user starts without a folder is a chat with their one
+Director (`role` `foreman`, as many as they like): what makes each the same Director is what they
+share, its prompt and notes, its tool settings and the team wiki. The Director has no folder:
+each hire names its machine and folders. A chat the user starts with folders is that project's
+manager instead (`sessions::top_role`, at creation and at every folder change; migration 57
+rebuilt `chat_sessions` so a manager may be at a tree's top, and 58 made each Director's chat
+with folders one): told the manager type's text and its own lines (`STARTED_MANAGER_PROMPT`)
+and the notes a hire is told, without the notes tools, with the Director's tool settings and an
+allowance; its asks go to the user and it reports to no one. The app tags it with its project,
+its first folder's name. Its system prompt says what it is after the base prompt. Its
 id is `foreman` in the API, the database and the code, and text people and models read calls
 it the Director (`Role::label`, `plans/director-rename.md`). A plain chat, with neither role
 nor budget and never checked, is only a test's now: migration 41 made every chat nobody hired
@@ -746,7 +753,7 @@ a Director's, whose next message writes it a fresh system prompt. A manager or a
 the agent that hired it (`parent_id`, in the same account), so agents form a tree under their
 chat, which runs in one team: moving the chat moves the tree, and a hired agent can't move
 alone. An agent's budget covers its tree: its own calls and reviews and every agent's below
-it. A hire's is for its lifetime. A chat with the Director's is an allowance: it counts only
+it. A hire's is for its lifetime. A chat the user started has an allowance: it counts only
 what its tree spent since the user's newest message anywhere in it (entries after that
 message, reviews from its time), so each message renews it and a report doesn't. A new chat
 gets the account's allowance (`director_settings`, $5 by default, Settings → Director); its
@@ -792,7 +799,8 @@ Config changes its own.
   days (`agents::track_record`): for each type on each model, the agents hired, their
   reports, those without a final answer, and the average each spent itself. Its agents are
   the board (`agents::board`): every agent below the caller, and for a chat with the Director
-  every agent of the account, in tree order, each with what it is doing (an ask names who
+  every agent of the account and each manager the user started, in tree order, each with its
+  folders, what it is doing (an ask names who
   holds it), its budget and spend, when it was last active and its last report's first line;
   at most 200 rows, and agents idle for 7 days with nothing newer below them only counted.
   `GET /api/agents` serves the same board for the account with the asks the user holds, for

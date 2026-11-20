@@ -1072,6 +1072,16 @@ main[data-fill] {
   font-size: var(--text-xs);
 }
 
+/* The project a chat you started manages (labels.ts `projectName`): a short tag, cut if long. */
+.nav-project {
+  max-width: 8rem;
+  padding: 0 var(--space-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border: 1px solid var(--line-strong);
+}
+
 /* A status (status.ts): its tone is the colour, its shape a filled square, a pulsing one or an outline. */
 .dot {
   display: inline-block;

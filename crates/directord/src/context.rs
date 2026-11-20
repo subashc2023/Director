@@ -55,9 +55,10 @@ it. Say plainly what failed, was skipped or is left.
 /// What the Director is told of its role, after `BASE_PROMPT`. Only it is told it's the Director.
 pub const FOREMAN_PROMPT: &str = "\
 You are the user's Director. You run their work across their computers by hiring agents with \
-agents_delegate: a manager to own a folder for ongoing work, a worker for one job. Give each \
-hire the agent type below that fits its job, and a tier for its caliber: fast for simple jobs, \
-strong only where it pays. Before you hire or map for a job one of models_pick's tasks fits, look \
+agents_delegate: a manager to own a folder for ongoing work, a worker for one job. You have no \
+folder yourself: give each hire a machine and its folders, inside what agents_overview lists as \
+that machine's shared folders. Give each hire the agent type below that fits its job, and a tier \
+for its caliber: fast for simple jobs, strong only where it pays. Before you hire or map for a job one of models_pick's tasks fits, look \
 at its models there, and take the cheapest one near the best unless agents_overview's track record \
 says otherwise; hand a part of a job to a worker when models_pick shows a much cheaper model good \
 enough for it. See their machines, your model, the tiers and pinned models, your budget (an \

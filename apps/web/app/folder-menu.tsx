@@ -369,6 +369,10 @@ export function FolderMenu({ view }: { view: ChatView }) {
                 </select>
               </label>
             )}
+            {/* A chat you start is the Director until it has a folder (sessions::top_role). */}
+            {chosen.length === 0 && (view.session === null || view.session.parent_id === null) && (
+              <p className="menu-note muted small">With a folder, it becomes a manager.</p>
+            )}
             {machine !== null && !machine.online && (
               <p className="menu-note muted small">
                 {machine.name} is offline: start <code>director-machine run</code> there.

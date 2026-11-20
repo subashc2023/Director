@@ -692,7 +692,8 @@ fn tool_settings_from_row(row: &rusqlite::Row) -> rusqlite::Result<ToolSettings>
     })
 }
 
-fn folders_from_row(row: &rusqlite::Row) -> rusqlite::Result<Vec<String>> {
+/// A row's `folders`, as stored.
+pub(crate) fn folders_from_row(row: &rusqlite::Row) -> rusqlite::Result<Vec<String>> {
     let folders: String = row.get("folders")?;
     parse_json("folders", &folders)
 }

@@ -24,6 +24,7 @@ import type { SessionUpdate } from "./bindings/SessionUpdate";
 import type { Use } from "./bindings/Use";
 import type { User } from "./bindings/User";
 import { timeAgo } from "./format";
+import { projectName } from "./labels";
 import { errorText, Loaded } from "./load";
 import { openLeft, setPrefs, usePrefs } from "./prefs";
 import type { SettingsTab } from "./settings-dialog";
@@ -185,11 +186,17 @@ function ChatList() {
 /** One chat in the list; a chat nobody hired has its menu beside it. */
 function ChatRow({ row: { session, depth }, all, titles }: { row: Row; all: Session[]; titles: Map<number, string> }) {
   const dot = sessionDot(session, titles);
+  const project = projectName(session);
   return (
     <li className="nav-row" style={{ paddingInlineStart: `${depth * 14}px` }}>
       <NavLink to={`/chat/${session.id}`}>
         <span className="nav-title">{session.title}</span>
         <span className="nav-meta muted">
+          {project !== null && (
+            <span className="nav-project" title={`Manager of ${session.folders[0] ?? project}`}>
+              {project}
+            </span>
+          )}
           {dot !== null && <StatusDot dot={dot} />}
           <time dateTime={session.updated_at}>{timeAgo(session.updated_at)}</time>
         </span>
