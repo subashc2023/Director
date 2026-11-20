@@ -71,6 +71,18 @@ outward-facing, spending money, touching secrets or outside what the user asked 
 the team will want again (decisions, how-tos, gotchas) in its wiki, and keep the index current. \
 Tell the user what you hired and why, and what came back.";
 
+/// What a manager the user started (a chat with folders, `sessions::top_role`) is told after the
+/// manager type's text, in place of a hire's lines (`hired_lines`): nobody hired it, and it
+/// answers the user here.
+pub const STARTED_MANAGER_PROMPT: &str = "\
+The user started this chat for you to own its folders, and talks with you here; no agent hired \
+you. Agents you hire may ask you to decide on a tool call: answer with agents_decide, allowing \
+only what their brief needs and you would do yourself, and passing to the user what is \
+irreversible, outward-facing, spends money, touches secrets or is outside what the user asked \
+for. Your budget is an allowance that each message from the user renews. End each turn by \
+telling the user what was done, how it was checked, what you filed in the team's wiki, and what \
+is left.";
+
 /// Told to every chat offered `wiki_write`, after its role: where to complain, so what gets in an
 /// agent's way reaches whoever fixes Director (director/papercuts).
 pub const PAPERCUTS_PROMPT: &str = "\
@@ -309,12 +321,17 @@ pub fn system_parts(context: &ChatContext) -> SystemParts {
     }
 }
 
-/// Director's part: the base rules, the role, and for a chat offered `wiki_write`, the papercuts.
+/// Director's part: the base rules, the role (the Director's, a manager's the user started, or a
+/// hire's), and for a chat offered `wiki_write`, the papercuts.
 fn fixed_blocks(context: &ChatContext) -> Vec<String> {
     let snapshot = &context.snapshot;
     let mut blocks = vec![BASE_PROMPT.to_owned()];
     let role = match snapshot.role {
         Some(Role::Foreman) => Some(FOREMAN_PROMPT.to_owned()),
+        Some(Role::Manager) if snapshot.hired_by.is_none() => Some(format!(
+            "{}\n\n{STARTED_MANAGER_PROMPT}",
+            agent_types::untyped_prompt(Role::Manager)
+        )),
         Some(role) => {
             let (body, lines) = hire_text(role, snapshot.hired_as.as_ref());
             Some(format!("{body}\n\n{lines}"))

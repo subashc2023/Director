@@ -292,8 +292,6 @@ impl Chat {
         if let Some(tokens) = input.max_output_tokens {
             sessions::check_max_output_tokens(tokens).map_err(SessionError::Invalid)?;
         }
-        // Every chat the user starts is a chat with their Director (`plans/director-chats.md`).
-        let role = Some(Role::Foreman);
         let team = self.team(user, input.team_id).await?;
         let model_machine = self
             .model_machine(user, team.id, provider, input.model_machine_id)
@@ -313,6 +311,9 @@ impl Chat {
             Some(raw) => self.check_folders(user, machine.as_ref(), raw).await?,
             None => Vec::new(),
         };
+        // A chat the user starts is with their Director, or with a folder its project's manager
+        // (`plans/unified-director.md`): `make_director` below, then the folders' `update`.
+        let role = Some(sessions::top_role(&folders));
         let machine_id = machine.as_ref().map(|machine| machine.id);
         let hidden = tools.hidden_toolsets.clone();
         let (mcp, shown) = self
@@ -952,6 +953,136 @@ mod tests {
         assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
         assert_eq!(reply["session"]["folders"], json!([stored("a")]));
         h.chat.wait_for_turn(2).await;
+    }
+
+    /// The system prompts of `session`'s transcript, oldest first.
+    async fn system_prompts(h: &crate::chat::test_support::Harness, session: i64) -> Vec<String> {
+        h.full_transcript_of(session)
+            .await
+            .into_iter()
+            .filter_map(|entry| match entry {
+                ChatEntry::System { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A chat the user starts with a folder is its project's manager, at the top of its own tree
+    /// (`plans/unified-director.md`): a manager's prompt with its own lines and none of the
+    /// Director's, the notes a hire is told, the agents tools without the notes tools, and a
+    /// budget, an allowance as every chat the user starts has. Its folders removed, it is the
+    /// Director again, with a fresh system prompt at its next message; a folder again, a manager.
+    #[tokio::test]
+    async fn a_chat_started_with_a_folder_is_its_projects_manager_until_it_has_none() {
+        let h = priced_harness(
+            vendor_model_prices(),
+            vec![text_reply("Managing."), text_reply("Directing.")],
+        )
+        .await;
+        let user = h.user;
+        h.db.call(move |conn| {
+            let team = teams::personal(conn, user)?.expect("a personal team").id;
+            for note in [notes::Note::Environment, notes::Note::Memory] {
+                let by = wiki::Author::Person(user);
+                let limits = crate::storage::Limits::DEFAULT;
+                wiki::write(conn, limits, team, &note.path(), Some("Noted."), by, None)?
+                    .expect("the note is written");
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let ws = dunce::canonicalize(h.files.path().join("ws")).unwrap();
+        let ws = ws.to_str().unwrap().to_owned();
+        let body = json!({ "text": "Fix the tests", "folders": [ws] });
+        let (status, reply) = call(&app(&h), Method::POST, "/sessions", Some(body)).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+        let session = &reply["session"];
+        assert_eq!(
+            (&session["role"], &session["parent_id"]),
+            (&json!("manager"), &json!(null))
+        );
+        let id = session["id"].as_i64().unwrap();
+        h.chat.wait_for_turn(id).await;
+
+        let first = system_prompts(&h, id).await.remove(0);
+        assert!(first.contains(context::STARTED_MANAGER_PROMPT), "{first}");
+        assert!(!first.contains(context::FOREMAN_PROMPT), "{first}");
+        assert!(first.contains("<note name=\"environment\"") && !first.contains("name=\"memory\""));
+        let frozen =
+            h.db.call(move |conn| chat_store::frozen(conn, id))
+                .await
+                .unwrap()
+                .expect("a system entry");
+        let offered: Vec<&str> = frozen.tools.iter().map(|tool| tool.name.as_str()).collect();
+        for tool in ["agents_delegate", "agents_decide", "files_edit"] {
+            assert!(offered.contains(&tool), "{tool}: {offered:?}");
+        }
+        assert!(!offered.contains(&"notes_read"), "{offered:?}");
+        assert!(
+            crate::chat::test_support::agent_budget(&h, id)
+                .await
+                .is_some()
+        );
+
+        let uri = format!("/sessions/{id}");
+        let (status, body) = call(
+            &app(&h),
+            Method::PATCH,
+            &uri,
+            Some(json!({ "folders": [] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["role"], "foreman");
+        h.say_in(id, "Now just talk").await;
+        let systems = system_prompts(&h, id).await;
+        assert_eq!(systems.len(), 2);
+        assert!(
+            systems[1].contains(context::FOREMAN_PROMPT),
+            "{}",
+            systems[1]
+        );
+        let (_, body) = call(
+            &app(&h),
+            Method::PATCH,
+            &uri,
+            Some(json!({ "folders": [ws] })),
+        )
+        .await;
+        assert_eq!(body["role"], "manager");
+    }
+
+    /// A manager the user started asks the user, as nobody is above it; an agent it hires asks it.
+    #[tokio::test]
+    async fn a_manager_the_user_started_asks_the_user_and_its_hires_ask_it() {
+        let h = priced_harness(
+            vendor_model_prices(),
+            vec![calls_reply(&[("c1", "history_search", SEARCH)])],
+        )
+        .await;
+        set_director_tools(&h, "[]", r#"{"history_search":"ask"}"#).await;
+        let ws = dunce::canonicalize(h.files.path().join("ws")).unwrap();
+        let body = json!({ "text": "Look back", "folders": [ws] });
+        let (status, reply) = call(&app(&h), Method::POST, "/sessions", Some(body)).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+        let id = reply["session"]["id"].as_i64().unwrap();
+        h.chat.wait_for_turn(id).await;
+        let (_, state) = call(&app(&h), Method::GET, &format!("/sessions/{id}"), None).await;
+        assert_eq!(
+            (
+                &state["session"]["awaiting_approval"],
+                &state["session"]["awaiting_with"]
+            ),
+            (&json!("c1"), &json!(null))
+        );
+
+        let worker = hire(&h, id, "worker", 1_000_000).await;
+        let decider =
+            h.db.call(move |conn| crate::agents::decider_from(conn, Some(id)))
+                .await
+                .unwrap();
+        assert_eq!(decider.agent(), Some(id), "worker {worker}'s asks go to it");
     }
 
     #[tokio::test]

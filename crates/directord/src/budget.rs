@@ -26,6 +26,9 @@ use crate::sessions::{self, AgentRef, DOWN};
 #[derive(Clone, Debug)]
 pub struct Cap {
     pub agent: AgentRef,
+    /// An allowance per message from the user, as a chat the user started has; else a hire's
+    /// budget for its lifetime.
+    pub allowance: bool,
     pub budget: UsdNanos,
     pub spent: UsdNanos,
     /// Held for calls in flight in its tree, other than the one being checked.
@@ -48,6 +51,8 @@ impl Cap {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Short {
     pub agent: AgentRef,
+    /// `Cap::allowance`.
+    pub allowance: bool,
     pub budget: UsdNanos,
     pub left: UsdNanos,
     /// Whether the call would fit every cap once the calls in flight land: only what they hold
@@ -68,6 +73,7 @@ pub fn decide(chain: &[Cap], worst: UsdNanos) -> Result<(), Short> {
     };
     Err(Short {
         agent: short.agent.clone(),
+        allowance: short.allowance,
         budget: short.budget,
         left: short.left(),
         held_up: chain.iter().all(|cap| fits(cap, UsdNanos::ZERO)),
@@ -291,6 +297,7 @@ fn cap(
     )?;
     Ok(Cap {
         agent,
+        allowance: per_message,
         budget: money_from_nanos(budget)?,
         spent: money_from_nanos(spent)?,
         reserved: money_from_nanos(reserved)?,
@@ -317,6 +324,7 @@ mod tests {
     fn cap(budget: i64, spent: i64, reserved: i64) -> Cap {
         Cap {
             agent: agent(budget * 100 + spent * 10 + reserved),
+            allowance: false,
             budget: usd(budget),
             spent: usd(spent),
             reserved: usd(reserved),
@@ -360,6 +368,7 @@ mod tests {
                     .all(|cap| cap.spent.nanos() + worst <= cap.budget.nanos());
                 let expected = first_short.map(|cap| Short {
                     agent: cap.agent.clone(),
+                    allowance: false,
                     budget: cap.budget,
                     left: usd(
                         (cap.budget.nanos() - cap.spent.nanos() - cap.reserved.nanos()).max(0),
@@ -383,6 +392,7 @@ mod tests {
             decide(&chain, usd(6)),
             Err(Short {
                 agent: chain[0].agent.clone(),
+                allowance: false,
                 budget: usd(10),
                 left: usd(5),
                 // Without the 2 held, 3 + 6 fits.
@@ -396,6 +406,7 @@ mod tests {
             decide(&passed, usd(0)),
             Err(Short {
                 agent: passed[0].agent.clone(),
+                allowance: false,
                 budget: usd(10),
                 left: usd(0),
                 held_up: false,
@@ -471,6 +482,7 @@ mod tests {
             past_its_own,
             Err(Short {
                 agent: worker,
+                allowance: false,
                 budget: usd(8),
                 left: usd(8),
                 held_up: false,
@@ -491,6 +503,7 @@ mod tests {
             past_the_foremans,
             Err(Short {
                 agent: foreman,
+                allowance: true,
                 budget: usd(10),
                 left: usd(5),
                 held_up: false,

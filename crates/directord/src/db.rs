@@ -1288,6 +1288,11 @@ const MIGRATIONS: &[&str] = &[
         UPDATE users SET chat_bytes = chat_bytes - OLD.stored_bytes WHERE id = OLD.user_id;
         UPDATE users SET chat_bytes = chat_bytes + NEW.stored_bytes WHERE id = NEW.user_id;
     END;",
+    // 58: each chat with the Director that has folders becomes its project's manager
+    // (`sessions::top_role`, `plans/unified-director.md`). Its allowance stays; its next message
+    // writes it a manager's prompt, without the notes tools or the memory notes.
+    "UPDATE chat_sessions SET role = 'manager'
+        WHERE role = 'foreman' AND parent_id IS NULL AND json_array_length(folders) > 0;",
 ];
 
 /// The schema version this build writes: the number of migrations.
@@ -3693,9 +3698,10 @@ mod tests {
 
     /// Migration 57 rebuilds `chat_sessions` with the new role rule and nothing else changed: every
     /// row of every table stays, the references hold (and still cascade), and the columns,
-    /// indexes and triggers are as they were, the one CHECK aside.
+    /// indexes and triggers are as they were, the one CHECK aside. Migration 58 then makes a chat
+    /// with the Director that has folders its project's manager.
     #[test]
-    fn migration_57_lets_a_chat_at_the_top_be_a_manager_and_keeps_everything_else() {
+    fn migrations_57_and_58_make_a_chat_with_folders_a_manager_and_keep_everything_else() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("director.db");
         let conn = Connection::open(&path).unwrap();
@@ -3764,6 +3770,20 @@ mod tests {
                 .collect();
             assert_ne!(expected, before, "the old rule was found");
             assert_eq!(schema_of(conn, "chat_sessions"), expected);
+            let roles: Vec<(i64, Option<String>)> = conn
+                .prepare("SELECT id, role FROM chat_sessions ORDER BY id")?
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            let role = |role: &str| Some(role.to_owned());
+            assert_eq!(
+                roles,
+                [
+                    (1, role("manager")),
+                    (2, role("worker")),
+                    (3, role("foreman")),
+                    (4, None)
+                ]
+            );
 
             // The rule: a manager at the top or hired; the Director only at the top; a worker
             // only hired.

@@ -13,8 +13,9 @@ export type Session = { id: number,
  */
 title: string, 
 /**
- * `foreman` for every chat the user starts, a chat with their Director; a manager or a
- * worker for an agent one of them hired. (`null`, a plain chat, is no longer made.)
+ * For a chat the user starts, `foreman` (a chat with their Director) without folders and
+ * `manager` (its project's) with them (`top_role`); a manager or a worker for an agent one
+ * of them hired. (`null`, a plain chat, is no longer made.)
  */
 role: AgentRole | null, 
 /**
@@ -24,7 +25,7 @@ role: AgentRole | null,
  */
 budget: UsdNanos | null, 
 /**
- * The agent that hired a manager or a worker; `null` for a chat with the Director.
+ * The agent that hired a manager or a worker; `null` for a chat the user started.
  */
 parent_id: number | null, 
 /**

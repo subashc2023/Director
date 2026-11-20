@@ -435,8 +435,8 @@ const LAST_REPORT_CHARS: usize = 200;
 /// Whose agents `board` lists.
 #[derive(Clone, Copy, Debug)]
 pub enum Scope {
-    /// Every tree of the account's: each chat with the Director that hired anyone, and every
-    /// agent below it.
+    /// Every tree of the account's: each manager the user started, each chat with the Director
+    /// that hired anyone, and every agent below them.
     Account(UserId),
     /// Every agent below session `id`, not it.
     Below(i64),
@@ -530,11 +530,12 @@ pub fn board(conn: &Connection, scope: Scope, busy: &HashSet<i64>) -> rusqlite::
     const OLD: &str = "SELECT *, COALESCE(newest, created_at)
                               < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?2) AS old FROM";
     let (sql, key, top_level) = match scope {
-        // A chat with the Director that hired no one is just a chat.
+        // A chat with the Director that hired no one is just a chat; a manager the user started
+        // is listed from the start, as its project's.
         Scope::Account(user) => (
             format!(
                 "{OLD} ({SELECT} WHERE s.user_id = ?1 AND s.role IS NOT NULL
-                   AND (s.parent_id IS NOT NULL
+                   AND (s.parent_id IS NOT NULL OR s.role = 'manager'
                         OR EXISTS (SELECT 1 FROM chat_sessions c WHERE c.parent_id = s.id)))"
             ),
             user.0,
@@ -1063,6 +1064,23 @@ mod tests {
             .iter()
             .map(|agent| (agent.id, agent.level))
             .collect()
+    }
+
+    /// A manager the user started is on the account's board from the start, as its project's,
+    /// though it hired no one; a chat with the Director that hired no one isn't.
+    #[tokio::test]
+    async fn the_board_lists_a_manager_the_user_started_before_it_hires() {
+        let db = crate::db::Db::open_in_memory().unwrap();
+        let account = db
+            .call(|conn| {
+                let ann = crate::sessions::tests::insert_user(conn, "ann@example.com");
+                insert_agent(conn, 1, ann, None, "manager", "+0 days");
+                insert_agent(conn, 2, ann, None, "foreman", "+0 days");
+                board(conn, Scope::Account(ann), &HashSet::new())
+            })
+            .await
+            .unwrap();
+        assert_eq!(ids_and_levels(&account), [(1, 0)]);
     }
 
     /// An account's board is every tree whose top hired anyone, depth first with hires oldest

@@ -75,6 +75,15 @@ impl Role {
     }
 }
 
+/// The role of a chat the user starts (`plans/unified-director.md`): the Director without
+/// folders, its project's manager with them. A change to its folders changes it (`update`).
+pub fn top_role(folders: &[String]) -> Role {
+    match folders.is_empty() {
+        true => Role::Foreman,
+        false => Role::Manager,
+    }
+}
+
 /// Why an agent starts no turn on its own until the user's next message, decision or run anyway
 /// in its chat, or a brief from the agent that hired it (`chat_sessions.paused`). A plain chat
 /// never pauses.
@@ -146,14 +155,15 @@ pub struct Session {
     pub id: i64,
     /// The first line of the first message, cut to 80 characters (then "…").
     pub title: String,
-    /// `foreman` for every chat the user starts, a chat with their Director; a manager or a
-    /// worker for an agent one of them hired. (`null`, a plain chat, is no longer made.)
+    /// For a chat the user starts, `foreman` (a chat with their Director) without folders and
+    /// `manager` (its project's) with them (`top_role`); a manager or a worker for an agent one
+    /// of them hired. (`null`, a plain chat, is no longer made.)
     pub role: Option<Role>,
     /// What an agent and every agent below it may spend, in nanodollars: a chat with the
     /// Director's between the user's messages (its allowance), a hire's in all. A model call that
     /// could take it, or any budget above it, past this isn't made (`budget`).
     pub budget: Option<UsdNanos>,
-    /// The agent that hired a manager or a worker; `null` for a chat with the Director.
+    /// The agent that hired a manager or a worker; `null` for a chat the user started.
     pub parent_id: Option<i64>,
     /// The name of the type an agent was hired as (`agent_types`); `null` for a plain chat and
     /// an agent hired before types.
@@ -1120,7 +1130,8 @@ pub struct Folders<'a> {
 }
 
 /// Makes `changes`, and moves `updated_at`, in `user`'s session `id`. `None` if it doesn't exist
-/// or is someone else's. A new provider must have passed `providers::check_provider`.
+/// or is someone else's. A new provider must have passed `providers::check_provider`. New
+/// folders on a chat the user started give it the role they call for (`top_role`); a hire's stays.
 pub fn update(
     conn: &Connection,
     user: UserId,
@@ -1145,6 +1156,8 @@ pub fn update(
                                              THEN model_machine_id
                                          ELSE NULL END,
                  budget_nanos = COALESCE(?16, budget_nanos),
+                 role = CASE WHEN ?17 IS NOT NULL AND parent_id IS NULL AND role IS NOT NULL
+                             THEN ?17 ELSE role END,
                  updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
              WHERE id = ?1 AND user_id = ?2 RETURNING {COLUMNS}"
         ),
@@ -1164,7 +1177,10 @@ pub fn update(
             changes.team_id,
             changes.model_machine_id.is_some(),
             changes.model_machine_id.flatten(),
-            changes.budget.map(UsdNanos::nanos)
+            changes.budget.map(UsdNanos::nanos),
+            changes
+                .folders
+                .map(|folders| top_role(folders.paths).as_str())
         ],
         session_from_row,
     )

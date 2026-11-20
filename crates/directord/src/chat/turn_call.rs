@@ -195,9 +195,9 @@ impl Turn<'_> {
             })
             .await?;
         Ok(held.map_err(|short| {
-            // A chat with the Director's is an allowance per message (`budget`), which the
-            // user's next message renews, unless one call can cost more than all of it.
-            let allowance = short.agent.role == Role::Foreman;
+            // A chat the user started has an allowance per message (`budget`), which their next
+            // message renews, unless one call can cost more than all of it.
+            let allowance = short.allowance;
             let (kind, per) = match allowance {
                 true => ("allowance", " per message"),
                 false => ("budget", ""),

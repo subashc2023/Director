@@ -783,9 +783,9 @@ impl Chat {
                 "left": dollars(own.left),
                 "capped_by": own.capped_by.map(|agent| agent.to_string()),
             });
-            // A chat with the Director's is an allowance (`budget`), spent since the user's last
+            // A chat the user started has an allowance (`budget`), spent since their last
             // message.
-            if settings.role == Some(Role::Foreman) {
+            if settings.parent.is_none() {
                 budget["renews"] = json!("with each message from the user");
             }
             budget
